@@ -104,4 +104,109 @@ fn checked_policy_observes_causal_predecessor_before_insertion() {
     assert!(!state.inner.operations.contains_key(&grant.id));
     assert!(!state.inner.graph.contains_node(grant.id));
     assert_eq!(state.inner.operations.len(), 2);
+
+    let mut mutable = state.clone();
+    let before = p2panda_core::cbor::encode_cbor(&mutable).unwrap();
+    let result = Crdt::process_checked_mut(&mut mutable, &grant, |previous, _| {
+        assert!(
+            previous
+                .unwrap()
+                .managers()
+                .contains(&GroupMember::Individual(admin))
+        );
+        false
+    });
+    assert!(matches!(result, Err(CheckedGroupCrdtError::PolicyRejected(id)) if id == grant.id));
+    assert_eq!(p2panda_core::cbor::encode_cbor(&mutable).unwrap(), before);
+    Crdt::process_checked_mut(&mut mutable, &grant, |_, _| true).unwrap();
+    assert!(mutable.inner.ignore.contains(&grant.id));
+    assert!(!mutable.members(root).iter().any(|(id, _)| *id == candidate));
+}
+
+#[test]
+fn checked_mut_preserves_state_on_group_and_resolver_errors() {
+    use p2panda_auth::group::GroupCrdtInnerState;
+    use p2panda_auth::traits::Resolver as ResolverTrait;
+
+    #[derive(Debug)]
+    struct FailingResolver;
+    impl ResolverTrait<VerifyingKey, Hash, GroupsOperation, ()> for FailingResolver {
+        type State = GroupCrdtInnerState<VerifyingKey, Hash, GroupsOperation, ()>;
+        type Error = &'static str;
+
+        fn rebuild_required(_: &Self::State, op: &GroupsOperation) -> Result<bool, Self::Error> {
+            Ok(op.id == Hash::digest(b"resolver-failure"))
+        }
+
+        fn process(mut state: Self::State) -> Result<Self::State, Self::Error> {
+            // Exercise failure after a consuming custom resolver changed every
+            // component, rather than only failure in its preflight query.
+            state.graph.clear();
+            state.operations.clear();
+            state.states.clear();
+            state.ignore.clear();
+            state.mutual_removes.clear();
+            Err("resolver changed its temporary state")
+        }
+    }
+    type Failing = GroupCrdt<VerifyingKey, Hash, GroupsOperation, (), FailingResolver>;
+    let root = SigningKey::generate().verifying_key();
+    let candidate = SigningKey::generate().verifying_key();
+    let create = GroupsOperation {
+        id: Hash::digest(b"mutable-create"),
+        author: root,
+        dependencies: vec![],
+        group_id: root,
+        action: GroupAction::Create {
+            initial_members: vec![(GroupMember::Individual(root), Access::manage())],
+        },
+    };
+    let mut state = Failing::process(Failing::init(), &create).unwrap();
+    let mut next = GroupsOperation {
+        id: Hash::digest(b"resolver-failure"),
+        author: root,
+        dependencies: vec![create.id],
+        group_id: root,
+        action: GroupAction::Add {
+            member: GroupMember::Individual(candidate),
+            access: Access::read(),
+        },
+    };
+    let before = p2panda_core::cbor::encode_cbor(&state).unwrap();
+    let result = Failing::process_checked_mut(&mut state, &next, |_, _| true);
+    assert!(matches!(
+        result,
+        Err(CheckedGroupCrdtError::Group(GroupCrdtError::Resolver(_)))
+    ));
+    assert_eq!(p2panda_core::cbor::encode_cbor(&state).unwrap(), before);
+
+    next.id = Hash::digest(b"invalid-remove");
+    next.action = GroupAction::Remove {
+        member: GroupMember::Individual(candidate),
+    };
+    let result = Failing::process_checked_mut(&mut state, &next, |_, _| true);
+    assert!(matches!(
+        result,
+        Err(CheckedGroupCrdtError::Group(
+            GroupCrdtError::StateChangeError(..)
+        ))
+    ));
+    assert_eq!(p2panda_core::cbor::encode_cbor(&state).unwrap(), before);
+
+    let result =
+        Failing::process_checked_mut(&mut state, &create, |_, _| panic!("duplicate policy"));
+    assert!(matches!(
+        result,
+        Err(CheckedGroupCrdtError::Group(
+            GroupCrdtError::DuplicateOperation(..)
+        ))
+    ));
+    assert_eq!(p2panda_core::cbor::encode_cbor(&state).unwrap(), before);
+
+    next.action = GroupAction::Add {
+        member: GroupMember::Individual(candidate),
+        access: Access::read(),
+    };
+    Failing::process_checked_mut(&mut state, &next, |_, _| true).unwrap();
+    assert!(state.members(root).contains(&(candidate, Access::read())));
 }

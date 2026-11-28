@@ -150,10 +150,9 @@ impl ManagementAuth {
         }
 
         let anchor = self.anchor;
-        let next = Crdt::process_checked(self.state.clone(), &operation, |causal, op| {
+        Crdt::process_checked_mut(&mut self.state, &operation, |causal, op| {
             policy(anchor, causal, op)
         })?;
-        self.state = next;
         self.log_heads
             .insert(log_key, (header.seq_num, operation.id));
         self.headers.push(bytes.to_vec());

@@ -2,6 +2,7 @@
 
 pub(crate) mod state;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::marker::PhantomData;
@@ -144,18 +145,14 @@ where
     /// Current tips for the groups operation graph.
     pub fn heads(&self) -> HashSet<OP> {
         self.graph
-            // TODO: clone required here when converting the GraphMap into a Graph. We do this
-            // because the GraphMap api does not include the "externals" method, where as the
-            // Graph api does. We use GraphMap as we can then access nodes by the id we assign
-            // them rather than the internally assigned id generated when using Graph. We can use
-            // Graph and track the indexes ourselves in order to avoid this conversion, or maybe
-            // there is a way to get "externals" on GraphMap (which I didn't find yet). More
-            // investigation required.
-            .clone()
-            .into_graph::<usize>()
-            .externals(petgraph::Direction::Outgoing)
-            .map(|idx| self.graph.from_index(idx.index()))
-            .collect::<HashSet<_>>()
+            .nodes()
+            .filter(|id| {
+                self.graph
+                    .neighbors_directed(*id, petgraph::Direction::Outgoing)
+                    .next()
+                    .is_none()
+            })
+            .collect()
     }
 
     /// Get graph tips filtered to only those which included "create" operation for passed group
@@ -549,6 +546,36 @@ where
         })
     }
 
+    /// Check and apply an operation without replacing the caller's state on error.
+    /// Ordered appends validate by borrowing the existing graph. Only resolver
+    /// rebuilds need an isolated copy before committing their result.
+    #[allow(clippy::type_complexity)]
+    pub fn process_checked_mut(
+        y: &mut GroupCrdtState<ID, OP, M, C>,
+        operation: &M,
+        check: impl FnOnce(Option<&GroupMembersState<GroupMember<ID>, C>>, &M) -> bool,
+    ) -> Result<(), CheckedGroupCrdtError<ID, OP, M, C, RS>> {
+        let prepared = Self::prepare_operation(y, operation, |causal, operation| {
+            if check(causal, operation) {
+                Ok(())
+            } else {
+                Err(CheckedGroupCrdtError::PolicyRejected(operation.id()))
+            }
+        })?;
+        if let Some(groups_y) = prepared {
+            Self::add_operation(y, operation);
+            y.inner.states.insert(operation.id(), groups_y);
+        } else {
+            // A resolver may fail after changing its owned state. Keep these
+            // changes isolated until it has returned a complete successful view.
+            let mut next = y.clone();
+            Self::add_operation(&mut next, operation);
+            next.inner = RS::process(next.inner).map_err(GroupCrdtError::Resolver)?;
+            *y = next;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::type_complexity)]
     fn process_inner<E>(
         mut y: GroupCrdtState<ID, OP, M, C>,
@@ -558,47 +585,58 @@ where
     where
         E: From<GroupCrdtError<ID, OP, M, C, RS>>,
     {
-        let operation_id = operation.id();
-        let actor = operation.author();
-        let dependencies = HashSet::from_iter(operation.dependencies().clone());
-        let group_id = operation.group_id();
+        let prepared = Self::prepare_operation(&y, operation, check)?;
+        Self::add_operation(&mut y, operation);
+        if let Some(groups_y) = prepared {
+            y.inner.states.insert(operation.id(), groups_y);
+        } else {
+            // The consuming API already owns its isolated state.
+            y.inner = RS::process(y.inner).map_err(GroupCrdtError::Resolver)?;
+        }
+        Ok(y)
+    }
+
+    #[allow(clippy::type_complexity)]
+    // A prepared snapshot can be committed without another fallible step.
+    // None means the resolver must rebuild the graph including the new operation.
+    fn prepare_operation<E>(
+        y: &GroupCrdtState<ID, OP, M, C>,
+        operation: &M,
+        check: impl FnOnce(Option<&GroupMembersState<GroupMember<ID>, C>>, &M) -> Result<(), E>,
+    ) -> Result<Option<GroupStates<ID, C>>, E>
+    where
+        E: From<GroupCrdtError<ID, OP, M, C, RS>>,
+    {
         let rebuild_required =
             RS::rebuild_required(&y.inner, operation).map_err(GroupCrdtError::Resolver)?;
 
-        // Validate that the author of this operation had the required access rights at the point
-        // in the auth graph which they claim as their last state (the state at "dependencies").
-        // It could be that they had access at this point but concurrent changes (which we know
-        // about) mean that they have lost that access level. This case is dealt with later, here
-        // we want to catch malicious or invalid operations which should _never_ be attached to
-        // the graph.
-        y = GroupCrdt::validate(y, operation, check)?;
-        y = Self::add_operation(y, operation);
+        // Use the actual causal predecessor, even when concurrent changes have
+        // revoked the author's rights in our current view.
+        Self::validate(y, operation, check)?;
 
         if rebuild_required {
-            y.inner = RS::process(y.inner).map_err(GroupCrdtError::Resolver)?;
-            return Ok(y);
+            return Ok(None);
         }
 
-        // We don't need to check the state change result as validation was already performed
-        // above.
-        let mut groups_y = y
+        let dependencies = HashSet::from_iter(operation.dependencies());
+        let groups_y = y
             .inner
             .state_at(&dependencies)
             .map_err(GroupCrdtError::Inner)?;
-        groups_y = apply_action(
+        let groups_y = match apply_action(
             groups_y,
-            group_id,
-            operation_id,
-            actor,
+            operation.group_id(),
+            operation.id(),
+            operation.author(),
             &operation.action(),
             &y.inner.ignore,
-        )
-        .state()
-        .to_owned();
+        ) {
+            StateChangeResult::Ok { state }
+            | StateChangeResult::Error { state, .. }
+            | StateChangeResult::Filtered { state } => state,
+        };
 
-        y.inner.states.insert(operation_id, groups_y);
-
-        Ok(y)
+        Ok(Some(groups_y))
     }
 
     /// Validate an action by applying it to the group state build to it's previous pointers.
@@ -614,10 +652,10 @@ where
     /// actually required.
     #[allow(clippy::type_complexity)]
     fn validate<E>(
-        y: GroupCrdtState<ID, OP, M, C>,
+        y: &GroupCrdtState<ID, OP, M, C>,
         operation: &M,
         check: impl FnOnce(Option<&GroupMembersState<GroupMember<ID>, C>>, &M) -> Result<(), E>,
-    ) -> Result<GroupCrdtState<ID, OP, M, C>, E>
+    ) -> Result<(), E>
     where
         E: From<GroupCrdtError<ID, OP, M, C, RS>>,
     {
@@ -644,17 +682,12 @@ where
             _ => (),
         };
 
-        let last_graph = y.inner.graph.clone();
-        let last_ignore = y.inner.ignore.clone();
-        let last_mutual_removes = y.inner.mutual_removes.clone();
-        let last_states = y.inner.states.clone();
-
         let dependencies = HashSet::from_iter(operation.dependencies().clone());
 
         // If this operation is concurrent to our current local state we need to rebuild the graph
         // to the operations' claimed dependencies in order to validate it correctly.
         let temp_y = if y.inner.heads() != dependencies {
-            let mut temp_y = y;
+            let mut temp_y = y.clone();
 
             // Collect predecessors of the new operation.
             let mut predecessors = HashSet::new();
@@ -679,9 +712,9 @@ where
             }
 
             temp_y.inner = RS::process(temp_y.inner).map_err(GroupCrdtError::Resolver)?;
-            temp_y
+            Cow::Owned(temp_y)
         } else {
-            y
+            Cow::Borrowed(y)
         };
 
         // Detect if this operation would cause a nested group cycle.
@@ -726,22 +759,13 @@ where
             }
         };
 
-        let mut y = temp_y;
-        y.inner.graph = last_graph;
-        y.inner.ignore = last_ignore;
-        y.inner.mutual_removes = last_mutual_removes;
-        y.inner.states = last_states;
-
-        Ok(y)
+        Ok(())
     }
 
     /// Add an operation to the auth graph and operation map.
     ///
     /// NOTE: this method _does not_ process the operation so no new state is derived.
-    fn add_operation(
-        mut y: GroupCrdtState<ID, OP, M, C>,
-        operation: &M,
-    ) -> GroupCrdtState<ID, OP, M, C> {
+    fn add_operation(y: &mut GroupCrdtState<ID, OP, M, C>, operation: &M) {
         let operation_id = operation.id();
         let dependencies = operation.dependencies();
 
@@ -753,8 +777,6 @@ where
 
         // Insert operation into all operations map.
         y.inner.operations.insert(operation_id, operation.clone());
-
-        y
     }
 }
 

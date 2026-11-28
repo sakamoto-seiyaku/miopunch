@@ -18,7 +18,17 @@ re-exported by `src/group/mod.rs`:
 - `GroupCrdtState` and its inner state derive `Clone` outside test builds so an
   application can attempt processing transactionally and retain its old view
   when a policy or CRDT check fails.
+- `process_checked_mut` preserves the caller's state on every returned error.
+  Ordered operations borrow their causal predecessor for validation and prepare
+  a new membership snapshot before mutating the graph. Resolver rebuilds run on
+  an isolated copy and replace the caller's view only after success. Existing
+  consuming entry points share this preparation and consume their owned state
+  directly when rebuilding. Validation only copies a temporary graph when its
+  causal dependencies differ from the current heads, and `heads` queries the
+  GraphMap directly instead of cloning and converting it into a Graph.
 
 StrongRemove's resolver, graph rules, state transitions, and existing tests are
 unchanged. The product mapping and verification entry point live in
 `src/management_auth.rs`; see the MIOPUNCH-23 validation note.
+Allocation and signed-record persistence/reopen measurements for this change
+are in `docs/notes/2026-11-28-management-auth-copy-cost.md` at the repository root.
