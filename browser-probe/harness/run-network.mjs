@@ -1039,7 +1039,13 @@ try {
 
   if (['new-code','browser-admission'].includes(selected)) {
     const credential=readFileSync(join(temporary,'admin','genesis.credential'));
-    await page.evaluate(({seed,genesis,first})=>{
+    if (selected === 'browser-admission') {
+      const proposed = JSON.parse(await page.evaluate(id => window.network.propose_device_operation('appoint-administrator', id), first));
+      const confirmed = JSON.parse(await page.evaluate(({ operation, card }) => window.network.confirm_device_operation_offline(operation, card, undefined), {
+        operation: proposed.operation.id, card: `miopunch-recovery:1:${credential.toString('base64url')}`,
+      }));
+      assert.equal(confirmed.effective_locally, true);
+    } else await page.evaluate(({seed,genesis,first})=>{
       const session=window.network.begin_management_session();
       window.network.elevate_genesis(session,seed,genesis,60000);
       return window.network.manage(session,'appoint-administrator',first);
@@ -1073,12 +1079,51 @@ try {
       assert.equal(await joining.evaluate(inv=>window.network.request_admission(inv),invitation),'AwaitingApproval');
       assert.equal(await serving,'AwaitingApproval');
       const request=JSON.parse(await page.evaluate(()=>window.network.admission_requests())).find(request=>request.applicant===joiningId);
-      await page.evaluate(request=>window.network.approve_admission(request.applicant,request.request),request);
+      const authorization = await page.evaluate(request=>window.network.approve_admission(request.applicant,request.request),request);
       serving=page.evaluate(()=>window.network.serve_admission(false));
       await joining.evaluate(inv=>window.network.request_admission(inv),invitation);
       await joining.evaluate(()=>window.network.complete_admission());
       assert.equal(await serving,'Complete');
-      events.push({case:'browser-independent-manual-approval',administrator:first,applicant:joiningId,complete:true});
+      // Approval publishes through the gate while the foreground node retains
+      // its older snapshot. Serve immediately, without refreshing either node.
+      const providing = page.evaluate(() => window.network.serve_replica()).catch(error => error);
+      const copied = JSON.parse(await joining.evaluate(id => window.network.sync_replica(id), first));
+      const provided = await providing;
+      assert.equal(provided, undefined, `same-page replica provider failed: ${provided}`);
+      assert.equal(copied.complete, true);
+      assert(copied.applied.includes(authorization));
+      const original = JSON.parse(await page.evaluate(id => window.network.control_record(id), authorization));
+      assert.deepEqual(JSON.parse(await joining.evaluate(id => window.network.control_record(id), authorization)), original);
+      const diagnostics = JSON.parse(await joining.evaluate(() => window.network.replica_diagnostics()));
+      assert.equal(diagnostics.before.currentPermission, true);
+      assert.equal(diagnostics.after.currentPermission, true);
+      assert.equal(diagnostics.after.secretGeneration, JSON.parse(await joining.evaluate(() => window.network.admission_material_receipt())).generation);
+      // The fixture's native node has no rotation handler. Retain the two
+      // browsers and let their ordinary background rotation workers switch.
+      const removal = JSON.parse(await page.evaluate(id => window.network.propose_device_operation('remove-member', id), ready.id));
+      await page.evaluate(({ operation, card }) => window.network.confirm_device_operation_offline(operation, card, undefined), {
+        operation: removal.operation.id, card: `miopunch-recovery:1:${credential.toString('base64url')}`,
+      });
+      await page.evaluate(card => window.network.begin_admission_rotation(card, undefined), `miopunch-recovery:1:${credential.toString('base64url')}`);
+      for (const tab of [page, joining]) {
+        await tab.waitForFunction(() => JSON.parse(window.network.rotation_progress())?.stage === 'Complete', null, { timeout: 30000 });
+        assert.equal(JSON.parse(await tab.evaluate(() => window.network.admission_material_receipt())).generation, 1);
+      }
+      // Rotation publishes to the gate without refreshing the serving owner.
+      const rotatedProviding = page.evaluate(() => window.network.serve_replica()).catch(error => error);
+      assert.equal(JSON.parse(await joining.evaluate(id => window.network.sync_replica(id), first)).complete, true);
+      const rotatedProvided = await rotatedProviding;
+      assert.equal(rotatedProvided, undefined, `new-generation replica provider failed: ${rotatedProvided}`);
+      const rotatedDiagnostics = JSON.parse(await joining.evaluate(() => window.network.replica_diagnostics()));
+      for (const observation of [rotatedDiagnostics.before, rotatedDiagnostics.after]) {
+        assert.equal(observation.currentPermission, true);
+        assert.equal(observation.secretGeneration, 1);
+      }
+      await joining.reload();
+      assert.equal(await bounded(joining.evaluate(() => window.ready), 'approved replica receiver reopen'), joiningId);
+      assert.deepEqual(JSON.parse(await joining.evaluate(id => window.network.control_record(id), authorization)), original);
+      events.push({case:'browser-independent-manual-approval',administrator:first,applicant:joiningId,complete:true,
+        samePageReplica:true, originalReadBack:true, reopenedReadBack:true, newGenerationReplica:true});
     }
     await joiningContext.close();
   }

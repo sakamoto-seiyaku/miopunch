@@ -125,7 +125,9 @@ impl BrowserNetwork {
                             .ok_or_else(rejected)
                     })
                     .collect::<Result<_, _>>()?;
-                let result = self.provide_replica(&connection, &records).await;
+                let result = self
+                    .provide_replica(&connection, saved.invitation()?.anchor, &records)
+                    .await;
                 connection.close(0u32.into(), b"replica served");
                 result
             },
@@ -136,9 +138,11 @@ impl BrowserNetwork {
 }
 impl BrowserNetwork {
     fn replica_session(&self, connection: &Connection) -> serde_json::Value {
+        let gate = self.gate.0.lock().unwrap();
         let mut observation = serde_json::json!({"stableId":connection.stable_id(),"remoteId":connection.remote_id().to_string(),
             "alpn":String::from_utf8_lossy(connection.alpn()),"closed":connection.close_reason().is_some(),
-            "currentPermission":self.replica_allowed(connection),"secretGeneration":self.saved.generation,
+            "currentPermission":Self::replica_allowed_at(&gate, connection),
+            "secretGeneration":gate.saved.as_ref().map(|saved| saved.generation),
             "paths":connection.paths().iter().map(|path| {
                 let stats=path.stats();
                 let is_rtc={
@@ -153,7 +157,6 @@ impl BrowserNetwork {
                     "sentBytes":stats.udp_tx.bytes,"receivedBytes":stats.udp_rx.bytes,"streamFramesSent":stats.frame_tx.stream,
                     "streamFramesReceived":stats.frame_rx.stream,"datagramFramesSent":stats.frame_tx.datagram,"datagramFramesReceived":stats.frame_rx.datagram})
             }).collect::<Vec<_>>()});
-        let gate = self.gate.0.lock().unwrap();
         observation["sourceRevision"] = serde_json::json!(
             gate.qualification_revision
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -176,12 +179,13 @@ impl BrowserNetwork {
         observation
     }
     fn replica_allowed(&self, connection: &Connection) -> bool {
+        Self::replica_allowed_at(&self.gate.0.lock().unwrap(), connection)
+    }
+    fn replica_allowed_at(gate: &GateState, connection: &Connection) -> bool {
         connection.alpn() == REPLICA_ALPN
-            && BrowserGate::proved_member_current(
-                &self.gate.0.lock().unwrap(),
-                &self.saved,
-                connection,
-            )
+            && gate.saved.as_ref().is_some_and(|saved| {
+                BrowserGate::proved_member_current(gate, saved, connection)
+            })
     }
     pub(super) async fn ingest_record(
         &mut self,
@@ -295,6 +299,7 @@ impl BrowserNetwork {
     async fn provide_replica(
         &self,
         connection: &Connection,
+        anchor: NetworkAnchor,
         records: &[ManagementRecord],
     ) -> Result<(), JsValue> {
         let result = async {
@@ -304,7 +309,7 @@ impl BrowserNetwork {
             let (send, recv) = connection.accept_bi().await.map_err(error)?;
             let exchange = ControlExchange::from_streams(send, recv);
             crate::replica_snapshot::send_snapshot(
-                &exchange, self.saved.invitation()?.anchor, records,
+                &exchange, anchor, records,
                 || self.replica_allowed(connection),
             ).await.map_err(replica_exchange_error)
         }
