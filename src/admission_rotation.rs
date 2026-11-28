@@ -1787,12 +1787,12 @@ mod paged_rotation_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn long_history_rotation_resumes_durable_originals_after_disconnect_and_reopen() {
-        rotation_history_case(false, 4095, false).await;
-        rotation_history_case(true, 3, false).await;
+        Box::pin(rotation_history_case(false, 4095, false)).await;
+        Box::pin(rotation_history_case(true, 3, false)).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn current_proposal_pauses_admission_before_paged_history_and_survives_reopen() {
-        rotation_history_case(false, 129, true).await;
+        Box::pin(rotation_history_case(false, 129, true)).await;
     }
 }
