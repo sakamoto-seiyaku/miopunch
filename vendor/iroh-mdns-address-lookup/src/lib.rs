@@ -76,7 +76,10 @@ use n0_future::{
 };
 use n0_watcher::{Watchable, Watcher as _};
 use swarm_discovery::{Discoverer, DropGuard, IpClass, Peer};
-use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::{
+    mpsc::{self, error::TrySendError},
+    watch,
+};
 use tracing::{Instrument, debug, error, info_span, trace, warn};
 
 /// The n0 local service name.
@@ -108,13 +111,12 @@ pub struct MdnsAddressLookup {
     local_addrs: Watchable<Option<EndpointData>>,
 }
 
+type ResolveSender = watch::Sender<Option<AddressLookupItem>>;
+
 #[derive(Debug)]
 enum Message {
     Discovered(String, Peer),
-    Resolve(
-        EndpointId,
-        mpsc::Sender<Result<AddressLookupItem, AddressLookupError>>,
-    ),
+    Resolve(EndpointId, ResolveSender),
     Timeout(EndpointId, usize),
     Subscribe(mpsc::Sender<DiscoveryEvent>),
 }
@@ -306,14 +308,12 @@ impl MdnsAddressLookup {
             let mut endpoint_addrs: HashMap<PublicKey, Peer> = HashMap::default();
             let mut subscribers = Subscribers::new();
             let mut last_id = 0;
-            let mut senders: HashMap<
-                PublicKey,
-                HashMap<usize, mpsc::Sender<Result<AddressLookupItem, AddressLookupError>>>,
-            > = HashMap::default();
+            let mut senders: HashMap<PublicKey, HashMap<usize, ResolveSender>> = HashMap::default();
             let mut timeouts = JoinSet::new();
             loop {
                 trace!(?endpoint_addrs, "Mdns Service loop tick");
                 let msg = tokio::select! {
+                    _ = timeouts.join_next(), if !timeouts.is_empty() => continue,
                     msg = recv.recv() => {
                         msg
                     }
@@ -425,12 +425,10 @@ impl MdnsAddressLookup {
 
                         let mut resolved = false;
                         let item = peer_to_discovery_item(&peer_info, &discovered_endpoint_id);
-                        if let Some(senders) = senders.get(&discovered_endpoint_id) {
+                        if let Some(senders) = senders.get_mut(&discovered_endpoint_id) {
                             trace!(?item, senders = senders.len(), "sending AddressLookupItem");
-                            resolved = true;
-                            for sender in senders.values() {
-                                sender.send(Ok(item.clone())).await.ok();
-                            }
+                            senders.retain(|_, sender| sender.send(Some(item.clone())).is_ok());
+                            resolved = !senders.is_empty();
                         }
                         entry
                             .and_modify(|cached| *cached = peer_info.clone())
@@ -447,14 +445,18 @@ impl MdnsAddressLookup {
                         }
                     }
                     Message::Resolve(endpoint_id, sender) => {
+                        if sender.is_closed() {
+                            continue;
+                        }
                         let id = last_id + 1;
                         last_id = id;
                         trace!(?endpoint_id, "Mdns Message::SendAddrs");
                         if let Some(peer_info) = endpoint_addrs.get(&endpoint_id) {
                             let item = peer_to_discovery_item(peer_info, &endpoint_id);
                             debug!(?item, "sending AddressLookupItem");
-                            sender.send(Ok(item)).await.ok();
+                            sender.send(Some(item)).ok();
                         }
+                        let query = sender.clone();
                         if let Some(senders_for_endpoint_id) = senders.get_mut(&endpoint_id) {
                             senders_for_endpoint_id.insert(id, sender);
                         } else {
@@ -464,8 +466,11 @@ impl MdnsAddressLookup {
                         }
                         let timeout_sender = task_sender.clone();
                         timeouts.spawn(async move {
-                            time::sleep(LOOKUP_DURATION).await;
-                            trace!(?endpoint_id, "resolution timeout");
+                            tokio::select! {
+                                _ = time::sleep(LOOKUP_DURATION) => {},
+                                _ = query.closed() => {},
+                            }
+                            trace!(?endpoint_id, "resolution ended");
                             timeout_sender
                                 .send(Message::Timeout(endpoint_id, id))
                                 .await
@@ -643,20 +648,23 @@ fn peer_to_discovery_item(peer: &Peer, endpoint_id: &EndpointId) -> AddressLooku
 }
 
 impl AddressLookup for MdnsAddressLookup {
+    /// Resolve current address snapshots for ten seconds. Slow readers coalesce
+    /// intermediate updates while retaining the newest address through timeout.
     fn resolve(
         &self,
         endpoint_id: EndpointId,
     ) -> Option<BoxStream<Result<AddressLookupItem, AddressLookupError>>> {
-        use futures_util::FutureExt;
+        use futures_util::{FutureExt, StreamExt};
 
-        let (send, recv) = mpsc::channel(20);
+        let (send, recv) = watch::channel(None);
         let address_lookup_sender = self.sender.clone();
         let stream = async move {
             address_lookup_sender
                 .send(Message::Resolve(endpoint_id, send))
                 .await
                 .ok();
-            tokio_stream::wrappers::ReceiverStream::new(recv)
+            tokio_stream::wrappers::WatchStream::new(recv)
+                .filter_map(|item| futures_util::future::ready(item.map(Ok)))
         };
         Some(Box::pin(stream.flatten_stream()))
     }
