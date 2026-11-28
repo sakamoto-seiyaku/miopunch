@@ -20,9 +20,9 @@ pub use crate::admission_rotation_wire::{
     ADMISSION_ROTATION_ALPN, ROTATION_DELIVERY_ALPN, RotationProgress, RotationStage,
 };
 use crate::admission_rotation_wire::{
-    COMMIT_DOMAIN, Completion, HistoryFrame, MAX_MEMBERS, PROPOSAL_DOMAIN,
-    Proposal, RotationExchange, SavedRotation, Signed, WireError, decode, encode, retained_members,
-    rotation_deadline, verify_ack, verify_completion, verify_proposal, wire_io,
+    COMMIT_DOMAIN, Completion, PROPOSAL_DOMAIN,
+    Proposal, RotationExchange, RotationHistory, SavedRotation, Signed, WireError, decode, encode, retained_members,
+    rotation_deadline, send_history, verify_ack, verify_completion, verify_proposal, wire_io,
 };
 use crate::admission_proof::{AdmissionScope, AdmissionSecret};
 use crate::daily_management::{ManagementAction, ManagementError, ManagementSession};
@@ -808,7 +808,7 @@ impl NativeNetwork {
                 }
             }
         }
-        let history_frame = {
+        let (history, predecessor) = {
             let state = node.access(deadline).await?;
             state.check_current_rotation(&rotation).await?;
             state.check_rotation_recipient(connection, peer, &rotation)?;
@@ -818,24 +818,19 @@ impl NativeNetwork {
                 return Err(RotationError::Rejected);
             }
             let records = state.store.applied_records().await?;
-            if records.len() > MAX_MEMBERS {
-                return Err(RotationError::Rejected);
-            }
             let history: Vec<_> = records
                 .into_iter()
                 .map(|r| (r.header().to_vec(), r.body().map(<[u8]>::to_vec)))
                 .collect();
-            encode(&(
-                rotation.signed.clone(),
-                rotation.completion.clone(),
+            (
                 history,
                 state
                     .store
                     .predecessor_completion(rotation.proposal.previous_generation)
                     .await?,
-            ))?
+            )
         };
-        exchange.write_frame(&history_frame).await?;
+        send_history(&exchange, &rotation, predecessor, &history).await?;
         if rotation.completion.is_none() {
             // The peer may have lost its grant while reading history.
             // Serialize this last check and short private-material release.
@@ -1019,9 +1014,72 @@ impl NativeNetwork {
         } else {
             None
         };
-        let (signed, completion, history, predecessor): HistoryFrame = decode(&exchange.read_frame().await?)?;
+        let offer = RotationHistory::decode(&exchange.read_frame().await?)?;
         let peer = VerifyingKey::from_bytes(connection.remote_id().as_bytes())
             .map_err(|_| RotationError::Rejected)?;
+        let (binding, expected, history_stage) = {
+            let state = node.access(deadline).await?;
+            state.rotation_connection(connection)?;
+            if let Some(profile) = profile {
+                state.check_original_rotation_provider(profile, connection.remote_id())?;
+            }
+            let proposal = verify_proposal(state.anchor, &offer.proposal)?;
+            if !proposal.retained.contains(peer.as_bytes())
+                || !proposal
+                    .retained
+                    .contains(state.node_key.verifying_key().as_bytes())
+            {
+                return Err(RotationError::Rejected);
+            }
+            // A current, root-authorized proposal already applies to these
+            // proved members. Persist its pause before a long history transfer;
+            // staged originals alone never create a rotation or a receipt.
+            if offer.completion.is_none()
+                && proposal.previous_generation == state.scope.secret_generation()
+                && state.is_member(state.node_key.verifying_key())
+                && state.is_member(peer)
+            {
+                state.check_rotation_sender(connection, peer)?;
+                state.store.save_rotation(&offer.proposal).await?;
+            }
+            let (binding, expected) =
+                offer.binding(state.anchor, *connection.remote_id().as_bytes())?;
+            (binding, expected, state.store.rotation_history_stage())
+        };
+        let (history, verified) = if let Some(history) = offer.inline {
+            (history, None)
+        } else {
+            let previous = history_stage.checkpoint().await;
+            let (authorization, records, verified) = wire_io(
+                deadline,
+                crate::admission_history_wire::receive(
+                    &exchange.control,
+                    crate::admission_history_wire::PAGED_HISTORY,
+                    binding,
+                    previous,
+                    |checkpoint| {
+                        let history_stage = history_stage.clone();
+                        async move {
+                            if checkpoint.authorization != expected {
+                                return Err(std::io::ErrorKind::InvalidData.into());
+                            }
+                            history_stage
+                                .save(&checkpoint)
+                                .await
+                                .map_err(std::io::Error::other)
+                        }
+                    },
+                ),
+            )
+            .await?;
+            if authorization != expected {
+                return Err(RotationError::Rejected);
+            }
+            (records, verified)
+        };
+        let signed = offer.proposal;
+        let completion = offer.completion;
+        let predecessor = offer.predecessor;
         let pending = {
             let mut state = node.access(deadline).await?;
             state.rotation_connection(connection)?;
@@ -1035,17 +1093,20 @@ impl NativeNetwork {
                 || !proposal
                     .retained
                     .contains(state.node_key.verifying_key().as_bytes())
-                || history.len() > MAX_MEMBERS
             {
                 return Err(RotationError::Rejected);
             }
-            for (header, body) in history {
-                state
-                    .store
-                    .ingest(&ManagementRecord::new(header, body.as_deref()))
-                    .await?;
+            if let Some(verified) = verified {
+                state.store.apply_verified_history(&history, verified).await?;
+            } else {
+                for (header, body) in history {
+                    state
+                        .store
+                        .ingest(&ManagementRecord::new(header, body.as_deref()))
+                        .await?;
+                }
+                state.store.apply_ready().await?;
             }
-            state.store.apply_ready().await?;
             state.refresh_authorization();
             state.check_rotation_sender(connection, peer)?;
             // An acknowledged predecessor can still be staged at this recipient
@@ -1249,11 +1310,15 @@ impl NativeNetwork {
         if _root_session.is_some() {
             let _ = timeout_at(deadline, connection.revocation_handle().closed()).await;
         }
-        node.access(deadline)
+        let progress = node.access(deadline)
             .await?
             .rotation_progress()
             .await?
-            .ok_or(RotationError::Rejected)
+            .ok_or(RotationError::Rejected)?;
+        if progress.stage == RotationStage::Complete {
+            history_stage.clear(Some((binding, expected))).await?;
+        }
+        Ok(progress)
     }
 
     fn check_rotation_sender(
@@ -1298,5 +1363,436 @@ impl NativeNetwork {
             return Err(RotationError::Rejected);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod paged_rotation_tests {
+    use super::*;
+    use crate::admission_gate::{ADMISSION_REQUEST_ALPN, PRECODE_REQUEST_ALPN};
+    use crate::management_auth::ManagementExtension;
+    use crate::manual_admission::{AdmissionStage, ManualAdmissionError, ManualExchange};
+    use iroh::endpoint::{ControlConnection, RestrictedEndpoint};
+    use p2panda_auth::{
+        Access, GroupsExtensionArgs,
+        group::{GroupAction, GroupMember},
+    };
+    use p2panda_core::Header;
+    use std::{
+        net::Ipv4Addr,
+        sync::Arc,
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+
+    async fn control_pair(
+        client: &RestrictedEndpoint,
+        server: &RestrictedEndpoint,
+        alpn: &[u8],
+    ) -> (Arc<ControlConnection>, Arc<ControlConnection>) {
+        let target = iroh::EndpointAddr::new(server.id()).with_addrs(server.addr().addrs);
+        let (outgoing, incoming) = tokio::join!(client.connect_control(target, alpn), async {
+            server
+                .accept()
+                .await
+                .unwrap()
+                .accept_control()
+                .unwrap()
+                .await
+        },);
+        (Arc::new(outgoing.unwrap()), Arc::new(incoming.unwrap()))
+    }
+
+    async fn admit(admin: &mut NativeNetwork, path: &Path) -> NativeNetwork {
+        let expires = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let code = admin.issue_precode(expires, Some(1)).await.unwrap();
+        let mut member = NativeNetwork::join(path, code.invitation()).await.unwrap();
+        let ae = admin.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
+        let me = member.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
+        ae.set_alpns(vec![ADMISSION_REQUEST_ALPN.to_vec()]);
+        for contact in 0..16 {
+            let (client, server) = control_pair(&me, &ae, ADMISSION_REQUEST_ALPN).await;
+            let receiving = async {
+                let ManualExchange::Materials(material) =
+                    member.request_precode_admission(&client, &code).await?
+                else {
+                    panic!("a valid precode must deliver authorized material")
+                };
+                member.complete_manual_admission(material).await
+            };
+            let (received, sent) = tokio::join!(receiving, admin.serve_precode_admission(&server));
+            client.close(0u32.into(), b"admission contact finished");
+            server.close(0u32.into(), b"admission contact finished");
+            if matches!(received, Ok(AdmissionStage::Complete)) {
+                assert!(matches!(sent, Ok(AdmissionStage::Complete)));
+                assert_eq!(admin.precode_usage(&code).await.unwrap(), 1);
+                me.close().await;
+                ae.close().await;
+                return member;
+            }
+            eprintln!(
+                "PAGED_ROTATION_NEW_ADMISSION_RETRY contact={contact} received={received:?} sent={sent:?}"
+            );
+        }
+        panic!("new-generation admission did not complete")
+    }
+
+    async fn deliver(admin: &mut NativeNetwork, member: &mut NativeNetwork) {
+        let ae = admin.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
+        let me = member.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
+        for contact in 0..16 {
+            let (client, server) = control_pair(&ae, &me, ADMISSION_ROTATION_ALPN).await;
+            let (sent, received) = tokio::join!(
+                admin.distribute_admission_rotation(&client),
+                member.receive_admission_rotation(&server),
+            );
+            if sent.is_ok() && received.is_ok() {
+                ae.close().await;
+                me.close().await;
+                return;
+            }
+            let saved = member.store.rotation_history_stage().checkpoint().await;
+            eprintln!(
+                "PAGED_ROTATION_RETRY contact={contact} cursor={} sent={sent:?} received={received:?}",
+                saved
+                    .as_ref()
+                    .map_or(0, |checkpoint| checkpoint.records.len())
+            );
+        }
+        panic!("rotation did not complete within explicit resumed contacts")
+    }
+
+    async fn rotation_history_case(large_bodies: bool, count: usize, check_pause: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let admin_path = directory.path().join("admin");
+        let member_path = directory.path().join("member");
+        let mut admin = NativeNetwork::create(&admin_path).await.unwrap();
+        let mut member = admit(&mut admin, &member_path).await;
+        let identity = member.node_key.verifying_key();
+        let root = admin.saved_genesis_credential().unwrap();
+        let mut waiting = if check_pause {
+            // This receiver is a daily administrator with an existing
+            // manual request and an unused precode before rotation starts.
+            let promotion = Header::<ManagementExtension>::builder()
+                .build(
+                    &root.root,
+                    ManagementExtension {
+                        version: 1,
+                        log_id: rand::random(),
+                        group: GroupsExtensionArgs {
+                            group_id: admin.anchor.root,
+                            action: GroupAction::Promote {
+                                member: GroupMember::Individual(identity),
+                                access: Access::manage(),
+                            },
+                            dependencies: admin.store.tips(),
+                        },
+                    },
+                )
+                .encode();
+            admin
+                .ingest_management_record(&promotion, None)
+                .await
+                .unwrap();
+            member
+                .ingest_management_record(&promotion, None)
+                .await
+                .unwrap();
+            let expires = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 3600;
+            let code = member.issue_precode(expires, Some(1)).await.unwrap();
+            let mut applicant = NativeNetwork::join(
+                directory.path().join("waiting"),
+                member.manual_invitation().unwrap(),
+            )
+            .await
+            .unwrap();
+            let ae = applicant.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
+            let me = member.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
+            let (client, server) = control_pair(&ae, &me, ADMISSION_REQUEST_ALPN).await;
+            let (requested, served) = tokio::join!(
+                applicant.request_manual_admission(&client),
+                member.serve_manual_admission(&server)
+            );
+            assert!(matches!(requested, Ok(ManualExchange::AwaitingApproval)));
+            served.unwrap();
+            let request = member.manual_requests().await.unwrap().pop().unwrap();
+            ae.close().await;
+            me.close().await;
+            Some((applicant, request, code))
+        } else {
+            None
+        };
+        let body = large_bodies.then(|| vec![7; 6 * 1024 * 1024]);
+        let initial_records = admin.status().applied_count as usize;
+        let mut previous = *admin.store.tips().first().unwrap();
+        let mut records = Vec::new();
+        for index in 0..count {
+            let mut builder = Header::<ManagementExtension>::builder();
+            if let Some(body) = &body {
+                builder = builder.body(body);
+            }
+            let header = builder
+                .build(
+                    &root.root,
+                    ManagementExtension {
+                        version: 1,
+                        log_id: (index as u128).to_be_bytes(),
+                        group: GroupsExtensionArgs {
+                            group_id: admin.anchor.root,
+                            action: GroupAction::Promote {
+                                member: GroupMember::Individual(admin.node_key.verifying_key()),
+                                access: Access::manage(),
+                            },
+                            dependencies: vec![previous],
+                        },
+                    },
+                )
+                .encode();
+            previous = Hash::digest(&header);
+            records.push((header, body.clone()));
+        }
+        admin.store.apply_batch(&records).await.unwrap();
+        admin.refresh_authorization();
+        let originals = admin.store.applied_records().await.unwrap();
+        assert!(if large_bodies {
+            originals
+                .iter()
+                .map(|record| record.header().len() + record.body().map_or(0, <[u8]>::len))
+                .sum::<usize>()
+                > 16 * 1024 * 1024
+        } else {
+            originals.len() == initial_records + count
+        });
+        let mut session = admin.begin_management_session();
+        admin
+            .elevate_genesis(
+                &mut session,
+                admin.saved_genesis_credential().unwrap(),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let started = admin.begin_admission_rotation(&mut session).await.unwrap();
+
+        // Stop the real connection while SQLite commits the first prefix.
+        // No cursor ACK or material ACK can have been emitted yet.
+        let ae = admin.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
+        let me = member.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
+        let (client, server) = control_pair(&ae, &me, ADMISSION_ROTATION_ALPN).await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release, wait) = std::sync::mpsc::channel();
+        {
+            let mut db = member.store.pool.acquire().await.unwrap();
+            let entered = entered.clone();
+            let mut proposal_commit = true;
+            db.lock_handle().await.unwrap().set_commit_hook(move || {
+                if proposal_commit {
+                    proposal_commit = false;
+                    return true;
+                }
+                entered.notify_one();
+                let _ = wait.recv();
+                true
+            });
+        }
+        let interrupted = async {
+            tokio::join!(
+                admin.distribute_admission_rotation(&client),
+                member.receive_admission_rotation(&server)
+            )
+        };
+        let stop = async {
+            entered.notified().await;
+            client.close(0u32.into(), b"ordinary disconnect before prefix ACK");
+            server.close(0u32.into(), b"ordinary disconnect before prefix ACK");
+            release.send(()).unwrap();
+        };
+        let ((sent, received), ()) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(interrupted, stop)
+        })
+        .await
+        .unwrap();
+        assert!(sent.is_err() && received.is_err());
+        member
+            .store
+            .pool
+            .acquire()
+            .await
+            .unwrap()
+            .lock_handle()
+            .await
+            .unwrap()
+            .remove_commit_hook();
+        let prefix = member
+            .store
+            .rotation_history_stage()
+            .checkpoint()
+            .await
+            .unwrap();
+        assert!(!prefix.complete && !prefix.records.is_empty());
+        assert!(prefix.records.len() < originals.len());
+        assert_eq!(prefix.binding.request, started.id);
+        if check_pause {
+            let mut previous_operation = prefix.binding;
+            previous_operation.request[0] ^= 1;
+            let stage = member.store.rotation_history_stage();
+            stage
+                .clear(Some((previous_operation, prefix.authorization)))
+                .await
+                .unwrap();
+            assert_eq!(
+                stage.checkpoint().await.unwrap().records,
+                prefix.records,
+                "an older completed exchange cannot delete the current durable prefix"
+            );
+        }
+        assert_eq!(
+            prefix.binding.provider,
+            *admin.node_key.verifying_key().as_bytes()
+        );
+        assert_eq!(member.scope.secret_generation(), 0);
+        let receiving = member.rotation_progress().await.unwrap().unwrap();
+        assert_eq!(receiving.id, started.id);
+        assert_eq!(receiving.stage, RotationStage::Distributing);
+        assert!(receiving.acknowledged.is_empty());
+        assert!(
+            matches!(
+                member.store.ensure_admissions_open().await,
+                Err(StoreError::AdmissionPaused)
+            ),
+            "a verified current proposal pauses admission before its history finishes"
+        );
+        if let Some((mut applicant, request, code)) = waiting.take() {
+            let before = member.status().applied_count;
+            assert!(matches!(
+                member.approve_manual_admission(&request).await,
+                Err(ManualAdmissionError::Store(StoreError::AdmissionPaused))
+            ));
+            assert_eq!(member.status().applied_count, before);
+            let ae = applicant.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
+            let (client, server) = control_pair(&ae, &me, PRECODE_REQUEST_ALPN).await;
+            let (requested, served) = tokio::join!(
+                applicant.request_precode_admission(&client, &code),
+                member.serve_precode_admission(&server)
+            );
+            assert!(requested.is_err());
+            assert!(matches!(
+                served,
+                Err(ManualAdmissionError::Store(StoreError::AdmissionPaused))
+            ));
+            assert_eq!(member.precode_usage(&code).await.unwrap(), 0);
+            assert_eq!(
+                applicant.status().applied_count,
+                0,
+                "a prefix and proposal cannot authorize an applicant"
+            );
+            ae.close().await;
+            applicant.close().await;
+        }
+        assert_eq!(
+            admin
+                .rotation_progress()
+                .await
+                .unwrap()
+                .unwrap()
+                .acknowledged
+                .len(),
+            1
+        );
+        ae.close().await;
+        me.close().await;
+        member.close().await;
+        admin.close().await;
+
+        let mut admin = NativeNetwork::open(&admin_path).await.unwrap();
+        let mut member = NativeNetwork::open(&member_path).await.unwrap();
+        let restored = member
+            .store
+            .rotation_history_stage()
+            .checkpoint()
+            .await
+            .unwrap();
+        assert_eq!(restored.binding, prefix.binding);
+        assert_eq!(restored.records, prefix.records);
+        assert!(!restored.complete);
+        deliver(&mut admin, &mut member).await;
+        assert_eq!(
+            admin
+                .rotation_progress()
+                .await
+                .unwrap()
+                .unwrap()
+                .acknowledged
+                .len(),
+            2
+        );
+        assert_eq!(
+            member.scope.secret_generation(),
+            0,
+            "a durable receipt is not activation"
+        );
+        assert_eq!(member.store.applied_records().await.unwrap(), originals);
+        let mut confirmation = admin.begin_management_session();
+        admin
+            .elevate_genesis(
+                &mut confirmation,
+                admin.saved_genesis_credential().unwrap(),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        assert_eq!(
+            admin
+                .finish_admission_rotation(&mut confirmation)
+                .await
+                .unwrap()
+                .stage,
+            RotationStage::Complete
+        );
+        deliver(&mut admin, &mut member).await;
+        assert_eq!(member.scope.secret_generation(), 1);
+        assert!(
+            member
+                .store
+                .rotation_history_stage()
+                .checkpoint()
+                .await
+                .is_none()
+        );
+        member.close().await;
+        let member = NativeNetwork::open(&member_path).await.unwrap();
+        assert_eq!(member.node_key.verifying_key(), identity);
+        assert_eq!(member.scope.secret_generation(), 1);
+        assert_eq!(
+            member.rotation_progress().await.unwrap().unwrap().stage,
+            RotationStage::Complete
+        );
+        let newcomer = admit(&mut admin, &directory.path().join("newcomer")).await;
+        assert_eq!(newcomer.scope.secret_generation(), 1);
+        assert_eq!(newcomer.admission_stage(), AdmissionStage::Complete);
+        eprintln!(
+            "PAGED_ROTATION_ACCEPTANCE large_bodies={large_bodies} records={} durable_prefix={} reopened=true complete=true generation=1 fresh_admission=true",
+            originals.len(),
+            prefix.records.len()
+        );
+        newcomer.close().await;
+        member.close().await;
+        admin.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn long_history_rotation_resumes_durable_originals_after_disconnect_and_reopen() {
+        rotation_history_case(false, 4095, false).await;
+        rotation_history_case(true, 3, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn current_proposal_pauses_admission_before_paged_history_and_survives_reopen() {
+        rotation_history_case(false, 129, true).await;
     }
 }

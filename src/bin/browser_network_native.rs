@@ -5,6 +5,7 @@ use iroh::{RelayMode, endpoint::presets};
 use iroh_base::TransportAddr;
 use miopunch_native_probe::{
     admission_gate::{ADMISSION_REQUEST_ALPN, PRECODE_REQUEST_ALPN, ProtocolScope},
+    admission_rotation::{ADMISSION_ROTATION_ALPN, ROTATION_DELIVERY_ALPN},
     control_protocol::AuthenticatedControl,
     native_network::NativeNetwork,
     offline_replica::REPLICA_ALPN,
@@ -70,6 +71,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             PRECODE_REQUEST_ALPN.to_vec(),
             BUSINESS.to_vec(),
             REPLICA_ALPN.to_vec(),
+            ADMISSION_ROTATION_ALPN.to_vec(),
+            ROTATION_DELIVERY_ALPN.to_vec(),
         ]);
     if let Some(path) = args.get(3) {
         let cert = rustls::pki_types::CertificateDer::from(std::fs::read(path)?);
@@ -164,6 +167,104 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         println!("{}",json!({"event":"usage","uses":usage,"count":node.status().applied_count}));
                     }
                     #[cfg(feature = "replica-test-hooks")]
+                    "rotation-history" => {
+                        use miopunch_native_probe::management_auth::ManagementExtension;
+                        use p2panda_auth::{
+                            Access, GroupsExtensionArgs,
+                            group::{GroupAction, GroupMember},
+                        };
+                        use p2panda_core::{Hash, Header, SigningKey};
+                        let saved = std::fs::read(std::path::Path::new(path).join("genesis.credential"))?;
+                        let key = SigningKey::from_bytes(&saved[..32].try_into()?);
+                        let body = vec![0; 6 * 1024 * 1024];
+                        let mut ids = Vec::new();
+                        for _ in 0..3 {
+                            let history = node.management_history().await?;
+                            let header = Header::<ManagementExtension>::builder()
+                                .body(&body)
+                                .build(
+                                    &key,
+                                    ManagementExtension {
+                                        version: 1,
+                                        log_id: rand::random(),
+                                        group: GroupsExtensionArgs {
+                                            group_id: node.status().anchor.root,
+                                            action: GroupAction::Promote {
+                                                member: GroupMember::Individual(node.status().node_id),
+                                                access: Access::manage(),
+                                            },
+                                            dependencies: history
+                                                .iter()
+                                                .map(|record| Hash::digest(record.header()))
+                                                .collect(),
+                                        },
+                                    },
+                                )
+                                .encode();
+                            ids.push(
+                                node.ingest_management_record(&header, Some(&body))
+                                    .await?
+                                    .to_string(),
+                            );
+                        }
+                        println!(
+                            "{}",
+                            json!({"event":"rotation-history", "ids":ids,"body_bytes":body.len()*3,
+                            "count":node.status().applied_count})
+                        );
+                    }
+                    "rotation-begin" | "rotation-finish" => {
+                        use miopunch_native_probe::genesis_recovery::GenesisCredential;
+                        use p2panda_core::Hash;
+                        let saved = std::fs::read(std::path::Path::new(path).join("genesis.credential"))?;
+                        let credential = GenesisCredential::from_saved(
+                            saved[..32].try_into()?,
+                            Hash::from_bytes(saved[32..].try_into()?),
+                        );
+                        let mut session = node.begin_management_session();
+                        node.elevate_genesis(&mut session, credential, std::time::Duration::from_secs(60))?;
+                        let progress = if line == "rotation-begin" {
+                            node.begin_admission_rotation(&mut session).await?
+                        } else {
+                            node.finish_admission_rotation(&mut session).await?
+                        };
+                        println!(
+                            "{}",
+                            json!({"event":"rotation-decision", "id":hex::encode(progress.id),
+                            "generation":progress.generation,"stage":format!("{:?}",progress.stage),
+                            "acknowledged":progress.acknowledged.len(),"retained":progress.retained.len()})
+                        );
+                    }
+                    "rotation-progress" => {
+                        let progress = node.rotation_progress().await?;
+                        println!(
+                            "{}",
+                            json!({"event":"rotation-progress", "generation":progress.as_ref().map(|p|p.generation),
+                            "stage":progress.as_ref().map(|p|format!("{:?}",p.stage)),
+                            "acknowledged":progress.as_ref().map(|p|p.acknowledged.len()),
+                            "retained":progress.as_ref().map(|p|p.retained.len())})
+                        );
+                    }
+                    command if command.starts_with("rotation-deliver ") => {
+                        let target =
+                            iroh::EndpointAddr::new(command[17..].parse()?).with_relay_url(relay.parse()?);
+                        let delivered: Result<(), Box<dyn Error>> = async {
+                            let connection = endpoint
+                                .connect_control(target, ADMISSION_ROTATION_ALPN)
+                                .await?;
+                            let result = node.distribute_admission_rotation(&connection).await;
+                            connection.close(0u32.into(), b"rotation fixture contact ended");
+                            result?;
+                            Ok(())
+                        }
+                        .await;
+                        println!(
+                            "{}",
+                            json!({"event":"rotation-delivery", "ok":delivered.is_ok(),
+                            "failure":delivered.err().map(|e|e.to_string())})
+                        );
+                    }
+                    #[cfg(feature = "replica-test-hooks")]
                     "large-history" => {
                         use p2panda_auth::{Access, GroupsExtensionArgs, group::{GroupAction, GroupMember}};
                         use p2panda_core::{Hash, Header, SigningKey};
@@ -250,6 +351,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         };
                         println!("{}", json!({"event":"admission", "stage":format!("{stage:?}"), "paths":paths(&control)}));
                         control.closed().await;
+                        return Ok(());
+                    }
+                    if matches!(alpn.as_slice(), ADMISSION_ROTATION_ALPN | ROTATION_DELIVERY_ALPN) {
+                        let connection = accepting.into_control().await?;
+                        let progress = node.lock().await.receive_admission_rotation(&connection).await?;
+                        println!("{}", json!({"event":"rotation-received", "generation":progress.generation,
+                            "stage":format!("{:?}",progress.stage)}));
+                        connection.revocation_handle().closed().await;
                         return Ok(());
                     }
                     let connection = accepting.await?;

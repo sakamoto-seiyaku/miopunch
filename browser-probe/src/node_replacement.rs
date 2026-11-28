@@ -132,6 +132,7 @@ impl SavedNode {
                 .unwrap_or_else(rand::random),
             records: node.records.clone().into(),
             admission_history: None,
+            rotation_history: None,
             authorization: node.authorization,
             generation: node.generation,
             secret: node.secret,

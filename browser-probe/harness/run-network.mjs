@@ -19,8 +19,8 @@ const selected = process.argv.includes('--suite') ? 'suite' : caseArgument < 0 ?
 const includes = name => selected === 'suite' || selected === name;
 const mid1Cases = ['mid1-repair', 'mid1-repair-backup', 'mid1-repair-drop'];
 const mid1Repair = mid1Cases.includes(selected);
-assert(['first', 'lifecycle', 'persistent-restart', 'multi-page', 'delivery-interruption', 'storage-clear', 'commit-loss', 'no-relay', 'disabled-relay', 'unavailable-relay', 'tls', 'replica', 'precode', 'management', 'new-code', 'browser-admission', 'replica-faults', 'revocation', 'storage-corrupt', 'browser-precode', 'maintenance-concurrency', 'paged-history', 'paged-migration', 'paged-recovery', 'admission-commit-cancel', 'migration-material-commit', ...mid1Cases, 'suite'].includes(selected), 'unknown browser case');
-const controlCases=['paged-recovery','paged-history','replica','precode','management','new-code','browser-admission','replica-faults','revocation','storage-corrupt','browser-precode'];
+assert(['first', 'lifecycle', 'persistent-restart', 'multi-page', 'delivery-interruption', 'storage-clear', 'commit-loss', 'no-relay', 'disabled-relay', 'unavailable-relay', 'tls', 'replica', 'precode', 'management', 'new-code', 'browser-admission', 'replica-faults', 'revocation', 'storage-corrupt', 'browser-precode', 'maintenance-concurrency', 'paged-history', 'paged-migration', 'paged-recovery', 'paged-rotation', 'admission-commit-cancel', 'migration-material-commit', ...mid1Cases, 'suite'].includes(selected), 'unknown browser case');
+const controlCases=['paged-recovery','paged-history','paged-rotation','replica','precode','management','new-code','browser-admission','replica-faults','revocation','storage-corrupt','browser-precode'];
 const requests = [];
 let browser;
 
@@ -137,6 +137,7 @@ try {
   const config = { relays: [relayUrl], disabled: [] };
   if (['admission-commit-cancel', 'migration-material-commit'].includes(selected)) config.maintenance = { contact_timeout_ms: 3000 };
   if (['paged-history', 'paged-migration'].includes(selected)) config.maintenance = { exploration_interval_ms: 60000 };
+  if (selected === 'paged-rotation') config.maintenance = { exploration_interval_ms: 300, contact_timeout_ms: 15000 };
   if (selected === 'maintenance-concurrency') {
     config.rtc_enabled = true;
     config.rtc_ice = { stun_servers: [], local_bind_addresses: [], candidate_addresses: [] };
@@ -313,6 +314,182 @@ try {
     assert.equal(JSON.parse(await page.evaluate(() => window.network.status())).stage, 'Complete');
     assert.equal(await page.evaluate(() => window.network.exchange('after-refresh')), 'after-refresh');
     events.push({ case: 'first-real-check', browser: first, native: ready.id, stage: 'Complete', count: 2, reload: true, controlledBytes: 26 });
+  }
+  if (selected === 'paged-rotation') {
+    const authored = await native.command('rotation-history', 'rotation-history');
+    assert(authored.body_bytes > 16 * 1024 * 1024);
+    const { DatabaseSync } = await import('node:sqlite');
+    const readNativeOriginals = () => {
+      const db = new DatabaseSync(join(temporary, 'admin', 'management.sqlite'), { readOnly: true });
+      try {
+        return authored.ids.map(id => {
+          const record = db.prepare('SELECT header, body, applied_order FROM management_records WHERE id = ?').get(Buffer.from(id, 'hex'));
+          assert(record && record.applied_order > 0, 'the signed source original must be applied');
+          const original = { header: Buffer.from(record.header).toString('hex'), bodyBytes: record.body.byteLength,
+            bodyZeros: record.body.every(byte => byte === 0) };
+          assert.equal(original.bodyBytes, 6 * 1024 * 1024);
+          assert.equal(original.bodyZeros, true);
+          return { id, ...original };
+        });
+      } finally { db.close(); }
+    };
+    const originals = readNativeOriginals();
+    const readBrowserOriginals = async tab => {
+      for (const original of originals) {
+        const retained = await tab.evaluate(id => {
+          const record = JSON.parse(window.network.control_record(id));
+          return { id, header: record.header, bodyBytes: record.body.length / 2, bodyZeros: /^0+$/.test(record.body) };
+        }, original.id);
+        assert.deepEqual(retained, original);
+      }
+    };
+    const started = await native.command('rotation-begin', 'rotation-decision');
+    assert.equal(started.stage, 'Distributing');
+    assert.equal(started.retained, 2);
+    await page.evaluate(() => {
+      const put = IDBObjectStore.prototype.put;
+      window.rotationPrefix = null;
+      const pending = [];
+      IDBObjectStore.prototype.put = function(value, key) {
+        if (this.name === 'node' && key === 'state' && typeof value === 'string') {
+          const checkpoint = JSON.parse(value).rotation_history;
+          if (checkpoint?.records.length && !checkpoint.complete && !window.rotationPrefix) {
+            this.transaction.addEventListener('complete', () => {
+              if (window.rotationPrefix) return;
+              window.rotationPrefix = { records: checkpoint.records.length, binding: checkpoint.binding };
+              // The actual page transaction has committed. Hold its cursor ACK
+              // and replace the page to simulate an ordinary lost connection.
+              WebSocket.prototype.send = function(bytes) { pending.push([this, structuredClone(bytes)]); };
+            }, { once: true });
+          }
+        }
+        return put.call(this, value, key);
+      };
+    });
+    const interrupted = native.command(`rotation-deliver ${first}`, 'rotation-delivery');
+    await page.waitForFunction(() => window.rotationPrefix !== null, null, { timeout: 20000 });
+    const prefix = await page.evaluate(() => window.rotationPrefix);
+    assert(prefix.records > 0 && prefix.records < authored.count);
+    assert.equal((await native.command('rotation-progress', 'rotation-progress')).acknowledged, 1);
+    await page.reload();
+    assert.equal(await bounded(page.evaluate(() => window.ready), 'rotation checkpoint reopen'), first);
+    assert.equal((await interrupted).ok, false);
+    const restored = await page.evaluate(async () => {
+      return new Promise((resolve, reject) => {
+        const open = indexedDB.open('miopunch-browser-network', 1);
+        open.onsuccess = () => {
+          const db = open.result;
+          const tx = db.transaction('node', 'readonly');
+          const request = tx.objectStore('node').get('state');
+          tx.oncomplete = () => { db.close(); resolve(JSON.parse(request.result).rotation_history); };
+          tx.onabort = () => { db.close(); reject(new Error('rotation checkpoint read failed')); };
+        };
+        open.onerror = reject;
+      });
+    });
+    assert.equal(restored.records.length, prefix.records);
+    assert.deepEqual(restored.binding, prefix.binding);
+    const resumedRotation = JSON.parse(await page.evaluate(() => window.network.rotation_progress()));
+    assert.equal(resumedRotation.id, started.id);
+    assert.equal(resumedRotation.stage, 'Distributing');
+    assert.equal(resumedRotation.acknowledged.includes(first), false);
+    assert.equal(JSON.parse(await page.evaluate(() => window.network.admission_material_receipt())).generation, 0);
+    const deliverRotation = async () => {
+      let previous = prefix.records;
+      for (let contact = 0; contact < 6; contact++) {
+        const delivered = await native.command(`rotation-deliver ${first}`, 'rotation-delivery');
+        if (delivered.ok) return;
+        const checkpoint = await page.evaluate(async () => new Promise((resolve, reject) => {
+          const open = indexedDB.open('miopunch-browser-network', 1);
+          open.onsuccess = () => {
+            const db = open.result;
+            const tx = db.transaction('node', 'readonly');
+            const request = tx.objectStore('node').get('state');
+            tx.oncomplete = () => {
+              db.close();
+              const saved = JSON.parse(request.result);
+              resolve({ records: saved.rotation_history?.records.length ?? 0,
+                complete: saved.rotation_history?.complete, staged: saved.rotation?.staged != null });
+            };
+            tx.onabort = () => { db.close(); reject(new Error('rotation progress read failed')); };
+          };
+          open.onerror = reject;
+        }));
+        assert(checkpoint.records > previous || checkpoint.complete && checkpoint.staged,
+          `rotation contact must retain additional history or its material receipt: ${JSON.stringify(checkpoint)}`);
+        previous = checkpoint.records;
+        events.push({ case: 'paged-rotation-contact-resumed', contact, ...checkpoint });
+      }
+      assert.fail('rotation did not finish within bounded explicit contacts');
+    };
+    await deliverRotation();
+    const readyToSwitch = await native.command('rotation-progress', 'rotation-progress');
+    assert.equal(readyToSwitch.acknowledged, 2);
+    assert.equal(JSON.parse(await page.evaluate(() => window.network.admission_material_receipt())).generation, 0);
+    assert.equal((await native.command('rotation-finish', 'rotation-decision')).stage, 'Complete');
+    assert.equal((await native.command(`rotation-deliver ${first}`, 'rotation-delivery')).ok, true);
+    assert.equal(JSON.parse(await page.evaluate(() => window.network.admission_material_receipt())).generation, 1);
+    await readBrowserOriginals(page);
+    const credential = readFileSync(join(temporary, 'admin', 'genesis.credential'));
+    const reverseStarted = Date.now();
+    const reverse = JSON.parse(await page.evaluate(card => window.network.begin_admission_rotation(card, undefined),
+      `miopunch-recovery:1:${credential.toString('base64url')}`));
+    assert.equal(reverse.generation, 2);
+    const reverseDeadline = Date.now() + 90000;
+    let lastNativePrefix = -1;
+    let reconfirmed = false;
+    while (true) {
+      const progress = JSON.parse(await page.evaluate(() => window.network.rotation_progress()));
+      if (progress.stage === 'Complete') break;
+      if (!reconfirmed && progress.waiting.length === 0 && Date.now() - reverseStarted >= 60000) {
+        await page.evaluate(({ id, card }) => window.network.confirm_admission_rotation(id, card, undefined), {
+          id: reverse.id, card: `miopunch-recovery:1:${credential.toString('base64url')}`,
+        });
+        reconfirmed = true;
+      }
+      const db = new DatabaseSync(join(temporary, 'admin', 'management.sqlite'), { readOnly: true });
+      let prefix, decision;
+      try {
+        prefix = db.prepare('SELECT cursor, complete FROM rotation_history_stage WHERE singleton=1').get();
+        decision = db.prepare('SELECT generation, completion IS NOT NULL AS complete FROM admission_rotations ORDER BY generation DESC LIMIT 1').get();
+      } finally { db.close(); }
+      if (prefix?.cursor !== lastNativePrefix) {
+        lastNativePrefix = prefix?.cursor;
+        console.log(`PAGED_ROTATION_NATIVE_PREFIX ${JSON.stringify({ prefix, decision })}`);
+        events.push({ case: 'paged-rotation-native-durable-prefix', prefix, decision });
+      }
+      assert(Date.now() < reverseDeadline,
+        `reverse rotation must complete through its persisted original history: ${JSON.stringify({ prefix, decision })}`);
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    let received;
+    const nativeCompletionDeadline = Date.now() + 40000;
+    do {
+      received = await native.command('rotation-progress', 'rotation-progress');
+      if (received.generation === 2 && received.stage === 'Complete') break;
+      assert(Date.now() < nativeCompletionDeadline, 'native must save the browser completion decision');
+      await new Promise(resolve => setTimeout(resolve, 250));
+    } while (true);
+    assert.equal(received.generation, 2);
+    assert.equal(received.stage, 'Complete');
+    assert.deepEqual(readNativeOriginals(), originals);
+    await page.reload();
+    assert.equal(await bounded(page.evaluate(() => window.ready), 'second rotation final reopen'), first);
+    assert.equal(JSON.parse(await page.evaluate(() => window.network.admission_material_receipt())).generation, 2);
+    await readBrowserOriginals(page);
+    const { code } = await native.command('issue', 'issued');
+    const newcomerContext = await browserContext();
+    const newcomer = await newcomerContext.newPage();
+    await newcomer.goto(url);
+    await bounded(newcomer.evaluate(() => window.ready), 'after-rotation newcomer');
+    await finishAdmission(newcomer, 'request_precode', code, false);
+    assert.equal(JSON.parse(await newcomer.evaluate(() => window.network.admission_material_receipt())).generation, 2);
+    await readBrowserOriginals(newcomer);
+    await newcomerContext.close();
+    events.push({ case: 'paged-rotation-native-wasm-both-directions', nativeGeneration: 1, browserGeneration: 2,
+      bodyBytes: authored.body_bytes, durablePrefix: prefix.records, prefixReopened: true, sameRotationIdAfterReopen: true,
+      noEarlyMaterialAck: true, originalReadBack: true, reopenedOriginalReadBack: true,
+      nativeOriginalReadBack: true, freshAdmission: true, freshAdmissionOriginalReadBack: true });
   }
   if (selected === 'paged-recovery') {
     largeHistory = await native.command('large-history', 'large-history');

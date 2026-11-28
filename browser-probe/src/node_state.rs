@@ -216,7 +216,11 @@ impl SavedNode {
         }
         for node in std::iter::once(self).chain(self.migration.iter().map(|m| m.inactive.as_ref()))
         {
-            let staged = node.admission_history.iter().flat_map(|page| &page.records);
+            let staged = node
+                .admission_history
+                .iter()
+                .chain(node.rotation_history.iter())
+                .flat_map(|page| &page.records);
             for record in node.records.iter().chain(staged) {
                 excess = excess
                     .saturating_sub(crate::management_record::stored_records::json_size(record));

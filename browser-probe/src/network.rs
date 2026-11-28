@@ -105,6 +105,8 @@ struct SavedNode {
     records: AppliedHistory,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     admission_history: Option<crate::admission_history_wire::HistoryCheckpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rotation_history: Option<crate::admission_history_wire::HistoryCheckpoint>,
     authorization: Option<Hash>,
     generation: u64,
     secret: Option<[u8; 32]>,
@@ -200,6 +202,7 @@ impl SavedNode {
             request: rand::random(),
             records: AppliedHistory::default(),
             admission_history: None,
+            rotation_history: None,
             authorization: None,
             generation: 0,
             secret: None,

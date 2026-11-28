@@ -257,6 +257,99 @@ pub(crate) type HistoryFrame = (
     Option<(Signed, Signed)>,
 );
 
+/// A distinct CBOR map keeps an old single-frame reader from mistaking the
+/// page offer for completed history or the following bytes for a secret.
+#[derive(Serialize, Deserialize)]
+struct PagedHistoryFrame {
+    version: u8,
+    proposal: Signed,
+    completion: Option<Signed>,
+    predecessor: Option<(Signed, Signed)>,
+}
+
+pub(crate) struct RotationHistory {
+    pub(crate) proposal: Signed,
+    pub(crate) completion: Option<Signed>,
+    pub(crate) predecessor: Option<(Signed, Signed)>,
+    pub(crate) inline: Option<crate::admission_history_wire::Records>,
+}
+
+impl RotationHistory {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        if let Ok((proposal, completion, history, predecessor)) = decode::<HistoryFrame>(bytes) {
+            if history.len() > MAX_MEMBERS {
+                return Err(WireError::Rejected);
+            }
+            return Ok(Self {
+                proposal,
+                completion,
+                predecessor,
+                inline: Some(history),
+            });
+        }
+        let frame: PagedHistoryFrame = decode(bytes)?;
+        if frame.version != 1 {
+            return Err(WireError::Rejected);
+        }
+        Ok(Self {
+            proposal: frame.proposal,
+            completion: frame.completion,
+            predecessor: frame.predecessor,
+            inline: None,
+        })
+    }
+
+    pub(crate) fn binding(
+        &self,
+        anchor: NetworkAnchor,
+        provider: [u8; 32],
+    ) -> Result<(crate::admission_history_wire::HistoryBinding, Hash), WireError> {
+        let proposal = verify_proposal(anchor, &self.proposal)?;
+        Ok((
+            crate::admission_history_wire::HistoryBinding {
+                anchor,
+                provider,
+                request: proposal.id,
+                generation: proposal.generation,
+            },
+            Hash::digest(encode(&self.proposal)?),
+        ))
+    }
+}
+
+/// Retain the exact original four-tuple for small histories. Longer transfers
+/// use the admission history's verified page/cursor protocol unchanged.
+pub(crate) async fn send_history(
+    exchange: &RotationExchange,
+    rotation: &SavedRotation,
+    predecessor: Option<(Signed, Signed)>,
+    records: &crate::admission_history_wire::Records,
+) -> Result<(), WireError> {
+    if crate::admission_history_wire::fits_single_page(records) {
+        return exchange
+            .write_frame(&encode(&(
+                &rotation.signed,
+                &rotation.completion,
+                records,
+                &predecessor,
+            ))?)
+            .await;
+    }
+    let history = crate::admission_history_wire::History::paged(
+        Hash::from_bytes(rotation.proposal_hash),
+        records,
+    )
+    .map_err(|_| WireError::Rejected)?;
+    let frame = PagedHistoryFrame {
+        version: 1,
+        proposal: rotation.signed.clone(),
+        completion: rotation.completion.clone(),
+        predecessor,
+    };
+    exchange.write_frame(&encode(&frame)?).await?;
+    wire_io(exchange.deadline, history.send(&exchange.control)).await
+}
+
 /// The dialing side names its active generation on a separate stream before
 /// either side attempts SCRAM. Only the listener can select staged material.
 pub(crate) async fn negotiate_generation(

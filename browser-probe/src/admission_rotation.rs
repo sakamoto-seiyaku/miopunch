@@ -1,10 +1,10 @@
 //! IndexedDB adapter for the shared admission-secret rotation protocol.
 use super::*;
 use crate::admission_rotation_wire::{
-    ADMISSION_ROTATION_ALPN, COMMIT_DOMAIN, Completion, HistoryFrame, MAX_MEMBERS, PROPOSAL_DOMAIN,
-    Proposal, ROTATION_DELIVERY_ALPN, RotationExchange, RotationProgress, RotationStage,
+    ADMISSION_ROTATION_ALPN, COMMIT_DOMAIN, Completion, PROPOSAL_DOMAIN,
+    Proposal, ROTATION_DELIVERY_ALPN, RotationExchange, RotationHistory, RotationProgress, RotationStage,
     SavedRotation, Signed, decode, encode, retained_members, rotation_deadline, verify_ack, verify_completion,
-    verify_proposal, wire_io,
+    send_history, verify_proposal, wire_io,
 };
 use crate::node_control_backup::{NativeRotationState, RetainedRotation, RetainedRotationMaterial};
 use crate::recovery_card::RecoveryCard;
@@ -277,6 +277,12 @@ impl SavedNode {
     }
 
     pub(super) fn validate_rotation(&self) -> Result<(), JsValue> {
+        if let Some(checkpoint) = &self.rotation_history {
+            if checkpoint.binding.anchor != self.invitation()?.anchor {
+                return Err(rejected());
+            }
+            checkpoint.prepare().map_err(error)?;
+        }
         if let Some(rotation) = self.current_rotation()? {
             let state = self.rotation.as_ref().unwrap();
             if let Some(staged) = state.staged {
@@ -421,6 +427,7 @@ impl SavedNode {
         }
         state.acknowledgements.clear();
         state.completion = Some(signed);
+        self.rotation_history = None;
         if activated {
             if let Some(recovery) = &mut self.recovery {
                 if !recovery.complete {
@@ -543,17 +550,100 @@ async fn receive_rotation(
         None
     };
 
-    let (signed, completion, history, predecessor): HistoryFrame =
-        decode(&exchange.read_frame().await.map_err(error)?).map_err(error)?;
+    let offer =
+        RotationHistory::decode(&exchange.read_frame().await.map_err(error)?).map_err(error)?;
+    let (binding, expected) = gate
+        .update_saved(|saved| {
+            let anchor = saved.invitation()?.anchor;
+            let proposal = verify_proposal(anchor, &offer.proposal).map_err(error)?;
+            if !proposal.retained.contains(peer.as_bytes())
+                || !proposal.retained.contains(saved.identity().as_bytes())
+            {
+                return Err(rejected());
+            }
+            if let Some(profile) = profile
+                && !saved.is_original_provider(profile, connection.remote_id())
+            {
+                return Err(rejected());
+            }
+            // Only an applicable root proposal between currently proved members
+            // pauses admission. An incomplete, separately saved history prefix has
+            // no authority to create a rotation on its own.
+            if offer.completion.is_none()
+                && proposal.previous_generation == saved.generation
+                && saved.rotation_member_pair(connection.remote_id())
+            {
+                gate.check_rotation_contact(saved, &connection, peer, profile)?;
+                let existing = saved.current_rotation()?;
+                if existing.as_ref().is_some_and(|old| {
+                    old.signed != offer.proposal
+                        && (old.completion.is_none()
+                            || old.proposal.generation >= proposal.generation)
+                }) {
+                    return Err(rejected());
+                }
+                if existing
+                    .as_ref()
+                    .is_none_or(|old| old.signed != offer.proposal)
+                {
+                    let predecessor = existing
+                        .and_then(|old| old.completion.map(|complete| (old.signed, complete)));
+                    saved.rotation = Some(RotationState::new(offer.proposal.clone(), predecessor));
+                }
+            }
+            offer
+                .binding(anchor, *connection.remote_id().as_bytes())
+                .map_err(error)
+        })
+        .await?;
+    let (history, verified) = if let Some(history) = offer.inline {
+        (history, None)
+    } else {
+        let previous = gate.service_snapshot()?.rotation_history;
+        let (authorization, records, verified) = wire_io(
+            deadline,
+            crate::admission_history_wire::receive(
+                &exchange.control,
+                crate::admission_history_wire::PAGED_HISTORY,
+                binding,
+                previous,
+                |checkpoint| {
+                    let gate = gate.clone();
+                    async move {
+                        if checkpoint.authorization != expected {
+                            return Err(std::io::ErrorKind::InvalidData.into());
+                        }
+                        gate.update_saved_owned(move |saved| {
+                            if saved.invitation()?.anchor != binding.anchor {
+                                return Err(rejected());
+                            }
+                            saved.rotation_history = Some(checkpoint);
+                            Ok(())
+                        })
+                        .await
+                        .map_err(|cause| std::io::Error::other(format!("{cause:?}")))
+                    }
+                },
+            ),
+        )
+        .await
+        .map_err(error)?;
+        if authorization != expected {
+            return Err(rejected());
+        }
+        (records, verified)
+    };
+    let signed = offer.proposal;
+    let completion = offer.completion;
+    let predecessor = offer.predecessor;
     let pending = gate.update_saved(|saved| {
         let proposal = verify_proposal(saved.invitation()?.anchor, &signed).map_err(error)?;
         if !proposal.retained.contains(peer.as_bytes())
             || !proposal.retained.contains(saved.identity().as_bytes())
-            || history.len() > MAX_MEMBERS
         {
             return Err(rejected());
         }
-        *saved = saved.merge_records(history)?;
+        *saved = saved.with_verified_management_history(history, verified, binding.anchor)?;
         if profile == Some(1) {
             saved.adopt_rotation_grant()?;
         }
@@ -652,7 +742,6 @@ async fn send_rotation(
             .proposal
             .retained
             .contains(saved.identity().as_bytes())
-        || saved.records.len() > MAX_MEMBERS
         || rotation.completion.is_some() && saved.generation != rotation.proposal.generation
     {
         return Err(rejected());
@@ -696,19 +785,13 @@ async fn send_rotation(
     }
     // Recovery proof awaits the peer, so refresh authorization before history
     // or private material is released.
-    let history = {
+    let (history, predecessor) = {
         let current = gate.installed().await?;
         is_same_rotation(&current, &rotation)?;
         gate.check_rotation_contact(&current, connection, peer, profile)?;
-        let frame: HistoryFrame = (
-            rotation.signed.clone(),
-            rotation.completion.clone(),
-            current.records.to_vec(),
-            current.rotation.unwrap().predecessor,
-        );
-        encode(&frame).map_err(error)?
+        (current.records.to_vec(), current.rotation.unwrap().predecessor)
     };
-    wire.write_frame(&history).await.map_err(error)?;
+    send_history(&wire, &rotation, predecessor, &history).await.map_err(error)?;
     if rotation.completion.is_none() {
         {
             let (current, _write) = gate.write_node().await?;

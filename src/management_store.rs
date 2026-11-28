@@ -78,6 +78,8 @@ pub struct ManagementStore {
     pub(crate) changes: crate::state_observation::StateChanges,
     pub(crate) staged_admission:
         Arc<tokio::sync::Mutex<Option<crate::admission_history_wire::HistoryCheckpoint>>>,
+    pub(crate) staged_rotation:
+        Arc<tokio::sync::Mutex<Option<crate::admission_history_wire::HistoryCheckpoint>>>,
     #[cfg(feature = "replica-test-hooks")]
     checkpoint_observer: Option<fn(RecordCheckpoint)>,
 }
@@ -358,10 +360,12 @@ impl ManagementStore {
             publication: Arc::default(),
             changes: Default::default(),
             staged_admission: Arc::default(),
+            staged_rotation: Arc::default(),
             #[cfg(feature = "replica-test-hooks")]
             checkpoint_observer: None,
         };
         store.restore_admission_history().await?;
+        store.rotation_history_stage().restore().await?;
         Ok(store)
     }
 
@@ -1320,6 +1324,7 @@ impl ManagementStore {
     pub async fn close(mut self) {
         let _ = self.finish_pending_commit().await;
         let _staging = self.staged_admission.lock().await;
+        let _rotation_staging = self.staged_rotation.lock().await;
         crate::sqlite_shutdown::close(&self.pool).await;
     }
 }
