@@ -730,6 +730,20 @@ impl ManagementStore {
         rows.iter().map(decode_admission_request).collect()
     }
 
+    pub(crate) async fn pending_admissions(&self) -> Result<Vec<AdmissionRequest>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT d.applicant, d.request_id FROM admission_deliveries d
+             WHERE d.authorization IS NULL AND NOT EXISTS (
+                 SELECT 1 FROM admission_rejections r
+                 WHERE r.applicant = d.applicant AND r.request_id = d.request_id
+             )
+             ORDER BY d.rowid",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(decode_admission_request).collect()
+    }
+
     pub(crate) async fn admission_rejected(
         &self,
         request: &AdmissionRequest,

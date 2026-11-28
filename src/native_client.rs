@@ -751,7 +751,7 @@ impl NativeClientRuntime {
     async fn runtime_snapshot(&self) -> Result<ClientStateSnapshot, ClientError> {
         let mut node = self.node.lock().await;
         node.recover_admission_state().await?;
-        let pending_admissions = Self::pending_admissions(&node).await?;
+        let pending_admissions = node.store.pending_admissions().await?;
         let admission_history = node.store.admission_history().await?;
         let admission_display_names = node.device_names.display_names(
             pending_admissions
@@ -984,7 +984,7 @@ impl NativeClient {
         let client_runtime = self.runtime();
         let mut node = client_runtime.node.lock().await;
         node.recover_admission_state().await?;
-        NativeClientRuntime::pending_admissions(&node).await
+        Ok(node.store.pending_admissions().await?)
     }
 
     /// Pending requests paired with the latest authenticated display name.
@@ -994,7 +994,9 @@ impl NativeClient {
         let client_runtime = self.runtime();
         let mut node = client_runtime.node.lock().await;
         node.recover_admission_state().await?;
-        Ok(NativeClientRuntime::pending_admissions(&node)
+        Ok(node
+            .store
+            .pending_admissions()
             .await?
             .into_iter()
             .map(|request| {
@@ -1004,26 +1006,6 @@ impl NativeClient {
             .collect())
     }
 
-}
-
-impl NativeClientRuntime {
-    async fn pending_admissions(
-        node: &NativeNetwork,
-    ) -> Result<Vec<AdmissionRequest>, ClientError> {
-        let mut pending = Vec::new();
-        for request in node.manual_requests().await? {
-            if !node.store.admission_rejected(&request).await?
-                && node.store.approved_admission(&request).await?.is_none()
-            {
-                pending.push(request);
-            }
-        }
-        Ok(pending)
-    }
-
-}
-
-impl NativeClient {
     /// The latest locally handled attempts, including historical delivery
     /// outcomes whose original membership authorization no longer applies.
     pub async fn admission_history(&self) -> Result<Vec<AdmissionHistoryEntry>, ClientError> {
@@ -1808,6 +1790,31 @@ mod tests {
         assert!(provider.approve(&attempts[0]).await.is_err());
         assert_eq!(provider.approve(&attempts[1]).await.unwrap(), AdmissionStage::Approved);
         assert_eq!(provider.requests().await.unwrap(), attempts[2..]);
+        // Rejection is scoped to the applicant as well as the request id.
+        let other = AdmissionRequest {
+            applicant: p2panda_core::SigningKey::generate().verifying_key(),
+            request_id: attempts[0].request_id,
+        };
+        {
+            let runtime = provider.runtime();
+            let node = runtime.node.lock().await;
+            node.store.record_admission_request(&other).await.unwrap();
+        }
+        provider.close().await.unwrap();
+        let provider = NativeClient::open(&path, Ipv4Addr::LOCALHOST).await.unwrap();
+        let expected: Vec<_> = attempts.into_iter().skip(2).chain([other]).collect();
+        assert_eq!(
+            provider.state_snapshot().await.unwrap().pending_admissions,
+            expected
+        );
+        let named: Vec<_> = provider
+            .requests_with_display_names()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(request, _)| request)
+            .collect();
+        assert_eq!(named, expected);
         provider.close().await.unwrap();
     }
 
