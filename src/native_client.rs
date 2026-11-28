@@ -468,7 +468,10 @@ impl NativeClientRuntime {
                             }
                             {
                                 let node = node.lock().await;
-                                if services.lock().await.refresh_access(&node, &files).await.is_err() {
+                                let mut services = services.lock().await;
+                                if services.access_refresh_due(&node)
+                                    && services.refresh_access(&node, &files).await.is_err()
+                                {
                                     files.enforce_access();
                                 }
                             }

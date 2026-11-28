@@ -9,6 +9,7 @@ use miopunch_native_probe::{
     native_client::NativeClient,
     native_network::NativeNetwork,
     recovery_card::RecoveryCard,
+    resources::{Resource, ResourceConfig, ResourceUse},
     service_policy::{POLICY_ALPN, now},
     service_protocol::{ManagementRecords, ServiceBundle},
 };
@@ -92,9 +93,14 @@ fn correction(
         )
         .encode())
 }
-async fn joined(issuer: &NativeClient, path: &Path) -> Result<NativeClient> {
+async fn joined(
+    issuer: &NativeClient,
+    path: &Path,
+    resources: ResourceConfig,
+) -> Result<NativeClient> {
     let invitation = issuer.issue_precode(now() + 3600, Some(1)).await?;
-    let node = NativeClient::join(path, &invitation, Ipv4Addr::LOCALHOST).await?;
+    let node =
+        NativeClient::join_with_resources(path, &invitation, Ipv4Addr::LOCALHOST, resources).await?;
     ensure(
         node.request_admission(&invitation).await?
             == miopunch_native_probe::manual_admission::AdmissionStage::Complete,
@@ -210,17 +216,34 @@ async fn native_case(hosts: &mut Hosts, directory: &Path, obsolete_policy: bool)
     let carrier_path = directory.join("carrier");
     let provider_path = directory.join("provider");
     let received = directory.join("received");
-    hosts.receiver = Some(NativeClient::create(&receiver_path, Ipv4Addr::LOCALHOST).await?);
+    let mut relay_config = iroh_relay::server::ServerConfig::default();
+    relay_config.relay = Some(iroh_relay::server::RelayConfig::new((
+        Ipv4Addr::LOCALHOST,
+        0,
+    )));
+    let relay = iroh_relay::server::Server::spawn(relay_config).await?;
+    let resources = ResourceConfig {
+        replacement: Some(vec![Resource {
+            url: relay.http_url().unwrap().to_string(),
+            uses: [ResourceUse::DataRelay].into(),
+            limitation: "local service-policy test relay".into(),
+        }]),
+        ..Default::default()
+    };
+    hosts.receiver = Some(
+        NativeClient::create_with_resources(&receiver_path, Ipv4Addr::LOCALHOST, resources.clone())
+            .await?,
+    );
     let receiver = hosts.receiver.as_ref().unwrap();
     let card = RecoveryCard::import(&receiver.export_recovery_card(None).await?, None)?;
     receiver.acknowledge_recovery_saved().await?;
     receiver.enable_files(&received).await?;
     let receiver_id = receiver.status().await.node.node_id;
-    hosts.carrier = Some(joined(receiver, &carrier_path).await?);
+    hosts.carrier = Some(joined(receiver, &carrier_path, resources.clone()).await?);
     hosts.carrier.take().unwrap().close().await?;
     let common = records(&carrier_path, card.anchor()).await?;
     let demotion = correction(&card, &common, receiver_id)?;
-    hosts.provider = Some(joined(receiver, &provider_path).await?);
+    hosts.provider = Some(joined(receiver, &provider_path, resources).await?);
     let provider = hosts.provider.as_ref().unwrap();
     provider
         .enable_files(directory.join("provider-received"))
@@ -366,14 +389,14 @@ async fn metadata_case(hosts: &mut Hosts, directory: &Path) -> Result<Value> {
     receiver.export_recovery_card(None).await?;
     receiver.acknowledge_recovery_saved().await?;
     receiver.enable_files(&received).await?;
-    hosts.carrier = Some(joined(receiver, &peer_path).await?);
+    hosts.carrier = Some(joined(receiver, &peer_path, Default::default()).await?);
     hosts
         .carrier
         .as_ref()
         .unwrap()
         .enable_files(&peer_received)
         .await?;
-    hosts.provider = Some(joined(receiver, &requester_path).await?);
+    hosts.provider = Some(joined(receiver, &requester_path, Default::default()).await?);
     hosts.provider.take().unwrap().close().await?;
     hosts.carrier_network = Some(NativeNetwork::open(&requester_path).await?);
     let network = hosts.carrier_network.as_ref().unwrap();

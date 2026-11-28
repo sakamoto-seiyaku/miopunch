@@ -17,12 +17,19 @@ use tokio::sync::Mutex;
 pub(crate) struct NativeServices {
     path: PathBuf,
     records: Vec<Vec<u8>>,
+    published_access: Option<PublishedAccess>,
     pub guest: Option<GuestInvitation>,
     clipboard: Option<std::sync::Weak<crate::native_clipboard::NativeClipboard>>,
     forwarding: Option<std::sync::Weak<crate::native_forwarding::NativeForwarding>>,
     web: Option<std::sync::Weak<crate::native_web::NativeWeb>>,
     terminal: Option<std::sync::Weak<crate::native_terminal::NativeTerminal>>,
 }
+
+struct PublishedAccess {
+    management_records: usize,
+    valid_at: std::ops::Range<u64>,
+}
+
 impl NativeServices {
     pub(crate) fn attach_runtimes(
         &mut self,
@@ -41,7 +48,7 @@ impl NativeServices {
     }
 
     pub(crate) async fn refresh_access(
-        &self,
+        &mut self,
         node: &NativeNetwork,
         files: &Arc<NativeFiles>,
     ) -> Result<(), ClientError> {
@@ -49,7 +56,30 @@ impl NativeServices {
         Ok(())
     }
 
-    pub(crate) fn publish_access(&self, files: &Arc<NativeFiles>, access: ServiceAccess) {
+    pub(crate) fn access_refresh_due(&self, node: &NativeNetwork) -> bool {
+        let now = crate::service_policy::now();
+        self.published_access.as_ref().is_none_or(|published| {
+            published.management_records != node.store.authorization().headers().len()
+                || !published.valid_at.contains(&now)
+        })
+    }
+
+    fn publish_access(&mut self, files: &Arc<NativeFiles>, access: ServiceAccess) {
+        // Each service ledger write publishes here. Between writes only a new
+        // committed management record or the wall clock can change access.
+        let now = crate::service_policy::now();
+        let next_expiry = access
+            .ledger
+            .guests()
+            .into_iter()
+            .filter(|grant| !grant.ended && grant.guest.is_some() && grant.expires > now)
+            .map(|grant| grant.expires)
+            .min()
+            .unwrap_or(u64::MAX);
+        let published = PublishedAccess {
+            management_records: access.auth.headers().len(),
+            valid_at: now..next_expiry,
+        };
         if let Some(terminal) = self.terminal.as_ref().and_then(std::sync::Weak::upgrade) {
             terminal.enforce_access(&access);
         }
@@ -63,6 +93,7 @@ impl NativeServices {
             clipboard.enforce_access(&access);
         }
         files.update_access(access);
+        self.published_access = Some(published);
     }
     pub async fn declare_clipboard(
         &mut self,
@@ -113,6 +144,7 @@ impl NativeServices {
         let state = Self {
             path,
             records,
+            published_access: None,
             guest,
             clipboard: None,
             forwarding: None,

@@ -78,7 +78,7 @@ pub(crate) fn operation_state(node: &NativeNetwork) -> Result<Value, ClientError
 }
 async fn install(
     node: &mut NativeNetwork,
-    services: &NativeServices,
+    services: &mut NativeServices,
     files: &Arc<NativeFiles>,
     approval: &DeviceApproval,
 ) -> Result<(), ClientError> {
@@ -140,7 +140,7 @@ impl NativeClient {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
         let mut node = client_runtime.node.lock().await;
-        let services = client_runtime.services.lock().await;
+        let mut services = client_runtime.services.lock().await;
         let access = services.access(&node).await?;
         let mut journal = load(&node)?;
         let entry = journal.get(id)?;
@@ -162,7 +162,7 @@ impl NativeClient {
         // resumes the same record rather than authoring a second decision.
         journal.approve(approval.clone(), receipt_history(&node, &approval).await?)?;
         save(&node, &journal)?;
-        install(&mut node, &services, &client_runtime.files, &approval).await?;
+        install(&mut node, &mut services, &client_runtime.files, &approval).await?;
         Ok(journal
             .get(id)?
             .view(node.node_key.verifying_key(), node.store.authorization()))
@@ -174,7 +174,7 @@ impl NativeClient {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
         let mut node = client_runtime.node.lock().await;
-        let services = client_runtime.services.lock().await;
+        let mut services = client_runtime.services.lock().await;
         let access = services.access(&node).await?;
         let mut journal = load(&node)?;
         let entry = journal.get(id)?;
@@ -191,7 +191,7 @@ impl NativeClient {
         };
         journal.approve(approval.clone(), receipt_history(&node, &approval).await?)?;
         save(&node, &journal)?;
-        install(&mut node, &services, &client_runtime.files, &approval).await?;
+        install(&mut node, &mut services, &client_runtime.files, &approval).await?;
         Ok(journal
             .get(id)?
             .view(node.node_key.verifying_key(), node.store.authorization()))
@@ -238,7 +238,7 @@ impl NativeClient {
                 approval.verify(&operation, node.anchor)?;
                 journal.approve(approval.clone(), receipt_history(&node, &approval).await?)?;
                 save(&node, &journal)?;
-                install(&mut node, &services, &client_runtime.files, &approval).await?;
+                install(&mut node, &mut services, &client_runtime.files, &approval).await?;
             }
             stream.finish()?;
             Ok::<_, ClientError>(
@@ -289,7 +289,7 @@ impl NativeClient {
                 services
                     .merge(&mut node, &client_runtime.files, reply.history)
                     .await?;
-                install(&mut node, &services, &client_runtime.files, &approval).await?;
+                install(&mut node, &mut services, &client_runtime.files, &approval).await?;
             } else if !reply.history.management.is_empty() || !reply.history.services.is_empty() {
                 return Err("pending result must not disclose history".into());
             }
@@ -380,7 +380,7 @@ pub(crate) async fn serve_device(
                     }
                     let approval = journal.get(operation.id)?.approval.clone();
                     if let Some(approval) = &approval {
-                        install(&mut node, &services, &files, approval).await?;
+                        install(&mut node, &mut services, &files, approval).await?;
                     }
                     (DeviceReply { approval }, services.snapshot(&node).await?)
                 }
@@ -570,7 +570,7 @@ pub(crate) async fn serve_departure(
             )? {
                 node.store.apply_batch(&records).await?;
                 node.refresh_authorization();
-                let services = services.lock().await;
+                let mut services = services.lock().await;
                 services.refresh_access(&node, files).await?;
                 if !delivery.approval.effect_current(node.store.authorization()) {
                     return Err("departure decision did not apply".into());
@@ -683,7 +683,7 @@ pub(crate) async fn receive_removal_notice(
         let records = notice.verify(auth, grant, local, holder)?;
         node.store.apply_batch(&records).await?;
         node.refresh_authorization();
-        let services = services.lock().await;
+        let mut services = services.lock().await;
         services.refresh_access(&node, &files).await?;
         Ok(true)
     }).await?
