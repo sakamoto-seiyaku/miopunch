@@ -2160,6 +2160,8 @@ async fn lost_channel_ack_and_interrupted_half_close_preserve_exact_tail() {
         "target independently received bytes whose channel ACK will be lost"
     );
     wait_until(|| cut.pair.provider.test_pause_channel_progress(true) > suppressed).await;
+    assert_eq!(cut.pair.consumer.forwarding_status()["channel_buffers"]["send_bytes"], prefix.len(),
+        "sender retains the independently delivered prefix until acceptance is acknowledged");
     let tail: Vec<u8> = (0..128 * 1024).map(|i| (i % 239) as u8).collect();
     let response = vec![29; 128 * 1024];
     cut.interrupt_with_inflight(Some((&tail, &response, true)))
@@ -3913,6 +3915,264 @@ async fn receive_node_quota_is_shared_and_released_by_application_delivery() {
     drop(sender2);
     drop(receiver2);
     cut.close().await;
+}
+
+#[tokio::test]
+#[cfg(feature = "nat-lab-test-hooks")]
+async fn full_receive_quota_does_not_block_the_reading_reverse_direction() {
+    let policy = miopunch_native_probe::forwarding::ChannelPolicy {
+        channel_bytes: 64 * 1024,
+        node_bytes_per_direction: 96 * 1024,
+        ..Default::default()
+    };
+    let mut cut = NativeStreamCut::new_policy(false, policy).await;
+    let address: SocketAddr = serde_json::from_value(
+        cut.pair.consumer.forwarding_status()["listeners"][0]["listen"].clone(),
+    ).unwrap();
+    let mut sender2 = TcpStream::connect(address).await.unwrap();
+    let (mut receiver2, _) = timeout(IO, cut.target.accept()).await.unwrap().unwrap();
+    sequence_reply(&mut sender2, &mut receiver2, 1).await;
+    let mut active_sender = TcpStream::connect(address).await.unwrap();
+    let (mut active_receiver, _) = timeout(IO, cut.target.accept()).await.unwrap().unwrap();
+    sequence_reply(&mut active_sender, &mut active_receiver, 1).await;
+    cut.pair.consumer.test_limit_channel_delivery(8);
+    cut.receiver.write_all(&vec![1; 64 * 1024]).await.unwrap();
+    receiver2.write_all(&vec![2; 32 * 1024]).await.unwrap();
+    wait_until(|| cut.pair.consumer.forwarding_status()["channel_buffers"]["receive_bytes"] == 98304).await;
+    active_receiver.write_all(b"blocked download").await.unwrap();
+    // Let this DATA reach the quota wait before its later reverse ACKs.
+    sleep(Duration::from_millis(100)).await;
+    let outgoing: Vec<_> = (0..192 * 1024).map(|n| (n % 251) as u8).collect();
+    let mut observed = vec![0; outgoing.len()];
+    let reverse = timeout(Duration::from_secs(3), async {
+        tokio::try_join!(
+            active_sender.write_all(&outgoing),
+            active_receiver.read_exact(&mut observed)
+        ).unwrap();
+    }).await;
+    if reverse.is_err() {
+        eprintln!("reverse quota diagnostic consumer={} provider={} received_prefix={}",
+            cut.pair.consumer.forwarding_status(), cut.pair.provider.forwarding_status(),
+            observed.iter().rposition(|byte| *byte != 0).map_or(0, |index| index + 1));
+    }
+    reverse.expect("reverse DATA stalled behind the full receive quota despite a reading application");
+    assert_eq!(observed, outgoing);
+    assert_eq!(cut.pair.consumer.forwarding_status()["channel_buffers"]["receive_bytes"], 98304);
+    cut.pair.consumer.test_limit_channel_delivery(0);
+    let mut first = vec![0; 64 * 1024];
+    let mut second = vec![0; 32 * 1024];
+    let mut tail = [0; 16];
+    timeout(IO, async {
+        tokio::try_join!(cut.sender.read_exact(&mut first), sender2.read_exact(&mut second), active_sender.read_exact(&mut tail)).unwrap();
+    }).await.unwrap();
+    assert_eq!(first, vec![1; 64 * 1024]);
+    assert_eq!(second, vec![2; 32 * 1024]);
+    assert_eq!(&tail, b"blocked download");
+    sequence_reply(&mut active_sender, &mut active_receiver, 15).await;
+    eprintln!("architecture #15: consumer receive quota held at 98304 while provider continuously read 196608 reverse bytes; retained download drained exactly once");
+    drop((sender2, receiver2, active_sender, active_receiver));
+    cut.close().await;
+}
+
+#[cfg(feature = "nat-lab-test-hooks")]
+async fn channel_wire_read(recv: &mut iroh::endpoint::RecvStream) -> Vec<u8> {
+    let mut length = [0; 4];
+    timeout(IO, recv.read_exact(&mut length)).await.unwrap().unwrap();
+    let mut record = vec![0; u32::from_be_bytes(length) as usize];
+    timeout(IO, recv.read_exact(&mut record)).await.unwrap().unwrap();
+    record
+}
+
+#[cfg(feature = "nat-lab-test-hooks")]
+async fn channel_wire_write(send: &mut iroh::endpoint::SendStream, record: &[u8]) {
+    send.write_all(&(record.len() as u32).to_be_bytes()).await.unwrap();
+    send.write_all(record).await.unwrap();
+}
+
+#[cfg(feature = "nat-lab-test-hooks")]
+async fn credit_only_peer(cut: &NativeStreamCut) -> (iroh::endpoint::MemberStream, TcpStream, String) {
+    use miopunch_native_probe::forwarding::{ChannelOrigin, ChannelReady, ChannelRequest, Open};
+    let connection = cut.pair.consumer.test_member_connection(cut.pair.target.id).await.unwrap();
+    let mut stream = connection.open_bi().await.unwrap();
+    let (send, recv) = stream.streams();
+    let mut origin = [0; 32];
+    connection.export_keying_material(&mut origin, b"miopunch-forward-open", &[]).unwrap();
+    let id = hex::encode(rand::random::<[u8; 16]>());
+    let request = Open {
+        target: cut.target.local_addr().unwrap(),
+        channel: Some(ChannelRequest {
+            origin: ChannelOrigin { connection: origin, stream: send.id().into() },
+            id: id.clone(), resume: false, generation: 0,
+        }),
+    };
+    send.write_all(&[4]).await.unwrap();
+    channel_wire_write(send, &serde_json::to_vec(&request).unwrap()).await;
+    let ready: ChannelReady = serde_json::from_slice(&channel_wire_read(recv).await).unwrap();
+    assert!(matches!(ready, ChannelReady::Connected { attached: true }));
+    let (target, _) = timeout(IO, cut.target.accept()).await.unwrap().unwrap();
+    let handshake = channel_wire_read(recv).await;
+    assert_eq!(handshake, [vec![1], vec![0; 25]].concat());
+    channel_wire_write(send, &handshake).await;
+    (stream, target, id)
+}
+
+#[cfg(feature = "nat-lab-test-hooks")]
+async fn demand_credit(stream: &mut iroh::endpoint::MemberStream, end: u64) -> u64 {
+    let (send, recv) = stream.streams();
+    channel_wire_write(send, &[vec![3], end.to_be_bytes().to_vec()].concat()).await;
+    let progress = channel_wire_read(recv).await;
+    assert_eq!(progress.len(), 26);
+    assert_eq!(progress[0], 1);
+    u64::from_be_bytes(progress[9..17].try_into().unwrap())
+        + u64::from_be_bytes(progress[18..26].try_into().unwrap())
+}
+
+#[tokio::test]
+#[cfg(feature = "nat-lab-test-hooks")]
+async fn closing_a_channel_releases_promised_unreceived_credit_to_a_waiting_channel() {
+    let policy = miopunch_native_probe::forwarding::ChannelPolicy {
+        channel_bytes: 64 * 1024, node_bytes_per_direction: 96 * 1024,
+        ..Default::default()
+    };
+    let mut cut = NativeStreamCut::new_policy(false, policy).await;
+    wait_until(|| cut.pair.provider.forwarding_status()["channel_buffers"]["receive_reserved_bytes"] == 0).await;
+    let (mut first, first_target, first_id) = credit_only_peer(&cut).await;
+    let (mut second, mut second_target, second_id) = credit_only_peer(&cut).await;
+    assert_eq!(demand_credit(&mut first, 65536).await, 65536);
+    assert_eq!(demand_credit(&mut second, 65536).await, 32768);
+    let buffers = cut.pair.provider.forwarding_status()["channel_buffers"].clone();
+    assert_eq!(buffers["receive_bytes"], 0);
+    assert_eq!(buffers["receive_reserved_bytes"], 98304);
+    let cancel = |channel: &str| {
+        cut.pair.provider.forwarding_status()["flows"].as_array().unwrap().iter()
+            .find(|flow| flow["channel"] == channel).unwrap()["id"].as_str().unwrap().to_owned()
+    };
+    cut.pair.provider.cancel_forwarding_flow(&cancel(&first_id)).await.unwrap();
+    let progress = channel_wire_read(second.streams().1).await;
+    assert_eq!(u64::from_be_bytes(progress[18..26].try_into().unwrap()), 65536);
+    assert_eq!(cut.pair.provider.forwarding_status()["channel_buffers"]["receive_reserved_bytes"], 65536);
+    // The full ordinary window remains in flight without an ACK per record.
+    second_target.write_all(&vec![61; 65536]).await.unwrap();
+    let mut progress = [vec![1], vec![0; 25]].concat();
+    progress[18..26].copy_from_slice(&65536u64.to_be_bytes());
+    channel_wire_write(second.streams().0, &progress).await;
+    let mut burst = Vec::new();
+    let mut records = 0;
+    while burst.len() < 65536 {
+        let record = channel_wire_read(second.streams().1).await;
+        match record[0] {
+            3 => assert_eq!(record.len(), 9),
+            0 => {
+                assert_eq!(u64::from_be_bytes(record[1..9].try_into().unwrap()), burst.len() as u64);
+                burst.extend_from_slice(&record[9..]);
+                records += 1;
+            }
+            _ => panic!("unexpected channel record {}", record[0]),
+        }
+    }
+    assert_eq!(burst, vec![61; 65536]);
+    assert!(records >= 2, "full window arrived before any DATA ACK");
+    progress[1..9].copy_from_slice(&65536u64.to_be_bytes());
+    progress[9..17].copy_from_slice(&65536u64.to_be_bytes());
+    progress[18..26].copy_from_slice(&0u64.to_be_bytes());
+    channel_wire_write(second.streams().0, &progress).await;
+    let data = vec![47; 48 * 1024];
+    channel_wire_write(second.streams().0, &[vec![0], 0u64.to_be_bytes().to_vec(), data.clone()].concat()).await;
+    let mut received = vec![0; data.len()];
+    timeout(IO, second_target.read_exact(&mut received)).await.unwrap().unwrap();
+    assert_eq!(received, data);
+    cut.pair.provider.cancel_forwarding_flow(&cancel(&second_id)).await.unwrap();
+    wait_until(|| cut.pair.provider.forwarding_status()["channel_buffers"]["receive_reserved_bytes"] == 0).await;
+    sequence_reply(&mut cut.sender, &mut cut.receiver, 1515).await;
+    eprintln!("architecture #15: 98304 promised bytes with zero received, closing first released credit to second, exact TCP delivery and original channel still usable");
+    drop((first, second, first_target, second_target));
+    cut.close().await;
+}
+
+#[tokio::test]
+#[cfg(feature = "nat-lab-test-hooks")]
+#[ignore = "requires MIOPUNCH_LEGACY_CHANNEL_CLI pointing to a pre-credit native client"]
+async fn legacy_native_business_channel_interoperates_in_both_roles() {
+    use tokio::{io::{AsyncBufReadExt, BufReader}, process::Command};
+    async fn request(
+        input: &mut tokio::process::ChildStdin,
+        output: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        mut command: serde_json::Value,
+    ) -> serde_json::Value {
+        command["id"] = 15.into();
+        input.write_all(format!("{command}\n").as_bytes()).await.unwrap();
+        let value: serde_json::Value = timeout(Duration::from_secs(20), async {
+            loop {
+                let value: serde_json::Value = serde_json::from_str(
+                    &output.next_line().await.unwrap().unwrap()).unwrap();
+                // The actual CLI also publishes asynchronous transport events.
+                if value.get("id").is_some() { break value; }
+            }
+        }).await.unwrap();
+        assert_eq!(value["id"], 15);
+        assert_eq!(value["ok"], true, "{value}");
+        value["result"].clone()
+    }
+    let legacy = std::env::var_os("MIOPUNCH_LEGACY_CHANNEL_CLI").expect("pre-credit native executable");
+    for old_provider in [false, true] {
+        let NativeStreamCut { pair: Pair { root, provider, consumer, .. }, broker, target, proxy, .. } = NativeStreamCut::new().await;
+        let (current, directory) = if old_provider {
+            provider.close().await.unwrap();
+            (consumer, root.path().join("provider"))
+        } else {
+            consumer.close().await.unwrap();
+            (provider, root.path().join("consumer"))
+        };
+        let log = std::fs::File::create(root.path().join("legacy.log")).unwrap();
+        let mut child = Command::new(&legacy).arg("open").arg(directory)
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+            .stderr(log).kill_on_drop(true).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        let ready: serde_json::Value = serde_json::from_str(
+            &timeout(Duration::from_secs(20), output.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
+        assert_eq!(ready["event"], "ready");
+        let destination = target.local_addr().unwrap();
+        let listener = if old_provider {
+            request(&mut input, &mut output, serde_json::json!({"op":"forward_enable","protocol":"tcp","targets":[destination]})).await;
+            current.start_forwarding(serde_json::from_value(ready["address"].clone()).unwrap(),
+                Protocol::Tcp, destination, (Ipv4Addr::LOCALHOST, 0).into()).await.unwrap()
+        } else {
+            request(&mut input, &mut output, serde_json::json!({"op":"forward_start","address":current.address(),
+                "protocol":"tcp","target":destination,"bind":"127.0.0.1:0"})).await
+        };
+        let address: SocketAddr = serde_json::from_value(listener["listen"].clone()).unwrap();
+        let mut sender = TcpStream::connect(address).await.unwrap();
+        let (mut receiver, _) = timeout(Duration::from_secs(20), target.accept()).await.unwrap().unwrap();
+        let outgoing: Vec<_> = (0..512 * 1024).map(|n| (n % 251) as u8).collect();
+        let incoming: Vec<_> = (0..512 * 1024).map(|n| (n % 239) as u8).collect();
+        let mut a = vec![0; outgoing.len()];
+        let mut b = vec![0; incoming.len()];
+        {
+            let (mut sr, mut sw) = sender.split();
+            let (mut rr, mut rw) = receiver.split();
+            timeout(Duration::from_secs(20), async {
+                tokio::try_join!(sw.write_all(&outgoing), rw.write_all(&incoming), rr.read_exact(&mut a), sr.read_exact(&mut b)).unwrap();
+            }).await.unwrap();
+        }
+        assert_eq!(a, outgoing);
+        assert_eq!(b, incoming);
+        sender.shutdown().await.unwrap();
+        let mut tail = Vec::new();
+        timeout(IO, receiver.read_to_end(&mut tail)).await.unwrap().unwrap();
+        assert!(tail.is_empty());
+        receiver.write_all(b"legacy final response").await.unwrap();
+        receiver.shutdown().await.unwrap();
+        timeout(IO, sender.read_to_end(&mut tail)).await.unwrap().unwrap();
+        assert_eq!(tail, b"legacy final response");
+        assert!(timeout(Duration::from_millis(100), target.accept()).await.is_err());
+        request(&mut input, &mut output, serde_json::json!({"op":"stop"})).await;
+        assert!(timeout(IO, child.wait()).await.unwrap().unwrap().success());
+        current.close().await.unwrap();
+        broker.close().await;
+        proxy.cancel();
+        eprintln!("architecture #15: pre-credit native process old_provider={old_provider}, exact 512KiB each direction, half-close and final response, one target accept");
+    }
 }
 
 #[tokio::test]

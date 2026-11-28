@@ -29,8 +29,10 @@ pub(crate) trait ChannelTransport {
 struct Usage {
     send: usize,
     receive: usize,
+    receive_reserved: usize,
     peak_send: usize,
     peak_receive: usize,
+    peak_receive_reserved: usize,
 }
 pub(crate) struct ChannelBudget {
     pub policy: crate::forwarding::ChannelPolicy,
@@ -53,6 +55,8 @@ impl ChannelBudget {
     pub(crate) fn status(&self) -> serde_json::Value {
         let usage = self.usage.lock().unwrap();
         serde_json::json!({"send_bytes":usage.send,"receive_bytes":usage.receive,
+            "receive_reserved_bytes":usage.receive_reserved,
+            "peak_receive_reserved_bytes":usage.peak_receive_reserved,
             "peak_send_bytes":usage.peak_send,"peak_receive_bytes":usage.peak_receive,"policy":self.policy})
     }
 }
@@ -75,6 +79,9 @@ pub(crate) struct TestHooks {
 const DATA: u8 = 0;
 const PROGRESS: u8 = 1;
 const FIN: u8 = 2;
+// Negotiated by a zero window in both initial PROGRESS records. Legacy peers
+// always advertise their nonzero channel limit in that exchange.
+const DEMAND: u8 = 3;
 
 impl ChannelRequest {
     pub(crate) fn new(origin: crate::forwarding::ChannelOrigin) -> Self {
@@ -158,6 +165,12 @@ struct State {
     local_fin: bool,
     fin_acknowledged: bool,
     received: VecDeque<u8>,
+    // Absolute receive frontier already promised on the current carrier.
+    receive_limit: u64,
+    receive_demand: u64,
+    // Accepted, undelivered bytes plus promises for bytes not yet received.
+    receive_reserved: usize,
+    credit_mode: bool,
     progress: Progress,
     delivered_fin: bool,
     recovery_deadline: Option<n0_future::time::Instant>,
@@ -234,9 +247,17 @@ impl Drop for BusinessChannel {
         let mut usage = self.budget.usage.lock().unwrap();
         usage.send -= state.pending.len();
         usage.receive -= state.received.len();
+        usage.receive_reserved -= state.receive_reserved;
         drop(usage);
         self.budget.notify();
     }
+}
+
+// A retired or cancelled carrier cannot deliver bytes against its old credit.
+// Keep accepted bytes charged, and release promises for bytes not yet received.
+struct CarrierCredit<'a>(&'a BusinessChannel);
+impl Drop for CarrierCredit<'_> {
+    fn drop(&mut self) { self.0.release_receive_credit(); }
 }
 
 #[cfg(test)]
@@ -262,7 +283,10 @@ mod tests {
             let mut state = channel.state.lock().unwrap();
             state.received.push_back(42);
             state.progress.accepted = 1;
-            channel.budget.usage.lock().unwrap().receive = 1;
+            state.receive_reserved = 1;
+            let mut usage = channel.budget.usage.lock().unwrap();
+            usage.receive = 1;
+            usage.receive_reserved = 1;
         }
         channel.begin_recovery();
         let (stream, mut outbound, mut inbound) = DataStream::local(128);
@@ -292,6 +316,43 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn reserved_receive_pool_does_not_stop_reverse_progress() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let policy = crate::forwarding::ChannelPolicy {
+            channel_bytes: 65536, node_bytes_per_direction: 98304, ..Default::default()
+        };
+        let a = BusinessChannel::new(ChannelBudget::new(policy.clone()).unwrap());
+        let b = BusinessChannel::new(ChannelBudget::new(policy).unwrap());
+        // Other channels own all of A's receive promises.
+        a.budget.usage.lock().unwrap().receive_reserved = 98304;
+        b.state.lock().unwrap().pending.extend(b"blocked download");
+        b.budget.usage.lock().unwrap().send = 16;
+        let (stream_a, mut out_a, mut in_a) = DataStream::local(CHUNK_BYTES);
+        let (stream_b, mut out_b, mut in_b) = DataStream::local(CHUNK_BYTES);
+        let (mut app_upload, mut local_read) = tokio::io::duplex(CHUNK_BYTES);
+        let (mut app_download, mut local_write) = tokio::io::duplex(CHUNK_BYTES);
+        let count = 3 * 65536;
+        let payload: Vec<_> = (0..count).map(|n| (n % 251) as u8).collect();
+        let mut observed = vec![0; count];
+        let channels = async {
+            let _ = tokio::join!(
+                a.carry(stream_a, &Connected), b.carry(stream_b, &Connected),
+                a.read_local(&mut local_read), b.deliver(&mut local_write, false),
+                tokio::io::copy(&mut out_a, &mut in_b), tokio::io::copy(&mut out_b, &mut in_a)
+            );
+        };
+        tokio::select! {
+            _ = channels => panic!("carriers ended before reverse delivery"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::try_join!(app_upload.write_all(&payload), app_download.read_exact(&mut observed)).unwrap();
+            }) => result.expect("reverse transfer blocked on receive reservations"),
+        }
+        assert_eq!(observed, payload);
+        assert_eq!(a.budget.usage.lock().unwrap().receive_reserved, 98304);
+    }
+
 }
 impl BusinessChannel {
     pub(crate) fn new(budget: Arc<ChannelBudget>) -> Self {
@@ -425,7 +486,12 @@ impl BusinessChannel {
         mut stream: DataStream,
         transport: &impl ChannelTransport,
     ) -> Result<(), ChannelError> {
-        let advertised = self.state.lock().unwrap().progress;
+        self.release_receive_credit();
+        let _credit = CarrierCredit(self);
+        // The first window is capability negotiation, not new receive credit.
+        // accepted/delivered still carry the original channel's exact progress.
+        let mut advertised = self.state.lock().unwrap().progress;
+        advertised.window = 0;
         let handshake = async {
             stream
                 .write_channel_record(&advertised.record())
@@ -435,22 +501,30 @@ impl BusinessChannel {
                 .read_channel_record()
                 .await
                 .map_err(|e| carrier_error(transport, e))?;
-            self.acknowledge(Progress::parse(&peer).map_err(ChannelError::Business)?)
+            let peer = Progress::parse(&peer).map_err(ChannelError::Business)?;
+            self.acknowledge(peer)?;
+            Ok::<_, ChannelError>(peer.window == 0)
         };
-        if let Some(at) = self.recovery_deadline() {
+        let credit_mode = if let Some(at) = self.recovery_deadline() {
             n0_future::time::timeout(
                 at.saturating_duration_since(n0_future::time::Instant::now()),
                 handshake,
             )
             .await
-            .map_err(|_| ChannelError::RecoveryExpired)??;
+            .map_err(|_| ChannelError::RecoveryExpired)??
         } else {
-            handshake.await?;
+            handshake.await?
+        };
+        {
+            let mut state = self.state.lock().unwrap();
+            state.recovery_deadline = None;
+            state.credit_mode = credit_mode;
+            if !credit_mode { state.progress.window = self.budget.policy.channel_bytes as u64; }
         }
-        self.state.lock().unwrap().recovery_deadline = None;
         let (send, recv) = stream.split();
+        self.budget.notify();
         tokio::select! {
-            result = async { tokio::try_join!(self.upload(send, transport, advertised), self.download(recv, transport))?; Ok(()) } => result,
+            result = async { tokio::try_join!(self.upload(send, transport, advertised, credit_mode), self.download(recv, transport, credit_mode))?; Ok(()) } => result,
             _ = transport.closed() => Err(carrier_error(transport, io::Error::new(io::ErrorKind::ConnectionAborted, "business carrier ended"))),
         }
     }
@@ -470,11 +544,15 @@ impl BusinessChannel {
         mut send: DataWriter,
         transport: &impl ChannelTransport,
         mut last_progress: Progress,
+        credit_mode: bool,
     ) -> Result<(), ChannelError> {
         let mut updates = self.budget.changed.subscribe();
         let state = &self.state;
         let mut cursor = state.lock().unwrap().acknowledged;
+        let mut requested = cursor;
         let mut fin_sent = false;
+        #[cfg(feature = "nat-lab-test-hooks")]
+        let mut sent_progress = last_progress;
         loop {
             updates.borrow_and_update();
             let (record, complete) = {
@@ -482,6 +560,11 @@ impl BusinessChannel {
                 let record = if state.progress != last_progress {
                     last_progress = state.progress;
                     Some(last_progress.record())
+                } else if credit_mode && state.end() > requested {
+                    requested = state.end();
+                    let mut record = vec![DEMAND];
+                    record.extend_from_slice(&requested.to_be_bytes());
+                    Some(record)
                 } else if cursor
                     < state
                         .end()
@@ -520,14 +603,27 @@ impl BusinessChannel {
             };
             if let Some(record) = record {
                 #[cfg(feature = "nat-lab-test-hooks")]
-                if record[0] == PROGRESS
-                    && self.hooks.paused.load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    self.hooks
-                        .suppressed
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    continue;
-                }
+                let record = if record[0] == PROGRESS {
+                    let mut progress = last_progress;
+                    if self.hooks.paused.load(std::sync::atomic::Ordering::SeqCst) {
+                        // Lose acceptance/delivery ACKs while still granting
+                        // credit, so the DATA whose ACK is lost can arrive.
+                        if progress.accepted != sent_progress.accepted
+                            || progress.delivered != sent_progress.delivered
+                            || progress.fin != sent_progress.fin
+                        {
+                            self.hooks.suppressed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        progress.window = progress.delivered.saturating_add(progress.window)
+                            .saturating_sub(sent_progress.delivered);
+                        progress.accepted = sent_progress.accepted;
+                        progress.delivered = sent_progress.delivered;
+                        progress.fin = sent_progress.fin;
+                        if progress == sent_progress { continue; }
+                    }
+                    sent_progress = progress;
+                    progress.record()
+                } else { record };
                 send.write_chunk_without_timeout(&record)
                     .await
                     .map_err(|e| carrier_error(transport, e))?;
@@ -540,7 +636,96 @@ impl BusinessChannel {
             let _ = updates.changed().await;
         }
     }
+    fn release_receive_credit(&self) {
+        let mut state = self.state.lock().unwrap();
+        let mut usage = self.budget.usage.lock().unwrap();
+        usage.receive_reserved -= state.receive_reserved - state.received.len();
+        state.receive_reserved = state.received.len();
+        state.receive_limit = state.progress.accepted;
+        state.receive_demand = state.progress.accepted;
+        state.credit_mode = true;
+        state.progress.window = state.receive_limit - state.progress.delivered;
+        drop(usage);
+        drop(state);
+        self.budget.notify();
+    }
+
+    fn grant_receive_credit(&self) {
+        let mut state = self.state.lock().unwrap();
+        let mut usage = self.budget.usage.lock().unwrap();
+        let target = state.receive_demand.min(state.progress.delivered
+            .saturating_add(self.budget.policy.channel_bytes as u64));
+        let grant = target.saturating_sub(state.receive_limit)
+            .min((self.budget.policy.node_bytes_per_direction - usage.receive_reserved) as u64) as usize;
+        if grant == 0 { return; }
+        state.receive_limit += grant as u64;
+        state.receive_reserved += grant;
+        state.progress.window = state.receive_limit - state.progress.delivered;
+        usage.receive_reserved += grant;
+        usage.peak_receive_reserved = usage.peak_receive_reserved.max(usage.receive_reserved);
+        drop(usage);
+        drop(state);
+        self.budget.notify();
+    }
+
     async fn download(
+        &self,
+        mut recv: DataReader,
+        transport: &impl ChannelTransport,
+        credit_mode: bool,
+    ) -> Result<(), ChannelError> {
+        if !credit_mode { return self.download_legacy(recv, transport).await; }
+        let mut updates = self.budget.changed.subscribe();
+        loop {
+            // Preserve partial framing while other channels release credit.
+            let read = recv.read_chunk_without_timeout();
+            tokio::pin!(read);
+            let record = loop {
+                updates.borrow_and_update();
+                self.grant_receive_credit();
+                tokio::select! {
+                    result = &mut read => break result.map_err(|e| carrier_error(transport, e))?,
+                    _ = updates.changed() => {},
+                }
+            };
+            let Some(record) = record else {
+                return if self.state.lock().unwrap().progress.fin { Ok(()) }
+                    else { Err(ChannelError::Business(invalid())) };
+            };
+            match record.first() {
+                Some(&PROGRESS) => self.acknowledge(
+                    Progress::parse(&record).map_err(ChannelError::Business)?)?,
+                Some(&DEMAND) if record.len() == 9 => {
+                    let end = u64::from_be_bytes(record[1..9].try_into().unwrap());
+                    let mut state = self.state.lock().unwrap();
+                    state.receive_demand = state.receive_demand.max(end);
+                }
+                Some(&DATA) => {
+                    let mut state = self.state.lock().unwrap();
+                    let count = state.new_bytes(&record).map_err(ChannelError::Business)?.len();
+                    if count as u64 > state.receive_limit - state.progress.accepted {
+                        return Err(ChannelError::Business(invalid()));
+                    }
+                    state.accept(&record, self.budget.policy.channel_bytes)
+                        .map_err(ChannelError::Business)?;
+                    let mut usage = self.budget.usage.lock().unwrap();
+                    usage.receive += count;
+                    usage.peak_receive = usage.peak_receive.max(usage.receive);
+                    drop(usage);
+                    drop(state);
+                    self.budget.notify();
+                }
+                Some(&FIN) => {
+                    self.state.lock().unwrap().accept(&record, self.budget.policy.channel_bytes)
+                        .map_err(ChannelError::Business)?;
+                    self.budget.notify();
+                }
+                _ => return Err(ChannelError::Business(invalid())),
+            }
+        }
+    }
+
+    async fn download_legacy(
         &self,
         mut recv: DataReader,
         transport: &impl ChannelTransport,
@@ -570,7 +755,7 @@ impl BusinessChannel {
                             let bytes = state.new_bytes(&record).map_err(ChannelError::Business)?;
                             let count = bytes
                                 .len()
-                                .min(self.budget.policy.node_bytes_per_direction - usage.receive)
+                                .min(self.budget.policy.node_bytes_per_direction - usage.receive_reserved)
                                 .min(self.budget.policy.channel_bytes - state.received.len());
                             let complete = count == bytes.len();
                             let mut part = vec![DATA];
@@ -580,7 +765,10 @@ impl BusinessChannel {
                                 .accept(&part, self.budget.policy.channel_bytes)
                                 .map_err(ChannelError::Business)?;
                             usage.receive += count;
+                            usage.receive_reserved += count;
+                            state.receive_reserved += count;
                             usage.peak_receive = usage.peak_receive.max(usage.receive);
+                            usage.peak_receive_reserved = usage.peak_receive_reserved.max(usage.receive_reserved);
                             (complete, count > 0)
                         } else {
                             state
@@ -647,8 +835,16 @@ impl BusinessChannel {
                 }
                 let mut state = state.lock().unwrap();
                 state.received.drain(..count);
-                self.budget.usage.lock().unwrap().receive -= count;
+                {
+                    let mut usage = self.budget.usage.lock().unwrap();
+                    usage.receive -= count;
+                    usage.receive_reserved -= count;
+                }
+                state.receive_reserved -= count;
                 state.progress.delivered += count as u64;
+                if state.credit_mode {
+                    state.progress.window = state.receive_limit - state.progress.delivered;
+                }
                 drop(state);
                 self.budget.notify();
             } else if fin {

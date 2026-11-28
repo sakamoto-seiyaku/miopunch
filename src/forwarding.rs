@@ -12,8 +12,8 @@ pub const UDP_ALPN: &[u8] = b"miopunch/udp-forward/1";
 pub const MAX_DATAGRAM: usize = 65507;
 pub const MAX_EXCHANGE: usize = 60 * 1024;
 
-/// Limits for retained reliable channels. Send and receive each get a node pool,
-/// so simultaneous bidirectional traffic can always release the peer's credit.
+/// Limits for retained reliable channels. Send and receive use separate node
+/// pools; negotiated receive windows reserve capacity before DATA is sent.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ChannelPolicy {
