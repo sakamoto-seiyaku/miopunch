@@ -77,7 +77,10 @@ impl MemberContacts {
         let connection = connection.clone();
         self.blocking(move |store| {
             if store.gate.member_contact_allowed(connection.remote_id()) {
-                store.observe_paths(connection.remote_id(), connection.paths())?;
+                store.record_observations([(
+                    connection.remote_id(),
+                    store.path_routes(connection.paths()),
+                )])?;
             }
             Ok(())
         })
@@ -100,7 +103,7 @@ impl MemberContacts {
             if store.gate.member_contact_allowed(peer)
                 && let Some(route) = store.verified_route(&remote_addr, *last_stats)
             {
-                store.record_routes(peer, vec![route])?;
+                store.record_observations([(peer, vec![route])])?;
             }
             Ok(())
         })
@@ -159,18 +162,19 @@ impl MemberContacts {
         }
     }
     pub(crate) fn observe(&self, connection: &Connection) -> io::Result<()> {
-        if !self.gate.allows_member_path_upgrade(connection) {
-            return Ok(());
-        }
-        self.observe_paths(connection.remote_id(), connection.paths())
+        self.record_observations(self.connection_routes(connection))
     }
-    fn observe_paths(&self, id: EndpointId, paths: iroh::endpoint::PathList<'_>) -> io::Result<()> {
-        let routes = paths
+    fn connection_routes(&self, connection: &Connection) -> Option<(EndpointId, Vec<SavedRoute>)> {
+        self.gate
+            .allows_member_path_upgrade(connection)
+            .then(|| (connection.remote_id(), self.path_routes(connection.paths())))
+    }
+    fn path_routes(&self, paths: iroh::endpoint::PathList<'_>) -> Vec<SavedRoute> {
+        paths
             .iter()
             .filter_map(|path| self.verified_route(path.remote_addr(), path.stats()))
             .take(MAX_ROUTES)
-            .collect();
-        self.record_routes(id, routes)
+            .collect()
     }
     fn verified_route(
         &self,
@@ -206,42 +210,68 @@ impl MemberContacts {
                 "too many member contact routes",
             ));
         }
-        self.observe(connection)?;
-        self.record(
-            address.id,
-            address
-                .addrs
-                .into_iter()
-                .filter(|r| self.permitted(r))
-                .collect(),
-            false,
-        )
-    }
-    fn record(&self, id: EndpointId, routes: Vec<TransportAddr>, verified: bool) -> io::Result<()> {
+        let verified = self.path_routes(connection.paths());
         let now = crate::service_policy::now();
-        self.record_routes(
-            id,
-            routes
-                .into_iter()
-                .map(|address| SavedRoute {
-                    address,
-                    observed_at: now,
-                    verified,
-                })
-                .collect(),
-        )
+        let announced = address
+            .addrs
+            .into_iter()
+            .filter(|address| self.permitted(address))
+            .map(|address| SavedRoute {
+                address,
+                observed_at: now,
+                verified: false,
+            })
+            .collect();
+        self.record_observations([(address.id, verified), (address.id, announced)])
     }
-    fn record_routes(&self, id: EndpointId, routes: Vec<SavedRoute>) -> io::Result<()> {
-        if routes.is_empty() {
+    fn record_observations(
+        &self,
+        observations: impl IntoIterator<Item = (EndpointId, Vec<SavedRoute>)>,
+    ) -> io::Result<()> {
+        let mut observations = observations
+            .into_iter()
+            .filter(|(_, routes)| !routes.is_empty())
+            .peekable();
+        if observations.peek().is_none() {
             return Ok(());
         }
         let now = crate::service_policy::now();
         let mut saved = self.saved.lock().unwrap();
-        let mut entry = saved.get(&id).cloned().unwrap_or(SavedContact {
+        let mut next = None;
+        for (id, routes) in observations {
+            let current = next.as_ref().unwrap_or(&*saved);
+            let Some(entry) = Self::updated_contact(current.get(&id), id, routes, now) else {
+                continue;
+            };
+            let next = next.get_or_insert_with(|| saved.clone());
+            if next.len() >= MAX_PEERS && !next.contains_key(&id) {
+                let oldest = *next
+                    .iter()
+                    .min_by_key(|(_, s)| s.routes.iter().map(|r| r.observed_at).max().unwrap_or(0))
+                    .unwrap()
+                    .0;
+                next.remove(&oldest);
+            }
+            next.insert(id, entry);
+        }
+        if let Some(next) = next {
+            let bytes =
+                serde_json::to_vec(&next.values().collect::<Vec<_>>()).map_err(io::Error::other)?;
+            crate::native_files::write_private_atomic(&self.file, &bytes)?;
+            *saved = next;
+        }
+        Ok(())
+    }
+    fn updated_contact(
+        current: Option<&SavedContact>,
+        id: EndpointId,
+        routes: Vec<SavedRoute>,
+        now: u64,
+    ) -> Option<SavedContact> {
+        let mut entry = current.cloned().unwrap_or(SavedContact {
             id,
             routes: Vec::new(),
         });
-        let before = entry.routes.clone();
         for route in routes {
             if let Some(old) = entry
                 .routes
@@ -266,38 +296,23 @@ impl MemberContacts {
             )
         });
         entry.routes.truncate(MAX_ROUTES);
-        if entry.routes == before {
-            return Ok(());
+        if current.is_some_and(|old| old.routes == entry.routes) {
+            None
+        } else {
+            Some(entry)
         }
-        let mut next = saved.clone();
-        if next.len() >= MAX_PEERS && !next.contains_key(&id) {
-            let oldest = *next
-                .iter()
-                .min_by_key(|(_, s)| s.routes.iter().map(|r| r.observed_at).max().unwrap_or(0))
-                .unwrap()
-                .0;
-            next.remove(&oldest);
-        }
-        next.insert(id, entry);
-        let bytes =
-            serde_json::to_vec(&next.values().collect::<Vec<_>>()).map_err(io::Error::other)?;
-        crate::native_files::write_private_atomic(&self.file, &bytes)?;
-        *saved = next;
-        Ok(())
     }
     pub(crate) fn refresh(&self) -> io::Result<()> {
         let mut seen = std::collections::BTreeSet::new();
-        for connection in self
+        let observations: Vec<_> = self
             .gate
             .live_member_connections()
             .into_iter()
             .chain(self.gate.maintenance().live())
-        {
-            if seen.insert(connection.stable_id()) {
-                self.observe(&connection)?;
-            }
-        }
-        Ok(())
+            .filter(|connection| seen.insert(connection.stable_id()))
+            .filter_map(|connection| self.connection_routes(&connection))
+            .collect();
+        self.record_observations(observations)
     }
     pub(crate) fn merge_departure(&self, target: &mut EndpointAddr) {
         if self.gate.departure_contact_allowed(target.id) {
@@ -365,6 +380,113 @@ mod tests {
         });
         waiting.recv().unwrap();
         writer
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn refresh_publishes_all_active_members_together() {
+        use crate::{native_client::NativeClient, resources::LanDiscovery};
+        use rustix::fs::inotify;
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = ResourceConfig {
+            replacement: Some(Vec::new()),
+            tcp_direct_disabled: true,
+            lan_discovery: LanDiscovery::Disabled,
+            ..Default::default()
+        };
+        let address = Ipv4Addr::LOCALHOST;
+        let hub = NativeClient::create_with_resources(
+            directory.path().join("hub"),
+            address,
+            config.clone(),
+        )
+        .await
+        .unwrap();
+        hub.export_recovery_card_to(directory.path().join("card"), None)
+            .await
+            .unwrap();
+        hub.acknowledge_recovery_saved().await.unwrap();
+        let mut peers = Vec::new();
+        for name in ["one", "two"] {
+            let invitation = hub
+                .issue_precode(crate::service_policy::now() + 300, Some(1))
+                .await
+                .unwrap();
+            let peer = NativeClient::join_with_resources(
+                directory.path().join(name),
+                &invitation,
+                address,
+                config.clone(),
+            )
+            .await
+            .unwrap();
+            peer.request_admission(&invitation).await.unwrap();
+            assert_eq!(peer.ping(hub.address()).await.unwrap()["reply"], "PONG");
+            peers.push(peer);
+        }
+        // Use the hub's real admission sessions with an empty cache so the SDK's
+        // concurrent periodic refresh cannot publish into the measured file.
+        let cache = tempfile::tempdir().unwrap();
+        let gate = hub
+            .runtime()
+            .resources
+            .member_contacts
+            .as_ref()
+            .unwrap()
+            .gate
+            .clone();
+        let contacts =
+            MemberContacts::open(cache.path().to_owned(), gate.clone(), config.clone()).unwrap();
+        let watch =
+            inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK).unwrap();
+        inotify::add_watch(
+            &watch,
+            cache.path(),
+            inotify::WatchFlags::MOVED_TO | inotify::WatchFlags::CREATE,
+        )
+        .unwrap();
+        let start = Instant::now();
+        contacts.refresh().unwrap();
+        let elapsed = start.elapsed();
+
+        let reopened = MemberContacts::open(cache.path().to_owned(), gate, config).unwrap();
+        for peer in &peers {
+            let target = peer.address();
+            assert!(
+                contacts.saved.lock().unwrap()[&target.id].routes
+                    == reopened.saved.lock().unwrap()[&target.id].routes
+            );
+            assert!(
+                reopened
+                    .saved_candidates(target.id)
+                    .iter()
+                    .any(|(route, source)| target.addrs.contains(route)
+                        && matches!(source, MemberDialSource::Recent))
+            );
+        }
+        let mut buffer = [std::mem::MaybeUninit::uninit(); 1024];
+        let mut events = inotify::Reader::new(watch, &mut buffer);
+        let mut replacements = 0;
+        loop {
+            match events.next() {
+                Ok(event)
+                    if event.events().contains(inotify::ReadFlags::MOVED_TO)
+                        && event.file_name() == Some(c"member.contacts.json") =>
+                {
+                    replacements += 1
+                }
+                Ok(_) => {}
+                Err(rustix::io::Errno::AGAIN) => break,
+                Err(error) => panic!("watching contact publication: {error}"),
+            }
+        }
+        for peer in peers {
+            peer.close().await.unwrap();
+        }
+        hub.close().await.unwrap();
+        println!("contacts refresh: 2 peers, {replacements} replacement(s), {elapsed:?}");
+        assert_eq!(replacements, 1, "both peers belong to one refresh");
     }
 
     #[tokio::test]
