@@ -1205,6 +1205,15 @@ impl ControlHandle {
             .await
     }
 
+    /// Actual packet policy entries, retirement checks, and unique retired addresses.
+    #[cfg(feature = "miopunch-test-hooks")]
+    #[doc(hidden)]
+    pub async fn test_retirement_filter_work(&self) -> io::Result<[u64; 3]> {
+        self.endpoint
+            .test_retirement_filter_work(&self.connection)
+            .await
+    }
+
     /// Exercise transport-path loss on this original connection only.
     #[cfg(feature = "miopunch-test-hooks")]
     #[doc(hidden)]

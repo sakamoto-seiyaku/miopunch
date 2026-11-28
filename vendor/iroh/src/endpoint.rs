@@ -1359,6 +1359,18 @@ impl Endpoint {
             .await
     }
 
+    /// Actual packet policy entries, retirement checks, and unique retired addresses.
+    #[cfg(feature = "miopunch-test-hooks")]
+    #[doc(hidden)]
+    pub async fn test_retirement_filter_work(
+        &self,
+        connection: &connection::Connection,
+    ) -> std::io::Result<[u64; 3]> {
+        self.inner
+            .test_retirement_filter_work(connection.remote_id(), connection.stable_id())
+            .await
+    }
+
     /// Owned-fixture packet fault on one original connection. Address learning
     /// may continue, but neither old nor newly learned paths bypass this mask.
     #[cfg(feature = "miopunch-test-hooks")]

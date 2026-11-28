@@ -1951,6 +1951,24 @@ impl EndpointInner {
     }
 
     #[cfg(feature = "miopunch-test-hooks")]
+    pub(crate) async fn test_retirement_filter_work(
+        &self,
+        remote: EndpointId,
+        conn_id: usize,
+    ) -> io::Result<[u64; 3]> {
+        let (tx, rx) = oneshot::channel();
+        self.sock
+            .try_send_remote_state_msg(
+                remote,
+                RemoteStateMessage::TestRetirementFilterWork { conn_id, tx },
+            )
+            .map_err(|_| io::Error::other("remote state unavailable"))?;
+        rx.await
+            .map_err(|_| io::Error::other("remote state stopped"))?
+            .map_err(io::Error::other)
+    }
+
+    #[cfg(feature = "miopunch-test-hooks")]
     pub(crate) async fn test_limit_transport_paths(
         &self,
         remote: EndpointId,

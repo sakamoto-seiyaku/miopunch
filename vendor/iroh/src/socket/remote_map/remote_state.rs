@@ -1017,6 +1017,18 @@ impl RemoteStateActor {
                 let _ = tx.send(current);
             }
             #[cfg(feature = "miopunch-test-hooks")]
+            RemoteStateMessage::TestRetirementFilterWork { conn_id, tx } => {
+                let result = self.connections.get(&ConnId(conn_id))
+                    .map(|state| {
+                        use std::sync::atomic::Ordering;
+                        let checks = state.retirement_work.retirement_checks.load(Ordering::SeqCst);
+                        let packets = state.retirement_work.packet_checks.load(Ordering::SeqCst);
+                        [packets, checks, state.retired_custom.len() as u64]
+                    })
+                    .ok_or("connection not registered");
+                let _ = tx.send(result);
+            }
+            #[cfg(feature = "miopunch-test-hooks")]
             RemoteStateMessage::TestLimitTransportPaths {
                 conn_id,
                 allowed,
@@ -1250,9 +1262,8 @@ impl RemoteStateActor {
                         Err("candidate retirement requires restricted original connection")
                     } else if let Some(conn) = state.handle.upgrade() {
                         state.retired_custom.insert(remote.clone());
-                        let retired = state.retired_custom.clone();
-                        let mapped = self.state.mapped_addrs.clone();
-                        conn.restrict_paths(move |addr| !matches!(mapped.to_transport_addr(addr),Some(transports::Addr::Custom(custom)) if retired.contains(&custom)));
+                        // Take Noq's driver lock after publishing the shared
+                        // restriction, before acknowledging candidate retirement.
                         for (id, tuple) in conn.network_paths() {
                             if matches!(self.state.mapped_addrs.to_transport_addr(tuple.remote()),Some(transports::Addr::Custom(custom)) if custom==remote)
                                 && let Some(path) = conn.path(id)
@@ -1301,12 +1312,28 @@ impl RemoteStateActor {
         // Remove any conflicting stable_ids from the local state.
         let conn_id = ConnId(conn.stable_id());
         let scoped = self.state.mapped_addrs.clone();
-        conn.restrict_paths(move |addr| match scoped.to_transport_addr(addr) {
-            Some(transports::Addr::Custom(custom)) => {
-                scoped.permits_custom_connection(&custom, conn_id.0)
+        // Install retirement admission once. The actor only inserts into this
+        // shared set, so every buffered send and inbound datagram sees current
+        // revocations without retaining a predicate and snapshot per retirement.
+        let retired_custom = Arc::new(RetiredCustomPaths::default());
+        let retired = retired_custom.clone();
+        #[cfg(feature = "miopunch-test-hooks")]
+        let retirement_work = Arc::new(RetirementFilterWork::default());
+        #[cfg(feature = "miopunch-test-hooks")]
+        let work = retirement_work.clone();
+        conn.restrict_paths(move |addr| {
+            #[cfg(feature = "miopunch-test-hooks")]
+            {
+                work.packet_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                work.retirement_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
-            Some(_) => true,
-            None => false,
+            match scoped.to_transport_addr(addr) {
+                Some(transports::Addr::Custom(custom)) => {
+                    !retired.contains(&custom) && scoped.permits_custom_connection(&custom, conn_id.0)
+                }
+                Some(_) => true,
+                None => false,
+            }
         });
         let data = self.state.mapped_addrs.clone();
         conn.restrict_application_data_paths(move |path| {
@@ -1374,7 +1401,9 @@ impl RemoteStateActor {
                 custom_data_policy: false,
                 member_paths: None,
                 retained_control_custom: None,
-                retired_custom: HashSet::new(),
+                retired_custom,
+                #[cfg(feature = "miopunch-test-hooks")]
+                retirement_work,
                 #[cfg(not(wasm_browser))]
                 udp_sockets: Vec::new(),
             })
@@ -1553,10 +1582,10 @@ impl RemoteStateActor {
         let retired = state.retired_custom.clone();
         conn.restrict_paths(move |addr| match mapped.to_transport_addr(addr) {
             Some(transports::Addr::Custom(custom)) => {
-                !retired.contains(&custom)
-                    && (packet_allowed.contains(&custom.id())
-                        || (exact.as_ref() == Some(&custom)
-                            && mapped.qualifies_connection_owned_custom(&custom, conn_id.0)))
+                packet_allowed.contains(&custom.id())
+                    || (retired.allows_exact_grant()
+                        && exact.as_ref() == Some(&custom)
+                        && mapped.qualifies_connection_owned_custom(&custom, conn_id.0))
             }
             Some(_) => true,
             None => false,
@@ -2301,6 +2330,11 @@ impl RemoteStateActor {
             if !changed {
                 continue;
             }
+            // Preserve the first ordinary-retirement gate's existing allowed-id
+            // restriction, including withdrawal of the exact control grant.
+            state.retired_custom.restrict_to_allowed_ids();
+            // close_reason takes Noq's driver lock after the policy update;
+            // an earlier send poll finishes before this retirement completes.
             let Some(conn) = state
                 .handle
                 .upgrade()
@@ -2308,16 +2342,6 @@ impl RemoteStateActor {
             else {
                 continue;
             };
-            let mapped = self.state.mapped_addrs.clone();
-            let allowed = state.allowed_data_custom_ids.clone();
-            let retired = state.retired_custom.clone();
-            conn.restrict_paths(move |addr| match mapped.to_transport_addr(addr) {
-                Some(transports::Addr::Custom(custom)) => {
-                    allowed.contains(&custom.id()) && !retired.contains(&custom)
-                }
-                Some(_) => true,
-                None => false,
-            });
             for (id, address) in &state.paths {
                 if state.forbids(address)
                     && let Some(path) = conn.path(*id)
@@ -3282,6 +3306,11 @@ pub(crate) enum RemoteStateMessage {
         tx: oneshot::Sender<bool>,
     },
     #[cfg(feature = "miopunch-test-hooks")]
+    TestRetirementFilterWork {
+        conn_id: usize,
+        tx: oneshot::Sender<Result<[u64; 3], &'static str>>,
+    },
+    #[cfg(feature = "miopunch-test-hooks")]
     TestLimitTransportPaths {
         conn_id: usize,
         allowed: Vec<TransportAddr>,
@@ -3423,9 +3452,49 @@ struct ConnectionState {
     member_paths: Option<MemberPaths>,
     /// Exact grant sealed by a restricted hook; never a type-wide permission.
     retained_control_custom: Option<iroh_base::CustomAddr>,
-    retired_custom: HashSet<iroh_base::CustomAddr>,
+    retired_custom: Arc<RetiredCustomPaths>,
+    #[cfg(feature = "miopunch-test-hooks")]
+    retirement_work: Arc<RetirementFilterWork>,
     #[cfg(not(wasm_browser))]
     udp_sockets: Vec<ConnectionSocket>,
+}
+
+/// One monotonic retirement set shared by the actor and its packet predicate.
+/// Keep guards inside these methods: no Noq call runs while holding a writer.
+#[derive(Debug, Default)]
+struct RetiredCustomPaths {
+    addresses: std::sync::RwLock<HashSet<iroh_base::CustomAddr>>,
+    allowlist_only: std::sync::atomic::AtomicBool,
+}
+
+impl RetiredCustomPaths {
+    fn insert(&self, address: iroh_base::CustomAddr) -> bool {
+        self.addresses.write().expect("retired custom paths").insert(address)
+    }
+
+    fn contains(&self, address: &iroh_base::CustomAddr) -> bool {
+        self.addresses.read().expect("retired custom paths").contains(address)
+    }
+
+    fn restrict_to_allowed_ids(&self) {
+        self.allowlist_only.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn allows_exact_grant(&self) -> bool {
+        !self.allowlist_only.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(feature = "miopunch-test-hooks")]
+    fn len(&self) -> usize {
+        self.addresses.read().expect("retired custom paths").len()
+    }
+}
+
+#[cfg(feature = "miopunch-test-hooks")]
+#[derive(Debug, Default)]
+struct RetirementFilterWork {
+    packet_checks: std::sync::atomic::AtomicU64,
+    retirement_checks: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug)]
