@@ -52,13 +52,86 @@ function database() {
   });
 }
 
+const replicaBase = 'replica-base';
+const replicaRecord = 'replica-record';
+const replicaPrefix = '{"miopunch_replica_history":1,';
+const allReplicaRecords = () => IDBKeyRange.bound([replicaRecord, 0], [replicaRecord, Number.MAX_SAFE_INTEGER]);
+
+function replicaHead(raw) {
+  if (typeof raw !== 'string' || !raw.startsWith(replicaPrefix)) return null;
+  const head = JSON.parse(raw);
+  if (!Number.isSafeInteger(head.count) || head.count < 0 || typeof head.pending !== 'string') {
+    throw new Error('browser replica history corrupt');
+  }
+  return head;
+}
+
+function expectedVersion(lease, expected) {
+  return lease.snapshot?.raw === expected ? lease.snapshot.version : expected;
+}
+
 export async function readNode(token, key = 'state') {
-  if (!leases.has(token)) throw new Error('identity lease ended');
+  const lease = leases.get(token);
+  if (!lease) throw new Error('identity lease ended');
   const db = await database();
   return new Promise((resolve, reject) => {
     const transaction = db.transaction('node', 'readonly');
-    const request = transaction.objectStore('node').get(key);
-    transaction.oncomplete = () => { db.close(); resolve(request.result ?? null); };
+    const store = transaction.objectStore('node');
+    const request = store.get(key);
+    let head, base, records;
+    request.onsuccess = () => {
+      if (key !== 'state' || request.result === lease.snapshot?.version && lease.snapshot?.raw !== undefined) return;
+      try { head = replicaHead(request.result); }
+      catch { transaction.abort(); return; }
+      if (head) {
+        base = store.get(replicaBase);
+        if (head.count) records = store.getAll(IDBKeyRange.bound([replicaRecord, 0], [replicaRecord, head.count], false, true));
+      }
+    };
+    transaction.oncomplete = () => {
+      db.close();
+      try {
+        const version = request.result ?? null;
+        if (key !== 'state') { resolve(version); return; }
+        if (version === lease.snapshot?.version && lease.snapshot?.raw !== undefined) { resolve(lease.snapshot.raw); return; }
+        let raw = version;
+        if (head) {
+          const appended = records?.result ?? [];
+          if (typeof base.result !== 'string' || appended.length !== head.count) throw new Error('browser replica history corrupt');
+          // Rust's existing serde decoder reconstructs the complete node once
+          // when reopening, preserving its exact integer and record formats.
+          raw = { version, base: base.result, records: JSON.stringify(appended), pending: head.pending };
+          lease.snapshot = { version, raw: undefined };
+          resolve(raw);
+          return;
+        }
+        lease.snapshot = { version, raw };
+        resolve(raw);
+      } catch (error) { reject(error); }
+    };
+    transaction.onabort = transaction.onerror = () => { db.close(); reject(new Error('browser storage read failed')); };
+  });
+}
+
+// The Rust hydration wrapper publishes only the JSON reconstructed from the
+// just-read baseline and originals. Normal live checks never call this path.
+export function cacheNode(token, version, raw) {
+  const lease = leases.get(token);
+  if (!lease || lease.releasing) throw new Error('identity lease ended');
+  if (lease.snapshot?.version !== version) throw new Error('browser storage changed during history read');
+  lease.snapshot.raw = raw;
+}
+
+// Ordinary live rechecks return a boolean, not the growing node JSON. A legacy
+// full snapshot is accepted only while it matches the last hydrated version.
+export async function checkNode(token, expected) {
+  const lease = leases.get(token);
+  if (!lease || lease.releasing) throw new Error('identity lease ended');
+  const db = await database();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction('node', 'readonly');
+    const request = transaction.objectStore('node').get('state');
+    transaction.oncomplete = () => { db.close(); resolve((request.result ?? null) === expectedVersion(lease, expected)); };
     transaction.onabort = transaction.onerror = () => { db.close(); reject(new Error('browser storage read failed')); };
   });
 }
@@ -96,25 +169,51 @@ function updateReceipts(store, update) {
 }
 
 export function saveNode(token, previous, next, receipt) {
+  const lease = leases.get(token);
   return trackSave(token, () => writeNode(store => {
     const request = store.get('state');
     request.onsuccess = () => {
-      if ((request.result ?? null) !== previous) { store.transaction.abort(); return; }
+      if ((request.result ?? null) !== expectedVersion(lease, previous)) { store.transaction.abort(); return; }
       store.put(next, 'state');
+      if (replicaHead(request.result)) {
+        store.delete(replicaBase);
+        store.delete(allReplicaRecords());
+      }
       if (receipt) {
         const [wire, contact] = JSON.parse(receipt);
         updateReceipts(store, receipts => { receipts[wire] = contact; });
       }
     };
-  }));
+  }, () => { lease.snapshot = { version: next, raw: next }; }));
 }
 
-async function writeNode(write) {
+// The baseline snapshot remains immutable while Replica writes only newly
+// applied originals and its bounded unresolved set. The head is the CAS token;
+// its count references ordered record keys without a growing list of IDs.
+export function saveReplica(token, previous, added, pending) {
+  const lease = leases.get(token);
+  let next;
+  return trackSave(token, () => writeNode(store => {
+    const request = store.get('state');
+    request.onsuccess = () => {
+      if ((request.result ?? null) !== expectedVersion(lease, previous)) { store.transaction.abort(); return; }
+      const head = replicaHead(request.result);
+      if (!head) store.put(request.result, replicaBase);
+      const additions = JSON.parse(added);
+      let count = head?.count ?? 0;
+      for (const record of additions) store.put(record, [replicaRecord, count++]);
+      next = JSON.stringify({ miopunch_replica_history: 1, count, pending, revision: crypto.randomUUID() });
+      store.put(next, 'state');
+    };
+  }, () => { lease.snapshot = null; })).then(() => next);
+}
+
+async function writeNode(write, complete = () => {}) {
   const db = await database();
   return new Promise((resolve, reject) => {
     const transaction = db.transaction('node', 'readwrite', { durability: 'strict' });
     write(transaction.objectStore('node'));
-    transaction.oncomplete = () => { db.close(); resolve(); };
+    transaction.oncomplete = () => { db.close(); complete(); resolve(); };
     transaction.onabort = transaction.onerror = () => { db.close(); reject(new Error('browser material commit failed or storage changed')); };
   });
 }

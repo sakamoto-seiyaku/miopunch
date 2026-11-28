@@ -137,3 +137,9 @@ pub mod rtc_probe;
 pub mod rtc_transport;
 pub mod rtc_wire;
 mod system_clipboard;
+
+// The browser's immutable history is pure Rust. Exercise its snapshot and
+// ownership contract here without enabling the browser crate's host adapters.
+#[cfg(test)]
+#[path = "../browser-probe/src/applied_history.rs"]
+mod browser_applied_history;

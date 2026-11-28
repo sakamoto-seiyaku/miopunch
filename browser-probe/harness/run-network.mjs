@@ -1,4 +1,6 @@
 import { artifactPath } from './artifact-path.mjs';
+import { historyScaling } from './history-scaling.mjs';
+import { replicaJournal } from './replica-journal.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { readFileSync, createReadStream, existsSync, readdirSync, mkdtempSync, rmSync } from 'node:fs';
@@ -19,8 +21,8 @@ const selected = process.argv.includes('--suite') ? 'suite' : caseArgument < 0 ?
 const includes = name => selected === 'suite' || selected === name;
 const mid1Cases = ['mid1-repair', 'mid1-repair-backup', 'mid1-repair-drop'];
 const mid1Repair = mid1Cases.includes(selected);
-assert(['first', 'lifecycle', 'persistent-restart', 'multi-page', 'delivery-interruption', 'storage-clear', 'commit-loss', 'no-relay', 'disabled-relay', 'unavailable-relay', 'tls', 'replica', 'precode', 'management', 'new-code', 'browser-admission', 'replica-faults', 'revocation', 'storage-corrupt', 'browser-precode', 'maintenance-concurrency', 'paged-history', 'paged-migration', 'paged-recovery', 'paged-rotation', 'admission-commit-cancel', 'migration-material-commit', ...mid1Cases, 'suite'].includes(selected), 'unknown browser case');
-const controlCases=['paged-recovery','paged-history','paged-rotation','replica','precode','management','new-code','browser-admission','replica-faults','revocation','storage-corrupt','browser-precode'];
+assert(['first', 'lifecycle', 'persistent-restart', 'multi-page', 'delivery-interruption', 'storage-clear', 'commit-loss', 'no-relay', 'disabled-relay', 'unavailable-relay', 'tls', 'replica', 'precode', 'management', 'new-code', 'browser-admission', 'replica-faults', 'revocation', 'storage-corrupt', 'browser-precode', 'maintenance-concurrency', 'paged-history', 'paged-migration', 'paged-recovery', 'paged-rotation', 'history-scaling', 'replica-journal', 'admission-commit-cancel', 'migration-material-commit', ...mid1Cases, 'suite'].includes(selected), 'unknown browser case');
+const controlCases=['paged-recovery','paged-history','paged-rotation','history-scaling','replica-journal','replica','precode','management','new-code','browser-admission','replica-faults','revocation','storage-corrupt','browser-precode'];
 const requests = [];
 let browser;
 
@@ -137,6 +139,8 @@ try {
   const config = { relays: [relayUrl], disabled: [] };
   if (['admission-commit-cancel', 'migration-material-commit'].includes(selected)) config.maintenance = { contact_timeout_ms: 3000 };
   if (['paged-history', 'paged-migration'].includes(selected)) config.maintenance = { exploration_interval_ms: 60000 };
+  if (selected === 'replica-journal') config.maintenance = { exploration_interval_ms: 60000, contact_timeout_ms: 3000 };
+  if (selected === 'history-scaling') config.maintenance = { exploration_interval_ms: 60000, contact_timeout_ms: 60000 };
   if (selected === 'paged-rotation') config.maintenance = { exploration_interval_ms: 300, contact_timeout_ms: 15000 };
   if (selected === 'maintenance-concurrency') {
     config.rtc_enabled = true;
@@ -314,6 +318,12 @@ try {
     assert.equal(JSON.parse(await page.evaluate(() => window.network.status())).stage, 'Complete');
     assert.equal(await page.evaluate(() => window.network.exchange('after-refresh')), 'after-refresh');
     events.push({ case: 'first-real-check', browser: first, native: ready.id, stage: 'Complete', count: 2, reload: true, controlledBytes: 26 });
+  }
+  if (selected === 'history-scaling') {
+    const countArgument = process.argv.indexOf('--history-count');
+    await historyScaling({ page, browserContext, native, ready, url, events,
+      count: countArgument < 0 ? 64 : Number(process.argv[countArgument + 1]),
+      expectLinear: process.argv.includes('--expect-linear') });
   }
   if (selected === 'paged-rotation') {
     const authored = await native.command('rotation-history', 'rotation-history');
@@ -1303,6 +1313,10 @@ try {
         samePageReplica:true, originalReadBack:true, reopenedReadBack:true, newGenerationReplica:true});
     }
     await joiningContext.close();
+  }
+
+  if (selected === 'replica-journal') {
+    await replicaJournal({ page, native, ready, first, events });
   }
 
   if (selected==='replica-faults') {

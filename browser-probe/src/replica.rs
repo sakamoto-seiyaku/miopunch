@@ -197,14 +197,7 @@ impl BrowserNetwork {
         }
         let id = self
             .gate
-            .update_saved_owned(move |saved| {
-                let anchor = saved.invitation()?.anchor;
-                let id = decode_complete(&header, body.as_deref(), anchor)
-                    .map_err(error)?
-                    .hash();
-                *saved = saved.merge_records(vec![(header, body)])?;
-                Ok(id)
-            })
+            .ingest_replica_owned(header, body)
             .await?;
         self.refresh_service_snapshot().await?;
         Ok(id)
@@ -340,20 +333,17 @@ impl SavedNode {
     pub(super) fn merge_records(&self, records: Records) -> Result<Self, JsValue> {
         let anchor = self.invitation()?.anchor;
         let mut next = self.clone();
+        let mut auth = next.records.verified(anchor).map_err(error)?.clone();
         for (header, body) in records {
             let id = decode_complete(&header, body.as_deref(), anchor)
                 .map_err(error)?
                 .hash();
-            if !next
-                .records
-                .iter()
-                .chain(next.pending.iter())
+            if !auth.contains_operation(id) && !next.pending.iter()
                 .any(|(h, _)| Hash::digest(h) == id)
             {
                 next.pending.push((header, body));
             }
         }
-        let mut auth = next.records.verified(anchor).map_err(error)?.clone();
         loop {
             let mut progress = false;
             let mut waiting = Vec::new();

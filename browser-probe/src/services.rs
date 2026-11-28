@@ -423,9 +423,7 @@ impl BrowserServices {
                 let stop = service.cancel.cancelled().fuse();
                 futures_util::pin_mut!(tick, stop);
                 futures_util::select_biased! { _ = stop => break, _ = tick => {} }
-                if let Ok(saved) = gate.service_snapshot() {
-                    gate.install(&saved);
-                }
+                gate.refresh();
                 files.enforce_access();
                 service.clipboard.enforce_access().await;
             }

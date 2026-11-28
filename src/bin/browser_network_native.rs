@@ -265,6 +265,49 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         );
                     }
                     #[cfg(feature = "replica-test-hooks")]
+                    #[cfg(feature = "replica-test-hooks")]
+                    command if command.starts_with("history-scaling ") => {
+                        use miopunch_native_probe::management_auth::ManagementExtension;
+                        use p2panda_auth::{
+                            Access, GroupsExtensionArgs,
+                            group::{GroupAction, GroupMember},
+                        };
+                        use p2panda_core::{Hash, Header, SigningKey};
+                        let mut arguments = command.split_whitespace().skip(1);
+                        let count: usize = arguments.next().ok_or("history count missing")?.parse()?;
+                        let body_bytes: usize = arguments.next().ok_or("history body size missing")?.parse()?;
+                        if arguments.next().is_some() || !(1..=512).contains(&count) || !(1..=65536).contains(&body_bytes) {
+                            return Err("history-scaling COUNT(1..512) BODY_BYTES(1..65536)".into());
+                        }
+                        let credential = std::fs::read(std::path::Path::new(path).join("genesis.credential"))?;
+                        let key = SigningKey::from_bytes(&credential[..32].try_into()?);
+                        let mut dependency = Hash::digest(node.management_history().await?.last().ok_or("empty history")?.header());
+                        let body = vec![0x5a; body_bytes];
+                        let mut records = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            // LogSync sorts logs. Keep normal delivery causal and
+                            // every log-ID integer the same encoded width.
+                            let index = node.status().applied_count;
+                            let mut log_id = [0xa5; 16];
+                            log_id[14] = 24 + (index / 128) as u8;
+                            log_id[15] = 128 + (index % 128) as u8;
+                            let header = Header::<ManagementExtension>::builder().body(&body).build(&key, ManagementExtension {
+                                version: 1, log_id,
+                                group: GroupsExtensionArgs {
+                                    group_id: node.status().anchor.root,
+                                    action: GroupAction::Promote {
+                                        member: GroupMember::Individual(node.status().node_id),
+                                        access: Access::manage(),
+                                    },
+                                    dependencies: vec![dependency],
+                                },
+                            }).encode();
+                            dependency = node.ingest_management_record(&header, Some(&body)).await?;
+                            records.push(json!({"id": dependency.to_string(), "header": hex::encode(header)}));
+                        }
+                        println!("{}", json!({"event":"history-scaling", "records": records,
+                            "body_bytes": body_bytes, "members": node.status().members.len(), "count": node.status().applied_count}));
+                    }
                     "large-history" => {
                         use p2panda_auth::{Access, GroupsExtensionArgs, group::{GroupAction, GroupMember}};
                         use p2panda_core::{Hash, Header, SigningKey};

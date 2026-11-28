@@ -72,9 +72,37 @@ extern "C" {
     #[wasm_bindgen(catch, js_name = releaseNodeAndWait)]
     async fn release_node_and_wait(token: u32) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = readNode)]
-    async fn read_node(token: u32) -> Result<JsValue, JsValue>;
+    async fn read_node_parts(token: u32) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = cacheNode)]
+    fn cache_node(token: u32, version: &str, raw: &str) -> Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = saveNode)]
     async fn save_node(token: u32, previous: JsValue, next: String) -> Result<JsValue, JsValue>;
+}
+
+// Storage journals contain the original baseline plus append-only originals.
+// Decode with the same serde types used for ordinary snapshots and backups;
+// JavaScript must not round the node's u64 fields while hydrating them.
+async fn read_node(token: u32) -> Result<JsValue, JsValue> {
+    let stored = read_node_parts(token).await?;
+    if stored.is_null() || stored.is_string() {
+        return Ok(stored);
+    }
+    let part = |name: &str| -> Result<String, JsValue> {
+        js_sys::Reflect::get(&stored, &JsValue::from_str(name))?
+            .as_string()
+            .ok_or_else(|| error("browser replica history corrupt"))
+    };
+    #[derive(Deserialize)]
+    struct Originals(#[serde(with = "crate::management_record::stored_records")] Records);
+    let mut saved: SavedNode = serde_json::from_str(&part("base")?).map_err(error)?;
+    let Originals(records) = serde_json::from_str(&part("records")?).map_err(error)?;
+    for record in records {
+        saved.records.push(record);
+    }
+    saved.pending = serde_json::from_str(&part("pending")?).map_err(error)?;
+    let raw = serde_json::to_string(&saved).map_err(error)?;
+    cache_node(token, &part("version")?, &raw)?;
+    Ok(JsValue::from_str(&raw))
 }
 
 fn error(value: impl std::fmt::Display) -> JsValue {
@@ -94,8 +122,8 @@ impl Drop for Lease {
     }
 }
 
-/// One strict transaction stores each complete snapshot. Authorization and
-/// secret have distinct commits; the second cannot precede the verified first.
+/// Each strict transaction publishes one coherent node view. Replica receipt
+/// appends originals; authorization and secret retain their distinct commits.
 #[derive(Clone, Serialize, Deserialize)]
 struct SavedNode {
     version: u8,
@@ -584,6 +612,8 @@ struct GateState {
     qualification_updates: Option<n0_watcher::Watchable<u64>>,
     changes: crate::state_observation::StateChanges,
     installed_raw: Option<Arc<str>>,
+    other_state_bytes: usize,
+    version_is_snapshot: bool,
     request_handshake: Option<serde_json::Value>,
     receipt_delivery: Option<serde_json::Value>,
     migration_failure: Option<String>,
@@ -799,13 +829,34 @@ fn relay_probe_debug_details(
 }
 
 impl BrowserGate {
+    // Periodic permission rechecks reuse the committed storage version. A
+    // runtime refresh does not write or re-encode the node's growing history.
+    fn refresh(&self) {
+        let current = {
+            let gate = self.0.lock().unwrap();
+            gate.saved.clone().zip(gate.installed_raw.clone()).map(|(saved, version)| {
+                (saved, version, gate.other_state_bytes, gate.version_is_snapshot)
+            })
+        };
+        if let Some((saved, version, bytes, snapshot)) = current {
+            self.install_version(&saved, version, bytes, snapshot);
+        }
+    }
+
     fn install(&self, saved: &SavedNode) {
         let encoded = serde_json::to_string(saved).expect("serializable browser snapshot");
         self.install_encoded(saved, encoded.into());
     }
 
     fn install_encoded(&self, saved: &SavedNode, encoded: Arc<str>) {
+        let other_state_bytes = saved.other_state_bytes(encoded.len());
+        self.install_version(saved, encoded, other_state_bytes, true);
+    }
+
+    fn install_version(&self, saved: &SavedNode, encoded: Arc<str>, other_state_bytes: usize, version_is_snapshot: bool) {
         let mut gate = self.0.lock().unwrap();
+        gate.other_state_bytes = other_state_bytes;
+        gate.version_is_snapshot = version_is_snapshot;
         let network_changed = gate.saved.as_ref().is_some_and(|previous| {
             previous.invitation().ok().map(|value| value.anchor)
                 != saved.invitation().ok().map(|value| value.anchor)

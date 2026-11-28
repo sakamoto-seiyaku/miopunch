@@ -11,12 +11,23 @@ extern "C" {
         next: String,
         receipt: &str,
     ) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = checkNode)]
+    async fn check_node(token: u32, expected: &str) -> Result<bool, JsValue>;
+    #[wasm_bindgen(catch, js_name = saveReplica)]
+    async fn save_replica(
+        token: u32,
+        previous: &str,
+        added: &str,
+        pending: &str,
+    ) -> Result<String, JsValue>;
 }
 
 /// An optimistic edit stays bound to the disk version and lease it read.
 pub(super) struct NodeVersion<'a> {
     gate: &'a BrowserGate,
     previous: Arc<str>,
+    other_state_bytes: usize,
+    version_is_snapshot: bool,
     pub(super) lease: u32,
 }
 
@@ -28,13 +39,15 @@ pub(super) struct NodeWrite<'a> {
 
 impl BrowserGate {
     async fn read_version(&self) -> Result<(Box<SavedNode>, NodeVersion<'_>), JsValue> {
-        let (saved, raw, token, migration_owner) = {
+        let (saved, raw, token, migration_owner, other_state_bytes, version_is_snapshot) = {
             let state = self.0.lock().unwrap();
             (
                 Box::new(state.saved.as_ref().ok_or_else(rejected)?.clone()),
                 state.installed_raw.clone().ok_or_else(rejected)?,
                 state.lease.ok_or_else(rejected)?,
                 state.migration_owner.clone(),
+                state.other_state_bytes,
+                state.version_is_snapshot,
             )
         };
         let expected = if let Some(owner) = migration_owner {
@@ -49,7 +62,7 @@ impl BrowserGate {
         } else {
             raw.clone()
         };
-        if read_node(token).await?.as_string().as_deref() != Some(&expected) {
+        if !check_node(token, &expected).await? {
             return Err(error("browser service state changed or storage cleared"));
         }
         Ok((
@@ -57,6 +70,8 @@ impl BrowserGate {
             NodeVersion {
                 gate: self,
                 previous: raw,
+                other_state_bytes,
+                version_is_snapshot,
                 lease: token,
             },
         ))
@@ -92,9 +107,14 @@ impl BrowserGate {
         edit: impl FnOnce(&mut SavedNode) -> Result<T, JsValue>,
     ) -> Result<T, JsValue> {
         let (mut saved, mut write) = self.write_node().await?;
+        let before = (!write.version.version_is_snapshot).then(|| saved.clone());
         let result = edit(&mut saved)?;
         let raw = encode_saved(&saved)?;
-        if raw != write.version.previous.as_ref() {
+        let changed = match before {
+            Some(before) => raw != serde_json::to_string(&before).map_err(error)?,
+            None => raw != write.version.previous.as_ref(),
+        };
+        if changed {
             write.version.persist(&saved, raw, None, None).await?;
         }
         Ok(result)
@@ -110,6 +130,32 @@ impl BrowserGate {
         let (done, result) = tokio::sync::oneshot::channel();
         wasm_bindgen_futures::spawn_local(async move {
             let _ = done.send(gate.update_saved(edit).await);
+        });
+        result.await.map_err(error)?
+    }
+
+    /// Retain the writer until both the incremental strict commit and its live
+    /// authorization publication finish, even if a caller deadline drops the waiter.
+    pub(super) async fn ingest_replica_owned(
+        &self,
+        header: Vec<u8>,
+        body: Option<Vec<u8>>,
+    ) -> Result<Hash, JsValue> {
+        let gate = self.clone();
+        let (done, result) = tokio::sync::oneshot::channel();
+        wasm_bindgen_futures::spawn_local(async move {
+            let commit = async {
+                let (saved, mut write) = gate.write_node().await?;
+                let anchor = saved.invitation()?.anchor;
+                let id = crate::management_auth::decode_complete(&header, body.as_deref(), anchor)
+                    .map_err(error)?.hash();
+                let next = saved.merge_records(vec![(header, body)])?;
+                if next.records.len() != saved.records.len() || next.pending != saved.pending {
+                    write.version.persist_replica(&saved, &next).await?;
+                }
+                Ok(id)
+            }.await;
+            let _ = done.send(commit);
         });
         result.await.map_err(error)?
     }
@@ -133,8 +179,28 @@ impl NodeVersion<'_> {
         if let Some(files) = retire {
             files.reset_for_network();
         }
+        self.other_state_bytes = next.other_state_bytes(raw.len());
         self.previous = raw.into();
-        self.gate.install_encoded(next, self.previous.clone());
+        self.version_is_snapshot = true;
+        self.gate.install_version(next, self.previous.clone(), self.other_state_bytes, true);
+        Ok(())
+    }
+
+    async fn persist_replica(&mut self, previous: &SavedNode, next: &SavedNode) -> Result<(), JsValue> {
+        let previous_pending = serde_json::to_string(&previous.pending).map_err(error)?;
+        let pending = serde_json::to_string(&next.pending).map_err(error)?;
+        let added = next.records.delta_json(previous.records.len()).map_err(error)?;
+        let additions = next.records.len() - previous.records.len();
+        // Record tuple bytes are exempt from the existing other-state budget;
+        // the array delimiters and bounded pending set keep their exact sizes.
+        let commas = additions.saturating_sub(usize::from(previous.records.is_empty()));
+        let other_state_bytes = self.other_state_bytes - previous_pending.len() + pending.len() + commas;
+        SavedNode::check_other_state_size(other_state_bytes)?;
+        let version = save_replica(self.lease, &self.previous, &added, &pending).await?;
+        self.previous = version.into();
+        self.other_state_bytes = other_state_bytes;
+        self.version_is_snapshot = false;
+        self.gate.install_version(next, self.previous.clone(), other_state_bytes, false);
         Ok(())
     }
 
@@ -183,10 +249,16 @@ impl BrowserNetwork {
     ) -> Result<(), JsValue> {
         let lease = self.lease.as_ref().ok_or_else(rejected)?.0;
         let _guard = self.gate.2.lock().await;
+        let (other_state_bytes, version_is_snapshot) = {
+            let state = self.gate.0.lock().unwrap();
+            (state.other_state_bytes, state.version_is_snapshot)
+        };
         let mut version = NodeVersion {
             gate: &self.gate,
             lease,
             previous: self.committed.clone(),
+            other_state_bytes,
+            version_is_snapshot,
         };
         version
             .persist(&next, encode_saved(&next)?, receipt, None)
@@ -210,10 +282,14 @@ impl SavedNode {
     /// local limit on the rest of the snapshot, including unresolved records.
     pub(super) fn check_snapshot_size(&self, serialized_len: usize) -> Result<(), JsValue> {
         const OTHER_STATE_LIMIT: usize = 80 * 1024 * 1024;
-        let mut excess = serialized_len.saturating_sub(OTHER_STATE_LIMIT);
-        if excess == 0 {
+        if serialized_len <= OTHER_STATE_LIMIT {
             return Ok(());
         }
+        Self::check_other_state_size(self.other_state_bytes(serialized_len))
+    }
+
+    pub(super) fn other_state_bytes(&self, serialized_len: usize) -> usize {
+        let mut remaining = serialized_len;
         for node in std::iter::once(self).chain(self.migration.iter().map(|m| m.inactive.as_ref()))
         {
             let staged = node
@@ -222,12 +298,16 @@ impl SavedNode {
                 .chain(node.rotation_history.iter())
                 .flat_map(|page| &page.records);
             for record in node.records.iter().chain(staged) {
-                excess = excess
+                remaining = remaining
                     .saturating_sub(crate::management_record::stored_records::json_size(record));
-                if excess == 0 {
-                    return Ok(());
-                }
             }
+        }
+        remaining
+    }
+
+    fn check_other_state_size(bytes: usize) -> Result<(), JsValue> {
+        if bytes <= 80 * 1024 * 1024 {
+            return Ok(());
         }
         Err(error(
             "browser state outside management history is too large",
