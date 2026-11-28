@@ -39,6 +39,7 @@ pub mod management_auth;
 pub mod management_recovery;
 pub mod management_recovery_wire;
 mod migration_progress;
+mod management_orderer;
 pub mod management_store;
 mod sqlite_shutdown;
 pub mod manual_admission;

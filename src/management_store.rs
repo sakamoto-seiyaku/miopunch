@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use p2panda_auth::Access;
 use p2panda_auth::group::GroupCrdtError;
-use p2panda_core::{Hash, VerifyingKey};
+use p2panda_core::{Hash, Header, VerifyingKey};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 use thiserror::Error;
@@ -18,7 +18,10 @@ use crate::admission_progress::{
     AdmissionAttempt, AdmissionHistoryEntry, ApplicationProgress, RECENT_ADMISSION_ATTEMPTS,
 };
 use crate::admission_proof::{AdmissionScope, AdmissionSecret};
-use crate::management_auth::{AuthError, ManagementAuth, NetworkAnchor, decode_complete};
+use crate::management_auth::{
+    AuthError, ManagementAuth, ManagementExtension, NetworkAnchor, decode_complete,
+};
+use crate::management_orderer;
 use crate::manual_admission::{AdmissionRequest, AdmissionStage, ApprovedAdmission};
 
 pub use crate::management_record::ManagementRecord;
@@ -51,6 +54,8 @@ pub enum StoreError {
     Decode(#[from] p2panda_core::cbor::DecodeError),
     #[error("database is pinned to a different network anchor")]
     WrongAnchor,
+    #[error("pending management predecessors exceed the 4096-record or 16MiB budget")]
+    PendingBudget,
     #[error("admission generation is older, reused with a different secret, or invalid")]
     InvalidAdmission,
     #[error("admission and approved-material delivery are paused for secret rotation")]
@@ -105,6 +110,7 @@ pub(crate) struct LocalAdmissionDelivery<'a> {
 #[cfg(feature = "replica-test-hooks")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecordCheckpoint {
+    OrdererRecordVerified,
     MigrationValidated,
     MigrationSwitched,
     MigrationSourceExitCommitted,
@@ -312,6 +318,7 @@ impl ManagementStore {
             return Err(StoreError::WrongAnchor);
         }
 
+        management_orderer::initialize(&pool).await?;
         let empty = ManagementAuth::new(anchor);
         sqlx::query("INSERT OR IGNORE INTO management_view VALUES (1, 0, ?)")
             .bind(empty.member_view_bytes()?)
@@ -350,6 +357,7 @@ impl ManagementStore {
                 "saved Groups view differs from signed replay",
             ));
         }
+        management_orderer::restore(&pool, anchor).await?;
         let store = Self {
             pool,
             anchor,
@@ -827,12 +835,7 @@ impl ManagementStore {
         if changed.rows_affected() != 1 {
             return Err(StoreError::Corrupt("request is absent or already approved"));
         }
-        sqlx::query("INSERT OR IGNORE INTO management_records (id, header, body) VALUES (?, ?, ?)")
-            .bind(header.hash().as_bytes().as_slice())
-            .bind(record.header())
-            .bind(record.body())
-            .execute(&mut *tx)
-            .await?;
+        Self::insert_record(&mut tx, &header, record.header(), record.body()).await?;
         tx.commit().await?;
         self.changes.publish();
         Ok(())
@@ -875,7 +878,8 @@ impl ManagementStore {
         let header = record.verify_complete(self.anchor)?;
         let id = header.hash();
         let mut tx = self.pool.begin().await?;
-        let inserted = Self::insert_record(&mut tx, id, record.header(), record.body()).await?;
+        let inserted =
+            Self::insert_record(&mut tx, &header, record.header(), record.body()).await?;
         #[cfg(feature = "replica-test-hooks")]
         if inserted {
             self.observe(RecordCheckpoint::BeforeStorageCommit);
@@ -911,7 +915,8 @@ impl ManagementStore {
         let mut tx = self.pool.begin().await?;
         let mut next_count = self.applied_count;
         for (id, header, body) in additions {
-            Self::insert_record(&mut tx, id, header, body.as_deref()).await?;
+            let verified = next.header_by_hash(id).expect("accepted header");
+            Self::insert_record(&mut tx, &verified, header, body.as_deref()).await?;
             next_count += 1;
             Self::mark_record_applied(&mut tx, id.as_bytes(), next_count).await?;
         }
@@ -947,7 +952,10 @@ impl ManagementStore {
         let mut count = self.applied_count;
         for (header, body) in records.iter().skip(existing) {
             let id = Hash::digest(header);
-            Self::insert_record(&mut tx, id, header, body.as_deref()).await?;
+            let typed = verified
+                .header_by_hash(id)
+                .expect("verified history header");
+            Self::insert_record(&mut tx, &typed, header, body.as_deref()).await?;
             count += 1;
             Self::mark_record_applied(&mut tx, id.as_bytes(), count).await?;
         }
@@ -1039,21 +1047,13 @@ impl ManagementStore {
         }
     }
 
-    async fn insert_record(
+    pub(crate) async fn insert_record(
         connection: &mut sqlx::SqliteConnection,
-        id: Hash,
-        header: &[u8],
+        header: &Header<ManagementExtension>,
+        bytes: &[u8],
         body: Option<&[u8]>,
     ) -> Result<bool, StoreError> {
-        let inserted = sqlx::query(
-            "INSERT OR IGNORE INTO management_records (id, header, body) VALUES (?, ?, ?)",
-        )
-        .bind(id.as_bytes().as_slice())
-        .bind(header)
-        .bind(body)
-        .execute(connection)
-        .await?;
-        Ok(inserted.rows_affected() != 0)
+        management_orderer::insert(connection, header, bytes, body).await
     }
 
     async fn mark_record_applied(
@@ -1067,12 +1067,12 @@ impl ManagementStore {
         )
         .bind(order)
         .bind(id)
-        .execute(connection)
+        .execute(&mut *connection)
         .await?;
         if updated.rows_affected() != 1 {
             return Err(StoreError::Corrupt("record changed while applying"));
         }
-        Ok(())
+        management_orderer::applied(connection, id).await
     }
 
     async fn save_view(
@@ -1109,35 +1109,15 @@ impl ManagementStore {
         self.finish_pending_commit().await?;
         let mut applied = 0;
         loop {
-            let rows = sqlx::query(
-                "SELECT id, header, body FROM management_records
-                 WHERE applied_order IS NULL AND rejected_reason IS NULL ORDER BY arrival",
-            )
-            .fetch_all(&self.pool)
-            .await?;
-            let mut ready = None;
-            for row in rows {
-                let header_bytes: Vec<u8> = row.try_get("header")?;
-                let body: Option<Vec<u8>> = row.try_get("body")?;
-                let header = decode_complete(&header_bytes, body.as_deref(), self.anchor)?;
-                let requirements = header
-                    .extensions
-                    .group
-                    .dependencies
-                    .iter()
-                    .chain(header.backlink.iter());
-                if requirements
-                    .into_iter()
-                    .all(|id| self.auth.contains_operation(*id))
-                {
-                    let id: Vec<u8> = row.try_get("id")?;
-                    ready = Some((id, header_bytes, header));
-                    break;
-                }
-            }
-            let Some((id, bytes, header)) = ready else {
+            let Some(row) = management_orderer::next(&self.pool).await? else {
                 break;
             };
+            let id: Vec<u8> = row.try_get("id")?;
+            let bytes: Vec<u8> = row.try_get("header")?;
+            let body: Option<Vec<u8>> = row.try_get("body")?;
+            let header = decode_complete(&bytes, body.as_deref(), self.anchor)?;
+            #[cfg(feature = "replica-test-hooks")]
+            self.observe(RecordCheckpoint::OrdererRecordVerified);
             #[cfg(feature = "replica-test-hooks")]
             self.observe(RecordCheckpoint::AfterOrdererSelect);
             if interrupted(Checkpoint::AfterOrdererSelect) {
@@ -1159,14 +1139,17 @@ impl ManagementStore {
                 {
                     return Err(StoreError::Auth(error));
                 }
+                let mut tx = self.pool.begin().await?;
                 sqlx::query(
                     "UPDATE management_records SET rejected_reason = ?
                      WHERE id = ? AND applied_order IS NULL AND rejected_reason IS NULL",
                 )
                 .bind(error.to_string())
                 .bind(&id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
+                management_orderer::retire(&mut tx, &id).await?;
+                tx.commit().await?;
                 continue;
             }
             let next_count = self.applied_count + 1;
@@ -1558,7 +1541,10 @@ mod tests {
         }
     }
 
-    fn genesis(root: &SigningKey, admin: &SigningKey) -> (NetworkAnchor, ManagementRecord) {
+    pub(super) fn genesis(
+        root: &SigningKey,
+        admin: &SigningKey,
+    ) -> (NetworkAnchor, ManagementRecord) {
         let header = Header::<ManagementExtension>::builder()
             .build(
                 root,
@@ -1629,3 +1615,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "management_store_pending_tests.rs"]
+mod pending_tests;

@@ -1,0 +1,223 @@
+//! Durable readiness derived from complete verified originals. Applied history
+//! is unlimited; only records still lacking applied predecessors share a budget.
+use p2panda_core::Header;
+use sqlx::{Row, SqliteConnection, SqlitePool, sqlite::SqliteRow};
+
+use crate::{
+    management_auth::{ManagementExtension, NetworkAnchor, decode_complete},
+    management_record::{MAX_PAGE_BYTES, MAX_PAGE_RECORDS},
+    management_store::StoreError,
+};
+
+pub(crate) async fn initialize(pool: &SqlitePool) -> Result<(), StoreError> {
+    for statement in [
+        "CREATE TABLE IF NOT EXISTS management_requirements (
+            record BLOB NOT NULL, dependency BLOB NOT NULL,
+            PRIMARY KEY(record, dependency))",
+        "CREATE INDEX IF NOT EXISTS management_requirements_dependency
+            ON management_requirements(dependency,record)",
+        "CREATE TABLE IF NOT EXISTS management_waiting (
+            record BLOB PRIMARY KEY, arrival INTEGER NOT NULL,
+            missing INTEGER NOT NULL, bytes INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS management_waiting_ready
+            ON management_waiting(arrival) WHERE missing=0",
+        "CREATE TABLE IF NOT EXISTS management_pending_budget (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            records INTEGER NOT NULL, bytes INTEGER NOT NULL)",
+        "INSERT OR IGNORE INTO management_pending_budget VALUES(1,0,0)",
+    ] {
+        sqlx::query(statement).execute(pool).await?;
+    }
+    Ok(())
+}
+
+/// Index only unmet dependencies. A dependency becomes satisfied only in the
+/// same transaction that commits its Groups view, never when merely saved.
+async fn enqueue(
+    db: &mut SqliteConnection,
+    header: &Header<ManagementExtension>,
+    arrival: i64,
+    bytes: i64,
+) -> Result<i64, StoreError> {
+    let id = header.hash();
+    let mut missing = 0i64;
+    for dependency in header
+        .extensions
+        .group
+        .dependencies
+        .iter()
+        .chain(header.backlink.iter())
+    {
+        let inserted = sqlx::query(
+            "INSERT OR IGNORE INTO management_requirements(record,dependency)
+             SELECT ?,? WHERE NOT EXISTS(SELECT 1 FROM management_records
+                 WHERE id=? AND applied_order IS NOT NULL)",
+        )
+        .bind(id.as_bytes().as_slice())
+        .bind(dependency.as_bytes().as_slice())
+        .bind(dependency.as_bytes().as_slice())
+        .execute(&mut *db)
+        .await?;
+        missing += inserted.rows_affected() as i64;
+    }
+    sqlx::query("INSERT INTO management_waiting(record,arrival,missing,bytes) VALUES(?,?,?,?)")
+        .bind(id.as_bytes().as_slice())
+        .bind(arrival)
+        .bind(missing)
+        .bind(bytes)
+        .execute(db)
+        .await?;
+    Ok(missing)
+}
+
+/// Existing databases can hold originals from before the readiness index. Verify
+/// each pending original once on open and rebuild the derived rows atomically.
+/// Fetch one body at a time; a previously uncapped database need not fit in RAM.
+pub(crate) async fn restore(pool: &SqlitePool, anchor: NetworkAnchor) -> Result<(), StoreError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM management_requirements")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM management_waiting")
+        .execute(&mut *tx)
+        .await?;
+    let mut cursor = 0i64;
+    loop {
+        let Some(row) = sqlx::query(
+            "SELECT arrival,id,header,body FROM management_records
+             WHERE arrival>? AND applied_order IS NULL AND rejected_reason IS NULL
+             ORDER BY arrival LIMIT 1",
+        )
+        .bind(cursor)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            break;
+        };
+        let bytes: Vec<u8> = row.try_get("header")?;
+        let body: Option<Vec<u8>> = row.try_get("body")?;
+        let header = decode_complete(&bytes, body.as_deref(), anchor)?;
+        let id: Vec<u8> = row.try_get("id")?;
+        if id != header.hash().as_bytes() {
+            return Err(StoreError::Corrupt(
+                "pending record id differs from signed header",
+            ));
+        }
+        cursor = row.try_get("arrival")?;
+        enqueue(
+            &mut tx,
+            &header,
+            cursor,
+            (bytes.len() + body.as_ref().map_or(0, Vec::len)) as i64,
+        )
+        .await?;
+    }
+    // Old held originals can exceed today's limit. Preserve them and permit a
+    // ready predecessor; only further blocked growth must respect the budget.
+    sqlx::query(
+        "UPDATE management_pending_budget SET
+         records=(SELECT count(*) FROM management_waiting WHERE missing>0),
+         bytes=(SELECT coalesce(sum(bytes),0) FROM management_waiting WHERE missing>0)
+         WHERE singleton=1",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn insert(
+    db: &mut SqliteConnection,
+    header: &Header<ManagementExtension>,
+    bytes: &[u8],
+    body: Option<&[u8]>,
+) -> Result<bool, StoreError> {
+    let id = header.hash();
+    let inserted =
+        sqlx::query("INSERT OR IGNORE INTO management_records(id,header,body) VALUES(?,?,?)")
+            .bind(id.as_bytes().as_slice())
+            .bind(bytes)
+            .bind(body)
+            .execute(&mut *db)
+            .await?;
+    if inserted.rows_affected() == 0 {
+        return Ok(false);
+    }
+    let size = (bytes.len() + body.map_or(0, <[u8]>::len)) as i64;
+    if enqueue(db, header, inserted.last_insert_rowid(), size).await? > 0 {
+        let charged = sqlx::query(
+            "UPDATE management_pending_budget SET records=records+1,bytes=bytes+?
+             WHERE singleton=1 AND records<? AND bytes+?<=?",
+        )
+        .bind(size)
+        .bind(MAX_PAGE_RECORDS as i64)
+        .bind(size)
+        .bind(MAX_PAGE_BYTES as i64)
+        .execute(db)
+        .await?;
+        if charged.rows_affected() != 1 {
+            return Err(StoreError::PendingBudget);
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) async fn next(pool: &SqlitePool) -> Result<Option<SqliteRow>, StoreError> {
+    Ok(sqlx::query(
+        "SELECT r.id,r.header,r.body FROM management_waiting w
+         JOIN management_records r ON r.id=w.record
+         WHERE w.missing=0 ORDER BY w.arrival LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Quarantine and application both retire their own queue entry. Rejection does
+/// not satisfy dependants: those signed records still lack an applied ancestor.
+pub(crate) async fn retire(db: &mut SqliteConnection, id: &[u8]) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE management_pending_budget SET
+         records=records-(SELECT count(*) FROM management_waiting WHERE record=? AND missing>0),
+         bytes=bytes-(SELECT coalesce(sum(bytes),0) FROM management_waiting WHERE record=? AND missing>0)
+         WHERE singleton=1",
+    ).bind(id).bind(id).execute(&mut *db).await?;
+    sqlx::query("DELETE FROM management_requirements WHERE record=?")
+        .bind(id)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query("DELETE FROM management_waiting WHERE record=?")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn applied(db: &mut SqliteConnection, id: &[u8]) -> Result<(), StoreError> {
+    retire(db, id).await?;
+    // Only rows referenced by this predecessor's reverse edge can change. Those
+    // losing their last unmet requirement leave the blocked budget immediately.
+    sqlx::query(
+        "UPDATE management_pending_budget SET
+         records=records-(SELECT count(*) FROM management_requirements d
+            JOIN management_waiting w ON w.record=d.record WHERE d.dependency=? AND w.missing=1),
+         bytes=bytes-(SELECT coalesce(sum(w.bytes),0) FROM management_requirements d
+            JOIN management_waiting w ON w.record=d.record WHERE d.dependency=? AND w.missing=1)
+         WHERE singleton=1",
+    )
+    .bind(id)
+    .bind(id)
+    .execute(&mut *db)
+    .await?;
+    sqlx::query(
+        "UPDATE management_waiting SET missing=missing-1 WHERE record IN
+         (SELECT record FROM management_requirements WHERE dependency=?)",
+    )
+    .bind(id)
+    .execute(&mut *db)
+    .await?;
+    sqlx::query("DELETE FROM management_requirements WHERE dependency=?")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}

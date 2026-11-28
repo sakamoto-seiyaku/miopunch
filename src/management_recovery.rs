@@ -264,12 +264,8 @@ impl ManagementStore {
         if changed.rows_affected() != 1 {
             return Err(StoreError::Corrupt("root proof is absent"));
         }
-        sqlx::query("INSERT OR IGNORE INTO management_records (id, header, body) VALUES (?, ?, ?)")
-            .bind(id.as_bytes().as_slice())
-            .bind(record.header())
-            .bind(record.body())
-            .execute(&mut *tx)
-            .await?;
+        let header = record.verify_complete(self.anchor())?;
+        Self::insert_record(&mut tx, &header, record.header(), record.body()).await?;
         tx.commit().await?;
         #[cfg(feature = "replica-test-hooks")]
         self.observe(crate::management_store::RecordCheckpoint::RecoveryGrantCommitted);

@@ -324,12 +324,7 @@ impl ManagementStore {
                 "redemption request already has another result",
             ));
         }
-        sqlx::query("INSERT OR IGNORE INTO management_records(id,header,body) VALUES(?,?,?)")
-            .bind(header.hash().as_bytes().as_slice())
-            .bind(record.header())
-            .bind(record.body())
-            .execute(&mut *tx)
-            .await?;
+        Self::insert_record(&mut tx, &header, record.header(), record.body()).await?;
         #[cfg(feature = "replica-test-hooks")]
         self.observe(crate::management_store::RecordCheckpoint::BeforePrecodeCommit);
         tx.commit().await?;

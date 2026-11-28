@@ -463,6 +463,202 @@ async fn missing_dependency_is_saved_but_not_complete_then_out_of_order_duplicat
     c.close().await;
 }
 
+#[cfg(feature = "replica-test-hooks")]
+mod pending_orderer {
+    use super::*;
+    use miopunch_native_probe::management_store::{ManagementRecord, RecordCheckpoint};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Mutex;
+
+    static VERIFIED: AtomicUsize = AtomicUsize::new(0);
+    static SCENARIO: Mutex<()> = Mutex::const_new(());
+
+    fn observe(stage: RecordCheckpoint) {
+        if stage == RecordCheckpoint::OrdererRecordVerified {
+            VERIFIED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    async fn measure(count: usize, expected_waiting_reads: Option<usize>) {
+        let _scenario = SCENARIO.lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        let cp = directory.path().join("source");
+        let bp = directory.path().join("receiver");
+        let mut source = NativeNetwork::create(&cp).await.unwrap();
+        let mut receiver = join(&mut source, &bp).await;
+        let parent = add_record_with_log(
+            &source,
+            &cp,
+            source.status().anchor.genesis,
+            SigningKey::generate().verifying_key(),
+            None,
+            [255; 16],
+        );
+        let parent_id = Hash::digest(&parent);
+        let body = vec![9; 512];
+        let originals: Vec<_> = (0..count)
+            .map(|index| {
+                ManagementRecord::new(
+                    add_record_with_log(
+                        &source,
+                        &cp,
+                        parent_id,
+                        SigningKey::generate().verifying_key(),
+                        Some(&body),
+                        (index as u128).to_be_bytes(),
+                    ),
+                    Some(&body),
+                )
+            })
+            .collect();
+        let source_endpoint = endpoint(&source).await;
+        let mut receiving_endpoint = endpoint(&receiver).await;
+        for contact in 0..2 {
+            receiver.set_replica_checkpoint_observer(observe);
+            VERIFIED.store(0, Ordering::Relaxed);
+            let (client, server) =
+                connect(&receiving_endpoint, &source_endpoint, REPLICA_ALPN).await;
+            let started = std::time::Instant::now();
+            let (received, provided) = tokio::join!(
+                receiver.sync_replica(&client),
+                source.serve_replica_fixture(&server, &originals)
+            );
+            let elapsed = started.elapsed();
+            let verified = VERIFIED.load(Ordering::Relaxed);
+            eprintln!(
+                "PENDING_ORDERER count={count} contact={contact} orderer_verifications={verified} elapsed_ms={} received_ok={} provided_ok={}",
+                elapsed.as_millis(),
+                received.is_ok(),
+                provided.is_ok()
+            );
+            provided.unwrap();
+            let received = received.unwrap();
+            assert!(received.transport_done && received.applied.is_empty() && !received.complete());
+            assert_eq!(received.saved.len(), count);
+            assert_eq!(receiver.status().applied_count, 2);
+            if let Some(expected) = expected_waiting_reads {
+                assert_eq!(verified, expected);
+            }
+            client.close(0u32.into(), b"pending contact finished");
+            server.close(0u32.into(), b"pending contact finished");
+            if contact == 0 {
+                receiving_endpoint.close().await;
+                receiver.close().await;
+                let started = std::time::Instant::now();
+                receiver = NativeNetwork::open(&bp).await.unwrap();
+                eprintln!(
+                    "PENDING_ORDERER_REOPEN count={count} elapsed_ms={}",
+                    started.elapsed().as_millis()
+                );
+                receiving_endpoint = endpoint(&receiver).await;
+            }
+        }
+        // These are independent SQLite reads, not the replica's saved/applied report.
+        let sqlite = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(bp.join("management.sqlite"))
+                .read_only(true),
+        )
+        .await
+        .unwrap();
+        let pending: (i64, i64) = sqlx::query_as("SELECT count(*),coalesce(sum(length(header)+coalesce(length(body),0)),0) FROM management_records WHERE applied_order IS NULL AND rejected_reason IS NULL")
+            .fetch_one(&sqlite).await.unwrap();
+        assert_eq!(pending.0, count as i64);
+        assert_eq!(
+            pending.1 as usize,
+            originals
+                .iter()
+                .map(|r| r.header().len() + r.body().unwrap().len())
+                .sum::<usize>()
+        );
+        VERIFIED.store(0, Ordering::Relaxed);
+        let mut full = vec![ManagementRecord::new(parent, None)];
+        full.extend(originals.clone());
+        let mut complete = false;
+        for attempt in 0..4 {
+            let before = receiver.status().applied_count;
+            let (client, server) =
+                connect(&receiving_endpoint, &source_endpoint, REPLICA_ALPN).await;
+            let (received, provided) = tokio::join!(
+                receiver.sync_replica(&client),
+                source.serve_replica_fixture(&server, &full)
+            );
+            client.close(0u32.into(), b"unlock contact ended");
+            server.close(0u32.into(), b"unlock contact ended");
+            match (received, provided) {
+                (Ok(result), Ok(_)) => {
+                    assert!(result.complete());
+                    assert_eq!(result.received + result.reused, full.len());
+                    if attempt > 0 {
+                        assert!(result.reused > 0, "retry must retain the committed Have");
+                        assert!(
+                            result.received < full.len(),
+                            "retry must fetch only the gap"
+                        );
+                    }
+                    eprintln!(
+                        "PENDING_ORDERER_UNLOCK_COMPLETE count={count} contact={attempt} received={} reused={}",
+                        result.received, result.reused
+                    );
+                    complete = true;
+                    break;
+                }
+                (Err(miopunch_native_probe::offline_replica::ReplicaError::Transport), _)
+                | (Ok(_), Err(miopunch_native_probe::offline_replica::ReplicaError::Transport)) => {
+                    let after = receiver.status().applied_count;
+                    assert!(after > before, "ready drain must retain committed progress");
+                    eprintln!(
+                        "PENDING_ORDERER_UNLOCK_RESUME count={count} contact={attempt} before={before} applied={after}"
+                    );
+                }
+                (received, provided) => panic!(
+                    "valid held original rejected: received={received:?} provided={provided:?}"
+                ),
+            }
+        }
+        assert!(complete, "normal contacts must finish every held original");
+        assert_eq!(receiver.status().applied_count, count as i64 + 3);
+        for original in &originals {
+            let saved: (Vec<u8>, Option<Vec<u8>>, Option<i64>) = sqlx::query_as(
+                "SELECT header,body,applied_order FROM management_records WHERE id=?",
+            )
+            .bind(Hash::digest(original.header()).as_bytes().as_slice())
+            .fetch_one(&sqlite)
+            .await
+            .unwrap();
+            assert_eq!(saved.0.as_slice(), original.header());
+            assert_eq!(saved.1.as_deref(), original.body());
+            assert!(saved.2.is_some());
+        }
+        eprintln!(
+            "PENDING_ORDERER_UNLOCK count={count} orderer_verifications={}",
+            VERIFIED.load(Ordering::Relaxed)
+        );
+        sqlite.close().await;
+        receiving_endpoint.close().await;
+        source_endpoint.close().await;
+        receiver.close().await;
+        source.close().await;
+    }
+
+    #[tokio::test]
+    async fn legitimate_out_of_order_replica_cost_and_reopen() {
+        measure(16, None).await;
+        measure(32, None).await;
+    }
+
+    #[tokio::test]
+    async fn waiting_records_cross_pages_and_contacts_without_reverification() {
+        measure(128, Some(0)).await;
+        measure(256, Some(0)).await;
+    }
+
+    #[tokio::test]
+    async fn waiting_originals_are_not_reverified_until_their_predecessor_arrives() {
+        measure(32, Some(0)).await;
+    }
+}
+
 #[tokio::test]
 async fn unadmitted_identity_cannot_start_replication_or_read_history() {
     let dir = tempfile::tempdir().unwrap();
