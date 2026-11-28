@@ -11,11 +11,13 @@ import android.os.Binder;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.util.Log;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -34,6 +36,7 @@ public final class HostService extends Service {
     private final Binder binder = new Binder();
     private PowerManager.WakeLock wakeLock;
     private volatile boolean running;
+    private volatile boolean shutdownFailed;
 
     @Override public void onCreate() {
         super.onCreate();
@@ -59,17 +62,24 @@ public final class HostService extends Service {
     @Override public int onStartCommand(Intent intent, int flags, int id) {
         if (intent != null && QUIT.equals(intent.getAction())) { quit(); return START_NOT_STICKY; }
         if (stopping.get()) return START_NOT_STICKY;
-        workers.execute(() -> {
-            try {
-                JSONObject initialized = new JSONObject(NativeHost.initialize(getApplicationContext()));
-                if (!initialized.optBoolean("ok")) throw new IllegalStateException("initialization failed");
-                synchronized (this) {
-                    if (!running && new File(getFilesDir(), "node/node.key").isFile()) {
-                        startNode(new JSONObject().put("action", "open"), null);
+        try {
+            workers.execute(() -> {
+                if (stopping.get()) return;
+                try {
+                    JSONObject initialized = new JSONObject(NativeHost.initialize(getApplicationContext()));
+                    if (!initialized.optBoolean("ok")) throw new IllegalStateException("initialization failed");
+                    synchronized (this) {
+                        if (!stopping.get() && !running && new File(getFilesDir(), "node/node.key").isFile()) {
+                            startNode(new JSONObject().put("action", "open"), null);
+                        }
                     }
-                }
-            } catch (Exception failure) { writeState("startup_failed"); }
-        });
+                } catch (Exception failure) { if (!stopping.get()) writeState("startup_failed"); }
+            });
+        } catch (RejectedExecutionException ended) {
+            // Replacement/quit may retire the worker after the initial check.
+            if (!stopping.get() && !workers.isShutdown()) throw ended;
+            return START_NOT_STICKY;
+        }
         return START_STICKY;
     }
 
@@ -106,6 +116,7 @@ public final class HostService extends Service {
     public JSONObject snapshot() throws Exception {
         JSONObject value = new JSONObject().put("service_generation", generation).put("running", running)
             .put("stopping", stopping.get()).put("wake_lock_held", wakeLock != null && wakeLock.isHeld())
+            .put("shutdown_failed", shutdownFailed)
             .put("restore_after_reboot", getSharedPreferences("host", MODE_PRIVATE).getBoolean("restore_after_reboot", true))
             .put("pid", android.os.Process.myPid()).put("boot_elapsed_ms", android.os.SystemClock.elapsedRealtime());
         if (running) {
@@ -130,7 +141,17 @@ public final class HostService extends Service {
             boolean closed = false;
             try { closed = new JSONObject(NativeHost.stop()).optBoolean("ok"); }
             catch (Exception failure) { /* recorded below without secret input */ }
-            if (!closed) { writeState("shutdown_failed"); return; }
+            if (!closed) {
+                shutdownFailed = true;
+                Log.w("MioCubeHost", "Native stop failed; rechecking session ownership");
+                try { closed = !new JSONObject(NativeHost.running()).getBoolean("running"); }
+                catch (Exception unknown) { /* keep ownership until a later quit can confirm it */ }
+                if (!closed) {
+                    stopping.set(false);
+                    writeState("shutdown_failed");
+                    return;
+                }
+            }
             finishStopped();
           }
         }, "miopunch-stop").start();
