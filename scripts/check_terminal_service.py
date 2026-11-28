@@ -312,6 +312,7 @@ class TerminalRunner(WebRunner):
         self.record("controller", "authorized_reattach", {"same_workspace": True, "retained_job_effect": True})
         ended = consumer.call("terminal_end", address=provider.address, workspace=first)
         assert ended["ended"] is True and ended["workspace"] == first
+        consumer.call("terminal_end", ok=False, address=provider.address, workspace=first)
         assert consumer.call("terminal_list", address=provider.address)["workspaces"] == [second]
         consumer.call("terminal_cancel", attachment=reattached)
         self.send(consumer, attachments[1], "printf 'OTHER_WORKSPACE_ALIVE\\n'\n")

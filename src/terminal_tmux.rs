@@ -335,17 +335,11 @@ test -x /bin/bash
         terminal::validate_workspace(workspace)?;
         let _operation = self.operations.lock().await;
         let mut command = self.tmux()?;
+        // kill-session acknowledges destruction of the exact target. After the
+        // last session, exit-empty can shut down the server before a second command.
         command.args(["kill-session", "-t", &format!("={workspace}")]);
         if !Self::output(command, cancel).await?.0 {
             return Err("terminal workspace no longer exists or could not end".into());
-        }
-        if self
-            .list_unlocked(cancel)
-            .await?
-            .iter()
-            .any(|name| name == workspace)
-        {
-            return Err("terminal workspace did not end".into());
         }
         Ok(())
     }

@@ -460,10 +460,14 @@ class BrowserRunner(TerminalRunner):
         assert next(flow["channel"] for flow in after["operations"] if flow["channel"]) == channel
         assert not consumer.call("terminal_detach", attachment=attachment)["failed"]
         assert observer.is_alive(), "detaching the recovered channel must retain its workspace"
+        ended = consumer.call("terminal_end", address=provider.address, workspace=workspace)
+        assert ended["ended"] is True and ended["workspace"] == workspace, ended
+        self.until(lambda: not observer.is_alive(), "ending the last workspace must stop its tmux server")
         self.record("controller", "terminal_retry_retains_original_channel", {
             "same_attachment": attachment, "same_provider_channel": channel,
             "same_shell": True, "exactly_once_input_and_output": True,
             "workspace_retained_after_detach": True,
+            "last_workspace_ended": True,
             "first_failed_route": first, "second_attempt": restored,
             "same_original_deadline": True, "configured_retry_ms": retry_ms,
             "outage_and_recovery_seconds": time.monotonic() - started,
