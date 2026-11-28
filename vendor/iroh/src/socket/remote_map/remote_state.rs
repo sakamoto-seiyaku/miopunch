@@ -61,6 +61,7 @@ const LOCAL_PROBE_GRACE: Duration = Duration::from_millis(250);
 /// A connection-specific retry is needed after noq issues further path IDs.
 pub(crate) const PATH_IDENTIFIERS_UNAVAILABLE: &str =
     "path identifiers unavailable; retry explicit path";
+pub(crate) const PATH_IDENTIFIERS_RETRY_INTERVAL: Duration = Duration::from_millis(333);
 
 /// The latency at or under which we don't try to upgrade to a better path.
 const GOOD_ENOUGH_LATENCY: Duration = Duration::from_millis(10);
@@ -517,7 +518,7 @@ pub(super) struct RemoteStateActor {
     connections: FxHashMap<ConnId, ConnectionState>,
     member_activity: MemberActivity,
     #[cfg(feature = "miopunch-test-hooks")]
-    force_path_id_retry_once: Option<ConnId>,
+    force_path_id_retry: Option<PathIdRetry>,
     /// State of the actor and hooks into the rest of the remote endpoint.
     ///
     /// This is on a separate struct so that we can have parallel mutable borrows to
@@ -592,7 +593,33 @@ struct State {
     uses_path_health: bool,
 }
 
+#[cfg(feature = "miopunch-test-hooks")]
+struct PathIdRetry {
+    connection: ConnId,
+    pressure: Option<(
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    )>,
+}
+
 impl RemoteStateActor {
+    #[cfg(feature = "miopunch-test-hooks")]
+    fn test_defer_path_identifiers(&mut self, connection: ConnId) -> bool {
+        let Some(retry) = self
+            .force_path_id_retry
+            .as_ref()
+            .filter(|retry| retry.connection == connection)
+        else {
+            return false;
+        };
+        if let Some((held, attempts)) = &retry.pressure {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            held.load(std::sync::atomic::Ordering::Acquire)
+        } else {
+            self.force_path_id_retry = None;
+            true
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         endpoint_id: EndpointId,
@@ -617,7 +644,7 @@ impl RemoteStateActor {
             connections: FxHashMap::default(),
             member_activity: MemberActivity::default(),
             #[cfg(feature = "miopunch-test-hooks")]
-            force_path_id_retry_once: None,
+            force_path_id_retry: None,
             state: State {
                 endpoint_id,
                 metrics: metrics.clone(),
@@ -900,6 +927,11 @@ impl RemoteStateActor {
                 if own_candidate && tx.is_closed() {
                     return;
                 }
+                #[cfg(feature = "miopunch-test-hooks")]
+                if self.test_defer_path_identifiers(ConnId(conn_id)) {
+                    let _ = tx.send(Err(PATH_IDENTIFIERS_UNAVAILABLE));
+                    return;
+                }
                 let result = if let Some(state) = self.connections.get(&ConnId(conn_id)) {
                     let fused_bootstrap = state.purpose == ConnectionPurpose::Control
                         && state.member_paths.as_ref().is_some_and(|paths| matches!(&remote, TransportAddr::Custom(address)
@@ -1065,14 +1097,15 @@ impl RemoteStateActor {
                 if tx.is_closed() {
                     return;
                 }
+                #[cfg(feature = "miopunch-test-hooks")]
+                let defer_identifiers = self.test_defer_path_identifiers(ConnId(conn_id));
                 #[cfg(not(wasm_browser))]
                 trace!(conn_id, ?local, %remote, "opening requested data path");
                 let result = if let Some(state) = self.connections.get(&ConnId(conn_id)) {
                     if let Some(conn) = state.handle.upgrade() {
                         if conn.side().is_client() {
                             #[cfg(feature = "miopunch-test-hooks")]
-                            if self.force_path_id_retry_once == Some(ConnId(conn_id)) {
-                                self.force_path_id_retry_once = None;
+                            if defer_identifiers {
                                 let _ = tx.send(Err(PATH_IDENTIFIERS_UNAVAILABLE));
                                 return;
                             }
@@ -1162,21 +1195,24 @@ impl RemoteStateActor {
                 let _ = tx.send(result);
             }
             #[cfg(feature = "miopunch-test-hooks")]
-            RemoteStateMessage::TestForcePathIdRetry { conn_id, tx } => {
+            RemoteStateMessage::TestForcePathIdRetry { conn_id, pressure, tx } => {
                 let result = match self.connections.get(&ConnId(conn_id)) {
-                    Some(state) if state.purpose == ConnectionPurpose::Control => {
+                    Some(state) if state.permits_udp_traversal() => {
                         if state
                             .handle
                             .upgrade()
                             .is_some_and(|conn| conn.side().is_client())
                         {
-                            self.force_path_id_retry_once = Some(ConnId(conn_id));
+                            self.force_path_id_retry = Some(PathIdRetry {
+                                connection: ConnId(conn_id),
+                                pressure,
+                            });
                             Ok(())
                         } else {
                             Err("test retry requires a live dialing connection")
                         }
                     }
-                    _ => Err("test retry requires a restricted control connection"),
+                    _ => Err("test retry requires a restricted or qualified original connection"),
                 };
                 let _ = tx.send(result);
             }
@@ -3146,7 +3182,7 @@ impl State {
                             return Err(PATH_IDENTIFIERS_UNAVAILABLE);
                         }
                         self.scheduled_open_path =
-                            Some(Instant::now() + Duration::from_millis(333));
+                            Some(Instant::now() + PATH_IDENTIFIERS_RETRY_INTERVAL);
                         self.pending_open_paths.push_back(open_4tuple.clone());
                         trace!(?open_4tuple, ?ret, "scheduling open_path");
                         Ok(None)
@@ -3340,6 +3376,10 @@ pub(crate) enum RemoteStateMessage {
     #[cfg(feature = "miopunch-test-hooks")]
     TestForcePathIdRetry {
         conn_id: usize,
+        pressure: Option<(
+            Arc<std::sync::atomic::AtomicBool>,
+            Arc<std::sync::atomic::AtomicUsize>,
+        )>,
         tx: oneshot::Sender<Result<(), &'static str>>,
     },
     /// Attempts to open an additional control route on a restricted connection.

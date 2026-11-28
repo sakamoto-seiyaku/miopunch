@@ -17,7 +17,10 @@ use super::{
     Connection, ControlExchange, ControlHandle, ControlMessageFormat, RecvStream, RelayResourceUse,
     StreamKind, TransportAddr,
 };
-use crate::endpoint::{Endpoint, ObservationValidity, PathProbe};
+use crate::{
+    endpoint::{Endpoint, ObservationValidity, PathProbe},
+    socket::remote_map::PATH_IDENTIFIERS_RETRY_INTERVAL,
+};
 
 const PREFACE: &[u8] = b"iroh/member-direct/2\0";
 const MAX_CANDIDATES: usize = 2;
@@ -723,7 +726,7 @@ async fn watch(
             }
             let offer = tokio::select! {
                 biased;
-                _ = candidates.endpoint.inner.wait_network_generation_change(&generation), if traversal_interval.is_some() => continue,
+                _ = candidates.endpoint.inner.wait_network_generation_change(&generation) => continue,
                 Ok(()) = activity.changed() => continue,
                 Ok(()) = healthy_direct.changed() => continue,
                 Some(_) = paths.next(), if can_traverse => continue,
@@ -795,12 +798,48 @@ async fn process_candidate(
             .as_ref()
             .and_then(|policy| policy.member_fusion())
             .expect("member fusion");
-        let _position = fusion.building.acquire(connection.remote_id()).await;
-        let _ = time::timeout(
-            VALIDATION_LIMIT,
-            validate(candidates, connection, address),
-        )
-        .await;
+        let generation = candidates.endpoint.udp_network_generation();
+        let mut activity = candidates.activity.path_activity();
+        let validate_known = async {
+            let mut retrying = false;
+            loop {
+                if retrying && activity.wait_for(|active| *active).await.is_err() {
+                    return;
+                }
+                if !candidates.permits(&address) {
+                    return;
+                }
+                let active = *activity.borrow_and_update();
+                let result = tokio::select! { biased;
+                    _ = activity.wait_for(|active| !*active), if active => {
+                        retrying = true;
+                        continue;
+                    }
+                    result = async {
+                        let _position = fusion.building.acquire(connection.remote_id()).await;
+                        time::timeout(
+                            VALIDATION_LIMIT,
+                            validate(candidates, connection, address.clone()),
+                        ).await
+                    } => result,
+                };
+                if !matches!(result, Ok(Err(error)) if error.kind() == io::ErrorKind::WouldBlock) {
+                    return;
+                }
+                // Identifier pressure has not consumed this candidate. Release
+                // its node position before pacing another try on this same M.
+                // Actual path validation keeps its existing six-second limit.
+                retrying = true;
+                time::sleep(PATH_IDENTIFIERS_RETRY_INTERVAL).await;
+            }
+        };
+        tokio::select! { biased;
+            _ = fusion.shutdown.cancelled() => {},
+            _ = candidates.endpoint.inner.wait_network_generation_change(&generation) => {},
+            _ = validate_known => {},
+        }
+        // `watch` owns original-connection close cancellation, including a
+        // candidate still waiting for a building position or identifier retry.
     } else if let TransportAddr::Custom(local) = address
         && candidates
             .local_addresses(candidates.member_relay)

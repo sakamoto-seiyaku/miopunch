@@ -759,6 +759,29 @@ impl MemberFusionEndpoint {
         self.inner.fusion.udp_planner.test_disable_background();
     }
 
+    /// Hold the existing transient path-identifier failure on one original.
+    /// Count actual requests through the remote-state actor; no peer-global retry.
+    #[cfg(feature = "miopunch-test-hooks")]
+    #[doc(hidden)]
+    pub async fn test_hold_path_identifiers(
+        &self,
+        connection: &MemberConnection,
+        held: Arc<std::sync::atomic::AtomicBool>,
+        attempts: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> io::Result<()> {
+        self.inner
+            .endpoint
+            .inner
+            .inner
+            .test_hold_path_identifiers(
+                connection.remote_id(),
+                connection.stable_id(),
+                held,
+                attempts,
+            )
+            .await
+    }
+
     /// Apply the ordinary test path mask to an admitted fused original.
     #[cfg(feature = "miopunch-test-hooks")]
     #[doc(hidden)]

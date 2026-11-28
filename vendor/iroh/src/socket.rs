@@ -1992,6 +1992,30 @@ impl EndpointInner {
     }
 
     #[cfg(feature = "miopunch-test-hooks")]
+    pub(crate) async fn test_hold_path_identifiers(
+        &self,
+        remote: EndpointId,
+        conn_id: usize,
+        held: Arc<std::sync::atomic::AtomicBool>,
+        attempts: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> io::Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.sock
+            .try_send_remote_state_msg(
+                remote,
+                RemoteStateMessage::TestForcePathIdRetry {
+                    conn_id,
+                    pressure: Some((held, attempts)),
+                    tx,
+                },
+            )
+            .map_err(|_| io::Error::other("remote state unavailable"))?;
+        rx.await
+            .map_err(|_| io::Error::other("remote state stopped"))?
+            .map_err(io::Error::other)
+    }
+
+    #[cfg(feature = "miopunch-test-hooks")]
     pub(crate) async fn test_force_path_id_retry_once(
         &self,
         remote: EndpointId,
@@ -2001,7 +2025,11 @@ impl EndpointInner {
         self.sock
             .try_send_remote_state_msg(
                 remote,
-                RemoteStateMessage::TestForcePathIdRetry { conn_id, tx },
+                RemoteStateMessage::TestForcePathIdRetry {
+                    conn_id,
+                    pressure: None,
+                    tx,
+                },
             )
             .map_err(|_| io::Error::other("remote state unavailable"))?;
         rx.await

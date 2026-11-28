@@ -16,6 +16,8 @@ use tracing::{Span, error, trace};
 
 #[cfg(not(wasm_browser))]
 pub(crate) use self::remote_state::MemberUdpPathWork;
+#[cfg(not(wasm_browser))]
+pub(crate) use self::remote_state::PATH_IDENTIFIERS_RETRY_INTERVAL;
 pub(crate) use self::remote_state::PATH_IDENTIFIERS_UNAVAILABLE;
 pub(crate) use self::remote_state::{MemberPathPolicy, PathStateReceiver};
 use self::remote_state::RemoteStateActor;

@@ -318,6 +318,206 @@ async fn explicit_tcp_contact_upgrades_the_original_relay_on_wildcard_listeners(
     pair.close().await;
 }
 
+#[tokio::test]
+async fn explicit_tcp_retries_identifiers_on_original_member() {
+    known_tcp_identifier_pressure(Duration::from_millis(50)).await;
+}
+
+#[tokio::test]
+async fn explicit_tcp_identifier_pressure_outlives_one_validation_window() {
+    known_tcp_identifier_pressure(Duration::from_millis(6500)).await;
+}
+
+async fn known_tcp_identifier_pressure(during: Duration) {
+    let pair = Pair::bind(Ipv4Addr::UNSPECIFIED, [false; 2], None, None).await;
+    let ids = pair.connections.each_ref().map(MemberConnection::stable_id);
+    let mut stream = OriginalStream::open(&pair.connections[0], &pair.connections[1], 0).await;
+    let held = Arc::new(AtomicBool::new(true));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    pair.endpoints[0]
+        .test_hold_path_identifiers(&pair.connections[0], held.clone(), attempts.clone())
+        .await
+        .unwrap();
+    let reachable = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), pair.sockets[1].port());
+    let reachable = TransportAddr::Custom(TcpTransport::address(reachable));
+    let target = EndpointAddr::new(pair.endpoints[1].id()).with_addrs([reachable.clone()]);
+    let start = Instant::now();
+    pair.endpoints[0].learn_path_candidates(target).await;
+    time::timeout(BUSINESS_LIMIT, async {
+        while attempts.load(Relaxed) == 0 {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the known address reaches the explicit open request");
+    time::sleep(during).await;
+    stream.round_trip(1).await;
+    let pressure_attempts = attempts.load(Relaxed);
+    if during > Duration::from_secs(6) {
+        assert!(
+            pressure_attempts > 1,
+            "temporary pressure does not finish the known candidate"
+        );
+    }
+    assert!(
+        pressure_attempts <= during.as_millis() as usize / 333 + 2,
+        "identifier pressure must be paced rather than busy-looping: {pressure_attempts}"
+    );
+    assert!(
+        pair.traffic
+            .iter()
+            .all(|traffic| traffic.sent_packets.load(Relaxed) == 0),
+        "no TCP candidate was opened while identifiers were unavailable"
+    );
+    held.store(false, std::sync::atomic::Ordering::Release);
+    let selected = time::timeout(BUSINESS_LIMIT, wait_for_selected_tcp(&pair, start)).await;
+    for sequence in 2..=8 {
+        stream.round_trip(sequence).await;
+    }
+    pair.assert_original(ids);
+    let carries_original = pair.connections[0].paths().iter().any(|path| {
+        path.is_selected()
+            && path.remote_addr() == &reachable
+            && path.stats().frame_tx.stream > 0
+            && path.stats().frame_rx.stream > 0
+    });
+    let total_attempts = attempts.load(Relaxed);
+    eprintln!(
+        "KNOWN_PATH_ID_PRESSURE stable={ids:?} stream={} held_ms={} pressure_attempts={pressure_attempts} total_attempts={total_attempts} same_address={reachable} carried_original={carries_original}",
+        stream.stream_id,
+        during.as_millis()
+    );
+    pair.close().await;
+    assert!(
+        selected.is_ok() && carries_original,
+        "the same known address must recover after transient identifier pressure on the original stream"
+    );
+}
+
+#[tokio::test]
+async fn original_close_stops_known_candidate_identifier_retries() {
+    stopped_identifier_wait(false).await;
+}
+
+#[tokio::test]
+async fn network_generation_stops_old_identifier_wait_and_accepts_the_fresh_same_hint() {
+    stopped_identifier_wait(true).await;
+}
+
+async fn stopped_identifier_wait(network_change: bool) {
+    let pair = Pair::bind(Ipv4Addr::UNSPECIFIED, [false; 2], None, None).await;
+    let ids = pair.connections.each_ref().map(MemberConnection::stable_id);
+    let mut stream = OriginalStream::open(&pair.connections[0], &pair.connections[1], 0).await;
+    let held = Arc::new(AtomicBool::new(true));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    pair.endpoints[0]
+        .test_hold_path_identifiers(&pair.connections[0], held.clone(), attempts.clone())
+        .await
+        .unwrap();
+    let reachable = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), pair.sockets[1].port());
+    let reachable = TransportAddr::Custom(TcpTransport::address(reachable));
+    let target = EndpointAddr::new(pair.endpoints[1].id()).with_addrs([reachable.clone()]);
+    pair.endpoints[0]
+        .learn_path_candidates(target.clone())
+        .await;
+    time::timeout(BUSINESS_LIMIT, async {
+        while attempts.load(Relaxed) < 2 {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the original candidate is waiting across paced identifier retries");
+    if network_change {
+        pair.endpoints[0].network_change().await;
+    } else {
+        pair.connections[0].test_close(0, b"stop known identifier wait");
+        pair.connections[0].closed().await;
+    }
+    // Allow an actor request already in flight at invalidation to settle, then
+    // span two complete retry intervals without admitting any new request.
+    time::sleep(Duration::from_millis(40)).await;
+    let stopped = attempts.load(Relaxed);
+    time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(
+        attempts.load(Relaxed),
+        stopped,
+        "closed or old-generation candidates must not keep retrying on the original"
+    );
+    assert!(
+        pair.traffic
+            .iter()
+            .all(|traffic| traffic.sent_packets.load(Relaxed) == 0)
+    );
+    held.store(false, std::sync::atomic::Ordering::Release);
+    if network_change {
+        stream.round_trip(1).await;
+        let after = Instant::now();
+        pair.endpoints[0].learn_path_candidates(target).await;
+        time::timeout(BUSINESS_LIMIT, wait_for_selected_tcp(&pair, after))
+            .await
+            .unwrap();
+        for sequence in 2..=8 {
+            stream.round_trip(sequence).await;
+        }
+        assert!(pair.connections[0].paths().iter().any(|path| {
+            path.is_selected()
+                && path.remote_addr() == &reachable
+                && path.stats().frame_tx.stream > 0
+                && path.stats().frame_rx.stream > 0
+        }));
+    }
+    pair.assert_original(ids);
+    eprintln!(
+        "KNOWN_PATH_ID_STOP network_change={network_change} stable={ids:?} stream={} stopped_attempts={stopped} final_attempts={}",
+        stream.stream_id,
+        attempts.load(Relaxed)
+    );
+    pair.close().await;
+}
+
+#[tokio::test]
+async fn refused_explicit_tcp_candidate_is_not_retried_as_identifier_pressure() {
+    let unlistened = TcpSocket::new_v4().unwrap();
+    unlistened.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let address = unlistened.local_addr().unwrap();
+    assert_eq!(
+        TcpStream::connect(address).await.unwrap_err().kind(),
+        io::ErrorKind::ConnectionRefused
+    );
+    let pair = Pair::bind(Ipv4Addr::UNSPECIFIED, [false; 2], None, None).await;
+    // Activate and drain the already learned relay hint before counting the
+    // explicit TCP request: the counter covers the whole original member.
+    let _warm = OriginalStream::open(&pair.connections[0], &pair.connections[1], 0).await;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    pair.endpoints[0]
+        .test_hold_path_identifiers(
+            &pair.connections[0],
+            Arc::new(AtomicBool::new(false)),
+            attempts.clone(),
+        )
+        .await
+        .unwrap();
+    pair.endpoints[0]
+        .learn_path_candidates(
+            EndpointAddr::new(pair.endpoints[1].id())
+                .with_addrs([TransportAddr::Custom(TcpTransport::address(address))]),
+        )
+        .await;
+    keep_relay(
+        &pair,
+        "explicit-refused-no-identifier-retry",
+        Duration::from_secs(7),
+    )
+    .await;
+    assert_eq!(
+        attempts.load(Relaxed),
+        1,
+        "a real refused carrier finishes its validation instead of restarting the explicit request"
+    );
+    assert!(pair.traffic[0].failed_circuits.load(Relaxed) > 0);
+    pair.close().await;
+}
+
 async fn wait_for_selected_tcp(pair: &Pair, after: Instant) {
     while !pair.connections.iter().all(|connection| connection.paths().iter().any(|path| {
         path.is_selected()
