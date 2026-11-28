@@ -1464,6 +1464,14 @@ impl NativeStreamCut {
     }
 
     async fn new_policy(pause_ready: bool, policy: miopunch_native_probe::forwarding::ChannelPolicy) -> Self {
+        Self::new_configured(pause_ready, policy, |_| {}).await
+    }
+
+    async fn new_configured(
+        pause_ready: bool,
+        policy: miopunch_native_probe::forwarding::ChannelPolicy,
+        configure_signaling: impl Fn(&mut ResourceConfig),
+    ) -> Self {
         use miopunch_native_probe::tcp_transport::{DATA_TRANSPORT_ID, TcpTransport};
         let broker = relay_contact_broker::Broker::new().await;
         let relay = relay().await;
@@ -1486,6 +1494,7 @@ impl NativeStreamCut {
             resources.business_channel = policy.clone();
             resources.tcp_direct_disabled = false;
             resources.tcp_listen = Some((Ipv4Addr::LOCALHOST, 0).into());
+            configure_signaling(resources);
         };
         let provider = reopen_with_resources(&root.path().join("provider"), configure).await;
         let [provider_route]: [String; 1] = broker.datagram_routes().try_into().unwrap();
@@ -1869,6 +1878,145 @@ async fn a_silent_repair_contact_leaves_time_for_the_live_alternative() {
     }
     eprintln!("MIO154 silent-first backup_dials=1 original_reply={first_reply:?}");
     cut.close().await;
+}
+
+#[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
+#[path = "support/irc_wire_proxy.rs"]
+mod irc_wire_proxy;
+
+#[tokio::test]
+#[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
+#[ignore = "owned IRCd and disposable network namespace required"]
+async fn silent_mqtt_repair_reaches_real_irc_on_the_original_native_stream() {
+    native_irc_repair(false).await;
+}
+
+#[tokio::test]
+#[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
+#[ignore = "owned IRCd and disposable network namespace required"]
+async fn single_slow_irc_repair_keeps_the_original_remaining_deadline() {
+    native_irc_repair(true).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
+async fn native_irc_repair(slow_only: bool) {
+    use miopunch_native_probe::irc_transport::TRANSPORT_ID;
+    let server = std::env::var("MIOPUNCH_IRC_SERVER").expect("owned Ergo server required");
+    let irc = irc_wire_proxy::Proxy::new(server.parse().unwrap()).await;
+    let mut cut = NativeStreamCut::new_configured(false, Default::default(), |resources| {
+        resources.defaults.resources.push(Resource {
+            url: format!("irc://{}/", irc.address),
+            uses: [ResourceUse::Signaling].into(),
+            limitation: "owned Ergo wire boundary for original-member repair".into(),
+        });
+    })
+    .await;
+    let invitation = cut.pair.provider.invitation().await.unwrap();
+    let route = invitation
+        .address()
+        .addrs
+        .iter()
+        .find_map(|route| match route {
+            iroh::TransportAddr::Custom(route) if route.id() == TRANSPORT_ID => Some(route.clone()),
+            _ => None,
+        })
+        .expect("the real IRC binding is ready");
+    let iroh::TransportAddr::Custom(mqtt) = cut.contact[0].addrs.first().unwrap() else {
+        unreachable!()
+    };
+    let mqtt_before = cut.independent_dials(0);
+    let irc_before = irc.frames();
+    let original = cut
+        .pair
+        .consumer
+        .test_member_connection(cut.pair.target.id)
+        .await
+        .unwrap();
+    let direct = cut.block_direct_tcp();
+    if slow_only {
+        irc.hold();
+    } else {
+        cut.broker.mute_datagrams();
+    }
+    let fault_at = irc_wire_proxy::now_ms();
+    cut.proxy.cancel();
+    // Deliberately learn these contacts after the original has lost its path:
+    // an in-band attempt must observe the new contact in this same round.
+    original.learn_repair_contacts(if slow_only {
+        vec![route]
+    } else {
+        vec![mqtt.clone(), route]
+    });
+    cut.sender.write_all(&2u64.to_be_bytes()).await.unwrap();
+    if !slow_only {
+        wait_until(|| cut.independent_dials(0) > mqtt_before).await;
+    }
+    let started = Instant::now();
+    let contact_observed_at = irc_wire_proxy::now_ms();
+    if slow_only {
+        wait_until(|| irc.frames() > irc_before).await;
+        sleep(Duration::from_millis(3300)).await;
+        assert!(original.close_reason().is_none());
+        irc.release();
+    }
+    timeout(IO, async {
+        wait_until(|| irc.frames() > irc_before).await;
+        assert!(direct.iter().any(|fault| fault.dropped() > 0));
+        drop(direct);
+        let mut bytes = [0; 8];
+        cut.receiver.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(bytes, 2u64.to_be_bytes());
+        cut.receiver.write_all(&bytes).await.unwrap();
+        cut.sender.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(bytes, 2u64.to_be_bytes());
+    }).await.expect("the real IRC opportunity restores the original stream within the original remaining lifetime");
+    let first_reply = started.elapsed();
+    if slow_only {
+        assert!(first_reply >= Duration::from_millis(3300));
+    } else {
+        assert_eq!(cut.independent_dials(0), mqtt_before + 1);
+    }
+    wait_until(|| {
+        cut.status()
+            .iter()
+            .zip(&cut.before)
+            .all(|(now, before)| replacement_on_selected_binding(now, before).is_some())
+    })
+    .await;
+    let repaired = cut.status();
+    sequence_reply(&mut cut.sender, &mut cut.receiver, 3).await;
+    for (side, current) in cut.status().iter().enumerate() {
+        assert_eq!(current["connection"], cut.before[side]["connection"]);
+        assert_eq!(current["stream"], cut.before[side]["stream"]);
+        assert!(selected_path(current).unwrap()["last_ack_age_ms"].is_u64());
+        let selected = selected_path(&repaired[side]).unwrap();
+        assert!(same_tcp_binding(selected_path(current).unwrap(), selected));
+        assert!(
+            current["paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|candidate| {
+                    let previous = repaired[side]["paths"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|path| path["id"] == candidate["id"])
+                        .map_or(0, |path| path["rx_stream_frames"].as_u64().unwrap());
+                    same_tcp_binding(candidate, selected)
+                        && candidate["rx_stream_frames"].as_u64().unwrap() > previous
+                })
+        );
+    }
+    eprintln!(
+        "REPAIR_IRC slow_only={slow_only} original_reply={first_reply:?} irc_frames={} fault_unix_ms={fault_at} contact_observed_unix_ms={contact_observed_at} hold_unix_ms={:?} sequences=[2,3] before={:?} after={:?}",
+        irc.frames() - irc_before,
+        irc.hold_times_ms(),
+        cut.before,
+        cut.status()
+    );
+    cut.close().await;
+    irc.close().await;
 }
 
 #[tokio::test]

@@ -1358,7 +1358,12 @@ impl MemberRepairContacts {
             if routes.is_empty() {
                 break;
             }
-            let share = deadline;
+            let share = if routes.len() > 1 {
+                dial::split_deadline(deadline, routes.len() as u32)
+                    .min(Instant::now() + REPAIR_LIMIT)
+            } else {
+                deadline
+            };
             let route = routes.remove(0);
             let target = EndpointAddr::new(peer).with_addrs([TransportAddr::Custom(route.clone())]);
             let result = tokio::select! { biased;
@@ -1419,16 +1424,27 @@ async fn repair_path(
                     let in_band_repaired = if let Some(exchange) = &in_band {
                         let cancel = shutdown.child_token();
                         let _guard = cancel.clone().drop_guard();
-                        let has_contact = learned
-                            .borrow()
-                            .iter()
-                            .any(|route| endpoint.inner.permits_custom_bootstrap(route));
+                        let mut current_contacts = learned.clone();
+                        let contact_available = async {
+                            if current_contacts
+                                .wait_for(|routes| routes.iter().any(|route| {
+                                    endpoint.inner.permits_custom_bootstrap(route)
+                                }))
+                                .await
+                                .is_err()
+                            {
+                                std::future::pending::<()>().await;
+                            }
+                        };
+                        let stalled_with_contact = async {
+                            tokio::join!(contact_available, wait_for_stalled_repair_control(&original));
+                        };
                         let result = tokio::select! { biased;
                             _ = active.wait_for(|active| !*active) => Err(io::ErrorKind::Interrupted.into()),
                             result = repair_original(&original, exchange, end.min(Instant::now() + REPAIR_LIMIT), cancel) => result,
                             // A failed carrier gets a chance to show fresh ACK progress
                             // before it can use the full original-control budget.
-                            _ = wait_for_stalled_repair_control(&original), if has_contact => Err(io::ErrorKind::TimedOut.into()),
+                            _ = stalled_with_contact => Err(io::ErrorKind::TimedOut.into()),
                         };
                         result.is_ok()
                     } else {

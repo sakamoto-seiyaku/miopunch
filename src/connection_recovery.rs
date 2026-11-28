@@ -13,7 +13,7 @@ use iroh::endpoint::{
     ControlMessageFormat, DataCandidatePath, MemberRepairContacts,
 };
 use iroh::{EndpointAddr, TransportAddr, endpoint::Connection};
-use std::{io, sync::Arc};
+use std::{io, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use crate::connection_recovery_core::binding;
@@ -196,6 +196,7 @@ fn check_repair_membership(
 struct FusedRecovery<'a> {
     endpoint: &'a iroh::endpoint::RestrictedEndpoint,
     contact: Option<(TransportAddr, n0_future::time::Instant)>,
+    authenticated: AtomicBool,
 }
 
 impl core::RecoveryEndpoint for FusedRecovery<'_> {
@@ -208,9 +209,14 @@ impl core::RecoveryEndpoint for FusedRecovery<'_> {
         options: ConnectOptions,
     ) -> io::Result<Self::Control> {
         let options = match &self.contact {
-            Some((route, reach_by)) => options
-                .with_bootstrap_route(route.clone())
-                .with_caller_deadline(*reach_by),
+            Some((route, reach_by)) => {
+                let options = options.with_bootstrap_route(route.clone());
+                if self.authenticated.load(Ordering::Relaxed) {
+                    options
+                } else {
+                    options.with_caller_deadline(*reach_by)
+                }
+            }
             None => options,
         };
         self.endpoint
@@ -236,6 +242,13 @@ impl core::RecoveryEndpoint for FusedRecovery<'_> {
                     _ => io::ErrorKind::Other,
                 };
                 io::Error::new(kind, error)
+            })
+            .inspect(|_control| {
+                self.authenticated.store(true, Ordering::Relaxed);
+                #[cfg(feature = "replica-test-hooks")]
+                eprintln!("REPAIR_CONTACT_AUTH at_unix_ms={} control={} peer={}",
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis(),
+                    _control.stable_id(), _control.remote_id());
             })
     }
 
@@ -298,6 +311,7 @@ pub(crate) async fn recover_member_path(
                 let route_deadline = core::contact_deadline(&contact, deadline);
                 let contact_endpoint = FusedRecovery {
                     endpoint: endpoint.endpoint(),
+                    authenticated: AtomicBool::new(false),
                     contact: Some((
                         TransportAddr::Custom(route.clone()),
                         reach_by.min(route_deadline),
@@ -536,6 +550,7 @@ pub(crate) async fn serve_path_recovery(
             };
             let fused_endpoint = FusedRecovery {
                 endpoint: endpoint.endpoint(),
+                authenticated: AtomicBool::new(false),
                 contact: None,
             };
             let validate = |candidate| async {
@@ -811,6 +826,7 @@ pub(crate) async fn recover_original_exchange(
         lease.seal_outgoing_hello()?;
         let adapter = FusedRecovery {
             endpoint: endpoint.endpoint(),
+            authenticated: AtomicBool::new(false),
             contact: None,
         };
         tokio::time::timeout_at(
@@ -835,5 +851,118 @@ pub(crate) async fn recover_original_exchange(
         _ = original.closed() => Err(io::ErrorKind::NotConnected.into()),
         _ = cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),
         result = tokio::time::timeout_at(deadline, work) => result.map_err(|_| io::ErrorKind::TimedOut)?,
+    }
+}
+
+#[cfg(test)]
+mod contact_deadline_tests {
+    use super::*;
+    use crate::connection_recovery_core::RecoveryEndpoint as _;
+    use crate::tcp_transport::{TcpTransport, Traffic};
+    use iroh::endpoint::{AdmissionOutcome, ControlConfirmation, EndpointAdmission};
+    use std::{net::Ipv4Addr, time::Duration};
+
+    #[derive(Debug)]
+    struct ControlOnly;
+    impl EndpointAdmission for ControlOnly {
+        async fn admit(&self, _: &ControlConnection) -> io::Result<AdmissionOutcome> {
+            Ok(AdmissionOutcome::ControlOnlyWithConfirmation(
+                ControlConfirmation::new(async { Ok(()) }),
+            ))
+        }
+        fn is_current(&self, connection: &ControlConnection) -> bool {
+            connection.close_reason().is_none()
+        }
+    }
+
+    async fn endpoint(carrier: Arc<TcpTransport>) -> iroh::endpoint::RestrictedEndpoint {
+        iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .clear_relay_transports()
+            .add_custom_transport(carrier)
+            .alpns(vec![CONNECTION_RECOVERY_ALPN.to_vec()])
+            .restricted_application(ControlOnly)
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    async fn accept(
+        endpoint: &iroh::endpoint::RestrictedEndpoint,
+    ) -> io::Result<ControlConnection> {
+        endpoint
+            .accept()
+            .await
+            .ok_or(io::ErrorKind::NotConnected)?
+            .accept_control()
+            .map_err(io::Error::other)?
+            .await
+            .map_err(io::Error::other)
+    }
+
+    #[tokio::test]
+    async fn authenticated_same_route_fallback_outlives_the_first_reach_share() {
+        let client_carrier = Arc::new(TcpTransport::new(
+            Ipv4Addr::LOCALHOST,
+            Arc::new(Traffic::default()),
+        ));
+        let server_carrier = Arc::new(TcpTransport::new(
+            Ipv4Addr::LOCALHOST,
+            Arc::new(Traffic::default()),
+        ));
+        let client = endpoint(client_carrier).await;
+        let server = endpoint(server_carrier.clone()).await;
+        let route = TransportAddr::Custom(TcpTransport::address(
+            server_carrier.bound_socket_addr().unwrap(),
+        ));
+        let target = EndpointAddr::new(server.id()).with_addrs([route.clone()]);
+        let reach_by = n0_future::time::Instant::now() + Duration::from_millis(500);
+        let deadline = reach_by + Duration::from_secs(3);
+        let recovery = FusedRecovery {
+            endpoint: &client,
+            contact: Some((route, reach_by)),
+            authenticated: AtomicBool::new(false),
+        };
+        let (first, peer) = tokio::try_join!(
+            recovery.connect_repair_control(
+                target.clone(),
+                ConnectOptions::new().with_caller_deadline(deadline)
+            ),
+            accept(&server),
+        )
+        .unwrap();
+        assert_eq!(first.remote_id(), server.id());
+        assert_eq!(peer.remote_id(), client.id());
+        let request = first.open_control_exchange().await.unwrap();
+        let format = ControlMessageFormat::Fixed { length: 1 };
+        request.send_message(format, &[1]).await.unwrap();
+        let response = peer.accept_control_exchange().await.unwrap();
+        assert_eq!(response.recv_message(format).await.unwrap(), [1]);
+        // A real authenticated responder declines TCP only after the initial
+        // reach share. The core fallback must use the original caller deadline.
+        tokio::time::sleep_until(reach_by + Duration::from_millis(20)).await;
+        response.send_message(format, &[0]).await.unwrap();
+        assert_eq!(request.recv_message(format).await.unwrap(), [0]);
+        first.close(0u32.into(), b"TCP negotiation unsupported");
+        peer.close(0u32.into(), b"TCP negotiation unsupported");
+        let (fallback, fallback_peer) = tokio::time::timeout_at(deadline, async {
+            tokio::try_join!(
+                recovery.connect_repair_control(
+                    target,
+                    ConnectOptions::new().with_caller_deadline(deadline)
+                ),
+                accept(&server),
+            )
+        })
+        .await
+        .unwrap()
+        .expect("an authenticated route keeps the original deadline for core fallback");
+        assert_eq!(fallback.remote_id(), server.id());
+        assert_eq!(fallback_peer.remote_id(), client.id());
+        assert!(n0_future::time::Instant::now() < deadline);
+        fallback.close(0u32.into(), b"fallback verified");
+        fallback_peer.close(0u32.into(), b"fallback verified");
+        tokio::join!(client.close(), server.close());
     }
 }
