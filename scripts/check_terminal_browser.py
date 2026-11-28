@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from check_forwarding import Runner
 from check_terminal_service import TerminalRunner, WorkspaceObserver
 from check_web_service import HttpTarget, OwnedNode
-from forwarding_local_resources import configure_local_resources
+from forwarding_local_resources import RelayBlackout, configure_local_resources
 from web_browser_runtime import WebBrowser
 from web_content_gateway import ContentGateway
 from web_process_owner import register_process
@@ -326,7 +326,153 @@ class BrowserRunner(TerminalRunner):
             "global_cancel_released_pending_and_attachment_owners": True,
             "healthy_peer_reattached_after_cancel": True})
 
+    def recovery_retry(self):
+        self.poll_seconds = .1
+        cancelling = self.case == "recovery-cancel"
+        expiring = self.case == "recovery-expiry"
+        retry_ms = 5000 if cancelling else 1000
+        configure_local_resources(self, self.args, owner_factory=register_process)
+        configured = json.loads(self.native_configuration.read_text())
+        blackout = RelayBlackout(self, configured["replacement"][0]["url"])
+        configured["replacement"][0]["url"] = blackout.url
+        configured.update(udp_direct_disabled=True, tcp_direct_disabled=True,
+                          maintenance=dict(standby_member_limit=0, exploration_interval_ms=60000,
+                                           contact_timeout_ms=10000))
+        self.native_configuration.write_text(json.dumps(configured))
+        self.configuration = json.dumps(dict(rtc_enabled=False, relays=[blackout.url],
+            maintenance=dict(contact_timeout_ms=10000, path_retry_base_ms=retry_ms,
+                             exploration_interval_ms=60000)))
+        provider = OwnedNode(self, "recovery-provider")
+        directory = self.private / "recovery-terminal"
+        provider.call("terminal_enable", directory=str(directory))
+        browser = self.browser()
+        invitation = self.private / "recovery-invitation"
+        provider.call("issue_precode", path=str(invitation), seconds=600, max_uses=1)
+        status = browser.call("start", "join", self.configuration, invitation.read_text())
+        assert browser.call("request_join", False) == "Complete"
+        browser.call("sync_services", provider.identity)
+        consumer = BrowserTerminalNode(browser, status["id"])
+        workspace = consumer.call("terminal_create", address=provider.address)["workspace"]
+        observer = WorkspaceObserver(self, directory)
+        observer.observe_server()
+        attachment = consumer.call("terminal_attach", address=provider.address, workspace=workspace)["id"]
+        self.send(consumer, attachment, "stty -echo; printf '%s' $$ > shell-before; printf 'before\\n' > observed; printf 'RECOVERY_'; printf 'READY\\n'\n")
+        self.read_until(consumer, attachment, b"RECOVERY_READY")
+        shell = (directory/workspace/"shell-before").read_bytes()
+        before = provider.call("terminal_status")
+        channel = next(flow["channel"] for flow in before["operations"] if flow["channel"])
+        assert browser.call("terminal_recovery_watch")
+        started = time.monotonic()
+        blackout.paused.set()
+        try:
+            def attempted_again():
+                current = browser.call("terminal_recovery_state")
+                assert current["terminal"]["active_operations"] == 1, current
+                if cancelling:
+                    return bool(current["dials"] and current["dials"][0].get("result") == "failed")
+                return len(current["dials"]) >= 2
+
+            self.until(attempted_again,
+                       "a failed first dial must retry the original terminal attachment", seconds=80)
+            waiting = browser.call("terminal_recovery_state")
+            first = waiting["dials"][0]
+            assert first["result"] == "failed" and first["reason"] == "transport", waiting
+            assert 59000 <= first["budgetMs"] <= 60000, first
+            assert waiting["terminal"]["active_operations"] == waiting["terminal"]["attachment_handles"] == 1
+            paused = blackout.snapshot()
+            assert paused["paused_waits"] > 0 and paused["forwarded_bytes"] > 0, paused
+            if cancelling:
+                assert len(waiting["dials"]) == 1, waiting
+                self.send(consumer, attachment, "printf 'cancelled\\n' >> observed\n")
+                cancel_started = time.monotonic()
+                cancelled = consumer.call("terminal_cancel", attachment=attachment)
+                cancel_seconds = time.monotonic() - cancel_started
+                assert cancel_seconds < 2 and cancelled["cancelled"], cancelled
+                blackout.paused.clear()
+                time.sleep(retry_ms/1000 + .25)
+                stopped = browser.call("terminal_recovery_state")
+                assert stopped["terminal"]["active_operations"] == stopped["terminal"]["attachment_handles"] == 0
+                assert len(stopped["dials"]) == 1, stopped
+                assert (directory/workspace/"observed").read_bytes() == b"before\n"
+                assert observer.is_alive(), "cancelling an attachment must retain its workspace"
+                assert workspace in consumer.call("terminal_list", address=provider.address)["workspaces"]
+                self.record("controller", "terminal_retry_cancelled_during_peer_backoff", {
+                    "cancel_seconds": cancel_seconds, "configured_retry_ms": retry_ms,
+                    "first_failed_route": first, "later_dials": 0,
+                    "queued_input_not_executed_after_transport_restored": True,
+                    "workspace_retained": True, "same_peer_setup_queue_released": True})
+                return
+            second = waiting["dials"][1]
+            assert second["startedMs"] - first["endedMs"] >= retry_ms - 50, waiting
+            assert abs((first["startedMs"] + first["budgetMs"])
+                       - (second["startedMs"] + second["budgetMs"])) <= 100, waiting
+            if expiring:
+                self.send(consumer, attachment, "printf 'expired\\n' >> observed\n")
+                remaining_started = time.monotonic()
+                self.until(lambda: browser.call("terminal_recovery_state")["terminal"]["active_operations"] == 0,
+                           "retries cannot extend the original recovery deadline",
+                           seconds=second["budgetMs"]/1000 + 3)
+                remaining_seconds = time.monotonic() - remaining_started
+                assert remaining_seconds >= second["budgetMs"]/1000 - 2
+                reply = consumer.call("terminal_read", attachment=attachment, timeout_ms=100)
+                while reply.get("attached") and not reply.get("pending"):
+                    reply = consumer.call("terminal_read", attachment=attachment, timeout_ms=100)
+                assert not reply.get("attached") and reply["failed"], reply
+                detached = consumer.call("terminal_detach", attachment=attachment)
+                assert detached["failed"] and not detached["workspace_ended"], detached
+                blackout.paused.clear()
+                self.until(lambda: provider.call("terminal_status")["attachment_process_owners"] == 0,
+                           "provider's retained attachment must also expire", seconds=5)
+                assert (directory/workspace/"observed").read_bytes() == b"before\n"
+                assert observer.is_alive(), "recovery expiry must retain its workspace"
+                self.record("controller", "terminal_retry_expires_at_original_deadline", {
+                    "first_failed_route": first, "second_attempt": second,
+                    "same_original_deadline": True, "remaining_seconds": remaining_seconds,
+                    "failed_reported_after_recovery_expiry": True,
+                    "queued_input_not_executed": True, "workspace_retained": True})
+                return
+            self.send(consumer, attachment, "printf '%s' $$ > shell-after; printf 'recovered\\n' >> observed; printf 'RECOVERY_'; printf 'ONCE\\n'\n")
+        finally:
+            blackout.paused.clear()
+        # Relay reconnection may itself be in backoff. Keep the original
+        # channel window, then allow the ordinary application read to finish.
+        delivered = bytearray()
+        deadline = time.monotonic() + second["budgetMs"] / 1000 + 5
+        while b"RECOVERY_ONCE" not in delivered and time.monotonic() < deadline:
+            reply = consumer.call("terminal_read", attachment=attachment, timeout_ms=100)
+            assert reply.get("attached"), reply
+            if reply.get("message", {}).get("type") == "bytes":
+                delivered.extend(reply["message"]["data"])
+        assert delivered.count(b"RECOVERY_ONCE") == 1, bytes(delivered)
+        restored = browser.call("terminal_recovery_state")["dials"][1]
+        assert restored["result"] == "succeeded", restored
+        assert restored["endedMs"] <= first["startedMs"] + first["budgetMs"] + 100, restored
+        # A later read must not deliver the same confirmed application bytes.
+        for _ in range(3):
+            reply = consumer.call("terminal_read", attachment=attachment, timeout_ms=100)
+            if reply.get("message", {}).get("type") == "bytes":
+                delivered.extend(reply["message"]["data"])
+        assert delivered.count(b"RECOVERY_ONCE") == 1, bytes(delivered)
+        assert (directory/workspace/"observed").read_bytes() == b"before\nrecovered\n"
+        assert (directory/workspace/"shell-after").read_bytes() == shell
+        after = provider.call("terminal_status")
+        assert after["attachment_process_owners"] == 1
+        assert next(flow["channel"] for flow in after["operations"] if flow["channel"]) == channel
+        assert not consumer.call("terminal_detach", attachment=attachment)["failed"]
+        assert observer.is_alive(), "detaching the recovered channel must retain its workspace"
+        self.record("controller", "terminal_retry_retains_original_channel", {
+            "same_attachment": attachment, "same_provider_channel": channel,
+            "same_shell": True, "exactly_once_input_and_output": True,
+            "workspace_retained_after_detach": True,
+            "first_failed_route": first, "second_attempt": restored,
+            "same_original_deadline": True, "configured_retry_ms": retry_ms,
+            "outage_and_recovery_seconds": time.monotonic() - started,
+            "relay_blackout": paused})
+
     def scenario(self):
+        if self.case in {"recovery-retry", "recovery-cancel", "recovery-expiry"}:
+            self.recovery_retry()
+            return
         if self.case == "contact-isolation":
             self.contact_isolation()
             return

@@ -530,7 +530,7 @@ impl AttemptContext {
         Self::new(self.deadline, self.cancellation.child_token())
     }
 
-    async fn run<T>(
+    pub(crate) async fn run<T>(
         &self,
         work: impl Future<Output = Result<T, ConnectError>>,
     ) -> Result<T, ConnectError> {
@@ -604,7 +604,7 @@ impl ConnectError {
         }
     }
 }
-enum ContactDialFailure {
+pub(crate) enum ContactDialFailure {
     Unavailable(ConnectError),
     Terminal(ConnectError),
 }
@@ -612,6 +612,12 @@ impl ContactDialFailure {
     fn error(&self) -> &ConnectError {
         match self {
             Self::Terminal(error) | Self::Unavailable(error) => error,
+        }
+    }
+
+    fn into_error(self) -> ConnectError {
+        match self {
+            Self::Unavailable(error) | Self::Terminal(error) => error,
         }
     }
 }
@@ -1275,9 +1281,29 @@ impl ConnectionCoordinator {
         wire_alpn: &[u8],
         attempt: AttemptContext,
     ) -> Result<Connection, ConnectError> {
-        self.connect_delivery(target, wire_alpn, attempt, false)
+        self.connect_alpn_classified(target, wire_alpn, attempt)
+            .await
+            .map_err(ContactDialFailure::into_error)
+    }
+
+    /// Internal recovery keeps reachability separate from protected failures;
+    /// public connection entry points retain their original error variants.
+    pub(crate) async fn connect_alpn_classified(
+        &self,
+        target: iroh::EndpointAddr,
+        wire_alpn: &[u8],
+        attempt: AttemptContext,
+    ) -> Result<Connection, ContactDialFailure> {
+        self.connect_delivery_classified(
+            target,
+            wire_alpn,
+            attempt,
+            false,
+            AttemptLog::new(AttemptRole::Initiator, "connect"),
+        )
             .await?
             .business()
+            .map_err(ContactDialFailure::Terminal)
     }
     pub(crate) fn connect_delivery(
         &self,
@@ -1297,22 +1323,38 @@ impl ConnectionCoordinator {
 
     async fn connect_delivery_logged(
         &self,
-        mut target: iroh::EndpointAddr,
+        target: iroh::EndpointAddr,
         wire_alpn: &[u8],
         attempt: AttemptContext,
         control_only: bool,
         log: AttemptLog,
     ) -> Result<ConnectionDelivery, ConnectError> {
+        self.connect_delivery_classified(target, wire_alpn, attempt, control_only, log)
+            .await
+            .map_err(ContactDialFailure::into_error)
+    }
+
+    async fn connect_delivery_classified(
+        &self,
+        mut target: iroh::EndpointAddr,
+        wire_alpn: &[u8],
+        attempt: AttemptContext,
+        control_only: bool,
+        log: AttemptLog,
+    ) -> Result<ConnectionDelivery, ContactDialFailure> {
         let purpose =
-            SessionPurpose::from_alpn(wire_alpn).ok_or(ConnectError::ProtocolUnsupported)?;
-        let qualified = attempt
-            .run(async {
+            SessionPurpose::from_alpn(wire_alpn)
+                .ok_or(ContactDialFailure::Terminal(ConnectError::ProtocolUnsupported))?;
+        // The caller clock classifies cancellation/deadline as terminal while
+        // the route result retains the existing reachability classification.
+        let qualified = attempt.run(async {
+            let routes = async {
                 #[allow(unused_mut)]
                 let mut recent_routes: Vec<TransportAddr> = Vec::new();
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(contacts) = &self.member_contacts {
                     for (address, source) in contacts.candidates(target.id).await
-                        .map_err(|e| ConnectError::Transport(e.to_string()))?
+                        .map_err(|e| ContactDialFailure::Terminal(ConnectError::Transport(e.to_string())))?
                     {
                         if matches!(source, iroh::endpoint::MemberDialSource::Recent) {
                             recent_routes.push(address.clone());
@@ -1321,7 +1363,7 @@ impl ConnectionCoordinator {
                     }
                 }
                 if purpose.requires_data() && self.permitted == 0 {
-                    return Err(ConnectError::DataPathUnavailable);
+                    return Err(ContactDialFailure::Terminal(ConnectError::DataPathUnavailable));
                 }
                 target.addrs.retain(|address| match address {
                     TransportAddr::Ip(_) => self.permitted & UDP != 0,
@@ -1343,7 +1385,7 @@ impl ConnectionCoordinator {
                 target.addrs.extend(active_ips.iter().cloned());
                 let member_relay_fallbacks = self.member_relay_fallbacks.as_deref();
                 if target.addrs.is_empty() && member_relay_fallbacks.is_none_or(<[_]>::is_empty) {
-                    return Err(ConnectError::DataPathUnavailable);
+                    return Err(ContactDialFailure::Terminal(ConnectError::DataPathUnavailable));
                 }
                 let is_active_ip = |address: &TransportAddr| {
                     matches!(address, TransportAddr::Ip(_))
@@ -1486,7 +1528,7 @@ impl ConnectionCoordinator {
                 };
                 let mut last_unavailable = match preferred {
                     Ok(route) => return Ok(route),
-                    Err(ContactDialFailure::Terminal(error)) => return Err(error),
+                    Err(error @ ContactDialFailure::Terminal(_)) => return Err(error),
                     Err(ContactDialFailure::Unavailable(error)) => error,
                 };
                 let mut public_contact = target.clone();
@@ -1522,7 +1564,7 @@ impl ConnectionCoordinator {
                             .await
                         {
                             Ok(connection) => return Ok(connection),
-                            Err(ContactDialFailure::Terminal(error)) => return Err(error),
+                            Err(error @ ContactDialFailure::Terminal(_)) => return Err(error),
                             Err(ContactDialFailure::Unavailable(error)) => last_unavailable = error,
                         }
                     }
@@ -1556,11 +1598,11 @@ impl ConnectionCoordinator {
                             .await
                         {
                             Ok(connection) => return Ok(connection),
-                            Err(ContactDialFailure::Terminal(error)) => return Err(error),
+                            Err(error @ ContactDialFailure::Terminal(_)) => return Err(error),
                             Err(ContactDialFailure::Unavailable(error)) => last_unavailable = error,
                         }
                     }
-                    return Err(last_unavailable);
+                    return Err(ContactDialFailure::Unavailable(last_unavailable));
                 }
                 match self
                     .dial(
@@ -1574,7 +1616,7 @@ impl ConnectionCoordinator {
                     .await
                 {
                     Ok(connection) => return Ok(connection),
-                    Err(ContactDialFailure::Terminal(error)) => return Err(error),
+                    Err(error @ ContactDialFailure::Terminal(_)) => return Err(error),
                     Err(ContactDialFailure::Unavailable(error)) => last_unavailable = error,
                 }
                 if !inactive_ips.is_empty() {
@@ -1591,13 +1633,15 @@ impl ConnectionCoordinator {
                         .await
                     {
                         Ok(connection) => return Ok(connection),
-                        Err(ContactDialFailure::Terminal(error)) => return Err(error),
+                        Err(error @ ContactDialFailure::Terminal(_)) => return Err(error),
                         Err(ContactDialFailure::Unavailable(error)) => last_unavailable = error,
                     }
                 }
-                Err(last_unavailable)
-            })
-            .await?;
+                Err(ContactDialFailure::Unavailable(last_unavailable))
+            };
+            Ok(routes.await)
+        }).await
+            .map_err(ContactDialFailure::Terminal)??;
         let learning = attempt
             .run(async {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1614,15 +1658,15 @@ impl ConnectionCoordinator {
             .await;
         if let Err(error) = learning {
             qualified.discard();
-            return Err(error);
+            return Err(ContactDialFailure::Terminal(error));
         }
         if attempt.cancellation.is_cancelled() {
             qualified.discard();
-            return Err(ConnectError::Cancelled);
+            return Err(ContactDialFailure::Terminal(ConnectError::Cancelled));
         }
         if n0_future::time::Instant::now() >= attempt.deadline {
             qualified.discard();
-            return Err(ConnectError::DeadlineExceeded);
+            return Err(ContactDialFailure::Terminal(ConnectError::DeadlineExceeded));
         }
         Ok(qualified.deliver(purpose))
     }
@@ -3024,6 +3068,21 @@ where
 #[cfg(test)]
 mod active_wire_tests {
     use super::*;
+
+    #[test]
+    fn contact_availability_keeps_its_classification_after_route_selection() {
+        let unavailable = ContactDialFailure::Unavailable(ConnectError::Transport("same cause".into()));
+        let terminal = ContactDialFailure::Terminal(ConnectError::Transport("same cause".into()));
+        assert_eq!(unavailable.error().to_string(), terminal.error().to_string());
+        assert!(matches!(&unavailable, ContactDialFailure::Unavailable(ConnectError::Transport(_))));
+        assert!(matches!(&terminal, ContactDialFailure::Terminal(ConnectError::Transport(_))));
+        assert!(matches!(unavailable.into_error(), ConnectError::Transport(_)));
+        assert!(matches!(terminal.into_error(), ConnectError::Transport(_)));
+        assert!(matches!(ContactDialFailure::Unavailable(ConnectError::DataPathUnavailable).into_error(),
+            ConnectError::DataPathUnavailable));
+        assert!(matches!(ContactDialFailure::Terminal(ConnectError::IdentityOrAdmissionRejected).into_error(),
+            ConnectError::IdentityOrAdmissionRejected));
+    }
 
     #[test]
     fn admission_classification_uses_the_original_cause() {

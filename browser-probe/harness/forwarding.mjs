@@ -386,6 +386,30 @@ async function dispatch({ actor: name, op, args = [] }) {
     dialStarted: window.terminalContact.dialStarted, settled: window.terminalContact.settled,
     ok: window.terminalContact.ok, terminal: JSON.parse(window.node.terminal_status()),
   }));
+  if (op === 'terminal_recovery_watch') return actor.page.evaluate(() => {
+    const fixture = window.terminalRecovery = { dials: [] };
+    const debug = console.debug;
+    console.debug = function(message, ...values) {
+      try {
+        const event = JSON.parse(message);
+        if (event.event === 'connection-timeline' && event.phase === 'route-dial' && event.source === 'connect') {
+          if (event.result === 'started' && event.detail.input.budgetMs > 15000) {
+            fixture.dials.push({ attempt: event.localAttemptId, startedMs: event.monotonicMs,
+              budgetMs: event.detail.input.budgetMs });
+          } else {
+            const dial = fixture.dials.find(dial => dial.attempt === event.localAttemptId);
+            if (dial) Object.assign(dial, { endedMs: event.monotonicMs, result: event.result,
+              reason: event.detail?.output?.reason });
+          }
+        }
+      } catch {}
+      debug.call(this, message, ...values);
+    };
+    return true;
+  });
+  if (op === 'terminal_recovery_state') return actor.page.evaluate(() => ({
+    dials: window.terminalRecovery.dials, terminal: JSON.parse(window.node.terminal_status()),
+  }));
   if (op === 'begin_serve_admission') return actor.page.evaluate(() => {
     window.pendingAdmission = window.node.serve_admission(false);
     return { scheduled: true };

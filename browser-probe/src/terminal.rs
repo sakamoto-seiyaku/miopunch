@@ -4,7 +4,15 @@ use crate::business_channel::{
     BusinessChannel, ChannelBudget, ChannelTransport,
 };
 use crate::forwarding::{ChannelOrigin, ChannelRequest};
+use crate::connection_coordinator::{AttemptContext, ConnectError, ContactDialFailure};
 use std::sync::Arc;
+
+fn recovery_error(error: ConnectError) -> crate::business_channel::ChannelFailure {
+    match error {
+        ConnectError::DeadlineExceeded => crate::business_channel::RecoveryExpired.into(),
+        error => error.into(),
+    }
+}
 impl ChannelTransport for Connection {
     fn network_interrupted(&self) -> bool {
         matches!(
@@ -153,24 +161,41 @@ impl BrowserTerminal {
         ),
         crate::business_channel::ChannelFailure,
     > {
+        let attempt = AttemptContext::new(at, owner.cancel.clone());
+        // Recovering attachments share the node's existing per-peer setup
+        // queue. A failed dial cannot start a parallel retry or a fresh clock.
+        let contact = owner.contact.clone();
+        let _contact = attempt.run(async { Ok(contact.lock().await) }).await.map_err(recovery_error)?;
         loop {
+            let saved = gate.service_snapshot().map_err(|_| "terminal policy unavailable")?;
             if !BrowserGate::permits(
-                &gate
-                    .service_snapshot()
-                    .map_err(|_| "terminal policy unavailable")?,
+                &saved,
                 address.id,
                 terminal::TERMINAL_ALPN,
             ) {
                 return Err("terminal authorization ended".into());
             }
-            let next = coordinator
-                .connect_alpn(
+            let next = match coordinator
+                .connect_alpn_classified(
                     address.clone(),
                     terminal::TERMINAL_ALPN,
-                    crate::connection_coordinator::AttemptContext::new(at, owner.cancel.clone()),
+                    attempt.clone(),
                 )
                 .await
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            {
+                Ok(connection) => connection,
+                Err(ContactDialFailure::Unavailable(_)) => {
+                    let delay = Duration::from_millis(saved.resources.as_ref()
+                        .map(|resources| resources.maintenance.path_retry_base_ms)
+                        .unwrap_or_else(|| BrowserMaintenancePolicy::default().path_retry_base_ms));
+                    attempt.run(async {
+                        n0_future::time::sleep(delay).await;
+                        Ok(())
+                    }).await.map_err(recovery_error)?;
+                    continue;
+                }
+                Err(ContactDialFailure::Terminal(error)) => return Err(recovery_error(error)),
+            };
             self.attach(owner, next.clone())
                 .map_err(|_| "terminal owner ended")?;
             request.resume = true;
