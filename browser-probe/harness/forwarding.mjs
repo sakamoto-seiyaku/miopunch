@@ -363,6 +363,29 @@ async function dispatch({ actor: name, op, args = [] }) {
     window.node = await window.api.BrowserNetwork[action](config, invitation);
     return JSON.parse(window.node.status());
   }, args);
+  if (op === 'terminal_contact_start') {
+    await actor.page.evaluate(peer => {
+      const fixture = window.terminalContact = { dialStarted: false, settled: false };
+      const debug = console.debug;
+      console.debug = function(message, ...values) {
+        try {
+          const event = JSON.parse(message);
+          if (event.event === 'connection-timeline' && event.phase === 'route-dial' && event.result === 'started') fixture.dialStarted = true;
+        } catch {}
+        debug.call(this, message, ...values);
+      };
+      fixture.promise = window.node.request_terminal(peer, JSON.stringify({ operation: 'list' }))
+        .then(() => { fixture.ok = true; }, () => { fixture.ok = false; })
+        .finally(() => { fixture.settled = true; console.debug = debug; });
+    }, args[0]);
+    await actor.page.waitForFunction(() => window.terminalContact.dialStarted, null, { timeout: 5000 });
+    return actor.page.evaluate(() => ({ dialStarted: window.terminalContact.dialStarted,
+      settled: window.terminalContact.settled, terminal: JSON.parse(window.node.terminal_status()) }));
+  }
+  if (op === 'terminal_contact_state') return actor.page.evaluate(() => ({
+    dialStarted: window.terminalContact.dialStarted, settled: window.terminalContact.settled,
+    ok: window.terminalContact.ok, terminal: JSON.parse(window.node.terminal_status()),
+  }));
   if (op === 'begin_serve_admission') return actor.page.evaluate(() => {
     window.pendingAdmission = window.node.serve_admission(false);
     return { scheduled: true };

@@ -687,6 +687,103 @@ async fn public_native_file_and_ping_share_the_admitted_member_connection() {
 }
 
 #[tokio::test]
+#[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
+async fn slow_terminal_contact_does_not_block_another_peers_healthy_terminal() {
+    use miopunch_native_probe::terminal::{TerminalInput, TerminalProvider, TerminalRequest};
+
+    let relay = relay().await;
+    let url = relay.http_url().unwrap();
+    let mut resources = ResourceConfig::with_defaults(ResourceTable {
+        revision: 1,
+        resources: vec![relay_resource(&url)],
+    });
+    resources.udp_direct_disabled = true;
+    resources.tcp_direct_disabled = true;
+    resources.maintenance.standby_member_limit = Some(0);
+    let Pair { root, provider, consumer, .. } = Pair::admit_with_resources(resources.clone()).await;
+    let healthy = iroh::EndpointAddr::new(provider.address().id).with_relay_url(url.clone());
+    provider.enable_terminal(TerminalProvider {
+        directory: root.path().join("healthy-terminal").to_str().unwrap().into(),
+        distribution: None,
+    }).await.unwrap();
+    let invitation = provider.issue_precode(service_policy::now() + 300, Some(1)).await.unwrap();
+    let offline = NativeClient::join_with_resources(
+        root.path().join("offline-terminal"), &invitation, Ipv4Addr::LOCALHOST, resources,
+    ).await.unwrap();
+    assert_eq!(offline.request_admission(&invitation).await.unwrap(), AdmissionStage::Complete);
+    offline.enable_terminal(TerminalProvider {
+        directory: root.path().join("offline-workspaces").to_str().unwrap().into(),
+        distribution: None,
+    }).await.unwrap();
+    offline.sync_services(healthy.clone()).await.unwrap();
+    consumer.sync_services(healthy.clone()).await.unwrap();
+    let offline_peer = offline.address().id;
+    offline.close().await.unwrap();
+
+    let workspace = consumer.request_terminal(healthy.clone(), TerminalRequest::Create)
+        .await.unwrap()["workspace"].as_str().unwrap().to_owned();
+    let first = consumer.attach_terminal(healthy.clone(), workspace.clone(), 80, 24)
+        .await.unwrap()["id"].as_str().unwrap().to_owned();
+    consumer.send_terminal(&first, TerminalInput::Bytes {
+        data: b"stty -echo; printf 'ISOLATED_'; printf 'FIRST\\n'\n".to_vec(),
+    }).await.unwrap();
+    terminal_literal(&consumer, &first, b"ISOLATED_FIRST").await;
+    let original = consumer.test_member_connection(healthy.id).await.unwrap().stable_id() as u64;
+
+    let mut blocked = Box::pin(consumer.request_terminal(
+        iroh::EndpointAddr::new(offline_peer).with_relay_url(url), TerminalRequest::List,
+    ));
+    timeout(IO, async {
+        tokio::select! {
+            _ = async {
+                while !consumer.test_member_dial_pending(offline_peer) {
+                    sleep(Duration::from_millis(1)).await;
+                }
+            } => {},
+            result = &mut blocked => panic!("A should still be dialing: {result:?}"),
+        }
+    }).await.expect("A's actual terminal dial started");
+    let (listed, second) = timeout(IO, async {
+        tokio::select! {
+            result = async { tokio::join!(
+                consumer.request_terminal(healthy.clone(), TerminalRequest::List),
+                consumer.attach_terminal(healthy.clone(), workspace.clone(), 80, 24),
+            ) } => result,
+            result = &mut blocked => panic!("B must finish while A is still dialing: {result:?}"),
+        }
+    }).await.expect("B's list and attachment cannot queue behind A's dial");
+    assert!(listed.unwrap()["workspaces"].as_array().unwrap().iter().any(|id| id == &workspace));
+    let second = second.unwrap()["id"].as_str().unwrap().to_owned();
+    assert!(consumer.test_member_dial_pending(offline_peer));
+    let status = consumer.terminal_status();
+    for id in [&first, &second] {
+        let flow = status["operations"].as_array().unwrap().iter().find(|flow| flow["id"] == *id).unwrap();
+        assert_eq!(flow["transport"]["connection"], original);
+    }
+    drop(blocked);
+    timeout(IO, async {
+        while consumer.test_member_dial_pending(offline_peer) {
+            sleep(Duration::from_millis(1)).await;
+        }
+    }).await.expect("cancelling A releases its pending member dial");
+    consumer.send_terminal(&second, TerminalInput::Bytes {
+        data: b"printf 'ISOLATED_'; printf 'AFTER_CANCEL\\n'\n".to_vec(),
+    }).await.unwrap();
+    terminal_literal(&consumer, &first, b"ISOLATED_AFTER_CANCEL").await;
+    terminal_literal(&consumer, &second, b"ISOLATED_AFTER_CANCEL").await;
+    assert_eq!(consumer.test_member_connection(healthy.id).await.unwrap().stable_id() as u64, original);
+    for id in [&first, &second] {
+        assert_eq!(consumer.detach_terminal(id).await.unwrap()["failed"], false);
+    }
+    consumer.request_terminal(healthy, TerminalRequest::End { workspace }).await.unwrap();
+    assert_eq!(consumer.terminal_status()["active_operations"], 0);
+    consumer.close().await.unwrap();
+    provider.close().await.unwrap();
+    relay.shutdown().await.unwrap();
+    eprintln!("offline A terminal dial isolated; concurrent B list/attach share member={original}; A cancellation leaves both B attachments live");
+}
+
+#[tokio::test]
 #[cfg(feature = "nat-lab-test-hooks")]
 async fn slow_file_contact_does_not_block_another_peers_healthy_member_session() {
     let relay = relay().await;

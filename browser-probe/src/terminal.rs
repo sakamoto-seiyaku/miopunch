@@ -33,10 +33,12 @@ const MAX_OPERATIONS: usize = 8;
 pub(super) struct BrowserTerminal {
     next: Cell<u64>,
     closed: Cell<bool>,
-    active: RefCell<BTreeMap<u64, (CancellationToken, Option<Connection>)>>,
+    active: RefCell<BTreeMap<u64, (iroh_base::EndpointId, CancellationToken, Option<Connection>)>>,
+    // Dedicated terminal connections queue only behind the same peer. The last
+    // operation removes its entry when it completes or is cancelled.
+    contacts: RefCell<BTreeMap<iroh_base::EndpointId, Rc<Mutex<()>>>>,
     attachments: RefCell<BTreeMap<u64, Rc<Attachment>>>,
     joined: Notify,
-    connecting: Mutex<()>,
     budget: Arc<ChannelBudget>,
 }
 impl Default for BrowserTerminal {
@@ -45,9 +47,9 @@ impl Default for BrowserTerminal {
             next: Default::default(),
             closed: Default::default(),
             active: Default::default(),
+            contacts: Default::default(),
             attachments: Default::default(),
             joined: Default::default(),
-            connecting: Default::default(),
             budget: ChannelBudget::new(Default::default()).expect("default channel limits"),
         }
     }
@@ -61,6 +63,8 @@ impl Drop for TerminalOwner {
 struct Operation {
     runtime: Weak<BrowserTerminal>,
     id: u64,
+    peer: iroh_base::EndpointId,
+    contact: Rc<Mutex<()>>,
     cancel: CancellationToken,
     connection: Option<Connection>,
     completed: bool,
@@ -76,7 +80,11 @@ impl Drop for Operation {
             }
         }
         if let Some(runtime) = self.runtime.upgrade() {
-            runtime.active.borrow_mut().remove(&self.id);
+            let mut active = runtime.active.borrow_mut();
+            active.remove(&self.id);
+            if !active.values().any(|(peer, _, _)| *peer == self.peer) {
+                runtime.contacts.borrow_mut().remove(&self.peer);
+            }
             runtime.joined.notify_waiters();
         }
     }
@@ -90,7 +98,7 @@ struct Attachment {
     outcome: Rc<Cell<Option<bool>>>,
 }
 impl BrowserTerminal {
-    fn claim(self: &Rc<Self>) -> Result<Operation, JsValue> {
+    fn claim(self: &Rc<Self>, peer: iroh_base::EndpointId) -> Result<Operation, JsValue> {
         if self.closed.get() || self.active.borrow().len() >= MAX_OPERATIONS {
             return Err(error("terminal unavailable or busy"));
         }
@@ -101,10 +109,13 @@ impl BrowserTerminal {
             .ok_or_else(|| error("terminal identifier exhausted"))?;
         self.next.set(id);
         let cancel = CancellationToken::new();
-        self.active.borrow_mut().insert(id, (cancel.clone(), None));
+        let contact = self.contacts.borrow_mut().entry(peer).or_default().clone();
+        self.active.borrow_mut().insert(id, (peer, cancel.clone(), None));
         Ok(Operation {
             runtime: Rc::downgrade(self),
             id,
+            peer,
+            contact,
             cancel,
             connection: None,
             completed: false,
@@ -119,7 +130,7 @@ impl BrowserTerminal {
             .borrow_mut()
             .get_mut(&owner.id)
             .ok_or_else(rejected)?
-            .1 = Some(connection.clone());
+            .2 = Some(connection.clone());
         owner.connection = Some(connection);
         Ok(())
     }
@@ -181,7 +192,7 @@ impl BrowserTerminal {
         }
     }
     fn cancel(&self) {
-        for (cancel, connection) in self.active.borrow().values() {
+        for (_, cancel, connection) in self.active.borrow().values() {
             cancel.cancel();
             if let Some(connection) = connection {
                 connection.close(1u32.into(), b"Terminal attachments stopped");
@@ -275,11 +286,11 @@ impl BrowserNetwork {
             return Err(error("use attach_terminal for attachment ownership"));
         }
         let target = self.terminal_target(&peer).await?;
-        let mut owner = self.terminal.claim()?;
+        let mut owner = self.terminal.claim(target)?;
         let cancel = owner.cancel.clone();
         let work = async {
             let connection = {
-                let _contact = self.terminal.connecting.lock().await;
+                let _contact = owner.contact.lock().await;
                 self.connect_target(target, terminal::TERMINAL_ALPN).await?
             };
             self.terminal.attach(&mut owner, connection.clone())?;
@@ -310,13 +321,13 @@ impl BrowserNetwork {
         }
         let target = self.terminal_target(&peer).await?;
         let peer = target;
-        let mut owner = self.terminal.claim()?;
+        let mut owner = self.terminal.claim(target)?;
         let cancel = owner.cancel.clone();
         let business = BusinessChannel::new(self.terminal.budget.clone());
         let (stream, ready, channel_request) = {
             let work = async {
                 let connection = {
-                    let _contact = self.terminal.connecting.lock().await;
+                    let _contact = owner.contact.lock().await;
                     self.connect_target(target, terminal::TERMINAL_ALPN).await?
                 };
                 self.terminal.attach(&mut owner, connection.clone())?;

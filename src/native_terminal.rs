@@ -54,6 +54,9 @@ struct State {
     enabled: bool,
     closed: bool,
     active: BTreeMap<u64, Flow>,
+    // Keep dedicated-ALPN setup serialized for one peer. Outgoing operations
+    // own the entry's lifetime; member connections still merge in their owner.
+    contacts: BTreeMap<VerifyingKey, Arc<AsyncMutex<()>>>,
     attachments: BTreeMap<u64, Arc<Attachment>>,
     channels: BTreeMap<String, RetainedTerminal>,
     completed: u64,
@@ -65,7 +68,6 @@ pub(crate) struct NativeTerminal {
     gate: crate::admission_gate::AdmissionGate,
     tasks: AsyncMutex<JoinSet<()>>,
     configuring: AsyncMutex<()>,
-    connecting: AsyncMutex<()>,
     joined: Notify,
     budget: Arc<ChannelBudget>,
     #[cfg(feature = "nat-lab-test-hooks")]
@@ -87,12 +89,18 @@ struct Operation {
     runtime: Arc<NativeTerminal>,
     id: u64,
     cancel: CancellationToken,
+    contact: Option<Arc<AsyncMutex<()>>>,
     completed: bool,
 }
 impl Drop for Operation {
     fn drop(&mut self) {
         let mut state = self.runtime.state.lock().unwrap();
         if let Some(flow) = state.active.remove(&self.id) {
+            if !flow.provider
+                && !state.active.values().any(|other| !other.provider && other.peer == flow.peer)
+            {
+                state.contacts.remove(&flow.peer);
+            }
             if let Some(id) = &flow.channel {
                 state.channels.remove(id);
             }
@@ -135,7 +143,6 @@ impl NativeTerminal {
             gate,
             tasks: Default::default(),
             configuring: Default::default(),
-            connecting: Default::default(),
             joined: Default::default(),
         })
     }
@@ -190,11 +197,13 @@ impl NativeTerminal {
         }
         let id = allocate_service_handle(&self.handles)?;
         let cancel = flow.cancel.clone();
+        let contact = (!provider).then(|| state.contacts.entry(peer).or_default().clone());
         state.active.insert(id, flow);
         Ok(Operation {
             runtime: self.clone(),
             id,
             cancel,
+            contact,
             completed: false,
         })
     }
@@ -770,7 +779,7 @@ impl NativeClient {
         let result = tokio::select! { biased;
             _ = owner.cancel.cancelled() => Err("terminal request cancelled".into()),
             result = async {
-                let connection = { let _contact = client_runtime.terminal.connecting.lock().await; client_runtime.resources.connect_service(address, MemberService::Terminal).await? };
+                let connection = { let _contact = owner.contact.as_ref().expect("terminal contact owner").lock().await; client_runtime.resources.connect_service(address, MemberService::Terminal).await? };
                 client_runtime.terminal.attach_connection(&owner, connection.clone())?;
                 let (mut stream, response) = terminal::open_on_stream(connection.stream(true).await?, &request).await?;
                 if connection.is_member() {
@@ -805,7 +814,7 @@ impl NativeClient {
         let (connection, stream, ready, channel_request) = tokio::select! { biased;
             _ = owner.cancel.cancelled() => return Err("terminal attach cancelled".into()),
             result = async {
-                let connection = { let _contact = client_runtime.terminal.connecting.lock().await; client_runtime.resources.connect_service(address.clone(), MemberService::Terminal).await? };
+                let connection = { let _contact = owner.contact.as_ref().expect("terminal contact owner").lock().await; client_runtime.resources.connect_service(address.clone(), MemberService::Terminal).await? };
                 client_runtime.terminal.attach_connection(&owner, connection.clone())?;
                 let stream = connection.stream(true).await?;
                 let origin = terminal_origin(&connection, stream.stream_id().ok_or("terminal stream missing")?)?;

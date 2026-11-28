@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from check_forwarding import Runner
 from check_terminal_service import TerminalRunner, WorkspaceObserver
@@ -267,7 +268,68 @@ class BrowserRunner(TerminalRunner):
                     "reader_consumed": False, "failure_truthful": True, "detach_seconds": elapsed,
                     "retained_job_completed": True, "workspace_publicly_ended": True})
 
+    def contact_isolation(self):
+        configure_local_resources(self, self.args, owner_factory=register_process)
+        # Keep the offline dial owned by this request, not background standby.
+        configuration = json.loads(self.native_configuration.read_text())
+        configuration.update(udp_direct_disabled=True, tcp_direct_disabled=True,
+                             maintenance=dict(standby_member_limit=0))
+        self.native_configuration.write_text(json.dumps(configuration))
+        provider = OwnedNode(self, "healthy-provider")
+        offline = self.member(provider, "offline-provider")
+        directory = self.private / "healthy-terminal"
+        provider.call("terminal_enable", directory=str(directory))
+        offline.call("terminal_enable", directory=str(self.private / "offline-terminal"))
+        offline.call("service_sync", address=provider.address)
+        browser = self.browser()
+        invitation = self.private / "browser-terminal-invitation"
+        provider.call("issue_precode", path=str(invitation), seconds=600, max_uses=1)
+        status = browser.call("start", "join", self.configuration, invitation.read_text())
+        assert browser.call("request_join", False) == "Complete"
+        browser.call("sync_services", provider.identity)
+        consumer = BrowserTerminalNode(browser, status["id"])
+        workspace = consumer.call("terminal_create", address=provider.address)["workspace"]
+        first = consumer.call("terminal_attach", address=provider.address, workspace=workspace)["id"]
+        self.send(consumer, first, "stty -echo; printf 'CONTACT_'; printf 'READY\\n'\n")
+        self.read_until(consumer, first, b"CONTACT_READY")
+        offline.close()
+        started = browser.call("terminal_contact_start", offline.identity)
+        assert started["dialStarted"] and not started["settled"], started
+        begin = time.monotonic()
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            listed = workers.submit(consumer.call, "terminal_list", address=provider.address)
+            attached = workers.submit(consumer.call, "terminal_attach", address=provider.address, workspace=workspace)
+            assert workspace in listed.result(timeout=5)["workspaces"]
+            second = attached.result(timeout=5)["id"]
+        elapsed = time.monotonic() - begin
+        pending = browser.call("terminal_contact_state")
+        assert not pending["settled"] and pending["terminal"]["active_operations"] == 3, pending
+        self.send(consumer, second, "printf 'CONTACT_'; printf 'PARALLEL\\n'\n")
+        self.read_until(consumer, first, b"CONTACT_PARALLEL")
+        self.read_until(consumer, second, b"CONTACT_PARALLEL")
+        # Public browser cancellation before an attachment id exists is global.
+        # It releases A and both B attachments; the workspaces remain retained.
+        browser.call("stop_terminals")
+        cancelled = browser.call("terminal_contact_state")
+        assert cancelled["settled"] and not cancelled["ok"], cancelled
+        assert cancelled["terminal"]["active_operations"] == cancelled["terminal"]["attachment_handles"] == 0
+        assert workspace in consumer.call("terminal_list", address=provider.address)["workspaces"]
+        resumed = consumer.call("terminal_attach", address=provider.address, workspace=workspace)["id"]
+        self.send(consumer, resumed, "printf 'CONTACT_'; printf 'AFTER_CANCEL\\n'\n")
+        self.read_until(consumer, resumed, b"CONTACT_AFTER_CANCEL")
+        assert not consumer.call("terminal_detach", attachment=resumed)["failed"]
+        consumer.call("terminal_end", address=provider.address, workspace=workspace)
+        self.record("controller", "terminal_contacts_isolated_by_peer", {
+            "offline_actual_dial_started": True, "parallel_public_list_and_attach": True,
+            "healthy_seconds": elapsed, "offline_still_pending": True,
+            "same_peer_attachments_both_received_output": True,
+            "global_cancel_released_pending_and_attachment_owners": True,
+            "healthy_peer_reattached_after_cancel": True})
+
     def scenario(self):
+        if self.case == "contact-isolation":
+            self.contact_isolation()
+            return
         if self.case == "browser-open":
             self.browser()
             self.record("controller", "actual_browser_launch_entry", {"owned_chromium_opened": True, "sdk_started": False})
