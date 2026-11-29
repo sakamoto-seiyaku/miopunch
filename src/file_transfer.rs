@@ -3,12 +3,13 @@
 use std::{
     collections::VecDeque,
     future::Future,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex},
 };
 
 use futures_util::FutureExt;
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, ReadError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -100,29 +101,105 @@ impl FileOffer {
             || hex::decode(&self.id).is_err()
             || self.sha256.len() != 64
             || hex::decode(&self.sha256).is_err()
-            || self.name.is_empty()
-            || self.name.len() > 255
-            || self
-                .name
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
-            || matches!(self.name.as_str(), "." | "..")
+            || !is_basename(&self.name)
+            || self.name.encode_utf16().count() > MAX_BASENAME
         {
             return Err(FileError::InvalidFile);
         }
         Ok(())
     }
+}
 
-    /// Unique no-overwrite destination. A remote name is never interpreted as
-    /// a path; the transfer identifier also avoids replacing an existing file.
-    pub fn saved_name(&self) -> String {
-        let name = self.name.trim_end_matches(['.', ' ']);
-        let mut end = name.len().min(222);
-        while !name.is_char_boundary(end) {
-            end -= 1;
+pub(crate) const MAX_BASENAME: usize = 255;
+
+pub(crate) fn is_basename(name: &str) -> bool {
+    !name.is_empty()
+        && !matches!(name, "." | "..")
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum NameUnits {
+    Bytes,
+    Utf16,
+}
+impl NameUnits {
+    pub(crate) fn len(self, name: &str) -> usize {
+        match self {
+            Self::Bytes => name.len(),
+            Self::Utf16 => name.encode_utf16().count(),
         }
-        format!("{}-{}", self.id, &name[..end])
     }
+}
+
+fn stem_extension(name: &str) -> (&str, &str) {
+    name.rfind('.')
+        .filter(|&dot| dot > 0)
+        .map_or((name, ""), |dot| name.split_at(dot))
+}
+
+/// Preserve the entire extension, shortening the stem only on a collision
+/// and only at a character boundary.
+fn collision_name(name: &str, sequence: u64, max: usize, units: NameUnits) -> Option<String> {
+    let (stem, extension) = stem_extension(name);
+    let suffix = format!(" ({sequence})");
+    let allowance = max.checked_sub(units.len(extension) + suffix.len())?;
+    let mut remaining = allowance;
+    let mut end = 0;
+    for c in stem.chars() {
+        let width = match units {
+            NameUnits::Bytes => c.len_utf8(),
+            NameUnits::Utf16 => c.len_utf16(),
+        };
+        let Some(next) = remaining.checked_sub(width) else {
+            break;
+        };
+        remaining = next;
+        end += c.len_utf8();
+    }
+    Some(format!("{}{suffix}{extension}", &stem[..end]))
+}
+
+pub(crate) fn saved_names(
+    name: &str,
+    limit: usize,
+    units: NameUnits,
+) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(name.to_owned()).chain(
+        (2..=u64::MAX).map_while(move |sequence| collision_name(name, sequence, limit, units)),
+    )
+}
+
+fn valid_saved_name(original: &str, saved: &str) -> bool {
+    if !is_basename(saved) || NameUnits::Utf16.len(saved) > MAX_BASENAME {
+        return false;
+    }
+    if saved == original {
+        return true;
+    }
+    let (_, extension) = stem_extension(original);
+    let Some((_, sequence)) = saved
+        .strip_suffix(extension)
+        .and_then(|stem| stem.strip_suffix(')'))
+        .and_then(|stem| stem.rsplit_once(" ("))
+    else {
+        return false;
+    };
+    let Ok(sequence) = sequence.parse::<u64>() else {
+        return false;
+    };
+    sequence >= 2
+        && [NameUnits::Bytes, NameUnits::Utf16]
+            .into_iter()
+            .any(|units| {
+                // The receiver volume can fit the original name. A shorter stem
+                // must be necessary at a limit that fits both actual names.
+                let limit = units.len(original).max(units.len(saved));
+                limit <= MAX_BASENAME
+                    && collision_name(original, sequence, limit, units).as_deref() == Some(saved)
+            })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -147,7 +224,10 @@ pub trait FileSource {
 
 pub trait FileSink {
     fn write(&mut self, offset: u64, bytes: Vec<u8>) -> FileFuture<'_, ()>;
-    fn save(&mut self) -> FileFuture<'_, ()>;
+    fn save(&mut self) -> FileFuture<'_, String>;
+    fn local_path(&self) -> Option<&Path> {
+        None
+    }
     fn discard(&mut self) -> FileFuture<'_, ()>;
 }
 
@@ -173,7 +253,16 @@ impl<S> PartialFile<S> {
     }
 }
 
-fn wire(_: std::io::Error) -> FileError {
+fn wire(error: std::io::Error) -> FileError {
+    // A receiver can reset its reply after the sender has finished writing.
+    // That reset still carries the per-file stop cause on the read half.
+    if let Some(ReadError::Reset(code)) = error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<ReadError>())
+        && let Some(reason) = stop_error(code.into_inner())
+    {
+        return reason;
+    }
     FileError::Interrupted
 }
 
@@ -216,7 +305,7 @@ fn checked_receipt(offer: &FileOffer, receipt: FileReceipt) -> Result<FileReceip
     if receipt.id != offer.id
         || receipt.size != offer.size
         || receipt.sha256 != offer.sha256
-        || receipt.saved_name != offer.saved_name()
+        || !valid_saved_name(&offer.name, &receipt.saved_name)
     {
         return Err(FileError::IntegrityMismatch);
     }
@@ -287,7 +376,12 @@ pub(crate) async fn run_receive<S: FileSink>(
             .await;
         let _ = stream.finish();
     }
-    tasks.finish_receive(&partial.offer, &partial.peer, &result);
+    tasks.finish_receive(
+        &partial.offer,
+        &partial.peer,
+        partial.sink.local_path(),
+        &result,
+    );
     result
 }
 
@@ -327,7 +421,12 @@ pub(crate) async fn discard_partial<S: FileSink>(
             .and_then(|status| status.error)
             .unwrap_or(reason))
     };
-    tasks.finish_receive(&partial.offer, &partial.peer, &result);
+    tasks.finish_receive(
+        &partial.offer,
+        &partial.peer,
+        partial.sink.local_path(),
+        &result,
+    );
 }
 
 /// Reject only this owned offer. A retained committed file with the same id
@@ -397,12 +496,12 @@ pub async fn receive_file<S: FileSink>(
         return Err(FileError::IntegrityMismatch);
     }
     progress(partial.offset, true);
-    partial.sink.save().await?;
+    let saved_name = partial.sink.save().await?;
     let receipt = FileReceipt {
         id: partial.offer.id.clone(),
         size: partial.offset,
         sha256: partial.offer.sha256.clone(),
-        saved_name: partial.offer.saved_name(),
+        saved_name,
     };
     // Retain the completed receipt before ACK: a lost final reply can be
     // retried without re-saving or replacing the delivered file.
@@ -436,7 +535,7 @@ impl FileState {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct FileTaskStatus {
     pub id: String,
     pub direction: String,
@@ -448,6 +547,9 @@ pub struct FileTaskStatus {
     pub attempts: u32,
     pub resumed_bytes: u64,
     pub receipt: Option<FileReceipt>,
+    /// The receiver's own saved location (native path or OPFS basename).
+    #[serde(serialize_with = "serialize_local_path")]
+    pub local_path: Option<PathBuf>,
     pub error: Option<FileError>,
     pub transport: Option<serde_json::Value>,
 }
@@ -464,10 +566,18 @@ impl FileTaskStatus {
             attempts: 0,
             resumed_bytes: 0,
             receipt: None,
+            local_path: None,
             error: None,
             transport: None,
         }
     }
+}
+
+fn serialize_local_path<S: serde::Serializer>(
+    path: &Option<PathBuf>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    path.as_deref().and_then(Path::to_str).serialize(serializer)
 }
 
 /// File tasks may interrupt only the transport which owns their current attempt.
@@ -840,6 +950,7 @@ impl FileTasks {
         &self,
         offer: &FileOffer,
         peer: &str,
+        local_path: Option<&Path>,
         result: &Result<FileReceipt, FileError>,
     ) {
         let mut entries = self.0.lock().unwrap();
@@ -854,6 +965,7 @@ impl FileTasks {
                     && entry.offer.as_ref().is_none_or(|saved| saved == offer)
             });
         if let Some(entry) = entry {
+            entry.status.local_path = local_path.map(Path::to_owned);
             Self::finish_entry(entry, result);
         }
     }
@@ -1093,11 +1205,12 @@ mod storage_tests {
                     .map_err(|_| FileError::SaveFailed)
             })
         }
-        fn save(&mut self) -> FileFuture<'_, ()> {
+        fn save(&mut self) -> FileFuture<'_, String> {
             Box::pin(async move {
                 std::fs::File::open(&self.path)
                     .and_then(|file| file.sync_all())
-                    .map_err(|_| FileError::SaveFailed)
+                    .map_err(|_| FileError::SaveFailed)?;
+                Ok("received.txt".into())
             })
         }
         fn discard(&mut self) -> FileFuture<'_, ()> {
@@ -1279,7 +1392,7 @@ mod storage_tests {
             id: offer.id.clone(),
             size: offer.size,
             sha256: offer.sha256.clone(),
-            saved_name: offer.saved_name(),
+            saved_name: offer.name.clone(),
         };
         let mut original = tasks.begin_receive(&offer, "peer").unwrap();
         original.preparing();

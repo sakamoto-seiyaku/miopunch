@@ -249,7 +249,7 @@ class BrowserFilesRunner(FileRunner):
             assert receiving["state"] == "saving"
             sending = self.task(source, identifier)
             assert sending["state"] != "complete" and sending["receipt"] is None
-            assert not any(name.startswith(identifier + "-") for name in self.browser.call(target, "file_list"))
+            assert path.rsplit("/", 1)[-1] not in self.browser.call(target, "file_list")
             self.browser.call(target, "file_release_save")
         sending = self.wait_task(source, identifier)
         receiving = self.wait_task(target, identifier)
@@ -257,17 +257,21 @@ class BrowserFilesRunner(FileRunner):
         assert sending["receipt"] == receiving["receipt"]
         receipt = sending["receipt"]
         assert {key: receipt[key] for key in ["size", "sha256"]} == expected
+        assert receipt["saved_name"] == path.rsplit("/", 1)[-1], receipt
+        assert sending["local_path"] is None
         if isinstance(target, str):
-            actual = self.browser.call(target, "file_hash", receipt["saved_name"], False)
+            local_name = receiving["local_path"]
+            assert local_name == receipt["saved_name"]
+            actual = self.browser.call(target, "file_hash", local_name, False)
             assert actual == expected
             # Saved file remains a real OPFS File after the node closes/reopens;
             # reopening retains identity but requires another explicit enable.
             before = self.browser.call(target, "status")
             assert self.browser.reopen(target) == before
             assert self.browser.call(target, "file_status")["enabled"] is False
-            assert self.browser.call(target, "file_hash", receipt["saved_name"], False) == expected
+            assert self.browser.call(target, "file_hash", local_name, False) == expected
             self.browser.call(target, "enable_files")
-            self.browser.call(target, "file_remove", receipt["saved_name"])
+            self.browser.call(target, "file_remove", local_name)
             assert self.browser.call(target, "file_list") == []
         else:
             destination = directory + "/" + receipt["saved_name"]
@@ -301,6 +305,22 @@ class BrowserFilesRunner(FileRunner):
             self.remove(path, False)
             name, expected = self.generate_browser(browser, prefix + f"-Browser中文 {index}.bin", size)
             self.delivered_mixed(browser, native, name, expected, directory)
+        copies = {}
+        for index, name in enumerate(["报价单.pdf", "报价单 (2).pdf", "报价单 (3).pdf"], 1):
+            path, expected = self.generate(native, "报价单.pdf", index * 31)
+            identifier = self.send(native, browser, path)
+            sending = self.wait_task(native, identifier)
+            receiving = self.wait_task(browser, identifier)
+            assert sending["state"] == receiving["state"] == "complete", (sending, receiving)
+            assert sending["receipt"] == receiving["receipt"]
+            assert sending["receipt"]["saved_name"] == receiving["local_path"] == name, sending
+            assert sending["local_path"] is None
+            copies[receiving["local_path"]] = expected
+            self.remove(path, False)
+        assert set(self.browser.call(browser, "file_list")) == set(copies)
+        for name, expected in copies.items():
+            assert self.browser.call(browser, "file_hash", name, False) == expected
+            self.browser.call(browser, "file_remove", name)
         # Abort an actual OPFS writable before commit. No successful receipt is
         # possible, and both its partial and incomplete destination are removed.
         if not functional:

@@ -1,5 +1,6 @@
 //! Drives the same NativeClient and NativePairing operations as the existing hosts.
 use miopunch_native_probe::{
+    client_host::HostLease,
     device_operation::DeviceAction,
     invitation_pairing::PairingInfo,
     manual_admission::{AdmissionRequest, AdmissionStage},
@@ -35,6 +36,8 @@ pub struct Snapshot {
     pub code: String,
     pub message: String,
     #[cfg(windows)]
+    pub files: crate::shares::Snapshot,
+    #[cfg(windows)]
     pub desktop_input: crate::desktop_input::ViewState,
 }
 
@@ -42,6 +45,7 @@ pub struct Snapshot {
 pub enum Stage {
     #[default]
     Starting,
+    Unavailable,
     New,
     Recovery,
     Pairing,
@@ -64,6 +68,8 @@ pub enum Action {
     Decide(String, String, bool),
     Manage(String, DeviceAction),
     Retry,
+    #[cfg(windows)]
+    Files(crate::shares::Action),
     #[cfg(windows)]
     DesktopInput(crate::desktop_input::Action),
     #[cfg(windows)]
@@ -93,7 +99,12 @@ pub fn worker(base: PathBuf) -> &'static Worker {
                     .expect("node runtime")
                     .block_on(async {
                         let mut node = Controller::new(base, view);
-                        node.open().await;
+                        if let Err(error) = node.open().await {
+                            node.change(|state| {
+                                state.stage = Stage::Unavailable;
+                                state.message = error.to_string();
+                            });
+                        }
                         let mut clock = tokio::time::interval(Duration::from_secs(2));
                         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         loop {
@@ -126,7 +137,11 @@ struct Controller {
     invitation: Option<ClientInvitation>,
     sync_job: Option<tokio::task::JoinHandle<()>>,
     #[cfg(windows)]
+    shares: crate::shares::Controller,
+    #[cfg(windows)]
     desktop_input_error: Option<String>,
+    // Keep ownership while the worker lives, including when its window is hidden.
+    lease: Option<HostLease>,
 }
 
 impl Controller {
@@ -139,7 +154,10 @@ impl Controller {
             invitation: None,
             sync_job: None,
             #[cfg(windows)]
+            shares: Default::default(),
+            #[cfg(windows)]
             desktop_input_error: None,
+            lease: None,
         }
     }
 
@@ -147,21 +165,22 @@ impl Controller {
         update(&mut self.state.lock().expect("onboarding view state"));
     }
 
-    async fn open(&mut self) {
+    async fn open(&mut self) -> Result<(), ClientError> {
+        let lease = HostLease::acquire(&self.path)?;
+        self.path = lease.directory().to_path_buf();
         if !self.path.exists() {
+            self.lease = Some(lease);
             self.change(|state| state.stage = Stage::New);
-            return;
+            return Ok(());
         }
-        match NativeClient::open(&self.path, Ipv4Addr::UNSPECIFIED).await {
-            Ok(client) => {
-                self.invitation = std::fs::read(self.path.join("client.invitation"))
-                    .ok()
-                    .and_then(|bytes| ClientInvitation::decode(&bytes).ok());
-                self.client = Some(Arc::new(client));
-                self.refresh().await;
-            }
-            Err(error) => self.change(|state| state.message = format!("无法打开实验节点：{error}")),
-        }
+        let client = NativeClient::open(&self.path, Ipv4Addr::UNSPECIFIED).await?;
+        self.lease = Some(lease);
+        self.invitation = std::fs::read(self.path.join("client.invitation"))
+            .ok()
+            .and_then(|bytes| ClientInvitation::decode(&bytes).ok());
+        self.client = Some(Arc::new(client));
+        self.refresh().await;
+        Ok(())
     }
 
     async fn perform(&mut self, action: Action) -> Result<(), ClientError> {
@@ -170,6 +189,11 @@ impl Controller {
             #[cfg(windows)]
             Action::Quit(done) => {
                 let _ = done.send(self.close().await.map_err(|error| error.to_string()));
+            }
+            #[cfg(windows)]
+            Action::Files(action) => {
+                let client = self.client.clone().ok_or("节点尚未打开")?;
+                self.shares.perform(&client, action).await?;
             }
             #[cfg(windows)]
             Action::DesktopInput(action) => action.run(self.client()?).await?,
@@ -294,17 +318,20 @@ impl Controller {
             pairing.close().await?;
         }
         if let Some(client) = self.client.take() {
-            Arc::try_unwrap(client).map_err(|_| "节点仍在使用中")?.close().await?;
+            Arc::try_unwrap(client)
+                .map_err(|_| "节点仍在使用中")?
+                .close()
+                .await?;
         }
         Ok(())
     }
 
     fn require_new(&self) -> Result<(), ClientError> {
+        if self.lease.is_none() {
+            return Err("节点尚未打开".into());
+        }
         if self.client.is_some() || self.path.exists() {
             return Err("这份实验数据已经有一个网络节点".into());
-        }
-        if let Some(base) = self.path.parent() {
-            std::fs::create_dir_all(base)?;
         }
         Ok(())
     }
@@ -443,6 +470,12 @@ impl Controller {
         let desktop_input = crate::desktop_input::ViewState::read(
             client, &status, stage == Stage::Ready, self.desktop_input_error.clone(),
         );
+        #[cfg(windows)]
+        let files = if stage == Stage::Ready {
+            self.shares.snapshot(client).await
+        } else {
+            Default::default()
+        };
         self.change(|state| {
             state.administrator = administrator;
             state.holds_genesis = holds_genesis;
@@ -450,7 +483,10 @@ impl Controller {
             state.requests = requests;
             state.stage = stage;
             #[cfg(windows)]
-            { state.desktop_input = desktop_input; }
+            {
+                state.files = files;
+                state.desktop_input = desktop_input;
+            }
         });
     }
 }

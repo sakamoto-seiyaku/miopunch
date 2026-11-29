@@ -12,33 +12,40 @@ export async function file_slice(file, offset, length) {
     return new Uint8Array(await file.slice(offset, offset + length).arrayBuffer());
 }
 
-async function directory(namespace) {
+async function directory(namespace, kind = 'files') {
     if (!/^[a-f0-9]{64}$/.test(namespace)) throw new Error('invalid file namespace');
     const root = await navigator.storage.getDirectory();
-    return root.getDirectoryHandle('miopunch-files-' + namespace, {create: true});
+    return root.getDirectoryHandle('miopunch-' + kind + '-' + namespace, {create: true});
 }
 
 export async function files_enable(namespace) {
     await directory(namespace);
 }
 
-async function absent(dir, name) {
+async function occupied(dir, name) {
     try { await dir.getFileHandle(name); }
-    catch (error) { if (error.name === 'NotFoundError') return; throw error; }
-    throw new Error('destination exists');
+    catch (error) {
+        if (error.name === 'NotFoundError') return false;
+        if (error.name !== 'TypeMismatchError') throw error;
+    }
+    return true;
 }
 
-export async function sink_open(namespace, savedName, id) {
+// The node's exclusive storage lease protects this namespace across contexts.
+// In this context, hold each candidate across the asynchronous probe and save.
+const reservations = new Set();
+
+export async function sink_open(namespace, id) {
     const dir = await directory(namespace);
+    const partialDir = await directory(namespace, 'file-partials');
     const temporary = '.partial-' + id;
-    await absent(dir, temporary);
-    await absent(dir, savedName);
-    const file = await dir.getFileHandle(temporary, {create: true});
+    if (await occupied(partialDir, temporary)) throw new Error('partial exists');
+    const file = await partialDir.getFileHandle(temporary, {create: true});
     try {
-        return {dir, file, temporary, savedName, destinationOwned: false,
+        return {namespace, dir, partialDir, file, temporary, destinationOwned: false,
             writer: await file.createWritable({keepExistingData: false}), saved: false, cancelled: false, saving: null};
     } catch (error) {
-        await dir.removeEntry(temporary);
+        await partialDir.removeEntry(temporary);
         throw error;
     }
 }
@@ -53,39 +60,56 @@ function cancellation(sink) {
     return sink.cancellationError ??= new DOMException('file cancelled', 'AbortError');
 }
 
-async function commit(sink) {
-    await sink.writer.close();
-    sink.writer = null;
-    if (sink.cancelled) throw cancellation(sink);
-    await absent(sink.dir, sink.savedName);
-    if (sink.cancelled) throw cancellation(sink);
-    sink.destinationOwned = true;
-    if (typeof sink.file.move === 'function') {
-        await sink.file.move(sink.savedName);
-    } else {
-        // The fallback is also bounded and closes the actual destination before
-        // success. It is not an in-memory download or a simulated save.
-        const source = await sink.file.getFile();
-        const destination = await sink.dir.getFileHandle(sink.savedName, {create: true});
-        sink.writer = await destination.createWritable();
-        for (let offset = 0; offset < source.size; offset += 65536) {
-            if (sink.cancelled) throw cancellation(sink);
-            await sink.writer.write(await source.slice(offset, offset + 65536).arrayBuffer());
-        }
-        await sink.writer.close();
-        sink.writer = null;
-        await sink.dir.removeEntry(sink.temporary);
+function release(sink) {
+    if (sink.reservation) {
+        reservations.delete(sink.reservation);
+        sink.reservation = null;
     }
-    // A filesystem close/move Promise can complete after its Rust future was
-    // cancelled. Its owner still observes the cancellation before publishing
-    // success. Discard owns both temporary and provisional output cleanup.
-    if (sink.cancelled) throw cancellation(sink);
-    sink.saved = true;
 }
 
-export function sink_save(sink) {
-    sink.saving ??= commit(sink);
+async function commit(sink, name) {
+    const key = sink.namespace + '/' + name;
+    if (reservations.has(key)) return false;
+    reservations.add(key);
+    sink.reservation = key;
+    try {
+        if (await occupied(sink.dir, name)) return false;
+        await sink.writer.close();
+        sink.writer = null;
+        if (sink.cancelled) throw cancellation(sink);
+        sink.savedName = name;
+        sink.destinationOwned = true;
+        if (typeof sink.file.move === 'function') {
+            await sink.file.move(sink.dir, name);
+        } else {
+            // The fallback is also bounded and closes the actual destination.
+            const source = await sink.file.getFile();
+            const destination = await sink.dir.getFileHandle(name, {create: true});
+            sink.writer = await destination.createWritable();
+            for (let offset = 0; offset < source.size; offset += 65536) {
+                if (sink.cancelled) throw cancellation(sink);
+                await sink.writer.write(await source.slice(offset, offset + 65536).arrayBuffer());
+            }
+            await sink.writer.close();
+            sink.writer = null;
+            await sink.partialDir.removeEntry(sink.temporary);
+        }
+        if (sink.cancelled) throw cancellation(sink);
+        sink.saved = true;
+        return true;
+    } finally {
+        if (!sink.destinationOwned) release(sink);
+    }
+}
+
+export function sink_save(sink, basename) {
+    sink.saving = commit(sink, basename);
     return sink.saving;
+}
+
+export function sink_acknowledge(sink) {
+    sink.destinationOwned = false;
+    release(sink);
 }
 
 export async function sink_abort(sink) {
@@ -116,14 +140,13 @@ export async function sink_abort(sink) {
             } else failures.push(error);
         }
     }
-    try { await sink.dir.removeEntry(sink.temporary); }
+    try { await sink.partialDir.removeEntry(sink.temporary); }
     catch (error) { if (error?.name !== 'NotFoundError') failures.push(error); }
+    release(sink);
     if (failures.length) throw failures[0];
 }
 
 export async function received_file(namespace, name) {
-    if (typeof name !== 'string' || !/^[a-f0-9]{32}-/.test(name) || /[\\/]/.test(name))
-        throw new Error('invalid saved file name');
     const dir = await directory(namespace);
     return (await dir.getFileHandle(name)).getFile();
 }

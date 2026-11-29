@@ -5,7 +5,7 @@ use crate::{
     data_stream::{CHUNK_BYTES, DataStream},
     file_transfer::{
         self, ACTIVE_TASKS, FileError, FileFuture, FileOffer, FileReceipt, FileSink, FileSource,
-        FileState, FileTaskStatus, FileTasks, PartialFile, Reply,
+        FileState, FileTaskStatus, FileTasks, MAX_BASENAME, NameUnits, PartialFile, Reply,
     },
 };
 use futures_util::FutureExt;
@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
+    path::{Path, PathBuf},
     rc::Rc,
 };
 use tokio::sync::Notify;
@@ -27,7 +28,7 @@ extern "C" {
     #[wasm_bindgen(catch)]
     async fn files_enable(namespace: &str) -> Result<(), JsValue>;
     #[wasm_bindgen(catch)]
-    async fn sink_open(namespace: &str, saved: &str, id: &str) -> Result<JsValue, JsValue>;
+    async fn sink_open(namespace: &str, id: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch)]
     async fn sink_write(
         sink: &JsValue,
@@ -35,7 +36,8 @@ extern "C" {
         bytes: &js_sys::Uint8Array,
     ) -> Result<(), JsValue>;
     #[wasm_bindgen(catch)]
-    async fn sink_save(sink: &JsValue) -> Result<(), JsValue>;
+    async fn sink_save(sink: &JsValue, basename: &str) -> Result<bool, JsValue>;
+    fn sink_acknowledge(sink: &JsValue);
     #[wasm_bindgen(catch)]
     async fn sink_abort(sink: &JsValue) -> Result<(), JsValue>;
     #[wasm_bindgen(catch)]
@@ -57,10 +59,14 @@ impl FileSource for BrowserSource {
     }
 }
 
-struct BrowserSink(Option<JsValue>);
+struct BrowserSink {
+    handle: Option<JsValue>,
+    basename: String,
+    published: Option<PathBuf>,
+}
 impl BrowserSink {
     async fn abort(&mut self) -> Result<(), FileError> {
-        if let Some(sink) = self.0.take() {
+        if let Some(sink) = self.handle.take() {
             sink_abort(&sink).await.map_err(|_| FileError::SaveFailed)?;
         }
         Ok(())
@@ -68,7 +74,7 @@ impl BrowserSink {
 }
 impl Drop for BrowserSink {
     fn drop(&mut self) {
-        if let Some(sink) = self.0.take() {
+        if let Some(sink) = self.handle.take() {
             wasm_bindgen_futures::spawn_local(async move {
                 let _ = sink_abort(&sink).await;
             });
@@ -79,7 +85,7 @@ impl FileSink for BrowserSink {
     fn write(&mut self, offset: u64, bytes: Vec<u8>) -> FileFuture<'_, ()> {
         Box::pin(async move {
             sink_write(
-                self.0.as_ref().ok_or(FileError::SaveFailed)?,
+                self.handle.as_ref().ok_or(FileError::SaveFailed)?,
                 offset as f64,
                 &js_sys::Uint8Array::from(bytes.as_slice()),
             )
@@ -87,14 +93,25 @@ impl FileSink for BrowserSink {
             .map_err(|_| FileError::SaveFailed)
         })
     }
-    fn save(&mut self) -> FileFuture<'_, ()> {
+    fn save(&mut self) -> FileFuture<'_, String> {
         Box::pin(async move {
-            sink_save(self.0.as_ref().ok_or(FileError::SaveFailed)?)
-                .await
-                .map_err(|_| FileError::SaveFailed)?;
-            self.0 = None;
-            Ok(())
+            let sink = self.handle.as_ref().ok_or(FileError::SaveFailed)?;
+            for name in file_transfer::saved_names(&self.basename, MAX_BASENAME, NameUnits::Bytes) {
+                if sink_save(sink, &name)
+                    .await
+                    .map_err(|_| FileError::SaveFailed)?
+                {
+                    sink_acknowledge(sink);
+                    self.handle = None;
+                    self.published = Some(PathBuf::from(&name));
+                    return Ok(name);
+                }
+            }
+            Err(FileError::SaveFailed)
         })
+    }
+    fn local_path(&self) -> Option<&Path> {
+        self.published.as_deref()
     }
     fn discard(&mut self) -> FileFuture<'_, ()> {
         Box::pin(self.abort())
@@ -334,16 +351,27 @@ impl BrowserFiles {
                 return Err(FileError::Busy);
             }
         }
-        let sink = match sink_open(&self.namespace, &offer.saved_name(), &offer.id).await {
+        if offer.name.len() > MAX_BASENAME {
+            return Err(FileError::SaveFailed);
+        }
+        let sink = match sink_open(&self.namespace, &offer.id).await {
             Ok(sink)
                 if !cancel.is_cancelled()
                     && self.enabled.get()
                     && generation == self.generation.get() =>
             {
-                BrowserSink(Some(sink))
+                BrowserSink {
+                    handle: Some(sink),
+                    basename: offer.name.clone(),
+                    published: None,
+                }
             }
             Ok(sink) => {
-                let mut sink = BrowserSink(Some(sink));
+                let mut sink = BrowserSink {
+                    handle: Some(sink),
+                    basename: offer.name.clone(),
+                    published: None,
+                };
                 let reason = file_transfer::reject_prepared(
                     &mut sink,
                     &self.tasks,
@@ -652,6 +680,9 @@ impl BrowserNetwork {
     /// save UI. This does not allocate or serialize its complete contents.
     pub async fn received_file(&self, name: String) -> Result<JsValue, JsValue> {
         self.check_store().await?;
+        if !file_transfer::is_basename(&name) || name.len() > MAX_BASENAME {
+            return Err(error(FileError::InvalidFile));
+        }
         received_file(&self.files.namespace, &name).await
     }
 

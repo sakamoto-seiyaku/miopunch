@@ -316,6 +316,12 @@ async function dispatch(command) {
       if (operation === 'file_remove') { await dir.removeEntry(args[0]); return true; }
       const names = [];
       for await (const name of dir.keys()) names.push(name);
+      try {
+        const partials = await root.getDirectoryHandle('miopunch-file-partials-' + window.node.id());
+        for await (const name of partials.keys()) names.push(name);
+      } catch (error) {
+        if (error.name !== 'NotFoundError') throw error;
+      }
       return names.sort();
     }, [op, args]);
   }

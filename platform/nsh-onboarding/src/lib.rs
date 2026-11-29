@@ -1,6 +1,10 @@
-mod node;
 #[cfg(windows)]
 mod desktop_input;
+#[cfg(any(windows, test))]
+mod file_picker;
+mod node;
+#[cfg(windows)]
+mod shares;
 
 use miopunch_native_probe::device_operation::DeviceAction;
 use node::{Action, Snapshot, Stage, Worker, worker};
@@ -57,6 +61,8 @@ fn decode_qr(width: usize, height: usize, gray: &[u8]) -> Option<String> {
 #[derive(Clone, Copy)]
 struct Ui {
     worker: &'static Worker,
+    #[cfg(windows)]
+    owner: Owner,
     state: Signal<Snapshot>,
     draft: Signal<String>,
     message: Signal<String>,
@@ -73,6 +79,8 @@ enum Tab {
     #[default]
     Devices,
     Add,
+    #[cfg(windows)]
+    Share,
     #[cfg(windows)]
     DesktopInput,
 }
@@ -242,11 +250,17 @@ impl Ui {
             tabs
         };
         #[cfg(windows)]
+        let tabs = tabs.child(control("分享文件", move || self.tab.set(Tab::Share)));
+        #[cfg(windows)]
         let tabs = tabs.child(control("键鼠共享", move || self.tab.set(Tab::DesktopInput)));
         let mut pane = view().gap_3().child(tabs);
         #[cfg(windows)]
         if self.tab.get() == Tab::DesktopInput {
             return pane.child(self.desktop_input.render(self, &state)).into_element();
+        }
+        #[cfg(windows)]
+        if self.tab.get() == Tab::Share {
+            return pane.child(shares::panel(self, state.files)).into_element();
         }
         if self.tab.get() == Tab::Add && state.administrator {
             pane = pane.child(control("显示邀请二维码", move || {
@@ -353,6 +367,7 @@ impl Ui {
         let state = self.state.get();
         match state.stage {
             Stage::Starting => text("正在打开节点…").into_element(),
+            Stage::Unavailable => text("无法打开节点。").into_element(),
             Stage::New => view()
                 .gap_3()
                 .child(control("创建我的网络", move || {
@@ -413,6 +428,8 @@ pub fn App() -> impl IntoElement {
     };
     let ui = Ui {
         worker: worker(base),
+        #[cfg(windows)]
+        owner: Owner::current(),
         state: signal(Snapshot::default()),
         draft: signal(String::new()),
         message: signal(String::new()),

@@ -509,7 +509,7 @@ async fn metadata_case(hosts: &mut Hosts, directory: &Path) -> Result<Value> {
         ensure(
             status.state == FileState::Complete
                 && status.receipt.as_ref() == Some(receipt)
-                && receipt.saved_name == offer.saved_name(),
+                && receipt.saved_name == offer.name,
             "retired cache supplied a mismatched receipt",
         )?;
         ensure(
@@ -537,7 +537,7 @@ async fn metadata_case(hosts: &mut Hosts, directory: &Path) -> Result<Value> {
             "disable cleanup rewrote a fresh post-retirement receipt",
         )?;
         ensure(
-            hash(&received.join(&offer.saved_name()))? == hash(&source)?,
+            hash(&received.join(&offer.name))? == hash(&source)?,
             "disable removed a new committed file",
         )?;
     }

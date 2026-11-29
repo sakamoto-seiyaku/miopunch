@@ -30,6 +30,7 @@ use crate::{
     admission_rotation::{ADMISSION_ROTATION_ALPN, ROTATION_DELIVERY_ALPN, RotationProgress},
     connection_coordinator::ADMISSION_RECEIPT_ALPN,
     control_protocol::{AuthenticatedControl, ControlOwner, OwnedControl},
+    file_transfer::{FileSource, FileTaskStatus},
     manual_admission::{AdmissionRequest, AdmissionStage, ManualExchange, ManualInvitation},
     native_admission_rotation::{self, RotationConfirmation},
     native_member_services::{self, MemberService},
@@ -38,6 +39,8 @@ use crate::{
     precode::Precode,
     resources::{ContactClass, ResourceEndpoint},
 };
+
+pub use crate::native_file_transfer::FileSelection;
 
 pub type ClientError = Box<dyn Error + Send + Sync>;
 pub(crate) use crate::member_service::MEMBER_MESSAGE;
@@ -872,6 +875,22 @@ impl NativeClient {
     }
     /// Explicit local opt-in. Membership alone never starts the receiver.
     pub async fn enable_files(&self, directory: impl AsRef<Path>) -> Result<(), ClientError> {
+        self.enable_file_receiver(crate::native_file_transfer::ReceiveDirectory::Fixed(
+            directory.as_ref().to_owned(),
+        ))
+        .await
+    }
+
+    #[cfg(windows)]
+    pub async fn enable_downloads_files(&self) -> Result<(), ClientError> {
+        self.enable_file_receiver(crate::native_file_transfer::ReceiveDirectory::Downloads)
+            .await
+    }
+
+    async fn enable_file_receiver(
+        &self,
+        directory: crate::native_file_transfer::ReceiveDirectory,
+    ) -> Result<(), ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
         let node = client_runtime.node.lock().await;
@@ -880,7 +899,7 @@ impl NativeClient {
             return Err("membership required".into());
         }
         client_runtime.files.update_access(access);
-        client_runtime.files.enable(directory.as_ref()).await?;
+        client_runtime.files.enable(directory).await?;
         if let Err(error) = client_runtime
             .services
             .lock()
@@ -915,10 +934,61 @@ impl NativeClient {
         let client_runtime = self.runtime();
         client_runtime.files.enabled()
     }
+    pub async fn file_targets(&self) -> Result<Vec<iroh::EndpointId>, ClientError> {
+        let runtime = self.runtime();
+        runtime.require_ready()?;
+        let node = runtime.node.lock().await;
+        if node.admission_stage() != AdmissionStage::Complete {
+            return Ok(Vec::new());
+        }
+        let access = runtime.services.lock().await.access(&node).await?;
+        access
+            .auth
+            .nodes()
+            .into_iter()
+            .map(|(peer, _)| peer)
+            .filter(|&peer| peer != access.local && access.can_send(peer))
+            .map(|peer| Ok(iroh::EndpointId::from_bytes(peer.as_bytes())?))
+            .collect()
+    }
+
     pub async fn send_file(
         &self,
         address: EndpointAddr,
         path: impl AsRef<Path>,
+    ) -> Result<String, ClientError> {
+        let selection = FileSelection::open(path).await?;
+        self.send_file_source(address, selection.name, selection.size, selection.source)
+            .await
+    }
+
+    pub async fn send_selected_file(
+        &self,
+        peer: iroh::EndpointId,
+        selection: FileSelection,
+    ) -> Result<String, ClientError> {
+        self.start_file(peer, selection.name, selection.size, selection.source)
+            .await
+    }
+
+    /// Start one file job from the source owned by the caller's selection.
+    pub async fn start_file(
+        &self,
+        peer: iroh::EndpointId,
+        name: String,
+        size: u64,
+        source: impl FileSource + Send + 'static,
+    ) -> Result<String, ClientError> {
+        self.send_file_source(EndpointAddr::new(peer), name, size, source)
+            .await
+    }
+
+    async fn send_file_source(
+        &self,
+        address: EndpointAddr,
+        name: String,
+        size: u64,
+        source: impl FileSource + Send + 'static,
     ) -> Result<String, ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
@@ -928,15 +998,17 @@ impl NativeClient {
             return Err("membership required".into());
         }
         client_runtime.files.update_access(access);
-        drop(node);
-        Ok(client_runtime
-            .files
-            .send(client_runtime.resources.clone(), address, path.as_ref().to_owned())
-            .await?)
+        Ok(client_runtime.files.start_file(
+            client_runtime.resources.clone(),
+            address,
+            name,
+            size,
+            source,
+        )?)
     }
-    pub fn file_tasks(&self) -> Vec<crate::file_transfer::FileTaskStatus> {
-        let client_runtime = self.runtime();
-        client_runtime.files.tasks.status()
+
+    pub fn file_tasks(&self) -> Vec<FileTaskStatus> {
+        self.runtime().files.tasks.status()
     }
     pub fn cancel_file(&self, id: &str) -> Result<bool, ClientError> {
         let client_runtime = self.runtime();
