@@ -40,6 +40,8 @@ pub struct FileShareStatus {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct FileShareItem {
     pub entry_id: usize,
+    /// Allocated with the selection, including for files cancelled before start.
+    pub task_id: String,
     pub name: String,
     pub size: u64,
     pub outcome: FileShareItemOutcome,
@@ -48,7 +50,7 @@ pub struct FileShareItem {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FileShareItemOutcome {
-    Queued,
+    Queued { waiting_for_slot: bool },
     NotStarted { reason: FileError },
     FailedToStart { reason: FileError },
     Task { status: Box<FileTaskStatus> },
@@ -57,7 +59,7 @@ pub enum FileShareItemOutcome {
 impl FileShareItemOutcome {
     fn terminal(&self) -> bool {
         match self {
-            Self::Queued => false,
+            Self::Queued { .. } => false,
             Self::Task { status } => status.state.terminal(),
             Self::NotStarted { .. } | Self::FailedToStart { .. } => true,
         }
@@ -94,9 +96,12 @@ impl NativeFiles {
                     .enumerate()
                     .map(|(entry_id, file)| FileShareItem {
                         entry_id,
+                        task_id: Self::new_task_id(),
                         name: file.name.clone(),
                         size: file.size,
-                        outcome: FileShareItemOutcome::Queued,
+                        outcome: FileShareItemOutcome::Queued {
+                            waiting_for_slot: false,
+                        },
                     })
                     .collect(),
             ),
@@ -163,7 +168,7 @@ impl NativeFiles {
         let mut changed = false;
         for item in &mut *group.items.lock().unwrap() {
             match &item.outcome {
-                FileShareItemOutcome::Queued => {
+                FileShareItemOutcome::Queued { .. } => {
                     item.outcome = FileShareItemOutcome::NotStarted {
                         reason: FileError::Cancelled,
                     };
@@ -188,15 +193,16 @@ impl FileShare {
         entry_id: usize,
         file: FileSelection,
     ) {
-        let task = NativeFiles::send_task(&self.peer, file.name, file.size);
+        let task_id = self.items.lock().unwrap()[entry_id].task_id.clone();
+        let task = FileTaskStatus::new(task_id, "send", self.peer.clone(), file.name, file.size);
         let cancel = loop {
             {
                 // Starting and cancelling an item take the same group lock.
                 let mut items = self.items.lock().unwrap();
                 let outcome = &mut items[entry_id].outcome;
-                if !matches!(outcome, FileShareItemOutcome::Queued) {
+                let FileShareItemOutcome::Queued { waiting_for_slot } = outcome else {
                     return;
-                }
+                };
                 match service.begin_send(&task) {
                     Ok(cancel) => {
                         *outcome = FileShareItemOutcome::Task {
@@ -204,7 +210,7 @@ impl FileShare {
                         };
                         break cancel;
                     }
-                    Err(FileError::Busy) => (),
+                    Err(FileError::Busy) => *waiting_for_slot = true,
                     Err(reason) => {
                         *outcome = FileShareItemOutcome::FailedToStart { reason };
                         return;

@@ -601,13 +601,11 @@ impl NativeFiles {
     }
 
     fn send_task(peer: &str, name: String, size: u64) -> FileTaskStatus {
-        FileTaskStatus::new(
-            hex::encode(rand::random::<[u8; 16]>()),
-            "send",
-            peer.into(),
-            name,
-            size,
-        )
+        FileTaskStatus::new(Self::new_task_id(), "send", peer.into(), name, size)
+    }
+
+    fn new_task_id() -> String {
+        hex::encode(rand::random::<[u8; 16]>())
     }
 
     fn check_send(&self, peer: &str) -> Result<(), FileError> {

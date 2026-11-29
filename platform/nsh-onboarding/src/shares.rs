@@ -1,4 +1,4 @@
-use std::{collections::HashSet, path::PathBuf};
+use std::path::PathBuf;
 
 use miopunch_native_probe::{
     file_transfer::{FileState, FileTaskStatus},
@@ -124,7 +124,6 @@ impl Controller {
             .map(|peer| peer.to_string())
             .collect();
         targets.sort_unstable();
-        let tasks = client.file_tasks();
         Snapshot {
             selection: self
                 .selection
@@ -133,7 +132,11 @@ impl Controller {
             targets,
             receiving: client.files_enabled(),
             shares: client.file_shares(),
-            tasks,
+            tasks: client
+                .file_tasks()
+                .into_iter()
+                .filter(|task| task.direction == "receive")
+                .collect(),
         }
     }
 }
@@ -203,26 +206,12 @@ pub(crate) fn panel(ui: Ui, snapshot: Snapshot) -> AnyElement {
             ));
         }
     }
-    let mut shared_tasks = HashSet::new();
     for group in snapshot.shares.iter().rev() {
-        shared_tasks.extend(group.items.iter().filter_map(|item| match &item.outcome {
-            FileShareItemOutcome::Task { status } => Some(status.id.as_str()),
-            _ => None,
-        }));
         section = section.child(share_group(group, send));
     }
-    let standalone_tasks = snapshot
-        .tasks
-        .into_iter()
-        .filter(|task| task.direction != "send" || !shared_tasks.contains(task.id.as_str()));
-    for task in standalone_tasks.rev() {
+    for task in snapshot.tasks.into_iter().rev() {
         let state = task_state(task.state);
         let peer = short_id(&task.peer);
-        let direction = if task.direction == "send" {
-            format!("发给设备 {peer}")
-        } else {
-            format!("来自设备 {peer}")
-        };
         let name = task
             .receipt
             .as_ref()
@@ -232,7 +221,7 @@ pub(crate) fn panel(ui: Ui, snapshot: Snapshot) -> AnyElement {
             .gap_2()
             .rounded(px(8.0))
             .bg(move || nsh_base::theme().muted)
-            .child(text(format!("{name} · {direction}")))
+            .child(text(format!("{name} · 来自设备 {peer}")))
             .child(text(format!(
                 "{state} · {} / {} 字节",
                 task.bytes, task.size
@@ -240,7 +229,7 @@ pub(crate) fn panel(ui: Ui, snapshot: Snapshot) -> AnyElement {
         if let Some(error) = task.error {
             row = row.child(text(error.to_string()));
         }
-        if task.state == FileState::AwaitingApproval && task.direction == "receive" {
+        if task.state == FileState::AwaitingApproval {
             let approval = task.id.clone();
             let rejection = task.id;
             row = row
@@ -275,9 +264,14 @@ fn share_group(group: &FileShareStatus, send: impl Fn(Action) + Copy + 'static) 
     for item in &group.items {
         let mut name = item.name.clone();
         let (state, error) = match &item.outcome {
-            FileShareItemOutcome::Queued => {
+            FileShareItemOutcome::Queued { waiting_for_slot } => {
                 can_cancel = true;
-                ("等待发送".into(), None)
+                let label = if *waiting_for_slot {
+                    "等待传输位置"
+                } else {
+                    "等待发送"
+                };
+                (label.into(), None)
             }
             FileShareItemOutcome::NotStarted { .. } => ("已取消 · 未开始".into(), None),
             FileShareItemOutcome::FailedToStart { reason } => {

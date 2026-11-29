@@ -212,6 +212,7 @@ class FileRunner(Runner):
 
     def share_file(self, receiver, item, expected, directory, saved_name):
         task = item["outcome"]["status"]
+        assert task["id"] == item["task_id"]
         received = self.wait_task(receiver, task["id"])
         assert task["state"] == received["state"] == "complete", (task, received)
         assert task["name"] == received["name"] == item["name"]
@@ -250,14 +251,16 @@ class FileRunner(Runner):
         paths, expected = zip(*files, strict=True)
         identifier = sender.call("file_share_send", peer=receiver.node, paths=paths)["group"]
         all_items = [path.rsplit("/", 1)[-1] for path in paths]
-        continued = self.wait_share(sender, identifier, lambda items: (
+        running = self.wait_share(sender, identifier, lambda items: (
             items[4]["outcome"]["kind"] == "task"
             and items[4]["outcome"]["status"]["state"] == "transferring"
-        ))[4]["outcome"]["status"]
+        ))
+        continued = running[4]["outcome"]["status"]
         self.wait_task(receiver, continued["id"], terminal=False, progress=True)
         sender.call("file_disconnect", task=continued["id"])
         items = self.wait_share(sender, identifier, self.share_finished)
         assert [item["entry_id"] for item in items] == list(range(len(files)))
+        assert [item["task_id"] for item in items] == [item["task_id"] for item in running]
         assert [item["name"] for item in items] == all_items
         saved_names = [*all_items[:3], "重名 (2).bin", *all_items[4:]]
         tasks = [self.share_file(receiver, item, contents, directory, name)
@@ -278,10 +281,11 @@ class FileRunner(Runner):
         cancel_zero, cancel_expected = self.generate(sender, prefix + "-cancel-zero.bin", 0)
         cancelled = sender.call("file_share_send", peer=receiver.node,
                                 paths=[cancel_zero, paths[4], paths[5]])["group"]
-        active = self.wait_share(sender, cancelled, lambda items: (
+        running = self.wait_share(sender, cancelled, lambda items: (
             items[1]["outcome"]["kind"] == "task"
             and items[1]["outcome"]["status"]["state"] == "transferring"
-        ))[1]["outcome"]["status"]
+        ))
+        active = running[1]["outcome"]["status"]
         self.wait_task(receiver, active["id"], terminal=False, progress=True)
         sender.call("file_share_cancel", group=cancelled)
         items = self.wait_share(sender, cancelled, self.share_finished)
@@ -289,6 +293,9 @@ class FileRunner(Runner):
         self.share_file(receiver, items[0], cancel_expected, directory, cancel_name)
         assert items[1]["outcome"]["status"]["state"] == "cancelled", items
         assert items[2]["outcome"]["kind"] == "not_started", items
+        assert [item["task_id"] for item in items] == [item["task_id"] for item in running]
+        assert self.task(sender, items[2]["task_id"]) is None
+        assert self.task(receiver, items[2]["task_id"]) is None
         assert self.wait_task(receiver, active["id"])["state"] == "cancelled"
         assert set(self.listing(directory, receiver.remote)) == {*saved_names, cancel_name}
         assert third.call("files_status")["tasks"] == []
@@ -330,7 +337,21 @@ class FileRunner(Runner):
         for task in held:
             self.wait_task(receiver, task, terminal=False, state="awaiting_approval")
         group = guest.call("file_share_send", peer=receiver.node, paths=[rejected, approved])["group"]
-        self.wait_share(guest, group, lambda items: all(item["outcome"]["kind"] == "queued" for item in items))
+        waiting = self.wait_share(guest, group, lambda items: (
+            items[0]["outcome"]["kind"] == "queued" and items[0]["outcome"]["waiting_for_slot"]
+            and items[1]["outcome"]["kind"] == "queued"
+        ))
+        # Swap the second item's path while the original file is still only
+        # represented by the group's owned selection. The receiver must read
+        # the original bytes even though the replacement has the same size.
+        replacement = "x" * expected["size"]
+        if guest.remote:
+            self.remote("[IO.File]::Move(" + quote(approved) + "," + quote(approved + ".selected")
+                        + "); [IO.File]::WriteAllBytes(" + quote(approved)
+                        + ",[Text.Encoding]::ASCII.GetBytes(" + quote(replacement) + "))")
+        else:
+            Path(approved).rename(approved + ".selected")
+            Path(approved).write_bytes(replacement.encode("ascii"))
         for task in held:
             assert receiver.call("file_reject", task=task)["rejected"]
             assert self.wait_task(guest, task)["state"] == "failed"
@@ -341,6 +362,7 @@ class FileRunner(Runner):
             assert self.listing(directory, receiver.remote) == before
             receiver.call(operation, task=task)
         items = self.wait_share(guest, group, self.share_finished)
+        assert [item["task_id"] for item in items] == [item["task_id"] for item in waiting]
         denied = items[0]["outcome"]["status"]
         assert denied["state"] == "failed" and denied["error"] == "rejected" and denied["receipt"] is None
         self.share_file(receiver, items[1], expected, directory, approved.rsplit("/", 1)[-1])
