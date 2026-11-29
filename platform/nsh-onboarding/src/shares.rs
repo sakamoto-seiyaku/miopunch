@@ -1,13 +1,17 @@
-use std::path::PathBuf;
+use std::{
+    ffi::OsString,
+    path::{Component, Path, PathBuf, Prefix},
+};
 
 use miopunch_native_probe::{
     file_transfer::{FileState, FileTaskStatus},
     native_client::{
-        ClientError, FileSelection, FileShareItemOutcome, FileShareStatus, NativeClient,
+        ClientError, FileReceiveFolder, FileSelection, FileShareItemOutcome, FileShareStatus, NativeClient,
         OwnedFileSelection,
     },
 };
 use nsh_core::{element, file_dialog::OpenDialog, prelude::*};
+use tokio::sync::oneshot;
 
 use crate::{Ui, control, file_picker, short_id, windows_share::IncomingSelection};
 
@@ -23,6 +27,7 @@ pub(crate) struct Snapshot {
     targets: Vec<String>,
     receiving: bool,
     shares: Vec<FileShareStatus>,
+    receive_folder: Option<Result<(FileReceiveFolder, PathBuf), String>>,
     tasks: Vec<FileTaskStatus>,
 }
 
@@ -32,8 +37,16 @@ pub(crate) enum Action {
     Submit { selection: u64, peer: String },
     CancelShare(u64),
     Receive(bool),
+    SetReceiveFolder(FileReceiveFolder),
+    SavedPath {
+        task: String,
+        reply: oneshot::Sender<Result<PathBuf, ClientError>>,
+    },
     Cancel(String),
-    Decide { task: String, approve: bool },
+    Decide {
+        task: String,
+        approve: bool,
+    },
 }
 
 #[derive(Default)]
@@ -68,8 +81,20 @@ impl Controller {
             Action::CancelShare(group) => {
                 client.cancel_file_share(group)?;
             }
-            Action::Receive(true) => client.enable_downloads_files().await?,
+            Action::Receive(true) => client
+                .enable_preferred_files()
+                .await
+                .map_err(|error| format!("无法开启文件接收：{error}"))?,
             Action::Receive(false) => client.disable_files().await?,
+            Action::SetReceiveFolder(folder) => {
+                client
+                    .set_file_receive_folder(folder)
+                    .await
+                    .map_err(|error| format!("接收目录未更改：{error}"))?;
+            }
+            Action::SavedPath { task, reply } => {
+                let _ = reply.send(client.saved_file_path(&task).await);
+            }
             Action::Cancel(task) => {
                 client.cancel_file(&task)?;
             }
@@ -150,6 +175,11 @@ impl Controller {
                 .map(|(selection, _)| selection.clone()),
             targets,
             receiving: client.files_enabled(),
+            receive_folder: Some(
+                client
+                    .file_receive_folder()
+                    .map_err(|error| error.to_string()),
+            ),
             shares: client.file_shares(),
             tasks: client
                 .file_tasks()
@@ -178,8 +208,38 @@ pub(crate) fn accept_drop(ui: Ui, event: &element::FileDropEvent) {
 pub(crate) fn panel(ui: Ui, snapshot: Snapshot) -> AnyElement {
     let send = move |action| ui.send(crate::node::Action::Files(action));
     let receiving = snapshot.receiving;
-    let mut section = view()
-        .gap_3()
+    let mut section = view().gap_3();
+    if let Some(folder) = snapshot.receive_folder {
+        let (location, chosen) = match folder {
+            Ok((folder, path)) => {
+                let (label, chosen) = match folder {
+                    FileReceiveFolder::SystemDownloads => ("系统下载目录", false),
+                    FileReceiveFolder::ChosenDirectory(_) => ("接收目录", true),
+                };
+                (format!("{label} · {}", shell_path(&path).display()), chosen)
+            }
+            Err(error) => (format!("无法读取接收目录，请选择文件夹。{error}"), true),
+        };
+        section = section.child(text(location));
+        if chosen {
+            section = section.child(control("使用系统下载目录", move || {
+                send(Action::SetReceiveFolder(FileReceiveFolder::SystemDownloads))
+            }));
+        }
+    }
+    section = section
+        .child(file_picker::button(
+            "选择接收文件夹…",
+            OpenDialog::folders().title("选择接收文件夹"),
+            ui.owner,
+            move |paths| match <[PathBuf; 1]>::try_from(paths) {
+                Ok([path]) => send(Action::SetReceiveFolder(FileReceiveFolder::ChosenDirectory(
+                    path,
+                ))),
+                Err(_) => ui.message.set("请选择一个接收文件夹。".into()),
+            },
+            move |error| ui.message.set(format!("无法打开文件夹选择窗口：{error}")),
+        ))
         .child(control(
             if receiving {
                 "关闭文件接收"
@@ -202,14 +262,14 @@ pub(crate) fn panel(ui: Ui, snapshot: Snapshot) -> AnyElement {
                     OpenDialog::folders().multiple(true),
                     ui.owner,
                     move |paths| send(Action::Select(paths)),
-                    move |_| ui.message.set("无法打开文件夹选择窗口。".into()),
+                    move |error| ui.message.set(format!("无法打开文件夹选择窗口：{error}")),
                 ))
                 .child(file_picker::button(
                     "选择文件…",
                     OpenDialog::files().multiple(true),
                     ui.owner,
                     move |paths| send(Action::Select(paths)),
-                    move |_| ui.message.set("无法打开文件选择窗口。".into()),
+                    move |error| ui.message.set(format!("无法打开文件选择窗口：{error}")),
                 )),
         );
     if let Some(selection) = snapshot.selection {
@@ -256,7 +316,19 @@ pub(crate) fn panel(ui: Ui, snapshot: Snapshot) -> AnyElement {
         if let Some(error) = task.error {
             row = row.child(text(error.to_string()));
         }
-        if task.state == FileState::AwaitingApproval {
+        if task.resumed_bytes > 0 {
+            row = row.child(text(format!("续传 · 已保留 {} 字节", task.resumed_bytes)));
+        }
+        if let Some(path) = task.saved_receive_path() {
+            let location = shell_path(path).display().to_string();
+            let label = if task.directory { "打开文件夹" } else { "打开文件" };
+            let id = task.id;
+            row = row
+                .child(text(location))
+                .child(control(label, move || {
+                    open_saved_file(ui, id.clone())
+                }));
+        } else if task.state == FileState::AwaitingApproval && task.direction == "receive" {
             let approval = task.id.clone();
             let rejection = task.id;
             row = row
@@ -327,6 +399,11 @@ fn share_group(group: &FileShareStatus, send: impl Fn(Action) + Copy + 'static) 
             }
         };
         let mut row = view().gap_1().child(text(name)).child(text(state));
+        if let FileShareItemOutcome::Task { status } = &item.outcome
+            && status.resumed_bytes > 0
+        {
+            row = row.child(text(format!("续传 · 已保留 {} 字节", status.resumed_bytes)));
+        }
         if let Some(error) = error {
             row = row.child(text(error.to_string()));
         }
@@ -367,4 +444,46 @@ fn task_state(state: FileState) -> &'static str {
         FileState::Failed => "失败",
         FileState::Cancelled => "已取消",
     }
+}
+
+fn open_saved_file(ui: Ui, task: String) {
+    ui.owner.run(|| {
+        spawn(async move {
+            let (reply, path) = oneshot::channel();
+            ui.send(crate::node::Action::Files(Action::SavedPath {
+                task,
+                reply,
+            }));
+            let result = match path.await {
+                Ok(Ok(path)) => element::open_path(shell_path(&path)).await,
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err("无法读取本机任务。".into()),
+            };
+            if let Err(error) = result {
+                ui.message.set(format!("无法打开文件：{error}"));
+            }
+        });
+    });
+}
+
+fn shell_path(path: &Path) -> PathBuf {
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return path.to_owned();
+    };
+    // Windows canonicalization returns extended-length filesystem paths.
+    // The shell's document opener expects the corresponding DOS or UNC path.
+    let mut spelling = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => OsString::from(format!("{}:", char::from(drive))),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut spelling = OsString::from(r"\\");
+            spelling.push(server);
+            spelling.push(r"\");
+            spelling.push(share);
+            spelling
+        }
+        _ => return path.to_owned(),
+    };
+    spelling.push(parts.as_path());
+    spelling.into()
 }

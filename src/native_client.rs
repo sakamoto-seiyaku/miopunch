@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     error::Error,
     net::Ipv4Addr,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -43,6 +43,7 @@ use crate::{
 pub use crate::native_file_transfer::{
     FileSelection, FileShareItem, FileShareItemOutcome, FileShareStatus, OwnedFileSelection,
 };
+pub use crate::native_files::FileReceiveFolder;
 
 pub type ClientError = Box<dyn Error + Send + Sync>;
 pub(crate) use crate::member_service::MEMBER_MESSAGE;
@@ -113,6 +114,7 @@ pub struct ClientStateSnapshot {
 /// caller controls the client; there is no UI, alternate transport or SSH path.
 pub struct NativeClient {
     pub(crate) migration: Arc<MigrationDriver>,
+    file_receive_preference: PathBuf,
     _migration_cancel: tokio_util::sync::DropGuard,
 }
 
@@ -198,17 +200,24 @@ impl NativeClient {
     pub async fn open(path: impl AsRef<Path>, bind: Ipv4Addr) -> Result<Self, ClientError> {
         let path = path.as_ref();
         if let Some(invitation) = crate::network_migration::client_invitation(path)? {
-            return MigrationDriver::reopen(path, bind, invitation).await;
+            let mut client = MigrationDriver::reopen(path, bind, invitation).await?;
+            client.file_receive_preference = file_receive_preference(path);
+            return Ok(client);
         }
         Self::start(NativeNetwork::open(path).await?, bind).await
     }
 
     pub(crate) async fn start(node: NativeNetwork, bind: Ipv4Addr) -> Result<Self, ClientError> {
         let changes = node.store.changes.clone();
+        let file_receive_preference = file_receive_preference(&node.directory);
         let runtime = NativeClientRuntime::start(Arc::new(Mutex::new(node)), bind, Arc::new(AtomicU64::new(1))).await?;
         let migration = Arc::new(MigrationDriver::new(changes, bind, runtime));
         let migration_cancel = migration.cancel.clone().drop_guard();
-        Ok(Self { migration, _migration_cancel: migration_cancel })
+        Ok(Self {
+            migration,
+            file_receive_preference,
+            _migration_cancel: migration_cancel,
+        })
     }
 
     pub(crate) fn runtime(&self) -> Arc<NativeClientRuntime> {
@@ -883,6 +892,47 @@ impl NativeClient {
         .await
     }
 
+    /// The saved mode and its effective location on this host.
+    pub fn file_receive_folder(&self) -> Result<(FileReceiveFolder, PathBuf), ClientError> {
+        let folder = self.read_file_receive_folder()?;
+        let path = match self.runtime().files.receive_directory()? {
+            Some(active) => active,
+            None => folder.directory()?,
+        };
+        Ok((folder, path))
+    }
+
+    fn read_file_receive_folder(&self) -> Result<FileReceiveFolder, ClientError> {
+        match std::fs::read(&self.file_receive_preference) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(FileReceiveFolder::SystemDownloads)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Persist the local preference, then change where new receives bind.
+    /// Existing partial files and saved receipts keep their original paths.
+    pub async fn set_file_receive_folder(
+        &self,
+        folder: FileReceiveFolder,
+    ) -> Result<PathBuf, ClientError> {
+        let _transition = self.migration.transition.lock().await;
+        let bytes = serde_json::to_vec(&folder)?;
+        let directory = tokio::task::spawn_blocking(move || folder.writable_directory()).await??;
+        crate::native_files::replace_private_contents(&self.file_receive_preference, &bytes)?;
+        self.runtime().files.set_receive_directory(directory.clone());
+        Ok(directory)
+    }
+
+    pub async fn enable_preferred_files(&self) -> Result<(), ClientError> {
+        let _transition = self.migration.transition.lock().await;
+        let folder = self.read_file_receive_folder()?;
+        let directory = tokio::task::spawn_blocking(move || folder.writable_directory()).await??;
+        self.enable_files(directory).await
+    }
+
     #[cfg(windows)]
     pub async fn enable_downloads_files(&self) -> Result<(), ClientError> {
         self.enable_file_receiver(crate::native_file_transfer::ReceiveDirectory::Downloads)
@@ -1039,6 +1089,21 @@ impl NativeClient {
 
     pub fn file_tasks(&self) -> Vec<FileTaskStatus> {
         self.runtime().files.tasks.status()
+    }
+    /// Look up the file or directory that was published by a completed receive.
+    pub async fn saved_file_path(&self, id: &str) -> Result<PathBuf, ClientError> {
+        let task = self
+            .runtime()
+            .files
+            .tasks
+            .status_for(id)
+            .ok_or("没有可打开的本机接收文件。")?;
+        let path = task.saved_receive_path().ok_or("没有可打开的本机接收文件。")?;
+        let metadata = tokio::fs::symlink_metadata(path).await?;
+        if (task.directory && !metadata.is_dir()) || (!task.directory && !metadata.is_file()) {
+            return Err("保存位置的项目类型已更改。".into());
+        }
+        Ok(path.to_owned())
     }
     pub fn cancel_file(&self, id: &str) -> Result<bool, ClientError> {
         let client_runtime = self.runtime();
@@ -1201,6 +1266,10 @@ impl NativeClient {
         client_runtime.start_admission_attempt(&mut node, invitation).await
     }
 
+}
+
+fn file_receive_preference(node: &Path) -> PathBuf {
+    node.join("client.file-receive-folder")
 }
 
 impl NativeClientRuntime {

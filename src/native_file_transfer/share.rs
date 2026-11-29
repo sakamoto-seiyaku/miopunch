@@ -215,7 +215,8 @@ impl FileShare {
             }
         };
         let task_id = self.items.lock().unwrap()[entry_id].task_id.clone();
-        let task = FileTaskStatus::new(task_id, "send", self.peer.clone(), file.name, file.size);
+        let mut task = FileTaskStatus::new(task_id, "send", self.peer.clone(), file.name, file.size);
+        task.directory = matches!(source, Outgoing::Directory(_));
         let cancel = loop {
             {
                 // Starting and cancelling an item take the same group lock.

@@ -372,7 +372,12 @@ pub(crate) async fn run_receive<S: FileSink>(
     let id = partial.offer.id.clone();
     let cancel = tasks.token(&id).ok_or(FileError::UnknownTask)?;
     tasks.transport(&id, Some(connection));
-    tasks.update(&id, |status| status.state = FileState::Transferring);
+    tasks.update(&id, |status| {
+        status.state = FileState::Transferring;
+        if partial.receipt.is_none() {
+            status.resumed_bytes = status.resumed_bytes.max(partial.offset);
+        }
+    });
     let result = {
         let work = receive_file(stream, partial, |bytes, saving| {
             tasks.update(&id, |status| {
@@ -681,6 +686,7 @@ pub struct FileTaskStatus {
     pub direction: String,
     pub peer: String,
     pub name: String,
+    pub directory: bool,
     pub size: u64,
     pub bytes: u64,
     pub state: FileState,
@@ -700,6 +706,7 @@ impl FileTaskStatus {
             direction: direction.into(),
             peer,
             name,
+            directory: false,
             size,
             bytes: 0,
             state: FileState::Preparing,
@@ -709,6 +716,15 @@ impl FileTaskStatus {
             local_path: None,
             error: None,
             transport: None,
+        }
+    }
+
+    /// The completed receive location on this node, if the adapter has one.
+    pub fn saved_receive_path(&self) -> Option<&Path> {
+        if self.state == FileState::Complete && self.direction == "receive" {
+            self.local_path.as_deref()
+        } else {
+            None
         }
     }
 }
@@ -907,6 +923,7 @@ impl FileTasks {
                 offer.name.clone(),
                 offer.size,
             );
+            status.directory = offer.tree_entries.is_some();
             let approval = require_approval.then(|| {
                 Arc::new(Approval {
                     decision: Mutex::new(None),
