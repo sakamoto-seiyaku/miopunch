@@ -439,8 +439,7 @@ pub(crate) async fn receive(
                             MemberService::UdpForward => { let _ = services.forwarding.receive(stream, crate::forwarding::Protocol::Udp).await; }
                             MemberService::Web => { let _ = services.web.receive(stream).await; }
                             MemberService::Clipboard => {
-                                let request = services.clipboard.state.request();
-                                let _ = services.clipboard.run(stream, services.node, services.policies, false, request).await;
+                                let _ = services.clipboard.receive(stream).await;
                             }
                             MemberService::Ping => unreachable!("handled before service stream dispatch"),
                         }

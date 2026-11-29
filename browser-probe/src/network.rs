@@ -1333,7 +1333,6 @@ impl BrowserNetwork {
             gate.clone(),
             incoming.clone(),
             files.clone(),
-            clipboard.clone(),
             caller_budget,
         );
         let service_owner = services::ServiceOwner(services.clone());

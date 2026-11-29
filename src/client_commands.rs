@@ -155,10 +155,6 @@ pub enum Command {
     },
     ClipboardEnable,
     ClipboardDisable,
-    ClipboardStart {
-        address: iroh::EndpointAddr,
-    },
-    ClipboardStop,
     ClipboardStatus,
     ReplacementPrepare {
         path: String,
@@ -678,11 +674,6 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
         Command::ClipboardEnable => client.enable_clipboard().await,
         Command::ClipboardDisable => {
             client.disable_clipboard().await?;
-            client.clipboard_status().await
-        }
-        Command::ClipboardStart { address } => client.start_clipboard(address).await,
-        Command::ClipboardStop => {
-            client.stop_clipboard().await;
             client.clipboard_status().await
         }
         Command::ClipboardStatus => client.clipboard_status().await,

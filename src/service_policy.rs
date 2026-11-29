@@ -176,6 +176,11 @@ pub struct ServiceRule {
     pub allowed: BTreeSet<VerifyingKey>,
     pub denied: BTreeSet<VerifyingKey>,
 }
+impl ServiceRule {
+    pub fn allows_member(&self, peer: VerifyingKey) -> bool {
+        !self.denied.contains(&peer) && (self.members || self.allowed.contains(&peer))
+    }
+}
 impl Default for ServiceRule {
     fn default() -> Self {
         Self {
@@ -877,9 +882,7 @@ impl ServiceLedger {
     ) -> bool {
         let rule = self.rule(provider, service).rule;
         auth.nodes().iter().any(|(id, _)| *id == provider)
-            && !rule.denied.contains(&peer)
-            && ((rule.members || rule.allowed.contains(&peer))
-                && auth.nodes().iter().any(|(id, _)| *id == peer)
+            && (rule.allows_member(peer) && auth.nodes().iter().any(|(id, _)| *id == peer)
                 || self.guest_access(provider, service, peer, auth, now))
     }
 }

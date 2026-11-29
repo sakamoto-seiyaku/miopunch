@@ -201,9 +201,9 @@ impl NativeServices {
         if !access.has_stale_local_declarations() {
             return Ok(());
         }
-        let clipboard_capable = crate::system_clipboard::current_capability().await.read;
-        let clipboard_enabled = clipboard_capable && self.clipboard.as_ref().and_then(Weak::upgrade)
-            .is_some_and(|clipboard| clipboard.state.status().enabled);
+        let clipboard_enabled = self.clipboard.as_ref().and_then(Weak::upgrade)
+            .is_some_and(|clipboard| clipboard.status().enabled);
+        let clipboard_capable = clipboard_enabled || crate::system_clipboard::current_capability().await.read;
         let forwarding = self.forwarding.as_ref().and_then(Weak::upgrade);
         let web_enabled = self.web.as_ref().and_then(Weak::upgrade)
             .is_some_and(|web| web.provider_enabled());
@@ -830,11 +830,12 @@ impl crate::native_client::NativeClient {
     }
     pub async fn service_status(&self) -> Result<Value, ClientError> {
         let client_runtime = self.runtime();
-        let clipboard_capability = crate::system_clipboard::current_capability().await;
-        client_runtime.clipboard
-            .state
-            .capability(clipboard_capability.clone());
-        let clipboard = client_runtime.clipboard.state.status();
+        let clipboard = client_runtime.clipboard.status();
+        let clipboard_capability = if clipboard.enabled {
+            clipboard.capability
+        } else {
+            crate::system_clipboard::current_capability().await
+        };
         let node = client_runtime.node.lock().await;
         let state = client_runtime.services.lock().await;
         let access = state.access_shared(&node)?;

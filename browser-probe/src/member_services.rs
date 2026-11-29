@@ -97,6 +97,13 @@ impl ServiceConnection {
     pub(super) fn is_member(&self) -> bool {
         matches!(self, Self::Member(_))
     }
+    pub(super) fn legacy(&self) -> Option<&Connection> {
+        match self {
+            Self::Legacy(connection) => Some(connection),
+            Self::Member(_) => None,
+        }
+    }
+
     pub(super) async fn stream(&self, outgoing: bool) -> io::Result<DataStream> {
         match self {
             Self::Legacy(connection) if outgoing => DataStream::open(connection).await,
@@ -422,8 +429,7 @@ pub(super) fn receive_members(
                         if service == MemberService::Files {
                             files.receive(transport).await;
                         } else {
-                            let request = clipboard.state.request();
-                            let _ = clipboard.run(transport, request).await;
+                            let _ = clipboard.run(transport).await;
                         }
                     });
                 }

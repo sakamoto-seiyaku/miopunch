@@ -1,40 +1,96 @@
-//! Native host for the shared clipboard pair and existing provider authority.
+//! Current-entry clipboard relay on node-owned member streams.
 use crate::{
     clipboard::{
-        self, ClipboardClaim, ClipboardError, ClipboardHost, ClipboardLease,
-        ClipboardRequest, ClipboardState,
+        self, ClipboardError, ClipboardStatus, ENTRY_TTL, EntryRef, EntryVersion, Format,
+        HostRevision, LocalCurrent, OPERATION_TIMEOUT, Offer, Reply, Request,
     },
+    data_stream::DataStream,
     native_client::{ClientError, NativeClient, NativeClientRuntime},
     native_member_services::{MemberService, ServiceTransport},
     native_network::NativeNetwork,
     native_services::NativeServices,
-    system_clipboard::SystemClipboard,
+    resources::ResourceEndpoint,
+    service_policy::{Service, ServiceAccess},
+    system_clipboard::{
+        self, DelayedEntry, PeerPermit, RelayHost, RenderRequest, Snapshot, SourceRead,
+    },
 };
 use iroh::EndpointAddr;
 use p2panda_core::VerifyingKey;
 use std::{
+    collections::BTreeMap,
+    future::Future,
     sync::{Arc, Mutex as SyncMutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::{sync::Mutex, task::JoinSet};
+use tokio::{
+    sync::{Mutex, Semaphore, mpsc, watch},
+    task::{JoinHandle, JoinSet},
+};
+use tokio_util::sync::CancellationToken;
+
+struct RelayState {
+    status: ClipboardStatus,
+    local: LocalCurrent,
+    source_cancel: CancellationToken,
+    permits: BTreeMap<VerifyingKey, Arc<PeerPermit>>,
+    latest: BTreeMap<VerifyingKey, EntryVersion>,
+    pending: Option<(Arc<DelayedEntry>, HostRevision)>,
+    installed: Option<Arc<DelayedEntry>>,
+}
+
+struct Session {
+    host: Arc<RelayHost>,
+    node: Arc<Mutex<NativeNetwork>>,
+    services: Arc<Mutex<NativeServices>>,
+    resources: Arc<ResourceEndpoint>,
+    cancel: CancellationToken,
+}
+
+struct Running {
+    session: Arc<Session>,
+    task: JoinHandle<()>,
+}
 
 pub(crate) struct NativeClipboard {
-    pub state: Arc<ClipboardState>,
-    gate: crate::admission_gate::AdmissionGate,
-    platform: Mutex<Option<Arc<SystemClipboard>>>,
+    state: SyncMutex<RelayState>,
+    running: SyncMutex<Option<Running>>,
     setup: Mutex<()>,
-    effect: Mutex<()>,
-    tasks: Mutex<JoinSet<()>>,
-    connection: SyncMutex<Option<ServiceTransport>>,
+    receiving: Semaphore,
+    gate: crate::admission_gate::AdmissionGate,
 }
+
 pub(crate) struct ClipboardOwner(pub Arc<NativeClipboard>);
 impl Drop for ClipboardOwner {
     fn drop(&mut self) {
-        self.0.stop_now(true);
+        self.0.stop_now();
     }
 }
+
 impl NativeClipboard {
-    pub fn enforce_access(&self, access: &crate::service_policy::ServiceAccess) {
+    pub fn new(gate: crate::admission_gate::AdmissionGate, local: VerifyingKey) -> Arc<Self> {
+        Arc::new(Self {
+            state: SyncMutex::new(RelayState {
+                status: ClipboardStatus::new(system_clipboard::capability()),
+                local: LocalCurrent::new(local, rand::random()),
+                source_cancel: CancellationToken::new(),
+                permits: BTreeMap::new(),
+                latest: BTreeMap::new(),
+                pending: None,
+                installed: None,
+            }),
+            running: SyncMutex::new(None),
+            setup: Mutex::new(()),
+            receiving: Semaphore::new(8),
+            gate,
+        })
+    }
+
+    pub fn status(&self) -> ClipboardStatus {
+        self.state.lock().unwrap().status.clone()
+    }
+
+    pub fn enforce_access(&self, access: &ServiceAccess) {
         let peers = access.auth.nodes().into_iter().map(|(peer, _)| peer).chain(
             access
                 .ledger
@@ -48,332 +104,710 @@ impl NativeClipboard {
             .collect();
         self.gate.update_service_policy(
             clipboard::CLIPBOARD_ALPN,
-            access.guest_pairs_for(crate::service_policy::Service::Clipboard),
+            access.guest_pairs_for(Service::Clipboard),
             denied,
         );
-        if self
-            .state
-            .status()
-            .peer
-            .is_some_and(|peer| !clipboard::permitted(access, peer))
-        {
-            self.stop_now(false);
+
+        let access = Arc::new(access.clone());
+        let mut state = self.state.lock().unwrap();
+        state.permits.retain(|_, permit| permit.update(&access));
+        let RelayState {
+            latest, permits, ..
+        } = &mut *state;
+        latest.retain(|peer, _| permits.contains_key(peer));
+    }
+
+    fn stop_now(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.status.enabled = false;
+        state.local.retire();
+        state.source_cancel.cancel();
+        if let Some((pending, _)) = state.pending.take() {
+            pending.retire();
+        }
+        if let Some(installed) = state.installed.take() {
+            installed.retire();
+        }
+        for permit in std::mem::take(&mut state.permits).into_values() {
+            permit.revoke();
+        }
+        state.latest.clear();
+        if let Some(running) = self.running.lock().unwrap().as_ref() {
+            running.session.cancel.cancel();
         }
     }
-    pub fn new(gate: crate::admission_gate::AdmissionGate) -> Arc<Self> {
-        Arc::new(Self {
-            gate,
-            state: Arc::new(ClipboardState::new(crate::system_clipboard::capability())),
-            platform: Mutex::new(None),
-            setup: Mutex::new(()),
-            effect: Mutex::new(()),
-            tasks: Mutex::new(JoinSet::new()),
-            connection: SyncMutex::new(None),
-        })
-    }
-    fn stop_now(&self, disable: bool) {
-        self.state.stop(disable);
-        if let Some(connection) = self.connection.lock().unwrap().as_ref() {
-            connection.abort(0, b"clipboard pair stopped");
-        }
-    }
-    pub async fn stop(&self, disable: bool) {
-        // Cancel first: a setup may own the mutex while awaiting transport.
-        // Waiting for that mutex before signalling would miss pending starts.
-        self.stop_now(disable);
-        let _setup = self.setup.lock().await;
-        self.stop_now(disable);
-        self.join_stopped().await;
-    }
-    async fn join_stopped(&self) {
-        let mut tasks = self.tasks.lock().await;
-        while tasks.join_next().await.is_some() {}
-        // Also join any already started system operation before returning.
-        let _effect = self.effect.lock().await;
-    }
+
     pub async fn close(&self) {
-        self.stop(true).await;
-        if let Some(platform) = self.platform.lock().await.take() {
-            platform.close().await;
+        self.stop_now();
+        let _setup = self.setup.lock().await;
+        self.close_locked().await;
+    }
+
+    async fn close_locked(&self) {
+        self.stop_now();
+        let running = self.running.lock().unwrap().take();
+        if let Some(Running { session, task }) = running {
+            let _ = task.await;
+            session.host.close().await;
         }
     }
-    pub async fn run(
+
+    fn session(&self) -> Option<Arc<Session>> {
+        self.running
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|state| state.session.clone())
+    }
+
+    fn permitted(
+        &self,
+        access: Arc<ServiceAccess>,
+        peer: VerifyingKey,
+    ) -> Result<Arc<PeerPermit>, ClipboardError> {
+        if !access.can_contact_service(Service::Clipboard, peer)
+            || !clipboard::permitted(&access, peer)
+        {
+            return Err(ClipboardError::Denied);
+        }
+        let mut state = self.state.lock().unwrap();
+        if !state.status.enabled {
+            return Err(ClipboardError::Disabled);
+        }
+        Ok(state
+            .permits
+            .entry(peer)
+            .or_insert_with(|| Arc::new(PeerPermit::new(peer, access)))
+            .clone())
+    }
+
+    async fn authority(
+        &self,
+        session: &Session,
+        peer: VerifyingKey,
+    ) -> Result<Arc<PeerPermit>, ClipboardError> {
+        let node = session.node.lock().await;
+        let services = session.services.lock().await;
+        if session.cancel.is_cancelled() {
+            return Err(ClipboardError::Stopped);
+        }
+        let access = services
+            .access_shared(&node)
+            .map_err(|_| ClipboardError::Denied)?;
+        self.permitted(access, peer)
+    }
+
+    async fn monitor(
+        self: Arc<Self>,
+        session: Arc<Session>,
+        mut changes: watch::Receiver<Snapshot>,
+        mut renders: mpsc::Receiver<RenderRequest>,
+    ) {
+        let mut tasks = JoinSet::new();
+        let mut notification: Option<tokio::task::AbortHandle> = None;
+        loop {
+            tokio::select! {
+                biased;
+                _ = session.cancel.cancelled() => break,
+                updated = changes.changed() => {
+                    if updated.is_err() { break; }
+                    let change = *changes.borrow_and_update();
+                    if change.owned { continue; }
+                    let entry = self.local_changed(change);
+                    if let Some(previous) = notification.take() { previous.abort(); }
+                    if let Some(entry) = entry {
+                        let relay = self.clone();
+                        let session = session.clone();
+                        notification = Some(tasks.spawn(async move { relay.notify(&session, entry).await; }));
+                    }
+                }
+                Some(render) = renders.recv() => {
+                    let relay = self.clone();
+                    let session = session.clone();
+                    tasks.spawn(async move { relay.render(&session, render).await; });
+                }
+                _ = tasks.join_next(), if !tasks.is_empty() => {}
+            }
+        }
+        tasks.shutdown().await;
+    }
+
+    fn local_changed(&self, snapshot: Snapshot) -> Option<EntryRef> {
+        let mut state = self.state.lock().unwrap();
+        if !state.status.enabled {
+            return None;
+        }
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|(_, expected)| *expected != snapshot.revision)
+            && let Some((entry, _)) = state.pending.take()
+        {
+            entry.retire();
+        }
+        if let Some(entry) = state.installed.take() {
+            entry.retire();
+        }
+        state.source_cancel.cancel();
+        state.source_cancel = CancellationToken::new();
+        state
+            .local
+            .publish(snapshot.revision, snapshot.text, Instant::now())
+    }
+
+    fn backing(
+        &self,
+        session: &Session,
+        entry: EntryRef,
+    ) -> Result<(HostRevision, CancellationToken), ClipboardError> {
+        let state = self.state.lock().unwrap();
+        let revision = state
+            .local
+            .backing(entry, Instant::now())
+            .ok_or(ClipboardError::Gone)?;
+        if session.host.still_current(revision) {
+            Ok((revision, state.source_cancel.clone()))
+        } else {
+            Err(ClipboardError::Gone)
+        }
+    }
+
+    async fn notify(&self, session: &Session, entry: EntryRef) {
+        let peers = {
+            let node = session.node.lock().await;
+            let services = session.services.lock().await;
+            let Ok(access) = services.access_shared(&node) else {
+                return;
+            };
+            access
+                .auth
+                .nodes()
+                .into_iter()
+                .map(|(peer, _)| peer)
+                .chain(
+                    access
+                        .guest_pairs_for(Service::Clipboard)
+                        .into_iter()
+                        .filter_map(|(peer, _)| VerifyingKey::from_bytes(&peer).ok()),
+                )
+                .filter(|peer| *peer != access.local)
+                .filter_map(|peer| self.permitted(access.clone(), peer).ok())
+                .collect::<Vec<_>>()
+        };
+        // The two-node relay selects one ready participant. Every operation and
+        // permission is scoped by peer, including a scoped Clipboard guest.
+        for permit in peers {
+            let deadline = Instant::now() + OPERATION_TIMEOUT;
+            let result = bounded(session, &permit.cancel, deadline, async {
+                let (connection, mut stream) = outgoing(session, &permit).await?;
+                self.backing(session, entry)?;
+                permit.apply(|| Ok(()))?;
+                clipboard::send(
+                    &mut stream,
+                    &Request::Changed {
+                        entry: entry.version,
+                    },
+                )
+                .await?;
+                if let Err(error) = self.finish_source(session, entry, &permit, &mut stream) {
+                    stream.cancel();
+                    return Err(error);
+                }
+                let response = clipboard::receive(&mut stream).await;
+                connection.end(b"clipboard notification read");
+                match response? {
+                    Reply::Observed => Ok(()),
+                    Reply::Unavailable { reason } => Err(reason),
+                    _ => Err(ClipboardError::Protocol),
+                }
+            })
+            .await;
+            match result {
+                Ok(()) => {
+                    self.state.lock().unwrap().status.announced += 1;
+                    return;
+                }
+                Err(ClipboardError::Gone | ClipboardError::Stopped) => return,
+                Err(
+                    ClipboardError::Disabled | ClipboardError::Unsupported | ClipboardError::Denied,
+                ) => {}
+                Err(_) => self.state.lock().unwrap().status.failed += 1,
+            }
+        }
+    }
+
+    pub async fn receive(
         self: &Arc<Self>,
         connection: ServiceTransport,
-        node: Arc<Mutex<NativeNetwork>>,
-        services: Arc<Mutex<NativeServices>>,
-        initiator: bool,
-        request: ClipboardRequest,
     ) -> Result<(), ClipboardError> {
-        let _setup = self.setup.lock().await;
+        let _slot = self
+            .receiving
+            .try_acquire()
+            .map_err(|_| ClipboardError::Busy)?;
         let peer = VerifyingKey::from_bytes(connection.remote_id().as_bytes())
             .map_err(|_| ClipboardError::Denied)?;
-        let prepared = self.prepare(peer, node, services, request).await?;
-        self.attach(connection, prepared, initiator).await
-    }
-    async fn prepare(
-        self: &Arc<Self>,
-        peer: VerifyingKey,
-        node: Arc<Mutex<NativeNetwork>>,
-        services: Arc<Mutex<NativeServices>>,
-        request: ClipboardRequest,
-    ) -> Result<PreparedClipboard, ClipboardError> {
-        let claim = ClipboardClaim::new(self.state.clone(), peer, request)?;
-        let host = NativeClipboardHost {
-            service: self.clone(),
-            node,
-            services,
-        };
-        let baseline = match host.sample(claim.lease()).await {
-            Ok(baseline) => baseline,
-            Err(failure) => {
-                claim.fail(failure);
-                return Err(failure);
+        let session = self.session();
+        let deadline = tokio::time::Instant::now() + OPERATION_TIMEOUT;
+        tokio::time::timeout_at(deadline, async {
+            let mut stream = connection
+                .stream(false)
+                .await
+                .map_err(|_| ClipboardError::Transport)?;
+            let hello = clipboard::read_hello(&mut stream).await;
+            let permit = match (hello, &session) {
+                (Ok(()), Some(session)) => self.authority(session, peer).await,
+                (Ok(()), None) => Err(ClipboardError::Disabled),
+                (Err(error), _) => Err(error),
+            };
+            let ready = permit
+                .as_ref()
+                .map_err(|error| *error)
+                .and_then(|permit| permit.apply(|| Ok(())));
+            if let Err(error) = clipboard::write_ready(&mut stream, ready).await {
+                finish(&mut stream)?;
+                if !connection.is_member() {
+                    connection.wait_for_drain().await;
+                }
+                return Err(error);
             }
-        };
-        Ok(PreparedClipboard {
-            claim,
-            host,
-            baseline,
+            let session = session.as_ref().ok_or(ClipboardError::Disabled)?;
+            let permit = permit?;
+            let request = bounded(session, &permit.cancel, deadline.into_std(), async {
+                let request = clipboard::receive(&mut stream).await?;
+                clipboard::expect_end(&mut stream).await?;
+                Ok(request)
+            })
+            .await?;
+            match request {
+                Request::Changed { entry } => {
+                    let reservation = self.reserve_remote(session, &permit, entry);
+                    let response = match reservation {
+                        Ok(_) => Reply::Observed,
+                        Err(error) => error.into(),
+                    };
+                    clipboard::send(&mut stream, &response).await?;
+                    finish(&mut stream)?;
+                    if let Ok((delayed, expected, started)) = reservation {
+                        self.get_current(session, &permit, delayed, expected, started)
+                            .await;
+                    }
+                }
+                Request::Current => {
+                    let response = match self.current_offer(session, &permit) {
+                        Ok(offer) => Reply::Current { offer },
+                        Err(error) => error.into(),
+                    };
+                    let result = bounded(session, &permit.cancel, deadline.into_std(), async {
+                        permit.apply(|| Ok(()))?;
+                        clipboard::send(&mut stream, &response).await?;
+                        if let Reply::Current { offer: Some(offer) } = &response {
+                            let local = self.state.lock().unwrap().local.source();
+                            self.finish_source(
+                                session,
+                                EntryRef {
+                                    source: local,
+                                    version: offer.entry,
+                                },
+                                &permit,
+                                &mut stream,
+                            )
+                        } else {
+                            permit.apply(|| finish(&mut stream))
+                        }
+                    })
+                    .await;
+                    if let Err(error) = result {
+                        stream.cancel();
+                        return Err(error);
+                    }
+                }
+                Request::Fetch {
+                    entry,
+                    format: Format::PlainUtf8,
+                } => {
+                    let entry = EntryRef {
+                        source: self.state.lock().unwrap().local.source(),
+                        version: entry,
+                    };
+                    let response = self
+                        .serve_fetch(session, &permit, entry, deadline.into_std(), &mut stream)
+                        .await;
+                    if let Err(error) = response {
+                        self.state.lock().unwrap().status.failed += 1;
+                        return Err(error);
+                    }
+                }
+            }
+            if !connection.is_member() {
+                connection.wait_for_drain().await;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_or(Err(ClipboardError::Transport))
+    }
+
+    fn current_offer(
+        &self,
+        session: &Session,
+        permit: &PeerPermit,
+    ) -> Result<Option<Offer>, ClipboardError> {
+        let state = self.state.lock().unwrap();
+        permit.apply(|| {
+            let local = &state.local;
+            Ok(local.offer(Instant::now()).filter(|offer| {
+                let key = EntryRef {
+                    source: local.source(),
+                    version: offer.entry,
+                };
+                local
+                    .backing(key, Instant::now())
+                    .is_some_and(|revision| session.host.still_current(revision))
+            }))
         })
     }
-    async fn dial(
-        self: &Arc<Self>,
-        address: EndpointAddr,
-        node: Arc<Mutex<NativeNetwork>>,
-        services: Arc<Mutex<NativeServices>>,
-        resources: &crate::resources::ResourceEndpoint,
+
+    // An entry or permit retired before the final record boundary cannot
+    // generate a clean FIN. Receiver delivery commits only after that FIN.
+    fn finish_source(
+        &self,
+        session: &Session,
+        entry: EntryRef,
+        permit: &PeerPermit,
+        stream: &mut DataStream,
     ) -> Result<(), ClipboardError> {
-        let request = self.state.request();
-        let _setup = self.setup.lock().await;
-        let peer =
-            VerifyingKey::from_bytes(address.id.as_bytes()).map_err(|_| ClipboardError::Denied)?;
-        let prepared = self.prepare(peer, node, services, request).await?;
-        let connection = tokio::select! {
-            biased;
-            _ = prepared.claim.lease().cancellation.cancelled() => return Err(ClipboardError::Stopped),
-            result = resources.connect_service(address, MemberService::Clipboard) => match result {
-                Ok(connection) => connection,
-                Err(_) => { prepared.claim.fail(ClipboardError::Transport); return Err(ClipboardError::Transport); }
-            },
-        };
-        self.attach(connection, prepared, true)
-            .await
-    }
-    async fn attach(
-        self: &Arc<Self>,
-        connection: ServiceTransport,
-        prepared: PreparedClipboard,
-        initiator: bool,
-    ) -> Result<(), ClipboardError> {
-        let PreparedClipboard {
-            claim,
-            host,
-            baseline,
-        } = prepared;
-        let lease = claim.lease();
-        let setup = async {
-            let mut stream = connection.stream(initiator).await.map_err(|_| ClipboardError::Transport)?;
-            clipboard::begin(&mut stream, initiator).await?;
-            // Recheck current authority and platform after the transport wait.
-            // The earlier baseline still detects copies made during setup.
-            host.sample(lease).await?;
-            Ok::<_, ClipboardError>(stream)
-        };
-        let stream = tokio::select! {
-            biased;
-            _ = lease.cancellation.cancelled() => return Err(ClipboardError::Stopped),
-            result = tokio::time::timeout(Duration::from_secs(10), setup) => match result.unwrap_or(Err(ClipboardError::Transport)) {
-                Ok(stream) => stream,
-                Err(failure) => { claim.fail(failure); return Err(failure); }
-            },
-        };
-        let service = self.clone();
-        let mut tasks = self.tasks.lock().await;
-        while tasks.try_join_next().is_some() {}
-        self.state.activated(lease)?;
-        *self.connection.lock().unwrap() = Some(connection.clone());
-        self.state.transport_status(connection.status());
-        let lease = claim.transfer();
-        tasks.spawn(async move {
-            let result =
-                clipboard::synchronize(&host, &service.state, &lease, stream, baseline).await;
-            connection.end(b"clipboard pair ended");
-            service.state.finish(&lease, result);
-            let mut current = service.connection.lock().unwrap();
-            if current
-                .as_ref()
-                .is_some_and(|saved| saved.same_flow(&connection))
-            {
-                *current = None;
+        let state = self.state.lock().unwrap();
+        let revision = state
+            .local
+            .backing(entry, Instant::now())
+            .ok_or(ClipboardError::Gone)?;
+        permit.apply(|| {
+            if session.cancel.is_cancelled() || !session.host.still_current(revision) {
+                return Err(ClipboardError::Gone);
             }
-        });
+            finish(stream)
+        })
+    }
+
+    async fn serve_fetch(
+        &self,
+        session: &Session,
+        permit: &Arc<PeerPermit>,
+        entry: EntryRef,
+        deadline: Instant,
+        stream: &mut DataStream,
+    ) -> Result<(), ClipboardError> {
+        let read = bounded(session, &permit.cancel, deadline, async {
+            let (revision, cancel) = self.backing(session, entry)?;
+            let request = SourceRead {
+                revision,
+                permit: permit.clone(),
+                cancel: cancel.clone(),
+            };
+            let text = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(ClipboardError::Gone),
+                result = self.source_text(session, permit, entry, request) => result,
+            }?;
+            Ok((text, cancel))
+        })
+        .await;
+        let (text, source) = match read {
+            Ok(read) => read,
+            Err(error) => {
+                self.state.lock().unwrap().status.failed += 1;
+                clipboard::send(stream, &Reply::from(error)).await?;
+                return finish(stream);
+            }
+        };
+        let result = bounded(session, &permit.cancel, deadline, async {
+            tokio::select! {
+                biased;
+                _ = source.cancelled() => Err(ClipboardError::Gone),
+                result = async {
+                    clipboard::write_body(stream, &text, |bytes| {
+                        self.state.lock().unwrap().status.body_bytes += bytes as u64;
+                    }).await?;
+                    self.finish_source(session, entry, permit, stream)
+                } => result,
+            }
+        })
+        .await;
+        if let Err(error) = result {
+            stream.cancel();
+            return Err(error);
+        }
+        self.state.lock().unwrap().status.served += 1;
         Ok(())
+    }
+
+    async fn source_text(
+        &self,
+        session: &Session,
+        permit: &PeerPermit,
+        entry: EntryRef,
+        request: SourceRead,
+    ) -> Result<String, ClipboardError> {
+        permit.apply(|| Ok(()))?;
+        let text = session.host.read_if_current(request).await?;
+        clipboard::validate_text(&text)?;
+        permit.apply(|| Ok(()))?;
+        self.backing(session, entry)?;
+        Ok(text)
+    }
+
+    fn reserve_remote(
+        &self,
+        session: &Session,
+        permit: &Arc<PeerPermit>,
+        version: EntryVersion,
+    ) -> Result<(Arc<DelayedEntry>, HostRevision, Instant), ClipboardError> {
+        let mut state = self.state.lock().unwrap();
+        permit.apply(|| Ok(()))?;
+        if state.latest.get(&permit.peer).is_some_and(|last| {
+            last.instance == version.instance && last.generation >= version.generation
+        }) {
+            return Err(ClipboardError::Gone);
+        }
+        if let Some(installed) = &state.installed
+            && installed.key.source == permit.peer
+        {
+            installed.retire();
+        }
+        let expected = session.host.observed().revision;
+        let started = Instant::now();
+        let key = EntryRef {
+            source: permit.peer,
+            version,
+        };
+        let delayed = Arc::new(DelayedEntry::new(key, started + ENTRY_TTL, permit.clone()));
+        if let Some((earlier, _)) = state.pending.replace((delayed.clone(), expected)) {
+            earlier.retire();
+        }
+        state.latest.insert(permit.peer, version);
+        state.status.received += 1;
+        Ok((delayed, expected, started))
+    }
+
+    async fn get_current(
+        &self,
+        session: &Session,
+        permit: &PeerPermit,
+        delayed: Arc<DelayedEntry>,
+        expected: HostRevision,
+        started: Instant,
+    ) {
+        let result = bounded(
+            session,
+            &delayed.cancel,
+            started + OPERATION_TIMEOUT,
+            async {
+                let (connection, mut stream) = outgoing(session, permit).await?;
+                delayed.apply(|| Ok(()))?;
+                send_request(&mut stream, &Request::Current).await?;
+                let response = clipboard::receive(&mut stream).await;
+                if response.is_ok() {
+                    clipboard::expect_end(&mut stream).await?;
+                }
+                connection.end(b"clipboard current read");
+                let offer = match response? {
+                    Reply::Current { offer: Some(offer) } => offer,
+                    Reply::Current { offer: None } => return Err(ClipboardError::Gone),
+                    Reply::Unavailable { reason } => return Err(reason),
+                    _ => return Err(ClipboardError::Protocol),
+                };
+                if offer.entry != delayed.key.version {
+                    return Err(ClipboardError::Gone);
+                }
+                if offer.formats != [Format::PlainUtf8] {
+                    return Err(ClipboardError::Unsupported);
+                }
+                if offer.remaining_ms == 0 || u128::from(offer.remaining_ms) > ENTRY_TTL.as_millis()
+                {
+                    return Err(ClipboardError::Protocol);
+                }
+                delayed.shorten_deadline(started + Duration::from_millis(offer.remaining_ms));
+                session
+                    .host
+                    .install_delayed(delayed.clone(), expected)
+                    .await
+            },
+        )
+        .await;
+        let mut state = self.state.lock().unwrap();
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|(entry, _)| Arc::ptr_eq(entry, &delayed))
+        {
+            state.pending.take();
+            if result.is_ok() {
+                state.local.retire();
+                state.source_cancel.cancel();
+                state.status.installed += 1;
+                if let Some(previous) = state.installed.replace(delayed) {
+                    previous.retire();
+                }
+                return;
+            }
+        }
+        delayed.retire();
+        if result.is_err() {
+            state.status.failed += 1;
+        }
+    }
+
+    async fn render(&self, session: &Session, mut request: RenderRequest) {
+        let entry = &request.entry;
+        let result = {
+            let fetch = async {
+                let permit = self.authority(session, entry.key.source).await?;
+                let (connection, mut stream) = outgoing(session, &permit).await?;
+                entry.apply(|| Ok(()))?;
+                send_request(
+                    &mut stream,
+                    &Request::Fetch {
+                        entry: entry.key.version,
+                        format: Format::PlainUtf8,
+                    },
+                )
+                .await?;
+                let text = clipboard::read_body(&mut stream).await;
+                connection.end(b"clipboard data read");
+                entry.apply(|| text)
+            };
+            tokio::select! {
+                _ = request.reply.closed() => return,
+                result = bounded(session, &entry.cancel, request.deadline, fetch) => result,
+            }
+        };
+        let _ = request.reply.send(result);
     }
 }
 
-struct PreparedClipboard {
-    claim: ClipboardClaim,
-    host: NativeClipboardHost,
-    baseline: Option<String>,
+async fn bounded<T>(
+    session: &Session,
+    cancel: &CancellationToken,
+    deadline: Instant,
+    work: impl Future<Output = Result<T, ClipboardError>>,
+) -> Result<T, ClipboardError> {
+    tokio::select! {
+        biased;
+        _ = session.cancel.cancelled() => Err(ClipboardError::Stopped),
+        _ = cancel.cancelled() => Err(ClipboardError::Denied),
+        result = tokio::time::timeout_at(deadline.into(), work) => result.unwrap_or(Err(ClipboardError::Transport)),
+    }
 }
 
-struct NativeClipboardHost {
-    service: Arc<NativeClipboard>,
-    node: Arc<Mutex<NativeNetwork>>,
-    services: Arc<Mutex<NativeServices>>,
+async fn outgoing(
+    session: &Session,
+    permit: &PeerPermit,
+) -> Result<(ServiceTransport, DataStream), ClipboardError> {
+    permit.apply(|| Ok(()))?;
+    let peer =
+        iroh::EndpointId::from_bytes(permit.peer.as_bytes()).map_err(|_| ClipboardError::Denied)?;
+    let connection = session
+        .resources
+        .connect_service(EndpointAddr::new(peer), MemberService::Clipboard)
+        .await
+        .map_err(|_| ClipboardError::Transport)?;
+    if connection.remote_id() != peer {
+        return Err(ClipboardError::Denied);
+    }
+    let mut stream = connection
+        .stream(true)
+        .await
+        .map_err(|_| ClipboardError::Transport)?;
+    if let Err(error) = clipboard::open(&mut stream).await {
+        connection.end(b"clipboard unavailable");
+        return Err(error);
+    }
+    Ok((connection, stream))
 }
-impl ClipboardHost for NativeClipboardHost {
-    async fn sample(&self, lease: &ClipboardLease) -> Result<Option<String>, ClipboardError> {
-        let _effect = self.service.effect.lock().await;
-        let node = self.node.lock().await;
-        let services = self.services.lock().await;
-        let access = services
-            .access_shared(&node)
-            .map_err(|_| ClipboardError::Denied)?;
-        self.service.state.current(lease)?;
-        if !clipboard::permitted(&access, lease.peer) {
-            return Err(ClipboardError::Denied);
-        }
-        let platform = self
-            .service
-            .platform
-            .lock()
-            .await
-            .clone()
-            .ok_or(ClipboardError::Unavailable)?;
-        let result = platform.read().await?;
-        self.service.state.current(lease)?;
-        Ok(result)
-    }
-    async fn apply(&self, lease: &ClipboardLease, text: &str) -> Result<(), ClipboardError> {
-        let _effect = self.service.effect.lock().await;
-        let node = self.node.lock().await;
-        // Service/management mutations use the same locks. A verified policy
-        // change cannot be published in the middle of this platform effect.
-        let services = self.services.lock().await;
-        let access = services
-            .access_shared(&node)
-            .map_err(|_| ClipboardError::Denied)?;
-        self.service.state.current(lease)?;
-        if !clipboard::permitted(&access, lease.peer) {
-            return Err(ClipboardError::Denied);
-        }
-        let platform = self
-            .service
-            .platform
-            .lock()
-            .await
-            .clone()
-            .ok_or(ClipboardError::Unavailable)?;
-        platform.write(text).await?;
-        self.service.state.current(lease)?;
-        Ok(())
-    }
+
+fn finish(stream: &mut DataStream) -> Result<(), ClipboardError> {
+    stream.finish().map_err(|_| ClipboardError::Transport)
+}
+
+async fn send_request(stream: &mut DataStream, request: &Request) -> Result<(), ClipboardError> {
+    clipboard::send(stream, request).await?;
+    finish(stream)
 }
 
 impl NativeClient {
-    /// Discover and opt into the real clipboard service. This does not select
-    /// a peer or start synchronization. No capability starts business by itself.
     pub async fn enable_clipboard(&self) -> Result<serde_json::Value, ClientError> {
-        let client_runtime = self.runtime();
-        client_runtime.require_ready()?;
-        let request = client_runtime.clipboard.state.request();
-        let _setup = client_runtime.clipboard.setup.lock().await;
-        client_runtime.clipboard.state.current_request(request)?;
-        if client_runtime.clipboard.state.status().enabled && client_runtime.clipboard.state.status().capability.read {
+        let runtime = self.runtime();
+        runtime.require_ready()?;
+        let relay = &runtime.clipboard;
+        let _setup = relay.setup.lock().await;
+        if relay.status().enabled {
             return self.clipboard_status().await;
         }
-        if client_runtime.clipboard.state.status().peer.is_some() {
-            return Err(ClipboardError::Busy.into());
-        }
-        let discovered = match SystemClipboard::detect() {
-            Ok(platform) => Arc::new(platform),
-            Err(failure) => {
-                client_runtime.clipboard.state.capability(
-                    crate::clipboard::ClipboardCapability::unavailable(
-                        "native",
-                        failure.to_string(),
-                    ),
-                );
-                return Err(failure.into());
+        let (render, renders) = mpsc::channel(1);
+        let weak = Arc::downgrade(relay);
+        let (host, mut changes) = RelayHost::start(
+            render,
+            Arc::new(move |result| {
+                if let Some(relay) = weak.upgrade() {
+                    let mut state = relay.state.lock().unwrap();
+                    if result.is_ok() {
+                        state.status.rendered += 1;
+                    } else {
+                        state.status.failed += 1;
+                    }
+                }
+            }),
+        )?;
+        // The startup observation is just a baseline. Do not read or publish it.
+        changes.borrow_and_update();
+        {
+            let node = runtime.node.lock().await;
+            if let Err(error) = runtime
+                .services
+                .lock()
+                .await
+                .declare_clipboard(&node, &runtime.files, true, true)
+                .await
+            {
+                host.close().await;
+                return Err(error);
             }
-        };
-        // Keep the existing foreground selection owner across disable/enable.
-        // Replacing an otherwise usable X11/Wayland adapter would clear the
-        // received system selection when its old child is dropped.
-        let platform = client_runtime
-            .clipboard
-            .platform
-            .lock()
-            .await
-            .clone()
-            .filter(|previous| previous.capability().backend == discovered.capability().backend)
-            .unwrap_or(discovered);
-        // Exercise actual current read permission, without publishing the value.
-        if let Err(failure) = platform.read().await {
-            client_runtime.clipboard
-                .state
-                .capability(crate::clipboard::ClipboardCapability::unavailable(
-                    platform.capability().backend,
-                    failure.to_string(),
-                ));
-            return Err(failure.into());
         }
-        let capability = platform.capability();
-        let node = client_runtime.node.lock().await;
-        client_runtime.services
-            .lock()
-            .await
-            .declare_clipboard(&node, &client_runtime.files, true, true)
-            .await?;
-        *client_runtime.clipboard.platform.lock().await = Some(platform);
-        client_runtime.clipboard.state.enable(capability)?;
+        let session = Arc::new(Session {
+            host,
+            node: runtime.node.clone(),
+            services: runtime.services.clone(),
+            resources: runtime.resources.clone(),
+            cancel: CancellationToken::new(),
+        });
+        {
+            let mut state = relay.state.lock().unwrap();
+            state.status.enabled = true;
+            state.status.capability = system_clipboard::capability();
+        }
+        let task = tokio::spawn(relay.clone().monitor(session.clone(), changes, renders));
+        *relay.running.lock().unwrap() = Some(Running { session, task });
         self.clipboard_status().await
     }
+
     pub async fn disable_clipboard(&self) -> Result<(), ClientError> {
         self.runtime().disable_clipboard().await
     }
-    /// Select one peer whose enabled service accepts the effective ACL. The
-    /// peer begins the same duplex pair; neither endpoint broadcasts changes.
-    pub async fn start_clipboard(
-        &self,
-        address: EndpointAddr,
-    ) -> Result<serde_json::Value, ClientError> {
-        let client_runtime = self.runtime();
-        client_runtime.require_ready()?;
-        client_runtime.clipboard
-            .dial(
-                address,
-                client_runtime.node.clone(),
-                client_runtime.services.clone(),
-                &client_runtime.resources,
-            )
-            .await?;
-        self.clipboard_status().await
-    }
-    pub async fn stop_clipboard(&self) {
-        let client_runtime = self.runtime();
-        client_runtime.clipboard.stop(false).await;
-    }
+
     pub async fn clipboard_status(&self) -> Result<serde_json::Value, ClientError> {
-        let client_runtime = self.runtime();
-        client_runtime.clipboard
-            .state
-            .capability(crate::system_clipboard::current_capability().await);
-        if let Some(connection) = client_runtime.clipboard.connection.lock().unwrap().as_ref() {
-            client_runtime.clipboard.state.transport_status(connection.status());
+        let mut status = self.runtime().clipboard.status();
+        if !status.enabled {
+            status.capability = system_clipboard::current_capability().await;
         }
-        Ok(serde_json::to_value(client_runtime.clipboard.state.status())?)
+        Ok(serde_json::to_value(status)?)
     }
 }
 
 impl NativeClientRuntime {
     pub(crate) async fn disable_clipboard(&self) -> Result<(), ClientError> {
-        self.clipboard.stop_now(true);
+        self.clipboard.stop_now();
         let _setup = self.clipboard.setup.lock().await;
-        self.clipboard.stop_now(true);
-        self.clipboard.join_stopped().await;
+        self.clipboard.close_locked().await;
         let node = self.node.lock().await;
         self.services
             .lock()
@@ -381,7 +815,7 @@ impl NativeClientRuntime {
             .declare_clipboard(
                 &node,
                 &self.files,
-                crate::system_clipboard::capability().read,
+                system_clipboard::capability().read,
                 false,
             )
             .await

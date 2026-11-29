@@ -205,7 +205,6 @@ impl MemberSyncAdmission {
 async fn retain_member_page(
     gate: &BrowserGate,
     files: &Rc<files::BrowserFiles>,
-    clipboard: &Rc<clipboard_host::BrowserClipboard>,
     admitted: &MemberSyncAdmission,
     connection: &Connection,
     cancel: &tokio_util::sync::CancellationToken,
@@ -213,7 +212,6 @@ async fn retain_member_page(
 ) -> std::io::Result<()> {
     let gate = gate.clone();
     let files = files.clone();
-    let clipboard = clipboard.clone();
     let admitted = admitted.clone();
     let connection = connection.clone();
     let cancel = cancel.clone();
@@ -231,7 +229,6 @@ async fn retain_member_page(
             })
             .await;
         files.enforce_access();
-        clipboard.enforce_access().await;
         let _ = send.send(result.map_err(|value| {
             std::io::Error::other(
                 value
@@ -258,7 +255,6 @@ async fn member_sync_wire<T>(
 }
 
 pub(super) struct BrowserServices {
-    clipboard: Rc<clipboard_host::BrowserClipboard>,
     cancel: tokio_util::sync::CancellationToken,
     connections: RefCell<Vec<iroh::endpoint::WeakControlConnection>>,
     running: Cell<usize>,
@@ -289,11 +285,9 @@ impl BrowserServices {
         gate: BrowserGate,
         incoming: Rc<incoming::IncomingDispatcher>,
         files: Rc<files::BrowserFiles>,
-        clipboard: Rc<clipboard_host::BrowserClipboard>,
-        budget: Duration,
+            budget: Duration,
     ) -> Rc<Self> {
         let service = Rc::new(Self {
-            clipboard,
             cancel: Default::default(),
             connections: Default::default(),
             running: Cell::new(0),
@@ -421,7 +415,6 @@ impl BrowserServices {
                 futures_util::select_biased! { _ = stop => break, _ = tick => {} }
                 gate.refresh();
                 files.enforce_access();
-                service.clipboard.enforce_access().await;
             }
         });
         service
@@ -612,7 +605,6 @@ impl BrowserServices {
             Ok(true)
         }).await?;
         files.enforce_access();
-        self.clipboard.enforce_access().await;
         Ok(removed)
     }
 
@@ -624,12 +616,10 @@ impl BrowserServices {
         if !gate.service_snapshot()?.service_access()?.has_stale_local_declarations() {
             return Ok(false);
         }
-        let clipboard = clipboard_host::capability().await;
-        let clipboard_capable = clipboard.read && clipboard.write;
         let files_capable = files::capable();
         let declarations = [
             (Service::Files, files_capable, files_capable && files.enabled.get()),
-            (Service::Clipboard, clipboard_capable, clipboard_capable && self.clipboard.state.status().enabled),
+            (Service::Clipboard, false, false),
         ];
         gate.update_saved(|saved| {
             let mut refreshed = false;
@@ -668,7 +658,7 @@ impl BrowserServices {
                 .await
                 .map_err(error)?;
             let incoming = MemberSync::read_resuming(&mut stream, anchor, local, known.as_ref().clone(),
-                |page| retain_member_page(gate, files, &self.clipboard, &admitted, connection, &self.cancel, page)).await.map_err(error)?;
+                |page| retain_member_page(gate, files, &admitted, connection, &self.cancel, page)).await.map_err(error)?;
             Ok((stream, incoming))
         })
         .await?;
@@ -684,7 +674,6 @@ impl BrowserServices {
         })
         .await?;
         files.enforce_access();
-        self.clipboard.enforce_access().await;
         if let Some(policy_error) = policy_error {
             return Err(error(policy_error));
         }
@@ -725,7 +714,7 @@ impl BrowserServices {
         let anchor = gate.service_snapshot()?.invitation()?.anchor;
         let transfer = member_sync_wire(deadline, async {
             snapshot.exchange_resuming(connection, anchor, known.as_ref().clone(),
-                |page| retain_member_page(gate, files, &self.clipboard, &admitted, connection, &self.cancel, page)).await.map_err(error)
+                |page| retain_member_page(gate, files, &admitted, connection, &self.cancel, page)).await.map_err(error)
         });
         let incoming = tokio::select! {
             biased;
@@ -742,7 +731,6 @@ impl BrowserServices {
         })
         .await?;
         files.enforce_access();
-        self.clipboard.enforce_access().await;
         if let Some(policy_error) = policy_error {
             return Err(error(policy_error));
         }
@@ -811,7 +799,6 @@ impl BrowserServices {
         }
         version.commit(&next).await?;
         files.enforce_access();
-        self.clipboard.enforce_access().await;
         if let Some(invitation) = redeem {
             next.service_bundle().send_guest_history(&exchange, invitation)
                 .await
@@ -850,8 +837,6 @@ impl BrowserServices {
 #[wasm_bindgen]
 impl BrowserNetwork {
     pub async fn service_status(&self) -> Result<String, JsValue> {
-        let capability = clipboard_host::capability().await;
-        let clipboard = self.clipboard.state.status();
         let saved = self.gate.service_snapshot()?;
         let access = saved.service_access()?;
         let clipboard_guest = saved
@@ -867,12 +852,12 @@ impl BrowserNetwork {
             .status(
                 saved.guest.as_ref(),
                 if terminal_guest { false } else if clipboard_guest {
-                    capability.read && capability.write
+                    false
                 } else {
                     files::capable()
                 },
                 if terminal_guest { false } else if clipboard_guest {
-                    clipboard.enabled
+                    false
                 } else {
                     self.files.enabled.get()
                 },
@@ -884,8 +869,8 @@ impl BrowserNetwork {
                 .ok_or_else(rejected)?
                 .push(access.local_service_status(
                     Service::Clipboard,
-                    capability.read && capability.write,
-                    clipboard.enabled,
+                    false,
+                    false,
                 ));
             for service in [Service::TcpForward, Service::UdpForward, Service::Web, Service::Terminal] {
                 status["services"].as_array_mut().ok_or_else(rejected)?.push(access.local_service_status(service, false, false));
@@ -925,7 +910,6 @@ impl BrowserNetwork {
         })
         .await?;
         self.files.enforce_access();
-        self.clipboard.enforce_access().await;
         Ok(Hash::digest(record).to_string())
     }
     pub async fn sync_services(&mut self, target: String) -> Result<String, JsValue> {
@@ -1069,7 +1053,6 @@ impl BrowserNetwork {
         }).await?;
         self.refresh_service_snapshot().await?;
         self.files.enforce_access();
-        self.clipboard.enforce_access().await;
         if let Some(policy_error) = policy_error {
             return Err(error(policy_error));
         }
@@ -1096,7 +1079,6 @@ impl BrowserNetwork {
         })
         .await?;
         self.files.enforce_access();
-        self.clipboard.enforce_access().await;
         Ok(Hash::digest(record).to_string())
     }
     pub async fn end_guest(&mut self) -> Result<String, JsValue> {
@@ -1119,7 +1101,6 @@ impl BrowserNetwork {
                 .0;
             self.commit(next).await?;
             self.files.enforce_access();
-            self.clipboard.enforce_access().await;
         }
         let record = self
             .saved

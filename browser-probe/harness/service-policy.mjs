@@ -149,7 +149,7 @@ async function dispatch({ actor: name, op, args = [] }) {
     if (method === 'issue_guest') values[1] = BigInt(values[1]);
     if (['issue_precode', 'precode_invitation'].includes(method)) values = values.map(value => value == null ? value : BigInt(value));
     const result = await window.node[method](...values);
-    if (['status', 'admission_requests', 'file_status', 'service_status', 'guest_status', 'sync_services', 'redeem_guest', 'end_guest', 'clipboard_status', 'enable_clipboard', 'disable_clipboard', 'start_clipboard', 'stop_clipboard', 'terminal_status', 'request_terminal', 'attach_terminal', 'read_terminal', 'detach_terminal'].includes(method)) return JSON.parse(result);
+    if (['status', 'admission_requests', 'file_status', 'service_status', 'guest_status', 'sync_services', 'redeem_guest', 'end_guest', 'clipboard_status', 'enable_clipboard', 'disable_clipboard', 'terminal_status', 'request_terminal', 'attach_terminal', 'read_terminal', 'detach_terminal'].includes(method)) return JSON.parse(result);
     return result ?? null;
   }, [op, args]);
 }

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use jni::{
     JNIEnv,
     objects::{GlobalRef, JClass, JObject, JString},
-    sys::{jboolean, jlong, jstring},
+    sys::jstring,
 };
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -151,10 +151,6 @@ pub extern "system" fn Java_org_miopunch_host_NativeHost_initialize(
                     );
                 }
             }
-            crate::system_clipboard::install_android(
-                env,
-                CONTEXT.get().expect("installed context").as_obj(),
-            )?;
             *application = Some(Arc::new(ApplicationRuntime {
                 runtime: tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
@@ -170,18 +166,6 @@ pub extern "system" fn Java_org_miopunch_host_NativeHost_initialize(
         }
         Ok(json!({"ok":true,"initialized":true}))
     })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_org_miopunch_host_NativeHost_clipboardFocus(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    owner: jlong,
-    focused: jboolean,
-) {
-    if owner > 0 {
-        crate::system_clipboard::android_window_focus(owner as u64, focused != 0);
-    }
 }
 
 #[unsafe(no_mangle)]
