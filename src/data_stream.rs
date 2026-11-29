@@ -205,7 +205,7 @@ impl Reader {
                 .read(bytes)
                 .await
                 .map(|n| n.unwrap_or(0))
-                .map_err(transport),
+                .map_err(io::Error::other),
             Reader::Local(stream) => {
                 use tokio::io::AsyncReadExt;
                 stream.read(bytes).await

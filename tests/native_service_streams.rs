@@ -753,10 +753,16 @@ async fn public_native_file_and_ping_share_the_admitted_member_connection() {
     let source = root.path().join("member-file.bin");
     let bytes = b"independent member file\0\xff";
     std::fs::write(&source, bytes).unwrap();
+    let selection = miopunch_native_probe::native_client::FileSelection::open(&source)
+        .await
+        .unwrap();
+    std::fs::rename(&source, root.path().join("selected-object.bin")).unwrap();
+    std::fs::write(&source, b"different contents at the original path").unwrap();
+    assert_eq!(consumer.file_targets().await.unwrap(), [target.id]);
     let (replies, file) = tokio::time::timeout(Duration::from_secs(20), async {
         let (first, task) = tokio::join!(
             consumer.ping(target.clone()),
-            consumer.send_file(target.clone(), &source)
+            consumer.send_selected_file(target.id, selection)
         );
         let task = task.unwrap();
         let status = loop {
@@ -775,6 +781,24 @@ async fn public_native_file_and_ping_share_the_admitted_member_connection() {
     })
     .await
     .unwrap();
+    let receive = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(status) = received_file_status(&provider, &file.id)
+                && status.state.terminal()
+            {
+                break status;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("receiver task completes");
+    assert_eq!(receive.receipt, file.receipt);
+    assert_eq!(
+        receive.local_path,
+        Some(inbox.canonicalize().unwrap().join("member-file.bin"))
+    );
+    assert_eq!(file.local_path, None);
     consumer.close().await.unwrap();
     provider.close().await.unwrap();
     relay.shutdown().await.unwrap();
@@ -787,6 +811,7 @@ async fn public_native_file_and_ping_share_the_admitted_member_connection() {
         replies[1]["transport"]["connection"]
     );
     let receipt = file.receipt.expect("real file transfer completes");
+    assert_eq!(receipt.saved_name, "member-file.bin");
     assert_eq!(
         std::fs::read(inbox.join(receipt.saved_name)).unwrap(),
         bytes
@@ -795,6 +820,87 @@ async fn public_native_file_and_ping_share_the_admitted_member_connection() {
         file.transport.unwrap()["connection"],
         replies[0]["transport"]["connection"]
     );
+}
+
+#[tokio::test]
+async fn retry_after_lost_file_reply_reuses_actual_collision_name() {
+    use miopunch_native_probe::file_transfer::FileState;
+    use sha2::{Digest, Sha256};
+
+    let relay = relay().await;
+    let Pair {
+        root,
+        provider,
+        consumer,
+        target,
+    } = Pair::admit(relay.http_url().unwrap()).await;
+    let inbox = root.path().join("inbox");
+    provider.enable_files(&inbox).await.unwrap();
+    std::fs::write(inbox.join("报价单.pdf"), b"original").unwrap();
+    consumer.close().await.unwrap();
+    let requester = NativeNetwork::open(root.path().join("consumer"))
+        .await
+        .unwrap();
+    requester
+        .admission_gate()
+        .register_protocol(FILE_ALPN, ProtocolScope::Member);
+    let endpoint = requester
+        .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+
+    let bytes = b"second copy";
+    let offer = FileOffer {
+        id: "92".repeat(16),
+        name: "报价单.pdf".into(),
+        size: bytes.len() as u64,
+        sha256: hex::encode(Sha256::digest(bytes)),
+    };
+    let payload = serde_json::to_vec(&offer).unwrap();
+    timeout(Duration::from_secs(30), async {
+        let first = endpoint.connect(target.clone(), FILE_ALPN).await.unwrap();
+        let mut stream = DataStream::open(&first).await.unwrap();
+        stream.write_chunk(&payload).await.unwrap();
+        assert_eq!(
+            stream.read_chunk().await.unwrap(),
+            br#"{"type":"ready","offset":0}"#
+        );
+        stream.write_chunk(bytes).await.unwrap();
+        stream.write_chunk(&[]).await.unwrap();
+        stream.finish().unwrap();
+        wait_until(|| {
+            received_file_status(&provider, &offer.id)
+                .is_some_and(|status| status.state == FileState::Complete)
+        })
+        .await;
+        // Leave the final reply unread, then reconnect and retry only the offer.
+        first.close(0u32.into(), b"sender lost the save reply");
+        let retry = endpoint.connect(target, FILE_ALPN).await.unwrap();
+        let mut stream = DataStream::open(&retry).await.unwrap();
+        stream.write_chunk(&payload).await.unwrap();
+        let reply: serde_json::Value =
+            serde_json::from_slice(&stream.read_chunk().await.unwrap()).unwrap();
+        assert_eq!(reply["type"], "saved");
+        let receipt: FileReceipt = serde_json::from_value(reply["receipt"].clone()).unwrap();
+        assert_eq!(receipt.saved_name, "报价单 (2).pdf");
+        assert_eq!(
+            received_file_status(&provider, &offer.id).unwrap().receipt,
+            Some(receipt)
+        );
+        retry.close(0u32.into(), b"receipt replay complete");
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read(inbox.join("报价单.pdf")).unwrap(),
+        b"original"
+    );
+    assert_eq!(std::fs::read(inbox.join("报价单 (2).pdf")).unwrap(), bytes);
+    assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 2);
+    endpoint.close().await;
+    requester.close().await;
+    provider.close().await.unwrap();
+    relay.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -3321,7 +3427,7 @@ async fn file_provider_with_only_the_dedicated_service_protocol_still_interopera
         assert_eq!(stream.read_chunk().await.unwrap(), bytes);
         assert!(stream.read_chunk().await.unwrap().is_empty());
         let receipt = FileReceipt {
-            saved_name: offer.saved_name(),
+            saved_name: offer.name.clone(),
             id: offer.id,
             size: offer.size,
             sha256: offer.sha256,

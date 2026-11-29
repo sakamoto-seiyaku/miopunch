@@ -1,5 +1,9 @@
 mod clipboard;
+#[cfg(any(windows, test))]
+mod file_picker;
 mod node;
+#[cfg(windows)]
+mod shares;
 
 use miopunch_native_probe::device_operation::DeviceAction;
 use node::{Action, Snapshot, Stage, Worker, worker};
@@ -56,6 +60,8 @@ fn decode_qr(width: usize, height: usize, gray: &[u8]) -> Option<String> {
 #[derive(Clone, Copy)]
 struct Ui {
     worker: &'static Worker,
+    #[cfg(windows)]
+    owner: Owner,
     state: Signal<Snapshot>,
     draft: Signal<String>,
     message: Signal<String>,
@@ -70,6 +76,8 @@ enum Tab {
     #[default]
     Devices,
     Add,
+    #[cfg(windows)]
+    Share,
     Clipboard,
 }
 
@@ -231,14 +239,20 @@ impl Ui {
         let tabs = view()
             .flex_row()
             .gap_2()
-            .child(control("设备", move || self.tab.set(Tab::Devices)))
-            .child(control("剪贴板", move || self.tab.set(Tab::Clipboard)));
+            .child(control("设备", move || self.tab.set(Tab::Devices)));
         let tabs = if state.administrator {
             tabs.child(control("添加设备", move || self.tab.set(Tab::Add)))
         } else {
             tabs
         };
+        #[cfg(windows)]
+        let tabs = tabs.child(control("分享文件", move || self.tab.set(Tab::Share)));
+        let tabs = tabs.child(control("剪贴板", move || self.tab.set(Tab::Clipboard)));
         let mut pane = view().gap_3().child(tabs);
+        #[cfg(windows)]
+        if self.tab.get() == Tab::Share {
+            return pane.child(shares::panel(self, state.files)).into_element();
+        }
         if self.tab.get() == Tab::Clipboard {
             let panel = state.clipboard.map_or_else(
                 || text("剪贴板状态暂不可用。").into_element(),
@@ -411,6 +425,8 @@ pub fn App() -> impl IntoElement {
     };
     let ui = Ui {
         worker: worker(base),
+        #[cfg(windows)]
+        owner: Owner::current(),
         state: signal(Snapshot::default()),
         draft: signal(String::new()),
         message: signal(String::new()),
@@ -419,6 +435,8 @@ pub fn App() -> impl IntoElement {
         #[cfg(target_os = "android")]
         recovery_exported: signal(false),
     };
+    #[cfg(windows)]
+    keep_window_background(ui);
     element::set_interval(Duration::from_millis(300), move || {
         let next = ui
             .worker
@@ -481,6 +499,37 @@ pub fn App() -> impl IntoElement {
                     ),
             ),
         )
+}
+
+#[cfg(windows)]
+fn keep_window_background(ui: Ui) {
+    use element::desktop::{MenuItem, main_window, quit, set_tray, tray};
+    use nsh_core::desktop::WindowAttributes;
+
+    let window = main_window();
+    let mut attributes = WindowAttributes::default();
+    attributes.close_on_press = Some(false);
+    window.set(attributes);
+    window.on_close_press(|_| main_window().hide());
+    set_tray(
+        tray()
+            .tooltip("MioCube")
+            .on_click(|_| main_window().focus())
+            .menu([
+                MenuItem::new("打开 MioCube").on_select(|| main_window().focus()),
+                MenuItem::new("退出 MioCube").on_select(move || {
+                    let (done, closed) = tokio::sync::oneshot::channel();
+                    ui.send(crate::node::Action::Quit(done));
+                    spawn(async move {
+                        match closed.await {
+                            Ok(Ok(())) => quit(),
+                            Ok(Err(error)) => ui.message.set(error),
+                            Err(_) => ui.message.set("节点未能正常退出。".into()),
+                        }
+                    });
+                }),
+            ]),
+    );
 }
 
 fn platform_data() -> Option<PathBuf> {

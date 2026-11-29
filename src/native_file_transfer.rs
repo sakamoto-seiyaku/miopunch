@@ -2,6 +2,7 @@
 //! through a host control response; the node reads, streams and saves them.
 use std::{
     collections::BTreeMap,
+    io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::{Arc, Mutex},
@@ -20,21 +21,83 @@ use crate::{
     data_stream::CHUNK_BYTES,
     file_transfer::{
         self, ACTIVE_TASKS, FileError, FileFuture, FileOffer, FileReceipt, FileSink, FileSource,
-        FileState, FileTaskStatus, FileTasks, PartialFile, Reply,
+        FileState, FileTaskStatus, FileTasks, NameUnits, PartialFile, Reply,
     },
     resources::ResourceEndpoint,
 };
 
-struct NativeSource(File);
+pub struct FileSelection {
+    pub(crate) name: String,
+    pub(crate) size: u64,
+    pub(crate) source: NativeSource,
+}
+
+impl FileSelection {
+    /// Capture the selected file object now. Later opens of its old path
+    /// may refer to another selection, especially during a retry.
+    pub async fn open(path: impl AsRef<Path>) -> Result<Self, FileError> {
+        let path = path.as_ref();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| file_transfer::is_basename(name))
+            .ok_or(FileError::InvalidFile)?
+            .to_owned();
+        let mut options = tokio::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        let file = options
+            .open(path)
+            .await
+            .map_err(|_| FileError::SourceFailed)?;
+        let metadata = file.metadata().await.map_err(|_| FileError::SourceFailed)?;
+        if !metadata.is_file() {
+            return Err(FileError::SourceFailed);
+        }
+        let size = metadata.len();
+        Ok(Self {
+            name,
+            size,
+            source: NativeSource { file, size },
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[cfg(windows)]
+    pub fn path_from_drop(uri: &str) -> Option<PathBuf> {
+        url::Url::parse(uri).ok()?.to_file_path().ok()
+    }
+}
+
+pub(crate) struct NativeSource {
+    file: File,
+    size: u64,
+}
+
 impl FileSource for NativeSource {
     fn read_at(&mut self, offset: u64, length: usize) -> FileFuture<'_, Vec<u8>> {
         Box::pin(async move {
-            self.0
-                .seek(std::io::SeekFrom::Start(offset))
+            if offset + length as u64 == self.size
+                && self
+                    .file
+                    .metadata()
+                    .await
+                    .map_err(|_| FileError::SourceFailed)?
+                    .len()
+                    != self.size
+            {
+                return Err(FileError::SourceFailed);
+            }
+            self.file
+                .seek(io::SeekFrom::Start(offset))
                 .await
                 .map_err(|_| FileError::SourceFailed)?;
             let mut bytes = vec![0; length];
-            self.0
+            self.file
                 .read_exact(&mut bytes)
                 .await
                 .map_err(|_| FileError::SourceFailed)?;
@@ -45,12 +108,19 @@ impl FileSource for NativeSource {
 
 struct NativeSink {
     file: Option<File>,
-    temporary: PathBuf,
-    destination: PathBuf,
+    directory: PathBuf,
+    temporary: Option<PathBuf>,
+    basename: String,
+    max_name: usize,
+    saved: Option<PathBuf>,
 }
 impl NativeSink {
     async fn new(directory: &Path, offer: &FileOffer) -> Result<Self, FileError> {
-        let temporary = directory.join(format!(".miopunch-{}.partial", offer.id));
+        if !native_basename(&offer.name) {
+            return Err(FileError::SaveFailed);
+        }
+        let temporary =
+            directory.join(format!(".miopunch-{:032x}.partial", rand::random::<u128>()));
         let mut options = tokio::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -59,11 +129,35 @@ impl NativeSink {
             .open(&temporary)
             .await
             .map_err(|_| FileError::SaveFailed)?;
-        Ok(Self {
+        let max_name = native_name_limit(&file);
+        let mut sink = Self {
             file: Some(file),
-            temporary,
-            destination: directory.join(offer.saved_name()),
-        })
+            directory: directory.to_owned(),
+            temporary: Some(temporary),
+            basename: offer.name.clone(),
+            max_name: 0,
+            saved: None,
+        };
+        match max_name {
+            Ok(limit) if NATIVE_NAME_UNITS.len(&offer.name) <= limit => sink.max_name = limit,
+            _ => {
+                sink.abort().await?;
+                return Err(FileError::SaveFailed);
+            }
+        }
+        Ok(sink)
+    }
+
+    fn remove_partial(&mut self) -> io::Result<()> {
+        if let Some(path) = &self.temporary {
+            match std::fs::remove_file(path) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+            self.temporary = None;
+        }
+        Ok(())
     }
 
     async fn abort(&mut self) -> Result<(), FileError> {
@@ -72,18 +166,125 @@ impl NativeSink {
             // Windows handle and deleting the private partial.
             drop(file.into_std().await);
         }
-        match std::fs::remove_file(&self.temporary) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err(FileError::SaveFailed),
+        self.remove_partial().map_err(|_| FileError::SaveFailed)
+    }
+
+    fn publish(&mut self) -> Result<String, FileError> {
+        let temporary = self.temporary.as_ref().ok_or(FileError::SaveFailed)?;
+        let mut published = None;
+        for name in file_transfer::saved_names(&self.basename, self.max_name, NATIVE_NAME_UNITS) {
+            let destination = self.directory.join(&name);
+            match crate::native_files::publish_file(temporary, &destination) {
+                Ok(()) => {
+                    published = Some((name, destination));
+                    break;
+                }
+                Err(error) if name_occupied(&error, &destination) => continue,
+                Err(_) => return Err(FileError::SaveFailed),
+            }
         }
+        let (name, destination) = published.ok_or(FileError::SaveFailed)?;
+        // Windows and Android moved the owned path; Linux retained its link.
+        #[cfg(any(windows, target_os = "android"))]
+        {
+            self.temporary = None;
+        }
+        if self
+            .remove_partial()
+            .and_then(|()| crate::native_files::sync_directory(&self.directory))
+            .is_err()
+        {
+            let _ = std::fs::remove_file(&destination);
+            return Err(FileError::SaveFailed);
+        }
+        self.saved = Some(destination);
+        Ok(name)
     }
 }
+
+#[cfg(windows)]
+const NATIVE_NAME_UNITS: NameUnits = NameUnits::Utf16;
+#[cfg(not(windows))]
+const NATIVE_NAME_UNITS: NameUnits = NameUnits::Bytes;
+
+fn native_basename(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        // Win32 also reserves the device portion of names that have extensions.
+        let device = name
+            .split('.')
+            .next()
+            .unwrap_or(name)
+            .trim_end_matches(' ')
+            .to_ascii_uppercase();
+        if name.ends_with(['.', ' '])
+            || name.contains(['<', '>', '"', '|', '?', '*'])
+            || matches!(
+                device.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            )
+            || device
+                .strip_prefix("COM")
+                .or_else(|| device.strip_prefix("LPT"))
+                .is_some_and(|port| {
+                    matches!(
+                        port,
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                    )
+                })
+        {
+            return false;
+        }
+    }
+    file_transfer::is_basename(name)
+}
+
+#[cfg(unix)]
+fn native_name_limit(file: &File) -> io::Result<usize> {
+    Ok((rustix::fs::fstatvfs(file)?.f_namemax as usize).min(file_transfer::MAX_BASENAME))
+}
+
+#[cfg(windows)]
+fn native_name_limit(file: &File) -> io::Result<usize> {
+    use std::{os::windows::io::AsRawHandle, ptr::null_mut};
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+    let mut limit = 0;
+    // The file handle is live, and only the component limit is requested.
+    let result = unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            &mut limit,
+            null_mut(),
+            null_mut(),
+            0,
+        )
+    };
+    if result == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((limit as usize).min(file_transfer::MAX_BASENAME))
+}
+
+fn name_occupied(error: &io::Error, path: &Path) -> bool {
+    #[cfg(windows)]
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        // MoveFileExW can report AccessDenied when the target is a directory.
+        return std::fs::symlink_metadata(path)
+            .is_ok_and(|metadata| metadata.is_dir() || metadata.file_type().is_symlink());
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    error.kind() == io::ErrorKind::AlreadyExists
+}
+
 impl FileSink for NativeSink {
     fn write(&mut self, offset: u64, bytes: Vec<u8>) -> FileFuture<'_, ()> {
         Box::pin(async move {
             let file = self.file.as_mut().ok_or(FileError::SaveFailed)?;
-            file.seek(std::io::SeekFrom::Start(offset))
+            file.seek(io::SeekFrom::Start(offset))
                 .await
                 .map_err(|_| FileError::SaveFailed)?;
             file.write_all(&bytes)
@@ -91,7 +292,7 @@ impl FileSink for NativeSink {
                 .map_err(|_| FileError::SaveFailed)
         })
     }
-    fn save(&mut self) -> FileFuture<'_, ()> {
+    fn save(&mut self) -> FileFuture<'_, String> {
         Box::pin(async move {
             // Keep the handle owned by the sink through every cancellable I/O
             // await, so abort can join it before deleting a Windows partial.
@@ -99,17 +300,11 @@ impl FileSink for NativeSink {
             file.flush().await.map_err(|_| FileError::SaveFailed)?;
             file.sync_all().await.map_err(|_| FileError::SaveFailed)?;
             drop(self.file.take());
-            crate::native_files::publish_file(&self.temporary, &self.destination)
-                .map_err(|_| FileError::SaveFailed)?;
-            // Unix publication retains the temporary link; Windows moved it.
-            if self.temporary.exists() {
-                std::fs::remove_file(&self.temporary).map_err(|_| FileError::SaveFailed)?;
-            }
-            crate::native_files::sync_directory(
-                self.destination.parent().ok_or(FileError::SaveFailed)?,
-            )
-            .map_err(|_| FileError::SaveFailed)
+            self.publish()
         })
+    }
+    fn local_path(&self) -> Option<&Path> {
+        self.saved.as_deref()
     }
     fn discard(&mut self) -> FileFuture<'_, ()> {
         Box::pin(self.abort())
@@ -118,16 +313,35 @@ impl FileSink for NativeSink {
 impl Drop for NativeSink {
     fn drop(&mut self) {
         self.file.take();
-        let _ = std::fs::remove_file(&self.temporary);
+        let _ = self.remove_partial();
     }
 }
 
 type Partial = Arc<tokio::sync::Mutex<PartialFile<NativeSink>>>;
 
+#[derive(Clone)]
+pub(crate) enum ReceiveDirectory {
+    Fixed(PathBuf),
+    #[cfg(windows)]
+    Downloads,
+}
+
+impl ReceiveDirectory {
+    fn resolve(&self) -> Result<PathBuf, FileError> {
+        match self {
+            Self::Fixed(path) => Ok(path.clone()),
+            #[cfg(windows)]
+            Self::Downloads => crate::native_files::windows_downloads_directory()
+                .and_then(std::fs::canonicalize)
+                .map_err(|_| FileError::SaveFailed),
+        }
+    }
+}
+
 pub(crate) struct NativeFiles {
     gate: crate::admission_gate::AdmissionGate,
     access: Mutex<Option<crate::service_policy::ServiceAccess>>,
-    directory: Mutex<Option<PathBuf>>,
+    directory: Mutex<Option<ReceiveDirectory>>,
     partials: tokio::sync::Mutex<BTreeMap<String, Partial>>,
     pub tasks: FileTasks,
     jobs: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -220,25 +434,30 @@ impl NativeFiles {
             }
         }
     }
-    pub async fn enable(&self, directory: &Path) -> Result<(), FileError> {
+    pub async fn enable(&self, setting: ReceiveDirectory) -> Result<(), FileError> {
         let generation = self.generation.load(Ordering::Acquire);
         if self.directory.lock().unwrap().is_some() {
             return Err(FileError::Busy);
         }
-        tokio::fs::create_dir_all(directory)
+        let directory = setting.resolve()?;
+        tokio::fs::create_dir_all(&directory)
             .await
             .map_err(|_| FileError::SaveFailed)?;
-        let directory = tokio::fs::canonicalize(directory)
+        let directory = tokio::fs::canonicalize(&directory)
             .await
             .map_err(|_| FileError::SaveFailed)?;
         if !directory.is_dir() {
             return Err(FileError::SaveFailed);
         }
-        let mut setting = self.directory.lock().unwrap();
-        if setting.is_some() || generation != self.generation.load(Ordering::Acquire) {
+        let mut active = self.directory.lock().unwrap();
+        if active.is_some() || generation != self.generation.load(Ordering::Acquire) {
             return Err(FileError::Busy);
         }
-        *setting = Some(directory);
+        *active = Some(match setting {
+            ReceiveDirectory::Fixed(_) => ReceiveDirectory::Fixed(directory),
+            #[cfg(windows)]
+            ReceiveDirectory::Downloads => ReceiveDirectory::Downloads,
+        });
         self.generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
@@ -354,25 +573,16 @@ impl NativeFiles {
         }
     }
 
-    pub async fn send(
+    pub fn start_file(
         self: &Arc<Self>,
         resources: Arc<ResourceEndpoint>,
         address: EndpointAddr,
-        path: PathBuf,
+        name: String,
+        size: u64,
+        source: impl FileSource + Send + 'static,
     ) -> Result<String, FileError> {
         if !self.permits(&address.id.to_string(), false) {
             return Err(FileError::Rejected);
-        }
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or(FileError::InvalidFile)?
-            .to_string();
-        let metadata = tokio::fs::metadata(&path)
-            .await
-            .map_err(|_| FileError::SourceFailed)?;
-        if !metadata.is_file() {
-            return Err(FileError::SourceFailed);
         }
         let id = hex::encode(rand::random::<[u8; 16]>());
         let cancel = self.tasks.begin(FileTaskStatus::new(
@@ -380,19 +590,12 @@ impl NativeFiles {
             "send",
             address.id.to_string(),
             name.clone(),
-            metadata.len(),
+            size,
         ))?;
         let service = self.clone();
         let task_id = id.clone();
         let job = tokio::spawn(async move {
-            let work = service.send_inner(
-                resources,
-                address,
-                path,
-                task_id.clone(),
-                name,
-                metadata.len(),
-            );
+            let work = service.send_inner(resources, address, source, task_id.clone(), name, size);
             let result = tokio::select! { biased;
                 _ = cancel.cancelled() => Err(service.tasks.stop_reason(&task_id)),
                 result = work => result,
@@ -407,28 +610,24 @@ impl NativeFiles {
         self: &Arc<Self>,
         resources: Arc<ResourceEndpoint>,
         address: EndpointAddr,
-        path: PathBuf,
+        mut source: impl FileSource,
         id: String,
         name: String,
         size: u64,
     ) -> Result<FileReceipt, FileError> {
-        let mut source = NativeSource(
-            File::open(path)
-                .await
-                .map_err(|_| FileError::SourceFailed)?,
-        );
         let mut hash = Sha256::new();
-        let mut buffer = vec![0; CHUNK_BYTES];
+        let mut offset = 0;
         loop {
-            let length = source
-                .0
-                .read(&mut buffer)
-                .await
-                .map_err(|_| FileError::SourceFailed)?;
-            if length == 0 {
+            let length = (size - offset).min(CHUNK_BYTES as u64) as usize;
+            let bytes = source.read_at(offset, length).await?;
+            if bytes.len() != length {
+                return Err(FileError::SourceFailed);
+            }
+            hash.update(&bytes);
+            offset += length as u64;
+            if offset == size {
                 break;
             }
-            hash.update(&buffer[..length]);
         }
         let offer = FileOffer {
             id: id.clone(),
@@ -486,7 +685,7 @@ impl NativeFiles {
             return Err(FileError::Rejected);
         }
         let generation = self.generation.load(Ordering::Acquire);
-        let directory = self
+        let setting = self
             .directory
             .lock()
             .unwrap()
@@ -539,7 +738,7 @@ impl NativeFiles {
         {
             return Err(FileError::Busy);
         }
-        let mut sink = match NativeSink::new(&directory, offer).await {
+        let mut sink = match NativeSink::new(&setting.resolve()?, offer).await {
             Ok(sink) => sink,
             Err(reason) => {
                 return Err(reason);

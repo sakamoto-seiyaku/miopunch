@@ -34,6 +34,8 @@ pub struct Snapshot {
     pub holds_genesis: bool,
     pub code: String,
     pub message: String,
+    #[cfg(windows)]
+    pub files: crate::shares::Snapshot,
     pub clipboard: Option<crate::clipboard::Panel>,
 }
 
@@ -65,6 +67,10 @@ pub enum Action {
     Retry,
     ClipboardEnabled(bool),
     ClipboardAccess(String, bool),
+    #[cfg(windows)]
+    Files(crate::shares::Action),
+    #[cfg(windows)]
+    Quit(oneshot::Sender<Result<(), String>>),
 }
 
 pub struct Worker {
@@ -121,7 +127,9 @@ struct Controller {
     client: Option<Arc<NativeClient>>,
     pairing: Option<NativePairing>,
     invitation: Option<ClientInvitation>,
-    sync_started: bool,
+    sync_job: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(windows)]
+    shares: crate::shares::Controller,
 }
 
 impl Controller {
@@ -132,7 +140,9 @@ impl Controller {
             client: None,
             pairing: None,
             invitation: None,
-            sync_started: false,
+            sync_job: None,
+            #[cfg(windows)]
+            shares: Default::default(),
         }
     }
 
@@ -160,6 +170,15 @@ impl Controller {
     async fn perform(&mut self, action: Action) -> Result<(), ClientError> {
         self.change(|state| state.message.clear());
         match action {
+            #[cfg(windows)]
+            Action::Quit(done) => {
+                let _ = done.send(self.close().await.map_err(|error| error.to_string()));
+            }
+            #[cfg(windows)]
+            Action::Files(action) => {
+                let client = self.client.clone().ok_or("节点尚未打开")?;
+                self.shares.perform(&client, action).await?;
+            }
             Action::Create => {
                 self.require_new()?;
                 self.change(|state| state.stage = Stage::Starting);
@@ -263,8 +282,12 @@ impl Controller {
                 }
                 self.change(|state| state.message = "已保存这次设备权限变更。".into());
             }
-            Action::ClipboardEnabled(true) => { self.client()?.enable_clipboard().await?; }
-            Action::ClipboardEnabled(false) => { self.client()?.disable_clipboard().await?; }
+            Action::ClipboardEnabled(true) => {
+                self.client()?.enable_clipboard().await?;
+            }
+            Action::ClipboardEnabled(false) => {
+                self.client()?.disable_clipboard().await?;
+            }
             Action::ClipboardAccess(peer, allowed) => {
                 crate::clipboard::set_access(self.client()?, &peer, allowed).await?;
             }
@@ -272,6 +295,24 @@ impl Controller {
                 let invitation = self.invitation.as_ref().ok_or("找不到原邀请")?;
                 self.client()?.new_manual_attempt(invitation).await?;
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    async fn close(&mut self) -> Result<(), ClientError> {
+        if let Some(sync) = self.sync_job.take() {
+            sync.abort();
+            let _ = sync.await;
+        }
+        if let Some(pairing) = self.pairing.take() {
+            pairing.close().await?;
+        }
+        if let Some(client) = self.client.take() {
+            Arc::try_unwrap(client)
+                .map_err(|_| "节点仍在使用中")?
+                .close()
+                .await?;
         }
         Ok(())
     }
@@ -333,11 +374,10 @@ impl Controller {
                 return;
             }
             if status.admission == AdmissionStage::Complete {
-                if !self.sync_started {
-                    self.sync_started = true;
+                if self.sync_job.is_none() {
                     let client = client.clone();
                     let contact = invitation.address().clone();
-                    tokio::spawn(async move {
+                    self.sync_job = Some(tokio::spawn(async move {
                         let mut refresh = tokio::time::interval(Duration::from_secs(8));
                         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         loop {
@@ -351,7 +391,7 @@ impl Controller {
                             )
                             .await;
                         }
-                    });
+                    }));
                 }
             } else {
                 let result = client.request_admission(invitation).await;
@@ -412,6 +452,12 @@ impl Controller {
             None
         };
         let holds_genesis = self.path.join("genesis.credential").is_file();
+        #[cfg(windows)]
+        let files = if stage == Stage::Ready {
+            self.shares.snapshot(client).await
+        } else {
+            Default::default()
+        };
         self.change(|state| {
             state.administrator = administrator;
             state.holds_genesis = holds_genesis;
@@ -419,6 +465,10 @@ impl Controller {
             state.requests = requests;
             state.stage = stage;
             state.clipboard = clipboard;
+            #[cfg(windows)]
+            {
+                state.files = files;
+            }
         });
     }
 }

@@ -161,7 +161,8 @@ class FileRunner(Runner):
         assert host.call("files_enable", directory=directory) == dict(enabled=True)
         return directory
 
-    def delivered(self, sender, receiver, source, expected, directory, interrupt=False):
+    def delivered(self, sender, receiver, source, expected, directory, interrupt=False,
+                  saved_name=None, keep=False):
         identifier = sender.call("file_send", address=receiver.address, path=source)["task"]
         if interrupt:
             self.wait_task(receiver, identifier, terminal=False, progress=True)
@@ -173,7 +174,12 @@ class FileRunner(Runner):
         assert result["receipt"] == received["receipt"]
         receipt = result["receipt"]
         assert receipt["size"] == expected["size"] and receipt["sha256"] == expected["sha256"]
-        destination = directory + "/" + receipt["saved_name"]
+        if saved_name is None:
+            saved_name = source.rsplit("/", 1)[-1]
+        assert receipt["saved_name"] == saved_name, receipt
+        assert received["local_path"].replace("\\", "/").removeprefix("//?/") == directory + "/" + saved_name
+        assert result["local_path"] is None
+        destination = directory + "/" + saved_name
         assert self.hash_file(destination, receiver.remote) == expected
         assert any(path["selected"] for path in result["transport"]["paths"])
         if interrupt:
@@ -182,7 +188,8 @@ class FileRunner(Runner):
         self.qualifications.append(dict(source=sender.label, receiver=receiver.label, **expected,
                                         resumed=interrupt, receipt=receipt, attempts=result["attempts"],
                                         resumed_bytes=result["resumed_bytes"], transport=result["transport"]))
-        self.remove(destination, receiver.remote)
+        if not keep:
+            self.remove(destination, receiver.remote)
         return identifier
 
     def scenario(self, prefix, creator_remote=False):
@@ -193,6 +200,7 @@ class FileRunner(Runner):
                 path, expected = self.generate(source, source.label + "-concurrent.bin", 64 * 1024**2)
                 tasks = [source.call("file_send", address=receiver.address, path=path)["task"] for _ in range(4)]
                 source.call("file_send", ok=False, address=receiver.address, path=path)
+                saved_names = set()
                 for identifier in tasks:
                     sending = self.wait_task(source, identifier)
                     assert sending["state"] == "complete", sending
@@ -201,14 +209,19 @@ class FileRunner(Runner):
                     receipt = sending["receipt"]
                     destination = directory + "/" + receipt["saved_name"]
                     assert self.hash_file(destination, receiver.remote) == expected
-                    self.remove(destination, receiver.remote)
-                assert not self.listing(directory, receiver.remote)
+                    saved_names.add(receipt["saved_name"])
+                stem = source.label + "-concurrent"
+                assert saved_names == {stem + ".bin", *(f"{stem} ({n}).bin" for n in range(2, 5))}
+                assert set(self.listing(directory, receiver.remote)) == saved_names
+                for name in saved_names:
+                    self.remove(directory + "/" + name, receiver.remote)
                 outsider = self.start(source.label + "-other-network", receiver.remote)
                 outsider.call("export_recovery_card", path=self.path(outsider.label + "-card.json", outsider.remote))
                 outsider.call("acknowledge_recovery_saved")
                 other_directory = self.enable(outsider, outsider.label)
-                denied = source.call("file_send", address=outsider.address, path=path)["task"]
-                assert self.wait_task(source, denied)["state"] == "failed"
+                existing_tasks = source.call("files_status")["tasks"]
+                source.call("file_send", ok=False, address=outsider.address, path=path)
+                assert source.call("files_status")["tasks"] == existing_tasks
                 assert outsider.call("files_status")["tasks"] == []
                 assert not self.listing(other_directory, outsider.remote)
                 outsider.call("files_disable")
@@ -235,6 +248,20 @@ class FileRunner(Runner):
                 path, expected = self.generate(source, source.label + f"-中文 space-{index}.bin", size)
                 self.delivered(source, receiver, path, expected, directory)
                 self.remove(path, source.remote)
+            original = "报价单.pdf"
+            copies = [original, "报价单 (2).pdf", "报价单 (3).pdf"]
+            expected_copies = {}
+            for index, saved_name in enumerate(copies, 1):
+                path, expected = self.generate(source, original, index * 31)
+                self.delivered(source, receiver, path, expected, directory,
+                               saved_name=saved_name, keep=True)
+                self.remove(path, source.remote)
+                expected_copies[saved_name] = expected
+            assert set(self.listing(directory, receiver.remote)) == set(copies)
+            for saved_name, expected in expected_copies.items():
+                destination = directory + "/" + saved_name
+                assert self.hash_file(destination, receiver.remote) == expected
+                self.remove(destination, receiver.remote)
             if self.focus != "smoke":
                 path, expected = self.generate(source, source.label + "-continued.bin", 256 * 1024**2)
                 self.delivered(source, receiver, path, expected, directory, interrupt=True)
