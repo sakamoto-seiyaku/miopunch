@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Cache isolation and cleanup regressions; no Cargo compilation."""
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -32,7 +33,7 @@ class CargoCacheTests(unittest.TestCase):
         cache.build_environment(Path('/tmp/shared'), {'RUSTFLAGS': ''})
 
     def test_low_disk_or_oversized_cache_refuses_before_compilation(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, clear=True):
             for state in ({'freeBytes': 1, 'cacheBytes': 0},
                           {'freeBytes': cache.MIN_FREE, 'cacheBytes': cache.MAX_CACHE + 1}):
                 entered = False
@@ -40,6 +41,28 @@ class CargoCacheTests(unittest.TestCase):
                     with cache.cache_lease(Path(directory)):
                         entered = True
                 self.assertFalse(entered)
+
+    def test_lease_accepts_run_limit_and_prefers_explicit_limit(self):
+        state = {'freeBytes': 10 * cache.GIB, 'cacheBytes': 150 * cache.GIB}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {'MIOPUNCH_MAX_CACHE_GIB': '150'}), \
+                patch.object(cache, 'disk_state', return_value=state):
+            target = Path(directory)
+            with cache.cache_lease(target) as before:
+                self.assertEqual(before, state)
+            with self.assertRaisesRegex(cache.CacheError, 'limit is 96.00 GiB'):
+                with cache.cache_lease(target, max_cache=96 * cache.GIB):
+                    self.fail('explicit limit must take precedence')
+
+    def test_disk_state_counts_the_shared_cache_through_a_worktree_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shared = root / 'shared'
+            shared.mkdir()
+            (shared / 'compiled').write_bytes(b'a' * 131072)
+            target = root / 'target'
+            target.symlink_to(shared, target_is_directory=True)
+            self.assertEqual(cache.disk_state(target)['cacheBytes'], cache.disk_state(shared)['cacheBytes'])
 
     def test_incremental_cleanup_preserves_compiled_artifacts_and_external_symlinks(self):
         with tempfile.TemporaryDirectory() as directory:

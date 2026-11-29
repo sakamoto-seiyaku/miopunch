@@ -43,7 +43,12 @@ rtk proxy python3 scripts/cargo_cache.py run --output /tmp/my-test-build-receipt
 The entry point serializes compilation, checks free space and cache size, and
 records Cargo's actual `fresh`/rebuilt artifact counts and raw logs. Its defaults
 require 10 GiB free and bound the shared cache to 96 GiB before starting another
-build. It refuses a per-case target unless `--isolation-reason` explicitly names
+build. For an approved build run, set `MIOPUNCH_MAX_CACHE_GIB` in the command or
+shell environment to override the cache limit for all shared-lease builders.
+For `cargo_cache.py run`, an explicit `--max-cache-gib` takes precedence. The
+cache path, lease and free-space requirement still apply.
+
+The entry point refuses a per-case target unless `--isolation-reason` explicitly names
 the different source or toolchain requirement. Isolation does not permit copying
 the existing target tree. Preserve the reason and remove the regenerable isolated
 cache when its required artifact has been pinned and its owner has no live jobs.

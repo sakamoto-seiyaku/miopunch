@@ -47,6 +47,7 @@ def build_environment(target, environment=None):
 
 
 def disk_state(target):
+    target = target.resolve()
     existing = target
     while not existing.exists():
         existing = existing.parent
@@ -58,7 +59,14 @@ def disk_state(target):
 
 
 @contextmanager
-def cache_lease(target, min_free=MIN_FREE, max_cache=MAX_CACHE):
+def cache_lease(target, min_free=MIN_FREE, max_cache=None):
+    if max_cache is None:
+        try:
+            max_cache = int(float(os.environ.get("MIOPUNCH_MAX_CACHE_GIB", MAX_CACHE / GIB)) * GIB)
+        except (ValueError, OverflowError):
+            max_cache = 0
+        if max_cache <= 0:
+            raise CacheError("MIOPUNCH_MAX_CACHE_GIB must be a positive number of GiB")
     target.mkdir(parents=True, exist_ok=True)
     with (target / ".miopunch-build.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -180,7 +188,7 @@ def cargo_command(arguments, target):
     return ["rtk", "proxy", "cargo", *arguments]
 
 
-def run_cargo(arguments, target, output, min_free=MIN_FREE, max_cache=MAX_CACHE, isolation_reason=None):
+def run_cargo(arguments, target, output, min_free=MIN_FREE, max_cache=None, isolation_reason=None):
     command = cargo_command(arguments, target)
     environment = build_environment(target)
     output.mkdir(parents=True, exist_ok=False)
@@ -223,7 +231,7 @@ def main():
     run = sub.add_parser("run")
     run.add_argument("--output", type=Path, required=True)
     run.add_argument("--min-free-gib", type=float, default=MIN_FREE / GIB)
-    run.add_argument("--max-cache-gib", type=float, default=MAX_CACHE / GIB)
+    run.add_argument("--max-cache-gib", type=float, help="override MIOPUNCH_MAX_CACHE_GIB (default: 96 GiB)")
     run.add_argument("cargo", nargs=argparse.REMAINDER)
     sub.add_parser("inspect")
     sub.add_parser("cleanup-incremental")
@@ -231,11 +239,12 @@ def main():
     try:
         target = target_directory(requested=args.target_dir, isolation_reason=args.isolation_reason)
         if args.action == "run":
-            if args.min_free_gib < 0 or args.max_cache_gib <= 0:
+            if args.min_free_gib < 0 or (args.max_cache_gib is not None and args.max_cache_gib <= 0):
                 parser.error("disk limits must be nonnegative/free and positive/cache")
             arguments = args.cargo[1:] if args.cargo[:1] == ["--"] else args.cargo
+            max_cache = None if args.max_cache_gib is None else int(args.max_cache_gib * GIB)
             return run_cargo(arguments, target, args.output.resolve(), int(args.min_free_gib * GIB),
-                             int(args.max_cache_gib * GIB), args.isolation_reason)
+                             max_cache, args.isolation_reason)
         report = disk_state(target) if args.action == "inspect" else cleanup_incremental(target)
         print(json.dumps(report, indent=2))
         return 0
