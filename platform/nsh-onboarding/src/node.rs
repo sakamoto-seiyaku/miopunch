@@ -160,12 +160,13 @@ impl Controller {
     async fn open(&mut self) -> Result<(), ClientError> {
         let lease = HostLease::acquire(&self.path)?;
         self.path = lease.directory().to_path_buf();
-        self.lease = Some(lease);
         if !self.path.exists() {
+            self.lease = Some(lease);
             self.change(|state| state.stage = Stage::New);
             return Ok(());
         }
         let client = NativeClient::open(&self.path, Ipv4Addr::UNSPECIFIED).await?;
+        self.lease = Some(lease);
         self.invitation = std::fs::read(self.path.join("client.invitation"))
             .ok()
             .and_then(|bytes| ClientInvitation::decode(&bytes).ok());
