@@ -231,3 +231,63 @@ fn copy_item(item: &IStorageItem, destination: &StorageFolder) -> windows::core:
         Ok(PathBuf::from(target.Path()?.to_os_string()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Storage::{StreamedFileDataRequestedHandler, Streams::DataWriter};
+
+    #[test]
+    fn pathless_storage_file_is_copied_and_opened_before_source_release() {
+        const CONTENTS: &[u8] = b"MioCube-220 pathless source\nstream-owned-220-20261129\n";
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED).unwrap() };
+        let provider = StreamedFileDataRequestedHandler::new(|request| {
+            let request = request.ok()?;
+            let writer = DataWriter::CreateDataWriter(request)?;
+            writer.WriteBytes(CONTENTS)?;
+            writer.StoreAsync()?.join()?;
+            writer.DetachStream()?;
+            request.Close()
+        });
+        let file = StorageFile::CreateStreamedFileAsync(
+            &HSTRING::from("MioCube-220-pathless-来源.txt"),
+            &provider,
+            None,
+        )
+        .unwrap()
+        .join()
+        .unwrap();
+        assert!(file.Path().unwrap().is_empty());
+        let directory = TemporarySource::new().unwrap();
+        let destination =
+            StorageFolder::GetFolderFromPathAsync(&HSTRING::from(directory.path.as_os_str()))
+                .unwrap()
+                .join()
+                .unwrap();
+        let item = file.cast::<IStorageItem>().unwrap();
+        let copied = copy_item(&item, &destination).unwrap();
+        assert_eq!(copied.file_name().unwrap(), "MioCube-220-pathless-来源.txt");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let selection = runtime
+            .block_on(
+                miopunch_native_probe::native_client::OwnedFileSelection::open(vec![
+                    copied.clone(),
+                ]),
+            )
+            .unwrap();
+        assert!(selection.source_error().is_none());
+        drop(item);
+        drop(file);
+        drop(provider);
+        assert_eq!(std::fs::read(&copied).unwrap(), CONTENTS);
+        assert_eq!(CONTENTS.len(), 54);
+        drop(selection);
+        drop(destination);
+        drop(directory);
+        unsafe { RoUninitialize() };
+    }
+}
