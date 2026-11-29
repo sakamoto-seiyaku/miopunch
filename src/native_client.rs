@@ -358,7 +358,7 @@ impl NativeClientRuntime {
         }
         let access = services.access(&node).await?;
         let clipboard =
-            crate::native_clipboard::NativeClipboard::new(node.admission_gate().clone());
+            crate::native_clipboard::NativeClipboard::new(node.admission_gate().clone(), node.node_key.verifying_key());
         let resources_config = node.resource_configuration()?;
         resources_config.validate_contact_facilities()?;
         ResourceEndpoint::validate_contact_timeout(Duration::from_millis(resources_config.maintenance.contact_timeout_ms))?;
@@ -526,7 +526,6 @@ impl NativeClientRuntime {
                             let forwarding = forwarding.clone();
                             let web = web.clone();
                             let terminal = terminal.clone();
-                            let clipboard_request = clipboard.state.request();
                             let commits = removal_commits.clone();
                             handlers.spawn(async move {
                                 // The handshake has a finite budget. A large file has no
@@ -573,7 +572,7 @@ impl NativeClientRuntime {
                                 }
                                 if alpn == crate::clipboard::CLIPBOARD_ALPN {
                                     if let Ok(Ok(connection)) = tokio::time::timeout_at(deadline, accepting).await {
-                                        let _ = clipboard.run(connection.into(), node, services, false, clipboard_request).await;
+                                        let _ = clipboard.receive(connection.into()).await;
                                     }
                                     return;
                                 }

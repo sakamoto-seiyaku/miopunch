@@ -41,6 +41,7 @@ pub struct Snapshot {
     pub external_share: u64,
     #[cfg(windows)]
     pub desktop_input: crate::desktop_input::ViewState,
+    pub clipboard: Option<crate::clipboard::Panel>,
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -70,6 +71,8 @@ pub enum Action {
     Decide(String, String, bool),
     Manage(String, DeviceAction),
     Retry,
+    ClipboardEnabled(bool),
+    ClipboardAccess(String, bool),
     #[cfg(windows)]
     Files(crate::shares::Action),
     #[cfg(windows)]
@@ -329,6 +332,15 @@ impl Controller {
                 }
                 self.change(|state| state.message = "已保存这次设备权限变更。".into());
             }
+            Action::ClipboardEnabled(true) => {
+                self.client()?.enable_clipboard().await?;
+            }
+            Action::ClipboardEnabled(false) => {
+                self.client()?.disable_clipboard().await?;
+            }
+            Action::ClipboardAccess(peer, allowed) => {
+                crate::clipboard::set_access(self.client()?, &peer, allowed).await?;
+            }
             Action::Retry => {
                 let invitation = self.invitation.as_ref().ok_or("找不到原邀请")?;
                 self.client()?.new_manual_attempt(invitation).await?;
@@ -495,6 +507,11 @@ impl Controller {
         } else {
             Vec::new()
         };
+        let clipboard = if stage == Stage::Ready {
+            crate::clipboard::Panel::read(client, &devices).await.ok()
+        } else {
+            None
+        };
         let holds_genesis = self.path.join("genesis.credential").is_file();
         #[cfg(windows)]
         let desktop_input = crate::desktop_input::ViewState::read(
@@ -512,6 +529,7 @@ impl Controller {
             state.devices = devices;
             state.requests = requests;
             state.stage = stage;
+            state.clipboard = clipboard;
             #[cfg(windows)]
             {
                 state.files = files;

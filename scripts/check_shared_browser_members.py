@@ -25,15 +25,16 @@ class SharedMembers(BrowserServiceRunner):
             time.sleep(0.05)
         raise AssertionError(message)
 
-    def transfer_and_compare(self, caller, provider, retained, directory=None):
+    def transfer_and_compare(self, caller, provider, retained=None, directory=None):
         name = f"shared-{len(self.qualifications)}.bin"
         source, expected = self.make_browser(caller, name, 65536)
         task = self.send_mixed(caller, provider, source)
         sent = self.wait_task(caller, task)
         assert sent["state"] == "complete", sent
         transport = sent["transport"]
-        assert transport["connection"] == retained["connection"], (transport, retained)
-        assert transport["stream"] != retained["stream"], (transport, retained)
+        if retained is not None:
+            assert transport["connection"] == retained["connection"], (transport, retained)
+            assert transport["stream"] != retained["stream"], (transport, retained)
         self.saved_mixed(caller, provider, task, expected, directory)
         return transport
 
@@ -70,28 +71,12 @@ class SharedMembers(BrowserServiceRunner):
             failedAfter=after["failed_operations"]))
         return response
 
-    def clipboard_snapshot_replaced(self, caller, provider, original):
-        text = "clipboard-new-snapshot"
-        result = self.browser.call(caller, "replace_during_clipboard_sample", text)
-        assert result["rejected"] and result["name"] == "InvalidStateError", result
-        assert result["message"].endswith("Clipboard data has changed"), result
-        assert result["focused"] and result["visibility"] == "visible", result
-        self.until(lambda: self.browser.call(provider, "read_text") == text,
-                   "superseded clipboard sample ended the live pair")
-        after = self.browser.call(caller, "clipboard_status")
-        assert after["phase"] == "synchronizing" and after["failure"] is None, after
-        assert after["transport"]["connection"] == original["connection"], after
-        assert after["transport"]["stream"] == original["stream"], after
-        self.record(caller, "clipboard_sample_replaced", dict(realHostRejection=result,
-            sameConnection=True, sameStream=True, latestRealClipboardDelivered=True))
-
-    def file_stop_causes(self, caller, provider, clipboard):
+    def file_stop_causes(self, caller, provider, file_transport, terminal_attachment):
         b = self.browser
         for cause in ["cancelled", "service_disabled", "access_revoked"]:
             source, _ = self.make_browser(caller, "stopped-member.bin", 64 * 1024**2)
             task = self.send_mixed(caller, provider, source)
             progress = self.wait_progress(caller, provider, task)
-            before_clipboard = {actor: b.call(actor, "clipboard_status") for actor in [caller, provider]}
             if cause == "cancelled":
                 b.call(provider, "cancel_file", task)
             elif cause == "service_disabled":
@@ -114,24 +99,11 @@ class SharedMembers(BrowserServiceRunner):
                 b.call(provider, "set_service_rule", self.identity(provider), "files", revision,
                     json.dumps(dict(members=True, guests=True, allowed=[], denied=[])))
             b.call(caller, "sync_services", self.identity(provider))
-            text = "clipboard-after-" + cause
-            b.call(caller, "copy_text", text)
-            try:
-                self.until(lambda: b.call(provider, "read_text") == text,
-                           "file stop ended the independent clipboard stream")
-            except AssertionError:
-                self.record(provider, "clipboard_after_file_stop_failure", dict(
-                    cause=cause, copySucceeded=True, expected=text, originalTransport=clipboard,
-                    before=before_clipboard,
-                    after={actor: dict(status=b.call(actor, "clipboard_status"),
-                        services=b.call(actor, "service_status"), context=b.call(actor, "clipboard_context"))
-                        for actor in [caller, provider]}))
-                raise
-            transport = b.call(caller, "clipboard_status")["transport"]
-            assert transport["connection"] == clipboard["connection"], transport
+            self.transfer_and_compare(caller, provider, file_transport)
+            self.terminal_literal(caller, terminal_attachment, "SHARED_AFTER_" + cause.upper())
             self.record(provider, "browser_file_stop_cause", dict(cause=cause,
                 sender=sent, receiver=received, bytesBeforeStop=progress["bytes"],
-                sameClipboardConnection=True, independentOPFSCleanup=True))
+                sameFileConnection=True, independentNativeTerminalContinues=True, independentOPFSCleanup=True))
 
     def scenario(self):
         b = self.browser
@@ -146,17 +118,11 @@ class SharedMembers(BrowserServiceRunner):
         native.call("terminal_enable", directory=self.path("workspaces", False))
         b.call(provider, "enable_files")
         for actor in [provider, caller]:
-            assert b.call(actor, "grant_clipboard") == dict(focused=True, visible=True)
-            assert b.call(actor, "enable_clipboard")["enabled"]
+            status = b.call(actor, "clipboard_status")
+            assert not status["enabled"] and status["capability"]["formats"] == []
         b.call(caller, "sync_services", self.identity(provider))
         native.call("service_sync", address=self.address_of(provider))
         b.call(caller, "sync_services", native.node)
-        b.call(caller, "start_clipboard", self.identity(provider))
-        clipboard = self.until(lambda: b.call(caller, "clipboard_status").get("transport"),
-                               "clipboard did not acquire its shared stream")
-        b.call(caller, "copy_text", "shared-member-before")
-        self.until(lambda: b.call(provider, "read_text") == "shared-member-before", "clipboard bytes absent")
-        self.clipboard_snapshot_replaced(caller, provider, clipboard)
         workspace = self.terminal_request_acknowledged(caller, native, dict(operation="create"))["workspace"]
         workspaces = self.terminal_request_acknowledged(caller, native, dict(operation="list"))
         assert workspace in workspaces["workspaces"], workspaces
@@ -165,13 +131,11 @@ class SharedMembers(BrowserServiceRunner):
         operation = next(row for row in b.call(caller, "terminal_status")["operations"]
                          if row["id"] == attachment)
         terminal = operation["transport"]
-        browser_file = self.transfer_and_compare(caller, provider, clipboard)
+        browser_file = self.transfer_and_compare(caller, provider)
         native_file = self.transfer_and_compare(caller, native, terminal, directory)
-        self.file_stop_causes(caller, provider, clipboard)
+        self.file_stop_causes(caller, provider, browser_file, attachment)
 
-        b.call(caller, "stop_clipboard")
-        self.transfer_and_compare(caller, provider, clipboard)
-        b.call(caller, "start_clipboard", self.identity(provider))
+        self.transfer_and_compare(caller, provider, browser_file)
         assert not b.call(caller, "detach_terminal", attachment)["failed"]
         self.transfer_and_compare(caller, native, terminal, directory)
         attachment = b.call(caller, "attach_terminal", native.node, workspace, 80, 24)["id"]
@@ -187,16 +151,11 @@ class SharedMembers(BrowserServiceRunner):
             assert failed["state"] == "failed" and failed["error"] == "rejected", failed
             assert failed["receipt"] is None, failed
             assert failed["bytes"] == 0, failed
-        b.call(caller, "copy_text", "shared-member-after")
-        self.until(lambda: b.call(provider, "read_text") == "shared-member-after", "file denial stopped clipboard")
-        assert b.call(caller, "clipboard_status")["transport"]["connection"] == clipboard["connection"]
         self.terminal_literal(caller, attachment, "SHARED_AFTER")
 
         session = b.call(provider, "begin_management_session")
         b.call(provider, "manage", session, "remove-member", self.identity(caller))
         native.call("service_sync", address=self.address_of(provider))
-        self.until(lambda: b.call(provider, "clipboard_status")["peer"] is None,
-                   "removed member retained provider clipboard")
         self.until(lambda: native.call("terminal_status")["active_operations"] == 0,
                    "removed member retained native terminal")
         self.terminal_request_acknowledged(provider, native, dict(operation="end", workspace=workspace))
@@ -214,7 +173,7 @@ class SharedMembers(BrowserServiceRunner):
             stage=reopened["stage"], savedFile=expected, independentlyReadAfterReopen=True))
         self.qualifications.append(dict(browserToBrowser=browser_file, browserToNative=native_file,
             sameConnections=True, independentStreams=True, serviceCloseIsolated=True,
-            serviceRevocationIsolated=True, membershipRevocationEndsBoth=True))
+            serviceRevocationIsolated=True, membershipRevocationEndsTerminal=True))
 
     def run(self):
         passed = False

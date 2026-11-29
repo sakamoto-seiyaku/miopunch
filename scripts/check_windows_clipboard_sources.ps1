@@ -13,11 +13,13 @@ $failures = $null
 $report = @{powerShellVersion=$PSVersionTable.PSVersion.ToString(); platform=[Environment]::OSVersion.Platform.ToString();
             hostScriptExecuted=$false; nativeMethodsInvoked=$false; clipboardAccessed=$false;
             powerShellParseErrors=@($failures | ForEach-Object {@{id=$_.ErrorId;line=$_.Extent.StartLineNumber}});
-            csharpCompiled=$false; scope='local PowerShell7 parser/C#5 syntax+managed compilation; no Windows runtime qualification'}
+            csharpCompiled=$false; scope='local PowerShell parser/C#5 syntax+managed compilation; no Windows runtime qualification'}
 try {
     if ($failures.Count -ne 0) { throw 'host_script_parse_failed' }
     $assembly = Join-Path $Output 'helper.dll'
-    Add-Type -Path $Helper -OutputAssembly $assembly -CompilerOptions '/langversion:5' -ErrorAction Stop
+    $compile = @{Path=$Helper; OutputAssembly=$assembly; ErrorAction='Stop'}
+    if ($PSVersionTable.PSVersion.Major -ge 7) { $compile.CompilerOptions = '/langversion:5' }
+    Add-Type @compile
     # Reading assembly identity parses metadata only; it does not load or run it.
     $report.assemblyIdentity = [Reflection.AssemblyName]::GetAssemblyName($assembly).FullName
     $report.csharpCompiled = $true

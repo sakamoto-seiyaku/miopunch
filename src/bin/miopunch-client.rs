@@ -119,8 +119,33 @@ fn configuration(
     Ok(serde_json::from_slice(&std::fs::read(path)?)?)
 }
 
-#[tokio::main]
-async fn main() -> Result<(), ClientError> {
+#[cfg(windows)]
+fn main() -> Result<(), ClientError> {
+    // The native command dispatcher needs room on both the block_on thread
+    // and Tokio workers. Match the Windows desktop node's stack size.
+    const NODE_STACK_SIZE: usize = 8 * 1024 * 1024;
+    std::thread::Builder::new()
+        .name("main".into())
+        .stack_size(NODE_STACK_SIZE)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .thread_stack_size(NODE_STACK_SIZE)
+                .enable_all()
+                .build()
+                .expect("Failed building the Runtime")
+                .block_on(run())
+        })?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+#[cfg(not(windows))]
+fn main() -> Result<(), ClientError> {
+    run()
+}
+
+#[cfg_attr(not(windows), tokio::main)]
+async fn run() -> Result<(), ClientError> {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
     #[cfg(target_os = "linux")]
     if let [action, directory, socket] = args.as_slice() {

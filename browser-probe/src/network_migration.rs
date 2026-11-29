@@ -642,8 +642,7 @@ impl Worker {
             .await?;
         let mut complete = authorized.with_admission_secret(material)?;
         complete = complete.declare_files(false)?;
-        let clipboard = clipboard_host::capability().await;
-        complete = complete.declare_clipboard(clipboard.read && clipboard.write, false)?;
+        complete = complete.declare_clipboard(false, false)?;
         self.gate.update_saved(|active| {
             let migration = active.migration.as_mut().ok_or_else(rejected)?;
             *migration.inactive = complete;

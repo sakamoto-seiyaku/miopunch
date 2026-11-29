@@ -169,9 +169,10 @@ records the concrete behavior discussed so far.
 - **Application service** is a user-facing capability used between network
   nodes, such as clipboard synchronization, file transfer, or access to a
   forwarded service. Each has its own purpose within the shared private network.
-- **Clipboard synchronization** shares clipboard changes between one pair of
-  nodes automatically once enabled, within their effective authorization and
-  available platform capabilities. Group synchronization is outside the current scope.
+- **Clipboard relay** advertises the current entry to an authorized clipboard
+  participant and supplies a representation when that participant requests it.
+  An entry belongs to its source node and runtime generation and expires after
+  a short interval. The Windows host can present delayed Unicode text.
 - **Service capability declaration** describes the application services a node
   can provide within its platform and runtime capabilities; declaring a
   capability does not itself authorize a peer to use it.

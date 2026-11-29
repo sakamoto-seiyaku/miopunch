@@ -102,6 +102,10 @@ impl DataStream {
             .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
     }
 
+    pub(crate) async fn read_chunk_or_end(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.recv.read_chunk_or_end().await
+    }
+
     /// Independent read/write ownership permits duplex consumers to await a
     /// read while writing, without introducing a runtime queue between them.
     pub fn split(self) -> (DataWriter, DataReader) {

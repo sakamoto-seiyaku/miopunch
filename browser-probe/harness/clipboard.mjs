@@ -57,8 +57,7 @@ function closeAll() {
         if (actor.page) {
           const ended = await bounded(actor.page.evaluate(async () => {
             let clean = true;
-            for (const operation of [() => window.node?.stop_clipboard(),
-              () => window.pendingClipboardStart, () => window.node?.close()]) {
+            for (const operation of [() => window.node?.close()]) {
               try { await operation(); } catch { clean = false; }
             }
             return clean;
@@ -141,19 +140,6 @@ async function dispatch({ actor: name, op, args = [] }) {
     await navigator.clipboard.write([new ClipboardItem({ 'image/png': new Blob([bytes], { type: 'image/png' }) })]);
     return { actual_owned_image_write: true };
   });
-  if (op === 'begin_clipboard_start') return actor.page.evaluate(target => {
-    window.pendingClipboardSettled = false;
-    window.pendingClipboardStart = window.node.start_clipboard(target).then(result => {
-      window.pendingClipboardSettled = true;
-      return { ok: true, status: JSON.parse(result) };
-    }, () => {
-      window.pendingClipboardSettled = true;
-      return { ok: false };
-    });
-    return { scheduled: true };
-  }, args[0]);
-  if (op === 'clipboard_start_pending') return actor.page.evaluate(() => !window.pendingClipboardSettled);
-  if (op === 'finish_clipboard_start') return actor.page.evaluate(async () => await window.pendingClipboardStart);
   if (op === 'reload') {
     await actor.page.evaluate(async () => { await window.node?.close(); });
     await load(actor);
@@ -168,7 +154,7 @@ async function dispatch({ actor: name, op, args = [] }) {
     if (method === 'issue_service_guest') values[2] = BigInt(values[2]);
     const result = await window.node[method](...values);
     if (['status', 'service_status', 'clipboard_status', 'enable_clipboard', 'disable_clipboard',
-      'start_clipboard', 'stop_clipboard', 'sync_services', 'redeem_guest', 'guest_status', 'end_guest'].includes(method)) return JSON.parse(result);
+      'sync_services', 'redeem_guest', 'guest_status', 'end_guest'].includes(method)) return JSON.parse(result);
     return result ?? null;
   }, [op, args]);
 }

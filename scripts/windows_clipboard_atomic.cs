@@ -161,6 +161,7 @@ public sealed class OwnedClipboard : IDisposable {
         } finally { if (memory != IntPtr.Zero) GlobalFree(memory); }
     }
 
+    public static bool UnicodeFormatAvailable() { return IsClipboardFormatAvailable(UnicodeText); }
     public bool HasSnapshot { get { return original != null; } }
     public static int LastOpenError { get; private set; }
     public static uint LastOpenHolderPid { get; private set; }
@@ -195,6 +196,7 @@ public sealed class OwnedClipboard : IDisposable {
         }
     }
     public bool RestoreIfOwned() {
+        JoinStagedWrite();
         if (original == null || ownedSequence == 0) return false;
         using (Transaction transaction = new Transaction()) {
             // These checks and all restoration writes share ONE OpenClipboard
@@ -216,5 +218,77 @@ public sealed class OwnedClipboard : IDisposable {
             }
         }
     }
-    public void Dispose() { original = null; ownedText = null; ownedSequence = 0; }
+    HeldWrite held;
+
+    sealed class HeldWrite {
+        public readonly ManualResetEventSlim Opened = new ManualResetEventSlim(false);
+        public readonly ManualResetEventSlim Commit = new ManualResetEventSlim(false);
+        public Thread Thread;
+        public Exception Failure;
+        public bool Applied;
+    }
+
+    public void StageWrite(string text) {
+        if (held != null) throw new InvalidOperationException("clipboard_staged_write_exists");
+        HeldWrite next = new HeldWrite();
+        next.Thread = new Thread(delegate() {
+            try {
+                using (Transaction transaction = new Transaction()) {
+                    next.Opened.Set();
+                    if (!next.Commit.Wait(15000)) return;
+                    WriteUnderLock(text);
+                    next.Applied = true;
+                }
+            } catch (Exception error) { next.Failure = error; }
+            finally { next.Opened.Set(); }
+        });
+        next.Thread.SetApartmentState(ApartmentState.STA);
+        next.Thread.IsBackground = true;
+        held = next;
+        next.Thread.Start();
+        if (!next.Opened.Wait(3000) || next.Failure != null)
+            throw new InvalidOperationException("clipboard_staged_open_failed");
+    }
+
+    public void CommitStagedWrite() {
+        HeldWrite pending = held;
+        if (pending == null) throw new InvalidOperationException("clipboard_no_staged_write");
+        pending.Commit.Set();
+        JoinStagedWrite();
+        if (!pending.Applied) throw new InvalidOperationException("clipboard_staged_write_failed");
+    }
+
+    void JoinStagedWrite() {
+        HeldWrite pending = held;
+        if (pending == null) return;
+        if (!pending.Thread.Join(16000)) throw new InvalidOperationException("clipboard_staged_write_still_active");
+        pending.Opened.Dispose();
+        pending.Commit.Dispose();
+        held = null;
+        if (pending.Failure != null) throw pending.Failure;
+    }
+
+    public void Dispose() {
+        JoinStagedWrite();
+        original = null;
+        ownedText = null;
+        ownedSequence = 0;
+    }
+
+}
+
+public static class OwnedEditorInput {
+    [StructLayout(LayoutKind.Sequential)] struct Point { public int x, y; }
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+    public static IntPtr Foreground() { return GetForegroundWindow(); }
+    public static void ContextClick(IntPtr window, int x, int y) {
+        if (window != GetForegroundWindow()) throw new InvalidOperationException("clipboard_editor_not_foreground");
+        Point saved;
+        if (!GetCursorPos(out saved) || !SetCursorPos(x, y)) throw new InvalidOperationException("clipboard_position_failed");
+        try { mouse_event(0x0008 | 0x0010, 0, 0, 0, UIntPtr.Zero); }
+        finally { SetCursorPos(saved.x, saved.y); }
+    }
 }

@@ -179,8 +179,7 @@ impl PreparedNode {
         saved.resources = Some(configuration);
         if saved.invitation.is_some() {
             saved = saved.declare_files(false)?;
-            let capability = clipboard_host::capability().await;
-            saved = saved.declare_clipboard(capability.read && capability.write, false)?;
+            saved = saved.declare_clipboard(false, false)?;
         }
         let committed = serde_json::to_string(&saved).map_err(error)?;
         let previous = raw

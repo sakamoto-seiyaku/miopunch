@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Run a pinned public SDK lifecycle consumer in an actual owned X11 session.
-
-The two SDK nodes share this one system clipboard. This qualifies startup/stop
-ownership only; independent-desktop data delivery has separate real evidence.
-"""
+"""Run the native SDK clipboard lifecycle test in an owned X11 session."""
 import argparse
 import hashlib
 import json
@@ -22,7 +18,7 @@ class LifecycleRunner(Runner):
         self.consumer = Path(report["pin"])
         assert hashlib.sha256(self.consumer.read_bytes()).hexdigest() == report["sha256"]
         self.record("runner", "public_sdk_consumer", {"pin": str(self.consumer), "sha256": report["sha256"],
-                    "sdk_receipt": report["SDKReceipt"], "scope": "startup/stop only; shared actual X11 system clipboard"})
+                    "sdk_receipt": report["SDKReceipt"], "scope": "current clipboard service capability in actual X11 session"})
 
     def scenario(self):
         desktop = Desktop(self, "sdk-lifecycle")
@@ -45,7 +41,7 @@ def main():
     parser.add_argument("--tools", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--consumer-receipt", type=Path, required=True)
-    parser.add_argument("--filter", help="run only one newly changed public SDK case on the same verified pin")
+    parser.add_argument("--filter", choices=["unsupported_clipboard_rejects_enable_and_stays_disabled"])
     args = parser.parse_args()
     args.case = "lifecycle"
     runner = LifecycleRunner(args)

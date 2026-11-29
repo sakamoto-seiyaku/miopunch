@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Actual clipboard/public-client acceptance. Never compiles or uses SSH.
+"""Clipboard scenarios against public-client commands and independent system applications.
 
 Each Native host uses its own X server and actual X11 CLIPBOARD selection.
 Independent xclip readers observe system results; no in-memory clipboard stub,
@@ -250,10 +250,10 @@ class Runner:
     def __init__(self, args):
         self.output = args.output.resolve()
         self.output.mkdir(parents=True, exist_ok=False)
-        self.binary, self.tools = args.linux.resolve(), args.tools.resolve()
-        self.case = args.case
-        assert (self.tools / "xclip").is_file(), "private xclip tool precondition failed"
-        assert hashlib.sha256(self.binary.read_bytes()).hexdigest() == args.linux_sha
+        if hasattr(args, 'linux'):
+            self.binary, self.tools = args.linux.resolve(), args.tools.resolve()
+            assert (self.tools / "xclip").is_file(), "private xclip tool precondition failed"
+            assert hashlib.sha256(self.binary.read_bytes()).hexdigest() == args.linux_sha
         self.private = Path(tempfile.mkdtemp(prefix="miopunch-m117-clipboard-"))
         (self.private / ".owner").write_text(str(self.output))
         self.hosts, self.desktops, self.sequence = [], [], 0
@@ -272,8 +272,9 @@ class Runner:
                         if isinstance(candidate, types.FunctionType) and candidate.__module__ == module.__name__:
                             self.loaded_code[module.__name__ + ":" + candidate.__qualname__] = hashlib.sha256(marshal.dumps(candidate.__code__)).hexdigest()
         (self.output / "loaded-python-code.json").write_text(json.dumps(self.loaded_code, indent=2))
-        self.record("runner", "pins", {"linux": str(self.binary), "sha256": args.linux_sha,
-                                      "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()})
+        if hasattr(args, 'linux'):
+            self.record("runner", "pins", {"linux": str(self.binary), "sha256": args.linux_sha,
+                                          "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()})
 
     def record(self, host, operation, result):
         with (self.output / "events.jsonl").open("a") as output:
@@ -298,43 +299,16 @@ class Runner:
         raise AssertionError(operation + " did not complete")
 
     def core(self):
-        desktop = Desktop(self, "source")
-        desktop.copy("M117 owned initial source marker")
-        source = Host(self, "source", desktop)
-        # The first tracer assertion is the real public operation with an
-        # available system clipboard. The old host rejects this operation.
-        state = source.call("clipboard_enable")
-        assert state["enabled"] and state["capability"]["read"] and state["capability"]["write"]
-        self.record("source", "actual_system_enable", {"passed": True})
-        target_desktop = Desktop(self, "target")
-        target_desktop.copy("M117 owned independent target marker")
-        assert target_desktop.read() != desktop.read(), "independent sessions unexpectedly share clipboard"
-        invitation = self.private / "target-invitation"
-        source.call("issue_precode", path=str(invitation), seconds=3600, max_uses=1)
-        target = Host(self, "target", target_desktop, "join", invitation)
-        assert target.call("request", path=str(invitation))["stage"] == "Complete"
-        target.call("clipboard_enable")
-        source.call("clipboard_start", address=target.address)
-        assert target.call("clipboard_status")["peer"] == source.node
-        value = "M117 owned automatic forward 剪贴板\nwithout per-change send"
-        desktop.copy(value)
-        self.until(lambda: target_desktop.read() == value, "actual automatic target system write")
-        self.until(lambda: source.call("clipboard_status")["acknowledged"] == 1, "actual write acknowledgment")
-        assert target.call("clipboard_status")["written"] == 1
-        self.record("target", "automatic_system_write", {"independent_system_read_matches": True})
-        reverse = "M117 owned reverse 值\n"
-        target_desktop.copy(reverse)
-        self.until(lambda: desktop.read() == reverse, "actual reverse system write")
-        self.until(lambda: target.call("clipboard_status")["acknowledged"] == 1, "reverse write acknowledgment")
-        time.sleep(1)
-        assert source.call("clipboard_status")["sent"] == 1
-        assert target.call("clipboard_status")["sent"] == 1
-        source.call("clipboard_stop")
-        self.until(lambda: target.call("clipboard_status")["peer"] is None, "peer observes pair stop")
-        desktop.copy("M117 owned post-stop value")
-        time.sleep(1)
-        assert target_desktop.read() == reverse
-        self.record("pair", "duplex_stop_no_echo", {"reverse_matches": True, "one_change_each": True, "stopped_no_write": True})
+        desktop = Desktop(self, "unsupported")
+        marker = "MioCube independent Linux system clipboard"
+        desktop.copy(marker)
+        host = Host(self, "unsupported", desktop)
+        host.call("clipboard_enable", ok=False)
+        status = host.call("clipboard_status")
+        assert not status["enabled"] and not status["capability"]["write"]
+        assert status["capability"]["formats"] == []
+        assert desktop.read() == marker
+        self.record("linux", "unsupported_delayed_relay_preserves_selection", {"supported": False})
 
     def member(self, admin, label, desktop):
         invitation = self.private / (label + "-invitation")
@@ -343,125 +317,8 @@ class Runner:
         assert member.call("request", path=str(invitation))["stage"] == "Complete"
         return member
 
-    def guards(self):
-        source_desktop = Desktop(self, "guard-source")
-        target_desktop = Desktop(self, "guard-target")
-        third_desktop = Desktop(self, "guard-third")
-        source_desktop.copy("M117 guard source initial")
-        target_desktop.copy("M117 guard target initial")
-        third_value = "M117 unrelated third system clipboard"
-        third_desktop.copy(third_value)
-        assert len({source_desktop.read(), target_desktop.read(), third_desktop.read()}) == 3
-        source = Host(self, "guard-source", source_desktop)
-        target = self.member(source, "guard-target", target_desktop)
-        third = self.member(source, "guard-third", third_desktop)
-        source.call("service_sync", address=target.address)
-        third.call("service_sync", address=source.address)
-        source.call("clipboard_enable")
-        # Effective member access and a real clipboard do not start a service.
-        source.call("clipboard_start", ok=False, address=target.address)
-        assert source.call("clipboard_status")["peer"] is None
-        assert target_desktop.read() == "M117 guard target initial"
-        target.call("clipboard_enable")
-        third.call("clipboard_enable")
-        source.call("clipboard_start", address=target.address)
-        value = "M117 positive before third-node exclusion"
-        source_desktop.copy(value)
-        self.until(lambda: target_desktop.read() == value, "guard positive real transport prerequisite")
-        self.until(lambda: source.call("clipboard_status")["acknowledged"] == 1, "guard initial written acknowledgment")
-        third.call("clipboard_start", ok=False, address=target.address)
-        assert target.call("clipboard_status")["peer"] == source.node
-        assert third.call("clipboard_status")["peer"] is None
-        assert third_desktop.read() == third_value
-        value = "M117 selected pair after third request"
-        source_desktop.copy(value)
-        self.until(lambda: target_desktop.read() == value, "selected pair continues")
-        assert third_desktop.read() == third_value
-        self.record("guard-third", "only_selected_pair", {"current_member": True, "third_has_real_clipboard": True,
-                    "third_pair_rejected": True, "third_system_clipboard_unchanged": True, "selected_pair_continues": True})
-        target.call("clipboard_disable")
-        self.until(lambda: source.call("clipboard_status")["peer"] is None, "disable stops source pair")
-        source_desktop.copy("M117 owned change after provider disable")
-        time.sleep(.8)
-        assert target_desktop.read() == value
-        assert not target.call("clipboard_status")["enabled"]
-        target.call("clipboard_enable")
-        assert target.call("clipboard_status")["peer"] is None
-        source.call("clipboard_start", address=target.address)
-        value = "M117 restored explicit pair before ACL change"
-        source_desktop.copy(value)
-        self.until(lambda: target_desktop.read() == value, "positive before current ACL change")
-        deny = dict(members=True, guests=True, allowed=[], denied=[source.node])
-        revision = target.call("service_rule", provider=target.node, service="clipboard", previous=None, rule=deny)["revision"]
-        self.until(lambda: target.call("clipboard_status")["peer"] is None, "current effective ACL stops target")
-        self.until(lambda: source.call("clipboard_status")["peer"] is None, "current ACL closes actual connection")
-        source_desktop.copy("M117 owned change after effective denial")
-        time.sleep(.8)
-        assert target_desktop.read() == value
-        source.call("clipboard_start", ok=False, address=target.address)
-        assert target_desktop.read() == value
-        # Keep an independent external selection owner alive across close/open,
-        # so a startup write could not be hidden by resetting the marker later.
-        target_desktop.copy(value)
-        target.close()
-        reopened = Host(self, "guard-target-reopen", target_desktop, "open", directory=target.directory)
-        assert reopened.node == target.node
-        assert target_desktop.read() == value
-        assert not reopened.call("clipboard_status")["enabled"]
-        rule = next(p for p in reopened.call("service_status")["policies"] if p["provider"] == target.node and p["service"] == "clipboard")
-        assert rule["revision"] == revision and rule["rule"] == deny
-        self.record("guard-target-reopen", "independent_owner_spans_reopen", {"marker_established_before_close": True,
-                    "same_system_marker_after_open": True, "reopened_written_zero": True})
-        reopened.call("clipboard_enable")
-        source.call("clipboard_start", ok=False, address=reopened.address)
-        assert target_desktop.read() == value
-        # The same peer identity has now had two real failed contacts. The
-        # public SDK case observes this existing second retry-after <=2s;
-        # respect it once before the independently allowed policy protocol.
-        time.sleep(2.05)
-        # An authorized administrator changes that same saved ACL remotely.
-        source.call("service_sync", address=reopened.address)
-        default = dict(members=True, guests=True, allowed=[], denied=[])
-        new_revision = source.call("service_rule", provider=target.node, service="clipboard", previous=revision, rule=default)["revision"]
-        source.call("service_sync", address=reopened.address)
-        rule = next(p for p in reopened.call("service_status")["policies"] if p["provider"] == target.node and p["service"] == "clipboard")
-        assert rule["revision"] == new_revision and rule["rule"] == default
-        source.call("clipboard_start", address=reopened.address)
-        restored = "M117 same automatic system operation after legitimate ACL restoration"
-        source_desktop.copy(restored)
-        self.until(lambda: target_desktop.read() == restored, "same operation after authorized ACL restoration")
-        assert third_desktop.read() == third_value
-        self.record("guards", "disable_current_acl_and_reopen", {"disabled_stops_actual_write": True,
-                    "current_acl_stops_actual_write": True, "reopen_preserves_acl": True,
-                    "enable_preserves_restriction": True, "local_and_remote_same_acl": True,
-                    "same_core_after_restoration": True, "third_unchanged": True})
-
-    def retention(self):
-        source_desktop, target_desktop = Desktop(self, "retain-source"), Desktop(self, "retain-target")
-        source_desktop.copy("M117 retain source initial")
-        target_desktop.copy("M117 retain target initial")
-        source = Host(self, "retain-source", source_desktop)
-        target = self.member(source, "retain-target", target_desktop)
-        source.call("clipboard_enable")
-        target.call("clipboard_enable")
-        source.call("clipboard_start", address=target.address)
-        value = "M117 received system value survives disable and enable"
-        source_desktop.copy(value)
-        self.until(lambda: target_desktop.read() == value, "actual value before disable/enable")
-        self.until(lambda: source.call("clipboard_status")["acknowledged"] == 1, "actual written receipt before disable/enable")
-        target.call("clipboard_disable")
-        assert target_desktop.read() == value
-        target.call("clipboard_enable")
-        assert target_desktop.read() == value, "enabling the service destroyed its current actual system clipboard selection"
-        self.record("retain-target", "disable_enable_preserves_system_clipboard", {"independent_system_value_retained": True})
-
     def scenario(self):
-        if self.case in {"core", "all"}:
-            self.core()
-        if self.case in {"guards", "all"}:
-            self.guards()
-        if self.case in {"retention", "all"}:
-            self.retention()
+        self.core()
 
     def run(self):
         started = time.monotonic()
@@ -525,13 +382,98 @@ class Runner:
         assert report["status"] == "pass", "clipboard acceptance cleanup or controller validation failed; raw receipt retained"
 
 
+def verify_files_after_revocation(runner, source, target):
+    directory = source.runtime + "/other-service"
+    path = target.runtime + "/clipboard-acl-independent.txt"
+    value = "MioCube owned file across clipboard revocation"
+    assert source.call("files_enable", directory=directory)["enabled"]
+    target.write_owned_file(path, value.encode("utf-8"))
+    task = target.call("file_send", address=source.address, path=path)["task"]
+
+    def receipt():
+        return next((item["receipt"] for item in source.call("files_status")["tasks"]
+                     if item["id"] == task and item["state"] == "complete"), None)
+
+    runner.until(receipt, "allowed Files transfer after Clipboard ACL change")
+    saved = directory + "/" + receipt()["saved_name"]
+    assert source.read_owned_file(saved) == value.encode("utf-8")
+
+
+def verify_delayed_windows(runner, source, target):
+    for host in [source, target]:
+        status = host.call("clipboard_enable")
+        assert status["enabled"] and status["capability"]["formats"] == ["text/plain"]
+        assert status["announced"] == status["body_bytes"] == 0
+        assert host.send("expect", label="initial", bytes=128)["matches"]
+    assert target.call("ping", address=source.address)["reply"] == "PONG"
+    assert source.call("clipboard_status")["announced"] == 0
+    marker = "MioCube owned Windows clipboard copy 中文 🙂"
+    for count, action in enumerate(("editor_paste_keyboard", "editor_paste_context", "history"), start=1):
+        before = source.call("clipboard_status")
+        source.send("editor_copy", text=marker)
+        runner.until(lambda: target.call("clipboard_status")["installed"] == count,
+                     "Windows delayed format installed")
+        assert target.send("format")["text"]
+        idle = source.call("clipboard_status")
+        assert idle["announced"] == count
+        assert idle["served"] == before["served"] and idle["body_bytes"] == before["body_bytes"]
+        if action == "history":
+            history = target.send("read_history", text=marker)
+            assert history["matches"] and history["independentProcess"] and history["exited"]
+            action = "editor_paste_keyboard"
+        assert target.send(action, text=marker)["matches"]
+        delivered = source.call("clipboard_status")
+        assert delivered["served"] == count
+        assert delivered["body_bytes"] == count * len(marker.encode())
+        assert target.call("clipboard_status")["announced"] == 0
+        runner.record("pair", "actual_windows_delayed_paste", {"take": count, "action": action,
+                      "announced_before_body": True, "independent_notepad_file_matches": True,
+                      "history_read_first": count == 3})
+
+    before = target.call("clipboard_status")
+    replacement = marker + " source replacement"
+    local = marker + " later local copy"
+    assert target.send("stage_local_copy", text=local)["locked"]
+    source.send("editor_copy", text=replacement)
+    runner.until(lambda: target.call("clipboard_status")["received"] > before["received"],
+                 "new notice accepted while the later local copy holds the clipboard")
+    assert target.send("commit_local_copy")["copied"]
+    runner.until(lambda: target.call("clipboard_status")["failed"] > before["failed"],
+                 "overlapping remote entry finishes without installation")
+    assert target.call("clipboard_status")["installed"] == before["installed"]
+    assert target.send("read_saved", text=local)["matches"]
+    assert source.call("clipboard_status")["served"] == 3
+    runner.record("pair", "later_windows_local_copy_preserved", {
+        "announcement_overlapped_owned_local_transaction": True, "no_old_body_served": True,
+    })
+
+    pending = marker + " pending"
+    installed = target.call("clipboard_status")["installed"]
+    source.send("editor_copy", text=pending)
+    runner.until(lambda: target.call("clipboard_status")["installed"] > installed, "undelivered offer installed")
+    source.call("service_rule", provider=source.node, service="clipboard", previous=None,
+                rule={"members": True, "guests": True, "allowed": [], "denied": [target.node]})
+    assert not target.send("read_saved", text=pending)["matches"]
+    assert source.call("clipboard_status")["served"] == 3
+    assert target.call("ping", address=source.address)["reply"] == "PONG"
+    verify_files_after_revocation(runner, source, target)
+    target.send("editor_copy", text=marker + " later local")
+    assert target.send("read_saved", text=marker + " later local")["matches"]
+    runner.record("pair", "windows_undelivered_access_revoked", {"denied": True, "ping_continues": True,
+                  "allowed_file_saved_and_read": True, "later_local_copy_preserved": True})
+
+    for host in [source, target]:
+        host.call("clipboard_disable")
+        assert host.send("editor_finish")["finished"]
+        host.send("copy", label="final-owned", bytes=128)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--linux", type=Path, required=True)
     parser.add_argument("--linux-sha", required=True)
     parser.add_argument("--tools", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--case", choices=["core", "guards", "retention", "all"], default="all")
     Runner(parser.parse_args()).run()
 
 

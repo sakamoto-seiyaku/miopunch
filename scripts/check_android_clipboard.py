@@ -3,7 +3,6 @@
 import argparse
 import json
 from pathlib import Path
-import time
 
 from check_android_host import AndroidActor
 from check_clipboard import Desktop, Host
@@ -72,78 +71,17 @@ class AndroidClipboardRunner(WebRunner):
         if self.args.tools:
             assert android.call("clipboard_begin", label="baseline", bytes=128)["matches"]
         response = android.call("request", request={"id": android.counter + 1, "op": "clipboard_enable"})
-        self.record("controller", "actual_foreground_clipboard_enable", response)
-        assert response["ok"], "actual foreground APK clipboard_enable rejected: " + str(response.get("error"))
-        state = response["result"]
-        assert state["enabled"] and state["capability"]["read"] and state["capability"]["write"]
-        self.record("controller", "actual_android_clipboard_entry", {
-            "foreground_system_adapter_enabled": True, "memory_fallback": False,
-        })
+        assert not response["ok"], "Android advertised unavailable delayed relay"
+        state = android.sdk("clipboard_status")
+        assert not state["enabled"] and state["capability"]["formats"] == []
+        assert android.sdk("ping", address=peer.address)["reply"] == "PONG"
         if self.args.tools:
-            def marker(label, size=256):
-                prefix = "M121 Android clipboard " + android.lease + " " + label + " Unicode中文🙂"
-                return "" if size == 0 else prefix + "x" * (size - len(prefix.encode()))
-
-            enabled = peer.call("clipboard_enable")
-            assert enabled["enabled"] and enabled["capability"]["read"] and enabled["capability"]["write"]
-            self.record("controller", "service_sync_entry_observation", {
-                "Linux": peer.call("service_status"),
-                "Android": android.sdk("service_status"),
-                "Android_window": android.call("snapshot"),
-            })
-            android.sdk("service_sync", address=peer.address)
-            peer.call("service_sync", address=started["result"]["address"])
-            peer.call("clipboard_start", address=started["result"]["address"])
-            assert desktop.read() == "M121 independently owned Linux baseline"
             assert android.call("clipboard_expect", label="baseline", bytes=128)["matches"]
-            desktop.copy(marker("from-linux"))
-            self.until(lambda: android.call("clipboard_expect", label="from-linux", bytes=256)["matches"], "independent Android system read", seconds=20)
-            self.until(lambda: peer.call("clipboard_status")["acknowledged"] == 1, "Android actual write acknowledgment", seconds=20)
-            assert android.sdk("clipboard_status")["written"] == 1
-            assert android.call("clipboard_copy", label="from-android", bytes=256)["matches"]
-            self.until(lambda: desktop.read() == marker("from-android"), "independent X11 reverse read", seconds=20)
-            self.until(lambda: android.sdk("clipboard_status")["acknowledged"] == 1, "X11 actual write acknowledgment", seconds=20)
-            time.sleep(1)
-            assert peer.call("clipboard_status")["sent"] == android.sdk("clipboard_status")["sent"] == 1
-            desktop.copy("")
-            self.until(lambda: android.call("clipboard_expect", label="empty", bytes=0)["matches"], "Android actual empty text", seconds=20)
-            assert android.call("clipboard_copy", label="large", bytes=65536)["matches"]
-            self.until(lambda: desktop.read() == marker("large", 65536), "actual64KiB Android-to-X11 clipboard", seconds=25)
-            self.record("controller", "actual_android_clipboard_duplex", {
-                "Unicode_both_directions": True, "independent_framework_and_X11_reads": True,
-                "acknowledgments_each": True, "no_echo": True, "empty_text": True,
-                "large_Android_to_Linux_bytes": 65536, "initial_baselines_not_overwritten": True,
-            })
-            peer.call("clipboard_stop")
-            self.until(lambda: android.sdk("clipboard_status")["peer"] is None, "Android observes pair stop", seconds=10)
-            desktop.copy(marker("after-stop"))
-            time.sleep(.8)
-            assert android.call("clipboard_expect", label="large", bytes=65536)["matches"]
-            android.sdk("clipboard_start", address=peer.address)
-            assert android.call("clipboard_copy", label="reverse-initiator", bytes=256)["matches"]
-            self.until(lambda: desktop.read() == marker("reverse-initiator"), "Android-initiated actual pair", seconds=20)
-            android.call("close_window")
-            self.until(lambda: not android.call("snapshot")["activity_exists"], "Activity actually destroyed", seconds=10)
-            self.until(lambda: not android.sdk("clipboard_status")["capability"]["read"], "Android background capability unavailable", seconds=10)
-            self.until(lambda: peer.call("clipboard_status")["peer"] is None, "Background stops actual clipboard pair", seconds=10)
-            desktop.copy(marker("background-denied"))
-            time.sleep(.8)
-            assert android.sdk("ping", address=peer.address)["reply"] == "PONG"
-            android.call("show_window")
-            self.until(lambda: android.call("snapshot")["window_focused"], "Actual foreground regained", seconds=15)
-            assert android.call("clipboard_expect", label="reverse-initiator", bytes=256)["matches"]
-            android.sdk("clipboard_disable")
-            peer.call("clipboard_disable")
-            assert not android.sdk("clipboard_status")["enabled"]
-            assert android.call("clipboard_copy", label="final-owned", bytes=256)["matches"]
             restored = android.call("clipboard_restore")
             assert restored["restored_if_matching_owned_revision"] and not restored["original_clipboard_exported"]
-            self.record("controller", "android_clipboard_lifecycle", {
-                "public_stop_prevents_write": True, "Android_can_initiate": True,
-                "actual_background_reports_unavailable": True, "background_ends_pair_without_stopping_node": True,
-                "no_background_write": True, "same_service_foreground_reopen": True,
-                "explicit_disable": True, "conditional_original_restoration_before_uninstall": restored,
-            })
+        self.record("controller", "android_delayed_relay_unavailable", {
+            "foreground_enable_rejected": True, "member_ping_continues": True,
+        })
         android.call("finish")
 
 
@@ -152,7 +90,7 @@ def main():
     for name in ["binary", "source-receipt", "apk-receipt", "output", "device-selection"]:
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--sha256", required=True)
-    parser.add_argument("--tools", type=Path, help="Existing private xclip directory for real duplex and lifecycle cases")
+    parser.add_argument("--tools", type=Path, help="Existing private xclip directory for independent clipboard observation")
     args = parser.parse_args()
     selected = json.loads(args.device_selection.read_text())
     args.adb, args.serial, args.case = Path(selected["adb"]), selected["serial"], "android-clipboard-entry"

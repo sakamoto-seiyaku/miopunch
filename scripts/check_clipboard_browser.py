@@ -161,7 +161,7 @@ class BrowserRunner(Runner):
         browser_desktop.copy("M117 owned browser initial")
         assert native_desktop.read() != browser_desktop.read()
         native = Host(self, "native", native_desktop)
-        native.call("clipboard_enable")
+        native.call("clipboard_enable", ok=False)
         invitation = self.private / "browser-invitation"
         native.call("issue_precode", path=str(invitation), seconds=3600, max_uses=1)
         try:
@@ -175,68 +175,12 @@ class BrowserRunner(Runner):
             assert not next(item for item in browser.call("service_status")["services"] if item["service"] == "clipboard")["capable"]
             browser.call("enable_clipboard", ok=False)
             browser.call("grant_clipboard")
-            available = browser.call("enable_clipboard")
-            assert available["enabled"] and available["capability"]["read"] and available["capability"]["write"]
-            wasm_address = dict(id=original["id"], addrs=[{"Relay": "https://aps1-1.relay.n0.iroh.link./"}])
-            native.call("clipboard_start", address=wasm_address)
-            first = "M117 actual Native→WASM system write\n真实剪贴板"
-            native_desktop.copy(first)
-            self.until(lambda: browser_desktop.read() == first, "Native to actual browser system clipboard", 30)
-            self.until(lambda: native.call("clipboard_status")["acknowledged"] == 1, "browser actual-write acknowledgment")
-            reverse = "M117 actual WASM→Native automatically采集"
-            browser_desktop.copy(reverse)
-            self.until(lambda: native_desktop.read() == reverse, "browser automatic capture to native system", 30)
-            self.until(lambda: browser.call("clipboard_status")["acknowledged"] == 1, "native actual-write acknowledgment")
-            time.sleep(.8)
-            assert native.call("clipboard_status")["sent"] == 1
-            assert browser.call("clipboard_status")["sent"] == 1
-            self.record("pair", "real_wasm_system_duplex", {"independent_system_reads": True, "one_change_each": True,
-                        "native_initiator": True, "actual_context_permissions": True})
-            browser.call("revoke_clipboard")
-            self.until(lambda: browser.call("clipboard_status")["peer"] is None, "actual permission loss stops browser")
-            self.until(lambda: native.call("clipboard_status")["peer"] is None, "permission loss closes pair")
-            unavailable = browser.call("clipboard_status")
-            assert not unavailable["capability"]["read"] and unavailable["capability"]["reason"]
-            assert not next(item for item in browser.call("service_status")["services"] if item["service"] == "clipboard")["capable"]
-            native_desktop.copy("M117 owned after actual browser permission loss")
-            time.sleep(.8)
-            assert browser_desktop.read() == reverse
-            browser.call("grant_clipboard")
-            assert browser.call("clipboard_status")["peer"] is None
-            browser.call("start_clipboard", native.node)
-            resumed = "M117 real browser initiator after permission restored"
-            native_desktop.copy(resumed)
-            self.until(lambda: browser_desktop.read() == resumed, "same system operation after permission restore", 30)
-            browser_desktop.input_focus()
-            self.until(lambda: browser.call("document_context")["focused"] is False, "actual document focus-loss prerequisite")
-            self.until(lambda: browser.call("clipboard_status")["peer"] is None, "unfocused document stops automatic clipboard")
-            native_desktop.copy("M117 owned after browser context loss")
-            time.sleep(.8)
-            assert browser_desktop.read() == resumed
-            assert not browser.call("clipboard_status")["capability"]["read"]
-            assert not next(item for item in browser.call("service_status")["services"] if item["service"] == "clipboard")["capable"]
-            browser_desktop.input_focus(restore=True)
-            self.until(lambda: browser.call("document_context")["focused"] is True, "actual document focus-restoration prerequisite")
-            browser.call("start_clipboard", native.node)
-            browser.call("disable_clipboard")
-            self.until(lambda: native.call("clipboard_status")["peer"] is None, "browser disable stops native")
-            native_desktop.copy("M117 owned after browser disable")
-            time.sleep(.8)
-            assert browser_desktop.read() == resumed
-            self.record("browser", "permission_focus_disable", {"actual_permission_loss_stops_effects": True,
-                        "actual_focus_loss_stops_effects": True, "disabled_stops_effects": True,
-                        "explicit_repair_resumes_same_core": True, "browser_initiator": True})
-            browser.call("enable_clipboard")
-            browser.call("start_clipboard", native.node)
-            positive = "M117 actual positive before WASM effective ACL change"
-            native_desktop.copy(positive)
-            self.until(lambda: browser_desktop.read() == positive, "browser ACL prerequisite", 30)
+            browser.call("enable_clipboard", ok=False)
+            available = browser.call("clipboard_status")
+            assert not available["enabled"] and available["capability"]["formats"] == []
+            assert browser_desktop.read() == "M117 owned browser initial"
             deny = dict(members=True, guests=True, allowed=[], denied=[native.node])
             revision = browser.call("set_service_rule", original["id"], "clipboard", None, json.dumps(deny))
-            self.until(lambda: native.call("clipboard_status")["peer"] is None, "browser ACL terminates actual pair")
-            native_desktop.copy("M117 owned after WASM effective ACL change")
-            time.sleep(.8)
-            assert browser_desktop.read() == positive
             browser.call("reload")
             reopened = browser.call("start", "start", "{}", None)
             assert reopened["id"] == original["id"]
@@ -244,8 +188,8 @@ class BrowserRunner(Runner):
             policy = next(p for p in browser.call("service_status")["policies"]
                           if p["provider"] == original["id"] and p["service"] == "clipboard")
             assert policy["revision"] == revision and policy["rule"] == deny
-            self.record("browser", "effective_acl_and_reopen", {"actual_write_stopped": True,
-                        "identity_and_acl_saved_in_indexeddb": True, "no_automatic_pair_on_reopen": True})
+            self.record("browser", "effective_acl_and_reopen", {"relay_unsupported_with_browser_permission": True,
+                        "identity_and_acl_saved_in_indexeddb": True, "disabled_on_reopen": True})
         finally:
             if hasattr(self, "browser"):
                 self.browser.close()

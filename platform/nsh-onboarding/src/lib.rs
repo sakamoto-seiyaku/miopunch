@@ -1,5 +1,6 @@
 #[cfg(windows)]
 mod desktop_input;
+mod clipboard;
 #[cfg(any(windows, test))]
 mod file_picker;
 mod node;
@@ -85,6 +86,7 @@ enum Tab {
     Share,
     #[cfg(windows)]
     DesktopInput,
+    Clipboard,
 }
 
 impl Ui {
@@ -255,6 +257,7 @@ impl Ui {
         let tabs = tabs.child(control("分享文件", move || self.tab.set(Tab::Share)));
         #[cfg(windows)]
         let tabs = tabs.child(control("键鼠共享", move || self.tab.set(Tab::DesktopInput)));
+        let tabs = tabs.child(control("剪贴板", move || self.tab.set(Tab::Clipboard)));
         let mut pane = view().gap_3().child(tabs);
         #[cfg(windows)]
         if self.tab.get() == Tab::DesktopInput {
@@ -263,6 +266,13 @@ impl Ui {
         #[cfg(windows)]
         if self.tab.get() == Tab::Share {
             return pane.child(shares::panel(self, state.files)).into_element();
+        }
+        if self.tab.get() == Tab::Clipboard {
+            let panel = state.clipboard.map_or_else(
+                || text("剪贴板状态暂不可用。").into_element(),
+                |panel| panel.view(self),
+            );
+            return pane.child(panel).into_element();
         }
         if self.tab.get() == Tab::Add && state.administrator {
             pane = pane.child(control("显示邀请二维码", move || {

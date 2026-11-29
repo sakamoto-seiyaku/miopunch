@@ -10,8 +10,6 @@ import android.widget.TextView;
 
 /** Minimal lifecycle surface for the real APK; not the product's shared UI. */
 public final class VerificationActivity extends Activity {
-    private static final java.util.concurrent.atomic.AtomicLong nextWindow = new java.util.concurrent.atomic.AtomicLong();
-    private final long clipboardWindow = nextWindow.incrementAndGet();
     public static volatile VerificationActivity current;
     public static final java.util.concurrent.atomic.AtomicInteger created = new java.util.concurrent.atomic.AtomicInteger();
     public static final java.util.concurrent.atomic.AtomicInteger destroyed = new java.util.concurrent.atomic.AtomicInteger();
@@ -36,16 +34,7 @@ public final class VerificationActivity extends Activity {
         quit.setText("Quit"); quit.setOnClickListener(view -> { startService(new Intent(this, HostService.class).setAction(HostService.QUIT)); finish(); }); content.addView(quit);
         setContentView(content);
     }
-    @Override public void onWindowFocusChanged(boolean focused) {
-        super.onWindowFocusChanged(focused);
-        NativeHost.clipboardFocus(clipboardWindow, focused && current == this && !isFinishing());
-    }
-    @Override public void onPause() {
-        NativeHost.clipboardFocus(clipboardWindow, false);
-        super.onPause();
-    }
     @Override public void onDestroy() {
-        NativeHost.clipboardFocus(clipboardWindow, false);
         if (current == this) current = null;
         destroyed.incrementAndGet();
         super.onDestroy();

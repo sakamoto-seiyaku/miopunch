@@ -12,7 +12,6 @@ struct RelayCheckAttempt {
 
 #[derive(Default)]
 struct GateState {
-    clipboard: Option<Arc<crate::clipboard::ClipboardState>>,
     rtc_capability: Option<crate::rtc_capability::RtcCapability>,
     saved: Option<Arc<SavedNode>>,
     proofs: Vec<BootstrapProof>,
@@ -272,19 +271,6 @@ impl BrowserGate {
             previous.invitation().ok().map(|value| value.anchor)
                 != saved.invitation().ok().map(|value| value.anchor)
         });
-        if let Some(clipboard) = &gate.clipboard {
-            if network_changed {
-                clipboard.stop(true);
-            } else if let Some(peer) = clipboard.status().peer {
-                if !saved
-                    .service_access()
-                    .ok()
-                    .is_some_and(|access| crate::clipboard::permitted(&access, peer))
-                {
-                    clipboard.stop(false);
-                }
-            }
-        }
         let changed = gate.installed_raw.as_deref() != Some(&encoded);
         if changed {
             gate.qualification_revision
@@ -1771,10 +1757,6 @@ impl BrowserGate {
         let mut state = self.0.lock().unwrap();
         state.pairing_peer = None;
         state.pairing_receiver = false;
-    }
-
-    pub(super) fn attach_clipboard(&self, clipboard: Arc<crate::clipboard::ClipboardState>) {
-        self.0.lock().unwrap().clipboard = Some(clipboard);
     }
 
     #[cfg(feature = "rtc-probe")]
