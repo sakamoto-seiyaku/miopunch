@@ -351,6 +351,14 @@ pub enum Command {
         address: iroh::EndpointAddr,
         path: String,
     },
+    FileShareSend {
+        peer: iroh::EndpointId,
+        paths: Vec<std::path::PathBuf>,
+    },
+    FileSharesStatus,
+    FileShareCancel {
+        group: u64,
+    },
     FileCancel {
         task: String,
     },
@@ -1012,6 +1020,14 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
         Command::FileReject { task } => Ok(json!({"rejected":client.reject_file(&task)?})),
         Command::FileSend { address, path } => {
             Ok(json!({"task":client.send_file(address,path).await?}))
+        }
+        Command::FileShareSend { peer, paths } => {
+            let selection = crate::native_client::OwnedFileSelection::open(paths).await?;
+            Ok(json!({"group":client.submit_share(peer, selection).await?}))
+        }
+        Command::FileSharesStatus => Ok(json!({"groups":client.file_shares()})),
+        Command::FileShareCancel { group } => {
+            Ok(json!({"cancel_requested":client.cancel_file_share(group)?}))
         }
         Command::FileCancel { task } => Ok(json!({"cancel_requested":client.cancel_file(&task)?})),
         Command::FileDisconnect { task } => {

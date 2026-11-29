@@ -1,17 +1,20 @@
-use std::path::PathBuf;
+use std::{collections::HashSet, path::PathBuf};
 
 use miopunch_native_probe::{
     file_transfer::{FileState, FileTaskStatus},
-    native_client::{ClientError, FileSelection, NativeClient},
+    native_client::{
+        ClientError, FileSelection, FileShareItemOutcome, FileShareStatus, NativeClient,
+        OwnedFileSelection,
+    },
 };
-use nsh_core::{element, prelude::*};
+use nsh_core::{element, file_dialog::OpenDialog, prelude::*};
 
 use crate::{Ui, control, file_picker, short_id};
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct SelectionRef {
     id: u64,
-    name: String,
+    names: Vec<String>,
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -19,13 +22,15 @@ pub(crate) struct Snapshot {
     selection: Option<SelectionRef>,
     targets: Vec<String>,
     receiving: bool,
+    shares: Vec<FileShareStatus>,
     tasks: Vec<FileTaskStatus>,
 }
 
 pub(crate) enum Action {
-    Select(PathBuf),
+    Select(Vec<PathBuf>),
     Clear(u64),
     Submit { selection: u64, peer: String },
+    CancelShare(u64),
     Receive(bool),
     Cancel(String),
     Decide { task: String, approve: bool },
@@ -33,7 +38,7 @@ pub(crate) enum Action {
 
 #[derive(Default)]
 pub(crate) struct Controller {
-    selection: Option<(SelectionRef, FileSelection)>,
+    selection: Option<(SelectionRef, OwnedFileSelection)>,
     next_selection: u64,
 }
 
@@ -44,15 +49,16 @@ impl Controller {
         action: Action,
     ) -> Result<(), ClientError> {
         match action {
-            Action::Select(path) => {
-                let file = FileSelection::open(path).await?;
+            Action::Select(paths) => {
+                self.selection = None;
+                let files = OwnedFileSelection::open(paths).await?;
                 self.next_selection += 1;
                 self.selection = Some((
                     SelectionRef {
                         id: self.next_selection,
-                        name: file.name().to_owned(),
+                        names: files.names().map(str::to_owned).collect(),
                     },
-                    file,
+                    files,
                 ));
             }
             Action::Clear(id) => {
@@ -66,6 +72,9 @@ impl Controller {
             }
             Action::Submit { selection, peer } => {
                 self.submit_share(client, selection, &peer).await?;
+            }
+            Action::CancelShare(group) => {
+                client.cancel_file_share(group)?;
             }
             Action::Receive(true) => client.enable_downloads_files().await?,
             Action::Receive(false) => client.disable_files().await?,
@@ -88,10 +97,10 @@ impl Controller {
         client: &NativeClient,
         id: u64,
         peer: &str,
-    ) -> Result<String, ClientError> {
+    ) -> Result<u64, ClientError> {
         let peer = peer.parse()?;
         // Re-check the device is an eligible member and the selection still
-        // refers to the same opened object before taking ownership of it.
+        // refers to the same opened objects before taking ownership of them.
         if !client.file_targets().await?.contains(&peer) {
             return Err("该设备当前不可接收文件。".into());
         }
@@ -102,8 +111,8 @@ impl Controller {
         {
             return Err("请重新选择文件。".into());
         }
-        let (_, file) = self.selection.take().expect("current share selection");
-        client.send_selected_file(peer, file).await
+        let (_, files) = self.selection.take().expect("current share selection");
+        client.submit_share(peer, files).await
     }
 
     pub(crate) async fn snapshot(&self, client: &NativeClient) -> Snapshot {
@@ -115,6 +124,7 @@ impl Controller {
             .map(|peer| peer.to_string())
             .collect();
         targets.sort_unstable();
+        let tasks = client.file_tasks();
         Snapshot {
             selection: self
                 .selection
@@ -122,7 +132,8 @@ impl Controller {
                 .map(|(selection, _)| selection.clone()),
             targets,
             receiving: client.files_enabled(),
-            tasks: client.file_tasks(),
+            shares: client.file_shares(),
+            tasks,
         }
     }
 }
@@ -149,27 +160,34 @@ pub(crate) fn panel(ui: Ui, snapshot: Snapshot) -> AnyElement {
                 .rounded(px(8.0))
                 .bg(move || nsh_base::theme().muted)
                 .on_file_drop(move |event: &element::FileDropEvent| {
-                    let [uri] = event.uris.as_slice() else {
-                        ui.message.set("请拖入一个文件。".into());
+                    if event.uris.is_empty() {
                         return;
-                    };
-                    match FileSelection::path_from_drop(uri) {
-                        Some(path) => send(Action::Select(path)),
+                    }
+                    match event
+                        .uris
+                        .iter()
+                        .map(|uri| FileSelection::path_from_drop(uri))
+                        .collect()
+                    {
+                        Some(paths) => send(Action::Select(paths)),
                         None => ui.message.set("无法读取拖入的文件。".into()),
                     }
                 })
-                .child(text("将一个文件拖到这里"))
+                .child(text("将文件拖到这里"))
                 .child(file_picker::button(
+                    "选择文件…",
+                    OpenDialog::files().multiple(true),
                     ui.owner,
-                    move |path| send(Action::Select(path)),
-                    move || ui.message.set("无法打开文件选择窗口。".into()),
+                    move |paths| send(Action::Select(paths)),
+                    move |_| ui.message.set("无法打开文件选择窗口。".into()),
                 )),
         );
     if let Some(selection) = snapshot.selection {
         let id = selection.id;
-        section = section
-            .child(text(selection.name))
-            .child(control("取消选择", move || send(Action::Clear(id))));
+        for name in selection.names {
+            section = section.child(text(name));
+        }
+        section = section.child(control("取消选择", move || send(Action::Clear(id))));
         if snapshot.targets.is_empty() {
             section = section.child(text("没有可接收文件的设备。"));
         }
@@ -185,18 +203,20 @@ pub(crate) fn panel(ui: Ui, snapshot: Snapshot) -> AnyElement {
             ));
         }
     }
-    for task in snapshot.tasks.into_iter().rev() {
-        let state = match task.state {
-            FileState::AwaitingApproval => "等待批准",
-            FileState::Preparing => "准备中",
-            FileState::Transferring => "传输中",
-            FileState::Interrupted => "正在续传",
-            FileState::Saving => "正在保存",
-            FileState::Cancelling => "正在取消",
-            FileState::Complete => "已保存",
-            FileState::Failed => "失败",
-            FileState::Cancelled => "已取消",
-        };
+    let mut shared_tasks = HashSet::new();
+    for group in snapshot.shares.iter().rev() {
+        shared_tasks.extend(group.items.iter().filter_map(|item| match &item.outcome {
+            FileShareItemOutcome::Task { status } => Some(status.id.as_str()),
+            _ => None,
+        }));
+        section = section.child(share_group(group, send));
+    }
+    let standalone_tasks = snapshot
+        .tasks
+        .into_iter()
+        .filter(|task| task.direction != "send" || !shared_tasks.contains(task.id.as_str()));
+    for task in standalone_tasks.rev() {
+        let state = task_state(task.state);
         let peer = short_id(&task.peer);
         let direction = if task.direction == "send" {
             format!("发给设备 {peer}")
@@ -245,4 +265,77 @@ pub(crate) fn panel(ui: Ui, snapshot: Snapshot) -> AnyElement {
         section = section.child(row);
     }
     section.into_element()
+}
+
+fn share_group(group: &FileShareStatus, send: impl Fn(Action) + Copy + 'static) -> AnyElement {
+    let id = group.id;
+    let peer = short_id(&group.peer);
+    let (mut saved, mut can_cancel) = (0, false);
+    let mut items = view().gap_2();
+    for item in &group.items {
+        let mut name = item.name.clone();
+        let (state, error) = match &item.outcome {
+            FileShareItemOutcome::Queued => {
+                can_cancel = true;
+                ("等待发送".into(), None)
+            }
+            FileShareItemOutcome::NotStarted { .. } => ("已取消 · 未开始".into(), None),
+            FileShareItemOutcome::FailedToStart { reason } => {
+                ("发送失败 · 未开始".into(), Some(*reason))
+            }
+            FileShareItemOutcome::Task { status } => {
+                if let Some(receipt) = &status.receipt {
+                    saved += 1;
+                    if receipt.saved_name != name {
+                        name = format!("{name} → {}", receipt.saved_name);
+                    }
+                }
+                can_cancel |= !status.state.terminal() && status.state != FileState::Cancelling;
+                (
+                    format!(
+                        "{} · {} / {} 字节",
+                        task_state(status.state),
+                        status.bytes,
+                        status.size
+                    ),
+                    status.error,
+                )
+            }
+        };
+        let mut row = view().gap_1().child(text(name)).child(text(state));
+        if let Some(error) = error {
+            row = row.child(text(error.to_string()));
+        }
+        items = items.child(row);
+    }
+    let mut section = view()
+        .p_3()
+        .gap_2()
+        .rounded(px(8.0))
+        .bg(move || nsh_base::theme().muted)
+        .child(text(format!(
+            "发给设备 {peer} · 已保存 {saved} / {} 个文件",
+            group.items.len()
+        )))
+        .child(items);
+    if can_cancel {
+        section = section.child(control("取消这次发送", move || {
+            send(Action::CancelShare(id))
+        }));
+    }
+    section.into_element()
+}
+
+fn task_state(state: FileState) -> &'static str {
+    match state {
+        FileState::AwaitingApproval => "等待批准",
+        FileState::Preparing => "准备中",
+        FileState::Transferring => "传输中",
+        FileState::Interrupted => "正在续传",
+        FileState::Saving => "正在保存",
+        FileState::Cancelling => "正在取消",
+        FileState::Complete => "已保存",
+        FileState::Failed => "失败",
+        FileState::Cancelled => "已取消",
+    }
 }

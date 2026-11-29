@@ -26,6 +26,9 @@ use crate::{
     resources::ResourceEndpoint,
 };
 
+mod share;
+pub use share::{FileShareItem, FileShareItemOutcome, FileShareStatus, OwnedFileSelection};
+
 pub struct FileSelection {
     pub(crate) name: String,
     pub(crate) size: u64,
@@ -344,6 +347,7 @@ pub(crate) struct NativeFiles {
     directory: Mutex<Option<ReceiveDirectory>>,
     partials: tokio::sync::Mutex<BTreeMap<String, Partial>>,
     pub tasks: FileTasks,
+    shares: share::FileShares,
     jobs: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     generation: AtomicU64,
     dials: PeerDials,
@@ -384,6 +388,7 @@ impl NativeFiles {
             directory: Mutex::new(None),
             partials: Default::default(),
             tasks: Default::default(),
+            shares: Default::default(),
             jobs: Default::default(),
             generation: Default::default(),
             dials: Default::default(),
@@ -581,29 +586,72 @@ impl NativeFiles {
         size: u64,
         source: impl FileSource + Send + 'static,
     ) -> Result<String, FileError> {
-        if !self.permits(&address.id.to_string(), false) {
-            return Err(FileError::Rejected);
-        }
-        let id = hex::encode(rand::random::<[u8; 16]>());
-        let cancel = self.tasks.begin(FileTaskStatus::new(
-            id.clone(),
-            "send",
-            address.id.to_string(),
-            name.clone(),
-            size,
-        ))?;
+        let task = Self::send_task(&address.id.to_string(), name, size);
+        let id = task.id.clone();
+        let cancel = self.begin_send(&task)?;
         let service = self.clone();
-        let task_id = id.clone();
         let job = tokio::spawn(async move {
-            let work = service.send_inner(resources, address, source, task_id.clone(), name, size);
-            let result = tokio::select! { biased;
-                _ = cancel.cancelled() => Err(service.tasks.stop_reason(&task_id)),
-                result = work => result,
-            };
-            service.tasks.finish(&task_id, &result);
+            let result = service
+                .send_registered(resources, address, &task, source, cancel)
+                .await;
+            service.tasks.finish(&task.id, &result);
         });
         self.track_job(job);
         Ok(id)
+    }
+
+    fn send_task(peer: &str, name: String, size: u64) -> FileTaskStatus {
+        FileTaskStatus::new(
+            hex::encode(rand::random::<[u8; 16]>()),
+            "send",
+            peer.into(),
+            name,
+            size,
+        )
+    }
+
+    fn check_send(&self, peer: &str) -> Result<(), FileError> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(FileError::ServiceDisabled);
+        }
+        if !self.permits(peer, false) {
+            return Err(FileError::Rejected);
+        }
+        Ok(())
+    }
+
+    fn begin_send(
+        &self,
+        task: &FileTaskStatus,
+    ) -> Result<tokio_util::sync::CancellationToken, FileError> {
+        self.check_send(&task.peer)?;
+        let cancel = self.tasks.begin(task.clone())?;
+        if self.stopped.load(Ordering::Acquire) {
+            self.tasks.stop(&task.id, FileError::ServiceDisabled)?;
+        }
+        Ok(cancel)
+    }
+
+    async fn send_registered(
+        self: &Arc<Self>,
+        resources: Arc<ResourceEndpoint>,
+        address: EndpointAddr,
+        task: &FileTaskStatus,
+        source: impl FileSource,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<FileReceipt, FileError> {
+        let work = self.send_inner(
+            resources,
+            address,
+            source,
+            task.id.clone(),
+            task.name.clone(),
+            task.size,
+        );
+        tokio::select! { biased;
+            _ = cancel.cancelled() => Err(self.tasks.stop_reason(&task.id)),
+            result = work => result,
+        }
     }
 
     async fn send_inner(

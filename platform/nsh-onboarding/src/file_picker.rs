@@ -3,20 +3,21 @@ use std::path::PathBuf;
 use nsh_core::{element, file_dialog::OpenDialog, prelude::*};
 
 pub(super) fn button(
+    label: &'static str,
+    dialog: OpenDialog,
     app_owner: Owner,
-    selected: impl Fn(PathBuf) + Copy + 'static,
-    failed: impl Fn() + Copy + 'static,
+    selected: impl Fn(Vec<PathBuf>) + Copy + 'static,
+    failed: impl Fn(String) + Copy + 'static,
 ) -> AnyElement {
-    crate::control("选择文件…", move || {
+    crate::control(label, move || {
         // A snapshot update can replace the button while its dialog is open.
         app_owner.run(|| {
+            let dialog = dialog.clone();
             spawn(async move {
-                match element::pick_paths(OpenDialog::files()).await {
-                    Ok(Some(paths)) if paths.len() == 1 => {
-                        selected(paths.into_iter().next().expect("selected file"));
-                    }
+                match element::pick_paths(dialog).await {
+                    Ok(Some(paths)) if !paths.is_empty() => selected(paths),
                     Ok(_) => (),
-                    Err(_) => failed(),
+                    Err(error) => failed(error.to_string()),
                 }
             });
         });
@@ -38,27 +39,32 @@ mod tests {
     fn ShareScreen() -> impl IntoElement {
         let app_owner = Owner::current();
         let snapshot = signal(0);
-        let picked = signal(None::<PathBuf>);
+        let picked = signal(Vec::<PathBuf>::new());
         element::set_interval(REFRESH_PERIOD, move || snapshot.update(|value| *value += 1));
         view()
             .child(dynamic(move || {
                 view()
                     .child(text(format!("refresh {}", snapshot.get())))
                     .child(button(
+                        "选择文件…",
+                        OpenDialog::files().multiple(true),
                         app_owner,
-                        move |path| picked.set(Some(path)),
-                        || panic!("file dialog failed"),
+                        move |paths| picked.set(paths),
+                        |error| panic!("file dialog failed: {error}"),
                     ))
             }))
             .child(text(move || {
                 picked
                     .get()
-                    .map_or_else(String::new, |path| path.display().to_string())
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
             }))
     }
 
     #[test]
-    fn selected_path_reaches_share_screen_after_refreshes() {
+    fn selected_paths_reach_share_screen_after_refreshes() {
         let clock = Clock::manual(SystemTime::UNIX_EPOCH);
         let _clock = clock.enter();
         let mut core = Core::new(ApproxTextEngine, Size::new(Points(420.0), Points(680.0)));
@@ -88,13 +94,15 @@ mod tests {
                     id: ROOT_ID,
                     command: Command::FileRequest { id, request },
                 } if *request
-                    == nsh_core::file_dialog::FileRequest::OpenDialog(OpenDialog::files()) =>
+                    == nsh_core::file_dialog::FileRequest::OpenDialog(
+                        OpenDialog::files().multiple(true),
+                    ) =>
                 {
                     Some(id)
                 }
                 _ => None,
             })
-            .expect("single-file dialog request");
+            .expect("multi-file dialog request");
         for expected in ["refresh 1", "refresh 2"] {
             clock.advance_to(clock.now() + REFRESH_PERIOD);
             core.run_component_tasks();
@@ -108,14 +116,25 @@ mod tests {
                     })
             );
         }
-        let path = std::env::temp_dir().join("报价单.pdf");
+        let base = std::env::temp_dir();
+        let paths = vec![
+            base.join("empty.txt"),
+            base.join("报价单 1.pdf"),
+            base.join("first").join("同名.txt"),
+            base.join("second").join("同名.txt"),
+            base.join("last.txt"),
+        ];
         assert!(core.component_event(
             ROOT_ID,
             EventKind::FileRequest,
-            &EventPayload::file_answer(request, vec![path.clone()])
+            &EventPayload::file_answer(request, paths.clone())
         ));
         core.run_component_tasks();
-        let selected = path.to_string_lossy();
+        let selected = paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             core.commit()
                 .is_some_and(|batch| batch.items.iter().any(|item| {

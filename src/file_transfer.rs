@@ -917,11 +917,19 @@ impl FileTasks {
     }
 
     pub fn finish(&self, id: &str, result: &Result<FileReceipt, FileError>) {
+        self.finish_with(id, result, |_| ());
+    }
+
+    pub(crate) fn finish_with<T>(
+        &self,
+        id: &str,
+        result: &Result<FileReceipt, FileError>,
+        collect: impl FnOnce(&FileTaskStatus) -> T,
+    ) -> Option<T> {
         let mut entries = self.0.lock().unwrap();
-        let Some(entry) = entries.iter_mut().find(|entry| entry.status.id == id) else {
-            return;
-        };
+        let entry = entries.iter_mut().find(|entry| entry.status.id == id)?;
         Self::finish_entry(entry, result);
+        Some(collect(&entry.status))
     }
 
     fn finish_entry(entry: &mut Entry, result: &Result<FileReceipt, FileError>) {

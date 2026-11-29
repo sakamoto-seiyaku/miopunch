@@ -40,7 +40,9 @@ use crate::{
     resources::{ContactClass, ResourceEndpoint},
 };
 
-pub use crate::native_file_transfer::FileSelection;
+pub use crate::native_file_transfer::{
+    FileSelection, FileShareItem, FileShareItemOutcome, FileShareStatus, OwnedFileSelection,
+};
 
 pub type ClientError = Box<dyn Error + Send + Sync>;
 pub(crate) use crate::member_service::MEMBER_MESSAGE;
@@ -982,21 +984,49 @@ impl NativeClient {
         size: u64,
         source: impl FileSource + Send + 'static,
     ) -> Result<String, ClientError> {
+        let runtime = self.ready_file_sender().await?;
+        Ok(runtime
+            .files
+            .start_file(runtime.resources.clone(), address, name, size, source)?)
+    }
+
+    /// Give one immutable device target to all the files in this selection.
+    pub async fn submit_share(
+        &self,
+        peer: iroh::EndpointId,
+        selection: OwnedFileSelection,
+    ) -> Result<u64, ClientError> {
+        let runtime = self.ready_file_sender().await?;
+        let id = allocate_service_handle(&runtime.service_handles)?;
+        runtime.files.submit_share(
+            runtime.resources.clone(),
+            EndpointAddr::new(peer),
+            id,
+            selection,
+        )?;
+        Ok(id)
+    }
+
+    async fn ready_file_sender(&self) -> Result<Arc<NativeClientRuntime>, ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
-        let node = client_runtime.node.lock().await;
-        let access = client_runtime.services.lock().await.access(&node).await?;
-        if node.admission_stage() != AdmissionStage::Complete && access.guest_pairs().is_empty() {
-            return Err("membership required".into());
+        {
+            let node = client_runtime.node.lock().await;
+            let access = client_runtime.services.lock().await.access(&node).await?;
+            if node.admission_stage() != AdmissionStage::Complete && access.guest_pairs().is_empty() {
+                return Err("membership required".into());
+            }
+            client_runtime.files.update_access(access);
         }
-        client_runtime.files.update_access(access);
-        Ok(client_runtime.files.start_file(
-            client_runtime.resources.clone(),
-            address,
-            name,
-            size,
-            source,
-        )?)
+        Ok(client_runtime)
+    }
+
+    pub fn file_shares(&self) -> Vec<FileShareStatus> {
+        self.runtime().files.share_status()
+    }
+
+    pub fn cancel_file_share(&self, id: u64) -> Result<bool, ClientError> {
+        Ok(self.runtime().files.cancel_share(id)?)
     }
 
     pub fn file_tasks(&self) -> Vec<FileTaskStatus> {

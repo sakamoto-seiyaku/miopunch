@@ -146,12 +146,13 @@ class FileRunner(Runner):
         matches = [task for task in tasks if task["id"] == identifier]
         return matches[0] if matches else None
 
-    def wait_task(self, host, identifier, terminal=True, progress=False):
+    def wait_task(self, host, identifier, terminal=True, progress=False, state=None):
         deadline = time.monotonic() + 240
         while time.monotonic() < deadline:
             task = self.task(host, identifier)
             if task and ((terminal and task["state"] in TERMINAL)
-                         or (progress and task["bytes"] > 0 and task["state"] == "transferring")):
+                         or (progress and task["bytes"] > 0 and task["state"] == "transferring")
+                         or (state and task["state"] == state)):
                 return task
             time.sleep(0.02 if progress else 0.1)
         raise AssertionError("public file task did not reach the requested state")
@@ -192,8 +193,189 @@ class FileRunner(Runner):
             self.remove(destination, receiver.remote)
         return identifier
 
+    def wait_share(self, host, identifier, predicate):
+        deadline = time.monotonic() + 240
+        while time.monotonic() < deadline:
+            groups = host.call("file_shares_status")["groups"]
+            group = next(group for group in groups if group["id"] == identifier)
+            if predicate(group["items"]):
+                return group["items"]
+            time.sleep(0.03)
+        raise AssertionError(f"selected files did not reach the requested state: {group!r}")
+
+    @staticmethod
+    def share_finished(items):
+        return all(item["outcome"]["kind"] in {"not_started", "failed_to_start"}
+                   or (item["outcome"]["kind"] == "task"
+                       and item["outcome"]["status"]["state"] in TERMINAL)
+                   for item in items)
+
+    def share_file(self, receiver, item, expected, directory, saved_name):
+        task = item["outcome"]["status"]
+        received = self.wait_task(receiver, task["id"])
+        assert task["state"] == received["state"] == "complete", (task, received)
+        assert task["name"] == received["name"] == item["name"]
+        assert task["receipt"] == received["receipt"]
+        assert task["receipt"] == dict(id=task["id"], saved_name=saved_name, **expected)
+        assert task["local_path"] is None
+        path = directory + "/" + saved_name
+        assert received["local_path"].replace("\\", "/").removeprefix("//?/") == path
+        assert self.hash_file(path, receiver.remote) == expected
+        return task
+
+    def share_scenario(self, prefix, sender, receiver):
+        name = prefix + "-third-invite.json"
+        sender.call("invite", path=self.path(name, sender.remote))
+        invitation = self.transfer(name, sender.remote, receiver.remote)
+        third = self.start(prefix + "-third", receiver.remote, "join", invitation)
+        assert third.call("request", path=invitation)["stage"] == "AwaitingApproval"
+        pending = sender.call("requests")["requests"]
+        assert len(pending) == 1 and pending[0]["applicant"] == third.node
+        sender.call("approve", **pending[0])
+        assert third.call("request", path=invitation)["stage"] == "Complete"
+
+        directory = self.enable(receiver, receiver.label)
+        third_directory = self.enable(third, third.label)
+        distinct_a, distinct_b = [prefix + suffix for suffix in ["-a", "-b"]]
+        for folder in [distinct_a, distinct_b]:
+            path = self.path(folder, sender.remote)
+            if sender.remote:
+                self.remote("New-Item -ItemType Directory -Path " + quote(path) + " | Out-Null")
+            else:
+                Path(path).mkdir()
+        names = [prefix + "-zero.bin", prefix + "-中文 space.bin", distinct_a + "/重名.bin",
+                 distinct_b + "/重名.bin", prefix + "-continued.bin", prefix + "-sixth.bin"]
+        sizes = [0, 11, 31, 59, 256 * 1024**2, 19]
+        files = [self.generate(sender, name, size) for name, size in zip(names, sizes, strict=True)]
+        paths, expected = zip(*files, strict=True)
+        identifier = sender.call("file_share_send", peer=receiver.node, paths=paths)["group"]
+        all_items = [path.rsplit("/", 1)[-1] for path in paths]
+        continued = self.wait_share(sender, identifier, lambda items: (
+            items[4]["outcome"]["kind"] == "task"
+            and items[4]["outcome"]["status"]["state"] == "transferring"
+        ))[4]["outcome"]["status"]
+        self.wait_task(receiver, continued["id"], terminal=False, progress=True)
+        sender.call("file_disconnect", task=continued["id"])
+        items = self.wait_share(sender, identifier, self.share_finished)
+        assert [item["entry_id"] for item in items] == list(range(len(files)))
+        assert [item["name"] for item in items] == all_items
+        saved_names = [*all_items[:3], "重名 (2).bin", *all_items[4:]]
+        tasks = [self.share_file(receiver, item, contents, directory, name)
+                 for item, contents, name in zip(items, expected, saved_names, strict=True)]
+        assert len({task["id"] for task in tasks}) == len(files)
+        assert tasks[4]["id"] == continued["id"]
+        assert tasks[4]["attempts"] >= 2 and tasks[4]["resumed_bytes"] > 0, tasks[4]
+        assert set(self.listing(directory, receiver.remote)) == set(saved_names)
+        assert third.call("files_status")["tasks"] == []
+        assert not self.listing(third_directory, third.remote)
+        evidence = dict(group=identifier, receiver=receiver.label, sameResumedTask=True,
+                        receipts=[task["receipt"] for task in tasks], thirdUnaffected=True)
+        self.record(sender.label, "owned_file_share_delivered", evidence)
+        self.qualifications.append(evidence)
+
+        # One peer click starts a fresh share. Cancel after its first ACK and
+        # after the next member owns a real partial on the receiver.
+        cancel_zero, cancel_expected = self.generate(sender, prefix + "-cancel-zero.bin", 0)
+        cancelled = sender.call("file_share_send", peer=receiver.node,
+                                paths=[cancel_zero, paths[4], paths[5]])["group"]
+        active = self.wait_share(sender, cancelled, lambda items: (
+            items[1]["outcome"]["kind"] == "task"
+            and items[1]["outcome"]["status"]["state"] == "transferring"
+        ))[1]["outcome"]["status"]
+        self.wait_task(receiver, active["id"], terminal=False, progress=True)
+        sender.call("file_share_cancel", group=cancelled)
+        items = self.wait_share(sender, cancelled, self.share_finished)
+        cancel_name = cancel_zero.rsplit("/", 1)[-1]
+        self.share_file(receiver, items[0], cancel_expected, directory, cancel_name)
+        assert items[1]["outcome"]["status"]["state"] == "cancelled", items
+        assert items[2]["outcome"]["kind"] == "not_started", items
+        assert self.wait_task(receiver, active["id"])["state"] == "cancelled"
+        assert set(self.listing(directory, receiver.remote)) == {*saved_names, cancel_name}
+        assert third.call("files_status")["tasks"] == []
+        assert not self.listing(third_directory, third.remote)
+        evidence = dict(group=cancelled, receiver=receiver.label, partialCleaned=True,
+                        states=["complete", "cancelled", "not_started"], thirdUnaffected=True)
+        self.record(sender.label, "owned_file_share_cancelled", evidence)
+        self.qualifications.append(evidence)
+
+        # Both clients use the group path even when the selection is one file.
+        reverse_directory = self.enable(sender, sender.label)
+        for source, target, folder in [(sender, receiver, directory), (receiver, sender, reverse_directory)]:
+            path, expected = self.generate(source, source.label + "-one.bin", 23)
+            group = source.call("file_share_send", peer=target.node, paths=[path])["group"]
+            item, = self.wait_share(source, group, self.share_finished)
+            self.share_file(target, item, expected, folder, path.rsplit("/", 1)[-1])
+        assert third.call("files_status")["tasks"] == []
+        assert not self.listing(third_directory, third.remote)
+        third.stop()
+        self.share_guest(prefix, receiver, directory)
+        self.share_history(prefix, sender, receiver, directory)
+        sender.call("files_disable")
+        receiver.call("files_disable")
+
+    def share_guest(self, prefix, receiver, directory):
+        before = self.listing(directory, receiver.remote)
+        name = prefix + "-share-guest-invite.json"
+        receiver.call("guest_issue", path=self.path(name, receiver.remote),
+                      provider=receiver.address, seconds=180)
+        guest = self.start(prefix + "-share-guest", receiver.remote, "join-guest",
+                           self.path(name, receiver.remote))
+        rejected, _ = self.generate(guest, prefix + "-guest-rejected.bin", 10)
+        approved, expected = self.generate(guest, prefix + "-guest-approved.bin", 20)
+        guest.call("file_share_send", ok=False, peer=receiver.node, paths=[rejected, approved])
+        assert guest.call("guest_redeem")["stage"] == "GuestActive"
+        limit = guest.call("files_status")["active_limit"]
+        held = [guest.call("file_send", address=receiver.address, path=rejected)["task"]
+                for _ in range(limit)]
+        for task in held:
+            self.wait_task(receiver, task, terminal=False, state="awaiting_approval")
+        group = guest.call("file_share_send", peer=receiver.node, paths=[rejected, approved])["group"]
+        self.wait_share(guest, group, lambda items: all(item["outcome"]["kind"] == "queued" for item in items))
+        for task in held:
+            assert receiver.call("file_reject", task=task)["rejected"]
+            assert self.wait_task(guest, task)["state"] == "failed"
+        for index, operation in enumerate(["file_reject", "file_approve"]):
+            items = self.wait_share(guest, group, lambda items: items[index]["outcome"]["kind"] == "task")
+            task = items[index]["outcome"]["status"]["id"]
+            self.wait_task(receiver, task, terminal=False, state="awaiting_approval")
+            assert self.listing(directory, receiver.remote) == before
+            receiver.call(operation, task=task)
+        items = self.wait_share(guest, group, self.share_finished)
+        denied = items[0]["outcome"]["status"]
+        assert denied["state"] == "failed" and denied["error"] == "rejected" and denied["receipt"] is None
+        self.share_file(receiver, items[1], expected, directory, approved.rsplit("/", 1)[-1])
+        assert set(self.listing(directory, receiver.remote)) == {*before, approved.rsplit("/", 1)[-1]}
+        self.record(guest.label, "owned_file_share_guest_decisions",
+                    dict(group=group, occupiedSlots=limit, queuedAtLimit=True, rejected=1, saved=1))
+        guest.stop()
+
+    def share_history(self, prefix, sender, receiver, directory):
+        history = sender.call("files_status")["history_limit"]
+        before = self.listing(directory, receiver.remote)
+        names = [f"{prefix}-history-{index}.bin" for index in range(history + 1)]
+        files = [self.generate(sender, name, 0) for name in names]
+        paths, content = zip(*files, strict=True)
+        group = sender.call("file_share_send", peer=receiver.node, paths=paths)["group"]
+        items = self.wait_share(sender, group, self.share_finished)
+        assert [item["name"] for item in items] == names
+        assert len(items) == len(files)
+        for item, name, expected in zip(items, names, content, strict=True):
+            task = item["outcome"]["status"]
+            assert task["state"] == "complete", task
+            assert task["receipt"] == dict(id=task["id"], saved_name=name, **expected)
+            assert self.hash_file(directory + "/" + name, receiver.remote) == expected
+        assert self.task(sender, items[0]["outcome"]["status"]["id"]) is None
+        assert set(self.listing(directory, receiver.remote)) == {*before, *names}
+        self.record(sender.label, "owned_file_share_retained_member_receipts",
+                    dict(group=group, retained=len(items), taskHistory=history))
+
     def scenario(self, prefix, creator_remote=False):
         a, b = self.paired(prefix, creator_remote)
+        if self.focus == "share":
+            self.share_scenario(prefix, a, b)
+            for host in [a, b]:
+                host.stop()
+            return
         if self.focus == "bounds":
             for source, receiver in [(a, b), (b, a)]:
                 directory = self.enable(receiver, receiver.label)
@@ -334,7 +516,7 @@ def main():
     parser.add_argument("--windows-sha")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--local-only", action="store_true")
-    parser.add_argument("--focus", choices=["smoke", "full", "bounds"], default="full")
+    parser.add_argument("--focus", choices=["smoke", "full", "bounds", "share"], default="full")
     args = parser.parse_args()
     args.failure_only = False
     if not args.local_only and not (args.windows and args.windows_sha):
