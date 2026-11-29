@@ -22,6 +22,7 @@ pub(crate) struct PeerPermit {
     pub peer: VerifyingKey,
     access: Mutex<Option<Arc<ServiceAccess>>>,
     pub cancel: CancellationToken,
+    pub refresh: tokio::sync::Mutex<()>,
 }
 
 impl PeerPermit {
@@ -30,6 +31,7 @@ impl PeerPermit {
             peer,
             access: Mutex::new(Some(access)),
             cancel: CancellationToken::new(),
+            refresh: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -148,6 +150,7 @@ pub(crate) struct RelayHost;
 impl RelayHost {
     pub fn start(
         _: mpsc::Sender<RenderRequest>,
+        _: Arc<tokio::sync::Notify>,
         _: Arc<dyn Fn(Result<(), ClipboardError>) + Send + Sync>,
     ) -> Result<(Arc<Self>, watch::Receiver<Snapshot>), ClipboardError> {
         Err(ClipboardError::Unsupported)

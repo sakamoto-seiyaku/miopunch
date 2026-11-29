@@ -102,6 +102,7 @@ unsafe extern "system" {
     fn GlobalSize(memory: Handle) -> usize;
 }
 
+const WM_POWERBROADCAST: u32 = 0x218;
 const UNICODE_TEXT: u32 = 13;
 const WM_DESTROY: u32 = 0x0002;
 const WM_CLOSE: u32 = 0x0010;
@@ -164,6 +165,7 @@ enum Command {
 
 struct Window {
     commands: Receiver<Command>,
+    wake: Arc<tokio::sync::Notify>,
     requests: mpsc::Sender<RenderRequest>,
     changes: watch::Sender<Snapshot>,
     observed: Arc<Mutex<Observation>>,
@@ -187,6 +189,10 @@ unsafe extern "system" fn window_proc(
     // No RefCell guard is held while making a reentrant Win32 clipboard call.
     if let Some(owner) = WINDOW.with(|slot| unsafe { slot.get().as_ref() }) {
         match message {
+            WM_POWERBROADCAST if matches!(wparam, 0x12 | 0x7) => {
+                owner.wake.notify_one();
+                return 1;
+            }
             WM_CLIPBOARDUPDATE => owner.clipboard_changed(window),
             WM_RELAY_COMMAND => owner.commands(window),
             WM_RENDERFORMAT => {
@@ -482,6 +488,7 @@ pub(crate) struct RelayHost {
 impl RelayHost {
     pub fn start(
         requests: mpsc::Sender<RenderRequest>,
+        wake: Arc<tokio::sync::Notify>,
         rendered: Arc<dyn Fn(Result<(), ClipboardError>) + Send + Sync>,
     ) -> Result<(Arc<Self>, watch::Receiver<Snapshot>), ClipboardError> {
         let snapshot = Snapshot {
@@ -497,6 +504,7 @@ impl RelayHost {
         }));
         let owner = Window {
             commands: receiver,
+            wake,
             requests,
             changes,
             observed: observed.clone(),

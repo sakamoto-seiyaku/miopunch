@@ -19,11 +19,15 @@ class PeersRunner(PlatformRunner):
         assert peer.call("clipboard_status")["received"] == 0
         assert source.call("clipboard_status")["announced"] == 0
         peer.call("clipboard_enable")
+        self.until(lambda: peer.call("clipboard_status")["installed"] == 1,
+                   "newly enabled peer discovers the still-current entry")
+        assert source.call("clipboard_status")["body_bytes"] == 0
+        assert peer.send("read_saved", text=first)["matches"]
         second = "MioCube owned copy after peer enable 中文"
         source.send("editor_copy", text=second)
-        self.until(lambda: peer.call("clipboard_status")["installed"] == 1, "ready peer's first offer")
+        self.until(lambda: peer.call("clipboard_status")["installed"] == 2, "ready peer's replacement offer")
         assert peer.send("read_saved", text=second)["matches"]
-        assert source.call("clipboard_status")["served"] == 1
+        assert source.call("clipboard_status")["served"] == 2
         for host in (source, peer):
             host.call("clipboard_disable")
             assert host.send("editor_finish")["finished"]

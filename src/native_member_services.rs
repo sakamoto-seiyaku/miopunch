@@ -453,7 +453,8 @@ pub(crate) async fn receive(
     };
     // Connection closure wakes business before the remote actor publishes its
     // final path statistics. Let the existing event stream finish naturally.
-    tokio::join!(business, learning);
+    let clipboard = services.clipboard.member_connected(connection.remote_id());
+    tokio::join!(business, learning, clipboard);
 }
 
 pub(crate) fn path_status(connection: &MemberConnection) -> Value {

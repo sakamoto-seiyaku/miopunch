@@ -15,6 +15,7 @@ use crate::{
         self, DelayedEntry, PeerPermit, RelayHost, RenderRequest, Snapshot, SourceRead,
     },
 };
+use futures_util::{StreamExt, stream};
 use iroh::EndpointAddr;
 use p2panda_core::VerifyingKey;
 use std::{
@@ -24,7 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{Mutex, Semaphore, mpsc, watch},
+    sync::{Mutex, Notify, Semaphore, mpsc, watch},
     task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
@@ -44,6 +45,7 @@ struct Session {
     node: Arc<Mutex<NativeNetwork>>,
     services: Arc<Mutex<NativeServices>>,
     resources: Arc<ResourceEndpoint>,
+    wake: Arc<Notify>,
     cancel: CancellationToken,
 }
 
@@ -205,6 +207,7 @@ impl NativeClipboard {
     ) {
         let mut tasks = JoinSet::new();
         let mut notification: Option<tokio::task::AbortHandle> = None;
+        let mut refresh: Option<tokio::task::AbortHandle> = None;
         loop {
             tokio::select! {
                 biased;
@@ -219,6 +222,18 @@ impl NativeClipboard {
                         let relay = self.clone();
                         let session = session.clone();
                         notification = Some(tasks.spawn(async move { relay.notify(&session, entry).await; }));
+                    }
+                }
+                _ = session.wake.notified() => {
+                    if refresh.as_ref().is_none_or(|task| task.is_finished()) {
+                        let relay = self.clone();
+                        let session = session.clone();
+                        refresh = Some(tasks.spawn(async move {
+                            let peers = relay.participants(&session).await;
+                            stream::iter(peers).for_each_concurrent(None, |permit| {
+                                relay.refresh_current(&session, permit)
+                            }).await;
+                        }));
                     }
                 }
                 Some(render) = renders.recv() => {
@@ -272,67 +287,64 @@ impl NativeClipboard {
         }
     }
 
-    async fn notify(&self, session: &Session, entry: EntryRef) {
-        let peers = {
-            let node = session.node.lock().await;
-            let services = session.services.lock().await;
-            let Ok(access) = services.access_shared(&node) else {
-                return;
-            };
-            access
-                .auth
-                .nodes()
-                .into_iter()
-                .map(|(peer, _)| peer)
-                .chain(
-                    access
-                        .guest_pairs_for(Service::Clipboard)
-                        .into_iter()
-                        .filter_map(|(peer, _)| VerifyingKey::from_bytes(&peer).ok()),
-                )
-                .filter(|peer| *peer != access.local)
-                .filter_map(|peer| self.permitted(access.clone(), peer).ok())
-                .collect::<Vec<_>>()
+    async fn participants(&self, session: &Session) -> Vec<Arc<PeerPermit>> {
+        let node = session.node.lock().await;
+        let services = session.services.lock().await;
+        let Ok(access) = services.access_shared(&node) else {
+            return Vec::new();
         };
-        // The two-node relay selects one ready participant. Every operation and
-        // permission is scoped by peer, including a scoped Clipboard guest.
-        for permit in peers {
-            let deadline = Instant::now() + OPERATION_TIMEOUT;
-            let result = bounded(session, &permit.cancel, deadline, async {
-                let (connection, mut stream) = outgoing(session, &permit).await?;
-                self.backing(session, entry)?;
-                permit.apply(|| Ok(()))?;
-                clipboard::send(
-                    &mut stream,
-                    &Request::Changed {
-                        entry: entry.version,
-                    },
-                )
-                .await?;
-                if let Err(error) = self.finish_source(session, entry, &permit, &mut stream) {
-                    stream.cancel();
-                    return Err(error);
-                }
-                let response = clipboard::receive(&mut stream).await;
-                connection.end(b"clipboard notification read");
-                match response? {
-                    Reply::Observed => Ok(()),
-                    Reply::Unavailable { reason } => Err(reason),
-                    _ => Err(ClipboardError::Protocol),
-                }
-            })
+        let members = access.auth.nodes().into_iter().map(|(peer, _)| peer);
+        let guests = access
+            .guest_pairs_for(Service::Clipboard)
+            .into_iter()
+            .filter_map(|(peer, _)| VerifyingKey::from_bytes(&peer).ok());
+        members
+            .chain(guests)
+            .filter(|peer| *peer != access.local)
+            .filter_map(|peer| self.permitted(access.clone(), peer).ok())
+            .collect()
+    }
+
+    async fn notify(&self, session: &Session, entry: EntryRef) {
+        let peers = self.participants(session).await;
+        stream::iter(peers)
+            .for_each_concurrent(None, |permit| self.announce(session, entry, permit))
             .await;
-            match result {
-                Ok(()) => {
-                    self.state.lock().unwrap().status.announced += 1;
-                    return;
-                }
-                Err(ClipboardError::Gone | ClipboardError::Stopped) => return,
-                Err(
-                    ClipboardError::Disabled | ClipboardError::Unsupported | ClipboardError::Denied,
-                ) => {}
-                Err(_) => self.state.lock().unwrap().status.failed += 1,
+    }
+
+    async fn announce(&self, session: &Session, entry: EntryRef, permit: Arc<PeerPermit>) {
+        let deadline = Instant::now() + OPERATION_TIMEOUT;
+        let result = bounded(session, &permit.cancel, deadline, async {
+            let (connection, mut stream) = outgoing(session, &permit).await?;
+            self.backing(session, entry)?;
+            permit.apply(|| Ok(()))?;
+            clipboard::send(
+                &mut stream,
+                &Request::Changed {
+                    entry: entry.version,
+                },
+            )
+            .await?;
+            if let Err(error) = self.finish_source(session, entry, &permit, &mut stream) {
+                stream.cancel();
+                return Err(error);
             }
+            let response = clipboard::receive(&mut stream).await;
+            connection.end(b"clipboard notification read");
+            match response? {
+                Reply::Observed => Ok(()),
+                Reply::Unavailable { reason } => Err(reason),
+                _ => Err(ClipboardError::Protocol),
+            }
+        })
+        .await;
+        match result {
+            Ok(()) => self.state.lock().unwrap().status.announced += 1,
+            Err(ClipboardError::Gone | ClipboardError::Stopped) => {}
+            Err(
+                ClipboardError::Disabled | ClipboardError::Unsupported | ClipboardError::Denied,
+            ) => {}
+            Err(_) => self.state.lock().unwrap().status.failed += 1,
         }
     }
 
@@ -380,9 +392,14 @@ impl NativeClipboard {
             .await?;
             match request {
                 Request::Changed { entry } => {
-                    let reservation = self.reserve_remote(session, &permit, entry);
+                    let reservation = self.reserve_remote(session, &permit, entry, None);
                     let response = match reservation {
                         Ok(_) => Reply::Observed,
+                        Err(ClipboardError::Gone)
+                            if self.state.lock().unwrap().latest.get(&peer) == Some(&entry) =>
+                        {
+                            Reply::Observed
+                        }
                         Err(error) => error.into(),
                     };
                     clipboard::send(&mut stream, &response).await?;
@@ -561,9 +578,14 @@ impl NativeClipboard {
         session: &Session,
         permit: &Arc<PeerPermit>,
         version: EntryVersion,
+        observed: Option<(HostRevision, u64)>,
     ) -> Result<(Arc<DelayedEntry>, HostRevision, Instant), ClipboardError> {
         let mut state = self.state.lock().unwrap();
         permit.apply(|| Ok(()))?;
+        let expected = session.host.observed().revision;
+        if observed.is_some_and(|before| before != (expected, state.status.received)) {
+            return Err(ClipboardError::Gone);
+        }
         if state.latest.get(&permit.peer).is_some_and(|last| {
             last.instance == version.instance && last.generation >= version.generation
         }) {
@@ -574,7 +596,6 @@ impl NativeClipboard {
         {
             installed.retire();
         }
-        let expected = session.host.observed().revision;
         let started = Instant::now();
         let key = EntryRef {
             source: permit.peer,
@@ -589,6 +610,47 @@ impl NativeClipboard {
         Ok((delayed, expected, started))
     }
 
+    /// A newly admitted connection can carry a Current query even if the
+    /// receiving desktop missed Changed while asleep.
+    pub(crate) async fn member_connected(&self, peer: iroh::EndpointId) {
+        let Some(session) = self.session() else {
+            return;
+        };
+        let Ok(peer) = VerifyingKey::from_bytes(peer.as_bytes()) else {
+            return;
+        };
+        if let Ok(permit) = self.authority(&session, peer).await {
+            self.refresh_current(&session, permit).await;
+        }
+    }
+
+    async fn refresh_current(&self, session: &Session, permit: Arc<PeerPermit>) {
+        let Ok(_single) = permit.refresh.try_lock() else {
+            return;
+        };
+        let observed = {
+            let state = self.state.lock().unwrap();
+            (session.host.observed().revision, state.status.received)
+        };
+        let started = Instant::now();
+        let Ok(Some(offer)) = bounded(
+            session,
+            &permit.cancel,
+            started + OPERATION_TIMEOUT,
+            query_current(session, &permit),
+        )
+        .await
+        else {
+            return;
+        };
+        if let Ok((entry, expected, _)) =
+            self.reserve_remote(session, &permit, offer.entry, Some(observed))
+        {
+            self.install_offer(session, entry, expected, started, Ok(Some(offer)))
+                .await;
+        }
+    }
+
     async fn get_current(
         &self,
         session: &Session,
@@ -597,25 +659,31 @@ impl NativeClipboard {
         expected: HostRevision,
         started: Instant,
     ) {
+        let offer = bounded(
+            session,
+            &delayed.cancel,
+            started + OPERATION_TIMEOUT,
+            query_current(session, permit),
+        )
+        .await;
+        self.install_offer(session, delayed, expected, started, offer)
+            .await;
+    }
+
+    async fn install_offer(
+        &self,
+        session: &Session,
+        delayed: Arc<DelayedEntry>,
+        expected: HostRevision,
+        started: Instant,
+        offer: Result<Option<Offer>, ClipboardError>,
+    ) {
         let result = bounded(
             session,
             &delayed.cancel,
             started + OPERATION_TIMEOUT,
             async {
-                let (connection, mut stream) = outgoing(session, permit).await?;
-                delayed.apply(|| Ok(()))?;
-                send_request(&mut stream, &Request::Current).await?;
-                let response = clipboard::receive(&mut stream).await;
-                if response.is_ok() {
-                    clipboard::expect_end(&mut stream).await?;
-                }
-                connection.end(b"clipboard current read");
-                let offer = match response? {
-                    Reply::Current { offer: Some(offer) } => offer,
-                    Reply::Current { offer: None } => return Err(ClipboardError::Gone),
-                    Reply::Unavailable { reason } => return Err(reason),
-                    _ => return Err(ClipboardError::Protocol),
-                };
+                let offer = offer?.ok_or(ClipboardError::Gone)?;
                 if offer.entry != delayed.key.version {
                     return Err(ClipboardError::Gone);
                 }
@@ -650,6 +718,14 @@ impl NativeClipboard {
                 }
                 return;
             }
+            // A transport error before installation can be retried after a
+            // reconnect. A newer local copy or a newer announcement wins.
+            if result == Err(ClipboardError::Transport)
+                && session.host.observed().revision == expected
+                && state.latest.get(&delayed.key.source) == Some(&delayed.key.version)
+            {
+                state.latest.remove(&delayed.key.source);
+            }
         }
         delayed.retire();
         if result.is_err() {
@@ -682,6 +758,22 @@ impl NativeClipboard {
             }
         };
         let _ = request.reply.send(result);
+    }
+}
+
+async fn query_current(
+    session: &Session,
+    permit: &PeerPermit,
+) -> Result<Option<Offer>, ClipboardError> {
+    let (connection, mut stream) = outgoing(session, permit).await?;
+    send_request(&mut stream, &Request::Current).await?;
+    let reply = clipboard::receive(&mut stream).await?;
+    clipboard::expect_end(&mut stream).await?;
+    connection.end(b"clipboard current read");
+    match reply {
+        Reply::Current { offer } => Ok(offer),
+        Reply::Unavailable { reason } => Err(reason),
+        _ => Err(ClipboardError::Protocol),
     }
 }
 
@@ -745,8 +837,10 @@ impl NativeClient {
         }
         let (render, renders) = mpsc::channel(1);
         let weak = Arc::downgrade(relay);
+        let wake = Arc::new(Notify::new());
         let (host, mut changes) = RelayHost::start(
             render,
+            wake.clone(),
             Arc::new(move |result| {
                 if let Some(relay) = weak.upgrade() {
                     let mut state = relay.state.lock().unwrap();
@@ -778,6 +872,7 @@ impl NativeClient {
             node: runtime.node.clone(),
             services: runtime.services.clone(),
             resources: runtime.resources.clone(),
+            wake,
             cancel: CancellationToken::new(),
         });
         {
@@ -785,6 +880,7 @@ impl NativeClient {
             state.status.enabled = true;
             state.status.capability = system_clipboard::capability();
         }
+        session.wake.notify_one();
         let task = tokio::spawn(relay.clone().monitor(session.clone(), changes, renders));
         *relay.running.lock().unwrap() = Some(Running { session, task });
         self.clipboard_status().await
