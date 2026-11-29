@@ -84,9 +84,12 @@ fn pipe_name() -> Result<Vec<u16>, String> {
 pub struct Server(File);
 
 impl Server {
-    pub fn create() -> Result<Self, String> {
-        let name = pipe_name()?;
-        let sddl = wide(&format!("D:P(A;;GA;;;{})", user_sid()?));
+    pub fn create() -> windows::core::Result<Self> {
+        let sid = user_sid().map_err(|error| {
+            windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error)
+        })?;
+        let name = wide(&format!(r"\\.\pipe\MioCube.Share.{sid}"));
+        let sddl = wide(&format!("D:P(A;;GA;;;{sid})"));
         // SAFETY: descriptor and attributes live through pipe creation;
         // the kernel copies the descriptor. File owns the returned handle.
         unsafe {
@@ -96,8 +99,7 @@ impl Server {
                 1,
                 &mut descriptor,
                 None,
-            )
-            .map_err(|e| e.to_string())?;
+            )?;
             let attributes = SECURITY_ATTRIBUTES {
                 nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: descriptor.0,
@@ -113,11 +115,15 @@ impl Server {
                 0,
                 Some(&attributes),
             );
+            // Preserve CreateNamedPipe's error before LocalFree can replace
+            // the thread's last-error value.
+            let result = if handle.is_invalid() {
+                Err(windows::core::Error::from_thread())
+            } else {
+                Ok(Self(File::from_raw_handle(handle.0)))
+            };
             LocalFree(Some(HLOCAL(descriptor.0)));
-            if handle.is_invalid() {
-                return Err(windows::core::Error::from_thread().to_string());
-            }
-            Ok(Self(File::from_raw_handle(handle.0)))
+            result
         }
     }
 
@@ -164,7 +170,7 @@ impl Server {
     }
 }
 
-pub fn submit(request: &Request, executable: &Path) -> Result<(), String> {
+pub fn submit(request: &Request, executable: Option<&Path>) -> Result<(), String> {
     if request.paths.is_empty() {
         return Err("没有可分享的文件".into());
     }
@@ -196,8 +202,12 @@ pub fn submit(request: &Request, executable: &Path) -> Result<(), String> {
                 if !matches!(code, 0x80070002 | 0x800700E7) || Instant::now() >= deadline {
                     return Err(format!("无法交给 MioCube：{error}"));
                 }
-                if code == 0x80070002 && !started {
+                if code == 0x80070002
+                    && !started
+                    && let Some(executable) = executable
+                {
                     std::process::Command::new(executable)
+                        .arg("--share-host")
                         .spawn()
                         .map_err(|e| format!("无法打开 MioCube：{e}"))?;
                     started = true;
@@ -209,6 +219,14 @@ pub fn submit(request: &Request, executable: &Path) -> Result<(), String> {
     write_frame(&mut file, &payload)?;
     let response = read_frame(&mut file)?;
     if response["accepted"] == true {
+        if !started && let Some(executable) = executable {
+            // NSH's ordinary second-instance path restores a hidden window.
+            // This launch deliberately skips WinRT share activation processing.
+            std::process::Command::new(executable)
+                .arg("--share-host")
+                .spawn()
+                .map_err(|e| format!("无法显示 MioCube：{e}"))?;
+        }
         Ok(())
     } else {
         Err(response["error"]

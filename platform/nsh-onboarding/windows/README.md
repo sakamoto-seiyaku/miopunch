@@ -18,7 +18,12 @@ ordinary distribution requires a signed identity package from the same manifest.
 The script does not alter Developer Mode or certificate trust.
 
 The installed identity exposes the system **Share → MioCube** target for files
-and an Explorer **发送到 MioCube** command for files and directories. Both enter
+and an Explorer command for files and directories. The current-user
+`AllFilesystemObjects\shell\MioCube.SendFiles` registration also exposes
+**发送到 MioCube** in classic menus, using the same `IExplorerCommand` CLSID.
+Classic menus load the same DLL through this user's `CLSID\…\InprocServer32`;
+the packaged modern menu uses its registered COM surrogate. Installation leaves
+the user's classic/modern menu preference unchanged. Both enter
 the same MioCube device selector. Use Explorer's registered command when its
 system share source does not offer folders. Test a PDF with MioCube closed, then
 with its node already running, and verify the received file on the chosen device.
@@ -36,7 +41,8 @@ To remove this user's sharing and Explorer registration:
 & .\uninstall.ps1
 ```
 
-This retains the deployment files and MioCube node data.
+This removes both the identity and its current-user classic menu registration,
+and retains the deployment files and MioCube node data.
 
 Manifest sources: [external-location identity](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/grant-identity-to-nonpackaged-apps),
 [share target](https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-uap-sharetarget),

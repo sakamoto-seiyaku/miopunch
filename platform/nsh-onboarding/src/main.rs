@@ -29,10 +29,11 @@ fn main() -> std::process::ExitCode {
         options.data_dir = Some(path);
         options.schemes.clear();
     }
-    // NSH exits the process when it forwards a second launch. Complete the
-    // Windows contract on this thread before entering the UI runner.
+    let host_only = args.as_slice() == [std::ffi::OsString::from("--share-host")];
+    // Pipe ownership chooses the cold UI host before NSH can exit a second
+    // instance. An existing host handles this launch's live share first.
     if options.data_dir.is_none() {
-        match miocube_onboarding::windows_share::handle_activation() {
+        match miocube_onboarding::windows_share::prepare_launch(host_only) {
             Ok(true) => return std::process::ExitCode::SUCCESS,
             Ok(false) => (),
             Err(error) => {

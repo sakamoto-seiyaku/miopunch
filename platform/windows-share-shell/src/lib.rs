@@ -58,7 +58,7 @@ impl IExplorerCommand_Impl for Command_Impl {
         unsafe { SHStrDupW(w!("发送到 MioCube")) }
     }
     fn GetIcon(&self, _: Ref<IShellItemArray>) -> Result<PWSTR> {
-        Ok(PWSTR::null())
+        Err(Error::from_hresult(E_NOTIMPL))
     }
     fn GetToolTip(&self, _: Ref<IShellItemArray>) -> Result<PWSTR> {
         unsafe { SHStrDupW(w!("选择一台设备接收这些文件和文件夹")) }
@@ -98,7 +98,7 @@ impl IExplorerCommand_Impl for Command_Impl {
             }
         }
         let request = ipc::Request { paths };
-        ipc::submit(&request, &host_executable()?).map_err(|error| Error::new(E_FAIL, error))
+        ipc::submit(&request, Some(&host_executable()?)).map_err(|error| Error::new(E_FAIL, error))
     }
 }
 

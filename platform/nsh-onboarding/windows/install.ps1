@@ -1,4 +1,4 @@
-# Developer registration of the Windows share and Explorer entry points.
+﻿# Developer registration of the Windows share and Explorer entry points.
 [CmdletBinding()]
 param([Parameter(Mandatory = $true)][string]$InstallDirectory)
 
@@ -28,6 +28,22 @@ if ([IO.Path]::GetFullPath($PSScriptRoot) -ne [IO.Path]::GetFullPath($directory)
 Add-AppxPackage -Register $manifest -ExternalLocation $directory
 $package = Get-AppxPackage -Name 'MioCube.Desktop'
 if (!$package) { throw 'MioCube identity registration did not produce an installed package.' }
+# Classic Explorer menus use the same COM command and real IShellItemArray as
+# the packaged Windows 11 menu. No paths are expanded into a command line.
+$class = 'HKCU:\Software\Classes\CLSID\{D2C58F67-6B8F-4A36-B346-8D05B9152D70}'
+$inproc = Join-Path $class 'InprocServer32'
+[void](New-Item -Path $inproc -Force)
+Set-Item -LiteralPath $inproc -Value (Join-Path $directory 'miocube_share_shell.dll')
+[void](New-ItemProperty -LiteralPath $inproc -Name 'ThreadingModel' -Value 'Apartment' -PropertyType String -Force)
+$verb = 'HKCU:\Software\Classes\AllFilesystemObjects\shell\MioCube.SendFiles'
+[void](New-Item -Path $verb -Force)
+[void](New-ItemProperty -LiteralPath $verb -Name 'MUIVerb' -Value '发送到 MioCube' -PropertyType String -Force)
+[void](New-ItemProperty -LiteralPath $verb -Name 'ExplorerCommandHandler' -Value '{D2C58F67-6B8F-4A36-B346-8D05B9152D70}' -PropertyType String -Force)
+[void](New-ItemProperty -LiteralPath $verb -Name 'MultiSelectModel' -Value 'Player' -PropertyType String -Force)
+if (!('MioCube.ShellRegistration' -as [type])) {
+    Add-Type -Namespace MioCube -Name ShellRegistration -MemberDefinition '[System.Runtime.InteropServices.DllImport("shell32.dll")] public static extern void SHChangeNotify(uint change, uint flags, System.IntPtr item1, System.IntPtr item2);'
+}
+[MioCube.ShellRegistration]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
 [PSCustomObject]@{
     PackageFullName = $package.PackageFullName
     AppUserModelId = $package.PackageFamilyName + '!MioCube'

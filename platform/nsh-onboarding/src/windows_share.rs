@@ -1,7 +1,7 @@
 //! Windows activation stays in its COM apartment until the node owns its sources.
 use std::{
     path::PathBuf,
-    sync::mpsc,
+    sync::{Mutex, mpsc},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use windows::{
@@ -20,6 +20,48 @@ use windows::{
 
 #[path = "windows_share_ipc.rs"]
 mod ipc;
+
+static RESERVED_RECEIVER: Mutex<Option<ipc::Server>> = Mutex::new(None);
+
+/// Reserve the one local share receiver before NSH decides whether this launch
+/// is its UI owner or a second instance. Returns true after handling a share in
+/// an existing host; that activation process must exit without entering NSH.
+pub fn prepare_launch(host_only: bool) -> Result<bool, String> {
+    match ipc::Server::create() {
+        Ok(server) => {
+            *RESERVED_RECEIVER
+                .lock()
+                .expect("share receiver reservation") = Some(server);
+            if !host_only {
+                // The cold owner starts the UI concurrently, as in the proven
+                // cold path. NSH must not terminate a warm share's worker.
+                std::thread::Builder::new()
+                    .name("miocube-share-activation".into())
+                    .spawn(|| {
+                        if let Err(error) = handle_activation(false) {
+                            nsh_platform_windows::debug_output(&error);
+                        }
+                    })
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(false)
+        }
+        Err(error) if matches!(error.code().0 as u32, 0x80070005 | 0x800700E7) => {
+            // Windows can report ACCESS_DENIED for FIRST_PIPE_INSTANCE or
+            // PIPE_BUSY when the sole allowed instance already exists.
+            if host_only {
+                return Ok(false);
+            }
+            std::thread::Builder::new()
+                .name("miocube-share-activation".into())
+                .spawn(|| handle_activation(true))
+                .map_err(|e| e.to_string())?
+                .join()
+                .map_err(|_| "系统分享处理线程已退出".to_owned())?
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
 
 pub struct IncomingSelection {
     pub paths: Vec<PathBuf>,
@@ -65,7 +107,11 @@ impl Drop for TemporarySource {
 pub fn start_receiver(
     sender: tokio::sync::mpsc::UnboundedSender<crate::node::Action>,
 ) -> Result<(), String> {
-    let mut server = ipc::Server::create()?;
+    let mut server = RESERVED_RECEIVER
+        .lock()
+        .expect("share receiver reservation")
+        .take()
+        .ok_or_else(|| "此进程没有文件分享入口".to_owned())?;
     std::thread::Builder::new()
         .name("miocube-share-handoff".into())
         .spawn(move || {
@@ -77,9 +123,10 @@ pub fn start_receiver(
                 sender
                     .send(crate::node::Action::ExternalShare(incoming, done))
                     .map_err(|_| "MioCube 节点已退出".to_owned())?;
-                result
+                let answer = result
                     .recv_timeout(Duration::from_secs(55))
-                    .map_err(|e| format!("节点未接管分享：{e}"))?
+                    .map_err(|e| format!("节点未接管分享：{e}"))?;
+                answer
             })
         })
         .map_err(|e| e.to_string())?;
@@ -87,15 +134,15 @@ pub fn start_receiver(
 }
 
 /// Returns true when this launch completed the Windows share contract.
-pub fn handle_activation() -> Result<bool, String> {
-    // SAFETY: the main thread uses WinRT before NSH creates its own UI thread.
+fn handle_activation(foreground: bool) -> Result<bool, String> {
+    // SAFETY: activation lives on this dedicated MTA for its complete lifetime.
     unsafe { RoInitialize(RO_INIT_MULTITHREADED).map_err(|e| e.to_string())? };
-    let result = activate();
+    let result = activate(foreground);
     unsafe { RoUninitialize() };
     result
 }
 
-fn activate() -> Result<bool, String> {
+fn activate(foreground: bool) -> Result<bool, String> {
     if Package::Current().is_err() {
         return Ok(false);
     }
@@ -104,12 +151,13 @@ fn activate() -> Result<bool, String> {
         Err(error) if error.code().0 as u32 == 0x80004003 => return Ok(false),
         Err(error) => return Err(error.to_string()),
     };
-    if args.Kind().map_err(|e| e.to_string())? != ActivationKind::ShareTarget {
+    let kind = args.Kind().map_err(|e| e.to_string())?;
+    if kind != ActivationKind::ShareTarget {
         return Ok(false);
     }
     let activation: ShareTargetActivatedEventArgs = args.cast().map_err(|e| e.to_string())?;
     let operation = activation.ShareOperation().map_err(|e| e.to_string())?;
-    let result = handoff(&operation);
+    let result = handoff(&operation, foreground);
     match result {
         Ok(()) => operation
             .ReportCompleted()
@@ -122,7 +170,7 @@ fn activate() -> Result<bool, String> {
     }
 }
 
-fn handoff(operation: &ShareOperation) -> Result<(), String> {
+fn handoff(operation: &ShareOperation, foreground: bool) -> Result<(), String> {
     operation.ReportStarted().map_err(|e| e.to_string())?;
     let data = operation.Data().map_err(|e| e.to_string())?;
     if !data
@@ -156,10 +204,10 @@ fn handoff(operation: &ShareOperation) -> Result<(), String> {
             paths.push(copy_item(&item, &destination).map_err(|e| e.to_string())?);
         }
     }
-    operation.ReportDataRetrieved().map_err(|e| e.to_string())?;
     let request = ipc::Request { paths };
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
-    let result = ipc::submit(&request, &executable);
+    let result = ipc::submit(&request, foreground.then_some(executable.as_path()))
+        .and_then(|()| operation.ReportDataRetrieved().map_err(|e| e.to_string()));
     drop(temporary);
     result
 }
