@@ -1,5 +1,6 @@
 //! Drives the same NativeClient and NativePairing operations as the existing hosts.
 use miopunch_native_probe::{
+    client_host::HostLease,
     device_operation::DeviceAction,
     invitation_pairing::PairingInfo,
     manual_admission::{AdmissionRequest, AdmissionStage},
@@ -42,6 +43,7 @@ pub struct Snapshot {
 pub enum Stage {
     #[default]
     Starting,
+    Unavailable,
     New,
     Recovery,
     Pairing,
@@ -93,7 +95,12 @@ pub fn worker(base: PathBuf) -> &'static Worker {
                     .expect("node runtime")
                     .block_on(async {
                         let mut node = Controller::new(base, view);
-                        node.open().await;
+                        if let Err(error) = node.open().await {
+                            node.change(|state| {
+                                state.stage = Stage::Unavailable;
+                                state.message = error.to_string();
+                            });
+                        }
                         let mut clock = tokio::time::interval(Duration::from_secs(2));
                         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         loop {
@@ -127,6 +134,8 @@ struct Controller {
     sync_job: Option<tokio::task::JoinHandle<()>>,
     #[cfg(windows)]
     shares: crate::shares::Controller,
+    // Keep ownership while the worker lives, including when its window is hidden.
+    lease: Option<HostLease>,
 }
 
 impl Controller {
@@ -140,6 +149,7 @@ impl Controller {
             sync_job: None,
             #[cfg(windows)]
             shares: Default::default(),
+            lease: None,
         }
     }
 
@@ -147,21 +157,21 @@ impl Controller {
         update(&mut self.state.lock().expect("onboarding view state"));
     }
 
-    async fn open(&mut self) {
+    async fn open(&mut self) -> Result<(), ClientError> {
+        let lease = HostLease::acquire(&self.path)?;
+        self.path = lease.directory().to_path_buf();
+        self.lease = Some(lease);
         if !self.path.exists() {
             self.change(|state| state.stage = Stage::New);
-            return;
+            return Ok(());
         }
-        match NativeClient::open(&self.path, Ipv4Addr::UNSPECIFIED).await {
-            Ok(client) => {
-                self.invitation = std::fs::read(self.path.join("client.invitation"))
-                    .ok()
-                    .and_then(|bytes| ClientInvitation::decode(&bytes).ok());
-                self.client = Some(Arc::new(client));
-                self.refresh().await;
-            }
-            Err(error) => self.change(|state| state.message = format!("无法打开实验节点：{error}")),
-        }
+        let client = NativeClient::open(&self.path, Ipv4Addr::UNSPECIFIED).await?;
+        self.invitation = std::fs::read(self.path.join("client.invitation"))
+            .ok()
+            .and_then(|bytes| ClientInvitation::decode(&bytes).ok());
+        self.client = Some(Arc::new(client));
+        self.refresh().await;
+        Ok(())
     }
 
     async fn perform(&mut self, action: Action) -> Result<(), ClientError> {
@@ -306,11 +316,11 @@ impl Controller {
     }
 
     fn require_new(&self) -> Result<(), ClientError> {
+        if self.lease.is_none() {
+            return Err("节点尚未打开".into());
+        }
         if self.client.is_some() || self.path.exists() {
             return Err("这份实验数据已经有一个网络节点".into());
-        }
-        if let Some(base) = self.path.parent() {
-            std::fs::create_dir_all(base)?;
         }
         Ok(())
     }
