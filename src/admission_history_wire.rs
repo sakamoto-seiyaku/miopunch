@@ -2,13 +2,14 @@
 //! long histories retain verified original records across explicit contacts.
 use std::{
     io,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex},
 };
 
 use iroh::endpoint::{ControlExchange, ControlMessageFormat};
 use p2panda_core::Hash;
 use serde::{Deserialize, Serialize};
 
+use crate::applied_history::AppliedHistory;
 use crate::management_auth::{ManagementAuth, NetworkAnchor};
 use crate::management_record::{
     HistoryRecord, MAX_PAGE_BYTES, MAX_PAGE_RECORDS, decode_raw_records, raw_records_page,
@@ -39,15 +40,14 @@ pub(crate) struct HistoryBinding {
 pub(crate) struct HistoryCheckpoint {
     pub(crate) binding: HistoryBinding,
     pub(crate) authorization: Hash,
-    #[serde(with = "crate::management_record::stored_records")]
-    pub(crate) records: Records,
+    pub(crate) records: AppliedHistory,
     pub(crate) complete: bool,
     #[serde(skip)]
-    prepared: Arc<OnceLock<PreparedHistory>>,
+    prepared: Arc<Mutex<Option<PreparedHistory>>>,
 }
 
-#[derive(Clone)]
 struct PreparedHistory {
+    count: usize,
     auth: ManagementAuth,
     prefix: Prefix,
 }
@@ -74,6 +74,21 @@ impl Prefix {
     }
 }
 
+// The verifier is borrowed exclusively for one live exchange. On cancellation,
+// its progress returns to the shared cache. A cached view is used only when its
+// count exactly matches the durable checkpoint's originals.
+struct Verifier {
+    cache: Arc<Mutex<Option<PreparedHistory>>>,
+    value: Option<PreparedHistory>,
+}
+
+impl Drop for Verifier {
+    fn drop(&mut self) {
+        let mut cache = self.cache.lock().expect("history verifier");
+        *cache = self.value.take();
+    }
+}
+
 impl HistoryCheckpoint {
     pub(crate) fn new(
         binding: HistoryBinding,
@@ -84,47 +99,43 @@ impl HistoryCheckpoint {
         Self {
             binding,
             authorization,
-            records,
+            records: records.into(),
             complete,
             prepared: Arc::default(),
         }
     }
 
-    /// Restore derived verification once at node load, outside contact clocks.
-    pub(crate) fn prepare(&self) -> io::Result<()> {
-        if self.prepared.get().is_some() {
-            return Ok(());
-        }
+    fn rebuild_verifier(&self) -> io::Result<PreparedHistory> {
         if self.binding.generation > i64::MAX as u64 {
             return Err(invalid());
         }
         let mut auth = ManagementAuth::new(self.binding.anchor);
         let mut prefix = Prefix::default();
-        for (header, body) in &self.records {
+        for (header, body) in self.records.iter() {
             let id = auth
                 .accept_record(header, body.as_deref())
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             prefix.push(id);
         }
-        let _ = self.prepared.set(PreparedHistory { auth, prefix });
+        Ok(PreparedHistory { count: self.records.len(), auth, prefix })
+    }
+
+    /// Restore derived verification once at node load, outside contact clocks.
+    pub(crate) fn prepare(&self) -> io::Result<()> {
+        let mut cached = self.prepared.lock().expect("history verifier");
+        if !cached.as_ref().is_some_and(|value| value.count == self.records.len()) {
+            *cached = Some(self.rebuild_verifier()?);
+        }
         Ok(())
     }
 
-    fn remember(&mut self, auth: &ManagementAuth, prefix: &Prefix) {
-        self.prepared = Arc::default();
-        let _ = self.prepared.set(PreparedHistory {
-            auth: auth.clone(),
-            prefix: prefix.clone(),
-        });
-    }
-
-    fn prepared(&self) -> io::Result<PreparedHistory> {
-        self.prepare()?;
-        Ok(self
-            .prepared
-            .get()
-            .expect("prepared admission prefix")
-            .clone())
+    fn verifier(&self) -> io::Result<Verifier> {
+        let mut cached = self.prepared.lock().expect("history verifier");
+        let value = match cached.take().filter(|value| value.count == self.records.len()) {
+            Some(value) => value,
+            None => self.rebuild_verifier()?,
+        };
+        Ok(Verifier { cache: self.prepared.clone(), value: Some(value) })
     }
 }
 
@@ -272,7 +283,7 @@ pub(crate) async fn receive<Fut>(
     status: u8,
     binding: HistoryBinding,
     previous: Option<HistoryCheckpoint>,
-    mut persist: impl FnMut(HistoryCheckpoint) -> Fut,
+    persist: impl FnMut(HistoryCheckpoint) -> Fut,
 ) -> io::Result<(Hash, Records, Option<ManagementAuth>)>
 where
     Fut: std::future::Future<Output = io::Result<()>>,
@@ -284,9 +295,23 @@ where
     if status != PAGED_HISTORY {
         return Err(invalid());
     }
+    receive_pages(exchange, binding, None, previous, persist).await
+}
+
+pub(crate) async fn receive_pages<Fut>(
+    exchange: &ControlExchange,
+    binding: HistoryBinding,
+    expected: Option<Hash>,
+    previous: Option<HistoryCheckpoint>,
+    mut persist: impl FnMut(HistoryCheckpoint) -> Fut,
+) -> io::Result<(Hash, Records, Option<ManagementAuth>)>
+where Fut: Future<Output = io::Result<()>> {
     let (authorization, total): (Hash, u64) =
         p2panda_core::cbor::decode_cbor(exchange.recv_message(OFFER).await?.as_slice())
             .map_err(|_| invalid())?;
+    if expected.is_some_and(|id| id != authorization) {
+        return Err(invalid());
+    }
     let total = usize::try_from(total).map_err(|_| invalid())?;
     if total == 0 {
         return Err(invalid());
@@ -294,10 +319,9 @@ where
     let mut checkpoint = previous
         .filter(|saved| saved.binding == binding && saved.authorization == authorization)
         .unwrap_or_else(|| HistoryCheckpoint::new(binding, authorization, Vec::new(), false));
-    let PreparedHistory {
-        auth: mut verified,
-        mut prefix,
-    } = checkpoint.prepared()?;
+    let mut verifier = checkpoint.verifier()?;
+    let prepared = verifier.value.as_mut().expect("prepared history");
+    let PreparedHistory { count, auth: verified, prefix } = prepared;
     exchange
         .send_message(CURSOR, &cursor_bytes(checkpoint.records.len(), &prefix))
         .await?;
@@ -309,11 +333,13 @@ where
         if accepted != 0 {
             return Err(invalid());
         }
-        checkpoint.records.clear();
+        checkpoint.records = AppliedHistory::default();
+        checkpoint.prepared = Arc::default();
+        verifier.cache = checkpoint.prepared.clone();
         checkpoint.complete = false;
-        verified = ManagementAuth::new(binding.anchor);
-        prefix = Prefix::default();
-        checkpoint.remember(&verified, &prefix);
+        *verified = ManagementAuth::new(binding.anchor);
+        *prefix = Prefix::default();
+        *count = 0;
         persist(checkpoint.clone()).await?;
     }
     if accepted > total {
@@ -324,7 +350,7 @@ where
         let start = bytes.get(..8).ok_or_else(invalid)?;
         let offset = usize::try_from(u64::from_be_bytes(start.try_into().unwrap()))
             .map_err(|_| invalid())?;
-        let mut page = decode_raw_records(&bytes[8..])?;
+        let page = decode_raw_records(&bytes[8..])?;
         if offset != checkpoint.records.len()
             || page.is_empty()
             || offset.checked_add(page.len()).is_none_or(|end| end > total)
@@ -336,17 +362,19 @@ where
                 .accept_record(header, body.as_deref())
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             prefix.push(id);
+            *count += 1;
         }
-        checkpoint.records.append(&mut page);
+        checkpoint.records.extend(page);
         checkpoint.complete = checkpoint.records.len() == total;
-        checkpoint.remember(&verified, &prefix);
         // Cursor and original bytes commit together before acknowledging them.
         persist(checkpoint.clone()).await?;
         exchange
             .send_message(CURSOR, &cursor_bytes(checkpoint.records.len(), &prefix))
             .await?;
     }
-    Ok((authorization, checkpoint.records, Some(verified)))
+    let records = checkpoint.records.to_vec();
+    let verified = verifier.value.take().expect("prepared history").auth;
+    Ok((authorization, records, Some(verified)))
 }
 
 fn invalid() -> io::Error {
@@ -481,6 +509,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn checkpoints_share_originals_and_reuse_only_the_matching_verifier() {
+        let (anchor, records, _, _) = signed_history();
+        let binding = HistoryBinding { anchor, provider: [1; 32], request: [2; 16], generation: 0 };
+        let checkpoint = HistoryCheckpoint::new(binding, anchor.genesis, records[..1].to_vec(), false);
+        checkpoint.prepare().unwrap();
+        let clone = checkpoint.clone();
+        assert_eq!(checkpoint.records[0].0.as_ptr(), clone.records[0].0.as_ptr());
+        let mut lease = checkpoint.verifier().unwrap();
+        let original = lease.value.as_ref().unwrap().auth.headers().as_ptr();
+        drop(lease);
+        lease = clone.verifier().unwrap();
+        assert_eq!(lease.value.as_ref().unwrap().auth.headers().as_ptr(), original);
+
+        // A record verified ahead of a failed commit cannot authorize a retry
+        // from the shorter durable prefix, even though both share this cache.
+        let value = lease.value.as_mut().unwrap();
+        value.auth.accept_record(&records[1].0, records[1].1.as_deref()).unwrap();
+        value.count += 1;
+        drop(lease);
+        let retry = checkpoint.verifier().unwrap();
+        assert_eq!(retry.value.as_ref().unwrap().count, 1);
+        assert_eq!(retry.value.as_ref().unwrap().auth.headers().len(), 1);
+    }
+
     #[tokio::test]
     async fn verified_prefix_survives_reopen_and_resumes_only_the_remaining_originals() {
         use crate::management_store::ManagementStore;
@@ -589,7 +642,7 @@ mod tests {
         .unwrap();
         assert!(stopped.is_err());
         let saved = store.admission_history_checkpoint().await.unwrap().unwrap();
-        assert_eq!(saved.records, records[..TARGET_RECORDS]);
+        assert_eq!(saved.records.to_vec(), records[..TARGET_RECORDS]);
         assert!(!saved.complete);
         assert_eq!(
             store.applied_count(),
@@ -600,7 +653,7 @@ mod tests {
         let store = ManagementStore::open(&path, anchor).await.unwrap();
         let previous = store.admission_history_checkpoint().await.unwrap().unwrap();
         assert_eq!(previous.binding, binding);
-        assert_eq!(previous.records, saved.records);
+        assert_eq!(previous.records.to_vec(), saved.records.to_vec());
         let received = tokio::time::timeout(
             Duration::from_secs(8),
             transfer(
@@ -620,7 +673,7 @@ mod tests {
         assert_eq!(received.2.unwrap().headers().len(), records.len());
         let completed = store.admission_history_checkpoint().await.unwrap().unwrap();
         assert!(completed.complete);
-        assert_eq!(completed.records, records);
+        assert_eq!(completed.records.to_vec(), records);
         assert_eq!(store.applied_count(), 0);
         store.clear_admission_history().await.unwrap();
         assert!(

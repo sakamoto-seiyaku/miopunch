@@ -413,6 +413,7 @@ impl NativeTerminal {
         let mut output = client.output.take().ok_or("terminal output unavailable")?;
         let (events, mut incoming) = mpsc::channel(terminal::QUEUE_CAPACITY);
         let result = {
+            let finish_sending = CancellationToken::new();
             let receiving = async {
                 loop {
                     let message = terminal::read_input(&mut reader).await?;
@@ -447,18 +448,27 @@ impl NativeTerminal {
                 drop(events);
                 Ok::<_, ClientError>(())
             };
-            let sending = async {
-                while let Some(message) = incoming.recv().await {
-                    self.authorize(owner)?;
-                    terminal::write_output(&mut writer, &message).await?;
-                }
-                Ok::<(), ClientError>(())
-            };
+            let sending = send_output_records(
+                &mut writer, &mut incoming, &finish_sending,
+                || self.authorize(owner).map(|_| ()),
+            );
             tokio::pin!(receiving, reading, sending);
             tokio::select! { biased;
                 _ = owner.cancel.cancelled() => Err("terminal authorization or attachment ended".into()),
                 _ = async { match connection { Some(c) => c.closed().await, None => std::future::pending().await } } => Err("terminal peer disconnected".into()),
-                result = &mut receiving => result,
+                result = &mut receiving => {
+                    match result {
+                        Err(error) => Err(error),
+                        Ok(()) => {
+                            finish_sending.cancel();
+                            tokio::select! { biased;
+                                _ = owner.cancel.cancelled() => Err("terminal attachment ended".into()),
+                                _ = async { match connection { Some(c) => c.closed().await, None => std::future::pending().await } } => Err("terminal peer disconnected".into()),
+                                result = tokio::time::timeout(Duration::from_secs(5), &mut sending) => result.map_err(|_| "terminal output drain timed out".into()).and_then(|result| result),
+                            }
+                        }
+                    }
+                },
                 result = &mut reading => {
                     if let Err(failure) = result { Err(failure) }
                     else {
@@ -484,7 +494,7 @@ impl NativeTerminal {
             result = tokio::time::timeout(Duration::from_secs(5), async {
                 terminal::write_output(&mut writer, &TerminalOutput::Detached).await?;
                 writer.finish()?;
-                if !match connection { Some(c) => c.received(b"Terminal operation completed", reader.read_chunk()).await, None => reader.read_chunk().await.is_ok_and(|b| b.is_empty()) } {
+                if !match connection { Some(c) => c.received(b"Terminal operation completed", receive_detach_receipt(&mut reader)).await, None => receive_detach_receipt(&mut reader).await.is_ok() } {
                     return Err("terminal consumer did not acknowledge detach".into());
                 }
                 Ok::<_, ClientError>(())
@@ -1006,6 +1016,38 @@ impl NativeClient {
     }
 }
 
+async fn send_output_records(
+    writer: &mut crate::data_stream::DataWriter,
+    incoming: &mut mpsc::Receiver<TerminalOutput>,
+    finish: &CancellationToken,
+    mut authorize: impl FnMut() -> Result<(), ClientError>,
+) -> Result<(), ClientError> {
+    loop {
+        let message = tokio::select! { biased;
+            _ = finish.cancelled() => return Ok(()),
+            message = incoming.recv() => match message { Some(message) => message, None => return Ok(()) },
+        };
+        authorize()?;
+        // A normal detach may discard queued output, but must finish the record
+        // already being written before appending the Detached record.
+        terminal::write_output(writer, &message).await?;
+    }
+}
+
+async fn receive_detach_receipt(
+    reader: &mut crate::data_stream::DataReader,
+) -> std::io::Result<Vec<u8>> {
+    loop {
+        let bytes = reader.read_chunk().await?;
+        if bytes.is_empty() {
+            return Ok(bytes);
+        }
+        // Input already in flight when the workspace ended precedes the
+        // receipt. Its framing stays intact; no input is executed after close.
+        terminal::input_record(&bytes)?;
+    }
+}
+
 fn terminal_origin(
     transport: &ServiceTransport,
     stream: u64,
@@ -1021,4 +1063,81 @@ fn terminal_origin(
             .map_err(|_| "terminal origin unavailable")?;
     }
     Ok(ChannelOrigin { connection, stream })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn normal_detach_finishes_partial_output_before_detached() {
+        let (stream, mut outbound, _inbound) = DataStream::local(8);
+        let (mut writer, _) = stream.split();
+        let (events, mut incoming) = mpsc::channel(2);
+        let payload = vec![b'P'; terminal::MAX_BYTES];
+        events
+            .try_send(TerminalOutput::Bytes {
+                data: payload.clone(),
+            })
+            .unwrap();
+        events
+            .try_send(TerminalOutput::Bytes {
+                data: b"queued".to_vec(),
+            })
+            .unwrap();
+        let finish = CancellationToken::new();
+        let sending = async {
+            send_output_records(&mut writer, &mut incoming, &finish, || Ok(()))
+                .await
+                .unwrap();
+            terminal::write_output(&mut writer, &TerminalOutput::Detached)
+                .await
+                .unwrap();
+            writer.finish().unwrap();
+        };
+        let peer = async {
+            assert_eq!(
+                outbound.read_u32().await.unwrap() as usize,
+                terminal::MAX_BYTES + 1
+            );
+            assert_eq!(outbound.read_u8().await.unwrap(), 1);
+            let mut observed = vec![0; terminal::MAX_BYTES];
+            outbound.read_exact(&mut observed[..16]).await.unwrap();
+            finish.cancel();
+            outbound.read_exact(&mut observed[16..]).await.unwrap();
+            assert_eq!(observed, payload);
+            assert_eq!(outbound.read_u32().await.unwrap(), 1);
+            assert_eq!(outbound.read_u8().await.unwrap(), 3);
+            assert_eq!(outbound.read(&mut [0]).await.unwrap(), 0);
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(sending, peer)
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn detach_receipt_drains_in_flight_input_without_executing_it() {
+        let (stream, _outbound, mut inbound) = DataStream::local(64);
+        let (_, mut reader) = stream.split();
+        // This prefix and input byte have already been consumed by the normal
+        // input loop when the provider decides to end the attachment.
+        inbound.write_u32(4).await.unwrap();
+        inbound.write_all(&[1, b'a']).await.unwrap();
+        {
+            let reading = terminal::read_input(&mut reader);
+            tokio::pin!(reading);
+            assert!(futures_util::poll!(&mut reading).is_pending());
+        }
+        inbound.write_all(b"bc").await.unwrap();
+        inbound.write_u32(0).await.unwrap();
+        assert!(
+            receive_detach_receipt(&mut reader)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

@@ -13,9 +13,8 @@
 //!   - Each [`ActiveRelayActor`] will try and maintain a connection with the relay server.
 //!     - If connections fail, exponential backoff is used for reconnections.
 //! - When `AsyncUdpSocket` needs to send datagrams:
-//!   - It puts them on a queue to the [`RelayActor`].
-//!   - The [`RelayActor`] ensures the correct [`ActiveRelayActor`] is running and
-//!     forwards datagrams to it.
+//!   - The [`RelayActor`] resolves the correct [`ActiveRelayActor`] and ensures it is running.
+//!   - The sender reserves capacity directly on that relay's bounded datagram queue.
 //!   - The ActiveRelayActor sends datagrams directly to the relay server.
 //! - The relay receive path is:
 //!   - Whenever [`ActiveRelayActor`] is connected it reads from the underlying `TcpStream`.
@@ -97,7 +96,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// This value is set to 3 times the QUIC initial Probe Timeout (PTO).
 const UNDELIVERABLE_DATAGRAM_TIMEOUT: Duration = Duration::from_secs(3);
 
-fn trace_datagrams(stage: &str, relay: &RelayUrl, peer: EndpointId, datagrams: &Datagrams) {
+pub(super) fn trace_datagrams(stage: &str, relay: &RelayUrl, peer: EndpointId, datagrams: &Datagrams) {
     if relay_diagnostics_enabled() {
         let size = datagrams
             .segment_size
@@ -969,7 +968,14 @@ impl ConnectedRelayState {
     }
 }
 
+#[derive(Debug)]
 pub(super) enum RelayActorMessage {
+    ResolveSendRoute {
+        url: RelayUrl,
+        remote_endpoint: EndpointId,
+        exact: Option<Arc<super::super::RelayBootstrap>>,
+        reply: oneshot::Sender<Option<RelaySendRoute>>,
+    },
     MaybeCloseRelaysOnRebind,
     NetworkChange {
         report: Report,
@@ -981,12 +987,17 @@ pub(super) enum RelayActorMessage {
     CheckConnectionAfterNetworkChange,
 }
 
+#[derive(Debug)]
+pub(super) struct RelaySendRoute {
+    pub(super) url: RelayUrl,
+    pub(super) queue: mpsc::Sender<RelaySendItem>,
+    pub(super) unavailable: watch::Receiver<bool>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct RelaySendItem {
     /// The destination for the datagrams.
     pub(crate) remote_endpoint: EndpointId,
-    /// The home relay of the remote endpoint.
-    pub(crate) url: RelayUrl,
     /// One or more datagrams to send.
     pub(crate) datagrams: Datagrams,
     /// A scoped bootstrap attempt must send through its own relay.
@@ -1216,11 +1227,7 @@ impl RelayActor {
     pub(super) async fn run(
         mut self,
         mut receiver: mpsc::Receiver<RelayActorMessage>,
-        mut datagram_send_channel: mpsc::Receiver<RelaySendItem>,
     ) {
-        // When this future is present, it is sending pending datagrams to an
-        // ActiveRelayActor.  We can not process further datagrams during this time.
-        let mut datagram_send_fut = std::pin::pin!(MaybeFuture::None);
         let mut home_retry = std::pin::pin!(MaybeFuture::None);
         let mut home_backoff = ActiveRelayActor::build_backoff();
         let mut failed_homes = BTreeSet::new();
@@ -1284,23 +1291,6 @@ impl RelayActor {
                     let cancel_token = self.cancel_token.child_token();
                     cancel_token.run_until_cancelled(self.handle_msg(msg)).await;
                 }
-                // Only poll for new datagrams if we are not blocked on sending them.
-                item = datagram_send_channel.recv(), if datagram_send_fut.is_none() => {
-                    let Some(item) = item else {
-                        debug!("Datagram send channel dropped, shutting down.");
-                        break;
-                    };
-                    let token = self.cancel_token.child_token();
-                    if let Some(Some(fut)) = token.run_until_cancelled(
-                        self.try_send_datagram(item)
-                    ).await {
-                        datagram_send_fut.as_mut().set_future(fut);
-                    }
-                }
-                // Only poll this future if it is in use.
-                _ = &mut datagram_send_fut, if datagram_send_fut.is_some() => {
-                    datagram_send_fut.as_mut().set_none();
-                }
             }
         }
 
@@ -1315,6 +1305,13 @@ impl RelayActor {
 
     async fn handle_msg(&mut self, msg: RelayActorMessage) {
         match msg {
+            RelayActorMessage::ResolveSendRoute { url, remote_endpoint, exact, reply } => {
+                // Abandoned route requests do not start or resurrect a relay.
+                if !reply.is_closed() {
+                    let route = self.resolve_send_route(url, remote_endpoint, exact).await;
+                    let _ = reply.send(route);
+                }
+            }
             RelayActorMessage::NetworkChange { report } => {
                 self.on_network_change(report).await;
             }
@@ -1327,37 +1324,34 @@ impl RelayActor {
         }
     }
 
-    /// Sends datagrams to the correct [`ActiveRelayActor`], or returns a future.
-    ///
-    /// If the datagram can not be sent immediately, because the destination channel is
-    /// full, a future is returned that will complete once the datagrams have been sent to
-    /// the [`ActiveRelayActor`].
-    async fn try_send_datagram(
+    /// Resolve a queue without waiting for its datagram capacity. Senders poll
+    /// that actual queue directly, so a full relay cannot block another relay.
+    async fn resolve_send_route(
         &mut self,
-        item: RelaySendItem,
-    ) -> Option<impl Future<Output = ()> + use<>> {
-        if item.relay_released() {
+        url: RelayUrl,
+        remote_endpoint: EndpointId,
+        exact: Option<Arc<super::super::RelayBootstrap>>,
+    ) -> Option<RelaySendRoute> {
+        if exact.as_ref().is_some_and(|route| route.released.load(Ordering::Acquire)) {
             return None;
         }
-        let url = item.url.clone();
         let start = Instant::now();
-        let handle = if item.exact.is_some() {
-            self.active_relay_handle(item.url.clone())
+        let handle = if exact.is_some() {
+            self.active_relay_handle(url.clone()).map(|handle| (url.clone(), handle))
         } else {
-            self.active_relay_handle_for_endpoint(&item.url, &item.remote_endpoint)
+            self.active_relay_handle_for_endpoint(&url, &remote_endpoint)
                 .await
         };
-        if let Some(route) = &item.exact
+        if let Some(route) = &exact
             && let Some(watch) = route.watch_unavailable.lock().unwrap().take()
-            && let Some(handle) = &handle
+            && let Some((_, handle)) = &handle
         {
             let _ = watch.send(handle.unavailable.clone());
         }
-        let Some(handle) = handle else {
+        let Some((actual_url, handle)) = handle else {
             warn!(?url, "Dropped datagram(s): relay resource is forbidden.");
             return None;
         };
-        trace_datagrams("relay-queued", &url, item.remote_endpoint, &item.datagrams);
         if start.elapsed() >= Duration::from_millis(10) {
             relay_diagnostic(format_args!(
                 "route-lookup-slow relay={} elapsed_ms={}",
@@ -1365,26 +1359,11 @@ impl RelayActor {
                 start.elapsed().as_millis()
             ));
         }
-        match handle.datagrams_send_queue.try_send(item) {
-            Ok(()) => None,
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                warn!(?url, "Dropped datagram(s): ActiveRelayActor closed.");
-                None
-            }
-            Err(mpsc::error::TrySendError::Full(item)) => {
-                relay_diagnostic(format_args!(
-                    "send-queue-full relay={}",
-                    url.host_str().unwrap_or_default()
-                ));
-                let sender = handle.datagrams_send_queue.clone();
-                let fut = async move {
-                    if sender.send(item).await.is_err() {
-                        warn!(?url, "Dropped datagram(s): ActiveRelayActor closed.");
-                    }
-                };
-                Some(fut)
-            }
-        }
+        Some(RelaySendRoute {
+            url: actual_url,
+            queue: handle.datagrams_send_queue,
+            unavailable: handle.unavailable,
+        })
     }
 
     async fn on_network_change(&mut self, report: Report) {
@@ -1469,14 +1448,14 @@ impl RelayActor {
         &mut self,
         url: &RelayUrl,
         remote_endpoint: &EndpointId,
-    ) -> Option<ActiveRelayHandle> {
+    ) -> Option<(RelayUrl, ActiveRelayHandle)> {
         if self
             .config
             .resource_policy
             .allows(url, crate::endpoint::RelayResourceUse::DataRelay)
             && let Some(handle) = self.active_relays.get(url)
         {
-            return Some(handle.clone());
+            return Some((url.clone(), handle.clone()));
         }
 
         let mut found_relay: Option<RelayUrl> = None;
@@ -1525,7 +1504,7 @@ impl RelayActor {
             ));
         }
         let url = found_relay.unwrap_or(url.clone());
-        self.active_relay_handle(url)
+        self.active_relay_handle(url.clone()).map(|handle| (url, handle))
     }
 
     /// Returns the handle of the [`ActiveRelayActor`].
@@ -1718,6 +1697,152 @@ struct ActiveRelayHandle {
     unavailable: watch::Receiver<bool>,
 }
 
+/// Exercise the real sender/actor boundary while one bounded relay egress is
+/// deliberately not consumed. The other egress uses an ordinary relay client.
+#[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+pub(super) async fn test_relay_send_isolation(
+    healthy_url: RelayUrl,
+    tls_config: rustls::ClientConfig,
+) -> std::io::Result<()> {
+    use std::{future::poll_fn, io, task::Poll};
+
+    use super::RelaySender;
+    use crate::socket::transports::Transmit;
+
+    let echo_key = SecretKey::from_bytes(&[8; 32]);
+    let peer = echo_key.public();
+    let mut echo =
+        relay::client::ClientBuilder::new(healthy_url.clone(), echo_key, DnsResolver::new())
+            .tls_client_config(tls_config.clone())
+            .connect()
+            .await
+            .map_err(io::Error::other)?;
+    let _echo_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        while let Some(message) = echo.next().await {
+            let response = match message.map_err(io::Error::other)? {
+                RelayToClientMsg::Datagrams {
+                    remote_endpoint_id,
+                    datagrams,
+                } => ClientToRelayMsg::Datagrams {
+                    dst_endpoint_id: remote_endpoint_id,
+                    datagrams,
+                },
+                RelayToClientMsg::Ping(data) => ClientToRelayMsg::Pong(data),
+                _ => continue,
+            };
+            echo.send(response).await.map_err(io::Error::other)?;
+        }
+        Ok::<_, io::Error>(())
+    }));
+    let config = Config {
+        initial_home: None,
+        resource_policy: Default::default(),
+        my_relay: Default::default(),
+        secret_key: SecretKey::from_bytes(&[1; 32]),
+        dns_resolver: DnsResolver::new(),
+        proxy_url: None,
+        ipv6_reported: Arc::new(AtomicBool::new(false)),
+        tls_config,
+        metrics: Default::default(),
+        relay_map: RelayMap::empty(),
+    };
+    let policy = config.resource_policy.clone();
+    let cancel = CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let (received, mut responses) = mpsc::channel(16);
+    let mut actor = RelayActor::new(config, received, cancel.clone());
+    let stalled_url: RelayUrl = "https://stalled.invalid".parse().unwrap();
+    let (stalled_queue, mut stalled_exit) = mpsc::channel(64);
+    let (prio, _prio_rx) = mpsc::channel(32);
+    let (inbox, _inbox_rx) = mpsc::channel(64);
+    actor.active_relays.insert(
+        stalled_url.clone(),
+        ActiveRelayHandle {
+            prio_inbox_addr: prio,
+            inbox_addr: inbox,
+            datagrams_send_queue: stalled_queue,
+            unavailable: watch::channel(false).1,
+        },
+    );
+    // Resolve B before the blocked A fixture, which intentionally has no
+    // priority-message consumer, could participate in an unrelated route lookup.
+    actor.active_relay_handle(healthy_url.clone()).unwrap();
+    let (actor_tx, actor_rx) = mpsc::channel(256);
+    let mut sender = RelaySender {
+        actor: tokio_util::sync::PollSender::new(actor_tx),
+        routes: BTreeMap::new(),
+        resource_policy: policy,
+    };
+    let actor_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(actor.run(actor_rx)));
+    for index in 0u32..64 {
+        let contents = index.to_be_bytes();
+        let transmit = Transmit {
+            ecn: None,
+            contents: &contents,
+            segment_size: None,
+        };
+        poll_fn(|cx| sender.poll_send(cx, stalled_url.clone(), peer, &transmit, None)).await?;
+    }
+    let pending = Transmit {
+        ecn: None,
+        contents: b"pending-A",
+        segment_size: None,
+    };
+    let healthy = Transmit {
+        ecn: None,
+        contents: b"healthy-B",
+        segment_size: None,
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        poll_fn(|cx| {
+            // One endpoint driver uses the same cx/waker for both destinations.
+            assert!(
+                sender
+                    .poll_send(cx, stalled_url.clone(), peer, &pending, None)
+                    .is_pending()
+            );
+            match sender.poll_send(cx, healthy_url.clone(), peer, &healthy, None) {
+                Poll::Ready(result) => Poll::Ready(result),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await?;
+        let response = responses
+            .recv()
+            .await
+            .ok_or_else(|| io::Error::other("relay receiver closed"))?;
+        assert_eq!(response.url, healthy_url);
+        assert_eq!(response.src, peer);
+        assert_eq!(response.datagrams.contents.as_ref(), b"healthy-B");
+        Ok::<_, io::Error>(())
+    })
+    .await
+    .map_err(io::Error::other)??;
+    assert_eq!(
+        stalled_exit.len(),
+        64,
+        "A was not drained to let B progress"
+    );
+    for index in 0u32..64 {
+        let item = stalled_exit.recv().await.unwrap();
+        assert_eq!(item.datagrams.contents.as_ref(), index.to_be_bytes());
+    }
+    poll_fn(|cx| sender.poll_send(cx, stalled_url.clone(), peer, &pending, None)).await?;
+    assert_eq!(
+        stalled_exit
+            .recv()
+            .await
+            .unwrap()
+            .datagrams
+            .contents
+            .as_ref(),
+        b"pending-A"
+    );
+    cancel.cancel();
+    actor_task.await.map_err(io::Error::other)?;
+    Ok(())
+}
+
 /// A single datagram received from a relay server.
 ///
 /// This could be either a QUIC or DISCO packet.
@@ -1849,7 +1974,6 @@ mod tests {
             info_span!("echo-endpoint"),
         );
         let echo_task = tokio::spawn({
-            let relay_url = relay_url.clone();
             async move {
                 loop {
                     let datagram = recv_datagram_rx.recv().await;
@@ -1862,7 +1986,6 @@ mod tests {
                         info!(from = %src.fmt_short(), "Received datagram");
                         let send = RelaySendItem {
                             remote_endpoint: src,
-                            url: relay_url.clone(),
                             datagrams,
                             exact: None,
                         };
@@ -1952,7 +2075,6 @@ mod tests {
         info!("first echo");
         let hello_send_item = RelaySendItem {
             remote_endpoint: peer_endpoint,
-            url: relay_url.clone(),
             datagrams: Datagrams::from(b"hello"),
             exact: None,
         };

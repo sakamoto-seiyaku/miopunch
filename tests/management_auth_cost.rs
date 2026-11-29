@@ -133,6 +133,52 @@ fn measurement(label: &str, count: usize, start: Instant, before: u64) {
     );
 }
 
+#[test]
+#[ignore = "explicit identity-growth cost measurement"]
+fn identity_growth_retains_historical_authorization() {
+    let root = SigningKey::from_bytes(&[1; 32]);
+    for count in [128, 512] {
+        let (anchor, mut records, _, _) = fixture(1);
+        let mut identities = Vec::new();
+        for index in 1..count {
+            let mut seed = [0u8; 32];
+            seed[..8].copy_from_slice(&(index as u64 + 10).to_le_bytes());
+            let identity = SigningKey::from_bytes(&seed).verifying_key();
+            records.push(signed(
+                &root,
+                &root,
+                GroupAction::Add {
+                    member: GroupMember::Individual(identity),
+                    access: Access::read(),
+                },
+                vec![Hash::digest(records.last().unwrap())],
+                index as u128,
+            ));
+            identities.push(identity);
+        }
+        let mut auth = ManagementAuth::new(anchor);
+        let before = BYTES.load(Ordering::Relaxed);
+        let start = Instant::now();
+        for bytes in &records {
+            auth.accept(bytes).unwrap();
+        }
+        measurement("identity_growth_append", count, start, before);
+        assert_eq!(auth.nodes().len(), count);
+        let early = auth.nodes_at(&[Hash::digest(&records[1])]).unwrap();
+        assert!(early.iter().any(|(id, _)| *id == identities[0]));
+        assert!(
+            !early
+                .iter()
+                .any(|(id, _)| *id == *identities.last().unwrap())
+        );
+        let before = BYTES.load(Ordering::Relaxed);
+        let start = Instant::now();
+        let reopened = ManagementAuth::replay(anchor, &records).unwrap();
+        measurement("identity_growth_replay", count, start, before);
+        assert_eq!(reopened.nodes().len(), count);
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "explicit cost measurement; see module command"]
 async fn sequential_append_reopen_and_concurrent_strong_remove_cost() {

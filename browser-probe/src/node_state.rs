@@ -120,6 +120,20 @@ impl BrowserGate {
         Ok(result)
     }
 
+    /// The caller only changes management originals and pending predecessors.
+    pub(super) async fn update_history(
+        &self,
+        edit: impl FnOnce(&mut SavedNode) -> Result<(), JsValue>,
+    ) -> Result<(), JsValue> {
+        let (saved, mut write) = self.write_node().await?;
+        let mut next = saved.clone();
+        edit(&mut next)?;
+        if next.records.len() != saved.records.len() || next.pending != saved.pending {
+            write.version.persist_replica(&saved, &next).await?;
+        }
+        Ok(())
+    }
+
     /// Once a verified page enters IndexedDB, publish that commit even when the
     /// exchange reaches its deadline and drops the waiting receiver.
     pub(super) async fn update_saved_owned<T: 'static>(
@@ -296,7 +310,7 @@ impl SavedNode {
                 .admission_history
                 .iter()
                 .chain(node.rotation_history.iter())
-                .flat_map(|page| &page.records);
+                .flat_map(|page| page.records.iter());
             for record in node.records.iter().chain(staged) {
                 remaining = remaining
                     .saturating_sub(crate::management_record::stored_records::json_size(record));

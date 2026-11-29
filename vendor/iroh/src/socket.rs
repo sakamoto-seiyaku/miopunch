@@ -1551,6 +1551,11 @@ pub enum BindError {
 }
 
 impl EndpointInner {
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn interface_state(&self) -> n0_watcher::Direct<netmon::State> {
+        self.local_interfaces_watcher.clone()
+    }
+
     pub(crate) async fn shutdown_custom_transports(&self) {
         for handler in &self.sock.custom_shutdown {
             let _ = time::timeout(Duration::from_secs(1), handler.close()).await;

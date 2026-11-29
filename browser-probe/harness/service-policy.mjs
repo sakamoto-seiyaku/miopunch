@@ -65,6 +65,13 @@ async function dispatch({ actor: name, op, args = [] }) {
     await actor.page.evaluate(async () => { await window.node?.close(); });
     await load(actor); return true;
   }
+  if (op === 'grant_clipboard') {
+    await actor.context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: address });
+    await actor.page.bringToFront();
+    return actor.page.evaluate(() => ({ focused: document.hasFocus(), visible: document.visibilityState === 'visible' }));
+  }
+  if (op === 'copy_text') return actor.page.evaluate(text => navigator.clipboard.writeText(text), args[0]);
+  if (op === 'read_text') return actor.page.evaluate(() => navigator.clipboard.readText());
   if (op === 'api') return actor.page.evaluate(() => Object.fromEntries(['create', 'join', 'pair'].map(name => [name, typeof window.api.BrowserNetwork[name] === 'function'])));
   if (op === 'start') return actor.page.evaluate(async ([action, config, invitation]) => {
     window.node = await window.api.BrowserNetwork[action](config, invitation);
@@ -108,7 +115,7 @@ async function dispatch({ actor: name, op, args = [] }) {
     if (method === 'issue_guest') values[1] = BigInt(values[1]);
     if (['issue_precode', 'precode_invitation'].includes(method)) values = values.map(value => value == null ? value : BigInt(value));
     const result = await window.node[method](...values);
-    if (['status', 'admission_requests', 'file_status', 'service_status', 'guest_status', 'sync_services', 'redeem_guest', 'end_guest'].includes(method)) return JSON.parse(result);
+    if (['status', 'admission_requests', 'file_status', 'service_status', 'guest_status', 'sync_services', 'redeem_guest', 'end_guest', 'clipboard_status', 'enable_clipboard', 'disable_clipboard', 'start_clipboard', 'stop_clipboard', 'terminal_status', 'request_terminal', 'attach_terminal', 'read_terminal', 'detach_terminal'].includes(method)) return JSON.parse(result);
     return result ?? null;
   }, [op, args]);
 }

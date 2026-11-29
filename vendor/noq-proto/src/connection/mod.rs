@@ -1165,9 +1165,24 @@ impl Connection {
         max_datagrams: NonZeroUsize,
         buf: &mut Vec<u8>,
     ) -> Option<crate::SocketTransmit> {
+        self.poll_transmit_with_socket_options(now, max_datagrams, buf, &mut |_| {
+            Some(max_datagrams)
+        })
+    }
+
+    /// Build a transmit on eligible bindings, using each binding's batch limit.
+    /// Returning `None` from `path_options` leaves the path's frames queued and
+    /// allows other bindings to advance. Off-path probes use their actual binding.
+    pub fn poll_transmit_with_socket_options(
+        &mut self,
+        now: Instant,
+        max_datagrams: NonZeroUsize,
+        buf: &mut Vec<u8>,
+        path_options: &mut dyn FnMut(FourTuple) -> Option<NonZeroUsize>,
+    ) -> Option<crate::SocketTransmit> {
         self.transmit_local_socket = None;
         self.transmit_requires_application_permission = false;
-        let transmit = self.poll_transmit_inner(now, max_datagrams, buf)?;
+        let transmit = self.poll_transmit_inner(now, max_datagrams, buf, path_options)?;
         Some(crate::SocketTransmit::new(
             transmit,
             self.transmit_local_socket,
@@ -1180,6 +1195,7 @@ impl Connection {
         now: Instant,
         max_datagrams: NonZeroUsize,
         buf: &mut Vec<u8>,
+        path_options: &mut dyn FnMut(FourTuple) -> Option<NonZeroUsize>,
     ) -> Option<Transmit> {
         let max_datagrams = match self.config.enable_segmentation_offload {
             false => NonZeroUsize::MIN,
@@ -1242,16 +1258,20 @@ impl Connection {
                             || path.data.return_path_probes.strong_count() != 0)
                             && path.data.validated
                             && path.data.local_status() == PathStatus::Backup
+                            && path_options(path.data.network_path).is_some()
                     }))
                 .then_some(*id)
             });
-        if !connection_close_pending && let Some(path_id) = ack_backup {
+        if !connection_close_pending
+            && let Some(path_id) = ack_backup
+            && let Some(path_limit) = path_options(self.path_data(path_id).network_path)
+        {
             let info = self.scheduling_info(path_id);
             if let Some(transmit) = self.poll_transmit_on_path(
                 now,
                 buf,
                 path_id,
-                max_datagrams,
+                max_datagrams.min(path_limit),
                 &info,
                 connection_close_pending,
             ) {
@@ -1266,7 +1286,7 @@ impl Connection {
         let mut next_path_id = self.paths.first_entry().map(|e| *e.key());
         while let Some(path_id) = next_path_id {
             if !connection_close_pending
-                && let Some(transmit) = self.poll_transmit_off_path(now, buf, path_id)
+                && let Some(transmit) = self.poll_transmit_off_path(now, buf, path_id, path_options)
             {
                 #[cfg(test)]
                 {
@@ -1276,14 +1296,16 @@ impl Connection {
             }
 
             let info = self.scheduling_info(path_id);
-            if let Some(transmit) = self.poll_transmit_on_path(
-                now,
-                buf,
-                path_id,
-                max_datagrams,
-                &info,
-                connection_close_pending,
-            ) {
+            if let Some(path_limit) = path_options(self.path_data(path_id).network_path)
+                && let Some(transmit) = self.poll_transmit_on_path(
+                    now,
+                    buf,
+                    path_id,
+                    max_datagrams.min(path_limit),
+                    &info,
+                    connection_close_pending,
+                )
+            {
                 #[cfg(test)]
                 {
                     self.partial_stats.transmits_tx += 1;
@@ -1311,7 +1333,9 @@ impl Connection {
             // Try MTU probing now
             let mut next_path_id = self.paths.first_entry().map(|e| *e.key());
             while let Some(path_id) = next_path_id {
-                if let Some(transmit) = self.poll_transmit_mtu_probe(now, buf, path_id) {
+                if path_options(self.path_data(path_id).network_path).is_some()
+                    && let Some(transmit) = self.poll_transmit_mtu_probe(now, buf, path_id)
+                {
                     #[cfg(test)]
                     {
                         self.partial_stats.transmits_tx += 1;
@@ -1502,14 +1526,17 @@ impl Connection {
         now: Instant,
         buf: &mut Vec<u8>,
         path_id: PathId,
+        path_options: &mut dyn FnMut(FourTuple) -> Option<NonZeroUsize>,
     ) -> Option<Transmit> {
-        if let Some(challenge) = self.send_prev_path_challenge(now, buf, path_id) {
+        if let Some(challenge) = self.send_prev_path_challenge(now, buf, path_id, path_options) {
             return Some(challenge);
         }
-        if let Some(response) = self.send_off_path_path_response(now, buf, path_id) {
+        if let Some(response) = self.send_off_path_path_response(now, buf, path_id, path_options) {
             return Some(response);
         }
-        if let Some(challenge) = self.send_nat_traversal_path_challenge(now, buf, path_id) {
+        if let Some(challenge) =
+            self.send_nat_traversal_path_challenge(now, buf, path_id, path_options)
+        {
             return Some(challenge);
         }
         None
@@ -2252,11 +2279,13 @@ impl Connection {
         now: Instant,
         buf: &mut Vec<u8>,
         path_id: PathId,
+        path_options: &mut dyn FnMut(FourTuple) -> Option<NonZeroUsize>,
     ) -> Option<Transmit> {
         let (prev_cid, prev_path) = self.paths.get_mut(&path_id)?.prev.as_mut()?;
         if !prev_path.pending_challenge {
             return None;
         };
+        path_options(prev_path.network_path)?;
         prev_path.pending_challenge = false;
         let token = self.rng.random();
         let network_path = prev_path.network_path;
@@ -2313,6 +2342,7 @@ impl Connection {
         now: Instant,
         buf: &mut Vec<u8>,
         path_id: PathId,
+        path_options: &mut dyn FnMut(FourTuple) -> Option<NonZeroUsize>,
     ) -> Option<Transmit> {
         let network_path = self
             .paths
@@ -2324,18 +2354,23 @@ impl Connection {
             .off_path_responses(network_path)
             .rev()
             .find(|(_, response_path)| {
-                self.retained_nat_mappings.contains_key(&Self::canonical_nat_mapping(*response_path))
-                    || self.find_validated_path_on_network_path(*response_path).is_some()
-                    || self.nat_traversal_probe_gate.as_ref().is_none_or(|permit| {
-                        self.nat_traversal_probes_permitted
-                            && !self.nat_traversal_probes_paused(
-                                response_path.remote.ip().to_canonical().is_ipv6(),
-                            )
-                            && permit(SocketAddr::new(
-                                response_path.remote.ip().to_canonical(),
-                                response_path.remote.port(),
-                            ))
-                    })
+                path_options(*response_path).is_some()
+                    && (self
+                        .retained_nat_mappings
+                        .contains_key(&Self::canonical_nat_mapping(*response_path))
+                        || self
+                            .find_validated_path_on_network_path(*response_path)
+                            .is_some()
+                        || self.nat_traversal_probe_gate.as_ref().is_none_or(|permit| {
+                            self.nat_traversal_probes_permitted
+                                && !self.nat_traversal_probes_paused(
+                                    response_path.remote.ip().to_canonical().is_ipv6(),
+                                )
+                                && permit(SocketAddr::new(
+                                    response_path.remote.ip().to_canonical(),
+                                    response_path.remote.port(),
+                                ))
+                        }))
             })?;
         let cid_queue = self.remote_cids.get_mut(&path_id)?;
         let pns = self.spaces[SpaceKind::Data].for_path(path_id);
@@ -2404,6 +2439,7 @@ impl Connection {
         now: Instant,
         buf: &mut Vec<u8>,
         path_id: PathId,
+        path_options: &mut dyn FnMut(FourTuple) -> Option<NonZeroUsize>,
     ) -> Option<Transmit> {
         if !self.nat_traversal_probes_permitted {
             return None;
@@ -2413,6 +2449,7 @@ impl Connection {
             self.ipv6_nat_traversal_probes_paused,
             self.nat_traversal_probe_gate.as_deref(),
         )?;
+        path_options(FourTuple::from_remote(remote.into()))?;
 
         if !self.paths.get(&path_id)?.data.validated {
             // Path is not usable for probing

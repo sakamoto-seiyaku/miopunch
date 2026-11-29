@@ -1,8 +1,9 @@
 //! Ordinary native application streams on the node-owned member connection.
 use std::{
+    collections::BTreeMap,
     future::{Future, pending},
     io,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
@@ -19,59 +20,64 @@ use tokio::{task::JoinSet, time::Instant};
 
 use crate::{data_stream::DataStream, native_client::ClientError, resources::ResourceEndpoint};
 
-#[derive(Clone, Copy)]
-#[repr(u8)]
-pub(crate) enum MemberService {
-    Ping = 0,
-    Files = 1,
-    Terminal = 2,
-    Clipboard = 3,
-    TcpForward = 4,
-    UdpForward = 5,
-    Web = 6,
+pub(crate) use crate::member_service::MemberService;
+
+/// Serialize connection setup for a single peer, including dedicated-ALPN
+/// fallback. Once a stream has opened it no longer holds the dial queue.
+#[derive(Default)]
+pub(crate) struct PeerDials {
+    dials: Mutex<BTreeMap<EndpointId, Weak<tokio::sync::Mutex<()>>>>,
 }
 
-impl MemberService {
-    pub(crate) async fn open(self, connection: &MemberConnection) -> io::Result<MemberStream> {
-        let mut stream = connection.open_bi().await?;
-        stream
-            .streams()
-            .0
-            .write_all(&[self as u8])
-            .await
-            .map_err(io::Error::other)?;
-        Ok(stream)
-    }
-
-    const ALL: [Self; 7] = [
-        Self::Ping,
-        Self::Files,
-        Self::Terminal,
-        Self::Clipboard,
-        Self::TcpForward,
-        Self::UdpForward,
-        Self::Web,
-    ];
-
-    fn legacy_alpn(self) -> &'static [u8] {
-        match self {
-            Self::Ping => crate::native_client::MEMBER_MESSAGE,
-            Self::Files => crate::file_transfer::FILE_ALPN,
-            Self::Terminal => crate::terminal::TERMINAL_ALPN,
-            Self::Clipboard => crate::clipboard::CLIPBOARD_ALPN,
-            Self::TcpForward => crate::forwarding::TCP_ALPN,
-            Self::UdpForward => crate::forwarding::UDP_ALPN,
-            Self::Web => crate::web::WEB_ALPN,
-        }
-    }
+// Only setup callers retain this peer's queue. Borrowing the Tokio guard keeps
+// it before this owner in drop order, so the last completion or cancellation
+// removes the key without racing a new caller which joins the same queue.
+struct PeerDial<'a> {
+    dials: &'a Mutex<BTreeMap<EndpointId, Weak<tokio::sync::Mutex<()>>>>,
+    peer: EndpointId,
+    mutex: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
-impl From<crate::forwarding::Protocol> for MemberService {
-    fn from(protocol: crate::forwarding::Protocol) -> Self {
-        match protocol {
-            crate::forwarding::Protocol::Tcp => Self::TcpForward,
-            crate::forwarding::Protocol::Udp => Self::UdpForward,
+impl Drop for PeerDial<'_> {
+    fn drop(&mut self) {
+        let mut dials = self.dials.lock().unwrap();
+        let mutex = self.mutex.take().expect("peer setup queue owner");
+        if Arc::strong_count(&mutex) == 1 {
+            dials.remove(&self.peer);
         }
+        // Release this caller while still holding the registry lock. Another
+        // completing caller must see the updated count before deciding whether
+        // it owns the last reference and can remove the weak key.
+        drop(mutex);
+    }
+}
+impl PeerDials {
+    fn dial(&self, peer: EndpointId) -> PeerDial<'_> {
+        let mut dials = self.dials.lock().unwrap();
+        let mutex = match dials.get(&peer).and_then(Weak::upgrade) {
+            Some(mutex) => mutex,
+            None => {
+                let mutex = Arc::new(tokio::sync::Mutex::new(()));
+                dials.insert(peer, Arc::downgrade(&mutex));
+                mutex
+            }
+        };
+        PeerDial {
+            dials: &self.dials,
+            peer,
+            mutex: Some(mutex),
+        }
+    }
+
+    pub(crate) async fn connect(
+        &self,
+        resources: &ResourceEndpoint,
+        target: EndpointAddr,
+        service: MemberService,
+    ) -> Result<ServiceTransport, ClientError> {
+        let dial = self.dial(target.id);
+        let _setup = dial.mutex.as_ref().expect("peer setup queue owner").lock().await;
+        resources.connect_service(target, service).await
     }
 }
 

@@ -17,6 +17,7 @@ use tokio::sync::Mutex;
 pub(crate) struct NativeServices {
     path: PathBuf,
     records: Vec<Vec<u8>>,
+    access_projection: std::sync::Mutex<Option<AccessProjection>>,
     published_access: Option<PublishedAccess>,
     pub guest: Option<GuestInvitation>,
     clipboard: Option<std::sync::Weak<crate::native_clipboard::NativeClipboard>>,
@@ -28,6 +29,13 @@ pub(crate) struct NativeServices {
 struct PublishedAccess {
     management_records: usize,
     valid_at: std::ops::Range<u64>,
+}
+
+struct AccessProjection {
+    anchor: crate::management_auth::NetworkAnchor,
+    local: VerifyingKey,
+    management_records: i64,
+    access: Arc<ServiceAccess>,
 }
 
 impl NativeServices {
@@ -102,7 +110,7 @@ impl NativeServices {
         capable: bool,
         enabled: bool,
     ) -> Result<(), ClientError> {
-        let access = self.access(node).await?;
+        let access = self.access_shared(node)?;
         if !access.member(access.local) || self.guest.is_some() {
             return Ok(());
         }
@@ -117,7 +125,7 @@ impl NativeServices {
         files: &Arc<NativeFiles>,
         enabled: bool,
     ) -> Result<(), ClientError> {
-        let access = self.access(node).await?;
+        let access = self.access_shared(node)?;
         if !access.member(access.local) || self.guest.is_some() {
             return Ok(());
         }
@@ -144,6 +152,7 @@ impl NativeServices {
         let state = Self {
             path,
             records,
+            access_projection: Default::default(),
             published_access: None,
             guest,
             clipboard: None,
@@ -151,7 +160,7 @@ impl NativeServices {
             web: None,
             terminal: None,
         };
-        state.snapshot(node).await?.verify(node.anchor)?;
+        state.access_shared(node)?;
         Ok(state)
     }
     pub async fn snapshot(&self, node: &NativeNetwork) -> Result<ServiceBundle, ClientError> {
@@ -188,7 +197,7 @@ impl NativeServices {
         use crate::forwarding::Protocol;
         use std::sync::Weak;
 
-        let access = self.access(node).await?;
+        let access = self.access_shared(node)?;
         if !access.has_stale_local_declarations() {
             return Ok(());
         }
@@ -235,12 +244,42 @@ impl NativeServices {
         Ok(())
     }
     pub async fn access(&self, node: &NativeNetwork) -> Result<ServiceAccess, ClientError> {
-        let (auth, ledger) = self.snapshot(node).await?.verify(node.anchor)?;
-        Ok(ServiceAccess {
-            local: node.node_key.verifying_key(),
-            auth,
+        Ok(self.access_shared(node)?.as_ref().clone())
+    }
+
+    /// Read the committed authorization graph without loading or replaying its
+    /// originals. Time-dependent guest checks still use the current clock.
+    pub(crate) fn access_shared(
+        &self,
+        node: &NativeNetwork,
+    ) -> Result<Arc<ServiceAccess>, ClientError> {
+        let (auth, management_records) = node.store.authorization_snapshot();
+        let local = node.node_key.verifying_key();
+        let mut projection = self.access_projection.lock().unwrap();
+        if let Some(saved) = projection.as_ref()
+            && saved.anchor == node.anchor
+            && saved.local == local
+            && saved.management_records == management_records
+        {
+            return Ok(saved.access.clone());
+        }
+        if self.records.len() > crate::service_policy::MAX_RECORDS {
+            return Err(crate::service_policy::PolicyError::History.into());
+        }
+        let ledger =
+            crate::service_policy::ServiceLedger::replay(node.anchor, auth, &self.records)?;
+        let access = Arc::new(ServiceAccess {
+            local,
+            auth: auth.clone(),
             ledger,
-        })
+        });
+        *projection = Some(AccessProjection {
+            anchor: node.anchor,
+            local,
+            management_records,
+            access: access.clone(),
+        });
+        Ok(access)
     }
     pub async fn apply(
         &mut self,
@@ -248,7 +287,7 @@ impl NativeServices {
         files: &Arc<NativeFiles>,
         command: ServiceAction,
     ) -> Result<Hash, ClientError> {
-        let access = self.access(node).await?;
+        let access = self.access_shared(node)?;
         let bytes = access
             .ledger
             .author(node.anchor, &access.auth, &node.node_key, command)?;
@@ -269,6 +308,7 @@ impl NativeServices {
             &serde_json::to_vec(ledger.records())?,
         )?;
         self.records = ledger.records().to_vec();
+        *self.access_projection.get_mut().unwrap() = None;
         self.publish_access(files, ServiceAccess { ledger, ..access });
         Ok(())
     }
@@ -299,6 +339,7 @@ impl NativeServices {
                 &serde_json::to_vec(ledger.records())?,
             )?;
             self.records = ledger.records().to_vec();
+            *self.access_projection.get_mut().unwrap() = None;
         }
         self.publish_access(
             files,
@@ -335,8 +376,10 @@ pub(crate) async fn serve_policy(
         };
         let (mut stream, remote) = tokio::time::timeout_at(deadline, async {
             let mut stream = crate::data_stream::DataStream::accept(&connection).await?;
-            let remote = MemberSync::read_resuming(&mut stream, anchor, local, known,
-                |page| retain_member_page(&node, &services, &files, &admitted, &commits, page)).await?;
+            let remote = MemberSync::read_resuming(&mut stream, anchor, local, known, |page| {
+                retain_member_page(&node, &services, &files, &admitted, &commits, page)
+            })
+            .await?;
             Ok::<_, std::io::Error>((stream, remote))
         })
         .await??;
@@ -449,8 +492,13 @@ pub(crate) async fn sync_member(
         (services.member_sync(&node, mode).await?, admitted, node.store.authorization().clone())
     };
     let anchor = node.lock().await.anchor;
-    let remote = tokio::time::timeout_at(deadline, snapshot.exchange_resuming(connection, anchor, known,
-        |page| retain_member_page(node, services, files, &admitted, commits, page))).await??;
+    let remote = tokio::time::timeout_at(
+        deadline,
+        snapshot.exchange_resuming(connection, anchor, known, |page| {
+            retain_member_page(node, services, files, &admitted, commits, page)
+        }),
+    )
+    .await??;
     let mut node = node.lock().await;
     require_current_member_sync_access(&node, &admitted)?;
     services
@@ -476,7 +524,7 @@ pub(crate) async fn serve_guest(
         let peer = VerifyingKey::from_bytes(connection.remote_id().as_bytes())?;
         match request {
             GuestRequest::Redeem { invitation, token } => {
-                let access = state.access(&node).await?;
+                let access = state.access_shared(&node)?;
                 let status = access
                     .ledger
                     .guests()
@@ -504,19 +552,22 @@ pub(crate) async fn serve_guest(
                         )
                         .await?;
                 }
-                write_guest(&exchange, &state.snapshot(&node).await?).await?;
+                let bundle = state.snapshot(&node).await?;
+                drop(state);
+                drop(node);
+                bundle.send_guest_history(&exchange, invitation).await?;
             }
             GuestRequest::End { record } => {
                 if !crate::service_policy::ServiceLedger::is_guest_end(&record, peer) {
                     return Err("invalid guest exit".into());
                 }
                 state.accept(&node, &files, record).await?;
+                drop(state);
+                drop(node);
                 write_guest(&exchange, &json!({"saved_locally":true})).await?;
             }
         }
         exchange.finish_send().await?;
-        drop(state);
-        drop(node);
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             connection.revocation_handle().closed(),
@@ -565,7 +616,7 @@ impl crate::native_client::NativeClient {
         let Some(invitation) = &state.guest else {
             return Ok(None);
         };
-        let access = state.access(&node).await?;
+        let access = state.access_shared(&node)?;
         Ok(Some(access.guest_status(invitation)?))
     }
     pub async fn issue_guest(
@@ -596,7 +647,7 @@ impl crate::native_client::NativeClient {
         }
         let node = client_runtime.node.lock().await;
         let mut state = client_runtime.services.lock().await;
-        let access = state.access(&node).await?;
+        let access = state.access_shared(&node)?;
         let provider_id = VerifyingKey::from_bytes(provider.id.as_bytes())?;
         if !access.ledger.rule(provider_id, service).rule.guests {
             return Err("guest sharing disabled by effective rule".into());
@@ -656,12 +707,29 @@ impl crate::native_client::NativeClient {
                 },
             )
             .await?;
+            let stage = client_runtime
+                .node
+                .lock()
+                .await
+                .store
+                .admission_history_stage();
+            let bundle = ServiceBundle::read_guest_history(
+                &exchange,
+                &invitation,
+                stage.checkpoint().await,
+                |checkpoint| {
+                    let stage = stage.clone();
+                    async move { stage.save(&checkpoint).await.map_err(std::io::Error::other) }
+                },
+            )
+            .await?;
             exchange.finish_send().await?;
-            let bundle: ServiceBundle = crate::service_protocol::read_guest(&exchange).await?;
             let mut node = client_runtime.node.lock().await;
             let mut state = client_runtime.services.lock().await;
-            state.merge(&mut node, &client_runtime.files, bundle).await?;
-            let access = state.access(&node).await?;
+            state
+                .merge(&mut node, &client_runtime.files, bundle)
+                .await?;
+            let access = state.access_shared(&node)?;
             if !access.ledger.guest_access(
                 VerifyingKey::from_bytes(invitation.provider.id.as_bytes())?,
                 invitation.details()?.service,
@@ -671,6 +739,12 @@ impl crate::native_client::NativeClient {
             ) {
                 return Err("guest authorization incomplete".into());
             }
+            stage
+                .clear(Some((
+                    crate::service_protocol::guest_history_binding(&invitation),
+                    invitation.id(),
+                )))
+                .await?;
             Ok::<_, ClientError>(json!({"saved_locally":true}))
         }
         .await;
@@ -692,7 +766,7 @@ impl crate::native_client::NativeClient {
         let record = {
             let node = client_runtime.node.lock().await;
             let mut state = client_runtime.services.lock().await;
-            let access = state.access(&node).await?;
+            let access = state.access_shared(&node)?;
             let ended = access
                 .ledger
                 .guests()
@@ -711,8 +785,7 @@ impl crate::native_client::NativeClient {
                     .await?;
             }
             state
-                .access(&node)
-                .await?
+                .access_shared(&node)?
                 .ledger
                 .guest_end_record(invitation.id())
                 .ok_or("guest exit record missing")?
@@ -762,7 +835,7 @@ impl crate::native_client::NativeClient {
         let clipboard = client_runtime.clipboard.state.status();
         let node = client_runtime.node.lock().await;
         let state = client_runtime.services.lock().await;
-        let access = state.access(&node).await?;
+        let access = state.access_shared(&node)?;
         let clipboard_guest = state
             .guest
             .as_ref()
@@ -868,5 +941,277 @@ impl crate::native_client::NativeClient {
         connection.close(0u32.into(), b"service policy exchange ended");
         result?;
         Ok(json!({"saved_locally":true}))
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use crate::management_auth::ManagementExtension;
+    use p2panda_auth::{
+        Access, GroupsExtensionArgs,
+        group::{GroupAction, GroupMember},
+    };
+    use p2panda_core::{Header, SigningKey};
+    use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn load_verifies_service_originals_against_the_committed_management_view() {
+        let directory = tempfile::tempdir().unwrap();
+        let node = NativeNetwork::create(directory.path().join("node"))
+            .await
+            .unwrap();
+        let mut services = NativeServices::load(&node).await.unwrap();
+        let files = Arc::new(NativeFiles::new(node.admission_gate().clone()));
+        services
+            .apply(
+                &node,
+                &files,
+                ServiceAction::Declare {
+                    provider: node.node_key.verifying_key(),
+                    service: Service::Files,
+                    previous: None,
+                    capable: true,
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+        let reads = node.store.original_read_queries.load(Ordering::Relaxed);
+        let reopened = NativeServices::load(&node).await.unwrap();
+        assert_eq!(reopened.records, services.records);
+        assert!(
+            reopened
+                .access_shared(&node)
+                .unwrap()
+                .ledger
+                .declaration(node.node_key.verifying_key(), Service::Files)
+                .unwrap()
+                .enabled
+        );
+        assert_eq!(
+            node.store.original_read_queries.load(Ordering::Relaxed),
+            reads
+        );
+        let mut altered = services.records.clone();
+        altered[0][50] ^= 1; // Alter the signed header, leaving valid JSON storage.
+        crate::native_files::write_private_atomic(
+            &services.path,
+            &serde_json::to_vec(&altered).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            NativeServices::load(&node).await.is_err(),
+            "a warm management view must not authenticate altered service originals"
+        );
+        node.close().await;
+    }
+
+    async fn member_record(node: &mut NativeNetwork, member: VerifyingKey, remove: bool) {
+        let body = vec![13; 1024 * 1024];
+        let header = Header::<ManagementExtension>::builder().body(&body).build(
+            &node.node_key,
+            ManagementExtension {
+                version: 1,
+                log_id: rand::random(),
+                group: GroupsExtensionArgs {
+                    group_id: node.anchor.root,
+                    dependencies: node.store.tips(),
+                    action: if remove {
+                        GroupAction::Remove {
+                            member: GroupMember::Individual(member),
+                        }
+                    } else {
+                        GroupAction::Add {
+                            member: GroupMember::Individual(member),
+                            access: Access::read(),
+                        }
+                    },
+                },
+            },
+        );
+        node.ingest_management_record(&header.encode(), Some(&body))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_access_avoids_original_reads_and_tracks_policy_and_membership() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut node = NativeNetwork::create(directory.path().join("node"))
+            .await
+            .unwrap();
+        let peer = SigningKey::generate().verifying_key();
+        member_record(&mut node, peer, false).await;
+        let mut services = NativeServices::load(&node).await.unwrap();
+        let files = Arc::new(NativeFiles::new(node.admission_gate().clone()));
+        let warm = services.access_shared(&node).unwrap();
+        assert!(warm.can_receive(peer));
+
+        let before = node.store.original_read_queries.load(Ordering::Relaxed);
+        for _ in 0..4 {
+            // The former access path, retained for actual outbound bundles.
+            services
+                .snapshot(&node)
+                .await
+                .unwrap()
+                .verify(node.anchor)
+                .unwrap();
+        }
+        let former = node.store.original_read_queries.load(Ordering::Relaxed) - before;
+        assert_eq!(former, 4);
+        let before = node.store.original_read_queries.load(Ordering::Relaxed);
+        for _ in 0..128 {
+            let current = services.access_shared(&node).unwrap();
+            assert!(
+                Arc::ptr_eq(&warm, &current),
+                "polling must not clone the authorization graph"
+            );
+            assert!(current.can_receive(peer));
+        }
+        assert_eq!(
+            node.store.original_read_queries.load(Ordering::Relaxed),
+            before
+        );
+
+        services
+            .apply(
+                &node,
+                &files,
+                ServiceAction::SetRule {
+                    provider: warm.local,
+                    service: Service::Files,
+                    previous: None,
+                    rule: ServiceRule {
+                        members: false,
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let denied = services.access_shared(&node).unwrap();
+        assert!(!Arc::ptr_eq(&warm, &denied));
+        assert!(!denied.can_receive(peer));
+        assert_eq!(
+            node.store.original_read_queries.load(Ordering::Relaxed),
+            before
+        );
+        member_record(&mut node, peer, true).await;
+        // The public ingest operation independently reads back its committed
+        // original. Count projection reads after that write has completed.
+        let after_commit = node.store.original_read_queries.load(Ordering::Relaxed);
+        let removed = services.access_shared(&node).unwrap();
+        assert!(!Arc::ptr_eq(&denied, &removed));
+        assert!(!removed.member(peer));
+        assert!(denied.member(peer), "previous snapshots remain immutable");
+        assert_eq!(
+            node.store.original_read_queries.load(Ordering::Relaxed),
+            after_commit
+        );
+        eprintln!(
+            "SERVICE_PROJECTION former_polls=4 original_queries={former} shared_polls=128 original_queries=0 shared_graph=true policy_and_membership_invalidate=true"
+        );
+        node.close().await;
+    }
+
+    #[tokio::test]
+    async fn shared_access_keeps_guest_expiry_live_without_rebuilding_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let node = NativeNetwork::create(directory.path().join("node"))
+            .await
+            .unwrap();
+        let mut services = NativeServices::load(&node).await.unwrap();
+        let files = Arc::new(NativeFiles::new(node.admission_gate().clone()));
+        let local = node.node_key.verifying_key();
+        let guest = SigningKey::generate().verifying_key();
+        services
+            .apply(
+                &node,
+                &files,
+                ServiceAction::SetRule {
+                    provider: local,
+                    service: Service::Files,
+                    previous: None,
+                    rule: ServiceRule {
+                        guests: true,
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let created = crate::service_policy::now();
+        let expires = created + 2;
+        let invitation = services
+            .apply(
+                &node,
+                &files,
+                ServiceAction::InviteGuest {
+                    provider: local,
+                    service: Service::Files,
+                    token_hash: Hash::digest([17; 32]),
+                    created,
+                    expires,
+                },
+            )
+            .await
+            .unwrap();
+        services
+            .apply(
+                &node,
+                &files,
+                ServiceAction::BindGuest { invitation, guest },
+            )
+            .await
+            .unwrap();
+        let live = services.access_shared(&node).unwrap();
+        assert!(live.can_receive(guest));
+        assert!(!services.access_refresh_due(&node));
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while crate::service_policy::now() < expires {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let expired = services.access_shared(&node).unwrap();
+        assert!(Arc::ptr_eq(&live, &expired));
+        assert!(!expired.can_receive(guest));
+        assert!(services.access_refresh_due(&node));
+        services.refresh_access(&node, &files).await.unwrap();
+        assert!(!services.access_refresh_due(&node));
+        services
+            .apply(&node, &files, ServiceAction::EndGuest { invitation })
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(
+            &expired,
+            &services.access_shared(&node).unwrap()
+        ));
+        node.close().await;
+    }
+
+    #[tokio::test]
+    async fn equal_record_counts_do_not_reuse_another_networks_authorization() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = NativeNetwork::create(directory.path().join("source"))
+            .await
+            .unwrap();
+        let destination = NativeNetwork::create(directory.path().join("destination"))
+            .await
+            .unwrap();
+        assert_eq!(
+            source.store.applied_count(),
+            destination.store.applied_count()
+        );
+        let services = NativeServices::load(&source).await.unwrap();
+        let first = services.access_shared(&source).unwrap();
+        let second = services.access_shared(&destination).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(second.local, destination.node_key.verifying_key());
+        assert!(!second.member(first.local));
+        source.close().await;
+        destination.close().await;
     }
 }

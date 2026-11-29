@@ -260,11 +260,14 @@ impl NativeNetwork {
             self.store.apply_ready().await?;
             self.refresh_authorization();
             let mut applied = Vec::new();
-            for id in &received.scope {
-                if self.store.get_record(*id).await?.is_some() {
-                    applied.push(*id);
-                }
-            }
+            let applied_ids = self.store.applied_ids().await?;
+            applied.extend(
+                received
+                    .scope
+                    .iter()
+                    .filter(|id| applied_ids.contains(id))
+                    .copied(),
+            );
             let receipt = received.receipt(&applied);
             let outcome = ReplicaOutcome {
                 source: connection.remote_id(),
@@ -323,6 +326,20 @@ impl ReplicaProvider {
             gate: node.gate.clone(),
             records: Arc::new(records),
         }
+    }
+    pub(crate) fn is_current(&self, node: &NativeNetwork) -> bool {
+        self.anchor == node.anchor && self.records.len() as i64 == node.store.applied_count()
+    }
+
+    /// Keep the frozen originals while only maintenance status changes. Each
+    /// query returns one committed SQLite snapshot; cancelled COMMIT publication
+    /// is reflected by the store's ordinary committed authorization count.
+    pub(crate) async fn refresh(&mut self, node: &NativeNetwork) -> Result<bool, StoreError> {
+        if self.is_current(node) {
+            return Ok(false);
+        }
+        *self = Self::new(node, node.management_history().await?);
+        Ok(true)
     }
     pub(crate) async fn serve(
         &self,
@@ -408,5 +425,76 @@ fn message_error(error: std::io::Error) -> ReplicaError {
         ReplicaError::Rejected
     } else {
         ReplicaError::Transport
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use crate::management_auth::ManagementExtension;
+    use p2panda_auth::{
+        Access, GroupsExtensionArgs,
+        group::{GroupAction, GroupMember},
+    };
+    use p2panda_core::{Header, SigningKey};
+    use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn frozen_originals_reload_only_after_an_applied_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut node = NativeNetwork::create(directory.path().join("node"))
+            .await
+            .unwrap();
+        let records = node.management_history().await.unwrap();
+        let mut provider = ReplicaProvider::new(&node, records);
+        let original = provider.clone();
+        let queries = node.store.original_read_queries.load(Ordering::Relaxed);
+        for _ in 0..128 {
+            assert!(!provider.refresh(&node).await.unwrap());
+            assert!(Arc::ptr_eq(&original.records, &provider.records));
+        }
+        assert_eq!(
+            node.store.original_read_queries.load(Ordering::Relaxed),
+            queries
+        );
+
+        let body = vec![11; 1024 * 1024];
+        let header = Header::<ManagementExtension>::builder().body(&body).build(
+            &node.node_key,
+            ManagementExtension {
+                version: 1,
+                log_id: rand::random(),
+                group: GroupsExtensionArgs {
+                    group_id: node.anchor.root,
+                    dependencies: node.store.tips(),
+                    action: GroupAction::Add {
+                        member: GroupMember::Individual(SigningKey::generate().verifying_key()),
+                        access: Access::read(),
+                    },
+                },
+            },
+        );
+        let record = ManagementRecord::new(header.encode(), Some(&body));
+        node.store.ingest(&record).await.unwrap();
+        assert!(
+            !provider.refresh(&node).await.unwrap(),
+            "saved input is not applied history"
+        );
+        node.store.apply_ready().await.unwrap();
+        assert!(provider.refresh(&node).await.unwrap());
+        assert!(!Arc::ptr_eq(&original.records, &provider.records));
+        assert_eq!(provider.records.last(), Some(&record));
+        assert_eq!(original.records.len() + 1, provider.records.len());
+        let applied = node.store.applied_ids().await.unwrap();
+        assert!(applied.contains(&header.hash()));
+        assert_eq!(
+            node.store.original_read_queries.load(Ordering::Relaxed),
+            queries + 1
+        );
+        assert!(!provider.refresh(&node).await.unwrap());
+        eprintln!(
+            "REPLICA_PROJECTION unchanged_refreshes=128 original_queries=0 committed_refreshes=1 original_queries_after_commit=1 receipt_body_queries=0"
+        );
+        node.close().await;
     }
 }

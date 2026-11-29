@@ -370,13 +370,10 @@ impl Connection {
             }
             None => next,
         });
-        if state
-            .buffered_transmit
-            .as_ref()
-            .is_some_and(|t| !(state.path_permit.as_ref().unwrap().0)(t.network_path()))
-        {
-            state.buffered_transmit = None;
-        }
+        let permit = state.path_permit.as_ref().unwrap().clone();
+        state
+            .buffered_transmits
+            .retain(|t| (permit.0)(t.transmit.network_path()));
     }
 
     /// Gate ordinary frames separately from path validation. The callback is
@@ -1940,8 +1937,9 @@ pub(crate) struct State {
     sender: Pin<Box<dyn UdpSender>>,
     pub(crate) runtime: Arc<dyn Runtime>,
     send_buffer: Vec<u8>,
-    /// We buffer a transmit when the underlying I/O would block
-    buffered_transmit: Option<proto::SocketTransmit>,
+    /// At most one pending batch per physical binding, bounded by the connection's
+    /// transmit work budget. A blocked carrier cannot stall the other bindings.
+    buffered_transmits: Vec<BufferedTransmit>,
     path_permit: Option<PathPermit>,
     path_filter_stats: PathFilterStats,
     /// Our last external address reported by the peer. When multipath is enabled, this will be the
@@ -1949,6 +1947,11 @@ pub(crate) struct State {
     pub(crate) observed_external_addr: watch::Sender<Option<SocketAddr>>,
     pub(crate) nat_traversal_updates: tokio::sync::broadcast::Sender<n0_nat_traversal::Event>,
     on_closed: Vec<oneshot::Sender<Closed>>,
+}
+
+struct BufferedTransmit {
+    transmit: proto::SocketTransmit,
+    contents: Vec<u8>,
 }
 
 impl State {
@@ -1983,7 +1986,7 @@ impl State {
             sender,
             runtime,
             send_buffer: Vec::new(),
-            buffered_transmit: None,
+            buffered_transmits: Vec::new(),
             path_permit: None,
             path_filter_stats: PathFilterStats::default(),
             path_events: tokio::sync::broadcast::channel(32).0,
@@ -1995,108 +1998,140 @@ impl State {
         }
     }
 
+    fn transmit_permitted(&mut self, t: &proto::SocketTransmit) -> bool {
+        let permitted = self
+            .path_permit
+            .as_ref()
+            .is_none_or(|permit| (permit.0)(t.network_path()))
+            && self.inner.application_data_transmit_permitted(t);
+        if !permitted {
+            self.path_filter_stats.denied_outbound += 1;
+        }
+        permitted
+    }
+
     fn drive_transmit(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
         let now = self.runtime.now();
         let mut transmits = 0;
-
-        let max_datagrams = self
-            .sender
-            .max_transmit_segments()
-            .min(MAX_TRANSMIT_SEGMENTS);
-
-        loop {
-            // Retry the last transmit, or get a new one.
-            let t = match self.buffered_transmit.take() {
-                Some(t) => t,
-                None => {
-                    self.send_buffer.clear();
-                    match self.inner.poll_transmit_with_socket(
-                        now,
-                        max_datagrams,
-                        &mut self.send_buffer,
-                    ) {
-                        Some(t) => {
-                            transmits += match t.transmit().segment_size {
-                                None => 1,
-                                Some(s) => t.transmit().size.div_ceil(s), // round up
-                            };
-                            t
-                        }
-                        None => break,
-                    }
-                }
-            };
-
-            let transmit = t.transmit();
-            let len = transmit.size;
-            if self
-                .path_permit
-                .as_ref()
-                .is_some_and(|permit| !(permit.0)(t.network_path()))
-                || !self.inner.application_data_transmit_permitted(&t)
-            {
-                self.path_filter_stats.denied_outbound += 1;
-                // QUIC will retransmit lost application data on an allowed
-                // path if one survives. Never hand this packet to the carrier.
+        let mut pending_index = 0;
+        // Poll each blocked binding once. Pending polls register readiness but
+        // consume no datagram budget; successful retries share the same budget
+        // as newly encoded packets below.
+        while pending_index < self.buffered_transmits.len() {
+            let pending = self.buffered_transmits.remove(pending_index);
+            if !self.transmit_permitted(&pending.transmit) {
                 continue;
             }
-            if proto::packet_witness::enabled() {
-                use proto::packet_witness::{Value as W, emit};
-                if len <= 64 * 1024 {
-                    emit(
-                        "before-actual-carrier-call",
-                        vec![
-                            ("handle", W::U64(self.handle.0 as u64)),
-                            ("transmit_len", W::U64(len as u64)),
-                            (
-                                "segment_size",
-                                W::U64(transmit.segment_size.unwrap_or(len) as u64),
-                            ),
-                            ("destination", W::Text(transmit.destination.to_string())),
-                            (
-                                "ciphertext_exact",
-                                W::Bytes(self.send_buffer[..len].to_vec()),
-                            ),
-                        ],
-                    );
-                } else {
-                    emit(
-                        "private-transmit-bound-exceeded",
-                        vec![("transmit_len", W::U64(len as u64))],
-                    );
-                }
-            }
-            match self.sender.as_mut().poll_send_on_socket(
-                &udp_transmit(transmit, &self.send_buffer[..len]),
-                t.local_socket_id(),
-                cx,
-            ) {
-                Poll::Pending => {
-                    if proto::packet_witness::enabled() {
-                        proto::packet_witness::emit("actual-sender-poll-pending", vec![]);
-                    }
-                    self.buffered_transmit = Some(t);
-                    return Ok(false);
-                }
-                Poll::Ready(Err(e)) => return Err(e),
-                Poll::Ready(Ok(())) => {
-                    // Iroh can suppress carrier failures; this is NOT wire-send proof.
-                    if proto::packet_witness::enabled() {
-                        proto::packet_witness::emit("actual-sender-returned-ok", vec![]);
-                    }
-                }
-            }
-
-            if transmits >= MAX_TRANSMIT_DATAGRAMS {
-                // TODO: What isn't ideal here yet is that if we don't poll all
-                // datagrams that could be sent we don't go into the `app_limited`
-                // state and CWND continues to grow until we get here the next time.
-                // See https://github.com/quinn-rs/quinn/issues/1126
+            let count = transmit_datagrams(pending.transmit.transmit());
+            if count > MAX_TRANSMIT_DATAGRAMS - transmits {
+                self.buffered_transmits.insert(pending_index, pending);
                 return Ok(true);
+            }
+            match self.poll_send_transmit(&pending.transmit, &pending.contents, cx) {
+                Poll::Pending => {
+                    self.buffered_transmits.insert(pending_index, pending);
+                    pending_index += 1;
+                }
+                Poll::Ready(Err(error)) => return Err(error),
+                Poll::Ready(Ok(())) => transmits += count,
             }
         }
 
-        Ok(false)
+        while transmits < MAX_TRANSMIT_DATAGRAMS
+            && self.buffered_transmits.len() < MAX_TRANSMIT_DATAGRAMS
+        {
+            self.send_buffer.clear();
+            let pending = &self.buffered_transmits;
+            let sender = &self.sender;
+            let max_datagrams = NonZeroUsize::new(MAX_TRANSMIT_DATAGRAMS - transmits).unwrap();
+            let mut path_options = |path| {
+                (!pending
+                    .iter()
+                    .any(|pending| pending.transmit.network_path() == path))
+                .then(|| {
+                    sender
+                        .max_transmit_segments_on_path(path)
+                        .min(MAX_TRANSMIT_SEGMENTS)
+                })
+            };
+            let Some(t) = self.inner.poll_transmit_with_socket_options(
+                now,
+                max_datagrams,
+                &mut self.send_buffer,
+                &mut path_options,
+            ) else {
+                break;
+            };
+            transmits += transmit_datagrams(t.transmit());
+            if !self.transmit_permitted(&t) {
+                continue;
+            }
+            // Keep ownership of the original encoded bytes across readiness
+            // waits; no carrier queue or retransmission copy is introduced.
+            let contents = std::mem::take(&mut self.send_buffer);
+            match self.poll_send_transmit(&t, &contents, cx) {
+                Poll::Pending => self.buffered_transmits.push(BufferedTransmit {
+                    transmit: t,
+                    contents,
+                }),
+                Poll::Ready(Err(error)) => return Err(error),
+                Poll::Ready(Ok(())) => self.send_buffer = contents,
+            }
+        }
+        Ok(transmits >= MAX_TRANSMIT_DATAGRAMS)
+    }
+
+    fn poll_send_transmit(
+        &mut self,
+        t: &proto::SocketTransmit,
+        contents: &[u8],
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let transmit = t.transmit();
+        let len = transmit.size;
+        if proto::packet_witness::enabled() {
+            use proto::packet_witness::{Value as W, emit};
+            if len <= 64 * 1024 {
+                emit(
+                    "before-actual-carrier-call",
+                    vec![
+                        ("handle", W::U64(self.handle.0 as u64)),
+                        ("transmit_len", W::U64(len as u64)),
+                        (
+                            "segment_size",
+                            W::U64(transmit.segment_size.unwrap_or(len) as u64),
+                        ),
+                        ("destination", W::Text(transmit.destination.to_string())),
+                        ("ciphertext_exact", W::Bytes(contents[..len].to_vec())),
+                    ],
+                );
+            } else {
+                emit(
+                    "private-transmit-bound-exceeded",
+                    vec![("transmit_len", W::U64(len as u64))],
+                );
+            }
+        }
+        match self.sender.as_mut().poll_send_on_socket(
+            &udp_transmit(transmit, &contents[..len]),
+            t.local_socket_id(),
+            cx,
+        ) {
+            Poll::Pending => {
+                if proto::packet_witness::enabled() {
+                    proto::packet_witness::emit("actual-sender-poll-pending", vec![]);
+                }
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {
+                // Iroh can suppress carrier failures; this is NOT wire-send proof.
+                if proto::packet_witness::enabled() {
+                    proto::packet_witness::emit("actual-sender-returned-ok", vec![]);
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn forward_endpoint_events(&mut self) {
@@ -2471,3 +2506,153 @@ const MAX_TRANSMIT_DATAGRAMS: usize = 20;
 /// memory allocations when calling `poll_transmit()`. Benchmarks have shown
 /// that numbers around 10 are a good compromise.
 const MAX_TRANSMIT_SEGMENTS: NonZeroUsize = NonZeroUsize::new(10).expect("known");
+
+fn transmit_datagrams(transmit: &proto::Transmit) -> usize {
+    transmit
+        .segment_size
+        .map_or(1, |size| transmit.size.div_ceil(size))
+}
+
+#[cfg(all(test, feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+mod send_tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    #[derive(Debug)]
+    struct ControlledSender {
+        blocked: SocketAddr,
+        ready: Arc<AtomicBool>,
+        attempted: Arc<StdMutex<Vec<(SocketAddr, Vec<u8>, bool)>>>,
+    }
+
+    impl UdpSender for ControlledSender {
+        fn poll_send(
+            self: Pin<&mut Self>,
+            transmit: &crate::udp::Transmit<'_>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            let ready = transmit.destination != self.blocked || self.ready.load(Ordering::Acquire);
+            self.attempted.lock().unwrap().push((
+                transmit.destination,
+                transmit.contents.to_vec(),
+                ready,
+            ));
+            if ready {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_binding_keeps_exact_packet_without_stalling_healthy_path() {
+        pending_binding(false).await;
+    }
+
+    #[tokio::test]
+    async fn pending_binding_rechecks_permission_before_retry() {
+        pending_binding(true).await;
+    }
+
+    async fn pending_binding(revoke: bool) {
+        let mut config = crate::TransportConfig::default();
+        config.max_concurrent_multipath_paths(2);
+        let endpoint = crate::tests::endpoint_with_config(config);
+        let remote = endpoint.local_addr().unwrap();
+        let (client, server) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(endpoint.connect(remote, "localhost").unwrap(), async {
+                endpoint.accept().await.unwrap().await
+            })
+        })
+        .await
+        .unwrap();
+        let client = client.unwrap();
+        let server = server.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let blocked = SocketAddr::new(
+            remote.ip(),
+            if remote.port() == u16::MAX {
+                remote.port() - 1
+            } else {
+                remote.port() + 1
+            },
+        );
+        let ready = Arc::new(AtomicBool::new(false));
+        let allowed = Arc::new(AtomicBool::new(true));
+        let attempted = Arc::new(StdMutex::new(Vec::new()));
+        {
+            let mut state = client.0.lock_without_waking("controlled send regression");
+            state.sender = Box::pin(ControlledSender {
+                blocked,
+                ready: ready.clone(),
+                attempted: attempted.clone(),
+            });
+            let permit = allowed.clone();
+            state.path_permit = Some(PathPermit(Arc::new(move |path| {
+                path.remote() != blocked || permit.load(Ordering::Acquire)
+            })));
+            let now = state.runtime.now();
+            let blocked_path = state
+                .inner
+                .open_path(FourTuple::from_remote(blocked), PathStatus::Backup, now)
+                .unwrap();
+            state.inner.ping_path(PathId::ZERO).unwrap();
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            state.drive_transmit(&mut cx).unwrap();
+            assert_eq!(state.buffered_transmits.len(), 1);
+            assert!(
+                attempted
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(destination, _, sent)| *destination == remote && *sent),
+                "the healthy path advances while the other binding is pending"
+            );
+            let original = state.buffered_transmits[0].contents.clone();
+            for _ in 0..MAX_TRANSMIT_DATAGRAMS * 2 {
+                state.inner.ping_path(blocked_path).unwrap();
+                state.drive_transmit(&mut cx).unwrap();
+                assert_eq!(
+                    state.buffered_transmits.len(),
+                    1,
+                    "a blocked binding does not accumulate encoded packets"
+                );
+            }
+            let before = attempted.lock().unwrap().len();
+            ready.store(true, Ordering::Release);
+            if revoke {
+                allowed.store(false, Ordering::Release);
+            }
+            state.drive_transmit(&mut cx).unwrap();
+            let attempts = attempted.lock().unwrap();
+            if revoke {
+                assert!(
+                    !attempts[before..]
+                        .iter()
+                        .any(|(destination, _, _)| *destination == blocked),
+                    "permission is rechecked before calling the carrier"
+                );
+                assert!(
+                    state.buffered_transmits.iter().all(|pending| pending
+                        .transmit
+                        .network_path()
+                        .remote()
+                        != blocked)
+                );
+            } else {
+                assert!(
+                    attempts[before..]
+                        .iter()
+                        .any(|(destination, contents, sent)| *destination == blocked
+                            && *sent
+                            && *contents == original),
+                    "capacity returns the original encoded packet, without a loss timeout or reconstruction"
+                );
+            }
+        }
+        client.close(0u32.into(), b"fixture ended");
+        server.close(0u32.into(), b"fixture ended");
+    }
+}

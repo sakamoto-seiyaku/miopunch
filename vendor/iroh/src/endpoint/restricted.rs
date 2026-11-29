@@ -7,7 +7,6 @@ use n0_error::e;
 use n0_future::time::{self, Duration, Instant};
 use tokio::sync::Mutex;
 
-#[cfg(not(wasm_browser))]
 use super::member_fusion::{Fusion, MEMBER_ADMISSION_DENIED, MemberFusionEvent, SUPERSEDED_REASON};
 use super::{
     Accepting, AfterHandshakeOutcome, AlpnError, BindError, Builder, ConnectError, ConnectOptions,
@@ -152,7 +151,6 @@ pub trait EndpointAdmission: std::fmt::Debug + Send + Sync {
 }
 
 pub(crate) trait DynEndpointAdmission: std::fmt::Debug + Send + Sync {
-    #[cfg(not(wasm_browser))]
     fn alternate_protocol(&self, _alpn: &[u8]) -> Option<&dyn DynEndpointAdmission> {
         None
     }
@@ -165,7 +163,6 @@ pub(crate) trait DynEndpointAdmission: std::fmt::Debug + Send + Sync {
     fn application_protocol(&self) -> bool {
         false
     }
-    #[cfg(not(wasm_browser))]
     fn member_fusion(&self) -> Option<&Fusion> {
         None
     }
@@ -205,7 +202,6 @@ pub(crate) trait DynEndpointAdmission: std::fmt::Debug + Send + Sync {
     ) -> bool {
         false
     }
-    #[cfg(not(wasm_browser))]
     fn fusion_event(&self, _connection: &ControlConnection, _event: MemberFusionEvent) {}
 }
 
@@ -287,7 +283,6 @@ impl DynEndpointAdmission for CustomDataLimit {
     fn business_released(&self, connection: &Connection) {
         self.inner.business_released(connection)
     }
-    #[cfg(not(wasm_browser))]
     fn member_fusion(&self) -> Option<&Fusion> {
         self.inner.member_fusion()
     }
@@ -295,7 +290,6 @@ impl DynEndpointAdmission for CustomDataLimit {
     fn permits_member_data_path(&self, path: &TransportAddr) -> bool {
         self.inner.permits_member_data_path(path)
     }
-    #[cfg(not(wasm_browser))]
     fn fusion_event(&self, connection: &ControlConnection, event: MemberFusionEvent) {
         self.inner.fusion_event(connection, event)
     }
@@ -355,7 +349,6 @@ impl RestrictedBuilder {
     /// Add a shared member ALPN to the same socket, identity and relay registration.
     /// The caller still routes incoming ALPNs through the restricted endpoint.
     /// The member owner observes both incoming and outgoing selected connections.
-    #[cfg(not(wasm_browser))]
     pub async fn bind_with_member_fusion(
         self,
         alpn: &[u8],
@@ -371,7 +364,6 @@ impl RestrictedBuilder {
     }
 
     /// Bind the shared member owner with the caller's retention policy.
-    #[cfg(not(wasm_browser))]
     pub async fn bind_with_member_retention(
         mut self,
         alpn: &[u8],
@@ -1977,27 +1969,22 @@ pub(super) async fn finish_admission(
     endpoint: &Endpoint,
     policy: &dyn DynEndpointAdmission,
 ) -> Result<RegisteredConnection, ConnectingError> {
-    #[cfg(not(wasm_browser))]
     let policy = policy
         .alternate_protocol(connection.alpn())
         .unwrap_or(policy);
-    #[cfg(not(wasm_browser))]
     let fusion = policy.member_fusion();
     #[cfg(not(wasm_browser))]
     let member_udp = fusion.and_then(|fusion| fusion.plan_udp(endpoint, &connection));
-    #[cfg(not(wasm_browser))]
     let mut member = fusion.map(|fusion| fusion.candidate(&connection));
     // Once one peer authorizes QNT, it can open a faster IP path and retire
     // the original before the other peer has checked its data-path permit.
     // Keep the real bootstrap until this side finishes bilateral release.
     #[cfg(not(wasm_browser))]
     let bootstrap = fusion.and_then(|_| connection.hold_member_ip_bootstrap());
-    #[cfg(not(wasm_browser))]
     let run_legacy_hook = member.is_none();
     #[cfg(wasm_browser)]
-    let run_legacy_hook = true;
+    let bootstrap = None;
     let report = |error: io::Error| {
-        #[cfg(not(wasm_browser))]
         if fusion.is_some()
             && error.kind() == io::ErrorKind::PermissionDenied
             && connection.close_reason().is_none()
@@ -2114,7 +2101,6 @@ pub(super) async fn finish_admission(
                 )
                 .await?;
         }
-        #[cfg(not(wasm_browser))]
         let selection = match &mut member {
             Some(candidate) => {
                 permit.check(&control).await?;
@@ -2137,7 +2123,6 @@ pub(super) async fn finish_admission(
         if !policy.is_current(&control) {
             return Err(changed("admission changed during delivery"));
         }
-        #[cfg(not(wasm_browser))]
         if let Some((fusion, selection)) = fusion.zip(selection) {
             fusion.publish(selection, &connection, &control, policy, permit, bootstrap, || {
                 changed("member admission changed during delivery")

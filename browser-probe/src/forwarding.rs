@@ -1,5 +1,6 @@
 //! Bounded browser access to a Native provider; no host socket/listener claims.
 use super::*;
+use super::member_services::ServiceConnection as Connection;
 use crate::forwarding::{self, Protocol};
 use futures_util::FutureExt;
 use std::{
@@ -111,7 +112,7 @@ impl BrowserNetwork {
         let peer = peer.parse().map_err(error)?;
         let owner = self.forwarding.claim()?;
         let work = async {
-            let connection = self.connect_target(peer, protocol.alpn()).await?;
+            let connection = self.connect_service(peer, protocol.alpn()).await?;
             if owner.cancel.is_cancelled() {
                 connection.close(0u32.into(), b"browser forward stopped");
                 return Err(error("forward stopped"));
@@ -122,7 +123,7 @@ impl BrowserNetwork {
                 .get_mut(&owner.id)
                 .ok_or_else(rejected)?
                 .1 = Some(connection.clone());
-            let stream = forwarding::open(&connection, target).await.map_err(error)?;
+            let stream = forwarding::open_on_stream(connection.stream(true).await.map_err(error)?, target).await.map_err(error)?;
             forwarding::exchange(stream, protocol, &payload, response_bytes as usize)
                 .await
                 .map_err(error)

@@ -198,3 +198,9 @@ mod rtc_transport;
 #[cfg(feature = "rtc-probe")]
 #[path = "../../src/rtc_wire.rs"]
 mod rtc_wire;
+
+#[path = "../../src/applied_history.rs"]
+mod applied_history;
+
+#[path = "../../src/member_service.rs"]
+mod member_service;

@@ -66,6 +66,10 @@ pub async fn serve(directory: &Path, socket: &Path) -> Result<(), ClientError> {
     println!("{ready}");
     let shutdown = CancellationToken::new();
     let commands = Arc::new(Semaphore::new(16));
+    // Leave one connection available to classify a lifecycle command even
+    // when ordinary commands are both running and queued.
+    const MAX_CONNECTIONS: usize = 32;
+    let ordinary = Arc::new(Semaphore::new(MAX_CONNECTIONS - 1));
     let mut connections = JoinSet::new();
     let outcome = loop {
         tokio::select! {
@@ -74,12 +78,11 @@ pub async fn serve(directory: &Path, socket: &Path) -> Result<(), ClientError> {
             _ = terminate.recv() => break Ok(()),
             _ = interrupt.recv() => break Ok(()),
             Some(_) = connections.join_next(), if !connections.is_empty() => {},
-            accepted = listener.accept() => match accepted {
+            accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => match accepted {
                 Ok((stream, _)) => {
                     // Filesystem permissions and kernel peer credentials agree.
-                    if !stream.peer_cred().is_ok_and(|peer| peer.uid() == info.uid()) || connections.len() >= 32 { continue; }
-                    let (host, shutdown, commands) = (host.clone(), shutdown.clone(), commands.clone());
-                    connections.spawn(async move { control(stream, host, shutdown, commands).await });
+                    if !stream.peer_cred().is_ok_and(|peer| peer.uid() == info.uid()) { continue; }
+                    connections.spawn(control(stream, host.clone(), shutdown.clone(), commands.clone(), ordinary.clone()));
                 }
                 Err(error) => break Err(error.into()),
             }
@@ -100,6 +103,7 @@ async fn control(
     host: Arc<ClientHost>,
     shutdown: CancellationToken,
     commands: Arc<Semaphore>,
+    ordinary: Arc<Semaphore>,
 ) -> Result<(), ClientError> {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader.take(Request::HOST_INPUT_LIMIT as u64 + 1));
@@ -117,18 +121,17 @@ async fn control(
         .as_ref()
         .is_ok_and(|request| request.ends_host_session());
     let response = match request {
-        Ok(request) => {
-            // Stop has capacity independent of slow business commands.
-            let _permit = if lifecycle {
-                None
-            } else {
-                Some(tokio::select! {
+        Ok(request) if lifecycle => host.dispatch_request(request).await,
+        Ok(request) => match ordinary.try_acquire() {
+            Ok(_connection) => {
+                let _execution = tokio::select! {
                     _ = shutdown.cancelled() => return Ok(()),
                     permit = commands.acquire() => permit?,
-                })
-            };
-            host.dispatch_request(request).await
-        }
+                };
+                host.dispatch_request(request).await
+            }
+            Err(_) => serde_json::json!({"id":request.id,"ok":false,"error":"host_busy"}),
+        },
         Err(response) => response,
     };
     let stopped = lifecycle && !host.running().await;
@@ -142,4 +145,43 @@ async fn control(
         shutdown.cancel();
     }
     write
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn lifecycle_command_can_use_the_remaining_control_connection() {
+        let host = Arc::new(ClientHost::default());
+        let shutdown = CancellationToken::new();
+        let commands = Arc::new(Semaphore::new(0));
+        let ordinary = Arc::new(Semaphore::new(0));
+        for (op, expected) in [
+            ("status", json!({"id":12,"ok":false,"error":"host_busy"})),
+            ("stop", json!({"id":12,"ok":true,"result":{"stopped":true}})),
+        ] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let task = tokio::spawn(control(
+                server,
+                host.clone(),
+                shutdown.clone(),
+                commands.clone(),
+                ordinary.clone(),
+            ));
+            client
+                .write_all(format!("{}\n", json!({"id":12,"op":op})).as_bytes())
+                .await
+                .unwrap();
+            let mut reply = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&reply).unwrap(), expected);
+            task.await.unwrap().unwrap();
+        }
+        assert!(shutdown.is_cancelled());
+    }
 }

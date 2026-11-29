@@ -40,7 +40,7 @@ use crate::{
 };
 
 pub type ClientError = Box<dyn Error + Send + Sync>;
-pub(crate) const MEMBER_MESSAGE: &[u8] = b"miopunch/client-message/1";
+pub(crate) use crate::member_service::MEMBER_MESSAGE;
 
 pub(crate) fn allocate_service_handle(ids: &AtomicU64) -> Result<u64, ClientError> {
     ids.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))

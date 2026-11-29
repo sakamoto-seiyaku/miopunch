@@ -3,7 +3,7 @@
 //! Noq carries the socket ID independently of the real local IP. The existing
 //! pool owns the descriptor; paths and pending packets retain its identity.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     pin::Pin,
@@ -14,7 +14,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use futures_util::task::AtomicWaker;
+use futures_util::task::{ArcWake, AtomicWaker, waker_ref};
 use ipnet::{Ipv4Net, Ipv6Net};
 use iroh_base::EndpointId;
 
@@ -61,6 +61,7 @@ pub(crate) struct PoolSocket {
     pub(crate) remote: EndpointId,
     pub(crate) connection_id: usize,
     io: Mutex<Option<SocketIo>>,
+    pool: Weak<PoolState>,
     real_ip: Mutex<Option<IpAddr>>,
     pinned_ip: Mutex<Option<IpAddr>>,
     port: u16,
@@ -73,6 +74,16 @@ struct SocketIo {
     sender: IpSender,
 }
 impl PoolSocket {
+    pub(crate) fn max_transmit_segments(&self) -> std::num::NonZeroUsize {
+        self.io
+            .lock()
+            .expect("pool IO")
+            .as_ref()
+            .map_or(std::num::NonZeroUsize::MIN, |io| {
+                io.transport.max_transmit_segments()
+            })
+    }
+
     pub(crate) fn mark_path_used(&self) {
         self.path_used.store(true, Ordering::Release);
     }
@@ -84,6 +95,9 @@ impl PoolSocket {
     }
     pub(crate) fn close(&self) {
         self.io.lock().expect("pool IO").take();
+        if let Some(pool) = self.pool.upgrade() {
+            pool.remove(self.id);
+        }
     }
     pub(crate) fn close_if_pending(&self) {
         if !self.retained.load(Ordering::Acquire) {
@@ -207,13 +221,68 @@ impl PoolSocket {
     }
 }
 
+impl Drop for PoolSocket {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.upgrade() {
+            pool.remove(self.id);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Registration {
+    socket: Weak<PoolSocket>,
+    ready: Arc<SocketReady>,
+}
+
+#[derive(Debug, Default)]
+struct PoolState {
+    sockets: Mutex<BTreeMap<LocalSocketId, Registration>>,
+    ready: Mutex<VecDeque<LocalSocketId>>,
+    recv_waker: AtomicWaker,
+}
+
+impl PoolState {
+    fn remove(&self, id: LocalSocketId) {
+        if let Some(entry) = self.sockets.lock().expect("socket pool").remove(&id) {
+            entry.ready.active.store(false, Ordering::Release);
+        }
+        self.ready
+            .lock()
+            .expect("ready sockets")
+            .retain(|queued| *queued != id);
+    }
+}
+
+#[derive(Debug)]
+struct SocketReady {
+    id: LocalSocketId,
+    pool: Weak<PoolState>,
+    queued: AtomicBool,
+    active: AtomicBool,
+}
+
+impl ArcWake for SocketReady {
+    fn wake_by_ref(this: &Arc<Self>) {
+        if !this.queued.swap(true, Ordering::AcqRel)
+            && let Some(pool) = this.pool.upgrade()
+        {
+            let mut queue = pool.ready.lock().expect("ready sockets");
+            if this.active.load(Ordering::Acquire) {
+                queue.push_back(this.id);
+                drop(queue);
+                pool.recv_waker.wake();
+            }
+        }
+    }
+}
+
 /// Weak registry: only a live round or its original Connection owns descriptors.
+/// The receive queue holds readiness identities without retaining descriptors.
 #[derive(Debug, Default)]
 pub(crate) struct SocketPool {
-    sockets: Mutex<BTreeMap<LocalSocketId, Weak<PoolSocket>>>,
+    state: Arc<PoolState>,
     next: AtomicU64,
-    recv_waker: AtomicWaker,
-    cursor: AtomicU64,
     #[cfg(feature = "miopunch-test-hooks")]
     force_ttl_unavailable: AtomicBool,
 }
@@ -225,14 +294,10 @@ impl std::fmt::Display for SocketPool {
 impl SocketPool {
     const MAX_SOCKETS: usize = 1024;
     pub(crate) fn register_recv_waker(&self, cx: &Context<'_>) {
-        self.recv_waker.register(cx.waker());
+        self.state.recv_waker.register(cx.waker());
     }
     pub(crate) fn has_sockets(&self) -> bool {
-        self.sockets
-            .lock()
-            .expect("socket pool")
-            .values()
-            .any(|s| s.upgrade().is_some_and(|s| s.is_live()))
+        !self.state.sockets.lock().expect("socket pool").is_empty()
     }
     pub(crate) fn bind_on(
         &self,
@@ -241,8 +306,7 @@ impl SocketPool {
         connection_id: usize,
         metrics: Arc<SocketMetrics>,
     ) -> io::Result<Arc<PoolSocket>> {
-        let mut sockets = self.sockets.lock().expect("socket pool");
-        sockets.retain(|_, socket| socket.upgrade().is_some_and(|s| s.is_live()));
+        let mut sockets = self.state.sockets.lock().expect("socket pool");
         if sockets.len() >= Self::MAX_SOCKETS {
             return Err(io::Error::other("Endpoint UDP listener capacity exhausted"));
         }
@@ -279,34 +343,51 @@ impl SocketPool {
             remote,
             connection_id,
             io: Mutex::new(Some(SocketIo { transport, sender })),
+            pool: Arc::downgrade(&self.state),
             real_ip: Mutex::new(source),
             pinned_ip: Mutex::new(None),
             port,
             retained: AtomicBool::new(false),
             path_used: AtomicBool::new(false),
         });
-        sockets.insert(id, Arc::downgrade(&socket));
+        let ready = Arc::new(SocketReady {
+            id,
+            pool: Arc::downgrade(&self.state),
+            queued: AtomicBool::new(false),
+            active: AtomicBool::new(true),
+        });
+        sockets.insert(
+            id,
+            Registration {
+                socket: Arc::downgrade(&socket),
+                ready: ready.clone(),
+            },
+        );
         drop(sockets);
-        self.recv_waker.wake();
+        SocketReady::wake_by_ref(&ready);
         Ok(socket)
     }
     pub(crate) fn get(&self, id: LocalSocketId) -> Option<Arc<PoolSocket>> {
-        self.sockets
+        let socket = self
+            .state
+            .sockets
             .lock()
             .expect("socket pool")
             .get(&id)?
-            .upgrade()
-            .filter(|s| s.is_live())
+            .socket
+            .upgrade()?;
+        socket.is_live().then_some(socket)
     }
     #[cfg(feature = "miopunch-test-hooks")]
     pub(crate) fn test_force_ttl_unavailable(&self) {
         self.force_ttl_unavailable.store(true, Ordering::Release);
         let sockets = self
+            .state
             .sockets
             .lock()
             .expect("socket pool")
             .values()
-            .filter_map(Weak::upgrade)
+            .filter_map(|entry| entry.socket.upgrade())
             .collect::<Vec<_>>();
         for socket in sockets {
             if let Some(io) = socket.io.lock().expect("pool IO").as_mut() {
@@ -320,13 +401,18 @@ impl SocketPool {
     }
     /// Close pending rounds on a network change and retired interface bindings.
     /// A retained winner remains usable when its actual interface still exists.
-    pub(crate) fn on_network_change(&self, actual_ips: &std::collections::HashSet<IpAddr>, forced: bool) {
+    pub(crate) fn on_network_change(
+        &self,
+        actual_ips: &std::collections::HashSet<IpAddr>,
+        forced: bool,
+    ) {
         let sockets = self
+            .state
             .sockets
             .lock()
             .expect("socket pool")
             .values()
-            .filter_map(Weak::upgrade)
+            .filter_map(|entry| entry.socket.upgrade())
             .collect::<Vec<_>>();
         for socket in sockets {
             let ip = socket.binding().local_addr.ip();
@@ -362,21 +448,30 @@ impl SocketPool {
         metas: &mut [noq_udp::RecvMeta],
         infos: &mut [RecvInfo],
     ) -> Poll<io::Result<usize>> {
-        self.recv_waker.register(cx.waker());
-        let sockets = {
-            let mut registry = self.sockets.lock().expect("socket pool");
-            registry.retain(|_, s| s.upgrade().is_some_and(|s| s.is_live()));
-            registry
-                .values()
-                .filter_map(Weak::upgrade)
-                .collect::<Vec<_>>()
-        };
-        if sockets.is_empty() {
-            return Poll::Pending;
-        }
-        let offset = self.cursor.fetch_add(1, Ordering::Relaxed) as usize % sockets.len();
-        for socket in sockets[offset..].iter().chain(&sockets[..offset]) {
-            if let Poll::Ready(result) = socket.poll_recv(cx, bufs, metas, infos) {
+        self.state.recv_waker.register(cx.waker());
+        let attempts = self.state.ready.lock().expect("ready sockets").len();
+        for _ in 0..attempts {
+            let Some(id) = self.state.ready.lock().expect("ready sockets").pop_front() else {
+                break;
+            };
+            let registered = {
+                let sockets = self.state.sockets.lock().expect("socket pool");
+                sockets.get(&id).and_then(|entry| {
+                    entry
+                        .socket
+                        .upgrade()
+                        .map(|socket| (socket, entry.ready.clone()))
+                })
+            };
+            let Some((socket, ready)) = registered else {
+                continue;
+            };
+            ready.queued.store(false, Ordering::Release);
+            let waker = waker_ref(&ready);
+            let mut socket_cx = Context::from_waker(&waker);
+            if let Poll::Ready(result) = socket.poll_recv(&mut socket_cx, bufs, metas, infos) {
+                // A socket can still have another batch buffered after this one.
+                SocketReady::wake_by_ref(&ready);
                 return Poll::Ready(result);
             }
         }

@@ -276,7 +276,7 @@ fn endpoint() -> Endpoint {
     EndpointFactory::new().endpoint("ep")
 }
 
-fn endpoint_with_config(transport_config: TransportConfig) -> Endpoint {
+pub(crate) fn endpoint_with_config(transport_config: TransportConfig) -> Endpoint {
     EndpointFactory::new().endpoint_with_config("ep", transport_config)
 }
 

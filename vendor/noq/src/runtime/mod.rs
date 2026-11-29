@@ -153,6 +153,13 @@ pub trait UdpSender: Send + Sync + Debug + 'static {
     fn max_transmit_segments(&self) -> NonZeroUsize {
         NonZeroUsize::MIN
     }
+
+    /// Maximum batch size for this physical path, including its selected socket.
+    /// Aggregating senders can preserve UDP offload without applying the limits
+    /// of an unrelated carrier to every path.
+    fn max_transmit_segments_on_path(&self, _path: crate::FourTuple) -> NonZeroUsize {
+        self.max_transmit_segments()
+    }
 }
 
 pin_project_lite::pin_project! {

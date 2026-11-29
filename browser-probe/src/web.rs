@@ -1,6 +1,7 @@
 //! Real Browser Web consumption through the shared protocol and current gate.
 //! No host listener/provider, management bridge or second ACL is introduced.
 use super::*;
+use super::member_services::ServiceConnection as Connection;
 use crate::web::{self, WebRequest, WebResponse, WebSocketMessage};
 use futures_util::{FutureExt, future::LocalBoxFuture};
 use std::{
@@ -150,6 +151,7 @@ impl BrowserWeb {
         outcome: Rc<Cell<Option<bool>>>,
     ) {
         let (mut writer, mut reader) = stream.split();
+        let completed = {
         let sending = async {
             loop {
                 let message = outgoing.recv().await.ok_or_else(rejected)?;
@@ -169,7 +171,6 @@ impl BrowserWeb {
                 let closed = message.is_close();
                 incoming.send(message).await.map_err(error)?;
                 if closed {
-                    owner.completed.set(true);
                     return Ok::<_, JsValue>(());
                 }
             }
@@ -185,7 +186,7 @@ impl BrowserWeb {
         futures_util::pin_mut!(sending, receiving, stop, peer_closed);
         // These are persistent directional futures, not per-message selects
         // that could discard a partially read shared wire record.
-        let completed = futures_util::select_biased! {
+        futures_util::select_biased! {
             _ = stop => false,
             result = receiving => result.is_ok(),
             _ = peer_closed => false,
@@ -196,7 +197,15 @@ impl BrowserWeb {
                     futures_util::select_biased! { _ = stop => false, result = drain => result.is_ok_and(|result| result.is_ok()), _ = peer_closed => false }
                 } else { false }
             },
+        }
         };
+        let completed = if completed && owner.connection.as_ref().is_some_and(Connection::is_member) {
+            n0_future::time::timeout(Duration::from_secs(5), async {
+                writer.write_chunk(&[]).await?;
+                writer.finish()
+            }).await.is_ok_and(|result| result.is_ok())
+        } else { completed };
+        owner.completed.set(completed);
         outcome.set(Some(completed));
     }
 }
@@ -326,10 +335,10 @@ impl BrowserNetwork {
             let opening = async {
                 let connection = {
                     let _contact = self.web.connecting.lock().await;
-                    self.connect_target(peer, web::WEB_ALPN).await?
+                    self.connect_service(peer, web::WEB_ALPN).await?
                 };
                 self.web.attach(&mut owner, connection.clone())?;
-                web::open_socket(&connection, url, headers)
+                web::open_socket_on_stream(connection.stream(true).await.map_err(error)?, url, headers)
                     .await
                     .map_err(error)
             }
@@ -460,7 +469,7 @@ impl BrowserNetwork {
         }
         let peer = peer.parse().map_err(error)?;
         let address = self.target_address(peer)?;
-        let coordinator = self.connection_coordinator();
+        let dialer = self.service_dialer();
         let budget = self.caller_budget;
         let gate = self.gate.clone();
         let runtime = self.web.clone();
@@ -475,20 +484,11 @@ impl BrowserNetwork {
                     // Recheck the same current store after queued contact work,
                     // without borrowing the JS node while this owner is running.
                     gate.installed().await?;
-                    coordinator
-                        .connect_alpn(
-                            address,
-                            web::WEB_ALPN,
-                            crate::connection_coordinator::AttemptContext::new(
-                                n0_future::time::Instant::now() + budget,
-                                stopping.clone(),
-                            ),
-                        )
-                        .await
-                        .map_err(error)?
+                    dialer.connect(address, web::WEB_ALPN,
+                        n0_future::time::Instant::now() + budget, stopping.clone()).await?
                 };
                 runtime.attach(&mut owner, connection.clone())?;
-                let response = web::request(&connection, request).await.map_err(error)?;
+                let response = web::request_on_stream(connection.stream(true).await.map_err(error)?, request, connection.is_member()).await.map_err(error)?;
                 owner.completed.set(true);
                 Ok(response)
             }

@@ -1,5 +1,6 @@
 //! Browser terminal clients use the same wire and admission rules as Native.
 use super::*;
+use super::member_services::ServiceConnection as Connection;
 use crate::business_channel::{
     BusinessChannel, ChannelBudget, ChannelTransport,
 };
@@ -146,7 +147,7 @@ impl BrowserTerminal {
         &self,
         owner: &mut Operation,
         gate: &BrowserGate,
-        coordinator: &crate::connection_coordinator::ConnectionCoordinator,
+        dialer: &super::member_services::ServiceDialer,
         address: &iroh::EndpointAddr,
         workspace: &str,
         columns: u16,
@@ -175,23 +176,14 @@ impl BrowserTerminal {
             ) {
                 return Err("terminal authorization ended".into());
             }
-            let next = match coordinator
-                .connect_alpn_classified(
-                    address.clone(),
-                    terminal::TERMINAL_ALPN,
-                    attempt.clone(),
-                )
-                .await
-            {
+            let next = match dialer.connect_classified(address.clone(), terminal::TERMINAL_ALPN, at, owner.cancel.clone()).await {
                 Ok(connection) => connection,
                 Err(ContactDialFailure::Unavailable(_)) => {
                     let delay = Duration::from_millis(saved.resources.as_ref()
                         .map(|resources| resources.maintenance.path_retry_base_ms)
                         .unwrap_or_else(|| BrowserMaintenancePolicy::default().path_retry_base_ms));
-                    attempt.run(async {
-                        n0_future::time::sleep(delay).await;
-                        Ok(())
-                    }).await.map_err(recovery_error)?;
+                    attempt.run(async { n0_future::time::sleep(delay).await; Ok(()) })
+                        .await.map_err(recovery_error)?;
                     continue;
                 }
                 Err(ContactDialFailure::Terminal(error)) => return Err(recovery_error(error)),
@@ -209,7 +201,7 @@ impl BrowserTerminal {
                 rows,
                 channel: request.clone(),
             };
-            match terminal::open(&next, &wire).await {
+            match terminal::open_on_stream(next.stream(true).await?, &wire).await {
                 Ok((stream, ready)) => return Ok((next, stream, ready)),
                 Err(_) if next.network_interrupted() => continue,
                 Err(error) => return Err(error.into()),
@@ -291,6 +283,9 @@ impl BrowserNetwork {
 impl BrowserNetwork {
     pub fn terminal_status(&self) -> String {
         serde_json::json!({"provider_platform":false,"capable":false,"enabled":false,"closed":self.terminal.closed.get(),"client_available":!self.terminal.closed.get(),
+            "operations":self.terminal.active.borrow().iter().map(|(id,(peer,_,connection))| serde_json::json!({
+                "id":id.to_string(),"peer":peer.to_string(),"transport":connection.as_ref().map(Connection::status)
+            })).collect::<Vec<_>>(),
             "active_operations":self.terminal.active.borrow().len(),"attachment_handles":self.terminal.attachments.borrow().len(),
             "max_operations":MAX_OPERATIONS,"queue_capacity":terminal::QUEUE_CAPACITY,"max_chunk_bytes":terminal::MAX_BYTES,
             "detach_ends_workspace":false}).to_string()
@@ -316,10 +311,10 @@ impl BrowserNetwork {
         let work = async {
             let connection = {
                 let _contact = owner.contact.lock().await;
-                self.connect_target(target, terminal::TERMINAL_ALPN).await?
+                self.connect_service(target, terminal::TERMINAL_ALPN).await?
             };
             self.terminal.attach(&mut owner, connection.clone())?;
-            let (_, response) = terminal::open(&connection, &request).await.map_err(error)?;
+            let (_, response) = terminal::open_on_stream(connection.stream(true).await.map_err(error)?, &request).await.map_err(error)?;
             owner.completed = true;
             Ok(response.to_string())
         }
@@ -353,10 +348,10 @@ impl BrowserNetwork {
             let work = async {
                 let connection = {
                     let _contact = owner.contact.lock().await;
-                    self.connect_target(target, terminal::TERMINAL_ALPN).await?
+                    self.connect_service(target, terminal::TERMINAL_ALPN).await?
                 };
                 self.terminal.attach(&mut owner, connection.clone())?;
-                let stream = crate::data_stream::DataStream::open(&connection)
+                let stream = connection.stream(true)
                     .await
                     .map_err(error)?;
                 let mut origin = [0; 32];
@@ -377,14 +372,14 @@ impl BrowserNetwork {
                     Ok((stream, ready)) => Ok::<_, JsValue>((stream, ready, channel)),
                     Err(_) if connection.network_interrupted() => {
                         let at = business.begin_recovery();
-                        let coordinator = self.connection_coordinator();
+                        let dialer = self.service_dialer();
                         let address = self.target_address(target)?;
                         let (_, stream, ready) = n0_future::time::timeout(
                             at.saturating_duration_since(n0_future::time::Instant::now()),
                             self.terminal.reopen(
                                 &mut owner,
                                 &self.gate,
-                                &coordinator,
+                                &dialer,
                                 &address,
                                 &workspace,
                                 columns,
@@ -429,7 +424,7 @@ impl BrowserNetwork {
         );
         let runtime = self.terminal.clone();
         let gate = self.gate.clone();
-        let coordinator = self.connection_coordinator();
+        let dialer = self.service_dialer();
         let address = self.target_address(target)?;
         wasm_bindgen_futures::spawn_local(async move {
             let (logical, read, write) = crate::data_stream::DataStream::local(terminal::MAX_BYTES);
@@ -443,7 +438,7 @@ impl BrowserNetwork {
                     while let Some((connection, stream)) = carrier {
                         carrier = channel.carry_or_reopen(stream, &connection, |deadline| {
                             runtime.reopen(
-                                &mut owner, &gate, &coordinator, &address, &workspace, columns, rows,
+                                &mut owner, &gate, &dialer, &address, &workspace, columns, rows,
                                 &mut request, deadline,
                             )
                         }).await?;

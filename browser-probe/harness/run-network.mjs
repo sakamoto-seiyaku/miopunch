@@ -21,7 +21,7 @@ const selected = process.argv.includes('--suite') ? 'suite' : caseArgument < 0 ?
 const includes = name => selected === 'suite' || selected === name;
 const mid1Cases = ['mid1-repair', 'mid1-repair-backup', 'mid1-repair-drop'];
 const mid1Repair = mid1Cases.includes(selected);
-assert(['first', 'lifecycle', 'persistent-restart', 'multi-page', 'delivery-interruption', 'storage-clear', 'commit-loss', 'no-relay', 'disabled-relay', 'unavailable-relay', 'tls', 'replica', 'precode', 'management', 'new-code', 'browser-admission', 'replica-faults', 'revocation', 'storage-corrupt', 'browser-precode', 'maintenance-concurrency', 'paged-history', 'paged-migration', 'paged-recovery', 'paged-rotation', 'history-scaling', 'replica-journal', 'admission-commit-cancel', 'migration-material-commit', ...mid1Cases, 'suite'].includes(selected), 'unknown browser case');
+assert(['first', 'lifecycle', 'persistent-restart', 'multi-page', 'delivery-interruption', 'storage-clear', 'commit-loss', 'no-relay', 'disabled-relay', 'unavailable-relay', 'tls', 'replica', 'precode', 'management', 'new-code', 'browser-admission', 'replica-faults', 'revocation', 'storage-corrupt', 'browser-precode', 'maintenance-concurrency', 'paged-guest', 'paged-history', 'paged-migration', 'paged-recovery', 'paged-rotation', 'history-scaling', 'replica-journal', 'admission-commit-cancel', 'migration-material-commit', ...mid1Cases, 'suite'].includes(selected), 'unknown browser case');
 const controlCases=['paged-recovery','paged-history','paged-rotation','history-scaling','replica-journal','replica','precode','management','new-code','browser-admission','replica-faults','revocation','storage-corrupt','browser-precode'];
 const requests = [];
 let browser;
@@ -323,7 +323,7 @@ try {
     const countArgument = process.argv.indexOf('--history-count');
     await historyScaling({ page, browserContext, native, ready, url, events,
       count: countArgument < 0 ? 64 : Number(process.argv[countArgument + 1]),
-      expectLinear: process.argv.includes('--expect-linear') });
+      expectLinear: process.argv.includes('--expect-linear'), member: process.argv.includes('--member-history') });
   }
   if (selected === 'paged-rotation') {
     const authored = await native.command('rotation-history', 'rotation-history');
@@ -500,6 +500,60 @@ try {
       bodyBytes: authored.body_bytes, durablePrefix: prefix.records, prefixReopened: true, sameRotationIdAfterReopen: true,
       noEarlyMaterialAck: true, originalReadBack: true, reopenedOriginalReadBack: true,
       nativeOriginalReadBack: true, freshAdmission: true, freshAdmissionOriginalReadBack: true });
+  }
+  if (selected === 'paged-guest') {
+    largeHistory = await native.command('large-history', 'large-history');
+    for (const header of largeHistory.headers) {
+      await page.evaluate(h => window.network.ingest_management_record(h, '00'.repeat(6 * 1024 * 1024)), header);
+    }
+    const invite = await page.evaluate(async relay => {
+      const provider = JSON.stringify({ id: window.network.id(), addrs: [{ Relay: relay }] });
+      await window.network.enable_files();
+      return window.network.issue_guest(provider, BigInt(Math.floor(Date.now() / 1000) + 300));
+    }, relayUrl);
+    const guestContext = await browserContext();
+    const guest = await guestContext.newPage();
+    await guest.goto(url);
+    const identity = await guest.evaluate(async ({ invite, config }) => {
+      await window.ready;
+      await window.network.close();
+      const { BrowserNetwork } = await import('/pkg/miopunch_browser_probe.js');
+      window.network = await BrowserNetwork.join_guest(JSON.stringify(config), invite);
+      return window.network.id();
+    }, { invite, config });
+    // Reload immediately after the first partial prefix actually commits.
+    // The retry uses the same identity and the checkpoint read from IndexedDB.
+    await guest.evaluate(() => {
+      const put = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function(value, key) {
+        const request = put.apply(this, arguments);
+        if (key === 'state' && typeof value === 'string') {
+          const history = JSON.parse(value).admission_history;
+          if (history?.records.length && !history.complete) {
+            IDBObjectStore.prototype.put = put;
+            this.transaction.addEventListener('complete', () => location.reload(), { once: true });
+          }
+        }
+        return request;
+      };
+    });
+    const reload = guest.waitForEvent('domcontentloaded');
+    const interrupted = guest.evaluate(() => window.network.redeem_guest()).catch(() => {});
+    await reload;
+    await interrupted;
+    assert.equal(await guest.evaluate(() => window.ready), identity);
+    const partial = JSON.parse(await guest.evaluate(() => window.network.status()));
+    assert.equal(partial.stage, 'GuestPending');
+    assert(partial.admission_history.records > 0 && !partial.admission_history.complete);
+    const result = JSON.parse(await guest.evaluate(() => window.network.redeem_guest()));
+    assert.equal(result.stage, 'GuestActive');
+    await guest.reload();
+    assert.equal(await guest.evaluate(() => window.ready), identity);
+    assert.deepEqual(JSON.parse(await guest.evaluate(() => window.network.guest_status())), result);
+    await verifyLargeBodies(guest);
+    await guestContext.close();
+    events.push({ case: 'paged-guest', durablePrefix: partial.admission_history.records,
+      originalBytes: largeHistory.body_bytes, reopened: true });
   }
   if (selected === 'paged-recovery') {
     largeHistory = await native.command('large-history', 'large-history');

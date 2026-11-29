@@ -1,8 +1,11 @@
 //! Stream activity and idle retention on a shared member connection.
 
 use super::{
-    Arc, Connection, Duration, Instant, Mutex, SendStream, StreamKind, Weak, io, time, udp, watch,
+    Arc, Connection, Duration, Instant, Mutex, SendStream, StreamKind, Weak, io, time, watch,
 };
+
+#[cfg(not(wasm_browser))]
+use super::udp;
 
 /// Lifetime policy for a shared member connection without a business stream.
 #[derive(Clone, Copy, Debug)]
@@ -21,6 +24,7 @@ pub(in crate::endpoint) struct Activity {
     state: Mutex<ActivityState>,
     business: watch::Sender<bool>,
     concurrent_business: watch::Sender<bool>,
+    #[cfg(not(wasm_browser))]
     planner: Arc<udp::Planner>,
     standby: Option<(Arc<StandbyPool>, usize, Connection)>,
     path_activity: watch::Sender<bool>,
@@ -38,7 +42,7 @@ struct ActivityState {
 
 impl Activity {
     pub(super) fn new(
-        planner: Arc<udp::Planner>,
+        #[cfg(not(wasm_browser))] planner: Arc<udp::Planner>,
         standby: Option<(Arc<StandbyPool>, usize, Connection)>,
     ) -> Self {
         Self {
@@ -52,6 +56,7 @@ impl Activity {
             }),
             business: watch::Sender::default(),
             concurrent_business: watch::Sender::default(),
+            #[cfg(not(wasm_browser))]
             planner,
             standby,
             path_activity: watch::Sender::default(),
@@ -79,6 +84,7 @@ impl Activity {
     }
 
     // A standby TCP traversal yields when another session needs the node's budget.
+    #[cfg(not(wasm_browser))]
     pub(super) async fn wait_for_foreground_elsewhere(&self) {
         if self.standby.is_none() {
             return std::future::pending().await;
@@ -105,6 +111,7 @@ impl Activity {
                 state.used |= active;
                 state.idle_since = if active { None } else { Some(Instant::now()) };
             }
+            #[cfg(not(wasm_browser))]
             self.planner.business_changed(active);
             self.business.send_replace(active);
             // The standby pool owns path eligibility while its sessions are idle.
@@ -176,9 +183,12 @@ impl Activity {
         loop {
             let idle_since = self.idle_since();
             if let Some(since) = idle_since {
-                if time::timeout_at(since + budget, changed.changed())
-                    .await
-                    .is_err()
+                if time::timeout(
+                    (since + budget).saturating_duration_since(Instant::now()),
+                    changed.changed(),
+                )
+                .await
+                .is_err()
                 {
                     let state = self.state.lock().expect("member activity lock");
                     if state.idle_since == Some(since) {
@@ -288,7 +298,10 @@ pub(super) struct ActivityLease {
 #[derive(Debug)]
 enum ActivityLeaseKind {
     Business(Option<noq::StreamControl>),
+    #[cfg(not(wasm_browser))]
     Maintenance(Option<(tokio::runtime::Handle, noq::StreamControl)>),
+    #[cfg(wasm_browser)]
+    Maintenance(Option<noq::StreamControl>),
 }
 
 impl ActivityLease {
@@ -306,7 +319,14 @@ impl ActivityLease {
 
     pub(super) fn track_maintenance(&mut self, send: &SendStream) {
         if let ActivityLeaseKind::Maintenance(control) = &mut self.kind {
-            *control = Some((tokio::runtime::Handle::current(), send.control()));
+            #[cfg(not(wasm_browser))]
+            {
+                *control = Some((tokio::runtime::Handle::current(), send.control()));
+            }
+            #[cfg(wasm_browser)]
+            {
+                *control = Some(send.control());
+            }
         }
     }
 }
@@ -321,10 +341,23 @@ impl Drop for ActivityLease {
                 }
                 activity.finish_business();
             }
+            #[cfg(not(wasm_browser))]
             ActivityLeaseKind::Maintenance(control) => {
                 if let Some((runtime, control)) = control.take() {
                     let activity = activity.clone();
                     runtime.spawn(async move {
+                        let _ = control.stopped().await;
+                        activity.finish_check();
+                    });
+                } else {
+                    activity.finish_check();
+                }
+            }
+            #[cfg(wasm_browser)]
+            ActivityLeaseKind::Maintenance(control) => {
+                if let Some(control) = control.take() {
+                    let activity = activity.clone();
+                    n0_future::task::spawn(async move {
                         let _ = control.stopped().await;
                         activity.finish_check();
                     });

@@ -9,7 +9,7 @@
 //! Workshop on Principles and Practice of Consistency for Distributed Data (2020), Article no. 5,
 //! pp. 1-6.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::hash::Hash;
 
@@ -17,6 +17,7 @@ use std::hash::Hash;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use super::members::Members;
 use crate::Access;
 use crate::traits::Conditions;
 
@@ -99,7 +100,7 @@ pub struct GroupMembersState<ID, C>
 where
     ID: Hash + Eq,
 {
-    pub(crate) members: HashMap<ID, MemberState<C>>,
+    pub(crate) members: Members<ID, C>,
 }
 
 impl<ID, C> Default for GroupMembersState<ID, C>
@@ -165,7 +166,7 @@ where
 pub fn create<ID: Clone + Eq + Hash, C: Conditions>(
     initial_members: &[(ID, Access<C>)],
 ) -> GroupMembersState<ID, C> {
-    let mut members = HashMap::new();
+    let mut members = Members::default();
     for (id, access) in initial_members {
         let member = MemberState {
             member_counter: 1,
@@ -213,21 +214,20 @@ pub fn add<ID: Clone + Eq + Hash, C: Conditions>(
     // Add "added" to the group or increment their counters if they are already known but were
     // previously removed.
     let mut state = state;
-    state
-        .members
-        .entry(added.clone())
-        .and_modify(|added| {
-            if !added.is_member() {
-                added.member_counter += 1;
-                added.access = access.clone();
-                added.access_counter = 0;
-            }
-        })
-        .or_insert(MemberState {
-            member_counter: 1,
-            access,
-            access_counter: 0,
-        });
+    if let Some(added_state) = state.members.get_mut(&added) {
+        added_state.member_counter += 1;
+        added_state.access = access;
+        added_state.access_counter = 0;
+    } else {
+        state.members.insert(
+            added,
+            MemberState {
+                member_counter: 1,
+                access,
+                access_counter: 0,
+            },
+        );
+    }
 
     Ok(state)
 }
@@ -269,12 +269,12 @@ pub fn remove<ID: Eq + Hash, C: Conditions>(
 
     // Increment "removed" counters unless they are already removed.
     let mut state = state;
-    state.members.entry(removed).and_modify(|removed| {
-        if removed.is_member() {
-            removed.member_counter += 1;
-            removed.access_counter = 0;
-        }
-    });
+    let removed = state
+        .members
+        .get_mut(&removed)
+        .expect("validated member exists");
+    removed.member_counter += 1;
+    removed.access_counter = 0;
 
     Ok(state)
 }
@@ -314,13 +314,15 @@ fn modify<ID: Eq + Hash, C: Conditions>(
 
     // Update access level.
     let mut state = state;
-    state.members.entry(modified).and_modify(|modified| {
-        // Only perform the modification if the access levels differ.
-        if modified.access != access {
-            modified.access = access;
-            modified.access_counter += 1;
-        }
-    });
+    let modified = state
+        .members
+        .get_mut(&modified)
+        .expect("validated member exists");
+    // Only perform the modification if the access levels differ.
+    if modified.access != access {
+        modified.access = access;
+        modified.access_counter += 1;
+    }
 
     Ok(state)
 }
@@ -394,37 +396,28 @@ pub fn merge<ID: Clone + Eq + Hash, C: Conditions>(
     state_1: GroupMembersState<ID, C>,
     state_2: GroupMembersState<ID, C>,
 ) -> GroupMembersState<ID, C> {
+    if state_1.members.same_snapshot(&state_2.members) {
+        return state_2;
+    }
     // Start from state_2 state.
-    let mut next_state = state_2.clone();
+    let mut next_state = state_2;
 
-    // Iterate over entries in state_1.
-    for (id, member_state_1) in state_1.members {
-        if let Some(member_state) = next_state.members.get_mut(&id) {
-            // If the member is present in both states, take the higher counter.
-            if member_state_1.member_counter > member_state.member_counter {
-                member_state.member_counter = member_state_1.member_counter;
-                member_state.access = member_state_1.access.clone();
-                member_state.access_counter = member_state_1.access_counter;
+    // Unchanged shared members need no writable path. The original rule is
+    // lexicographic: higher membership counter, then higher access counter,
+    // then the lower access level wins.
+    for (id, incoming) in state_1.members.iter() {
+        let replace = match next_state.members.get(id) {
+            None => true,
+            Some(current) => {
+                incoming.member_counter > current.member_counter
+                    || (incoming.member_counter == current.member_counter
+                        && (incoming.access_counter > current.access_counter
+                            || (incoming.access_counter == current.access_counter
+                                && incoming.access < current.access)))
             }
-
-            // If the member counters are equal, take the access level for the state with a higher
-            // access counter. If the access counters are equal, do nothing.
-            if member_state_1.member_counter == member_state.member_counter {
-                if member_state_1.access_counter > member_state.access_counter {
-                    member_state.access = member_state_1.access.clone();
-                    member_state.access_counter = member_state_1.access_counter;
-                }
-
-                // If the access counters are the same, take the lower of the two access levels.
-                if member_state_1.access_counter == member_state.access_counter
-                    && member_state_1.access < member_state.access
-                {
-                    member_state.access = member_state_1.access;
-                }
-            }
-        } else {
-            // Otherwise insert the member into the next state.
-            next_state.members.insert(id, member_state_1);
+        };
+        if replace {
+            next_state.members.insert(id.clone(), incoming.clone());
         }
     }
 
@@ -434,6 +427,43 @@ pub fn merge<ID: Clone + Eq + Hash, C: Conditions>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_members_keep_historical_states_and_original_serde_shape() {
+        #[derive(Deserialize, Serialize)]
+        struct Original {
+            members: std::collections::HashMap<u32, MemberState<()>>,
+        }
+        let mut state = create(&[(0u32, Access::manage())]);
+        let mut history = Vec::new();
+        for id in 1..129 {
+            history.push(state.clone());
+            state = add(state, 0, id, Access::read()).unwrap();
+        }
+        for (index, snapshot) in history.iter().enumerate() {
+            assert_eq!(snapshot.members().len(), index + 1);
+            assert!(!snapshot.members().contains(&128));
+        }
+        let bytes = p2panda_core::cbor::encode_cbor(&state).unwrap();
+        let original: Original = p2panda_core::cbor::decode_cbor(&bytes[..]).unwrap();
+        assert_eq!(original.members.len(), 129);
+        let bytes = p2panda_core::cbor::encode_cbor(&original).unwrap();
+        let restored: GroupMembersState<u32, ()> =
+            p2panda_core::cbor::decode_cbor(&bytes[..]).unwrap();
+        assert_eq!(
+            restored
+                .access_levels()
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>(),
+            state.access_levels().into_iter().collect()
+        );
+        let removed = remove(state.clone(), 0, 1).unwrap();
+        assert!(state.members().contains(&1));
+        assert!(!removed.members().contains(&1));
+        let readded = add(removed, 0, 1, Access::write()).unwrap();
+        assert_eq!(readded.members.get(&1).unwrap().member_counter, 3);
+        assert_eq!(state.members.get(&1).unwrap().member_counter, 1);
+    }
 
     #[test]
     fn create_add_remove() {

@@ -9,7 +9,6 @@ use std::{
 };
 
 use iroh_base::{EndpointId, TransportAddr};
-use n0_error::StackResultExt;
 use n0_future::{
     FuturesUnordered, MaybeFuture, MergeUnbounded, Stream, StreamExt,
     boxed::BoxStream,
@@ -517,6 +516,9 @@ pub(super) struct RemoteStateActor {
     /// All connections we have to this remote endpoint.
     connections: FxHashMap<ConnId, ConnectionState>,
     member_activity: MemberActivity,
+    /// Shares the former 16-message bootstrap budget with the inbox. Pending
+    /// carriers are driven by this actor rather than holding an async handler.
+    bootstrap_sends: VecDeque<BootstrapSend>,
     #[cfg(feature = "miopunch-test-hooks")]
     force_path_id_retry: Option<PathIdRetry>,
     /// State of the actor and hooks into the rest of the remote endpoint.
@@ -643,6 +645,7 @@ impl RemoteStateActor {
         Self {
             connections: FxHashMap::default(),
             member_activity: MemberActivity::default(),
+            bootstrap_sends: VecDeque::new(),
             #[cfg(feature = "miopunch-test-hooks")]
             force_path_id_retry: None,
             state: State {
@@ -676,7 +679,7 @@ impl RemoteStateActor {
         shutdown_token: CancellationToken,
         parent_span: Span,
     ) -> mpsc::Sender<RemoteStateMessage> {
-        let (tx, rx) = mpsc::channel(16);
+        let (tx, rx) = mpsc::channel(BOOTSTRAP_SEND_SLOTS);
         let endpoint_id = self.state.endpoint_id;
 
         // Ideally we'd use the endpoint span as parent.  We'd have to plug that span into
@@ -721,6 +724,11 @@ impl RemoteStateActor {
 
         let mut next_reevaluation = None;
         loop {
+            let bootstrap_paths = if self.bootstrap_sends.is_empty() {
+                Vec::new()
+            } else {
+                self.state.bootstrap_paths()
+            };
             let reevaluation_interval = self.state.reevaluation_interval.or_else(|| {
                 self.connections
                     .values()
@@ -760,12 +768,15 @@ impl RemoteStateActor {
                     trace!("actor cancelled");
                     break;
                 }
-                msg = inbox.recv() => {
+                msg = inbox.recv(), if self.bootstrap_sends.len() < BOOTSTRAP_SEND_SLOTS => {
                     match msg {
                         Some(msg) => self.handle_message(msg).await,
                         None => break,
                     }
                 }
+                _ = std::future::poll_fn(|cx| poll_bootstrap_sends(
+                    &mut self.bootstrap_sends, &bootstrap_paths, cx,
+                )), if !self.bootstrap_sends.is_empty() => {}
                 Some((id, evt)) = self.state.path_events.next() => {
                     self.handle_path_event(id, evt);
                 }
@@ -894,7 +905,8 @@ impl RemoteStateActor {
         // trace!("handling message");
         match msg {
             RemoteStateMessage::SendDatagram(sender, transmit) => {
-                self.state.handle_msg_send_datagram(sender, transmit).await;
+                self.bootstrap_sends
+                    .push_back(BootstrapSend { sender, transmit });
             }
             RemoteStateMessage::AddConnection(handle, restricted, tx) => {
                 self.handle_msg_add_connection(handle, restricted, tx);
@@ -2800,78 +2812,39 @@ impl State {
             }
     }
 
-    /// Handles [`RemoteStateMessage::SendDatagram`].
-    async fn handle_msg_send_datagram(
-        &mut self,
-        mut sender: Box<TransportsSender>,
-        transmit: OwnedTransmit,
-    ) {
-        // Sending datagrams might fail, e.g. because we don't have the right transports set
-        // up to handle sending this owned transmit to.
-        // After all, we try every single path that we know (relay URL, IP address), even
-        // though we might not have a relay transport or ip-capable transport set up.
-        // So these errors must not be fatal for this actor (or even this operation).
-
-        // Endpoint-mapped bootstrap packets have no authenticated connection
-        // identity yet. A physical traversal winner belongs to an existing
-        // connection and cannot be reused to bootstrap another one.
-        if let Some(addr) = self
+    /// Rebuild eligibility after actor updates, so a pending first flight can
+    /// use newly learned paths and cannot retain a withdrawn custom carrier.
+    fn bootstrap_paths(&self) -> Vec<(transports::PathBinding, bool)> {
+        let selected = self
             .selected_path
             .as_ref()
-            .filter(|path| self.may_bootstrap_on(path))
-        {
-            trace!(?addr, "sending datagram to selected path");
-
-            // TODO(Frando): We might want to include a local IP here in the future, if we confidently
-            // know that it is the correct one.
-            // See https://github.com/n0-computer/iroh/issues/4280.
-            let four_tuple = transports::PathBinding::from_remote(addr.remote());
-            if let Err(err) = send_datagram(&mut sender, four_tuple, transmit).await {
-                debug!(?addr, "failed to send datagram on selected_path: {err:#}");
+            .filter(|path| self.may_bootstrap_on(path));
+        let mut candidates: Vec<_> = selected
+            .into_iter()
+            .cloned()
+            .map(|path| (path, true))
+            .collect();
+        for addr in self.paths.addrs() {
+            if selected.is_some_and(|selected| &selected.remote() == addr) {
+                continue;
             }
-        } else {
-            trace!(
-                paths = ?self.paths.addrs().collect::<Vec<_>>(),
-                "sending datagram to all known paths",
-            );
-            if self.paths.is_empty() {
-                warn!("Cannot send datagrams: No paths to remote endpoint known");
+            if let transports::Addr::Custom(custom) = addr
+                && !self.mapped_addrs.permits_custom_bootstrap(custom)
+            {
+                continue;
             }
-
-            for addr in self.paths.addrs() {
-                if let transports::Addr::Custom(custom) = addr
-                    && !self.mapped_addrs.permits_custom_bootstrap(custom)
-                {
-                    continue;
-                }
-                // We never want to send to our local addresses.
-                // The local address set is updated in the main loop so we can use `peek` here.
-                if let transports::Addr::Ip(sockaddr) = addr
-                    && self
-                        .local_direct_addrs
-                        .peek()
-                        .iter()
-                        .any(|a| a.addr == *sockaddr)
-                {
-                    trace!(%sockaddr, "not sending datagram to our own address");
-
-                // TODO(Frando): We might want to include a local IP here in the future, if we confidently
-                // know that it is the correct one.
-                // See https://github.com/n0-computer/iroh/issues/4280.
-                } else if let Err(err) = send_datagram(
-                    &mut sender,
-                    transports::PathBinding::from_remote(addr.clone()),
-                    transmit.clone(),
-                )
-                .await
-                {
-                    debug!(?addr, "failed to send datagram: {err:#}");
-                }
+            if let transports::Addr::Ip(sockaddr) = addr
+                && self
+                    .local_direct_addrs
+                    .peek()
+                    .iter()
+                    .any(|local| local.addr == *sockaddr)
+            {
+                continue;
             }
-            // This message is received *before* a connection is added.  So we do
-            // not yet have a connection to holepunch.  Instead we trigger
-            // holepunching when AddConnection is received.
+            candidates.push((transports::PathBinding::from_remote(addr.clone()), false));
         }
+        candidates
     }
 
     /// Handles [`RemoteStateMessage::ResolveRemote`].
@@ -3262,22 +3235,53 @@ fn withdraw_stale_qnt_candidates(
     Some(announced)
 }
 
-fn send_datagram<'a>(
-    sender: &'a mut TransportsSender,
-    addr: transports::PathBinding,
-    owned_transmit: OwnedTransmit,
-) -> impl Future<Output = n0_error::Result<()>> + 'a {
-    std::future::poll_fn(move |cx| {
-        let transmit = transports::Transmit {
-            ecn: owned_transmit.ecn,
-            contents: owned_transmit.contents.as_ref(),
-            segment_size: owned_transmit.segment_size,
-        };
+// Eight queued messages plus eight pending sends retain the original
+// sixteen-item payload bound. No per-packet task is spawned.
+const BOOTSTRAP_SEND_SLOTS: usize = 8;
 
-        Pin::new(&mut *sender)
-            .poll_send(cx, &addr, &transmit)
-            .map(|res| res.with_context(|_| format!("failed to send datagram to {:?}", addr)))
-    })
+struct BootstrapSend {
+    sender: Box<TransportsSender>,
+    transmit: OwnedTransmit,
+}
+
+fn poll_bootstrap_sends(
+    pending: &mut VecDeque<BootstrapSend>,
+    paths: &[(transports::PathBinding, bool)],
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<()> {
+    let mut index = 0;
+    while index < pending.len() {
+        let work = &mut pending[index];
+        let transmit = transports::Transmit {
+            ecn: work.transmit.ecn,
+            contents: work.transmit.contents.as_ref(),
+            segment_size: work.transmit.segment_size,
+        };
+        let mut sent = false;
+        let mut waiting = false;
+        for (path, selected) in paths {
+            match Pin::new(&mut *work.sender).poll_send(cx, path, &transmit) {
+                std::task::Poll::Pending => waiting = true,
+                std::task::Poll::Ready(Ok(())) => {
+                    sent = true;
+                    if *selected {
+                        break;
+                    }
+                }
+                std::task::Poll::Ready(Err(error)) => {
+                    debug!(%path, %error, "bootstrap carrier send failed");
+                }
+            }
+        }
+        // A first flight needs one actual carrier acceptance. Pending
+        // alternatives cannot hold back that successful delivery or the actor.
+        if sent || !waiting {
+            pending.remove(index);
+            return std::task::Poll::Ready(());
+        }
+        index += 1;
+    }
+    std::task::Poll::Pending
 }
 
 /// Messages to send to the [`RemoteStateActor`].

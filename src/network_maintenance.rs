@@ -654,14 +654,13 @@ impl Coordinator {
             self.status.state = MaintenanceState::TemporarilyUnreachable;
         }
         self.published.send_replace(self.status.clone());
-        match self.node.management_history().await {
-            Ok(records) => {
-                self.provider
-                    .send_replace(ReplicaProvider::new(&self.node, records));
+        let mut provider = self.provider.borrow().clone();
+        match provider.refresh(&self.node).await {
+            Ok(true) => {
+                self.provider.send_replace(provider);
             }
-            Err(error) => {
-                self.status.cause = Some(error.to_string());
-            }
+            Ok(false) => {}
+            Err(error) => self.status.cause = Some(error.to_string()),
         }
     }
     async fn persist_contacts(&self) -> Result<(), NodeError> {

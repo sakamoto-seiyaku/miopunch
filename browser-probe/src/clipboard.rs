@@ -1,7 +1,8 @@
 //! Browser adapter: real focused/permissioned system clipboard and one pair.
 use super::*;
+use super::member_services::ServiceConnection as Connection;
 use crate::clipboard::{
-    self, ClipboardCapability, ClipboardClaim, ClipboardConnection, ClipboardError, ClipboardHost,
+    self, ClipboardCapability, ClipboardClaim, ClipboardError, ClipboardHost,
     ClipboardLease, ClipboardRequest, ClipboardState,
 };
 use crate::data_stream::DataStream;
@@ -11,6 +12,18 @@ use std::{
     rc::Rc,
 };
 use tokio::sync::Notify;
+
+struct ClipboardConnection(Option<Connection>);
+impl ClipboardConnection {
+    fn new(connection: Connection) -> Self { Self(Some(connection)) }
+    fn get(&self) -> &Connection { self.0.as_ref().expect("clipboard connection") }
+    fn transfer(mut self) -> Connection { self.0.take().expect("clipboard connection") }
+}
+impl Drop for ClipboardConnection {
+    fn drop(&mut self) {
+        if let Some(connection) = self.0.take() { connection.close(0u32.into(), b"clipboard setup ended"); }
+    }
+}
 
 #[wasm_bindgen(module = "/src/clipboard.js")]
 extern "C" {
@@ -131,7 +144,7 @@ impl BrowserClipboard {
                     .accept_accepting(accepting, SessionPurpose::MemberBusiness, attempt)
                     .await
                 {
-                    let _ = service.run(connection, request).await;
+                    let _ = service.run(connection.into(), request).await;
                 }
             }
         });
@@ -183,7 +196,7 @@ impl BrowserClipboard {
             joined.await;
         }
     }
-    async fn run(
+    pub(super) async fn run(
         self: &Rc<Self>,
         connection: Connection,
         request: ClipboardRequest,
@@ -246,9 +259,9 @@ impl BrowserClipboard {
         let lease = claim.lease();
         let setup = async {
             let mut stream = if initiator {
-                DataStream::open(connection.get()).await
+                connection.get().stream(true).await
             } else {
-                DataStream::accept(connection.get()).await
+                connection.get().stream(false).await
             }
             .map_err(|_| ClipboardError::Transport)?;
             clipboard::begin(&mut stream, initiator).await?;
@@ -270,7 +283,7 @@ impl BrowserClipboard {
         self.state.activated(lease)?;
         let connection = connection.transfer();
         *self.connection.borrow_mut() = Some(connection.clone());
-        self.state.transport(&connection);
+        self.state.transport_status(connection.status());
         let lease = claim.transfer();
         let owner = Running::new(self);
         wasm_bindgen_futures::spawn_local(async move {
@@ -346,7 +359,7 @@ impl ClipboardHost for BrowserClipboard {
 impl BrowserNetwork {
     pub async fn clipboard_status(&self) -> Result<String, JsValue> {
         if let Some(connection) = self.clipboard.connection.borrow().as_ref() {
-            self.clipboard.state.transport(connection);
+            self.clipboard.state.transport_status(connection.status());
         }
         let mut status = self.clipboard.state.status();
         status.capability = capability().await;
@@ -393,7 +406,7 @@ impl BrowserNetwork {
         let target: iroh_base::EndpointId = target.parse().map_err(error)?;
         let peer = VerifyingKey::from_bytes(target.as_bytes()).map_err(error)?;
         self.clipboard
-            .dial(peer, self.connect_target(target, clipboard::CLIPBOARD_ALPN))
+            .dial(peer, self.connect_service(target, clipboard::CLIPBOARD_ALPN))
             .await?;
         self.clipboard_status().await
     }

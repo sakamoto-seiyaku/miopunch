@@ -5,7 +5,7 @@ use miopunch_native_probe::{
     native_client::{ClientError, NativeClient},
     resources::ResourceConfig,
     service_policy,
-    terminal::{MAX_BYTES, TerminalInput, TerminalProvider, TerminalRequest},
+    terminal::{MAX_BYTES, QUEUE_CAPACITY, TerminalInput, TerminalProvider, TerminalRequest},
 };
 use std::{
     net::Ipv4Addr,
@@ -305,6 +305,65 @@ async fn owned_terminal_future_cancel_close_drop_and_reopen_are_bounded() {
         println!("M120_SDK_LIFECYCLE future_cancel=true explicit_close=true drop=true same_identity=true retained_work=true selected_process_ended=true");
         Ok::<_, ClientError>(())
     }.await;
+    let cleanup = pair.close().await;
+    finish(product, cleanup);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_terminal_detach_with_output_in_flight_is_normal() {
+    let mut pair = Pair::start("normal-detach")
+        .await
+        .expect("fresh normal-detach pair");
+    let product = async {
+        let workspace = pair.create().await?;
+        let id = pair.attach(&workspace).await?;
+        let failures = pair.provider().terminal_status()["failed_operations"].clone();
+        // Finite output fills the consumer's application and channel buffers.
+        // detach_terminal then resumes the real reader while the provider
+        // finishes its current output record and the completion handshake.
+        send(
+            pair.consumer(),
+            &id,
+            "python3 -c 'import os; [os.write(1,b\"R\"*16384) for _ in range(64)]'\n",
+        )
+        .await?;
+        wait_until(Duration::from_secs(10), || {
+            let consumer = pair.consumer().terminal_status();
+            consumer["channel_buffers"]["receive_bytes"]
+                == consumer["channel_buffers"]["policy"]["channel_bytes"]
+                && consumer["queued_output_records"] == QUEUE_CAPACITY
+        })
+        .await?;
+        let detached = tokio::time::timeout(
+            Duration::from_millis(6250),
+            pair.consumer().detach_terminal(&id),
+        )
+        .await??;
+        if detached["attached"] != false
+            || detached["workspace_ended"] != false
+            || detached["failed"] != false
+        {
+            return Err("normal detach corrupted an in-flight output record".into());
+        }
+        pair.settle_provider().await?;
+        if pair.provider().terminal_status()["failed_operations"] != failures {
+            return Err("provider did not receive the normal detach receipt".into());
+        }
+        if !pair
+            .consumer()
+            .request_terminal(pair.provider().address(), TerminalRequest::List)
+            .await?["workspaces"]
+            .as_array()
+            .ok_or("workspace list")?
+            .iter()
+            .any(|value| value == &workspace)
+        {
+            return Err("normal detach ended the retained workspace".into());
+        }
+        pair.end(&workspace).await?;
+        Ok::<_, ClientError>(())
+    }
+    .await;
     let cleanup = pair.close().await;
     finish(product, cleanup);
 }

@@ -1,5 +1,6 @@
 //! Real Blob/OPFS file operations for the independently identified WASM node.
 use super::*;
+use super::member_services::ServiceConnection as Connection;
 use crate::{
     data_stream::{CHUNK_BYTES, DataStream},
     file_transfer::{
@@ -199,7 +200,7 @@ impl BrowserFiles {
                             .await
                             .map_err(error)?;
                         gate.qualified_snapshot(&connection).await?;
-                        Ok::<_, JsValue>(connection)
+                        Ok::<_, JsValue>(Connection::from(connection))
                     }
                     .fuse();
                     let stopped = service.cancel.cancelled().fuse();
@@ -212,7 +213,7 @@ impl BrowserFiles {
                         service
                             .connections
                             .borrow_mut()
-                            .retain(|item| item.stable_id() != connection.stable_id());
+                            .retain(|item| !item.same_flow(&connection));
                     }
                     if service.cancel.is_cancelled() {
                         break;
@@ -382,8 +383,9 @@ impl BrowserFiles {
         }
     }
 
-    async fn receive(&self, connection: Connection) {
-        let mut stream = match DataStream::accept(&connection).await {
+    pub(super) async fn receive(self: &Rc<Self>, connection: Connection) {
+        let _owner = Running::new(self);
+        let mut stream = match connection.stream(false).await {
             Ok(stream) => stream,
             Err(_) => return,
         };
@@ -668,7 +670,7 @@ impl BrowserNetwork {
             return Err(rejected());
         }
         let address = self.target_address(target)?;
-        let coordinator = self.connection_coordinator();
+        let dialer = self.service_dialer();
         let metadata: Metadata = serde_json::from_str(&file_metadata(&file)?).map_err(error)?;
         let id = hex::encode(rand::random::<[u8; 16]>());
         let cancel = self
@@ -710,24 +712,17 @@ impl BrowserNetwork {
                 };
                 offer.validate()?;
                 for attempt in 0..3 {
-                    let connection = coordinator
-                        .connect_alpn(
-                            address.clone(),
-                            file_transfer::FILE_ALPN,
-                            crate::connection_coordinator::AttemptContext::new(
-                                n0_future::time::Instant::now() + budget,
-                                cancel.clone(),
-                            ),
-                        )
+                    let connection = dialer.connect(address.clone(), file_transfer::FILE_ALPN,
+                            n0_future::time::Instant::now() + budget, cancel.clone())
                         .await
                         .map_err(|_| FileError::Interrupted)?;
                     let _connection = RequestConnection(Some(connection.clone()));
                     gate.qualified_snapshot(&connection)
                         .await
                         .map_err(|_| FileError::Rejected)?;
-                    service.tasks.connection(&task_id, Some(&connection));
+                    service.tasks.transport(&task_id, Some(&connection));
                     let result = async {
-                        let mut stream = DataStream::open(&connection)
+                        let mut stream = connection.stream(true)
                             .await
                             .map_err(|_| FileError::Interrupted)?;
                         file_transfer::send_file(
@@ -745,13 +740,13 @@ impl BrowserNetwork {
                         .await
                     }
                     .await;
-                    let result = if file_transfer::peer_cancelled(&connection) {
+                    let result = if connection.peer_cancelled() {
                         Err(FileError::Cancelled)
                     } else {
                         result
                     };
                     connection.close(0u32.into(), b"browser file send ended");
-                    service.tasks.connection(&task_id, None);
+                    service.tasks.clear_transport(&task_id);
                     if result != Err(FileError::Interrupted) || attempt == 2 {
                         return result;
                     }

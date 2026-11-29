@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 
 use p2panda_core::traits::{Author, OperationId};
 use petgraph::graphmap::DiGraphMap;
-use petgraph::visit::{IntoNodeIdentifiers, Topo};
+use petgraph::visit::Topo;
 
 use crate::graph::{concurrent_bubbles, split_bubble};
 use crate::group::crdt::{GroupCrdtInnerError, apply_remove_unsafe};
@@ -81,23 +81,23 @@ where
         // A concurrency bubble is a set of operations from the group graph which share some
         // concurrency. Multiple bubbles can occur in the same graph.
         let bubbles = concurrent_bubbles(&y.graph);
-        let mut processed_bubbles = Vec::new();
+        let bubble_ids: HashMap<_, _> = bubbles
+            .iter()
+            .enumerate()
+            .flat_map(|(index, bubble)| bubble.iter().map(move |id| (*id, index)))
+            .collect();
+        let mut processed_bubbles = HashSet::new();
 
         let mut topo = Topo::new(&y.graph);
         while let Some(operation_id) = topo.next(&y.graph) {
-            let bubble = bubbles.iter().find(|bubble| bubble.contains(&operation_id));
-
-            let Some(bubble) = bubble else {
+            let Some(index) = bubble_ids.get(&operation_id) else {
                 y = StrongRemove::apply_operation(y, operation_id);
                 continue;
             };
 
-            if processed_bubbles.iter().any(|b| b == &bubble) {
-                continue;
-            };
-
-            y = StrongRemove::process_bubble(y, bubble);
-            processed_bubbles.push(bubble);
+            if processed_bubbles.insert(*index) {
+                y = StrongRemove::process_bubble(y, &bubbles[*index]);
+            }
         }
 
         Ok(y)
@@ -120,24 +120,21 @@ where
         mut y: GroupCrdtInnerState<ID, OP, M, C>,
         bubble: &HashSet<OP>,
     ) -> GroupCrdtInnerState<ID, OP, M, C> {
-        // Remove all non-bubble operations from the graph.
-        let bubble_graph = {
-            let non_bubble_operations: Vec<_> = y
-                .graph
-                .node_identifiers()
-                .filter(|n| !bubble.contains(n))
-                .collect();
-
-            let mut bubble_graph = y.graph.clone();
-            for node_id in non_bubble_operations {
-                bubble_graph.remove_node(node_id);
+        // Build only this component instead of cloning the entire history for
+        // each bubble. A path between two bubble vertices stays in the bubble.
+        let mut bubble_graph = DiGraphMap::new();
+        for id in bubble {
+            bubble_graph.add_node(*id);
+            for next in y.graph.neighbors(*id) {
+                if bubble.contains(&next) {
+                    bubble_graph.add_edge(*id, next, ());
+                }
             }
-            bubble_graph
-        };
+        }
 
         // Construct mutual remove authority graph and concurrent remove filter.
         let mut authority_graphs = Self::build_authority_graphs(&y.operations, &bubble_graph);
-        y = Self::compute_filter(y, bubble, &mut authority_graphs);
+        y = Self::compute_filter(y, bubble, &bubble_graph, &mut authority_graphs);
 
         // Iterate over all operations in the bubble starting from the root and proceeding in
         // topological order.
@@ -190,6 +187,7 @@ where
     fn compute_filter(
         mut y: GroupCrdtInnerState<ID, OP, M, C>,
         bubble: &HashSet<OP>,
+        bubble_graph: &DiGraphMap<OP, ()>,
         authority_graphs: &mut AuthorityGraphs<ID, OP>,
     ) -> GroupCrdtInnerState<ID, OP, M, C> {
         // All operations which should be filtered out due to concurrent actions.
@@ -218,7 +216,7 @@ where
 
             // Extend the filter with all concurrent operations from the removed author.
             let group_id = operation.group_id();
-            let (mut concurrent, ..) = split_bubble(&y.graph, bubble, *operation_id);
+            let (mut concurrent, ..) = split_bubble(bubble_graph, bubble, *operation_id);
             concurrent.retain(|id| {
                 let concurrent_operation =
                     y.operations.get(id).expect("all operations present in map");
@@ -373,7 +371,7 @@ mod tests {
     use crate::group::GroupMember;
     use crate::test_utils::{
         MemberId, TestGroupState, add_member, assert_members, create_group, demote_member,
-        remove_member, sync,
+        remove_member, sync as sync_operations,
     };
 
     use super::*;
@@ -388,6 +386,67 @@ mod tests {
     const EVE: char = 'E';
     const FRANK: char = 'F';
     const GRACE: char = 'G';
+
+    fn sync(y: TestGroupState, ops: &[crate::test_utils::TestOperation]) -> TestGroupState {
+        use crate::test_utils::TestResolver;
+        let result = sync_operations(y, ops);
+        // Replay every existing resolver fixture using the pinned upstream
+        // bubble discovery, whole-graph component extraction and full-graph
+        // filter reachability, then compare every historical member snapshot.
+        let mut original = result.inner.clone();
+        original.ignore.clear();
+        original.mutual_removes.clear();
+        let bubbles = crate::graph::original_concurrent_bubbles(&original.graph);
+        let mut processed = Vec::new();
+        let mut topo = Topo::new(&original.graph);
+        while let Some(id) = topo.next(&original.graph) {
+            let Some(bubble) = bubbles.iter().find(|bubble| bubble.contains(&id)) else {
+                original = TestResolver::apply_operation(original, id);
+                continue;
+            };
+            if processed.contains(&bubble) {
+                continue;
+            }
+            let mut bubble_graph = original.graph.clone();
+            let others: Vec<_> = bubble_graph
+                .nodes()
+                .filter(|id| !bubble.contains(id))
+                .collect();
+            for other in others {
+                bubble_graph.remove_node(other);
+            }
+            let mut authority =
+                TestResolver::build_authority_graphs(&original.operations, &bubble_graph);
+            let full_graph = original.graph.clone();
+            original = TestResolver::compute_filter(original, bubble, &full_graph, &mut authority);
+            let mut bubble_topo = Topo::new(&bubble_graph);
+            while let Some(id) = bubble_topo.next(&bubble_graph) {
+                original = TestResolver::apply_operation(original, id);
+            }
+            processed.push(bubble);
+        }
+        let optimized = TestResolver::process(result.inner.clone()).unwrap();
+        assert_eq!(optimized.ignore, original.ignore);
+        assert_eq!(optimized.mutual_removes, original.mutual_removes);
+        assert_eq!(optimized.states.len(), original.states.len());
+        for (id, groups) in &original.states {
+            assert_eq!(groups.len(), optimized.states[id].len());
+            for (group, members) in groups {
+                let actual = &optimized.states[id][group];
+                assert_eq!(
+                    members.members.iter().count(),
+                    actual.members.iter().count()
+                );
+                for (member, expected) in members.members.iter() {
+                    let actual = actual.members.get(member).unwrap();
+                    assert_eq!(actual.member_counter, expected.member_counter);
+                    assert_eq!(actual.access_counter, expected.access_counter);
+                    assert_eq!(actual.access, expected.access);
+                }
+            }
+        }
+        result
+    }
 
     #[test]
     fn mutual_removal_filter() {

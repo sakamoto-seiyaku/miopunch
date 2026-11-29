@@ -1,10 +1,11 @@
 //! Bounded transfer of original signed control records. No admission secret,
 //! invitation bearer or business file content is included in this history.
 use crate::{
+    admission_history_wire::{self as history, History, HistoryBinding, HistoryCheckpoint},
     data_stream::DataStream,
     device_name::DeviceNames,
     management_auth::{ManagementAuth, NetworkAnchor},
-    service_policy::{MAX_RECORDS, ServiceLedger},
+    service_policy::{GuestInvitation, MAX_RECORDS, ServiceLedger},
 };
 use p2panda_core::{Hash, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -51,6 +52,84 @@ pub async fn read_guest<T: serde::de::DeserializeOwned>(
 pub struct ServiceBundle {
     pub management: ManagementRecords,
     pub services: Vec<Vec<u8>>,
+}
+
+// Keep the original JSON response whenever it fits. Only histories that the
+// old wire could not deliver switch to the verified, resumable page exchange.
+const GUEST_PAGES: &[u8] = b"miopunch/guest-history/pages/1";
+const GUEST_FRAME: iroh::endpoint::ControlMessageFormat =
+    iroh::endpoint::ControlMessageFormat::LengthPrefixed32 { maximum: MAX_BUNDLE_BYTES };
+const POLICY_PAGE_RECORDS: usize = 128;
+
+pub(crate) fn guest_history_binding(invitation: &GuestInvitation) -> HistoryBinding {
+    HistoryBinding {
+        anchor: invitation.anchor,
+        provider: *invitation.issuer.id.as_bytes(),
+        request: invitation.id().as_bytes()[..16].try_into().unwrap(),
+        generation: 0,
+    }
+}
+
+impl ServiceBundle {
+    pub(crate) async fn send_guest_history(
+        &self,
+        exchange: &iroh::endpoint::ControlExchange,
+        invitation: Hash,
+    ) -> io::Result<()> {
+        if self.services.len() > MAX_RECORDS {
+            return Err(rejected());
+        }
+        // A JSON byte array costs at least two characters per byte. Avoid
+        // serializing an unlimited applied history just to discover its size.
+        let raw_bytes: usize = self.management.iter()
+            .map(|(header, body)| header.len() + body.as_ref().map_or(0, Vec::len))
+            .chain(self.services.iter().map(Vec::len))
+            .sum();
+        if raw_bytes <= MAX_BUNDLE_BYTES / 2 {
+            let bytes = serde_json::to_vec(self)?;
+            if bytes.len() <= MAX_BUNDLE_BYTES {
+                return exchange.send_message(GUEST_FRAME, &bytes).await;
+            }
+        }
+        let history = History::paged(invitation, &self.management)?;
+        exchange.send_message(GUEST_FRAME, GUEST_PAGES).await?;
+        history.send(exchange).await?;
+        write_guest(exchange, &self.services.len()).await?;
+        for page in self.services.chunks(POLICY_PAGE_RECORDS) {
+            write_guest(exchange, &page).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn read_guest_history<Fut>(
+        exchange: &iroh::endpoint::ControlExchange,
+        invitation: &GuestInvitation,
+        previous: Option<HistoryCheckpoint>,
+        persist: impl FnMut(HistoryCheckpoint) -> Fut,
+    ) -> io::Result<Self>
+    where Fut: Future<Output = io::Result<()>> {
+        let frame = exchange.recv_message(GUEST_FRAME).await?;
+        if frame != GUEST_PAGES {
+            return Ok(serde_json::from_slice(&frame)?);
+        }
+        let expected = invitation.id();
+        let (_, management, _) = history::receive_pages(
+            exchange, guest_history_binding(invitation), Some(expected), previous, persist,
+        ).await?;
+        let count: usize = read_guest(exchange).await?;
+        if count > MAX_RECORDS {
+            return Err(rejected());
+        }
+        let mut services = Vec::with_capacity(count);
+        while services.len() < count {
+            let page: Vec<Vec<u8>> = read_guest(exchange).await?;
+            if page.is_empty() || page.len() > POLICY_PAGE_RECORDS.min(count - services.len()) {
+                return Err(rejected());
+            }
+            services.extend(page);
+        }
+        Ok(Self { management, services })
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

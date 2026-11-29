@@ -384,6 +384,11 @@ impl IpSender {
 
         match res {
             Poll::Ready(Ok(res)) => {
+                let segments = transmit.datagram_count();
+                if segments > 1 {
+                    self.metrics.send_gso_batches.inc();
+                    self.metrics.send_gso_datagrams.inc_by(segments as u64);
+                }
                 if let Some(qad) = qad {
                     qad.submitted();
                 }
@@ -415,6 +420,27 @@ pub(super) struct IpTransportsSender {
 }
 
 impl IpTransportsSender {
+    pub(super) fn max_transmit_segments_for(
+        &self,
+        source: Option<IpAddr>,
+        remote: SocketAddr,
+    ) -> NonZeroUsize {
+        let (senders, default) = if remote.is_ipv4() {
+            (&self.v4, self.default_v4_index)
+        } else {
+            (&self.v6, self.default_v6_index)
+        };
+        senders
+            .iter()
+            .find(|sender| sender.is_valid_send_addr(source, &remote))
+            .or_else(|| {
+                default
+                    .and_then(|index| senders.get(index))
+                    .filter(|sender| sender.is_valid_default_addr(source, &remote))
+            })
+            .map_or(NonZeroUsize::MIN, |sender| sender.socket.max_gso_segments())
+    }
+
     pub(super) fn local_addr_for(
         &self,
         source: Option<IpAddr>,
@@ -546,8 +572,16 @@ impl IpTransports {
         })
     }
 
-    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut IpTransport> {
-        self.v4.iter_mut().chain(self.v6.iter_mut())
+    pub(super) fn len(&self) -> usize {
+        self.v4.len() + self.v6.len()
+    }
+
+    pub(super) fn get_mut(&mut self, index: usize) -> &mut IpTransport {
+        if index < self.v4.len() {
+            &mut self.v4[index]
+        } else {
+            &mut self.v6[index - self.v4.len()]
+        }
     }
 }
 

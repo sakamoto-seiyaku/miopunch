@@ -17,7 +17,14 @@ pub struct DataStream {
 }
 
 pub struct DataWriter(Writer);
-pub struct DataReader(Reader);
+pub struct DataReader(Reader, ReadRecord);
+#[derive(Default)]
+struct ReadRecord {
+    length: [u8; 4],
+    length_read: usize,
+    bytes: Option<Vec<u8>>,
+    bytes_read: usize,
+}
 enum Writer {
     Quic(SendStream),
     Local(Option<tokio::io::DuplexStream>),
@@ -35,7 +42,7 @@ impl DataStream {
     pub(crate) fn from_parts(send: SendStream, recv: RecvStream) -> Self {
         Self {
             send: DataWriter(Writer::Quic(send)),
-            recv: DataReader(Reader::Quic(recv)),
+            recv: DataReader(Reader::Quic(recv), ReadRecord::default()),
         }
     }
 
@@ -48,7 +55,7 @@ impl DataStream {
         (
             Self {
                 send: DataWriter(Writer::Local(Some(send))),
-                recv: DataReader(Reader::Local(recv)),
+                recv: DataReader(Reader::Local(recv), ReadRecord::default()),
             },
             read,
             write,
@@ -187,9 +194,9 @@ impl DataWriter {
     }
 }
 
-impl DataReader {
+impl Reader {
     async fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        match &mut self.0 {
+        match self {
             Reader::Quic(stream) => stream
                 .read(bytes)
                 .await
@@ -201,16 +208,9 @@ impl DataReader {
             }
         }
     }
-    async fn read_exact(&mut self, bytes: &mut [u8]) -> io::Result<()> {
-        match &mut self.0 {
-            Reader::Quic(stream) => stream.read_exact(bytes).await.map_err(transport),
-            Reader::Local(stream) => {
-                use tokio::io::AsyncReadExt;
-                stream.read_exact(bytes).await.map(|_| ())
-            }
-        }
-    }
+}
 
+impl DataReader {
     pub async fn read_chunk(&mut self) -> io::Result<Vec<u8>> {
         self.read_chunk_or_end()
             .await?
@@ -228,28 +228,76 @@ impl DataReader {
             .map_err(transport)?
     }
     pub(crate) async fn read_chunk_without_timeout(&mut self) -> io::Result<Option<Vec<u8>>> {
-        {
-            let mut length = [0; 4];
-            if self.read(&mut length[..1]).await? == 0 {
-                return Ok(None);
+        // Keep framing progress in the reader, rather than the read future.
+        // Terminal completion can stop consuming input and then use this same
+        // reader to drain the final input record before its empty receipt.
+        let Self(reader, record) = self;
+        while record.length_read < record.length.len() {
+            let count = reader
+                .read(&mut record.length[record.length_read..])
+                .await?;
+            if count == 0 {
+                return if record.length_read == 0 {
+                    Ok(None)
+                } else {
+                    Err(io::ErrorKind::UnexpectedEof.into())
+                };
             }
-            self.read_exact(&mut length[1..]).await?;
-            let length = u32::from_be_bytes(length) as usize;
+            record.length_read += count;
+        }
+        if record.bytes.is_none() {
+            let length = u32::from_be_bytes(record.length) as usize;
             if length > CHUNK_BYTES {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "record too large",
                 ));
             }
-            let mut bytes = vec![0; length];
-            self.read_exact(&mut bytes).await?;
-            Ok(Some(bytes))
+            record.bytes = Some(vec![0; length]);
         }
+        let bytes = record.bytes.as_mut().expect("record length was read");
+        while record.bytes_read < bytes.len() {
+            let count = reader.read(&mut bytes[record.bytes_read..]).await?;
+            if count == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            record.bytes_read += count;
+        }
+        let bytes = record.bytes.take().expect("record body was read");
+        record.length_read = 0;
+        record.bytes_read = 0;
+        Ok(Some(bytes))
     }
 
     pub fn cancel(&mut self) {
         if let Reader::Quic(stream) = &mut self.0 {
             let _ = stream.stop(1u32.into());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn cancelled_record_read_keeps_prefix_and_payload_progress() {
+        let payload = b"record";
+        let frame = [&(payload.len() as u32).to_be_bytes()[..], payload].concat();
+        for split in [1, 3, 4, 5, 8] {
+            let (stream, _outbound, mut peer) = DataStream::local(64);
+            let (_, mut reader) = stream.split();
+            peer.write_all(&frame[..split]).await.unwrap();
+            {
+                let reading = reader.read_chunk();
+                tokio::pin!(reading);
+                assert!(futures_util::poll!(&mut reading).is_pending());
+            }
+            peer.write_all(&frame[split..]).await.unwrap();
+            assert_eq!(reader.read_chunk().await.unwrap(), payload);
+            peer.shutdown().await.unwrap();
+            assert!(reader.read_chunk_or_end().await.unwrap().is_none());
         }
     }
 }

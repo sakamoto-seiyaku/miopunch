@@ -184,6 +184,7 @@ impl RemotePathState {
     }
 
     /// Returns whether this stores any addresses.
+    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.paths.is_empty()
     }

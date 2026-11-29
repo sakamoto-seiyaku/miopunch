@@ -219,6 +219,7 @@ impl MdnsAddressLookupBuilder {
             self.service_name,
             self.filter,
             Vec::new(),
+            None,
         )
     }
 }
@@ -240,6 +241,7 @@ impl AddressLookupBuilder for MdnsAddressLookupBuilder {
             self.service_name,
             self.filter,
             endpoint.bound_sockets(),
+            Some(endpoint.interface_state()),
         )
     }
 }
@@ -285,6 +287,7 @@ impl MdnsAddressLookup {
         service_name: String,
         filter: AddrFilter,
         bindings: Vec<SocketAddr>,
+        interfaces: Option<n0_watcher::Direct<netwatch::interfaces::State>>,
     ) -> Result<Self, AddressLookupBuilderError> {
         debug!("Creating new Mdns service");
         let (send, mut recv) = mpsc::channel(64);
@@ -302,8 +305,26 @@ impl MdnsAddressLookup {
         let local_addrs: Watchable<Option<EndpointData>> = Watchable::default();
         let mut addrs_change = local_addrs.watch();
         let address_lookup_fut = async move {
-            let interfaces = netwatch::interfaces::State::new().await;
-            configure_interfaces(&address_lookup, &interfaces);
+            // Endpoints already own the OS monitor. Standalone discovery retains
+            // its own monitor for the lifetime of this actor.
+            let monitor = if interfaces.is_none() {
+                match netwatch::netmon::Monitor::new().await {
+                    Ok(monitor) => Some(monitor),
+                    Err(error) => {
+                        warn!("Could not monitor mDNS interfaces: {error}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let mut interfaces =
+                interfaces.or_else(|| monitor.as_ref().map(|m| m.interface_state()));
+            let initial = match &mut interfaces {
+                Some(state) => state.get(),
+                None => netwatch::interfaces::State::new().await,
+            };
+            configure_interfaces(&address_lookup, &initial);
 
             let mut endpoint_addrs: HashMap<PublicKey, Peer> = HashMap::default();
             let mut subscribers = Subscribers::new();
@@ -317,50 +338,31 @@ impl MdnsAddressLookup {
                     msg = recv.recv() => {
                         msg
                     }
+                    changed = async {
+                        match &mut interfaces {
+                            Some(state) => state.updated().await.ok(),
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if let Some(state) = changed {
+                            configure_interfaces(&address_lookup, &state);
+                            // Rebuild announcements even when EndpointData is equal.
+                            if let Some(data) = addrs_change.get() {
+                                publish_addresses(&address_lookup, data, &state, advertise, &bindings, &filter);
+                            }
+                        } else {
+                            interfaces = None;
+                        }
+                        continue;
+                    }
                     Ok(Some(data)) = addrs_change.updated() => {
                         tracing::trace!(?data, "Mdns address changed");
-                        let interfaces = netwatch::interfaces::State::new().await;
-                        configure_interfaces(&address_lookup, &interfaces);
-                        if !advertise {
-                            continue;
-                        }
-                        address_lookup.remove_all();
-
-                        // apply user-supplied filter
-                        let mut data = data;
-                        for binding in &bindings {
-                            if let SocketAddr::V6(binding) = binding {
-                                if binding.ip().is_unspecified() {
-                                    for interface in interfaces.interfaces.values().filter(|i| i.is_up()) {
-                                        for address in interface.addrs() {
-                                            if let netwatch::interfaces::IpNet::V6 { net, scope_id, flags } = address {
-                                                if net.addr().is_unicast_link_local() && !flags.tentative && !flags.duplicated {
-                                                    data.add_ip_addrs(vec![SocketAddr::V6(std::net::SocketAddrV6::new(
-                                                        net.addr(), binding.port(), 0, scope_id,
-                                                    ))]);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-
-                        let data = data.apply_filter(&filter).into_owned();
-                        let addrs =
-                            MdnsAddressLookup::socketaddrs_to_addrs(data.ip_addrs());
-                        for addr in addrs {
-                            address_lookup.add(addr.0, addr.1)
-                        }
-                        if let Some(relay) = data.relay_urls().next()
-                            && let Err(err) = address_lookup.set_txt_attribute(RELAY_URL_ATTRIBUTE.to_string(), Some(relay.to_string()))  {
-                                warn!("Failed to set the relay url in mDNS: {err:?}");
-                        }
-                        if let Some(user_data) = data.user_data()
-                            && let Err(err) = address_lookup.set_txt_attribute(USER_DATA_ATTRIBUTE.to_string(), Some(user_data.to_string())) {
-                                warn!("Failed to set the user-defined data in mDNS: {err:?}");
-                        }
+                        let state = match &mut interfaces {
+                            Some(state) => state.get(),
+                            None => netwatch::interfaces::State::new().await,
+                        };
+                        configure_interfaces(&address_lookup, &state);
+                        publish_addresses(&address_lookup, data, &state, advertise, &bindings, &filter);
                         continue;
                     }
                 };
@@ -566,9 +568,74 @@ impl MdnsAddressLookup {
     }
 }
 
+fn publish_addresses(
+    address_lookup: &DropGuard,
+    data: EndpointData,
+    interfaces: &netwatch::interfaces::State,
+    advertise: bool,
+    bindings: &[SocketAddr],
+    filter: &AddrFilter,
+) {
+    if !advertise {
+        return;
+    }
+    address_lookup.remove_all();
+
+    // apply user-supplied filter
+    let mut data = data;
+    for binding in bindings {
+        if let SocketAddr::V6(binding) = binding {
+            if binding.ip().is_unspecified() {
+                for interface in interfaces.interfaces.values().filter(|i| i.is_up()) {
+                    for address in interface.addrs() {
+                        if let netwatch::interfaces::IpNet::V6 {
+                            net,
+                            scope_id,
+                            flags,
+                        } = address
+                        {
+                            if net.addr().is_unicast_link_local()
+                                && !flags.tentative
+                                && !flags.duplicated
+                            {
+                                data.add_ip_addrs(vec![SocketAddr::V6(
+                                    std::net::SocketAddrV6::new(
+                                        net.addr(),
+                                        binding.port(),
+                                        0,
+                                        scope_id,
+                                    ),
+                                )]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let data = data.apply_filter(filter).into_owned();
+    let addrs = MdnsAddressLookup::socketaddrs_to_addrs(data.ip_addrs());
+    for addr in addrs {
+        address_lookup.add(addr.0, addr.1)
+    }
+    if let Some(relay) = data.relay_urls().next()
+        && let Err(err) = address_lookup
+            .set_txt_attribute(RELAY_URL_ATTRIBUTE.to_string(), Some(relay.to_string()))
+    {
+        warn!("Failed to set the relay url in mDNS: {err:?}");
+    }
+    if let Some(user_data) = data.user_data()
+        && let Err(err) = address_lookup
+            .set_txt_attribute(USER_DATA_ATTRIBUTE.to_string(), Some(user_data.to_string()))
+    {
+        warn!("Failed to set the user-defined data in mDNS: {err:?}");
+    }
+}
+
 fn configure_interfaces(service: &DropGuard, state: &netwatch::interfaces::State) {
     let mut v4 = Vec::new();
-    let mut v6 = BTreeSet::new();
+    let mut v6 = Vec::new();
     // The wildcard receiver has a finite number of group memberships. Join
     // links with carrier first, then register idle links for later use.
     let mut interfaces: Vec<_> = state.interfaces.values().filter(|i| i.is_up()).collect();
@@ -582,14 +649,16 @@ fn configure_interfaces(service: &DropGuard, state: &netwatch::interfaces::State
                     }
                 }
                 netwatch::interfaces::IpNet::V6 { scope_id, .. } if scope_id != 0 => {
-                    v6.insert(scope_id);
+                    if !v6.contains(&scope_id) {
+                        v6.push(scope_id);
+                    }
                 }
                 _ => {}
             }
         }
     }
     service.set_ipv4_interfaces(v4);
-    service.set_ipv6_interfaces(v6.into_iter().collect());
+    service.set_ipv6_interfaces(v6);
 }
 
 fn peer_to_discovery_item(peer: &Peer, endpoint_id: &EndpointId) -> AddressLookupItem {

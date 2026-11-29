@@ -97,6 +97,9 @@ mod connection;
 pub(crate) mod hooks;
 #[cfg(not(wasm_browser))]
 pub(crate) mod member_fusion;
+#[cfg(wasm_browser)]
+#[path = "endpoint/member_fusion/browser.rs"]
+pub(crate) mod member_fusion;
 /// Maximum different peers actively constructing member paths on one endpoint.
 pub const MEMBER_BUILD_LIMIT: usize = 8;
 #[cfg(not(wasm_browser))]
@@ -122,11 +125,25 @@ pub use member_fusion::{
     MemberPunching, MemberRepairContacts, MemberRetention, MemberStream, MemberStreamLease, MemberUdpConfig,
     MemberUdpPlan, MemberUdpTraversalReport,
 };
+#[cfg(wasm_browser)]
+pub use member_fusion::{
+    IncomingMemberStream, MemberConnection, MemberFusionAdmission, MemberFusionEndpoint,
+    MemberFusionEvent, MemberRetention, MemberStream, MemberStreamLease,
+};
 #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
 #[doc(hidden)]
 pub use member_fusion::commit_fixture::{PathCommitPause, PathCommitPoint};
+
+#[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+#[doc(hidden)]
+pub async fn test_relay_send_isolation(
+    healthy_url: RelayUrl,
+    tls_config: rustls::ClientConfig,
+) -> std::io::Result<()> {
+    crate::socket::transports::RelayTransport::test_relay_send_isolation(healthy_url, tls_config).await
+}
+
 pub use noq::PathProbe;
-#[cfg(not(wasm_browser))]
 pub use noq::StreamControl;
 pub use restricted::{
     AdmissionOutcome, ControlAccepting, ControlConfirmation, ControlConnecting, ControlConnection,
@@ -2234,6 +2251,12 @@ impl Endpoint {
     #[cfg(not(wasm_browser))]
     pub fn udp_local_ipv4_candidates(&self) -> Vec<SocketAddr> {
         self.inner.udp_local_ipv4_candidates()
+    }
+
+    /// Observe the complete local interface snapshot, including link-local addresses.
+    #[cfg(not(wasm_browser))]
+    pub fn interface_state(&self) -> n0_watcher::Direct<netwatch::interfaces::State> {
+        self.inner.interface_state()
     }
 
     /// Returns the local socket addresses on which the underlying sockets are bound.

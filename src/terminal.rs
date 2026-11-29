@@ -51,7 +51,8 @@ impl TerminalRequest {
                 columns,
                 rows,
                 ..
-            } | Self::Attach {
+            }
+            | Self::Attach {
                 workspace,
                 columns,
                 rows,
@@ -164,6 +165,9 @@ pub(crate) async fn read_input(
     reader: &mut crate::data_stream::DataReader,
 ) -> io::Result<TerminalInput> {
     let bytes = reader.read_chunk().await?;
+    input_record(&bytes)
+}
+pub(crate) fn input_record(bytes: &[u8]) -> io::Result<TerminalInput> {
     let message = match bytes.split_first() {
         Some((1, data)) if data.len() <= MAX_BYTES => TerminalInput::Bytes {
             data: data.to_vec(),
@@ -216,12 +220,15 @@ pub(crate) async fn consume_on_stream(
     use std::time::Duration;
     let (mut writer, mut reader) = stream.split();
     let completed = {
-    let sending = async {
+        let finish_sending = tokio_util::sync::CancellationToken::new();
+        let sending = async {
         loop {
-            let message = outgoing
-                .recv()
-                .await
-                .ok_or_else(|| invalid("terminal owner ended"))?;
+            let message = tokio::select! { biased;
+                _ = finish_sending.cancelled() => return Ok::<_, io::Error>(()),
+                message = outgoing.recv() => message.ok_or_else(|| invalid("terminal owner ended"))?,
+            };
+            // Normal completion stops between records. Cancelling this write
+            // and then writing the receipt would splice it into the payload.
             write_input(&mut writer, &message).await?;
             if matches!(message, TerminalInput::Detach) {
                 return Ok::<_, io::Error>(());
@@ -229,45 +236,107 @@ pub(crate) async fn consume_on_stream(
         }
     }
     .fuse();
-    let receiving = async {
-        loop {
-            let message = read_output(&mut reader).await?;
-            let detached = message.detached();
-            incoming
-                .send(message)
-                .await
-                .map_err(|_| invalid("terminal output reader ended"))?;
-            if detached {
-                return Ok::<_, io::Error>(());
-            }
-        }
-    }
-    .fuse();
-    let stopped = cancel.cancelled().fuse();
-    let closed = peer_closed.fuse();
-    futures_util::pin_mut!(sending, receiving, stopped, closed);
-    futures_util::select_biased! {
-        _ = stopped => false,
-        result = receiving => result.is_ok(),
-        _ = closed => false,
-        result = sending => {
-            if result.is_err() { false } else {
-                let drain = n0_future::time::timeout(Duration::from_secs(5), receiving).fuse();
-                futures_util::pin_mut!(drain);
-                futures_util::select_biased! {
-                    _ = stopped => false,
-                    result = drain => result.is_ok_and(|result| result.is_ok()),
-                    _ = closed => false,
+        let receiving = async {
+            loop {
+                let message = read_output(&mut reader).await?;
+                let detached = message.detached();
+                incoming
+                    .send(message)
+                    .await
+                    .map_err(|_| invalid("terminal output reader ended"))?;
+                if detached {
+                    return Ok::<_, io::Error>(());
                 }
             }
         }
-    }
+        .fuse();
+        let stopped = cancel.cancelled().fuse();
+        let closed = peer_closed.fuse();
+        futures_util::pin_mut!(sending, receiving, stopped, closed);
+        futures_util::select_biased! {
+            _ = stopped => false,
+            result = receiving => {
+                if result.is_err() { false } else {
+                    finish_sending.cancel();
+                    let drain = n0_future::time::timeout(Duration::from_secs(5), sending).fuse();
+                    futures_util::pin_mut!(drain);
+                    futures_util::select_biased! {
+                        _ = stopped => false,
+                        result = drain => result.is_ok_and(|result| result.is_ok()),
+                        _ = closed => false,
+                    }
+                }
+            },
+            _ = closed => false,
+            result = sending => {
+                if result.is_err() { false } else {
+                    let drain = n0_future::time::timeout(Duration::from_secs(5), receiving).fuse();
+                    futures_util::pin_mut!(drain);
+                    futures_util::select_biased! {
+                        _ = stopped => false,
+                        result = drain => result.is_ok_and(|result| result.is_ok()),
+                        _ = closed => false,
+                    }
+                }
+            }
+        }
     };
     if completed && send_receipt {
         return n0_future::time::timeout(Duration::from_secs(5), async {
             writer.write_chunk(&[]).await?;
             writer.finish()
-        }).await.is_ok_and(|result| result.is_ok());
+        })
+        .await
+        .is_ok_and(|result| result.is_ok());
     }
     completed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn detached_finishes_partial_input_before_receipt() {
+        let (stream, mut outbound, mut inbound) = DataStream::local(8);
+        let (send, outgoing) = tokio::sync::mpsc::channel(1);
+        let (incoming, mut output) = tokio::sync::mpsc::channel(1);
+        let payload = vec![b'Q'; MAX_BYTES];
+        send.try_send(TerminalInput::Bytes {
+            data: payload.clone(),
+        })
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let consumer = consume_on_stream(
+            stream,
+            std::future::pending(),
+            &cancel,
+            outgoing,
+            incoming,
+            true,
+        );
+        let peer = async {
+            assert_eq!(outbound.read_u32().await.unwrap() as usize, MAX_BYTES + 1);
+            assert_eq!(outbound.read_u8().await.unwrap(), 1);
+            let mut observed = vec![0; MAX_BYTES];
+            outbound.read_exact(&mut observed[..16]).await.unwrap();
+            // The eight-byte carrier cannot hold the remaining input. Complete
+            // the opposite direction while its input record is partway written.
+            inbound.write_u32(1).await.unwrap();
+            inbound.write_u8(3).await.unwrap();
+            assert!(output.recv().await.unwrap().detached());
+            outbound.read_exact(&mut observed[16..]).await.unwrap();
+            assert_eq!(observed, payload);
+            assert_eq!(outbound.read_u32().await.unwrap(), 0);
+            assert_eq!(outbound.read(&mut [0]).await.unwrap(), 0);
+        };
+        let (completed, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(consumer, peer)
+        })
+        .await
+        .unwrap();
+        assert!(completed);
+    }
 }

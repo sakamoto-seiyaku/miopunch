@@ -546,7 +546,24 @@ fn reconcile_ipv6_interfaces(
                 // The socket may already hold this membership through its
                 // initial default-interface join (index 0).
                 Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => joined.push(index),
-                Err(_) => {}
+                Err(error) => {
+                    // When membership capacity is full, a newly active interface
+                    // must be able to replace a lower-priority retained link.
+                    if membership_capacity_exhausted(&error) {
+                        let lower = joined.iter().copied().rev().find(|old| {
+                            desired.iter().position(|wanted| wanted == old)
+                                > desired.iter().position(|wanted| *wanted == index)
+                        });
+                        if let Some(old) = lower {
+                            if update(old, MembershipChange::Leave).is_ok() {
+                                joined.retain(|value| *value != old);
+                                if update(index, MembershipChange::Join).is_ok() {
+                                    joined.push(index);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         if joined.contains(&index) {
@@ -554,6 +571,16 @@ fn reconcile_ipv6_interfaces(
         }
     }
     active
+}
+
+fn membership_capacity_exhausted(error: &std::io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const NO_BUFFER_SPACE: i32 = 105;
+    #[cfg(windows)]
+    const NO_BUFFER_SPACE: i32 = 10055;
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+    const NO_BUFFER_SPACE: i32 = 55;
+    error.raw_os_error() == Some(NO_BUFFER_SPACE)
 }
 
 fn membership_already_absent(error: &std::io::Error) -> bool {
@@ -590,6 +617,35 @@ mod tests {
         assert!(sockets.interfaces_v6.read().unwrap().is_none());
         sockets.set_ipv6_interfaces(&[]);
         assert_eq!(*sockets.interfaces_v6.read().unwrap(), Some(vec![]));
+    }
+
+    #[test]
+    fn active_ipv6_link_replaces_lower_priority_membership_when_full() {
+        let mut joined = vec![2];
+        let mut kernel = vec![2];
+        let active =
+            reconcile_ipv6_interfaces(&mut joined, &[9, 2], |index, action| match action {
+                MembershipChange::Join if !kernel.is_empty() => {
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    let code = 105;
+                    #[cfg(windows)]
+                    let code = 10055;
+                    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+                    let code = 55;
+                    Err(std::io::Error::from_raw_os_error(code))
+                }
+                MembershipChange::Join => {
+                    kernel.push(index);
+                    Ok(())
+                }
+                MembershipChange::Leave => {
+                    kernel.retain(|old| *old != index);
+                    Ok(())
+                }
+            });
+        assert_eq!(active, [9]);
+        assert_eq!(joined, [9]);
+        assert_eq!(kernel, [9]);
     }
 
     #[test]

@@ -27,7 +27,7 @@ for mode in ipv4 ipv6; do
   for side in a b; do
     ip -n lan-$side link set lo up
     ip -n lan-$side link set lan-${side}0 name lan0
-    ip -n lan-$side link set lan0 up
+    if [[ "$mode" == ipv4 ]]; then ip -n lan-$side link set lan0 up; fi
   done
   if [[ "$mode" == ipv4 ]]; then
     ip -n lan-a addr add 10.196.0.1/24 dev lan0
@@ -35,11 +35,7 @@ for mode in ipv4 ipv6; do
     for side in a b; do ip netns exec lan-$side sysctl -qw net.ipv6.conf.all.disable_ipv6=1; done
     extra=()
   else
-    ip -n lan-a -6 addr flush dev lan0
-    ip -n lan-b -6 addr flush dev lan0
-    ip -n lan-a -6 addr add fe80::196:1/64 dev lan0 nodad
-    ip -n lan-b -6 addr add fe80::196:2/64 dev lan0 nodad
-    extra=(MIO_LAN_IPV6_ONLY=1)
+    extra=(MIO_LAN_IPV6_ONLY=1 MIO_LAN_HOT_SWAP=1)
   fi
   for side in a b; do
     ip -n lan-$side addr >"$directory/$side-addresses.txt"
@@ -53,6 +49,20 @@ for mode in ipv4 ipv6; do
   server_pid=$!
   ip netns exec lan-b env MIO_LAN_IFINDEX="$b_index" MIO_LAN_DIRECTORY="$directory" MIO_LAN_ROLE=client "${extra[@]}" "$binary" --exact offline_lan_member --nocapture >"$directory/client.log" 2>&1 &
   client_pid=$!
+  if [[ "$mode" == ipv6 ]]; then
+    for attempt in {1..200}; do
+      if [[ -e "$directory/server.ready" && -e "$directory/client.ready" ]]; then break; fi
+      sleep 0.05
+    done
+    [[ -e "$directory/server.ready" && -e "$directory/client.ready" ]]
+    for side in a b; do
+      ip -n lan-$side link set lan0 up
+      ip -n lan-$side -6 addr flush dev lan0
+    done
+    ip -n lan-a -6 addr add fe80::196:1/64 dev lan0 nodad
+    ip -n lan-b -6 addr add fe80::196:2/64 dev lan0 nodad
+    touch "$directory/network-ready"
+  fi
   status=0
   wait "$client_pid" || status=$?
   wait "$server_pid" || status=$?

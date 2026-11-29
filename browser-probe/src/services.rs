@@ -231,7 +231,7 @@ async fn retain_member_page(
     // caller's network deadline expires while awaiting this page.
     wasm_bindgen_futures::spawn_local(async move {
         let result = gate
-            .update_saved(|saved| {
+            .update_history(|saved| {
                 if cancel.is_cancelled() || !admitted.is_current(saved, &connection)? {
                     return Err(rejected());
                 }
@@ -311,8 +311,10 @@ impl BrowserServices {
         // An admitted background exchange can occupy one receiver while an
         // explicit sync arrives. Keep multiple bounded policy receivers.
         let policy = std::iter::repeat_n(crate::service_policy::POLICY_ALPN, POLICY_WORKERS);
-        for alpn in policy.chain([
-            crate::service_policy::GUEST_ALPN,
+        // A reload can leave its old paged delivery awaiting an ACK until that
+        // connection retires. Keep one bounded receiver available for its retry.
+        let guests = std::iter::repeat_n(crate::service_policy::GUEST_ALPN, 2);
+        for alpn in policy.chain(guests).chain([
             crate::device_operation::DEVICE_ALPN,
             crate::device_operation::DEVICE_RESULT_ALPN,
             DEPARTURE_ALPN,
@@ -369,7 +371,10 @@ impl BrowserServices {
                                 let _ =
                                     device_recovery::serve_recovery(&control, &gate, &files).await;
                             } else {
-                                let _ = service.serve_guest(&control, &gate, &files).await;
+                                let _ = n0_future::time::timeout(
+                                    deadline.saturating_duration_since(n0_future::time::Instant::now()),
+                                    service.serve_guest(&control, &gate, &files),
+                                ).await;
                             }
                         }
                     } else {
@@ -764,7 +769,10 @@ impl BrowserServices {
                 .await
                 .map_err(error)?
                 .map_err(error)?;
-        let redeem = matches!(&request, GuestRequest::Redeem { .. });
+        let redeem = match &request {
+            GuestRequest::Redeem { invitation, .. } => Some(*invitation),
+            GuestRequest::End { .. } => None,
+        };
         let (saved, version) = gate.snapshot().await?;
         let peer = VerifyingKey::from_bytes(connection.remote_id().as_bytes()).map_err(error)?;
         let next = match request {
@@ -813,8 +821,8 @@ impl BrowserServices {
         version.commit(&next).await?;
         files.enforce_access();
         self.clipboard.enforce_access().await;
-        if redeem {
-            write_guest(&exchange, &next.service_bundle())
+        if let Some(invitation) = redeem {
+            next.service_bundle().send_guest_history(&exchange, invitation)
                 .await
                 .map_err(error)?;
         } else {
@@ -1014,6 +1022,7 @@ impl BrowserNetwork {
         .await
     }
     pub async fn redeem_guest(&mut self) -> Result<String, JsValue> {
+        let deadline = n0_future::time::Instant::now() + self.caller_budget;
         self.refresh_service_snapshot().await?;
         let invitation = self.saved.guest.clone().ok_or_else(rejected)?;
         let connection = self.connect_guest(invitation.issuer.id).await?;
@@ -1028,10 +1037,46 @@ impl BrowserNetwork {
         )
         .await
         .map_err(error)?;
+        let gate = self.gate.clone();
+        let id = invitation.id();
+        let incoming = n0_future::time::timeout(
+            deadline.saturating_duration_since(n0_future::time::Instant::now()),
+            ServiceBundle::read_guest_history(
+                &exchange,
+                &invitation,
+                self.saved.admission_history.clone(),
+                |checkpoint| {
+                    let gate = gate.clone();
+                    async move {
+                        gate.update_saved_owned(move |saved| {
+                            if saved.guest.as_ref().map(GuestInvitation::id) != Some(id) {
+                                return Err(rejected());
+                            }
+                            saved.admission_history = Some(checkpoint);
+                            Ok(())
+                        })
+                        .await
+                        .map_err(|cause| std::io::Error::other(format!("{cause:?}")))
+                    }
+                },
+            ),
+        )
+        .await
+        .map_err(error)?
+        .map_err(error)?;
         exchange.finish_send().await.map_err(error)?;
-        let incoming: ServiceBundle = read_guest(&exchange).await.map_err(error)?;
-        let (next, policy_error) = self.saved.with_service_bundle(&incoming)?;
-        self.commit(next).await?;
+        let policy_error = self.gate.update_saved_owned(move |saved| {
+            if saved.guest.as_ref().map(GuestInvitation::id) != Some(id) {
+                return Err(rejected());
+            }
+            let (mut next, policy_error) = saved.with_service_bundle(&incoming)?;
+            if next.admission_history.as_ref().is_some_and(|checkpoint| checkpoint.authorization == id) {
+                next.admission_history = None;
+            }
+            *saved = next;
+            Ok(policy_error)
+        }).await?;
+        self.refresh_service_snapshot().await?;
         self.files.enforce_access();
         self.clipboard.enforce_access().await;
         if let Some(policy_error) = policy_error {

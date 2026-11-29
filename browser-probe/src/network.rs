@@ -3,9 +3,7 @@
 use crate::connection_coordinator::ControlFailure;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-#[path = "applied_history.rs"]
-mod applied_history;
-use applied_history::AppliedHistory;
+use crate::applied_history::AppliedHistory;
 
 use crate::control_protocol::{AuthenticatedControl, ControlOwner, OwnedControl};
 use iroh::endpoint::{
@@ -607,6 +605,7 @@ struct GateState {
     saved: Option<SavedNode>,
     proofs: Vec<BootstrapProof>,
     connections: Vec<iroh::endpoint::WeakConnectionHandle>,
+    service_streams: Vec<member_services::ServiceScope>,
     control_sessions: std::collections::BTreeMap<usize, BrowserControlSession>,
     qualification_revision: Arc<std::sync::atomic::AtomicU64>,
     qualification_updates: Option<n0_watcher::Watchable<u64>>,
@@ -951,6 +950,7 @@ impl BrowserGate {
             }
             true
         });
+        gate.service_streams.retain(|scope| scope.refresh(saved, network_changed));
         let mut sessions = std::mem::take(&mut gate.control_sessions);
         sessions.retain(|stable, session| {
             let allowed = !network_changed && session.permitted(saved)
@@ -1095,7 +1095,8 @@ impl BrowserGate {
                         .is_some_and(|peer| crate::terminal::peer_permitted(&access, peer))
                 });
         }
-        if (alpn != BUSINESS_ALPN
+        if (alpn != member_services::FUSED_MEMBER_ALPN
+            && alpn != BUSINESS_ALPN
             && alpn != crate::service_policy::POLICY_ALPN
             && alpn != crate::device_operation::DEVICE_ALPN
             && alpn != crate::credential_custody::CUSTODY_ALPN
@@ -1930,6 +1931,7 @@ impl BrowserGate {
             },
         );
         let agreed = is_request_alpn(connection.alpn())
+            || connection.alpn() == member_services::FUSED_MEMBER_ALPN
             || n0_future::time::timeout(agreement_budget, async {
                 let exchange = if connection.side().is_client() {
                     connection.open_control_exchange().await.ok()?
@@ -2126,7 +2128,7 @@ impl iroh::endpoint::EndpointAdmission for BrowserGate {
         state.connections.retain(|weak| weak.is_open());
         state.connections.push(connection.weak_handle());
         drop(state);
-        if connection.alpn() == BUSINESS_ALPN {
+        if matches!(connection.alpn(), BUSINESS_ALPN | member_services::FUSED_MEMBER_ALPN) {
             self.maintenance().register(connection);
         }
     }
@@ -2424,6 +2426,7 @@ impl Drop for Delivery {
 pub struct BrowserNetwork {
     endpoint: RestrictedEndpoint,
     incoming: std::rc::Rc<incoming::IncomingDispatcher>,
+    member: iroh::endpoint::MemberFusionEndpoint,
     admission: admission::AdmissionService,
     rotation: rotation::RotationRuntime,
     migration: migration::Runtime,
@@ -2914,9 +2917,10 @@ impl BrowserNetwork {
                 gate.0.lock().unwrap().rtc = Some(rtc_transport.clone());
             }
         }
-        let endpoint = builder
+        let (endpoint, member) = builder
             .restricted_application(gate.clone())
-            .bind()
+            .bind_with_member_retention(member_services::FUSED_MEMBER_ALPN, gate.clone(),
+                iroh::endpoint::MemberRetention::Standby(usize::MAX))
             .await
             .map_err(error)?;
         if !resume_offline && n0_future::time::timeout(
@@ -3059,7 +3063,9 @@ impl BrowserNetwork {
         let service_owner = services::ServiceOwner(services.clone());
         let web = std::rc::Rc::new(web_host::BrowserWeb::default());
         let terminal = std::rc::Rc::new(terminal_host::BrowserTerminal::default());
+        member_services::receive_members(&incoming, &member, &gate, &files, &clipboard, caller_budget);
         let mut network = Self {
+            member,
             endpoint,
             incoming,
             admission,
@@ -3430,6 +3436,7 @@ impl BrowserNetwork {
         self.incoming.close();
         self.incoming.stopped().await;
         self.rotation.stopped().await;
+        self.member.close().await;
         self.endpoint.close().await;
     }
 }
@@ -3687,6 +3694,8 @@ mod admission;
 #[path = "network_migration.rs"]
 mod migration;
 
+#[path = "member_services.rs"]
+mod member_services;
 #[path = "member_connection.rs"]
 mod member_connection;
 pub use member_connection::{

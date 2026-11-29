@@ -1195,7 +1195,7 @@ mod paged_history_tests {
             assert_eq!(joining.status().applied_count, 0);
             assert!(joining.secret.is_none());
             let checkpoint = joining.store.admission_history_checkpoint().await.unwrap().unwrap();
-            assert_eq!(checkpoint.records, raw[..1]);
+            assert_eq!(checkpoint.records.to_vec(), raw[..1]);
             assert!(!checkpoint.complete);
         }
         endpoint.close().await;

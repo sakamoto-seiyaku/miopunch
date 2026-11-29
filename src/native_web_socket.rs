@@ -271,10 +271,8 @@ impl NativeClient {
             biased;
             _ = owner.cancel.cancelled() => return Err("WebSocket opening cancelled".into()),
             result = async {
-                let connection = {
-                    let _contact = client_runtime.web.connecting.lock().await;
-                    client_runtime.resources.connect_service(address, MemberService::Web).await?
-                };
+                let connection = client_runtime.web.connecting
+                    .connect(&client_runtime.resources, address, MemberService::Web).await?;
                 client_runtime.web.attach(&owner, connection.clone())?;
                 let (stream, ready) = web::open_socket_on_stream(connection.stream(true).await?, url, headers).await?;
                 Ok::<_, ClientError>((connection, stream, ready))

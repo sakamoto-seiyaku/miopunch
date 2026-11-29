@@ -22,6 +22,12 @@ use super::{
     restricted::{AdmissionOutcome, BoxFuture, DynEndpointAdmission},
 };
 
+mod stream;
+use stream::*;
+mod session;
+use session::*;
+pub(super) use session::{MEMBER_ADMISSION_DENIED, SUPERSEDED_REASON};
+pub use session::MemberFusionEvent;
 mod activity;
 pub use activity::MemberRetention;
 use activity::{Activity, ActivityLease, StandbyPool};
@@ -179,6 +185,16 @@ pub trait MemberFusionAdmission: std::fmt::Debug + Send + Sync {
         connection: &'a ControlConnection,
     ) -> impl Future<Output = io::Result<ControlConfirmation>> + Send + 'a;
 
+    /// Optionally prepare an application-owned custom data path during restricted
+    /// bootstrap. The default keeps the endpoint's original native behavior.
+    fn prepare_member_data<'a>(
+        &'a self,
+        _connection: &'a ControlConnection,
+        _allowed: &'a [u64],
+    ) -> impl Future<Output = io::Result<Option<AdmissionOutcome>>> + Send + 'a {
+        async { Ok(None) }
+    }
+
     /// Check current authorization again before handing off the selected connection.
     fn is_current(&self, connection: &ControlConnection) -> bool;
 
@@ -300,27 +316,6 @@ pub trait MemberDirectPaths: std::fmt::Debug + Send + Sync {
     }
 }
 
-/// Admission-stage messages on one TLS-authenticated candidate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MemberFusionEvent {
-    /// The larger-ID peer sent readiness on its locally qualified candidate.
-    ReadySent,
-    /// The smaller-ID peer received readiness on its locally qualified candidate.
-    ReadyReceived,
-    /// The chooser requested the other endpoint's current qualification of a candidate.
-    QualificationRequested,
-    /// Both endpoints' qualification of the requested candidate was confirmed.
-    QualificationConfirmed,
-    /// The requested candidate was unavailable and the reverse candidate was reserved.
-    QualificationUnavailable,
-    /// The smaller-ID peer committed this connection for the pair.
-    Committed,
-    /// The larger-ID peer received the committed connection.
-    CommitReceived,
-    /// The candidate was superseded by the selected connection.
-    Superseded,
-}
-
 #[derive(Debug)]
 struct Admission<A> {
     inner: A,
@@ -350,6 +345,9 @@ impl<A: MemberFusionAdmission> DynEndpointAdmission for Admission<A> {
                     && matches!(path.remote_addr(), TransportAddr::Custom(address)
                         if self.inner.permits_restricted_contact(address))
             }) {
+                if let Some(outcome) = self.inner.prepare_member_data(connection, &custom).await? {
+                    return Ok(outcome);
+                }
                 let permit = bootstrap::qualify(connection, custom, self.inner.ip_data_enabled()).await?;
                 return Ok(AdmissionOutcome::AcceptWithConfirmation {
                     permit,
@@ -1485,522 +1483,6 @@ async fn repair_path(
     }
 }
 
-#[derive(Debug, Default)]
-struct Peer {
-    state: Mutex<PeerState>,
-    changed: watch::Sender<()>,
-}
-
-#[derive(Debug, Default)]
-struct PeerState {
-    dial: Option<Arc<Dial>>,
-    incoming: usize,
-    preferred: Vec<Qualification>,
-    selection: Option<usize>,
-    live: Option<MemberConnection>,
-}
-
-impl PeerState {
-    fn connection(&self) -> Option<MemberConnection> {
-        self.live
-            .as_ref()
-            .filter(|live| live.close_reason().is_none())
-            .cloned()
-    }
-
-    fn preferred_binding(&self) -> Option<CandidateBinding> {
-        self.preferred
-            .iter()
-            .find(|candidate| candidate.is_current())
-            .map(|candidate| candidate.binding)
-    }
-
-    fn preferred_at(&self, binding: CandidateBinding) -> Option<&Qualification> {
-        self.preferred
-            .iter()
-            .find(|candidate| candidate.binding == binding && candidate.is_current())
-    }
-}
-
-#[derive(Debug)]
-struct Dial {
-    state: Mutex<DialState>,
-    cancel: CancellationToken,
-    race_routes: bool,
-}
-
-#[derive(Debug, Default)]
-struct DialState {
-    waiters: usize,
-    satisfied: bool,
-    result: Option<Result<(), Arc<io::Error>>>,
-}
-
-impl Dial {
-    fn new(cancel: CancellationToken, race_routes: bool) -> Self {
-        Self {
-            state: Mutex::default(),
-            cancel,
-            race_routes,
-        }
-    }
-
-    fn join(self: &Arc<Self>) -> Option<Waiter> {
-        let mut state = self.state.lock().expect("member dial lock");
-        if self.cancel.is_cancelled() {
-            return None;
-        }
-        state.waiters += 1;
-        Some(Waiter(self.clone()))
-    }
-
-    fn satisfy(&self) {
-        self.state.lock().expect("member dial lock").satisfied = true;
-    }
-}
-
-struct Waiter(Arc<Dial>);
-
-impl Drop for Waiter {
-    fn drop(&mut self) {
-        let mut state = self.0.state.lock().expect("member dial lock");
-        state.waiters -= 1;
-        if state.waiters == 0 && !state.satisfied && state.result.is_none() {
-            self.0.cancel.cancel();
-        }
-    }
-}
-
-pub(super) struct Candidate {
-    peer: Arc<Peer>,
-    incoming: bool,
-    qualified: Option<CandidateBinding>,
-    shutdown: CancellationToken,
-    retention: MemberRetention,
-    handoff_timeout: Duration,
-    #[cfg(feature = "miopunch-test-hooks")]
-    qualification_gate: Option<Arc<QualificationGate>>,
-}
-
-impl Drop for Candidate {
-    fn drop(&mut self) {
-        if self.incoming || self.qualified.is_some() {
-            let mut state = self.peer.state.lock().expect("member peer lock");
-            if self.incoming {
-                state.incoming -= 1;
-            }
-            state
-                .preferred
-                .retain(|preferred| Some(preferred.binding) != self.qualified);
-            self.peer.changed.send_modify(|_| {});
-        }
-    }
-}
-
-const BINDING_SIZE: usize = 16;
-type CandidateBinding = [u8; BINDING_SIZE];
-const STAGE: ControlMessageFormat = ControlMessageFormat::LengthPrefixed16 {
-    maximum: BINDING_SIZE,
-};
-const QUALIFIED: &[u8] = b"\x01";
-const UNAVAILABLE: &[u8] = b"\x00";
-const COMMIT: &[u8] = b"\x02";
-const SUPERSEDED: &[u8] = b"\x03";
-pub(super) const SUPERSEDED_REASON: &[u8] = b"member connection superseded";
-pub(super) const MEMBER_ADMISSION_DENIED: &[u8] = b"member fusion admission denied";
-
-#[derive(Debug)]
-struct Qualification {
-    binding: CandidateBinding,
-    connection: WeakControlConnection,
-    deadline: Instant,
-    cancellation: Option<CancellationToken>,
-}
-
-enum ReverseChoice {
-    Reserve(Selection),
-    Prefer(CandidateBinding),
-    Confirm(CandidateBinding, Selection),
-}
-
-impl Qualification {
-    fn is_current(&self) -> bool {
-        Instant::now() < self.deadline
-            && self.connection.is_open()
-            && self
-                .cancellation
-                .as_ref()
-                .is_none_or(|token| !token.is_cancelled())
-    }
-}
-
-#[cfg(feature = "miopunch-test-hooks")]
-#[derive(Debug)]
-struct QualificationGate {
-    both: tokio::sync::Barrier,
-    reverse_ready: tokio::sync::Notify,
-    stale: Option<StaleReadiness>,
-}
-
-#[cfg(feature = "miopunch-test-hooks")]
-impl Default for QualificationGate {
-    fn default() -> Self {
-        Self {
-            both: tokio::sync::Barrier::new(2),
-            reverse_ready: tokio::sync::Notify::new(),
-            stale: None,
-        }
-    }
-}
-
-#[cfg(feature = "miopunch-test-hooks")]
-#[derive(Debug, Default)]
-struct StaleReadiness {
-    preferred_qualified: Arc<tokio::sync::Notify>,
-    release_ready: Arc<tokio::sync::Notify>,
-    reverse_response: Arc<tokio::sync::Notify>,
-}
-
-impl Candidate {
-    // Substitute READY/COMMIT for the ordinary bilateral stage exchange. The
-    // larger authenticated ID opens the stream regardless of QUIC dial role.
-    // Only the smaller ID can commit, so two crossed dials cannot each win.
-    pub(super) async fn select(
-        &mut self,
-        control: &ControlConnection,
-        policy: &dyn DynEndpointAdmission,
-        permit: &DataPathPermit,
-    ) -> io::Result<Selection> {
-        let local_is_larger = control.id().as_bytes() > control.remote_id().as_bytes();
-        let preferred = self.incoming == local_is_larger;
-        #[cfg(feature = "miopunch-test-hooks")]
-        let qualification_gate = self.qualification_gate.clone();
-        #[cfg(feature = "miopunch-test-hooks")]
-        let stale = qualification_gate
-            .as_ref()
-            .and_then(|gate| gate.stale.as_ref().map(|stale| (gate, stale)));
-        #[cfg(feature = "miopunch-test-hooks")]
-        if let Some((gate, _)) = stale
-            && local_is_larger
-            && preferred
-        {
-            gate.reverse_ready.notified().await;
-        }
-        // The admission path calls select only after authorization and data-path
-        // qualification. Before this point a dial cannot participate in selection.
-        if preferred {
-            self.qualify_preferred(control)?;
-        }
-        #[cfg(feature = "miopunch-test-hooks")]
-        if let Some(gate) = &self.qualification_gate {
-            if let Some(stale) = &gate.stale {
-                if preferred {
-                    stale.preferred_qualified.notify_one();
-                }
-                if preferred == local_is_larger {
-                    stale.release_ready.notified().await;
-                }
-            } else {
-                gate.both.wait().await;
-                if !local_is_larger && preferred {
-                    gate.reverse_ready.notified().await;
-                }
-            }
-        }
-
-        let event = |event| policy.fusion_event(control, event);
-        if local_is_larger {
-            let exchange = control.open_control_exchange().await?;
-            // A reverse READY may name the exact other connection that is
-            // already qualified here. This is evidence carried by the existing
-            // stage message, even if its own READY is still in transit.
-            let alternate = if preferred {
-                None
-            } else {
-                self.preferred_binding()
-            };
-            let ready = alternate
-                .as_ref()
-                .map_or(&[][..], |binding| binding.as_slice());
-            exchange.send_message(STAGE, ready).await?;
-            event(MemberFusionEvent::ReadySent);
-            #[cfg(feature = "miopunch-test-hooks")]
-            if let Some((gate, _)) = stale
-                && !preferred
-            {
-                gate.reverse_ready.notify_one();
-            }
-            return self
-                .finish_larger(control.stable_id(), &exchange, &event, preferred)
-                .await;
-        }
-
-        let exchange = control.accept_control_exchange().await?;
-        let ready = exchange.recv_message(STAGE).await?;
-        let alternate = match ready.as_slice() {
-            [] => None,
-            binding if self.incoming => {
-                Some(CandidateBinding::try_from(binding).map_err(|_| io::ErrorKind::InvalidData)?)
-            }
-            _ => return Err(io::ErrorKind::InvalidData.into()),
-        };
-        event(MemberFusionEvent::ReadyReceived);
-
-        #[cfg(feature = "miopunch-test-hooks")]
-        if self.incoming
-            && let Some(gate) = &self.qualification_gate
-        {
-            gate.reverse_ready.notify_one();
-        }
-        let selection = if self.incoming {
-            self.choose_reverse(control, &exchange, &event, alternate)
-                .await?
-        } else {
-            self.reserve(control.stable_id()).await
-        };
-        if let Some(selection) = selection {
-            permit.check(control).await?;
-            if !policy.is_current(control) {
-                return Err(if control.close_reason().is_some() {
-                    io::ErrorKind::ConnectionAborted
-                } else {
-                    io::ErrorKind::PermissionDenied
-                }
-                .into());
-            }
-            exchange.send_message(STAGE, COMMIT).await?;
-            exchange.finish_send().await?;
-            event(MemberFusionEvent::Committed);
-            #[cfg(feature = "miopunch-test-hooks")]
-            if self.incoming {
-                self.signal_reverse_response();
-            }
-            return Ok(selection);
-        }
-        exchange.send_message(STAGE, SUPERSEDED).await?;
-        event(MemberFusionEvent::Superseded);
-        let _ = exchange.finish_send_confirmed().await;
-        Err(superseded())
-    }
-
-    async fn finish_larger(
-        &self,
-        id: usize,
-        exchange: &ControlExchange,
-        event: &(impl Fn(MemberFusionEvent) + Sync),
-        preferred: bool,
-    ) -> io::Result<Selection> {
-        let mut message = exchange.recv_message(STAGE).await?;
-        let mut reserved = None;
-        if !preferred && let Ok(binding) = CandidateBinding::try_from(message.as_slice()) {
-            // The answer and reservation share the same lock as preferred
-            // qualification. A later candidate cannot make a negative answer stale.
-            reserved = self
-                .when_unselected(|state| {
-                    state
-                        .preferred_at(binding)
-                        .is_none()
-                        .then(|| self.reserve_in(state, id))
-                })
-                .await
-                .ok_or_else(superseded)?;
-            let (reply, observed) = if reserved.is_some() {
-                (UNAVAILABLE, MemberFusionEvent::QualificationUnavailable)
-            } else {
-                (QUALIFIED, MemberFusionEvent::QualificationConfirmed)
-            };
-            exchange.send_message(STAGE, reply).await?;
-            event(observed);
-            message = exchange.recv_message(STAGE).await?;
-        }
-        match message.as_slice() {
-            COMMIT => {
-                exchange.finish_send().await?;
-                event(MemberFusionEvent::CommitReceived);
-                if let Some(reserved) = reserved {
-                    Ok(reserved)
-                } else {
-                    self.reserve(id).await.ok_or_else(superseded)
-                }
-            }
-            SUPERSEDED => {
-                event(MemberFusionEvent::Superseded);
-                Err(superseded())
-            }
-            _ => Err(io::ErrorKind::InvalidData.into()),
-        }
-    }
-
-    async fn choose_reverse(
-        &self,
-        control: &ControlConnection,
-        exchange: &ControlExchange,
-        event: &(impl Fn(MemberFusionEvent) + Sync),
-        advertised: Option<CandidateBinding>,
-    ) -> io::Result<Option<Selection>> {
-        let id = control.stable_id();
-        // The local qualifier and the fallback's choice share the same decision
-        // point. Without a qualified local alternate, READY leads straight to COMMIT.
-        let choice = self
-            .when_unselected(|state| {
-                if let Some(binding) =
-                    advertised.filter(|binding| state.preferred_at(*binding).is_some())
-                {
-                    ReverseChoice::Prefer(binding)
-                } else if let Some(binding) = state.preferred_binding() {
-                    ReverseChoice::Confirm(binding, self.reserve_in(state, id))
-                } else {
-                    ReverseChoice::Reserve(self.reserve_in(state, id))
-                }
-            })
-            .await;
-        let binding = match choice {
-            None => return Ok(None),
-            Some(ReverseChoice::Reserve(selection)) => return Ok(Some(selection)),
-            Some(ReverseChoice::Prefer(binding)) => binding,
-            Some(ReverseChoice::Confirm(binding, reserved)) => {
-                exchange.send_message(STAGE, &binding).await?;
-                event(MemberFusionEvent::QualificationRequested);
-                #[cfg(feature = "miopunch-test-hooks")]
-                self.signal_reverse_response();
-                match exchange.recv_message(STAGE).await?.as_slice() {
-                    QUALIFIED => {
-                        event(MemberFusionEvent::QualificationConfirmed);
-                        drop(reserved);
-                    }
-                    UNAVAILABLE => {
-                        event(MemberFusionEvent::QualificationUnavailable);
-                        return Ok(Some(reserved));
-                    }
-                    _ => return Err(io::ErrorKind::InvalidData.into()),
-                }
-                binding
-            }
-        };
-        self.wait_for_preferred_candidate(binding).await;
-        Ok(self.reserve(id).await)
-    }
-
-    #[cfg(feature = "miopunch-test-hooks")]
-    fn signal_reverse_response(&self) {
-        if let Some(stale) = self
-            .qualification_gate
-            .as_ref()
-            .and_then(|gate| gate.stale.as_ref())
-        {
-            stale.reverse_response.notify_one();
-        }
-    }
-
-    fn qualify_preferred(&mut self, control: &ControlConnection) -> io::Result<()> {
-        let mut binding = [0; BINDING_SIZE];
-        control
-            .export_keying_material(&mut binding, b"EXPORTER-iroh-member-fusion-qualified", b"")
-            .map_err(|_| io::Error::other("could not bind the qualified candidate to TLS"))?;
-        let qualification = Qualification {
-            binding,
-            connection: control.weak_handle(),
-            deadline: control
-                .caller_deadline()
-                .expect("fusion uses bounded admission"),
-            cancellation: control.attempt_cancellation(),
-        };
-        self.peer
-            .state
-            .lock()
-            .expect("member peer lock")
-            .preferred
-            .push(qualification);
-        self.qualified = Some(binding);
-        Ok(())
-    }
-
-    fn preferred_binding(&self) -> Option<CandidateBinding> {
-        self.peer
-            .state
-            .lock()
-            .expect("member peer lock")
-            .preferred_binding()
-    }
-
-    async fn wait_for_preferred_candidate(&self, binding: CandidateBinding) {
-        // The surrounding admission bounds the reverse candidate's wait. It
-        // can resume if the exact preferred qualification ceases to be current.
-        let mut changed = self.peer.changed.subscribe();
-        loop {
-            let deadline = {
-                let state = self.peer.state.lock().expect("member peer lock");
-                let peer_choice = state.preferred_at(binding);
-                let Some(candidate) = peer_choice else { return };
-                if state.connection().is_some() {
-                    return;
-                }
-                candidate.deadline
-            };
-            if time::timeout_at(deadline, changed.changed()).await.is_err() {
-                return;
-            }
-        }
-    }
-
-    // Wait for an in-flight selection to publish or abandon its reservation.
-    // The surrounding admission future bounds this by the original deadline.
-    async fn when_unselected<T>(&self, choose: impl FnOnce(&mut PeerState) -> T) -> Option<T> {
-        let mut changed = self.peer.changed.subscribe();
-        loop {
-            {
-                let mut state = self.peer.state.lock().expect("member peer lock");
-                if state.connection().is_some() {
-                    return None;
-                }
-                if state.selection.is_none() {
-                    return Some(choose(&mut state));
-                }
-            }
-            let _ = changed.changed().await;
-        }
-    }
-
-    async fn reserve(&self, id: usize) -> Option<Selection> {
-        self.when_unselected(|state| self.reserve_in(state, id))
-            .await
-    }
-
-    fn reserve_in(&self, state: &mut PeerState, id: usize) -> Selection {
-        state.selection = Some(id);
-        Selection {
-            peer: self.peer.clone(),
-            id,
-            retention: self.retention,
-            handoff_timeout: self.handoff_timeout,
-            shutdown: self.shutdown.clone(),
-        }
-    }
-}
-
-fn superseded() -> io::Error {
-    io::ErrorKind::AlreadyExists.into()
-}
-
-fn was_superseded(error: &ConnectingError) -> bool {
-    match error {
-        ConnectingError::AdmissionFailed { reason, .. } => reason.kind() == io::ErrorKind::AlreadyExists,
-        ConnectingError::ConnectionError {
-            source: ConnectionError::ApplicationClosed(closed),
-            ..
-        } => closed.reason.as_ref() == SUPERSEDED_REASON,
-        _ => false,
-    }
-}
-
-pub(super) struct Selection {
-    peer: Arc<Peer>,
-    id: usize,
-    retention: MemberRetention,
-    handoff_timeout: Duration,
-    shutdown: CancellationToken,
-}
-
 impl Selection {
     fn publish(
         self,
@@ -2068,21 +1550,13 @@ impl Selection {
     }
 }
 
-impl Drop for Selection {
-    fn drop(&mut self) {
-        let mut state = self.peer.state.lock().expect("member peer lock");
-        if state.selection == Some(self.id) {
-            state.selection = None;
-            self.peer.changed.send_modify(|_| {});
-        }
-    }
-}
-
 /// An admitted connection reference. Only live business streams hold activity.
 #[derive(Debug, Clone)]
 pub struct MemberConnection(Arc<Live>);
 
 impl MemberConnection {
+    /// Authenticated metadata for a platform adapter. Business operations use leased streams.
+    pub fn connection(&self) -> &Connection { &self.0.connection }
     /// Inspect the actual TCP reservation while the peer withholds its readiness reply.
     #[doc(hidden)]
     #[cfg(feature = "miopunch-test-hooks")]
@@ -2475,53 +1949,6 @@ impl IncomingMemberStream {
             _lease: lease,
         })
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum StreamKind {
-    Business,
-    Maintenance,
-    UdpPlan,
-    UdpTraversal,
-    UdpImprovement,
-    UdpMaintenance,
-    DirectTraversal,
-    DirectTraversalIpv6,
-    PathRepair,
-}
-
-impl StreamKind {
-    fn automatically_improves_path(self) -> bool {
-        matches!(self, Self::UdpImprovement | Self::UdpMaintenance)
-    }
-
-    fn udp_kind(kind: u8) -> Option<Self> {
-        [
-            Self::UdpPlan,
-            Self::UdpTraversal,
-            Self::UdpImprovement,
-            Self::UdpMaintenance,
-        ]
-        .into_iter()
-        .find(|value| *value as u8 == kind)
-    }
-
-    fn business_kind(kind: u8) -> io::Result<Self> {
-        match kind {
-            0 => Ok(Self::Business),
-            1 => Ok(Self::Maintenance),
-            _ => Err(io::ErrorKind::InvalidData.into()),
-        }
-    }
-}
-
-async fn read_stream_kind(recv: &mut RecvStream) -> io::Result<u8> {
-    let mut header = [0];
-    recv.read_exact(&mut header)
-        .await
-        .map_err(io::Error::other)?;
-    Ok(header[0])
 }
 
 fn watch_streams(

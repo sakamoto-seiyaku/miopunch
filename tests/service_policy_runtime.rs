@@ -643,41 +643,8 @@ async fn member_sync_delivers_history_larger_than_one_encoded_page() {
     provider.close().await.unwrap();
 
     let card = RecoveryCard::import(&card, None).unwrap();
-    let key = SigningKey::from_bytes(&card.credential().0);
-    let mut node = NativeNetwork::open(&provider_path).await.unwrap();
-    let mut expected = Vec::new();
     let body = vec![255; 2_200_000];
-    for log in [31, 32] {
-        let auth = ManagementAuth::replay_records(
-            card.anchor(),
-            &records(&provider_path, card.anchor()).await.unwrap(),
-        )
-        .unwrap();
-        let member = SigningKey::generate().verifying_key();
-        expected.push(member);
-        let header = Header::builder()
-            .body(&body)
-            .build(
-                &key,
-                ManagementExtension {
-                    version: 1,
-                    log_id: [log; 16],
-                    group: GroupsExtensionArgs {
-                        group_id: card.anchor().root,
-                        dependencies: auth.tips(),
-                        action: GroupAction::Add {
-                            member: GroupMember::Individual(member),
-                            access: Access::read(),
-                        },
-                    },
-                },
-            )
-            .encode();
-        node.ingest_management_record(&header, Some(&body))
-            .await
-            .unwrap();
-    }
-    node.close().await;
+    let expected = append_member_history(&provider_path, &card, &body, 31..33).await;
     let provider = NativeClient::open(&provider_path, Ipv4Addr::LOCALHOST)
         .await
         .unwrap();
@@ -696,4 +663,91 @@ async fn member_sync_delivers_history_larger_than_one_encoded_page() {
             .count(),
         2
     );
+}
+
+async fn append_member_history(provider_path: &Path, card: &RecoveryCard, body: &[u8], logs: std::ops::Range<u8>) -> Vec<VerifyingKey> {
+    let key = SigningKey::from_bytes(&card.credential().0);
+    let mut node = NativeNetwork::open(provider_path).await.unwrap();
+    let mut expected = Vec::new();
+    for log in logs {
+        let auth = ManagementAuth::replay_records(
+            card.anchor(),
+            &records(provider_path, card.anchor()).await.unwrap(),
+        )
+        .unwrap();
+        let member = SigningKey::generate().verifying_key();
+        expected.push(member);
+        let header = Header::builder()
+            .body(body)
+            .build(
+                &key,
+                ManagementExtension {
+                    version: 1,
+                    log_id: [log; 16],
+                    group: GroupsExtensionArgs {
+                        group_id: card.anchor().root,
+                        dependencies: auth.tips(),
+                        action: GroupAction::Add {
+                            member: GroupMember::Individual(member),
+                            access: Access::read(),
+                        },
+                    },
+                },
+            )
+            .encode();
+        node.ingest_management_record(&header, Some(body))
+            .await
+            .unwrap();
+    }
+    node.close().await;
+    expected
+}
+
+#[tokio::test]
+async fn paged_guest_redeems_once_and_uses_its_service_after_reopen() -> Result<()> {
+    use miopunch_native_probe::{service_policy::Service, web::WebRequest};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let root = tempfile::tempdir()?;
+    let config = ResourceConfig { replacement: Some(vec![]), ..Default::default() };
+    let path = root.path().join("issuer");
+    let issuer = NativeClient::create_with_resources(&path, Ipv4Addr::LOCALHOST, config.clone()).await?;
+    let card = RecoveryCard::import(&issuer.export_recovery_card(None).await?, None)?;
+    issuer.acknowledge_recovery_saved().await?;
+    issuer.close().await?;
+    let body = vec![0; 6 * 1024 * 1024];
+    append_member_history(&path, &card, &body, 41..44).await;
+
+    let issuer = NativeClient::open(&path, Ipv4Addr::LOCALHOST).await?;
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    issuer.enable_web(vec![url.clone()], vec![]).await?;
+    let invite = issuer.issue_service_guest(issuer.address(), Service::Web, now() + 300).await?;
+    let guest_path = root.path().join("guest");
+    let guest = NativeClient::join_guest_with_resources(&guest_path, &invite, Ipv4Addr::LOCALHOST, config).await?;
+    let active = guest.redeem_guest().await?;
+    assert_eq!(active["stage"], "GuestActive");
+    let bound = std::fs::read(path.join("services.records"))?;
+    guest.close().await?;
+    assert_eq!(records(&guest_path, card.anchor()).await?.iter()
+        .filter(|(_, value)| value.as_deref() == Some(body.as_slice())).count(), 3);
+    let guest = NativeClient::open(&guest_path, Ipv4Addr::LOCALHOST).await?;
+    assert_eq!(guest.guest_status().await?.unwrap(), active);
+    assert_eq!(guest.redeem_guest().await?, active);
+    assert_eq!(std::fs::read(path.join("services.records"))?, bound);
+    let target = async {
+        let (mut stream, _) = listener.accept().await?;
+        let mut head = [0; 1024];
+        assert!(stream.read(&mut head).await? > 0);
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nguest").await
+    };
+    let request = WebRequest { url, method: "GET".into(), headers: vec![], body: vec![] };
+    let (served, reply) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(target, guest.request_web(issuer.address(), request))
+    }).await?;
+    served?;
+    assert_eq!(reply?.body, b"guest");
+    guest.close().await?;
+    issuer.close().await?;
+    Ok(())
 }

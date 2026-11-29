@@ -1,6 +1,9 @@
 use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    future::Future,
     io,
     num::NonZeroU16,
+    pin::Pin,
     task::{Context, Poll},
 };
 
@@ -12,7 +15,7 @@ use n0_future::{
     task::{self, AbortOnDropHandle},
 };
 use n0_watcher::Watcher as _;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::{CancellationToken, PollSender};
 use tracing::{Instrument, error, info_span, warn};
 
@@ -24,7 +27,9 @@ mod actor;
 pub(crate) use self::actor::{
     Config as RelayActorConfig, HomeRelayWatch, RelayConnectionFailure, RelayConnectionState,
 };
-use self::actor::{RelayActor, RelayActorMessage, RelayRecvDatagram, RelaySendItem};
+use self::actor::{
+    RelayActor, RelayActorMessage, RelayRecvDatagram, RelaySendItem, RelaySendRoute,
+};
 
 type RelayAddrWatcher =
     n0_watcher::Map<n0_watcher::Direct<Option<RelayStatus>>, Option<(RelayUrl, EndpointId)>>;
@@ -33,14 +38,13 @@ type RelayAddrWatcher =
 pub(crate) struct RelayTransport {
     /// Queue to receive datagrams from relays for [`noq::AsyncUdpSocket::poll_recv`].
     relay_datagram_recv_queue: mpsc::Receiver<RelayRecvDatagram>,
-    /// Channel on which to send datagrams via a relay server.
-    relay_datagram_send_channel: mpsc::Sender<RelaySendItem>,
     /// A datagram from the last poll_recv that didn't quite fit our buffers.
     pending_item: Option<RelayRecvDatagram>,
     actor_sender: mpsc::Sender<RelayActorMessage>,
     _actor_handle: AbortOnDropHandle<()>,
     my_relay: HomeRelayWatch,
     my_endpoint_id: EndpointId,
+    resource_policy: crate::endpoint::RelayResourcePolicy,
 }
 
 impl std::fmt::Display for RelayTransport {
@@ -51,41 +55,48 @@ impl std::fmt::Display for RelayTransport {
 
 impl RelayTransport {
     pub(crate) fn new(config: RelayActorConfig, cancel_token: CancellationToken) -> Self {
-        let (relay_datagram_send_tx, relay_datagram_send_rx) = mpsc::channel(256);
-
         let (relay_datagram_recv_tx, relay_datagram_recv_rx) = mpsc::channel(512);
 
         let (actor_sender, actor_receiver) = mpsc::channel(256);
 
         let my_endpoint_id = config.secret_key.public();
         let my_relay = config.my_relay.clone();
+        let resource_policy = config.resource_policy.clone();
 
         let relay_actor = RelayActor::new(config, relay_datagram_recv_tx, cancel_token);
 
         let actor_handle = AbortOnDropHandle::new(task::spawn(
             async move {
-                relay_actor
-                    .run(actor_receiver, relay_datagram_send_rx)
-                    .await;
+                relay_actor.run(actor_receiver).await;
             }
             .instrument(info_span!("relay-actor")),
         ));
 
         Self {
             relay_datagram_recv_queue: relay_datagram_recv_rx,
-            relay_datagram_send_channel: relay_datagram_send_tx,
             pending_item: None,
             actor_sender,
             _actor_handle: actor_handle,
             my_relay,
             my_endpoint_id,
+            resource_policy,
         }
     }
 
     pub(crate) fn create_sender(&self) -> RelaySender {
         RelaySender {
-            sender: PollSender::new(self.relay_datagram_send_channel.clone()),
+            actor: PollSender::new(self.actor_sender.clone()),
+            routes: BTreeMap::new(),
+            resource_policy: self.resource_policy.clone(),
         }
+    }
+
+    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+    pub(crate) async fn test_relay_send_isolation(
+        healthy_url: RelayUrl,
+        tls_config: rustls::ClientConfig,
+    ) -> io::Result<()> {
+        actor::test_relay_send_isolation(healthy_url, tls_config).await
     }
 
     pub(super) fn poll_recv(
@@ -273,9 +284,32 @@ impl RelayNetworkChangeSender {
 /// Sender to send datagrams to the [`RelayActor`].
 ///
 /// This includes the waker coordination required to support [`noq::UdpSender::poll_send`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct RelaySender {
-    sender: PollSender<RelaySendItem>,
+    actor: PollSender<RelayActorMessage>,
+    // Pending routes contain no datagrams. Payloads are copied only after the
+    // actual relay's existing bounded queue grants capacity.
+    routes: BTreeMap<(RelayUrl, EndpointId, bool), SendRoute>,
+    resource_policy: crate::endpoint::RelayResourcePolicy,
+}
+
+#[derive(Debug)]
+enum SendRoute {
+    Resolving(oneshot::Receiver<Option<RelaySendRoute>>),
+    Ready {
+        sender: PollSender<RelaySendItem>,
+        route: RelaySendRoute,
+    },
+}
+
+impl Clone for RelaySender {
+    fn clone(&self) -> Self {
+        Self {
+            actor: self.actor.clone(),
+            routes: BTreeMap::new(),
+            resource_policy: self.resource_policy.clone(),
+        }
+    }
 }
 
 impl RelaySender {
@@ -291,29 +325,98 @@ impl RelaySender {
         transmit: &Transmit<'_>,
         exact: Option<std::sync::Arc<super::RelayBootstrap>>,
     ) -> Poll<io::Result<()>> {
-        match ready!(self.sender.poll_reserve(cx)) {
-            Ok(()) => {
-                let contents = datagrams_from_transmit(transmit);
-                let item = RelaySendItem {
-                    remote_endpoint: dest_endpoint,
-                    url: dest_url.clone(),
-                    datagrams: contents,
-                    exact,
-                };
-                match self.sender.send_item(item) {
-                    Ok(()) => Poll::Ready(Ok(())),
-                    Err(_err) => Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::ConnectionReset,
-                        "channel to actor is closed",
-                    ))),
+        if exact
+            .as_ref()
+            .is_some_and(|route| route.released.load(std::sync::atomic::Ordering::Acquire))
+        {
+            self.routes.remove(&(dest_url, dest_endpoint, true));
+            return Poll::Ready(Ok(()));
+        }
+        let key = (dest_url.clone(), dest_endpoint, exact.is_some());
+        loop {
+            match self.routes.entry(key.clone()) {
+                Entry::Vacant(entry) => {
+                    ready!(self.actor.poll_reserve(cx)).map_err(|_| closed_send_queue())?;
+                    let (reply, route) = oneshot::channel();
+                    self.actor
+                        .send_item(RelayActorMessage::ResolveSendRoute {
+                            url: dest_url.clone(),
+                            remote_endpoint: dest_endpoint,
+                            exact: exact.clone(),
+                            reply,
+                        })
+                        .map_err(|_| closed_send_queue())?;
+                    entry.insert(SendRoute::Resolving(route));
                 }
+                Entry::Occupied(mut entry) => match entry.get_mut() {
+                    SendRoute::Resolving(reply) => {
+                        let route =
+                            ready!(Pin::new(reply).poll(cx)).map_err(|_| closed_send_queue())?;
+                        let Some(route) = route else {
+                            entry.remove();
+                            return Poll::Ready(Ok(()));
+                        };
+                        entry.insert(SendRoute::Ready {
+                            sender: PollSender::new(route.queue.clone()),
+                            route,
+                        });
+                    }
+                    SendRoute::Ready { sender, route } => {
+                        if route.queue.is_closed()
+                            || !self
+                                .resource_policy
+                                .allows(&route.url, crate::endpoint::RelayResourceUse::DataRelay)
+                        {
+                            entry.remove();
+                            continue;
+                        }
+                        if let Some(exact) = &exact
+                            && let Some(watch) = exact.watch_unavailable.lock().unwrap().take()
+                        {
+                            let _ = watch.send(route.unavailable.clone());
+                        }
+                        // Independent actual-relay PollSenders let one driver
+                        // register the same waker for A and B. Pending owns no
+                        // old payload and does not claim that a later send won.
+                        if ready!(sender.poll_reserve(cx)).is_err() {
+                            // An idle actor can retire between is_closed and
+                            // reserve. Keep this datagram with the caller and
+                            // resolve a fresh queue on the next poll.
+                            entry.remove();
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        let item = RelaySendItem {
+                            remote_endpoint: dest_endpoint,
+                            datagrams: datagrams_from_transmit(transmit),
+                            exact,
+                        };
+                        actor::trace_datagrams(
+                            "relay-queued",
+                            &dest_url,
+                            dest_endpoint,
+                            &item.datagrams,
+                        );
+                        let result = sender.send_item(item).map_err(|_| closed_send_queue());
+                        // The peer's presence on a substituted relay can change
+                        // without any actor starting or stopping. Recheck that
+                        // lookup for the next datagram, as before.
+                        if route.url != dest_url {
+                            entry.remove();
+                        }
+                        return Poll::Ready(result);
+                    }
+                },
             }
-            Err(_err) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "channel to actor is closed",
-            ))),
         }
     }
+}
+
+fn closed_send_queue() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionReset,
+        "channel to relay actor is closed",
+    )
 }
 
 /// Translate a UDP transmit to the `Datagrams` type for sending over the relay.

@@ -33,7 +33,9 @@ The control socket is `%t/miopunch/control.sock`, owned by the same user, mode
 JSON request, at most 65,536 bytes. Malformed/oversized requests fail; ordinary
 commands have 16 execution slots, while stop has independent execution capacity.
 There are at most 32 accepted control connections and a five-second framing
-timeout. The local channel is a trusted application-management interface.
+timeout. Up to 31 ordinary requests may run or wait for execution. Additional
+ordinary requests receive `host_busy`, leaving capacity for stop or node
+replacement. The local channel is a trusted application-management interface.
 
 For example, query the actual node:
 

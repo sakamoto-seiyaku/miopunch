@@ -1,5 +1,5 @@
-use crate::connection_coordinator::ControlFailure;
 use super::{AdmissionGate, NativeNetwork, ResourceEndpoint};
+use crate::connection_coordinator::ControlFailure;
 use iroh::protocol::ControlProtocolHandler;
 use std::sync::Arc;
 
@@ -52,9 +52,7 @@ impl ControlProtocolHandler for ActiveImprovementHandler {
             ),
         )
         .await;
-        let result = result.unwrap_or_else(|_| {
-            Err(ControlFailure::DeadlineExceeded.into_io())
-        });
+        let result = result.unwrap_or_else(|_| Err(ControlFailure::DeadlineExceeded.into_io()));
         #[cfg(feature = "rtc-probe")]
         println!(
             "{}",

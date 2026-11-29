@@ -785,6 +785,89 @@ async fn slow_terminal_contact_does_not_block_another_peers_healthy_terminal() {
 
 #[tokio::test]
 #[cfg(feature = "nat-lab-test-hooks")]
+async fn slow_web_contact_leaves_healthy_http_and_websocket_available() {
+    use futures_util::{SinkExt, StreamExt};
+    use miopunch_native_probe::web::WebRequest;
+
+    let relay = relay().await;
+    let url = relay.http_url().unwrap();
+    let mut config = ResourceConfig::with_defaults(ResourceTable {
+        revision: 1, resources: vec![relay_resource(&url)],
+    });
+    config.udp_direct_disabled = true;
+    config.tcp_direct_disabled = true;
+    config.maintenance.standby_member_limit = Some(0);
+    let pair = Pair::admit_with_resources(config.clone()).await;
+    let healthy = iroh::EndpointAddr::new(pair.provider.address().id).with_relay_url(url.clone());
+    let invite = pair.provider.issue_precode(service_policy::now() + 300, Some(1)).await.unwrap();
+    let offline = NativeClient::join_with_resources(pair.root.path().join("offline-web"), &invite,
+        Ipv4Addr::LOCALHOST, config).await.unwrap();
+    assert_eq!(offline.request_admission(&invite).await.unwrap(), AdmissionStage::Complete);
+    let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let http_url = format!("http://{}", http.local_addr().unwrap());
+    let socket_url = format!("ws://{}", socket.local_addr().unwrap());
+    let origins = vec![http_url.clone(), socket_url.replacen("ws:", "http:", 1)];
+    offline.enable_web(origins.clone(), vec![]).await.unwrap();
+    pair.provider.enable_web(origins, vec![]).await.unwrap();
+    offline.sync_services(healthy.clone()).await.unwrap();
+    pair.consumer.sync_services(healthy.clone()).await.unwrap();
+    let offline_peer = offline.address().id;
+    offline.close().await.unwrap();
+    let request = WebRequest { url: http_url, method: "GET".into(), headers: vec![], body: vec![] };
+    // A live request keeps B's original member connection in use with standby disabled.
+    let held = pair.consumer.begin_web_request(healthy.clone(), request.clone()).await.unwrap();
+    let (mut held_http, _) = timeout(IO, http.accept()).await.unwrap().unwrap();
+    let mut first_head = [0; 1024];
+    assert!(held_http.read(&mut first_head).await.unwrap() > 0);
+    let original = pair.consumer.test_member_connection(healthy.id).await.unwrap().stable_id();
+    let mut pending = Box::pin(pair.consumer.request_web(
+        iroh::EndpointAddr::new(offline_peer).with_relay_url(url), request.clone()));
+    timeout(IO, async {
+        tokio::select! {
+            _ = async { while !pair.consumer.test_member_dial_pending(offline_peer) { sleep(Duration::from_millis(1)).await; } } => {},
+            _ = &mut pending => panic!("offline Web contact ended before isolation check"),
+        }
+    }).await.unwrap();
+
+    let http_target = async {
+        let (mut stream, _) = http.accept().await.unwrap();
+        let mut head = [0; 1024];
+        assert!(stream.read(&mut head).await.unwrap() > 0);
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK").await.unwrap();
+    };
+    let socket_target = async {
+        let (stream, _) = socket.accept().await.unwrap();
+        let (_, mut websocket) = tokio_websockets::ServerBuilder::new().accept(stream).await.unwrap();
+        websocket.send(tokio_websockets::Message::text("healthy")).await.unwrap();
+        assert!(websocket.next().await.unwrap().unwrap().is_close());
+        websocket.flush().await.unwrap();
+    };
+    let client = async {
+        let response = pair.consumer.request_web(healthy.clone(), request).await.unwrap();
+        assert_eq!(response.body, b"OK");
+        let opened = pair.consumer.open_web_socket(healthy.clone(), socket_url, vec![]).await.unwrap();
+        let id = opened["id"].as_str().unwrap();
+        assert_eq!(pair.consumer.read_web_socket(id, IO).await.unwrap()["message"]["text"], "healthy");
+        assert!(pair.consumer.test_member_dial_pending(offline_peer));
+        assert_eq!(pair.consumer.test_member_connection(healthy.id).await.unwrap().stable_id(), original);
+        pair.consumer.close_web_socket(id).await.unwrap();
+    };
+    timeout(Duration::from_secs(12), async {
+        tokio::select! {
+            _ = async { tokio::join!(client, http_target, socket_target); } => {},
+            _ = &mut pending => panic!("healthy Web traffic must finish during the offline dial"),
+        }
+    }).await.unwrap();
+    drop(pending);
+    pair.consumer.cancel_web_request(held["id"].as_str().unwrap()).await.unwrap();
+    drop(held_http);
+    pair.close().await;
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[cfg(feature = "nat-lab-test-hooks")]
 async fn slow_file_contact_does_not_block_another_peers_healthy_member_session() {
     let relay = relay().await;
     let url = relay.http_url().unwrap();

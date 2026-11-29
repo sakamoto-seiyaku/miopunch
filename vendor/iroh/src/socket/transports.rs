@@ -57,7 +57,7 @@ pub(crate) struct Transports {
     relay: Vec<RelayTransport>,
     custom: Vec<Box<dyn CustomEndpoint>>,
 
-    poll_recv_counter: usize,
+    next_recv_lane: usize,
     /// Cache for per-packet recv info, to speed up access
     recv_infos: [RecvInfo; noq_udp::BATCH_SIZE],
     consecutive_total_recv_failures: usize,
@@ -273,7 +273,7 @@ impl Transports {
             ip,
             relay,
             custom,
-            poll_recv_counter: Default::default(),
+            next_recv_lane: Default::default(),
             recv_infos: Default::default(),
             consecutive_total_recv_failures: 0,
         })
@@ -343,38 +343,28 @@ impl Transports {
         #[cfg(not(wasm_browser))]
         self.ip.pool.register_recv_waker(cx);
 
-        // To improve fairness, every other call reverses the ordering of polling.
-        self.poll_recv_counter = self.poll_recv_counter.wrapping_add(1);
-        let counter = self.poll_recv_counter;
-        if counter.is_multiple_of(2) {
-            #[cfg(not(wasm_browser))]
-            if self.ip.pool.has_sockets() {
-                poll_transport!(self.ip.pool);
-            }
-            #[cfg(not(wasm_browser))]
-            for transport in self.ip.iter_mut() {
-                poll_transport!(transport);
-            }
-            for transport in self.relay.iter_mut() {
-                poll_transport!(transport);
-            }
-            for transport in self.custom.iter_mut() {
-                poll_transport!(transport);
-            }
-        } else {
-            for transport in self.custom.iter_mut().rev() {
-                poll_transport!(transport);
-            }
-            for transport in self.relay.iter_mut().rev() {
-                poll_transport!(transport);
-            }
-            #[cfg(not(wasm_browser))]
-            for transport in self.ip.iter_mut() {
-                poll_transport!(transport);
-            }
-            #[cfg(not(wasm_browser))]
-            if self.ip.pool.has_sockets() {
-                poll_transport!(self.ip.pool);
+        // Resume immediately after the last lane that delivered a batch. A busy
+        // pair of transports must not exclude the other ready transports.
+        let custom_end = self.custom.len();
+        let relay_end = custom_end + self.relay.len();
+        #[cfg(not(wasm_browser))]
+        let lane_count = relay_end + self.ip.len() + 1; // last lane is the dynamic socket pool
+        #[cfg(wasm_browser)]
+        let lane_count = relay_end;
+        for _ in 0..lane_count {
+            let lane = self.next_recv_lane;
+            self.next_recv_lane = if lane + 1 == lane_count { 0 } else { lane + 1 };
+            if lane < custom_end {
+                poll_transport!(self.custom[custom_end - 1 - lane]);
+            } else if lane < relay_end {
+                poll_transport!(self.relay[lane - custom_end]);
+            } else {
+                #[cfg(not(wasm_browser))]
+                if lane + 1 < lane_count {
+                    poll_transport!(self.ip.get_mut(lane - relay_end));
+                } else if self.ip.pool.has_sockets() {
+                    poll_transport!(self.ip.pool);
+                }
             }
         }
 
@@ -514,7 +504,7 @@ impl Transports {
         let ip = self.ip.create_sender();
 
         let relay = self.relay.iter().map(|t| t.create_sender()).collect();
-        let custom = self.custom.iter().map(|t| t.create_sender()).collect();
+        let custom = self.custom.iter().map(|t| (t.create_sender(), t.max_transmit_segments())).collect();
         let max_transmit_segments = self.max_transmit_segments();
 
         TransportsSender {
@@ -1074,11 +1064,29 @@ pub(crate) struct TransportsSender {
     #[cfg(not(wasm_browser))]
     ip: IpTransportsSender,
     relay: Vec<RelaySender>,
-    custom: Vec<Arc<dyn CustomSender>>,
+    custom: Vec<(Arc<dyn CustomSender>, NonZeroUsize)>,
     max_transmit_segments: NonZeroUsize,
 }
 
 impl TransportsSender {
+    fn max_transmit_segments_for(&self, path: &FourTuple, local_socket: Option<noq::LocalSocketId>) -> NonZeroUsize {
+        if let Some(socket) = local_socket {
+            #[cfg(not(wasm_browser))]
+            return self.ip.pool.get(LocalSocketId::from_noq(socket))
+                .map_or(NonZeroUsize::MIN, |socket| socket.max_transmit_segments());
+            #[cfg(wasm_browser)]
+            { let _ = socket; return NonZeroUsize::MIN; }
+        }
+        match path {
+            #[cfg(not(wasm_browser))]
+            FourTuple::Ip { remote, local } => self.ip.max_transmit_segments_for(*local, *remote),
+            FourTuple::Custom { .. } => self.custom.iter()
+                .map(|(_, limit)| *limit).min().unwrap_or(NonZeroUsize::MIN),
+            // Relay and browser IP transmissions retain the conservative limit.
+            _ => NonZeroUsize::MIN,
+        }
+    }
+
     #[cfg(not(wasm_browser))]
     pub(crate) fn ip_binding_for(
         &self,
@@ -1254,13 +1262,17 @@ impl TransportsSender {
                 return self.poll_send_relay(cx, url, *endpoint_id, transmit, None);
             }
             FourTuple::Custom { remote, local } => {
-                for sender in &mut self.custom {
+                let mut pending = false;
+                for (sender, _) in &mut self.custom {
                     if sender.is_valid_send_addr(remote) {
                         match sender.poll_send(cx, remote, local.as_ref(), transmit) {
-                            Poll::Pending => {}
+                            Poll::Pending => pending = true,
                             Poll::Ready(res) => return Poll::Ready(res),
                         }
                     }
+                }
+                if pending {
+                    return Poll::Pending;
                 }
             }
         }
@@ -1721,19 +1733,30 @@ impl noq::UdpSender for Sender {
                 debug!(dst=%network_path, "dropped transmit: {err:#}");
                 Poll::Ready(Ok(()))
             }
-            Poll::Pending => {
-                // We do not want to block the next send which might be on a
-                // different transport.  Instead we let Noq handle this as a lost
-                // datagram.
-                // TODO: Revisit this: we might want to do something better.
-                trace!(dst=%network_path, "transport pending, dropped transmit");
-                Poll::Ready(Ok(()))
-            }
+            Poll::Pending => Poll::Pending,
         }
     }
 
     fn max_transmit_segments(&self) -> NonZeroUsize {
         self.sender.max_transmit_segments
+    }
+
+    fn max_transmit_segments_on_path(&self, path: noq::FourTuple) -> NonZeroUsize {
+        let remote = match MultipathMappedAddr::from(path.remote()) {
+            MultipathMappedAddr::Ip(remote) => FourTuple::Ip {
+                remote: canonical_socket_addr(remote), local: path.local_ip(),
+            },
+            MultipathMappedAddr::Custom(mapped) => {
+                let Some(remote) = self.sock.mapped_addrs.custom_addrs.lookup(&mapped) else {
+                    return NonZeroUsize::MIN;
+                };
+                FourTuple::Custom { remote, local: None }
+            }
+            // Mixed bootstrap routing may select any configured carrier.
+            MultipathMappedAddr::Mixed(_) => return self.max_transmit_segments(),
+            MultipathMappedAddr::Relay(_) => return NonZeroUsize::MIN,
+        };
+        self.sender.max_transmit_segments_for(&remote, path.local_socket_id())
     }
 }
 
@@ -1751,39 +1774,70 @@ mod tests {
     const FAIRNESS_SAMPLE_POLLS: usize = 10_000;
 
     #[test]
+    fn pending_custom_sender_keeps_backpressure_visible() {
+        let transports = custom_only_transports(Vec::new());
+        let mut sender = transports.create_sender();
+        sender.custom.push((Arc::new(PendingCustomSender), NonZeroUsize::MIN));
+        let path = FourTuple::Custom { remote: CustomAddr::from_parts(42, &[1]), local: None };
+        let transmit = Transmit { contents: b"exact queued packet", ecn: None, segment_size: None };
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut sender).poll_send(&mut cx, &path, &transmit).is_pending());
+    }
+
+    #[cfg(not(wasm_browser))]
+    #[test]
+    fn idle_custom_transport_does_not_limit_selected_udp_batch() {
+        let metrics = EndpointMetrics::default();
+        let mut transports = custom_only_transports(Vec::new());
+        transports.ip = IpTransports::bind([IpConfig::V4 {
+            ip_net: ipnet::Ipv4Net::new(std::net::Ipv4Addr::LOCALHOST, 8).unwrap(),
+            port: 0, is_required: true, is_default: false,
+        }].into_iter(), &metrics).unwrap();
+        // The old endpoint-wide minimum remains available to bootstrap callers.
+        transports.custom.push(ready_custom_endpoint(1, Arc::new(AtomicUsize::new(0))));
+        let expected = transports.ip.iter().next().unwrap().max_transmit_segments();
+        let sender = transports.create_sender();
+        assert_eq!(sender.max_transmit_segments, NonZeroUsize::MIN);
+        let path = FourTuple::Ip { remote: "127.0.0.1:43210".parse().unwrap(), local: None };
+        assert_eq!(sender.max_transmit_segments_for(&path, None), expected);
+        #[cfg(target_os = "linux")]
+        assert!(expected.get() > 1, "the Linux loopback UDP socket supports GSO");
+    }
+
+    #[derive(Debug)]
+    struct PendingCustomSender;
+
+    impl CustomSender for PendingCustomSender {
+        fn is_valid_send_addr(&self, _addr: &CustomAddr) -> bool { true }
+        fn poll_send(&self, _cx: &mut Context<'_>, _dst: &CustomAddr, _src: Option<&CustomAddr>, _transmit: &Transmit<'_>) -> Poll<io::Result<()>> { Poll::Pending }
+    }
+
+    #[test]
     fn ready_custom_transports_are_polled_fairly() {
-        // GIVEN: two custom transport lanes that are always ready.
-        let first_polls = Arc::new(AtomicUsize::new(0));
-        let second_polls = Arc::new(AtomicUsize::new(0));
-        let mut transports = custom_only_transports(vec![
-            ready_custom_endpoint(1, first_polls.clone()),
-            ready_custom_endpoint(2, second_polls.clone()),
-        ]);
-
-        // WHEN: receive polling runs long enough to exercise both polling orders.
-        let selected =
-            sample_ready_custom_transport_selection(&mut transports, FAIRNESS_SAMPLE_POLLS);
-
-        let first_selected = selected.iter().filter(|&&id| id == 1).count();
-        let second_selected = selected.iter().filter(|&&id| id == 2).count();
-
-        // THEN: selection and actual polling are split evenly between lanes.
-        assert_eq!(first_selected, FAIRNESS_SAMPLE_POLLS / 2);
-        assert_eq!(second_selected, FAIRNESS_SAMPLE_POLLS / 2);
-        assert_eq!(
-            first_polls.load(Ordering::Relaxed),
-            FAIRNESS_SAMPLE_POLLS / 2
-        );
-        assert_eq!(
-            second_polls.load(Ordering::Relaxed),
-            FAIRNESS_SAMPLE_POLLS / 2
-        );
-
-        // And the lane order alternates from the first poll.
-        assert_eq!(
-            selected.iter().take(4).copied().collect::<Vec<_>>(),
-            vec![2, 1, 2, 1],
-        );
+        for lanes in [2, 3, 5] {
+            let polls: Vec<_> = (0..lanes)
+                .map(|_| Arc::new(AtomicUsize::new(0)))
+                .collect();
+            let endpoints = polls
+                .iter()
+                .enumerate()
+                .map(|(index, count)| ready_custom_endpoint(index as u8 + 1, count.clone()))
+                .collect();
+            let mut transports = custom_only_transports(endpoints);
+            let selected =
+                sample_ready_custom_transport_selection(&mut transports, FAIRNESS_SAMPLE_POLLS);
+            let order: Vec<_> = (1..=lanes as u8).rev().collect();
+            assert!(
+                selected
+                    .iter()
+                    .copied()
+                    .eq(order.into_iter().cycle().take(selected.len()))
+            );
+            for count in polls {
+                assert!(count.load(Ordering::Relaxed) >= FAIRNESS_SAMPLE_POLLS / lanes);
+            }
+        }
     }
 
     fn custom_only_transports(custom: Vec<Box<dyn CustomEndpoint>>) -> Transports {
@@ -1793,7 +1847,7 @@ mod tests {
             ip: ip::IpTransports::bind(std::iter::empty(), &metrics).unwrap(),
             relay: Vec::new(),
             custom,
-            poll_recv_counter: 0,
+            next_recv_lane: 0,
             recv_infos: Default::default(),
             consecutive_total_recv_failures: 0,
         }

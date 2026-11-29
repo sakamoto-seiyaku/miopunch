@@ -5,8 +5,8 @@ This crate is p2panda-auth 0.7.1 from p2panda commit
 the verified upstream snapshot at `/tmp/p2panda-0.7.1`; MIT and Apache-2.0
 license texts are retained in `LICENSES/`.
 
-The upstream Rust changes are in `src/group/crdt/mod.rs`, with the new error
-re-exported by `src/group/mod.rs`:
+The local Rust changes extend CRDT validation and optimize its internal history
+representation and concurrency analysis:
 
 - `process_checked` accepts a policy callback at the causal predecessor state
   reconstructed by upstream `validate`, before the operation enters the graph.
@@ -26,9 +26,23 @@ re-exported by `src/group/mod.rs`:
   directly when rebuilding. Validation only copies a temporary graph when its
   causal dependencies differ from the current heads, and `heads` queries the
   GraphMap directly instead of cloning and converting it into a Graph.
+- Membership snapshots share an immutable hash tree built from standard-library
+  `Arc` nodes. Updating one member copies its hash path instead of every retained
+  member. The member-state API, generic bounds and serialized `members` map stay
+  compatible with the original representation, including collision handling.
+- Concurrency components are found with a linear topological scan. A serial cut
+  occurs when every processed tip has an edge to every unprocessed root; the
+  vertices between cuts form the original connected components of concurrency.
+  Resolver lookup indexes those components, builds their induced graphs directly
+  and limits filter reachability to the component. State replay still uses the
+  original rules, including when validating a pruned predecessor whose stored
+  snapshots may have been changed by a concurrent correction.
 
-StrongRemove's resolver, graph rules, state transitions, and existing tests are
-unchanged. The product mapping and verification entry point live in
+StrongRemove's conflict rules, state transitions, and existing tests are unchanged.
+Additional tests compare every five-vertex DAG against the original concurrency
+algorithm, replay the existing resolver fixtures through the original whole-graph
+algorithm, and check historical snapshots and both directions of the original
+serialized member-map format. The product mapping and verification entry point live in
 `src/management_auth.rs`; see the MIOPUNCH-23 validation note.
 Allocation and signed-record persistence/reopen measurements for this change
 are in `docs/notes/2026-11-28-management-auth-copy-cost.md` at the repository root.

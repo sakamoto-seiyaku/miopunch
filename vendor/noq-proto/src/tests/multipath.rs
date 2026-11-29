@@ -2879,6 +2879,62 @@ fn ordinary_backup_ping_preserves_cross_path_ack_routing() -> TestResult {
 }
 
 #[test]
+fn path_send_options_skip_blocked_binding_and_apply_its_own_batch_limit() -> TestResult {
+    let (mut pair, backup) = backup_ack_pair();
+    let primary = PathId::ZERO;
+    pair.conn_mut(Client)
+        .set_business_paths(Some(primary), &[primary, backup]);
+    for _ in 0..2 {
+        let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+        let mut send = pair.send_stream(Client, stream);
+        send.mark_business()?;
+        send.write(&[7; 16_384])?;
+        send.finish()?;
+    }
+    let primary_binding = pair.network_path(Client, primary)?;
+    let backup_binding = pair.network_path(Client, backup)?;
+    let primary_before = pair.path_stats(Client, primary).unwrap().frame_tx.stream;
+    let now = pair.time + Duration::from_millis(100);
+    let mut bytes = Vec::new();
+    let transmit = pair
+        .conn_mut(Client)
+        .poll_transmit_with_socket_options(
+            now,
+            NonZeroUsize::new(10).unwrap(),
+            &mut bytes,
+            &mut |binding| (binding != primary_binding).then_some(NonZeroUsize::new(4).unwrap()),
+        )
+        .expect("the unblocked assigned stream remains sendable");
+    assert_eq!(transmit.network_path(), backup_binding);
+    let transmit = transmit.transmit();
+    let datagrams = transmit
+        .segment_size
+        .map_or(1, |size| transmit.size.div_ceil(size));
+    assert!(
+        (2..=4).contains(&datagrams),
+        "this path retains batching independently of the blocked path"
+    );
+    assert_eq!(
+        pair.path_stats(Client, primary).unwrap().frame_tx.stream,
+        primary_before
+    );
+
+    bytes.clear();
+    let transmit = pair
+        .conn_mut(Client)
+        .poll_transmit_with_socket_options(
+            now,
+            NonZeroUsize::new(10).unwrap(),
+            &mut bytes,
+            &mut |_| Some(NonZeroUsize::MIN),
+        )
+        .expect("the first stream resumes when its binding becomes writable");
+    assert_eq!(transmit.network_path(), primary_binding);
+    assert!(transmit.transmit().segment_size.is_none());
+    Ok(())
+}
+
+#[test]
 fn probing_one_backup_preserves_other_backup_ack_routing() -> TestResult {
     let _guard = subscribe();
     let (mut pair, backup) = backup_ack_pair();

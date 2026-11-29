@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod members;
 pub(crate) mod state;
 
 use std::borrow::Cow;
@@ -9,7 +10,7 @@ use std::marker::PhantomData;
 
 use p2panda_core::traits::{Author, OperationId};
 use petgraph::prelude::DiGraphMap;
-use petgraph::visit::{Bfs, DfsPostOrder, IntoNodeIdentifiers, NodeIndexable, Reversed};
+use petgraph::visit::{Bfs, DfsPostOrder, IntoNodeIdentifiers, Reversed};
 #[cfg(any(test, feature = "serde"))]
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -875,11 +876,11 @@ where
         .remove(&group_id)
         .expect("group already present in states map");
 
-    members_y.members.entry(removed).and_modify(|state| {
+    if let Some(state) = members_y.members.get_mut(&removed) {
         if state.member_counter % 2 != 0 {
             state.member_counter += 1
         }
-    });
+    }
     groups_y.insert(group_id, members_y);
     groups_y
 }

@@ -229,8 +229,7 @@ impl ClipboardHost for NativeClipboardHost {
         let node = self.node.lock().await;
         let services = self.services.lock().await;
         let access = services
-            .access(&node)
-            .await
+            .access_shared(&node)
             .map_err(|_| ClipboardError::Denied)?;
         self.service.state.current(lease)?;
         if !clipboard::permitted(&access, lease.peer) {
@@ -254,8 +253,7 @@ impl ClipboardHost for NativeClipboardHost {
         // change cannot be published in the middle of this platform effect.
         let services = self.services.lock().await;
         let access = services
-            .access(&node)
-            .await
+            .access_shared(&node)
             .map_err(|_| ClipboardError::Denied)?;
         self.service.state.current(lease)?;
         if !clipboard::permitted(&access, lease.peer) {

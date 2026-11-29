@@ -249,6 +249,48 @@ impl Iterator for SnapshotPages<'_> {
     }
 }
 
+/// Run the sending half of one page. Only the generic LogSync implementation
+/// needs an events channel; the provider accepts no incoming operations.
+async fn provide_page<S, R, SE, RE>(
+    snapshot: Snapshot,
+    logs: Logs<[u8; 16]>,
+    sink: &mut S,
+    stream: &mut R,
+) -> Result<(), ExchangeError>
+where
+    S: Sink<LogSyncMessage<[u8; 16]>, Error = SE> + Unpin,
+    R: Stream<Item = Result<LogSyncMessage<[u8; 16]>, RE>> + Unpin,
+    SE: std::fmt::Debug,
+    RE: std::fmt::Debug,
+{
+    use futures_util::StreamExt;
+    use p2panda_sync::{
+        protocols::{LogSync, LogSyncEvent},
+        traits::Protocol,
+    };
+
+    let (events, _metrics) =
+        tokio::sync::broadcast::channel::<LogSyncEvent<ManagementExtension>>(1);
+    let sync = LogSync::new(snapshot, logs, events);
+    let mut wrong_direction = false;
+    let result = sync
+        .run(
+            sink,
+            &mut stream.map(|message| match message {
+                Ok(LogSyncMessage::Operation(_)) => {
+                    wrong_direction = true;
+                    Err(ExchangeError::Rejected)
+                }
+                other => other.map_err(|_| ExchangeError::Transport),
+            }),
+        )
+        .await;
+    if wrong_direction {
+        return Err(ExchangeError::Rejected);
+    }
+    result.map(|_| ()).map_err(|_| ExchangeError::Transport)
+}
+
 /// Serve a frozen, applied snapshot. The host owns the operation deadline
 /// and re-reads live admission wherever this exchange releases data.
 pub(crate) async fn send_snapshot(
@@ -258,8 +300,6 @@ pub(crate) async fn send_snapshot(
     allowed: impl Fn() -> bool,
 ) -> Result<(), ExchangeError> {
     use futures_util::{SinkExt, StreamExt};
-    use p2panda_sync::{protocols::{LogSync, LogSyncEvent}, traits::Protocol};
-    use tokio::sync::broadcast;
 
     let request = exchange
         .recv_message(ControlMessageFormat::Fixed { length: 4 })
@@ -286,9 +326,6 @@ pub(crate) async fn send_snapshot(
             )
             .await
             .map_err(|_| ExchangeError::Transport)?;
-        let (events, mut received) =
-            broadcast::channel::<LogSyncEvent<ManagementExtension>>(MAX_RECORDS + 1);
-        let sync = LogSync::new(snapshot, manifest.logs, events);
         let allowed = &allowed;
         let mut sink = Box::pin(
             codec_sink::<LogSyncMessage<[u8; 16]>>(exchange, MAX_BYTES).with(
@@ -302,18 +339,10 @@ pub(crate) async fn send_snapshot(
                 },
             ),
         );
-        let mut stream = codec_stream::<LogSyncMessage<[u8; 16]>>(exchange, MAX_BYTES);
-        sync.run(&mut sink, &mut stream)
-            .await
-            .map_err(|_| ExchangeError::Transport)?;
-        // This is a one-way replica fetch, not an unsolicited publish route.
-        while let Ok(event) = received.try_recv() {
-            if matches!(event, LogSyncEvent::OperationReceived { .. }) {
-                return Err(ExchangeError::Rejected);
-            }
-        }
+        let mut input = codec_stream::<LogSyncMessage<[u8; 16]>>(exchange, MAX_BYTES);
+        provide_page(snapshot, manifest.logs, &mut sink, &mut input).await?;
+        drop(input);
         drop(sink);
-        drop(stream);
         let receipt = codec_stream::<Receipt>(exchange, 64)
             .next()
             .await
@@ -546,4 +575,40 @@ pub(crate) fn codec_stream<M: serde::de::DeserializeOwned + Send>(
             Some((result, ended))
         },
     ))
+}
+
+#[cfg(test)]
+mod direction_tests {
+    use super::*;
+    use futures_util::{sink, stream};
+
+    #[tokio::test]
+    async fn provider_accepts_fetch_control_and_rejects_reverse_operations() {
+        type Message = LogSyncMessage<[u8; 16]>;
+        for (last, rejected) in [
+            (Message::Done, false),
+            (Message::Operation((vec![], None)), true),
+        ] {
+            let mut input = stream::iter([
+                Ok::<_, ()>(Message::Have(Default::default())),
+                Ok(Message::PreSync {
+                    total_operations: 0,
+                    total_bytes: 0,
+                }),
+                Ok(last),
+            ]);
+            let result = provide_page(
+                Snapshot::default(),
+                Logs::default(),
+                &mut sink::drain(),
+                &mut input,
+            )
+            .await;
+            if rejected {
+                assert!(matches!(result, Err(ExchangeError::Rejected)));
+            } else {
+                result.unwrap();
+            }
+        }
+    }
 }

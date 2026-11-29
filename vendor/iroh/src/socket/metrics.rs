@@ -14,6 +14,10 @@ pub struct Metrics {
     pub send_ipv4: Counter,
     /// Number of bytes sent over IPv6.
     pub send_ipv6: Counter,
+    /// UDP batches accepted by the physical sender with more than one segment.
+    pub send_gso_batches: Counter,
+    /// Datagrams inside those accepted UDP GSO batches.
+    pub send_gso_datagrams: Counter,
     /// Number of bytes sent over the relay transport.
     pub send_relay: Counter,
 

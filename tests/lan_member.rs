@@ -86,10 +86,24 @@ async fn offline_lan_member() {
         admin.close().await.unwrap();
         return;
     }
+    let hot_swap = std::env::var("MIO_LAN_HOT_SWAP").is_ok();
+    if hot_swap && role == "client" {
+        let node = NativeNetwork::open(directory.join(&role)).await.unwrap();
+        let mut config = node.resource_configuration().unwrap();
+        config.lan_discovery = LanDiscovery::Passive;
+        node.save_resource_configuration(&config).unwrap();
+        node.close().await;
+    }
     tokio::time::timeout(Duration::from_secs(20), async {
         let client = miopunch_native_probe::native_client::NativeClient::open(
             directory.join(&role), Ipv4Addr::UNSPECIFIED,
         ).await.unwrap();
+        if hot_swap {
+            std::fs::write(directory.join(format!("{role}.ready")), b"bound before LAN appeared").unwrap();
+            while !directory.join("network-ready").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
         let ipv6_only = std::env::var("MIO_LAN_IPV6_ONLY").is_ok();
         let other = if role == "server" { "client" } else { "server" };
         let peer = std::fs::read_to_string(directory.join(format!("{other}.id"))).unwrap().parse().unwrap();

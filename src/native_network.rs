@@ -907,12 +907,12 @@ impl NativeNetwork {
         let builder = restricted_native_builder(
             builder.secret_key(SecretKey::from_bytes(self.node_key.as_bytes())),
             gate,
-            coordinator,
+            coordinator.clone(),
             tcp_punch.clone(),
         );
         let (endpoint, fusion) = if protocols != MemberProtocols::Raw {
             let (endpoint, fusion) = self
-                .bind_shared_member_fusion(builder, resources, tcp_punch)
+                .bind_shared_member_fusion(builder, resources, tcp_punch, coordinator)
                 .await?;
             (endpoint, Some(fusion))
         } else {

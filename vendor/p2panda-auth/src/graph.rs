@@ -2,7 +2,7 @@
 
 //! Graph functions for identifying related sets of concurrent operations.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use p2panda_core::traits::OperationId;
 use petgraph::algo::has_path_connecting;
@@ -10,6 +10,7 @@ use petgraph::graphmap::DiGraphMap;
 use petgraph::visit::{Dfs, Reversed};
 
 /// Recursively identify all operations concurrent with the given target operation.
+#[cfg(test)]
 fn concurrent_bubble<OP>(
     graph: &DiGraphMap<OP, ()>,
     target: OP,
@@ -37,18 +38,86 @@ pub fn concurrent_bubbles<OP>(graph: &DiGraphMap<OP, ()>) -> Vec<HashSet<OP>>
 where
     OP: OperationId + Ord,
 {
-    let mut processed: HashSet<OP> = HashSet::new();
+    // Incomparability components are ordered relative to one another. A cut
+    // separates components exactly when every processed tip precedes every
+    // unprocessed root. Such pairs must be direct edges: a tip has no later
+    // processed vertex, and a root has no earlier unprocessed vertex.
+    // Maintain that boundary during a topological walk instead of searching
+    // every vertex's full predecessor/successor sets.
+    let mut incoming: HashMap<_, _> = graph
+        .nodes()
+        .map(|id| {
+            (
+                id,
+                graph
+                    .neighbors_directed(id, petgraph::Direction::Incoming)
+                    .count(),
+            )
+        })
+        .collect();
+    let mut pending: VecDeque<_> = graph.nodes().filter(|id| incoming[id] == 0).collect();
+    let mut roots: HashSet<_> = pending.iter().copied().collect();
+    let mut tips = HashSet::new();
+    let mut boundary_edges = 0;
+    let mut component = HashSet::new();
     let mut bubbles = Vec::new();
 
-    graph.nodes().for_each(|target| {
-        if processed.insert(target) {
-            let bubble = concurrent_bubble(graph, target, &mut processed);
-            if bubble.len() > 1 {
-                bubbles.push(bubble)
+    while let Some(id) = pending.pop_front() {
+        roots.remove(&id);
+        for predecessor in graph.neighbors_directed(id, petgraph::Direction::Incoming) {
+            if tips.contains(&predecessor) {
+                boundary_edges -= 1;
             }
         }
-    });
+        for predecessor in graph.neighbors_directed(id, petgraph::Direction::Incoming) {
+            if tips.remove(&predecessor) {
+                boundary_edges -= graph
+                    .neighbors(predecessor)
+                    .filter(|next| roots.contains(next))
+                    .count();
+            }
+        }
+        tips.insert(id);
+        for next in graph.neighbors(id) {
+            let remaining = incoming.get_mut(&next).expect("graph vertex exists");
+            *remaining -= 1;
+            if *remaining == 0 {
+                roots.insert(next);
+                pending.push_back(next);
+                boundary_edges += graph
+                    .neighbors_directed(next, petgraph::Direction::Incoming)
+                    .filter(|previous| tips.contains(previous))
+                    .count();
+            }
+        }
+        component.insert(id);
+        if boundary_edges == tips.len() * roots.len() {
+            if component.len() > 1 {
+                bubbles.push(std::mem::take(&mut component));
+            } else {
+                component.clear();
+            }
+        }
+    }
+    bubbles
+}
 
+/// The pinned upstream algorithm, retained only as a regression oracle.
+#[cfg(test)]
+pub(crate) fn original_concurrent_bubbles<OP>(graph: &DiGraphMap<OP, ()>) -> Vec<HashSet<OP>>
+where
+    OP: OperationId + Ord,
+{
+    let mut processed = HashSet::new();
+    let mut bubbles = Vec::new();
+    for id in graph.nodes() {
+        if processed.insert(id) {
+            let bubble = concurrent_bubble(graph, id, &mut processed);
+            if bubble.len() > 1 {
+                bubbles.push(bubble);
+            }
+        }
+    }
     bubbles
 }
 
@@ -56,6 +125,7 @@ where
 ///
 /// Operations are considered concurrent if they are neither predecessors nor successors of the
 /// target operation.
+#[cfg(test)]
 fn concurrent_operations<OP>(graph: &DiGraphMap<OP, ()>, target: OP) -> HashSet<OP>
 where
     OP: OperationId + Ord,
@@ -148,6 +218,33 @@ mod tests {
 
         let bubbles = concurrent_bubbles(&graph);
         assert!(bubbles.is_empty());
+    }
+
+    #[test]
+    fn concurrency_cuts_match_full_reachability_for_small_dags() {
+        // Compare every five-vertex DAG against the original full-graph
+        // definition, including disconnected roots and consecutive bubbles.
+        let edges: Vec<_> = (0..5)
+            .flat_map(|a| (a + 1..5).map(move |b| (a, b)))
+            .collect();
+        for mask in 0..1usize << edges.len() {
+            let mut graph = DiGraphMap::new();
+            for id in 0..5 {
+                graph.add_node(id);
+            }
+            for (index, (from, to)) in edges.iter().enumerate() {
+                if mask & (1 << index) != 0 {
+                    graph.add_edge(*from, *to, ());
+                }
+            }
+            let expected = super::original_concurrent_bubbles(&graph);
+            let actual = concurrent_bubbles(&graph);
+            assert_eq!(actual.len(), expected.len(), "edges={mask}");
+            assert!(
+                expected.iter().all(|bubble| actual.contains(bubble)),
+                "edges={mask}"
+            );
+        }
     }
 
     #[test]

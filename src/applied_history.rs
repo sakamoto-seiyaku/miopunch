@@ -1,4 +1,4 @@
-//! Immutable signed-history chunks shared by browser snapshots. Appending a
+//! Immutable signed-history chunks shared by node snapshots. Appending a
 //! replica record retains the old chunks without cloning their original bodies.
 use std::{
     ops::{Deref, Index},
@@ -43,7 +43,7 @@ impl Drop for RecordsChunk {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct AppliedHistory(Arc<History>);
+pub(crate) struct AppliedHistory(Arc<History>);
 
 impl From<ManagementRecords> for AppliedHistory {
     fn from(records: ManagementRecords) -> Self {
@@ -62,11 +62,11 @@ impl From<ManagementRecords> for AppliedHistory {
 }
 
 impl AppliedHistory {
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.0.records.len
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
@@ -84,25 +84,25 @@ impl AppliedHistory {
         chunks.into_iter().rev().flatten().map(Arc::as_ref)
     }
 
-    pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = &Record> {
+    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &Record> {
         self.suffix(0)
     }
 
-    pub(super) fn to_vec(&self) -> ManagementRecords {
+    pub(crate) fn to_vec(&self) -> ManagementRecords {
         self.iter().cloned().collect()
     }
 
-    pub(super) fn starts_with(&self, records: &[Record]) -> bool {
+    pub(crate) fn starts_with(&self, records: &[Record]) -> bool {
         self.len() >= records.len() && self.iter().zip(records).all(|(left, right)| left == right)
     }
 
     /// Only new originals cross the Rust/JS persistence seam during replica receipt.
-    pub(super) fn delta_json(&self, start: usize) -> Result<String, serde_json::Error> {
+    pub(crate) fn delta_json(&self, start: usize) -> Result<String, serde_json::Error> {
         let encoded: Vec<_> = self.suffix(start).map(encode_record).collect();
         serde_json::to_string(&encoded)
     }
 
-    pub(super) fn verified(&self, anchor: NetworkAnchor) -> Result<&ManagementAuth, AuthError> {
+    pub(crate) fn verified(&self, anchor: NetworkAnchor) -> Result<&ManagementAuth, AuthError> {
         let verified = &self.0.verified;
         let view = match verified.get() {
             Some(view) => view,
@@ -120,14 +120,19 @@ impl AppliedHistory {
         Ok(&view.1)
     }
 
-    pub(super) fn push(&mut self, record: Record) {
-        let record = Arc::new(record);
+    pub(crate) fn push(&mut self, record: Record) {
+        self.extend(vec![record]);
+    }
+
+    pub(crate) fn extend(&mut self, records: ManagementRecords) {
+        if records.is_empty() { return; }
+        let records: Vec<_> = records.into_iter().map(Arc::new).collect();
         self.0 = Arc::new(History {
             records: Arc::new(RecordsChunk {
                 prefix: Some(self.0.records.clone()),
-                first: self.0.records.first.clone().or_else(|| Some(record.clone())),
-                records: vec![record],
-                len: self.len() + 1,
+                first: self.0.records.first.clone().or_else(|| records.first().cloned()),
+                len: self.len() + records.len(),
+                records,
             }),
             flattened: OnceLock::new(),
             verified: OnceLock::new(),
@@ -135,7 +140,7 @@ impl AppliedHistory {
     }
 
     /// The merge applied each appended record before publishing this immutable view.
-    pub(super) fn remember_verified(&self, anchor: NetworkAnchor, auth: ManagementAuth) {
+    pub(crate) fn remember_verified(&self, anchor: NetworkAnchor, auth: ManagementAuth) {
         self.0.verified.get_or_init(|| (anchor, Arc::new(auth)));
     }
 }

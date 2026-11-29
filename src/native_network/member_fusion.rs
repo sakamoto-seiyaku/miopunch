@@ -27,7 +27,7 @@ use crate::{
 };
 
 /// Ordinary admitted business over the explicitly selected native fusion endpoint.
-pub const FUSED_MEMBER_ALPN: &[u8] = b"miopunch/session/member-fusion/5";
+pub use crate::member_service::FUSED_MEMBER_ALPN;
 
 impl NativeNetwork {
     /// Bind the node's ordinary member endpoint using the persisted identity,
@@ -98,6 +98,7 @@ impl NativeNetwork {
                     gate: self.gate.with_message_bootstrap(),
                     resources,
                     allow_custom: false,
+                    coordinator: None,
                     udp: self.udp.fusion_permission(),
                     udp_config,
                     tcp,
@@ -114,6 +115,7 @@ impl NativeNetwork {
         builder: RestrictedBuilder,
         resources: &ResourceConfig,
         tcp: Option<crate::tcp_punch::TcpPunch>,
+        coordinator: crate::connection_coordinator::CoordinatorHook,
     ) -> Result<(RestrictedEndpoint, MemberFusionEndpoint), NodeError> {
         self.gate
             .register_protocol(FUSED_MEMBER_ALPN, ProtocolScope::Member);
@@ -124,6 +126,7 @@ impl NativeNetwork {
                     gate: self.gate.with_message_bootstrap(),
                     resources: resources.clone(),
                     allow_custom: true,
+                    coordinator: Some(coordinator),
                     udp: self.udp.fusion_permission(),
                     udp_config: self.udp.fusion_config(resources)?,
                     tcp,
@@ -232,6 +235,7 @@ struct Authorization {
     udp: Arc<AtomicBool>,
     udp_config: MemberUdpConfig,
     tcp: Option<crate::tcp_punch::TcpPunch>,
+    coordinator: Option<crate::connection_coordinator::CoordinatorHook>,
 }
 
 impl Authorization {
@@ -308,6 +312,26 @@ impl MemberFusionAdmission for Authorization {
                 Ok(())
             })
         }))
+    }
+
+    async fn prepare_member_data(
+        &self,
+        connection: &ControlConnection,
+        allowed: &[u64],
+    ) -> io::Result<Option<iroh::endpoint::AdmissionOutcome>> {
+        let Some(coordinator) = self.coordinator.clone() else { return Ok(None) };
+        if !crate::member_service::browser_bootstrap(connection, false).await? {
+            return Ok(None);
+        }
+        let adapter = crate::connection_coordinator::NativeControlAdapter(coordinator);
+        let prepared = Box::pin(crate::connection_coordinator::prepare_control_session(
+            None, &connection.control_handle(), &adapter,
+        )).await?;
+        prepared.into_outcome(connection, || allowed.to_vec(), |prepared| {
+            ControlConfirmation::with_control(move |control| Box::pin(async move {
+                prepared.confirm(&control.control_handle(), &adapter).await
+            }))
+        }).await.map(Some)
     }
 
     fn is_current(&self, connection: &ControlConnection) -> bool {

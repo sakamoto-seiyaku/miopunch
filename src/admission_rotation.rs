@@ -1647,8 +1647,8 @@ mod paged_rotation_tests {
                 .await
                 .unwrap();
             assert_eq!(
-                stage.checkpoint().await.unwrap().records,
-                prefix.records,
+                stage.checkpoint().await.unwrap().records.to_vec(),
+                prefix.records.to_vec(),
                 "an older completed exchange cannot delete the current durable prefix"
             );
         }
@@ -1719,7 +1719,7 @@ mod paged_rotation_tests {
             .await
             .unwrap();
         assert_eq!(restored.binding, prefix.binding);
-        assert_eq!(restored.records, prefix.records);
+        assert_eq!(restored.records.to_vec(), prefix.records.to_vec());
         assert!(!restored.complete);
         deliver(&mut admin, &mut member).await;
         assert_eq!(

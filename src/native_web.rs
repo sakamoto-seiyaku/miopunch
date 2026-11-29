@@ -2,7 +2,7 @@
 use crate::{
     data_stream::DataStream,
     native_client::{ClientError, NativeClient, NativeClientRuntime, allocate_service_handle},
-    native_member_services::{MemberService, PeerStreamEnd, ServiceTransport},
+    native_member_services::{MemberService, PeerDials, PeerStreamEnd, ServiceTransport},
     service_policy::{Service, ServiceAccess},
     web::{self, RequestHead, ResponseHead, WebRequest, WebResponse},
 };
@@ -55,7 +55,7 @@ pub(crate) struct NativeWeb {
     state: Mutex<State>,
     gate: crate::admission_gate::AdmissionGate,
     tasks: tokio::sync::Mutex<JoinSet<()>>,
-    connecting: tokio::sync::Mutex<()>,
+    connecting: PeerDials,
     joined: tokio::sync::Notify,
 }
 pub(crate) struct WebOwner(pub Arc<NativeWeb>);
@@ -577,13 +577,7 @@ impl NativeWeb {
             biased;
             _ = owner.cancel.cancelled() => Err("Web request cancelled".into()),
             result = async {
-                // ResourceEndpoint permits one contact attempt at a time.
-                // Queue bounded Web owners, without retrying failed contact
-                // or holding this lock during application I/O.
-                let connection = {
-                    let _contact = runtime.connecting.lock().await;
-                    resources.connect_service(address, MemberService::Web).await?
-                };
+                let connection = runtime.connecting.connect(&resources, address, MemberService::Web).await?;
                 runtime.attach(&owner, connection.clone())?;
                 runtime.phase(&owner, "exchanging_response");
                 let response = web::request_on_stream(connection.stream(true).await?, request, connection.is_member()).await?;

@@ -28,7 +28,7 @@ pub(crate) async fn initialize(pool: &SqlitePool) -> Result<(), StoreError> {
 }
 
 impl ManagementStore {
-    fn admission_history_stage(&self) -> HistoryStage {
+    pub(crate) fn admission_history_stage(&self) -> HistoryStage {
         HistoryStage {
             pool: self.pool.clone(),
             name: "admission_history",

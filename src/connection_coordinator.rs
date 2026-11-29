@@ -148,6 +148,7 @@ impl SessionPurpose {
     pub fn from_alpn(alpn: &[u8]) -> Option<Self> {
         match alpn {
             MEMBER_ALPN
+            | crate::member_service::FUSED_MEMBER_ALPN
             | crate::file_transfer::FILE_ALPN
             | crate::clipboard::CLIPBOARD_ALPN
             | crate::forwarding::TCP_ALPN

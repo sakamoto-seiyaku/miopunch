@@ -85,6 +85,8 @@ pub struct ManagementStore {
         Arc<tokio::sync::Mutex<Option<crate::admission_history_wire::HistoryCheckpoint>>>,
     pub(crate) staged_rotation:
         Arc<tokio::sync::Mutex<Option<crate::admission_history_wire::HistoryCheckpoint>>>,
+    #[cfg(test)]
+    pub(crate) original_read_queries: std::sync::atomic::AtomicUsize,
     #[cfg(feature = "replica-test-hooks")]
     checkpoint_observer: Option<fn(RecordCheckpoint)>,
 }
@@ -369,6 +371,8 @@ impl ManagementStore {
             changes: Default::default(),
             staged_admission: Arc::default(),
             staged_rotation: Arc::default(),
+            #[cfg(test)]
+            original_read_queries: Default::default(),
             #[cfg(feature = "replica-test-hooks")]
             checkpoint_observer: None,
         };
@@ -1248,6 +1252,9 @@ impl ManagementStore {
 
     /// Only committed, authorized records are supplied as control history.
     pub async fn get_record(&self, id: Hash) -> Result<Option<ManagementRecord>, StoreError> {
+        #[cfg(test)]
+        self.original_read_queries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let row = sqlx::query(
             "SELECT header, body FROM management_records
              WHERE id = ? AND applied_order IS NOT NULL",
@@ -1280,6 +1287,9 @@ impl ManagementStore {
 
     /// Complete locally applied history, in the order accepted by this store.
     pub async fn applied_records(&self) -> Result<Vec<ManagementRecord>, StoreError> {
+        #[cfg(test)]
+        self.original_read_queries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let rows = sqlx::query(
             "SELECT id, header, body FROM management_records
              WHERE applied_order IS NOT NULL ORDER BY applied_order",
@@ -1294,6 +1304,22 @@ impl ManagementStore {
                         .map_err(|_| StoreError::Corrupt("applied record id"))?,
                 );
                 self.applied_record(id, row.try_get("header")?, row.try_get("body")?)
+            })
+            .collect()
+    }
+
+    /// Receipt membership needs only committed IDs, never the original bodies.
+    pub(crate) async fn applied_ids(&self) -> Result<std::collections::BTreeSet<Hash>, StoreError> {
+        let ids: Vec<Vec<u8>> =
+            sqlx::query_scalar("SELECT id FROM management_records WHERE applied_order IS NOT NULL")
+                .fetch_all(&self.pool)
+                .await?;
+        ids.into_iter()
+            .map(|id| {
+                Ok(Hash::from_bytes(
+                    id.try_into()
+                        .map_err(|_| StoreError::Corrupt("applied record id"))?,
+                ))
             })
             .collect()
     }
@@ -1351,9 +1377,23 @@ mod tests {
         let mut store = ManagementStore::open(&path, anchor).await.unwrap();
         let id = store.ingest(&original).await.unwrap();
         assert!(store.get_record(id).await.unwrap().is_none());
+        assert!(store.applied_ids().await.unwrap().is_empty());
         assert!(store.applied_records().await.unwrap().is_empty());
         assert!(store.authorization().header_by_hash(id).is_none());
         assert_eq!(store.apply_ready().await.unwrap(), 1);
+        let reads = store
+            .original_read_queries
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            store.applied_ids().await.unwrap(),
+            std::collections::BTreeSet::from([id])
+        );
+        assert_eq!(
+            store
+                .original_read_queries
+                .load(std::sync::atomic::Ordering::Relaxed),
+            reads
+        );
 
         let projected = store.get_record(id).await.unwrap().unwrap();
         assert_eq!(projected, original);
@@ -1397,6 +1437,10 @@ mod tests {
         assert_eq!(store.apply_ready().await.unwrap(), 0);
         assert!(store.authorization().header_by_hash(rejected).is_none());
         assert!(store.get_record(rejected).await.unwrap().is_none());
+        assert_eq!(
+            store.applied_ids().await.unwrap(),
+            std::collections::BTreeSet::from([id])
+        );
         store.close().await;
 
         let recovered = ManagementStore::open(&path, anchor).await.unwrap();
@@ -1460,6 +1504,10 @@ mod tests {
                 };
                 let next = record(&node, action);
                 let before = node.status().applied_count;
+                let services = crate::native_services::NativeServices::load(&node)
+                    .await
+                    .unwrap();
+                let preceding_access = services.access_shared(&node).unwrap();
                 if !batch {
                     node.store.ingest(&next).await.unwrap();
                 }
@@ -1520,6 +1568,9 @@ mod tests {
                 assert_eq!(node.status().applied_count, before + 1);
                 assert_eq!(node.gate.member_contact_allowed(peer), !remove);
                 assert_eq!(node.store.known_removed(member.verifying_key()), remove);
+                let current_access = services.access_shared(&node).unwrap();
+                assert!(!Arc::ptr_eq(&preceding_access, &current_access));
+                assert_eq!(current_access.member(member.verifying_key()), !remove);
                 assert_eq!(node.store.apply_ready().await.unwrap(), 0);
                 let following = record(
                     &node,
