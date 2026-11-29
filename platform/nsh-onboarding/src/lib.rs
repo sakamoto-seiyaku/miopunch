@@ -3,6 +3,8 @@ mod file_picker;
 mod node;
 #[cfg(windows)]
 mod shares;
+#[cfg(windows)]
+pub mod windows_share;
 
 use miopunch_native_probe::device_operation::DeviceAction;
 use node::{Action, Snapshot, Stage, Worker, worker};
@@ -427,6 +429,12 @@ pub fn App() -> impl IntoElement {
         recovery_exported: signal(false),
     };
     #[cfg(windows)]
+    if !std::env::args_os().any(|arg| arg == "--data-dir") {
+        if let Err(error) = windows_share::start_receiver(ui.worker.sender.clone()) {
+            ui.message.set(error);
+        }
+    }
+    #[cfg(windows)]
     keep_window_background(ui);
     element::set_interval(Duration::from_millis(300), move || {
         let next = ui
@@ -436,6 +444,11 @@ pub fn App() -> impl IntoElement {
             .expect("onboarding view state")
             .clone();
         if next != ui.state.get() {
+            #[cfg(windows)]
+            if next.external_share != ui.state.with(|state| state.external_share) {
+                ui.tab.set(Tab::Share);
+                element::desktop::main_window().focus();
+            }
             ui.state.set(next);
         }
         #[cfg(target_os = "android")]

@@ -1,0 +1,195 @@
+//! Windows activation stays in its COM apartment until the node owns its sources.
+use std::{
+    path::PathBuf,
+    sync::mpsc,
+    thread::JoinHandle,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use windows::{
+    ApplicationModel::{
+        Activation::{ActivationKind, ShareTargetActivatedEventArgs},
+        AppInstance,
+        DataTransfer::{ShareTarget::ShareOperation, StandardDataFormats},
+        Package,
+    },
+    Storage::{
+        CreationCollisionOption, IStorageItem, StorageFile, StorageFolder, StorageItemTypes,
+    },
+    Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+    core::{HSTRING, Interface},
+};
+
+#[path = "windows_share_ipc.rs"]
+mod ipc;
+
+pub struct IncomingSelection {
+    pub paths: Vec<PathBuf>,
+}
+
+/// A local pathless-source cache, held until the node has opened every source.
+/// The file-transfer sources retain their read handles with FILE_SHARE_DELETE.
+struct TemporarySource {
+    path: PathBuf,
+}
+
+impl TemporarySource {
+    fn base() -> Result<PathBuf, String> {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("MioCube").join("ShareSources"))
+            .ok_or_else(|| "无法取得本机临时来源目录".into())
+    }
+
+    fn new() -> Result<Self, String> {
+        let base = Self::base()?;
+        std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+        let token = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_nanos()
+        );
+        let path = base.join(&token);
+        std::fs::create_dir(&path).map_err(|e| e.to_string())?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TemporarySource {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+pub fn start_receiver(
+    sender: tokio::sync::mpsc::UnboundedSender<crate::node::Action>,
+) -> Result<(), String> {
+    let mut server = ipc::Server::create()?;
+    std::thread::Builder::new()
+        .name("miocube-share-handoff".into())
+        .spawn(move || {
+            server.serve(|request| {
+                let incoming = IncomingSelection {
+                    paths: request.paths,
+                };
+                let (done, result) = mpsc::channel();
+                sender
+                    .send(crate::node::Action::ExternalShare(incoming, done))
+                    .map_err(|_| "MioCube 节点已退出".to_owned())?;
+                result
+                    .recv_timeout(Duration::from_secs(55))
+                    .map_err(|e| format!("节点未接管分享：{e}"))?
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn start_activation() -> JoinHandle<Result<(), String>> {
+    std::thread::Builder::new()
+        .name("miocube-share-activation".into())
+        .spawn(|| {
+            // SAFETY: this dedicated thread creates and uses all its WinRT objects
+            // in one MTA, and balances initialization before thread exit.
+            unsafe {
+                RoInitialize(RO_INIT_MULTITHREADED).map_err(|e| e.to_string())?;
+            }
+            let result = activate();
+            unsafe {
+                RoUninitialize();
+            }
+            result
+        })
+        .expect("share activation thread")
+}
+
+fn activate() -> Result<(), String> {
+    // Ordinary portable launches have no identity and no OS share contract.
+    if Package::Current().is_err() {
+        return Ok(());
+    }
+    let args = match AppInstance::GetActivatedEventArgs() {
+        Ok(args) => args,
+        Err(error) if error.code().0 as u32 == 0x80004003 => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    if args.Kind().map_err(|e| e.to_string())? != ActivationKind::ShareTarget {
+        return Ok(());
+    }
+    let activation: ShareTargetActivatedEventArgs = args.cast().map_err(|e| e.to_string())?;
+    let operation = activation.ShareOperation().map_err(|e| e.to_string())?;
+    let result = handoff(&operation);
+    match result {
+        Ok(()) => operation.ReportCompleted().map_err(|e| e.to_string()),
+        Err(error) => {
+            let _ = operation.ReportError(&HSTRING::from(&error));
+            Err(error)
+        }
+    }
+}
+
+fn handoff(operation: &ShareOperation) -> Result<(), String> {
+    operation.ReportStarted().map_err(|e| e.to_string())?;
+    let data = operation.Data().map_err(|e| e.to_string())?;
+    if !data
+        .Contains(&StandardDataFormats::StorageItems().map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?
+    {
+        return Err("此次分享没有文件或文件夹".into());
+    }
+    let items = data
+        .GetStorageItemsAsync()
+        .and_then(|op| op.join())
+        .map_err(|e| e.to_string())?;
+    let mut paths = Vec::new();
+    let mut temporary = None;
+    for index in 0..items.Size().map_err(|e| e.to_string())? {
+        let item = items.GetAt(index).map_err(|e| e.to_string())?;
+        let path = item.Path().map_err(|e| e.to_string())?;
+        if !path.is_empty() {
+            paths.push(PathBuf::from(path.to_os_string()));
+        } else {
+            if temporary.is_none() {
+                temporary = Some(TemporarySource::new()?);
+            }
+            let source = temporary.as_ref().expect("temporary source installed");
+            let folder = source.path.join(index.to_string());
+            std::fs::create_dir(&folder).map_err(|e| e.to_string())?;
+            let destination =
+                StorageFolder::GetFolderFromPathAsync(&HSTRING::from(folder.as_os_str()))
+                    .and_then(|op| op.join())
+                    .map_err(|e| e.to_string())?;
+            paths.push(copy_item(&item, &destination).map_err(|e| e.to_string())?);
+        }
+    }
+    operation.ReportDataRetrieved().map_err(|e| e.to_string())?;
+    let request = ipc::Request { paths };
+    // run_app is already opening or foregrounding the single node. Its ack
+    // means the owned selection holds all file handles, so temporary names can
+    // be removed even while a later Files task continues reading those handles.
+    let result = ipc::submit(&request, None);
+    drop(temporary);
+    result
+}
+
+fn copy_item(item: &IStorageItem, destination: &StorageFolder) -> windows::core::Result<PathBuf> {
+    if item.IsOfType(StorageItemTypes::Folder)? {
+        let source: StorageFolder = item.cast()?;
+        let target = destination
+            .CreateFolderAsync(&item.Name()?, CreationCollisionOption::FailIfExists)?
+            .join()?;
+        let children = source.GetItemsAsyncOverloadDefaultStartAndCount()?.join()?;
+        for index in 0..children.Size()? {
+            copy_item(&children.GetAt(index)?, &target)?;
+        }
+        Ok(PathBuf::from(target.Path()?.to_os_string()))
+    } else {
+        let source: StorageFile = item.cast()?;
+        let target = source
+            .CopyOverloadDefaultNameAndOptions(destination)?
+            .join()?;
+        Ok(PathBuf::from(target.Path()?.to_os_string()))
+    }
+}

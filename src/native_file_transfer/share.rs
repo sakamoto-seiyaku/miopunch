@@ -24,6 +24,13 @@ impl OwnedFileSelection {
         Ok(Self(roots))
     }
 
+    /// A system share can acknowledge handoff once all source handles are open.
+    pub fn source_error(&self) -> Option<&str> {
+        self.0
+            .iter()
+            .find_map(|root| root.source.as_ref().err().map(String::as_str))
+    }
+
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.0.iter().map(|root| root.name.as_str())
     }

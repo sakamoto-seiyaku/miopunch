@@ -1,0 +1,43 @@
+# MioCube Windows sharing registration
+
+Build the Windows NSH host and `miocube_share_shell.dll` for x64. Embed
+`app.manifest` as the host's PE application manifest so direct launches have the
+same identity as system activation. Put both binaries in one deployment folder.
+
+For local development on Windows 10 build 19041 or later, with Developer Mode
+already enabled, run as the interactive user:
+
+```powershell
+& .\install.ps1 -InstallDirectory 'C:\path\to\MioCube'
+```
+
+The script copies this manifest and its existing-icon derivatives beside the
+binaries and registers that external location for the current user. Keep the
+folder in place while registered. This is unsigned development registration;
+ordinary distribution requires a signed identity package from the same manifest.
+The script does not alter Developer Mode or certificate trust.
+
+The installed identity exposes the system **Share → MioCube** target for files
+and an Explorer **发送到 MioCube** command for files and directories. Both enter
+the same MioCube device selector. Use Explorer's registered command when its
+system share source does not offer folders. Test a PDF with MioCube closed, then
+with its node already running, and verify the received file on the chosen device.
+Also test multi-selection and a directory containing an empty subdirectory.
+
+`install.ps1` prints the `AppUserModelId`. It can be used to open the installed app:
+
+```powershell
+explorer.exe "shell:AppsFolder\<AppUserModelId>"
+```
+
+To remove this user's sharing and Explorer registration:
+
+```powershell
+& .\uninstall.ps1
+```
+
+This retains the deployment files and MioCube node data.
+
+Manifest sources: [external-location identity](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/grant-identity-to-nonpackaged-apps),
+[share target](https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-uap-sharetarget),
+and [Explorer command](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/integrate-packaged-app-with-file-explorer).

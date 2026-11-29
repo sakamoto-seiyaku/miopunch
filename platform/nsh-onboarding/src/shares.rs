@@ -9,7 +9,7 @@ use miopunch_native_probe::{
 };
 use nsh_core::{element, file_dialog::OpenDialog, prelude::*};
 
-use crate::{Ui, control, file_picker, short_id};
+use crate::{Ui, control, file_picker, short_id, windows_share::IncomingSelection};
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct SelectionRef {
@@ -51,15 +51,7 @@ impl Controller {
         match action {
             Action::Select(paths) => {
                 self.selection = None;
-                let files = OwnedFileSelection::open(paths).await?;
-                self.next_selection += 1;
-                self.selection = Some((
-                    SelectionRef {
-                        id: self.next_selection,
-                        names: files.names().map(str::to_owned).collect(),
-                    },
-                    files,
-                ));
+                self.set_selection(OwnedFileSelection::open(paths).await?);
             }
             Action::Clear(id) => {
                 if self
@@ -90,6 +82,33 @@ impl Controller {
             }
         }
         Ok(())
+    }
+
+    pub(crate) async fn select_external(
+        &mut self,
+        selection: IncomingSelection,
+    ) -> Result<(), ClientError> {
+        let files = OwnedFileSelection::open(selection.paths).await?;
+        if let Some(error) = files.source_error() {
+            return Err(error.to_owned().into());
+        }
+        self.set_selection(files);
+        Ok(())
+    }
+
+    fn set_selection(&mut self, files: OwnedFileSelection) {
+        self.next_selection += 1;
+        self.selection = Some((
+            SelectionRef {
+                id: self.next_selection,
+                names: files.names().map(str::to_owned).collect(),
+            },
+            files,
+        ));
+    }
+
+    pub(crate) fn clear_selection(&mut self) {
+        self.selection = None;
     }
 
     async fn submit_share(

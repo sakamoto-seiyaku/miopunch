@@ -30,8 +30,26 @@ fn main() -> std::process::ExitCode {
         options.schemes.clear();
     }
     let root = miocube_onboarding::root().app_id(options.app_id.clone());
+    // Capture the system ShareOperation before NSH can forward this launch and
+    // exit. Its apartment stays alive until the existing node accepts the data.
+    let activation = options
+        .data_dir
+        .is_none()
+        .then(miocube_onboarding::windows_share::start_activation);
     nsh_platform_windows::set_ui_sets(vec![nsh_base::registry()]);
-    nsh_platform_windows::run_app(nsh_platform_windows::AppSource::Rust(root), options)
+    let result =
+        nsh_platform_windows::run_app(nsh_platform_windows::AppSource::Rust(root), options);
+    if let Some(activation) = activation {
+        match activation.join() {
+            Ok(Ok(())) => (),
+            Ok(Err(error)) => {
+                nsh_platform_windows::debug_output(&error);
+                return std::process::ExitCode::FAILURE;
+            }
+            Err(_) => return std::process::ExitCode::FAILURE,
+        }
+    }
+    result
 }
 
 #[cfg(not(windows))]

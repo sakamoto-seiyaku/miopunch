@@ -26,6 +26,13 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 
 [target.'cfg(windows)'.dependencies]
 nsh-platform-windows = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
+windows = { version = "=0.62.2", features = [
+    "ApplicationModel", "ApplicationModel_Activation", "ApplicationModel_DataTransfer",
+    "ApplicationModel_DataTransfer_ShareTarget", "Foundation", "Storage", "Storage_Search", "Storage_Streams",
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_IO", "Win32_System_Pipes",
+    "Win32_System_Threading", "Win32_System_WinRT",
+] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 nsh-platform-android = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }

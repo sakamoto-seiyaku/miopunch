@@ -37,6 +37,8 @@ pub struct Snapshot {
     pub message: String,
     #[cfg(windows)]
     pub files: crate::shares::Snapshot,
+    #[cfg(windows)]
+    pub external_share: u64,
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -68,6 +70,11 @@ pub enum Action {
     Retry,
     #[cfg(windows)]
     Files(crate::shares::Action),
+    #[cfg(windows)]
+    ExternalShare(
+        crate::windows_share::IncomingSelection,
+        std::sync::mpsc::Sender<Result<(), String>>,
+    ),
     #[cfg(windows)]
     Quit(oneshot::Sender<Result<(), String>>),
 }
@@ -186,6 +193,28 @@ impl Controller {
             Action::Files(action) => {
                 let client = self.client.clone().ok_or("节点尚未打开")?;
                 self.shares.perform(&client, action).await?;
+            }
+            #[cfg(windows)]
+            Action::ExternalShare(selection, done) => {
+                let ready = self.state.lock().expect("onboarding view state").stage == Stage::Ready;
+                let result = if ready {
+                    self.shares.select_external(selection).await
+                } else {
+                    Err("请先在 MioCube 完成入网，再分享文件。".into())
+                };
+                if done
+                    .send(result.as_ref().map(|_| ()).map_err(ToString::to_string))
+                    .is_err()
+                {
+                    if result.is_ok() {
+                        self.shares.clear_selection();
+                    }
+                    return Err("系统分享已结束，请重新选择文件。".into());
+                }
+                if result.is_ok() {
+                    self.change(|state| state.external_share += 1);
+                }
+                result?;
             }
             Action::Create => {
                 self.require_new()?;
@@ -313,6 +342,7 @@ impl Controller {
                 .close()
                 .await?;
         }
+        self.shares.clear_selection();
         Ok(())
     }
 
