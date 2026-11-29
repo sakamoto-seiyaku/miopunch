@@ -164,7 +164,7 @@ impl Server {
     }
 }
 
-pub fn submit(request: &Request, executable: Option<&Path>) -> Result<(), String> {
+pub fn submit(request: &Request, executable: &Path) -> Result<(), String> {
     if request.paths.is_empty() {
         return Err("没有可分享的文件".into());
     }
@@ -175,13 +175,7 @@ pub fn submit(request: &Request, executable: Option<&Path>) -> Result<(), String
         .collect();
     let payload = json!({"paths":paths});
     let name = pipe_name()?;
-    // A normal second launch brings the existing NSH window to the front.
-    // Source paths and selection data never enter the command line.
-    if let Some(executable) = executable {
-        std::process::Command::new(executable)
-            .spawn()
-            .map_err(|e| format!("无法打开 MioCube：{e}"))?;
-    }
+    let mut started = false;
     let deadline = Instant::now() + HANDOFF_WAIT;
     let mut file = loop {
         // SAFETY: valid nul-terminated pipe name; File owns the returned handle.
@@ -201,6 +195,12 @@ pub fn submit(request: &Request, executable: Option<&Path>) -> Result<(), String
                 let code = error.code().0 as u32;
                 if !matches!(code, 0x80070002 | 0x800700E7) || Instant::now() >= deadline {
                     return Err(format!("无法交给 MioCube：{error}"));
+                }
+                if code == 0x80070002 && !started {
+                    std::process::Command::new(executable)
+                        .spawn()
+                        .map_err(|e| format!("无法打开 MioCube：{e}"))?;
+                    started = true;
                 }
                 std::thread::sleep(Duration::from_millis(30));
             }

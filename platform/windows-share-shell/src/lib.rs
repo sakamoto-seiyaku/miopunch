@@ -98,7 +98,7 @@ impl IExplorerCommand_Impl for Command_Impl {
             }
         }
         let request = ipc::Request { paths };
-        ipc::submit(&request, Some(&host_executable()?)).map_err(|error| Error::new(E_FAIL, error))
+        ipc::submit(&request, &host_executable()?).map_err(|error| Error::new(E_FAIL, error))
     }
 }
 

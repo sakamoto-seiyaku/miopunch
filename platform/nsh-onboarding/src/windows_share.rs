@@ -2,7 +2,6 @@
 use std::{
     path::PathBuf,
     sync::mpsc,
-    thread::JoinHandle,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use windows::{
@@ -87,42 +86,35 @@ pub fn start_receiver(
     Ok(())
 }
 
-pub fn start_activation() -> JoinHandle<Result<(), String>> {
-    std::thread::Builder::new()
-        .name("miocube-share-activation".into())
-        .spawn(|| {
-            // SAFETY: this dedicated thread creates and uses all its WinRT objects
-            // in one MTA, and balances initialization before thread exit.
-            unsafe {
-                RoInitialize(RO_INIT_MULTITHREADED).map_err(|e| e.to_string())?;
-            }
-            let result = activate();
-            unsafe {
-                RoUninitialize();
-            }
-            result
-        })
-        .expect("share activation thread")
+/// Returns true when this launch completed the Windows share contract.
+pub fn handle_activation() -> Result<bool, String> {
+    // SAFETY: the main thread uses WinRT before NSH creates its own UI thread.
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED).map_err(|e| e.to_string())? };
+    let result = activate();
+    unsafe { RoUninitialize() };
+    result
 }
 
-fn activate() -> Result<(), String> {
-    // Ordinary portable launches have no identity and no OS share contract.
+fn activate() -> Result<bool, String> {
     if Package::Current().is_err() {
-        return Ok(());
+        return Ok(false);
     }
     let args = match AppInstance::GetActivatedEventArgs() {
         Ok(args) => args,
-        Err(error) if error.code().0 as u32 == 0x80004003 => return Ok(()),
+        Err(error) if error.code().0 as u32 == 0x80004003 => return Ok(false),
         Err(error) => return Err(error.to_string()),
     };
     if args.Kind().map_err(|e| e.to_string())? != ActivationKind::ShareTarget {
-        return Ok(());
+        return Ok(false);
     }
     let activation: ShareTargetActivatedEventArgs = args.cast().map_err(|e| e.to_string())?;
     let operation = activation.ShareOperation().map_err(|e| e.to_string())?;
     let result = handoff(&operation);
     match result {
-        Ok(()) => operation.ReportCompleted().map_err(|e| e.to_string()),
+        Ok(()) => operation
+            .ReportCompleted()
+            .map(|_| true)
+            .map_err(|e| e.to_string()),
         Err(error) => {
             let _ = operation.ReportError(&HSTRING::from(&error));
             Err(error)
@@ -166,10 +158,8 @@ fn handoff(operation: &ShareOperation) -> Result<(), String> {
     }
     operation.ReportDataRetrieved().map_err(|e| e.to_string())?;
     let request = ipc::Request { paths };
-    // run_app is already opening or foregrounding the single node. Its ack
-    // means the owned selection holds all file handles, so temporary names can
-    // be removed even while a later Files task continues reading those handles.
-    let result = ipc::submit(&request, None);
+    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+    let result = ipc::submit(&request, &executable);
     drop(temporary);
     result
 }
