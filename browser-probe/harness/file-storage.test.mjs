@@ -3,7 +3,7 @@ import {chmod, mkdtemp, open, readFile, rename, rm, stat, unlink, writeFile} fro
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
-import {sink_abort, sink_save} from '../src/file_storage.js';
+import {sink_abort, sink_acknowledge, sink_save} from '../src/file_storage.js';
 
 function deferred() {
     let resolve;
@@ -26,9 +26,10 @@ async function storage(afterMove = async () => {}, destinationMode = 0o600) {
         handle = null;
     };
     const sink = {
-        temporary, savedName, saved: false, cancelled: false, saving: null,
+        temporary, namespace: "fixture", saved: false, cancelled: false, saving: null,
         writer: {close, abort: close},
         dir: {
+            path: name => join(directory, name),
             async getFileHandle(name, options = {}) {
                 const path = join(directory, name);
                 try { await stat(path); }
@@ -64,14 +65,16 @@ async function storage(afterMove = async () => {}, destinationMode = 0o600) {
             async getFile() {
                 return new File([await readFile(join(directory, temporary))], temporary);
             },
-            async move(name) {
-                await rename(join(directory, temporary), join(directory, name));
+            async move(destination, name) {
+                await rename(join(directory, temporary), destination.path(name));
                 await afterMove();
             },
         },
     };
+    sink.partialDir = sink.dir;
     return {
         sink,
+        savedName,
         writerHandle,
         closeWriter: close,
         path: name => join(directory, name),
@@ -95,7 +98,7 @@ test('cancellation reports failure when a published file cannot be removed', asy
     });
     let saving, aborting;
     try {
-        saving = sink_save(owned.sink);
+        saving = sink_save(owned.sink, owned.savedName);
         await moved.promise;
         aborting = sink_abort(owned.sink);
         assert.equal(owned.sink.cancelled, true);
@@ -103,7 +106,7 @@ test('cancellation reports failure when a published file cannot be removed', asy
         release.resolve();
         await assert.rejects(aborting, 'cleanup failure must reach the FileSink owner');
         assert.equal(owned.sink.saved, false);
-        assert.equal((await stat(owned.path(owned.sink.savedName))).isFile(), true);
+        assert.equal((await stat(owned.path(owned.savedName))).isFile(), true);
     } finally {
         release.resolve();
         await Promise.allSettled([saving, aborting]);
@@ -115,13 +118,13 @@ test('cancellation reports failure when a published file cannot be removed', asy
 test('discard retracts a completed JS save still owned by its caller', async () => {
     const owned = await storage();
     try {
-        await sink_save(owned.sink);
-        assert.equal((await stat(owned.path(owned.sink.savedName))).isFile(), true);
+        await sink_save(owned.sink, owned.savedName);
+        assert.equal((await stat(owned.path(owned.savedName))).isFile(), true);
         // Rust clears its sink only after observing the JS save result. A
         // cancellation can win before that observation, while discard still
         // owns this object and no successful receipt has been published.
         await sink_abort(owned.sink);
-        await assert.rejects(stat(owned.path(owned.sink.savedName)), {code: 'ENOENT'},
+        await assert.rejects(stat(owned.path(owned.savedName)), {code: 'ENOENT'},
             'a retained sink must retract its unacknowledged output');
     } finally {
         await owned.cleanup();
@@ -148,9 +151,9 @@ test('fallback writer creation failure still cleans its provisional destination'
     const owned = await storage(undefined, 0o400);
     delete owned.sink.file.move;
     try {
-        await assert.rejects(sink_save(owned.sink), {code: 'EACCES'});
+        await assert.rejects(sink_save(owned.sink, owned.savedName), {code: 'EACCES'});
         await assert.rejects(sink_abort(owned.sink), {code: 'EACCES'});
-        await assert.rejects(stat(owned.path(owned.sink.savedName)), {code: 'ENOENT'},
+        await assert.rejects(stat(owned.path(owned.savedName)), {code: 'ENOENT'},
             'fallback cleanup must own the destination before opening its writer');
         await assert.rejects(stat(owned.path(owned.sink.temporary)), {code: 'ENOENT'});
     } finally {
@@ -162,11 +165,11 @@ test('fallback saves the actual contents and its retained owner can discard them
     const owned = await storage();
     delete owned.sink.file.move;
     try {
-        await sink_save(owned.sink);
-        assert.equal(await readFile(owned.path(owned.sink.savedName), 'utf8'), 'received contents');
+        await sink_save(owned.sink, owned.savedName);
+        assert.equal(await readFile(owned.path(owned.savedName), 'utf8'), 'received contents');
         await assert.rejects(stat(owned.path(owned.sink.temporary)), {code: 'ENOENT'});
         await sink_abort(owned.sink);
-        await assert.rejects(stat(owned.path(owned.sink.savedName)), {code: 'ENOENT'});
+        await assert.rejects(stat(owned.path(owned.savedName)), {code: 'ENOENT'});
     } finally {
         await owned.cleanup();
     }
@@ -175,12 +178,42 @@ test('fallback saves the actual contents and its retained owner can discard them
 test('failed publication preserves an existing destination', async () => {
     const owned = await storage();
     try {
-        await writeFile(owned.path(owned.sink.savedName), 'keep existing', {flag: 'wx'});
-        await assert.rejects(sink_save(owned.sink), /destination exists/);
-        await assert.rejects(sink_abort(owned.sink), /destination exists/);
-        assert.equal(await readFile(owned.path(owned.sink.savedName), 'utf8'), 'keep existing');
+        await writeFile(owned.path(owned.savedName), 'keep existing', {flag: 'wx'});
+        assert.equal(await sink_save(owned.sink, owned.savedName), false);
+        await sink_abort(owned.sink);
+        assert.equal(await readFile(owned.path(owned.savedName), 'utf8'), 'keep existing');
         await assert.rejects(stat(owned.path(owned.sink.temporary)), {code: 'ENOENT'});
     } finally {
         await owned.cleanup();
+    }
+});
+
+test('two saves reserve the same candidate through asynchronous publication', async () => {
+    const moved = deferred();
+    const release = deferred();
+    const first = await storage(async () => {
+        moved.resolve();
+        await release.promise;
+    });
+    const second = await storage();
+    second.sink.dir = first.sink.dir;
+    let saving;
+    try {
+        saving = sink_save(first.sink, '报价单.pdf');
+        await moved.promise;
+        assert.equal(await sink_save(second.sink, '报价单.pdf'), false);
+        assert.equal(await sink_save(second.sink, '报价单 (2).pdf'), true);
+        release.resolve();
+        assert.equal(await saving, true);
+        sink_acknowledge(first.sink);
+        sink_acknowledge(second.sink);
+        for (const name of ['报价单.pdf', '报价单 (2).pdf']) {
+            assert.equal(await readFile(first.path(name), 'utf8'), 'received contents');
+        }
+    } finally {
+        release.resolve();
+        await Promise.allSettled([saving]);
+        await second.cleanup();
+        await first.cleanup();
     }
 });

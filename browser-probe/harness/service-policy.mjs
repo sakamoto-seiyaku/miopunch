@@ -143,7 +143,15 @@ async function dispatch({ actor: name, op, args = [] }) {
     try { directory = await root.getDirectoryHandle('miopunch-files-' + window.node.id()); }
     catch (error) { if (op === 'file_list' && error.name === 'NotFoundError') return []; throw error; }
     if (op === 'file_remove') { await directory.removeEntry(args[0]); return true; }
-    const names = []; for await (const name of directory.keys()) names.push(name); return names.sort();
+    const names = [];
+    for await (const name of directory.keys()) names.push(name);
+    try {
+      const partials = await root.getDirectoryHandle('miopunch-file-partials-' + window.node.id());
+      for await (const name of partials.keys()) names.push(name);
+    } catch (error) {
+      if (error.name !== 'NotFoundError') throw error;
+    }
+    return names.sort();
   }, [op, args]);
   return actor.page.evaluate(async ([method, values]) => {
     if (method === 'issue_guest') values[1] = BigInt(values[1]);

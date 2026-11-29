@@ -28,7 +28,7 @@ impl shared_file_tests::FileSink for CommittedStorage {
     fn write(&mut self, _: u64, _: Vec<u8>) -> shared_file_tests::FileFuture<'_, ()> {
         Box::pin(async { unreachable!("committed sink must not be written") })
     }
-    fn save(&mut self) -> shared_file_tests::FileFuture<'_, ()> {
+    fn save(&mut self) -> shared_file_tests::FileFuture<'_, String> {
         Box::pin(async { unreachable!("committed sink must not be saved again") })
     }
     fn discard(&mut self) -> shared_file_tests::FileFuture<'_, ()> {
@@ -52,14 +52,14 @@ async fn later_cleanup_does_not_assign_an_old_receipt_to_a_rejected_new_offer() 
         size: 0,
         sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
     };
-    let path = directory.join(offer.saved_name());
+    let path = directory.join(&offer.name);
     std::fs::write(&path, b"").unwrap();
     let tasks = shared::FileTasks::default();
     let receipt = shared::FileReceipt {
         id: offer.id.clone(),
         size: 0,
         sha256: offer.sha256.clone(),
-        saved_name: offer.saved_name(),
+        saved_name: offer.name.clone(),
     };
     let mut owner = tasks.begin_receive(&offer, "original-peer").unwrap();
     owner.preparing();

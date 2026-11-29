@@ -121,3 +121,40 @@ pub(crate) fn move_windows(source: &Path, target: &Path, replace: bool) -> io::R
     }
     Ok(())
 }
+
+/// Resolve the user's configured Windows Downloads known folder, including
+/// redirected folders. The receiving service binds the resolved directory.
+#[cfg(windows)]
+pub(crate) fn windows_downloads_directory() -> io::Result<std::path::PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr::null_mut};
+    use windows_sys::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath},
+    };
+
+    let mut value = null_mut();
+    // The API assigns a NUL-terminated string allocated with CoTaskMemAlloc.
+    let result = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_Downloads,
+            KF_FLAG_DEFAULT as u32,
+            null_mut(),
+            &mut value,
+        )
+    };
+    let path = if result >= 0 && !value.is_null() {
+        let length = (0..)
+            .take_while(|&index| unsafe { *value.add(index) != 0 })
+            .count();
+        Some(OsString::from_wide(unsafe { std::slice::from_raw_parts(value, length) }).into())
+    } else {
+        None
+    };
+    // The caller frees any returned allocation, including on HRESULT failure.
+    unsafe { CoTaskMemFree(value.cast()) };
+    path.ok_or_else(|| {
+        io::Error::other(format!(
+            "Windows Downloads is unavailable (HRESULT {result:#x})"
+        ))
+    })
+}
