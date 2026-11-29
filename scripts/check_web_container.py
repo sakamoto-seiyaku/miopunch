@@ -89,6 +89,8 @@ class ContainerRunner(WebRunner):
             "begin": lambda arguments: socket_call("web_begin", address=provider.address, **arguments),
             "result": lambda identifier: socket_call("web_result", job=identifier),
             "cancel": lambda identifier: socket_call("web_cancel", job=identifier),
+            "stream_begin": lambda arguments: socket_call("web_response_begin", address=provider.address, **arguments),
+            "stream_read": lambda identifier: socket_call("web_response_read", job=identifier),
         }
         gateway = ContentGateway(target.url + "page", request, self.private, self.nodes, socket_callbacks=callbacks,
                                  http_callbacks=http_callbacks)

@@ -120,9 +120,9 @@ pub(super) struct FileOwner(pub Rc<BrowserFiles>);
 impl Drop for FileOwner {
     fn drop(&mut self) {
         self.0.cancel.cancel();
-        self.0.tasks.cancel_all(false);
+        self.0.tasks.stop_all(false, FileError::ServiceDisabled);
         for connection in self.0.connections.borrow().iter() {
-            connection.close(1u32.into(), b"browser file host dropped");
+            connection.close(file_transfer::stop_code(FileError::ServiceDisabled).into(), b"browser file host dropped");
         }
     }
 }
@@ -250,7 +250,11 @@ impl BrowserFiles {
     }
 
     pub(super) fn request_cancel(self: &Rc<Self>, id: &str) -> Result<bool, FileError> {
-        let requested = self.tasks.cancel(id)?;
+        self.stop_task(id, FileError::Cancelled)
+    }
+
+    fn stop_task(self: &Rc<Self>, id: &str, reason: FileError) -> Result<bool, FileError> {
+        let requested = self.tasks.stop(id, reason)?;
         if requested
             && self
                 .tasks
@@ -267,7 +271,7 @@ impl BrowserFiles {
                     file_transfer::discard_partial(
                         &mut *partial.lock().await,
                         &service.tasks,
-                        FileError::Cancelled,
+                        reason,
                     )
                     .await;
                     service.partials.borrow_mut().remove(&id);
@@ -344,7 +348,7 @@ impl BrowserFiles {
                     &mut sink,
                     &self.tasks,
                     &offer.id,
-                    FileError::Cancelled,
+                    if cancel.is_cancelled() { self.tasks.stop_reason(&offer.id) } else { FileError::ServiceDisabled },
                 )
                 .await;
                 return Err(reason);
@@ -500,9 +504,9 @@ impl BrowserFiles {
     async fn disable(&self) {
         self.enabled.set(false);
         self.generation.set(self.generation.get().wrapping_add(1));
-        self.tasks.cancel_all(true);
+        self.tasks.stop_all(true, FileError::ServiceDisabled);
         for connection in self.connections.borrow().iter() {
-            connection.close(1u32.into(), b"browser file service disabled");
+            connection.close(file_transfer::stop_code(FileError::ServiceDisabled).into(), b"browser file service disabled");
         }
         let partials: Vec<_> = self
             .partials
@@ -514,7 +518,7 @@ impl BrowserFiles {
             file_transfer::discard_partial(
                 &mut *partial.lock().await,
                 &self.tasks,
-                FileError::Cancelled,
+                self.tasks.stop_reason(&id),
             )
             .await;
             self.partials.borrow_mut().remove(&id);
@@ -524,24 +528,24 @@ impl BrowserFiles {
     pub(super) fn reset_for_network(self: &Rc<Self>) {
         self.enabled.set(false);
         self.generation.set(self.generation.get().wrapping_add(1));
-        self.tasks.cancel_all(false);
+        self.tasks.stop_all(false, FileError::AccessRevoked);
         for connection in self.connections.borrow().iter() {
-            connection.close(1u32.into(), b"browser active network changed");
+            connection.close(file_transfer::stop_code(FileError::AccessRevoked).into(), b"browser active network changed");
         }
         let partials = std::mem::take(&mut *self.partials.borrow_mut());
         let files = self.clone();
         wasm_bindgen_futures::spawn_local(async move {
             for partial in partials.into_values() {
-                file_transfer::discard_partial(&mut *partial.lock().await, &files.tasks, FileError::Cancelled).await;
+                file_transfer::discard_partial(&mut *partial.lock().await, &files.tasks, FileError::AccessRevoked).await;
             }
         });
     }
 
     pub async fn close(&self) {
         self.cancel.cancel();
-        self.tasks.cancel_all(false);
+        self.tasks.stop_all(false, FileError::ServiceDisabled);
         for connection in self.connections.borrow().iter() {
-            connection.close(1u32.into(), b"browser file host closed");
+            connection.close(file_transfer::stop_code(FileError::ServiceDisabled).into(), b"browser file host closed");
         }
         loop {
             let joined = self.joined.notified();
@@ -565,7 +569,7 @@ impl BrowserFiles {
                 .ok()
                 .is_some_and(|peer| access.can_receive(peer))
             {
-                connection.close(1u32.into(), b"file access revoked");
+                connection.close(file_transfer::stop_code(FileError::AccessRevoked).into(), b"file access revoked");
             }
         }
         for task in self.tasks.status() {
@@ -578,7 +582,7 @@ impl BrowserFiles {
                     }
                 })
             {
-                let _ = self.request_cancel(&task.id);
+                let _ = self.stop_task(&task.id, FileError::AccessRevoked);
             }
         }
     }
@@ -740,8 +744,8 @@ impl BrowserNetwork {
                         .await
                     }
                     .await;
-                    let result = if connection.peer_cancelled() {
-                        Err(FileError::Cancelled)
+                    let result = if let Some(reason) = connection.peer_error() {
+                        Err(reason)
                     } else {
                         result
                     };
@@ -760,7 +764,7 @@ impl BrowserNetwork {
             .fuse();
             let cancelled = cancel.cancelled().fuse();
             futures_util::pin_mut!(work, cancelled);
-            let result = futures_util::select_biased! { _ = cancelled => Err(FileError::Cancelled), result = work => result };
+            let result = futures_util::select_biased! { _ = cancelled => Err(service.tasks.stop_reason(&task_id)), result = work => result };
             service.tasks.finish(&task_id, &result);
         });
         Ok(id)

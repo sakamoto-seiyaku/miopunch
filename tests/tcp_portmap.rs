@@ -375,8 +375,12 @@ fn gateway_node_worker() {
                     .await
                     .unwrap();
                 }
-                if matches!(case.as_str(), "changed" | "restart") {
-                    let changed: std::net::SocketAddr = "100.64.41.1:42041".parse().unwrap();
+                if matches!(case.as_str(), "changed" | "restart" | "gateway-move") {
+                    let changed: std::net::SocketAddr = if case == "gateway-move" {
+                        "100.64.42.1:41041"
+                    } else {
+                        "100.64.41.1:42041"
+                    }.parse().unwrap();
                     tokio::time::timeout(Duration::from_secs(6), async {
                         while !tcp_addrs(&endpoint)
                             .into_iter()
@@ -392,6 +396,11 @@ fn gateway_node_worker() {
                             .into_iter()
                             .any(|addr| TcpTransport::socket_addr(&addr).unwrap() == expected)
                     );
+                    if case == "gateway-move" {
+                        assert!(tcp_addrs(&endpoint).into_iter().any(|addr| {
+                            TcpTransport::socket_addr(&addr).unwrap() == "10.41.0.2:41041".parse::<std::net::SocketAddr>().unwrap()
+                        }), "the original listener keeps its real local address and port");
+                    }
                     std::fs::write(directory.join("mapped"), changed.to_string()).unwrap();
                     println!("CANDIDATE_REPLACED old={expected} new={changed} case={case}");
                     std::fs::write(directory.join("changed"), b"").unwrap();
@@ -408,7 +417,7 @@ fn gateway_node_worker() {
                 }
                 if matches!(
                     case.as_str(),
-                    "expired" | "changed" | "restart" | "renewed" | "renewal-address-failure"
+                    "expired" | "changed" | "restart" | "renewed" | "renewal-address-failure" | "gateway-move"
                 ) {
                     std::fs::write(directory.join("existing-check"), b"").unwrap();
                     let (mut send, mut recv) = business.accept_bi().await.unwrap();
@@ -426,7 +435,7 @@ fn gateway_node_worker() {
                     );
                 }
                 business.closed().await;
-                if matches!(case.as_str(), "expired" | "changed" | "restart" | "renewed") {
+                if matches!(case.as_str(), "expired" | "changed" | "restart" | "renewed" | "gateway-move") {
                     let business = endpoint.endpoint().accept().await.unwrap().await.unwrap();
                     assert!(
                         node.admission_gate()
@@ -492,7 +501,7 @@ fn gateway_node_worker() {
                 let case = std::env::var("MIO41_CASE").unwrap_or_default();
                 if matches!(
                     case.as_str(),
-                    "expired" | "changed" | "restart" | "renewed" | "renewal-address-failure"
+                    "expired" | "changed" | "restart" | "renewed" | "renewal-address-failure" | "gateway-move"
                 ) {
                     tokio::time::timeout(Duration::from_secs(15), async {
                         while !directory.join("existing-check").exists() {

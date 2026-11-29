@@ -37,20 +37,15 @@ impl SavedNode {
     pub(super) fn service_bundle(&self) -> ServiceBundle {
         ServiceBundle {
             management: self.records.to_vec(),
-            services: self.services.clone(),
+            services: self.services.to_vec(),
         }
     }
-    pub(super) fn service_access(&self) -> Result<ServiceAccess, JsValue> {
+    pub(super) fn service_access(&self) -> Result<Arc<ServiceAccess>, JsValue> {
         let anchor = self.invitation()?.anchor;
         let auth = self
-            .verify()?
-            .unwrap_or_else(|| ManagementAuth::new(anchor));
-        let ledger = ServiceLedger::replay(anchor, &auth, &self.services).map_err(error)?;
-        Ok(ServiceAccess {
-            local: self.identity(),
-            auth,
-            ledger,
-        })
+            .management_view()?
+            .unwrap_or_else(|| Arc::new(ManagementAuth::new(anchor)));
+        self.services.access(&self.records, anchor, self.identity(), &auth).map_err(error)
     }
     pub(super) fn guest_pair(&self, peer: iroh_base::EndpointId, alpn: &[u8]) -> bool {
         let service = match alpn {
@@ -89,7 +84,7 @@ impl SavedNode {
             .merge(self.invitation()?.anchor, &access.auth, &[bytes])
             .map_err(error)?;
         let mut next = self.clone();
-        next.services = ledger.records().to_vec();
+        next.services = ledger.records().to_vec().into();
         next.verify()?;
         Ok(next)
     }
@@ -117,14 +112,14 @@ impl SavedNode {
     fn reconcile_service_bundle(
         &self,
         incoming: &ServiceBundle,
-    ) -> Result<(Self, Option<ManagementAuth>, Option<std::io::Error>), JsValue> {
+    ) -> Result<(Self, Option<Arc<ManagementAuth>>, Option<std::io::Error>), JsValue> {
         let result = self
             .service_bundle()
             .reconcile(self.invitation()?.anchor, incoming)
             .map_err(error)?;
         let mut next = self.clone();
         next.records = result.bundle.management.into();
-        next.services = result.bundle.services;
+        next.services = result.bundle.services.into();
         let auth = next.verify()?;
         Ok((next, auth, result.policy_error))
     }
@@ -167,11 +162,7 @@ impl SavedNode {
     }
 }
 
-impl BrowserGate {
-    pub(super) fn service_snapshot(&self) -> Result<SavedNode, JsValue> {
-        self.0.lock().unwrap().saved.clone().ok_or_else(rejected)
-    }
-}
+
 
 #[derive(Clone)]
 struct MemberSyncAdmission {
@@ -206,7 +197,7 @@ impl MemberSyncAdmission {
             && saved.invitation()?.anchor == self.anchor
             && BrowserGate::permits(saved, connection.remote_id(), connection.alpn())
             && saved
-                .verify()?
+                .management_view()?
                 .is_some_and(|auth| self.membership.is_current(&auth, saved.identity())))
     }
 }
@@ -470,7 +461,7 @@ impl BrowserServices {
                     if !matches!(stage, "Complete" | "Removed") {
                         return Ok(());
                     }
-                    let auth = saved.verify()?.ok_or_else(rejected)?;
+                    let auth = saved.management_view()?.ok_or_else(rejected)?;
                     check_removal.retain(|peer: &iroh_base::EndpointId| {
                         auth.nodes().iter().any(|(id, _)| id.as_bytes() == peer.as_bytes())
                     });
@@ -608,7 +599,7 @@ impl BrowserServices {
             if saved.stage() != "Complete" {
                 return Ok(false);
             }
-            let auth = saved.verify()?.ok_or_else(rejected)?;
+            let auth = saved.management_view()?.ok_or_else(rejected)?;
             let management = notice.verify(&auth, grant, saved.identity(), holder).map_err(error)?;
             let (next, policy_error) = saved.with_service_bundle(&ServiceBundle {
                 management,
@@ -664,19 +655,19 @@ impl BrowserServices {
     ) -> Result<(), JsValue> {
         let admitted = {
             let saved = gate.qualified_snapshot(connection).await?;
-            let auth = saved.verify()?.ok_or_else(rejected)?;
+            let auth = saved.management_view()?.ok_or_else(rejected)?;
             MemberSyncAdmission::capture(&saved, &auth, connection)?
         };
         let anchor = gate.service_snapshot()?.invitation()?.anchor;
         let (local, known) = {
             let saved = gate.service_snapshot()?;
-            (saved.records.to_vec(), saved.verify()?.ok_or_else(rejected)?)
+            (saved.records.to_vec(), saved.management_view()?.ok_or_else(rejected)?)
         };
         let (mut stream, incoming) = member_sync_wire(deadline, async {
             let mut stream = crate::data_stream::DataStream::accept(connection)
                 .await
                 .map_err(error)?;
-            let incoming = MemberSync::read_resuming(&mut stream, anchor, local, known,
+            let incoming = MemberSync::read_resuming(&mut stream, anchor, local, known.as_ref().clone(),
                 |page| retain_member_page(gate, files, &self.clipboard, &admitted, connection, &self.cancel, page)).await.map_err(error)?;
             Ok((stream, incoming))
         })
@@ -699,7 +690,7 @@ impl BrowserServices {
         }
         if mode == MemberSyncMode::Full && self.refresh_local_declarations(gate, files).await? {
             let saved = gate.qualified_snapshot(connection).await?;
-            let auth = saved.verify()?.ok_or_else(rejected)?;
+            let auth = saved.management_view()?.ok_or_else(rejected)?;
             response = saved.member_sync(&auth.nodes(), mode);
         }
         member_sync_wire(deadline, async {
@@ -724,7 +715,7 @@ impl BrowserServices {
         }
         let (snapshot, admitted, known) = {
             let saved = gate.qualified_snapshot(connection).await?;
-            let auth = saved.verify()?.ok_or_else(rejected)?;
+            let auth = saved.management_view()?.ok_or_else(rejected)?;
             (
                 saved.member_sync(&auth.nodes(), mode),
                 MemberSyncAdmission::capture(&saved, &auth, connection)?,
@@ -733,7 +724,7 @@ impl BrowserServices {
         };
         let anchor = gate.service_snapshot()?.invitation()?.anchor;
         let transfer = member_sync_wire(deadline, async {
-            snapshot.exchange_resuming(connection, anchor, known,
+            snapshot.exchange_resuming(connection, anchor, known.as_ref().clone(),
                 |page| retain_member_page(gate, files, &self.clipboard, &admitted, connection, &self.cancel, page)).await.map_err(error)
         });
         let incoming = tokio::select! {

@@ -267,7 +267,7 @@ impl NativeServices {
             return Err(crate::service_policy::PolicyError::History.into());
         }
         let ledger =
-            crate::service_policy::ServiceLedger::replay(node.anchor, auth, &self.records)?;
+            crate::service_policy::ServiceLedger::replay(node.anchor, &auth, &self.records)?;
         let access = Arc::new(ServiceAccess {
             local,
             auth: auth.clone(),
@@ -399,7 +399,9 @@ pub(crate) async fn serve_policy(
             stream.finish()
         })
         .await??;
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), connection.closed()).await;
+        // FIN may still be queued behind other relay traffic. The requester
+        // closes after saving the response; keep its original exchange budget.
+        let _ = tokio::time::timeout_at(deadline, connection.closed()).await;
         Ok(())
     }
     .await;
@@ -422,7 +424,7 @@ fn member_sync_admission(
         .proof_for(connection)
         .ok_or("member synchronization access revoked")?;
     let membership = MemberSyncMembership::capture(
-        node.store.authorization(),
+        &node.store.authorization(),
         node.node_key.verifying_key(),
         connection.remote_id(),
     )
@@ -439,7 +441,7 @@ fn require_current_member_sync_access(
         .accepts_member_history(&admitted.proof)
         && admitted
             .membership
-            .is_current(node.store.authorization(), node.node_key.verifying_key())
+            .is_current(&node.store.authorization(), node.node_key.verifying_key())
     {
         Ok(())
     } else {

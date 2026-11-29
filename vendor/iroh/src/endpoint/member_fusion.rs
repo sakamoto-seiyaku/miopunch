@@ -1220,6 +1220,7 @@ impl Fusion {
         if !policy.is_current(control) || !policy.permits_member_data_path(&permit.remote) {
             return Err(admission_changed());
         }
+        connection.enable_member_control_reserve();
         policy.business_released(connection);
         if let Some(bootstrap) = bootstrap {
             bootstrap.store(true, std::sync::atomic::Ordering::Release);
@@ -1867,7 +1868,7 @@ impl MemberConnection {
         let (mut send, recv) = self
             .0
             .connection
-            .open_bi()
+            .open_member_bi()
             .await
             .map_err(io::Error::other)?;
         if let Some(lease) = &mut lease {

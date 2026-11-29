@@ -87,3 +87,9 @@ The generated .crate is a source package, not a published registry release or
 proof that it can use the unmodified registry noq-proto. The accompanying local
 fork and frozen lock are required for its standalone verification. See
 docs/notes/2026-10-19-vendor-distribution.md for commands and qualified boundaries.
+
+Native and browser iroh member sessions opt into bidirectional control credit.
+Their business streams use `open_bi_with_control_reserve`, which checks and
+allocates peer credit under the connection lock. In-band path repair uses
+`open_bi` on the same connection. Ordinary Noq callers retain the original
+stream limits and opening behavior. [Connection](src/connection.rs)

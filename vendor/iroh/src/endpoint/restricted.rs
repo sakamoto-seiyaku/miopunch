@@ -1142,7 +1142,7 @@ impl ControlHandle {
         destination: std::net::SocketAddr,
         tcp: bool,
     ) -> io::Result<super::member_fusion::MemberPunching> {
-        let binding = super::member_fusion::physical::Scope::route_binding(binding, destination)?;
+        let binding = crate::socket::binding_scope::BindingScope::route_binding(binding, destination)?;
         let scope = self.endpoint.inner.punching_scope(binding, tcp)?;
         let validity = self.endpoint.binding_route_generation(binding, destination)?;
         let owner = self
@@ -1605,41 +1605,63 @@ impl ControlHandle {
         path_id: PathId,
         allowed_data_custom_ids: Vec<u64>,
     ) -> io::Result<DataPathPermit> {
-        let paths = self.connection.paths();
-        let path = paths
+        let remote = self
+            .connection
+            .paths()
             .iter()
             .find(|path| path.id() == path_id)
+            .map(|path| path.remote_addr().clone())
             .ok_or_else(|| io::Error::other("data path is not established on this connection"))?;
-        let remote = path.remote_addr().clone();
-        if !self
-            .endpoint
-            .inner
-            .qualifies_admission_data_path(
-                self.remote_id(),
-                self.stable_id(),
-                &remote,
-                &allowed_data_custom_ids,
-            )
-            .await
-        {
-            return Err(io::Error::other(
-                "data path is not currently permitted and qualified",
-            ));
-        }
-        let probe = path.start_fresh_probe()?;
-        let permit = DataPathPermit {
-            connection_id: self.stable_id(),
-            path_id,
-            remote,
-            probe,
-            allowed_data_custom_ids,
-        };
         loop {
-            if permit.probe.is_acknowledged().map_err(io::Error::other)? {
-                permit.check(self).await?;
-                return Ok(permit);
+            let paths = self.connection.paths();
+            let path = paths
+                .iter()
+                .find(|path| path.id() == path_id)
+                .ok_or_else(|| {
+                    io::Error::other("data path is not established on this connection")
+                })?;
+            if path.remote_addr() != &remote {
+                return Err(io::Error::other(
+                    "data path address changed during confirmation",
+                ));
             }
-            time::sleep(Duration::from_millis(5)).await;
+            if !self
+                .endpoint
+                .inner
+                .qualifies_admission_data_path(
+                    self.remote_id(),
+                    self.stable_id(),
+                    &remote,
+                    &allowed_data_custom_ids,
+                )
+                .await
+            {
+                return Err(io::Error::other(
+                    "data path is not currently permitted and qualified",
+                ));
+            }
+            let probe = path.start_fresh_probe()?;
+            loop {
+                match probe.is_acknowledged() {
+                    Ok(true) => {
+                        let permit = DataPathPermit {
+                            connection_id: self.stable_id(),
+                            path_id,
+                            remote,
+                            probe,
+                            allowed_data_custom_ids,
+                        };
+                        permit.check(self).await?;
+                        return Ok(permit);
+                    }
+                    Ok(false) => {}
+                    // The first inbound custom packet can supply the concrete local
+                    // binding after this path's initial probe was queued. Discard
+                    // that proof and qualify the current binding from scratch.
+                    Err(_) => break,
+                }
+                time::sleep(Duration::from_millis(5)).await;
+            }
         }
     }
 

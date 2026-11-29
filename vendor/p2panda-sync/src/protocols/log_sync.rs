@@ -382,9 +382,8 @@ where
                                         let body = operation.body;
                                         let hash = operation.hash;
 
-                                        metrics.sent_bytes += { header_bytes.len() +
-                                            body.as_ref().map(|body|
-                                        body.to_bytes().len()).unwrap_or_default() } as u32;
+                                        let body_len = body.as_ref().map_or(0, |body| body.as_bytes().len());
+                                        metrics.sent_bytes += (header_bytes.len() + body_len) as u32;
                                         metrics.sent_operations += 1;
 
                                         trace!(

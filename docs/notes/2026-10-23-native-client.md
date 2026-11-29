@@ -47,6 +47,7 @@ JSON lines with a numeric `id` and an `op`:
 | `requests` | — | Applicant and durable request identifier |
 | `approve` | `applicant`, `request_id` | SDK approval stage |
 | `ping` | `address` from the peer's public address output | Actual member PONG and selected path diagnostics |
+| `state_snapshot`, `observe_state` | `observe_state` takes `after`, the snapshot's cursor string | Current view, or wait for its next change |
 | `stop` | — | Acknowledged only after owned resources close |
 
 Command responses echo `id` and `ok`; errors use `operation_failed` without
@@ -55,6 +56,15 @@ return `invalid_command`; each line is limited to 64 KiB. Existing SDK JSON
 diagnostic events may interleave with command responses, so callers dispatch
 responses by `id` and events by `event`. Contact failure can impose the SDK's
 shared per-peer backoff even when the next operation uses another protocol.
+
+State observations wait independently while all other commands keep their input
+order. A CLI holds at most sixteen observation requests; another returns
+`host_busy`. Stop or input EOF cancels outstanding observations, joins them and
+closes the node and directory lease. Cancelled observations return their own
+IDs with `operation_failed`; a stop reply follows completed close. Timed-out
+admission attempts use `admission_timeout`, matching installed hosts and
+retaining the durable request's last confirmed progress. Pairing, recovery and
+restore adopt this same host after their specialized startup.
 
 ## Build and verify
 

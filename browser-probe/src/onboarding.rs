@@ -184,21 +184,12 @@ impl Configuration {
     }
 }
 
-impl BrowserGate {
-    pub(super) fn pairing_permitted(&self, connection: &iroh::endpoint::ControlConnection) -> bool {
-        let state = self.0.lock().unwrap();
-        if connection.side().is_client() {
-            state.pairing_peer == Some(connection.remote_id())
-        } else {
-            state.pairing_receiver
-        }
-    }
-}
+
 
 struct PairingPermission(BrowserGate);
 impl Drop for PairingPermission {
     fn drop(&mut self) {
-        self.0.0.lock().unwrap().pairing_peer = None;
+        self.0.clear_pairing_peer();
     }
 }
 
@@ -479,7 +470,7 @@ impl BrowserNetwork {
         {
             return Err(rejected());
         }
-        self.gate.0.lock().unwrap().pairing_peer = Some(info.receiver());
+        self.gate.select_pairing_peer(info.receiver());
         let _permission = PairingPermission(self.gate.clone());
         let deadline = n0_future::time::Instant::now() + self.caller_budget;
         n0_future::time::timeout(self.caller_budget, async {
@@ -514,7 +505,8 @@ impl BrowserNetwork {
 impl BrowserNetwork {
     pub(super) fn contact(&self) -> (EndpointAddr, BootstrapContact) {
         let mut address = self.endpoint.addr();
-        let resources = self.gate.service_snapshot().ok().and_then(|saved| saved.resources);
+        let saved = self.gate.service_snapshot().ok();
+        let resources = saved.as_ref().and_then(|saved| saved.resources.as_ref());
         let relays = resources.as_ref().and_then(|resources| resources.allowed_relays().ok())
             .unwrap_or_default();
         let mqtt: Vec<_> = self.mqtt.iter().map(|(facility, _)| facility).filter(|facility| {

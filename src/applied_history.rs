@@ -1,12 +1,14 @@
 //! Immutable signed-history chunks shared by node snapshots. Appending a
 //! replica record retains the old chunks without cloning their original bodies.
 use std::{
+    collections::HashMap,
     ops::{Deref, Index},
     sync::{Arc, OnceLock},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use p2panda_core::Hash;
 
 use crate::management_auth::{AuthError, ManagementAuth, NetworkAnchor};
 use crate::management_record::stored_records;
@@ -45,6 +47,13 @@ impl Drop for RecordsChunk {
 #[derive(Clone, Default)]
 pub(crate) struct AppliedHistory(Arc<History>);
 
+/// An exchange owns its original references even while receipt publishes a new
+/// history. Building the index visits each retained chunk once.
+pub(crate) struct OriginalIndex {
+    pub(crate) records: HashMap<Hash, Arc<Record>>,
+    pub(crate) chunks: usize,
+}
+
 impl From<ManagementRecords> for AppliedHistory {
     fn from(records: ManagementRecords) -> Self {
         let records: Vec<_> = records.into_iter().map(Arc::new).collect();
@@ -68,6 +77,24 @@ impl AppliedHistory {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub(crate) fn same_version(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(crate) fn original_index(&self) -> OriginalIndex {
+        let mut records = HashMap::with_capacity(self.len());
+        let mut chunks = 0;
+        let mut current = Some(self.0.records.as_ref());
+        while let Some(chunk) = current {
+            chunks += 1;
+            for record in &chunk.records {
+                records.insert(Hash::digest(&record.0), record.clone());
+            }
+            current = chunk.prefix.as_deref();
+        }
+        OriginalIndex { records, chunks }
     }
 
     fn suffix(&self, start: usize) -> impl DoubleEndedIterator<Item = &Record> {
@@ -103,6 +130,10 @@ impl AppliedHistory {
     }
 
     pub(crate) fn verified(&self, anchor: NetworkAnchor) -> Result<&ManagementAuth, AuthError> {
+        Ok(self.verified_arc(anchor)?.as_ref())
+    }
+
+    pub(crate) fn verified_arc(&self, anchor: NetworkAnchor) -> Result<&Arc<ManagementAuth>, AuthError> {
         let verified = &self.0.verified;
         let view = match verified.get() {
             Some(view) => view,
@@ -243,5 +274,24 @@ mod tests {
         assert_eq!(history.iter().count(), 50_000);
         assert_eq!(history[49_999].0, 49_999u32.to_be_bytes());
         drop(history);
+    }
+
+    #[test]
+    fn original_index_retains_records_with_one_visit_per_chunk() {
+        let mut history = AppliedHistory::default();
+        for count in [128u32, 256] {
+            for index in history.len() as u32..count {
+                history.push((index.to_be_bytes().to_vec(), Some(vec![7; 4096])));
+            }
+            let index = history.original_index();
+            assert_eq!(index.records.len(), count as usize);
+            assert_eq!(index.chunks, count as usize + 1);
+            for record in history.iter() {
+                let indexed = &index.records[&Hash::digest(&record.0)];
+                assert!(std::ptr::eq(record, indexed.as_ref()));
+            }
+            drop(history.clone());
+            assert_eq!(index.records[&Hash::digest(&0u32.to_be_bytes())].1.as_ref().unwrap().len(), 4096);
+        }
     }
 }

@@ -23,16 +23,16 @@ extern "C" {
 }
 
 /// An optimistic edit stays bound to the disk version and lease it read.
-pub(super) struct NodeVersion<'a> {
+pub(in crate::network) struct NodeVersion<'a> {
     gate: &'a BrowserGate,
     previous: Arc<str>,
     other_state_bytes: usize,
     version_is_snapshot: bool,
-    pub(super) lease: u32,
+    pub(in crate::network) lease: u32,
 }
 
 /// Keep the writer through a recheck and the associated material release.
-pub(super) struct NodeWrite<'a> {
+pub(in crate::network) struct NodeWrite<'a> {
     version: NodeVersion<'a>,
     _writer: tokio::sync::MutexGuard<'a, ()>,
 }
@@ -42,7 +42,7 @@ impl BrowserGate {
         let (saved, raw, token, migration_owner, other_state_bytes, version_is_snapshot) = {
             let state = self.0.lock().unwrap();
             (
-                Box::new(state.saved.as_ref().ok_or_else(rejected)?.clone()),
+                Box::new(state.saved.as_ref().ok_or_else(rejected)?.as_ref().clone()),
                 state.installed_raw.clone().ok_or_else(rejected)?,
                 state.lease.ok_or_else(rejected)?,
                 state.migration_owner.clone(),
@@ -77,20 +77,20 @@ impl BrowserGate {
         ))
     }
 
-    pub(super) async fn snapshot(&self) -> Result<(SavedNode, NodeVersion<'_>), JsValue> {
+    pub(in crate::network) async fn snapshot(&self) -> Result<(SavedNode, NodeVersion<'_>), JsValue> {
         let _writer = self.2.lock().await;
         let (saved, version) = self.read_version().await?;
         Ok((*saved, version))
     }
 
-    pub(super) async fn installed(&self) -> Result<Box<SavedNode>, JsValue> {
+    pub(in crate::network) async fn installed(&self) -> Result<Box<SavedNode>, JsValue> {
         // Admission polls this future inside the WASM handshake. Keep the full
         // node out of the nested protocol frames.
         let _writer = self.2.lock().await;
         Ok(self.read_version().await?.0)
     }
 
-    pub(super) async fn write_node(&self) -> Result<(SavedNode, NodeWrite<'_>), JsValue> {
+    pub(in crate::network) async fn write_node(&self) -> Result<(SavedNode, NodeWrite<'_>), JsValue> {
         let guard = self.2.lock().await;
         let (saved, version) = self.read_version().await?;
         Ok((
@@ -102,7 +102,7 @@ impl BrowserGate {
         ))
     }
 
-    pub(super) async fn update_saved<T>(
+    pub(in crate::network) async fn update_saved<T>(
         &self,
         edit: impl FnOnce(&mut SavedNode) -> Result<T, JsValue>,
     ) -> Result<T, JsValue> {
@@ -121,7 +121,7 @@ impl BrowserGate {
     }
 
     /// The caller only changes management originals and pending predecessors.
-    pub(super) async fn update_history(
+    pub(in crate::network) async fn update_history(
         &self,
         edit: impl FnOnce(&mut SavedNode) -> Result<(), JsValue>,
     ) -> Result<(), JsValue> {
@@ -136,7 +136,7 @@ impl BrowserGate {
 
     /// Once a verified page enters IndexedDB, publish that commit even when the
     /// exchange reaches its deadline and drops the waiting receiver.
-    pub(super) async fn update_saved_owned<T: 'static>(
+    pub(in crate::network) async fn update_saved_owned<T: 'static>(
         &self,
         edit: impl FnOnce(&mut SavedNode) -> Result<T, JsValue> + 'static,
     ) -> Result<T, JsValue> {
@@ -150,7 +150,7 @@ impl BrowserGate {
 
     /// Retain the writer until both the incremental strict commit and its live
     /// authorization publication finish, even if a caller deadline drops the waiter.
-    pub(super) async fn ingest_replica_owned(
+    pub(in crate::network) async fn ingest_replica_owned(
         &self,
         header: Vec<u8>,
         body: Option<Vec<u8>>,
@@ -166,6 +166,11 @@ impl BrowserGate {
                 let next = saved.merge_records(vec![(header, body)])?;
                 if next.records.len() != saved.records.len() || next.pending != saved.pending {
                     write.version.persist_replica(&saved, &next).await?;
+                }
+                if !next.records.verified(anchor).map_err(error)?.contains_operation(id)
+                    && !next.pending.iter().any(|record| Hash::digest(&record.0) == id)
+                {
+                    return Err(error("management record rejected by causal authorization"));
                 }
                 Ok(id)
             }.await;
@@ -201,6 +206,10 @@ impl NodeVersion<'_> {
     }
 
     async fn persist_replica(&mut self, previous: &SavedNode, next: &SavedNode) -> Result<(), JsValue> {
+        // Originals were settled against the previous validated node. Prepare
+        // its changed permission projection before committing; unrelated saved
+        // journals and already checked pending originals are unchanged.
+        next.service_access()?;
         let previous_pending = serde_json::to_string(&previous.pending).map_err(error)?;
         let pending = serde_json::to_string(&next.pending).map_err(error)?;
         let added = next.records.delta_json(previous.records.len()).map_err(error)?;
@@ -218,20 +227,20 @@ impl NodeVersion<'_> {
         Ok(())
     }
 
-    pub(super) async fn commit(mut self, next: &SavedNode) -> Result<(), JsValue> {
+    pub(in crate::network) async fn commit(mut self, next: &SavedNode) -> Result<(), JsValue> {
         let _guard = self.gate.2.lock().await;
         self.persist(next, encode_saved(next)?, None, None).await
     }
 }
 
 impl NodeWrite<'_> {
-    pub(super) async fn commit(&mut self, next: &SavedNode) -> Result<(), JsValue> {
+    pub(in crate::network) async fn commit(&mut self, next: &SavedNode) -> Result<(), JsValue> {
         self.version
             .persist(next, encode_saved(next)?, None, None)
             .await
     }
 
-    pub(super) async fn switch(
+    pub(in crate::network) async fn switch(
         &mut self,
         next: &SavedNode,
         receipt: Option<&str>,
@@ -244,7 +253,7 @@ impl NodeWrite<'_> {
 }
 
 impl BrowserNetwork {
-    pub(super) async fn refresh_service_snapshot(&mut self) -> Result<(), JsValue> {
+    pub(in crate::network) async fn refresh_service_snapshot(&mut self) -> Result<(), JsValue> {
         self.lease.as_ref().ok_or_else(rejected)?;
         let (saved, version) = self.gate.snapshot().await?;
         self.saved = saved;
@@ -252,11 +261,11 @@ impl BrowserNetwork {
         Ok(())
     }
 
-    pub(super) async fn commit(&mut self, next: SavedNode) -> Result<(), JsValue> {
+    pub(in crate::network) async fn commit(&mut self, next: SavedNode) -> Result<(), JsValue> {
         self.commit_node(next, None).await
     }
 
-    pub(super) async fn commit_node(
+    pub(in crate::network) async fn commit_node(
         &mut self,
         next: SavedNode,
         receipt: Option<&str>,
@@ -294,7 +303,7 @@ fn encode_saved(next: &SavedNode) -> Result<String, JsValue> {
 impl SavedNode {
     /// Applied signed history can span many exchange pages. Keep the previous
     /// local limit on the rest of the snapshot, including unresolved records.
-    pub(super) fn check_snapshot_size(&self, serialized_len: usize) -> Result<(), JsValue> {
+    pub(in crate::network) fn check_snapshot_size(&self, serialized_len: usize) -> Result<(), JsValue> {
         const OTHER_STATE_LIMIT: usize = 80 * 1024 * 1024;
         if serialized_len <= OTHER_STATE_LIMIT {
             return Ok(());
@@ -302,7 +311,7 @@ impl SavedNode {
         Self::check_other_state_size(self.other_state_bytes(serialized_len))
     }
 
-    pub(super) fn other_state_bytes(&self, serialized_len: usize) -> usize {
+    pub(in crate::network) fn other_state_bytes(&self, serialized_len: usize) -> usize {
         let mut remaining = serialized_len;
         for node in std::iter::once(self).chain(self.migration.iter().map(|m| m.inactive.as_ref()))
         {

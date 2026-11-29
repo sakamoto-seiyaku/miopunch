@@ -3446,12 +3446,24 @@ impl Connection {
     ///
     /// No streams may be opened by the peer unless fewer than `count` are already open. Large
     /// `count`s increase both minimum and worst-case memory consumption.
+    /// With explicit bidi control reservation, a nonzero bidi count excludes
+    /// its one reserved control stream. Zero continues to disable new streams.
     pub fn set_max_concurrent_streams(&mut self, dir: Dir, count: VarInt) {
         self.streams.set_max_concurrent(dir, count);
         // If the limit was reduced, then a flow control update previously deemed insignificant may
         // now be significant.
         let pending = &mut self.spaces[SpaceId::Data].pending;
         self.streams.queue_max_stream_id(pending);
+    }
+
+    /// Reserve one additional bidirectional stream for shared-session control.
+    /// Nonzero configured and subsequent bidi limits count application streams;
+    /// zero still disables new incoming streams. Control credit is returned
+    /// without the ordinary MAX_STREAMS batching delay.
+    #[doc(hidden)]
+    pub fn enable_bi_control_reserve(&mut self) {
+        self.streams.enable_bi_control_reserve();
+        self.streams.queue_max_stream_id(&mut self.spaces[SpaceId::Data].pending);
     }
 
     /// Modify the number of open paths allowed when multipath is enabled

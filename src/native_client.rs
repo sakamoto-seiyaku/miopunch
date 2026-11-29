@@ -436,8 +436,38 @@ impl NativeClientRuntime {
                     replacement_ready.clone(),
                     removal_commits.clone(),
                 ));
+                // Disk maintenance and access publication can wait for other node operations.
+                // Keep that work off the accept loop, with at most one refresh in flight.
+                {
+                    let node = node.clone();
+                    let services = services.clone();
+                    let files = files.clone();
+                    let member_contacts = member_contacts.clone();
+                    background.spawn(async move {
+                        let mut expiry = tokio::time::interval(Duration::from_secs(1));
+                        expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        loop {
+                            expiry.tick().await;
+                            if let Some(contacts) = &member_contacts
+                                && let Err(error) = contacts.refresh_async().await
+                            {
+                                eprintln!("could not save verified member paths: {error}");
+                            }
+                            {
+                                let node = node.lock().await;
+                                let mut services = services.lock().await;
+                                if services.access_refresh_due(&node)
+                                    && services.refresh_access(&node, &files).await.is_err()
+                                {
+                                    files.enforce_access();
+                                }
+                            }
+                            files.expire_partials().await;
+                        }
+                    });
+                }
                 let mut standby = crate::member_standby::MemberStandby::new(&resources);
-                let mut expiry = tokio::time::interval(Duration::from_secs(1));
+                let mut standby_tick = tokio::time::interval(Duration::from_secs(1));
                 loop {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
@@ -457,25 +487,10 @@ impl NativeClientRuntime {
                             });
                         }
                         _ = member_handlers.join_next(), if !member_handlers.is_empty() => {},
-                        _ = expiry.tick() => {
+                        _ = standby_tick.tick() => {
                             if recovery_saved.load(Ordering::Acquire) && replacement_ready.load(Ordering::Acquire) {
                                 standby.schedule(&resources, &gate);
                             }
-                            if let Some(contacts) = &member_contacts
-                                && let Err(error) = contacts.refresh_async().await
-                            {
-                                eprintln!("could not save verified member paths: {error}");
-                            }
-                            {
-                                let node = node.lock().await;
-                                let mut services = services.lock().await;
-                                if services.access_refresh_due(&node)
-                                    && services.refresh_access(&node, &files).await.is_err()
-                                {
-                                    files.enforce_access();
-                                }
-                            }
-                            files.expire_partials().await;
                         },
                         incoming = endpoint.accept() => {
                             let Some(incoming) = incoming else { break };
@@ -603,8 +618,10 @@ impl NativeClientRuntime {
                                     let _ = tokio::time::timeout_at(deadline, async {
                                         let connection = Arc::new(accepting.into_control().await?);
                                         let connection = connection.retain_control();
-                                        let mut node = node.lock().await;
-                                        let result = node.serve_management_recovery(&connection).await;
+                                        let result = NativeNetwork::serve_recovery_exchange(
+                                            crate::manual_admission::AdmissionNode::Shared(&node), &connection,
+                                        ).await;
+                                        let node = node.lock().await;
                                         services.lock().await.refresh_access(&node, &files).await?;
                                         result.map(|_| ()).map_err(ClientError::from)
                                     }).await;

@@ -1,7 +1,7 @@
 //! Real Browser Web consumption through the shared protocol and current gate.
 //! No host listener/provider, management bridge or second ACL is introduced.
-use super::*;
 use super::member_services::ServiceConnection as Connection;
+use super::*;
 use crate::web::{self, WebRequest, WebResponse, WebSocketMessage};
 use futures_util::{FutureExt, future::LocalBoxFuture};
 use std::{
@@ -19,6 +19,7 @@ pub(super) struct BrowserWeb {
     closed: Cell<bool>,
     active: RefCell<BTreeMap<u64, (CancellationToken, Option<Connection>)>>,
     requests: RefCell<BTreeMap<u64, Rc<RequestSlot>>>,
+    responses: RefCell<BTreeMap<u64, Arc<web::ResponseSlot>>>,
     sockets: RefCell<BTreeMap<u64, Rc<Socket>>>,
     joined: Notify,
     connecting: Mutex<()>,
@@ -64,10 +65,10 @@ struct RequestSlot {
     done: Cell<bool>,
     joined: Notify,
 }
-struct PreparedRequest {
+struct PreparedRequest<T = WebResponse> {
     id: u64,
     cancel: CancellationToken,
-    exchange: LocalBoxFuture<'static, Result<WebResponse, JsValue>>,
+    exchange: LocalBoxFuture<'static, Result<T, JsValue>>,
 }
 impl BrowserWeb {
     fn claim(self: &Rc<Self>) -> Result<OperationOwner, JsValue> {
@@ -104,6 +105,9 @@ impl BrowserWeb {
         Ok(())
     }
     fn cancel(&self) {
+        for response in self.responses.borrow().values() {
+            response.cancel.cancel();
+        }
         for (cancel, connection) in self.active.borrow().values() {
             cancel.cancel();
             if let Some(connection) = connection {
@@ -122,6 +126,7 @@ impl BrowserWeb {
             joined.await;
         }
         self.requests.borrow_mut().clear();
+        self.responses.borrow_mut().clear();
     }
     pub async fn close(&self) {
         self.closed.set(true);
@@ -152,59 +157,64 @@ impl BrowserWeb {
     ) {
         let (mut writer, mut reader) = stream.split();
         let completed = {
-        let sending = async {
-            loop {
-                let message = outgoing.recv().await.ok_or_else(rejected)?;
-                let closed = message.is_close();
-                web::write_socket_message(&mut writer, &message)
-                    .await
-                    .map_err(error)?;
-                if closed {
-                    return Ok::<_, JsValue>(());
+            let sending = async {
+                loop {
+                    let message = outgoing.recv().await.ok_or_else(rejected)?;
+                    let closed = message.is_close();
+                    web::write_socket_message(&mut writer, &message)
+                        .await
+                        .map_err(error)?;
+                    if closed {
+                        return Ok::<_, JsValue>(());
+                    }
                 }
             }
-        }
-        .fuse();
-        let receiving = async {
-            loop {
-                let message = web::read_socket_message(&mut reader).await.map_err(error)?;
-                let closed = message.is_close();
-                incoming.send(message).await.map_err(error)?;
-                if closed {
-                    return Ok::<_, JsValue>(());
-                }
-            }
-        }
-        .fuse();
-        let stop = owner.cancel.cancelled().fuse();
-        let peer_closed = owner
-            .connection
-            .as_ref()
-            .expect("attached WebSocket connection")
-            .closed()
             .fuse();
-        futures_util::pin_mut!(sending, receiving, stop, peer_closed);
-        // These are persistent directional futures, not per-message selects
-        // that could discard a partially read shared wire record.
-        futures_util::select_biased! {
-            _ = stop => false,
-            result = receiving => result.is_ok(),
-            _ = peer_closed => false,
-            result = sending => {
-                if result.is_ok() {
-                    let drain = n0_future::time::timeout(Duration::from_secs(5), receiving).fuse();
-                    futures_util::pin_mut!(drain);
-                    futures_util::select_biased! { _ = stop => false, result = drain => result.is_ok_and(|result| result.is_ok()), _ = peer_closed => false }
-                } else { false }
-            },
-        }
+            let receiving = async {
+                loop {
+                    let message = web::read_socket_message(&mut reader).await.map_err(error)?;
+                    let closed = message.is_close();
+                    incoming.send(message).await.map_err(error)?;
+                    if closed {
+                        return Ok::<_, JsValue>(());
+                    }
+                }
+            }
+            .fuse();
+            let stop = owner.cancel.cancelled().fuse();
+            let peer_closed = owner
+                .connection
+                .as_ref()
+                .expect("attached WebSocket connection")
+                .closed()
+                .fuse();
+            futures_util::pin_mut!(sending, receiving, stop, peer_closed);
+            // These are persistent directional futures, not per-message selects
+            // that could discard a partially read shared wire record.
+            futures_util::select_biased! {
+                _ = stop => false,
+                result = receiving => result.is_ok(),
+                _ = peer_closed => false,
+                result = sending => {
+                    if result.is_ok() {
+                        let drain = n0_future::time::timeout(Duration::from_secs(5), receiving).fuse();
+                        futures_util::pin_mut!(drain);
+                        futures_util::select_biased! { _ = stop => false, result = drain => result.is_ok_and(|result| result.is_ok()), _ = peer_closed => false }
+                    } else { false }
+                },
+            }
         };
-        let completed = if completed && owner.connection.as_ref().is_some_and(Connection::is_member) {
+        let completed = if completed && owner.connection.as_ref().is_some_and(Connection::is_member)
+        {
             n0_future::time::timeout(Duration::from_secs(5), async {
                 writer.write_chunk(&[]).await?;
                 writer.finish()
-            }).await.is_ok_and(|result| result.is_ok())
-        } else { completed };
+            })
+            .await
+            .is_ok_and(|result| result.is_ok())
+        } else {
+            completed
+        };
         owner.completed.set(completed);
         outcome.set(Some(completed));
     }
@@ -220,7 +230,9 @@ impl BrowserNetwork {
     pub fn web_status(&self) -> String {
         serde_json::json!({"provider":false,"native_listener":false,"available":!self.web.closed.get(),
             "active_operations":self.web.active.borrow().len(),"max_operations":MAX_OPERATIONS,
-            "request_handles":self.web.requests.borrow().len(),"max_request_handles":MAX_OPERATIONS,
+            "request_handles":self.web.requests.borrow().len()+self.web.responses.borrow().len(),"max_request_handles":MAX_OPERATIONS,
+            "streaming_response_handles":self.web.responses.borrow().len(),"response_queue_capacity":web::RESPONSE_QUEUE_CAPACITY,
+            "response_chunk_bytes":crate::data_stream::CHUNK_BYTES,
             "socket_handles":self.web.sockets.borrow().len(),"socket_queue_capacity":16,
             "max_response_bytes":web::MAX_BODY,"max_request_bytes":web::MAX_REQUEST_BODY,
             "max_socket_message_bytes":web::MAX_SOCKET_MESSAGE}).to_string()
@@ -244,7 +256,7 @@ impl BrowserNetwork {
         request: String,
     ) -> Result<String, JsValue> {
         let prepared = self.prepare_web_request(peer, request).await?;
-        if self.web.requests.borrow().len() >= MAX_OPERATIONS {
+        if self.web.requests.borrow().len() + self.web.responses.borrow().len() >= MAX_OPERATIONS {
             return Err(error("Web request handle limit reached"));
         }
         let PreparedRequest {
@@ -293,11 +305,17 @@ impl BrowserNetwork {
     }
     /// Cancel and join this request owner; the node and other requests stay live.
     pub async fn cancel_web_request(&self, id: String) -> Result<String, JsValue> {
+        let id = id.parse::<u64>().map_err(error)?;
+        let response = self.web.responses.borrow_mut().remove(&id);
+        if let Some(response) = response {
+            response.cancel_and_join().await.map_err(error)?;
+            return Ok(serde_json::json!({"cancelled":true,"joined":true}).to_string());
+        }
         let slot = self
             .web
             .requests
             .borrow_mut()
-            .remove(&id.parse::<u64>().map_err(error)?)
+            .remove(&id)
             .ok_or_else(|| error("unknown Web request handle"))?;
         slot.cancel.cancel();
         n0_future::time::timeout(Duration::from_secs(5), async {
@@ -312,6 +330,84 @@ impl BrowserNetwork {
         .await
         .map_err(|_| error("Web request cancelled owner did not finish"))?;
         Ok(serde_json::json!({"cancelled":true,"joined":true}).to_string())
+    }
+
+    /// Start a response with bounded chunk retention instead of a complete body.
+    pub async fn begin_web_response(
+        &self,
+        peer: String,
+        request: String,
+    ) -> Result<String, JsValue> {
+        let cancel = CancellationToken::new();
+        let (slot, events) = web::ResponseSlot::new(cancel.clone());
+        let prepared = self
+            .prepare_web_operation(peer, request, move |connection, request| {
+                async move {
+                    let (response, mut body) = web::begin_response(
+                        connection.stream(true).await.map_err(error)?,
+                        request,
+                        connection.is_member(),
+                    )
+                    .await
+                    .map_err(error)?;
+                    events
+                        .send(web::ResponseEvent::Head { response })
+                        .await
+                        .map_err(error)?;
+                    while let Some(body) = body.next().await.map_err(error)? {
+                        events
+                            .send(web::ResponseEvent::Chunk { body })
+                            .await
+                            .map_err(error)?;
+                    }
+                    events
+                        .send(web::ResponseEvent::Finished)
+                        .await
+                        .map_err(error)?;
+                    Ok(())
+                }
+                .boxed_local()
+            })
+            .await?;
+        if self.web.requests.borrow().len() + self.web.responses.borrow().len() >= MAX_OPERATIONS {
+            return Err(error("Web request handle limit reached"));
+        }
+        let PreparedRequest {
+            id,
+            cancel: operation_cancel,
+            exchange,
+        } = prepared;
+        self.web.responses.borrow_mut().insert(id, slot.clone());
+        wasm_bindgen_futures::spawn_local(async move {
+            {
+                let exchange = exchange.fuse();
+                let stopped = cancel.cancelled().fuse();
+                futures_util::pin_mut!(exchange, stopped);
+                futures_util::select_biased! {
+                    _ = stopped => operation_cancel.cancel(),
+                    _ = exchange => {},
+                }
+            }
+            slot.finish();
+        });
+        Ok(serde_json::json!({"id":id.to_string(),"pending":true}).to_string())
+    }
+
+    /// Poll one response event. Finished/error retires this response handle.
+    pub async fn read_web_response(&self, id: String) -> Result<String, JsValue> {
+        let id = id.parse::<u64>().map_err(error)?;
+        let slot = self
+            .web
+            .responses
+            .borrow()
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| error("unknown Web response handle"))?;
+        let (terminal, response) = slot.read().await;
+        if terminal {
+            self.web.responses.borrow_mut().remove(&id);
+        }
+        Ok(response.map_err(error)?.to_string())
     }
     pub async fn open_web_socket(
         &self,
@@ -338,9 +434,13 @@ impl BrowserNetwork {
                     self.connect_service(peer, web::WEB_ALPN).await?
                 };
                 self.web.attach(&mut owner, connection.clone())?;
-                web::open_socket_on_stream(connection.stream(true).await.map_err(error)?, url, headers)
-                    .await
-                    .map_err(error)
+                web::open_socket_on_stream(
+                    connection.stream(true).await.map_err(error)?,
+                    url,
+                    headers,
+                )
+                .await
+                .map_err(error)
             }
             .fuse();
             let stop = cancel.cancelled().fuse();
@@ -458,6 +558,28 @@ impl BrowserNetwork {
         peer: String,
         request: String,
     ) -> Result<PreparedRequest, JsValue> {
+        self.prepare_web_operation(peer, request, |connection, request| {
+            async move {
+                web::request_on_stream(
+                    connection.stream(true).await.map_err(error)?,
+                    request,
+                    connection.is_member(),
+                )
+                .await
+                .map_err(error)
+            }
+            .boxed_local()
+        })
+        .await
+    }
+
+    async fn prepare_web_operation<T: 'static>(
+        &self,
+        peer: String,
+        request: String,
+        receive: impl FnOnce(Connection, WebRequest) -> LocalBoxFuture<'static, Result<T, JsValue>>
+        + 'static,
+    ) -> Result<PreparedRequest<T>, JsValue> {
         self.require_device_ready()?;
         self.check_store().await?;
         if request.len() > web::MAX_REQUEST_BODY * 2 + web::MAX_HEADERS {
@@ -484,11 +606,17 @@ impl BrowserNetwork {
                     // Recheck the same current store after queued contact work,
                     // without borrowing the JS node while this owner is running.
                     gate.installed().await?;
-                    dialer.connect(address, web::WEB_ALPN,
-                        n0_future::time::Instant::now() + budget, stopping.clone()).await?
+                    dialer
+                        .connect(
+                            address,
+                            web::WEB_ALPN,
+                            n0_future::time::Instant::now() + budget,
+                            stopping.clone(),
+                        )
+                        .await?
                 };
                 runtime.attach(&mut owner, connection.clone())?;
-                let response = web::request_on_stream(connection.stream(true).await.map_err(error)?, request, connection.is_member()).await.map_err(error)?;
+                let response = receive(connection, request).await?;
                 owner.completed.set(true);
                 Ok(response)
             }

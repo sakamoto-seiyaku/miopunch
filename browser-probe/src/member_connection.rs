@@ -403,23 +403,12 @@ impl BrowserMemberConnection {
 
     /// Facts about this actual ordinary member M, not its earlier admission.
     pub fn session_diagnostics(&self) -> String {
-        let state = self.gate.0.lock().unwrap();
-        let member_authorized = state.saved.as_ref().is_some_and(|saved| {
-            let Ok(invitation) = saved.invitation() else {
-                return false;
-            };
-            let scope = AdmissionScope::new(*invitation.anchor.root.as_bytes(), saved.generation);
-            BrowserGate::permits(saved, self.connection.remote_id(), self.connection.alpn())
-                && state
-                    .proofs
-                    .iter()
-                    .any(|proof| proof.applies_to(&self.connection, &scope))
-        });
+        let state = self.gate.session_status(&self.connection);
         serde_json::json!({"remoteId":self.connection.remote_id().to_string(),"newProtocol":self.connection.alpn()==BUSINESS_ALPN,
             "alpn":String::from_utf8_lossy(self.connection.alpn()),"ordinaryHandle":!self.is_closed(),
-            "expectedPeerMatched":self.connection.remote_id()==self.repair_contact.id,"memberAuthorized":member_authorized,
-            "coordinator":state.member_reports.get(&self.connection.stable_id()).map(|report|&report["coordinator"]),
-            "bootstrap":state.member_reports.get(&self.connection.stable_id()),
+            "expectedPeerMatched":self.connection.remote_id()==self.repair_contact.id,"memberAuthorized":state["memberAuthorized"],
+            "coordinator":state["bootstrap"].get("coordinator"),
+            "bootstrap":state["bootstrap"],
             "paths":self.connection.paths().iter().map(|path|serde_json::json!({"pathId":path.id().to_string(),
                 "route":path.remote_addr().to_string(),"selected":path.is_selected(),"isIp":path.is_ip(),"isRelay":path.is_relay(),
                 "isRtc": ({
@@ -542,7 +531,7 @@ impl BrowserNetwork {
         }
         let target = target.parse().map_err(error)?;
         if self.lease.is_none()
-            || !BrowserGate::permits(&self.gate.service_snapshot()?, target, BUSINESS_ALPN)
+            || !BrowserGate::permits(self.gate.service_snapshot()?.as_ref(), target, BUSINESS_ALPN)
         {
             return Err(rejected());
         }

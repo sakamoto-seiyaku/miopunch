@@ -13,6 +13,64 @@ use tokio::{
 // Public RFC 8032 test-vector identity, encoded as the mDNS peer label.
 const PEER: &str = "25njqamcweflpvkl73j4szahhihoc4xt3ktcgjnpaingr5yhkena";
 
+#[tokio::test]
+async fn stopped_discovery_instances_leave_no_gc_retry_tasks_in_the_same_runtime() {
+    let runtime = tokio::runtime::Handle::current();
+    let before = runtime.metrics().num_alive_tasks();
+    for round in 0..4 {
+        let lookup = MdnsAddressLookup::builder()
+            .service_name(format!("gc-stop-{}-{round}", std::process::id()))
+            .advertise(false)
+            .build(SecretKey::from_bytes(&[round; 32]).public())
+            .unwrap();
+        let subscription = lookup.subscribe().await;
+        // Let the guardian and its updater start before shutting down each
+        // public discovery instance, while retaining this runtime.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(subscription);
+        drop(lookup);
+    }
+    // This exceeds both the ordinary 10s cadence and the interactive cadence.
+    // A leaked GC timer would retry its dead mailbox every 10ms indefinitely.
+    tokio::time::sleep(Duration::from_secs(13)).await;
+    let after = runtime.metrics().num_alive_tasks();
+    eprintln!("MDNS_STOP_GC instances=4 waited_ms=13000 tasks_before={before} tasks_after={after}");
+    assert_eq!(after, before, "stopped discovery must leave no timer tasks");
+}
+
+#[tokio::test]
+async fn active_discovery_still_expires_a_peer_after_other_instances_stop() {
+    let service = format!("gc-live-{}", std::process::id());
+    let lookup = MdnsAddressLookup::builder()
+        .service_name(&service)
+        .advertise(false)
+        .build(SecretKey::from_bytes(&[3; 32]).public())
+        .unwrap();
+    let mut subscription = lookup.subscribe().await;
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+    socket.set_multicast_loop_v4(true).unwrap();
+    socket.send_to(&advertisement(&service, 10000), (Ipv4Addr::new(224, 0, 0, 251), 5353)).await.unwrap();
+    let peer: EndpointId = PEER.parse().unwrap();
+    assert!(matches!(timeout(Duration::from_secs(2), subscription.next()).await.unwrap().unwrap(),
+        DiscoveryEvent::Discovered { endpoint_info, .. } if endpoint_info.endpoint_id == peer));
+    // Fill many active resolver mailboxes while the cleanup deadline is live.
+    let mut queries = Vec::new();
+    for _ in 0..160 {
+        let mut query = lookup.resolve(peer).unwrap();
+        assert!(query.next().await.is_some());
+        queries.push(query);
+    }
+    let expired = timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(subscription.next().await.unwrap(), DiscoveryEvent::Expired { endpoint_id } if endpoint_id == peer) {
+                break;
+            }
+        }
+    }).await;
+    expired.expect("the live updater must expire a peer despite busy query mailboxes");
+    eprintln!("MDNS_ACTIVE_GC peer_expired=true active_queries={}", queries.len());
+}
+
 fn dns_name(labels: &[&str]) -> Vec<u8> {
     let mut bytes = Vec::new();
     for label in labels {

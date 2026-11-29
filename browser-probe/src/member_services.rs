@@ -44,12 +44,20 @@ pub(super) struct ServiceScope {
     alpn: Vec<u8>,
 }
 impl ServiceScope {
+    pub(super) fn is_live(&self) -> bool { self.flow.strong_count() != 0 }
     pub(super) fn refresh(&self, saved: &SavedNode, network_changed: bool) -> bool {
         let Some(flow) = self.flow.upgrade() else {
             return false;
         };
         if network_changed || !BrowserGate::permits(saved, flow.member.remote_id(), &self.alpn) {
-            flow.control.abort(1u32.into());
+            flow.control.abort(
+                if self.alpn == crate::file_transfer::FILE_ALPN {
+                    crate::file_transfer::stop_code(crate::file_transfer::FileError::AccessRevoked)
+                } else {
+                    1u32
+                }
+                .into(),
+            );
             return false;
         }
         true
@@ -73,20 +81,10 @@ impl ServiceConnection {
         let Self::Member(flow) = self else {
             return Ok(());
         };
-        let mut state = gate.0.lock().unwrap();
-        let saved = state.saved.as_ref().ok_or_else(rejected)?;
-        let scope = ServiceScope {
+        gate.track_service(ServiceScope {
             flow: Arc::downgrade(flow),
             alpn: alpn.to_vec(),
-        };
-        if !scope.refresh(saved, false) {
-            return Err(rejected());
-        }
-        state
-            .service_streams
-            .retain(|scope| scope.flow.strong_count() != 0);
-        state.service_streams.push(scope);
-        Ok(())
+        })
     }
 
     pub(super) fn same_flow(&self, other: &Self) -> bool {
@@ -116,7 +114,10 @@ impl ServiceConnection {
     }
     pub(super) fn close(&self, code: iroh::endpoint::VarInt, reason: &[u8]) {
         match self {
-            Self::Legacy(connection) => connection.close(code, reason),
+            Self::Legacy(connection) => {
+                let (code, reason) = crate::file_transfer::legacy_stop(code.into_inner(), reason);
+                connection.close(code, reason);
+            },
             Self::Member(flow) if code != 0u32.into() => flow.control.abort(code),
             Self::Member(_) => {}
         }
@@ -125,19 +126,15 @@ impl ServiceConnection {
         match self {
             Self::Legacy(connection) => connection.closed().await,
             Self::Member(flow) => {
-                futures_util::future::select(
-                    Box::pin(flow.member.closed()),
-                    Box::pin(flow.control.stopped()),
-                )
-                .await;
+                crate::member_service::stream_end(&flow.control).await;
                 iroh::endpoint::ConnectionError::LocallyClosed
             }
         }
     }
-    pub(super) fn peer_cancelled(&self) -> bool {
+    pub(crate) fn peer_error(&self) -> Option<crate::file_transfer::FileError> {
         match self {
-            Self::Legacy(connection) => crate::file_transfer::peer_cancelled(connection),
-            Self::Member(flow) => flow.control.stop_code() == Some(1u32.into()),
+            Self::Legacy(connection) => crate::file_transfer::peer_error(connection),
+            Self::Member(flow) => flow.control.stop_code().and_then(|code| crate::file_transfer::stop_error(code.into_inner())),
         }
     }
     pub(super) fn status(&self) -> serde_json::Value {
@@ -155,8 +152,8 @@ impl crate::file_transfer::FileTransport for ServiceConnection {
     fn abort(&self, code: u32, reason: &[u8]) {
         self.close(code.into(), reason);
     }
-    fn peer_cancelled(&self) -> bool {
-        self.peer_cancelled()
+    fn peer_error(&self) -> Option<crate::file_transfer::FileError> {
+        self.peer_error()
     }
     async fn closed(&self) {
         self.closed().await;
@@ -212,96 +209,7 @@ impl AuthenticatedControl for ServiceConnection {
     }
 }
 
-impl iroh::endpoint::MemberFusionAdmission for BrowserGate {
-    async fn authorize(
-        &self,
-        connection: &iroh::endpoint::ControlConnection,
-    ) -> io::Result<iroh::endpoint::ControlConfirmation> {
-        send_wrapper::SendWrapper::new(self.authenticate(&connection.control_handle())).await?;
-        let gate = self.clone();
-        Ok(iroh::endpoint::ControlConfirmation::with_control(
-            move |control| {
-                Box::pin(async move {
-                    if iroh::endpoint::EndpointAdmission::is_current(&gate, control) {
-                        Ok(())
-                    } else {
-                        Err(io::ErrorKind::PermissionDenied.into())
-                    }
-                })
-            },
-        ))
-    }
-    async fn prepare_member_data(
-        &self,
-        connection: &iroh::endpoint::ControlConnection,
-        allowed: &[u64],
-    ) -> io::Result<Option<iroh::endpoint::AdmissionOutcome>> {
-        send_wrapper::SendWrapper::new(async {
-            crate::member_service::browser_bootstrap(connection, true).await?;
-            let prepared = crate::connection_coordinator::prepare_control_session(
-                None,
-                &connection.control_handle(),
-                self,
-            )
-            .await?;
-            let gate = self.clone();
-            prepared
-                .into_outcome(
-                    connection,
-                    || allowed.to_vec(),
-                    |prepared| {
-                        iroh::endpoint::ControlConfirmation::with_control(move |control| {
-                            Box::pin(send_wrapper::SendWrapper::new(async move {
-                                prepared.confirm(&control.control_handle(), &gate).await
-                            }))
-                        })
-                    },
-                )
-                .await
-                .map(Some)
-        })
-        .await
-    }
-    fn is_current(&self, connection: &iroh::endpoint::ControlConnection) -> bool {
-        iroh::endpoint::EndpointAdmission::is_current(self, connection)
-    }
-    fn custom_data_transports(&self) -> Vec<u64> {
-        let state = self.0.lock().unwrap();
-        let mut transports = Vec::new();
-        if state
-            .member_data
-            .as_ref()
-            .is_some_and(|data| data.permitted())
-        {
-            transports.push(crate::member_data::DATA_TRANSPORT_ID);
-        }
-        #[cfg(feature = "rtc-probe")]
-        if state.rtc.as_ref().is_some_and(|rtc| rtc.resource_allowed()) {
-            transports.push(crate::rtc_transport::TRANSPORT_ID);
-        }
-        transports
-    }
-    fn permits_restricted_contact(&self, address: &iroh_base::CustomAddr) -> bool {
-        let state = self.0.lock().unwrap();
-        let Some(resources) = state.saved.as_ref().and_then(|saved| saved.resources.as_ref()) else {
-            return false;
-        };
-        resources.mqtt.iter().any(|facility| {
-            facility.check_allowed(&resources.disabled).is_ok()
-                && facility.service_tag().is_ok_and(|tag| {
-                    crate::mqtt_datagram::route_from_addr(address, Some(tag)).is_ok()
-                })
-        }) || resources.irc.iter().any(|entry| {
-            entry.facility.check_allowed(&resources.disabled).is_ok()
-                && entry.facility.service_tag().is_ok_and(|tag| {
-                    crate::irc_datagram::route_from_addr(address, tag).is_ok()
-                })
-        })
-    }
-    fn business_released(&self, connection: &Connection) {
-        iroh::endpoint::EndpointAdmission::business_released(self, connection);
-    }
-}
+
 
 #[derive(Clone)]
 pub(super) struct ServiceDialer {
@@ -472,15 +380,11 @@ pub(super) fn receive_members(
                     let files = files.clone();
                     let clipboard = clipboard.clone();
                     handlers.push(async move {
-                        let Ok(Ok(mut stream)) =
-                            n0_future::time::timeout(budget, incoming.accept()).await
+                        let Ok((service, stream)) =
+                            MemberService::accept(incoming, budget).await
                         else {
                             return;
                         };
-                        let mut tag = [0];
-                        if stream.streams().1.read_exact(&mut tag).await.is_err() {
-                            return;
-                        }
                         let allowed = gate
                             .service_snapshot()
                             .ok()
@@ -491,49 +395,31 @@ pub(super) fn receive_members(
                                 else {
                                     return false;
                                 };
-                                match tag[0] {
-                                    value
-                                        if MemberService::from_tag(value)
-                                            == Some(MemberService::Ping) =>
-                                    {
-                                        access.member(peer)
-                                    }
-                                    value
-                                        if MemberService::from_tag(value)
-                                            == Some(MemberService::Files) =>
-                                    {
-                                        access.can_receive(peer)
-                                    }
-                                    value
-                                        if MemberService::from_tag(value)
-                                            == Some(MemberService::Clipboard) =>
-                                    {
-                                        crate::clipboard::permitted(&access, peer)
-                                    }
+                                match service {
+                                    MemberService::Ping => access.member(peer),
+                                    MemberService::Files => access.can_receive(peer),
+                                    MemberService::Clipboard => crate::clipboard::permitted(&access, peer),
                                     _ => false,
                                 }
                             });
                         if !allowed {
-                            stream.control().abort(1u32.into());
+                            let code = if service == MemberService::Files {
+                                crate::file_transfer::stop_code(crate::file_transfer::FileError::Rejected)
+                            } else {
+                                1
+                            };
+                            stream.control().abort(code.into());
                             return;
                         }
-                        if tag[0] == MemberService::Ping as u8 {
-                            let (send, recv) = stream.streams();
-                            let mut ping = [0; 4];
-                            if recv.read_exact(&mut ping).await.is_ok() && ping == *b"PING" {
-                                let _ = send.write_all(b"PONG").await;
-                                let _ = send.finish();
-                            }
+                        if service == MemberService::Ping {
+                            let _ = crate::member_service::serve_ping(stream, Duration::from_secs(5)).await;
                             return;
                         }
                         let transport = ServiceConnection::member(connection, stream);
-                        let Some(service) = MemberService::from_tag(tag[0]) else {
-                            return;
-                        };
                         if transport.track(&gate, service.legacy_alpn()).is_err() {
                             return;
                         }
-                        if tag[0] == MemberService::Files as u8 {
+                        if service == MemberService::Files {
                             files.receive(transport).await;
                         } else {
                             let request = clipboard.state.request();

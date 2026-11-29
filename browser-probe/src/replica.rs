@@ -1,6 +1,5 @@
 //! Browser adapter of the shared native LogSync wire protocol.
 use super::*;
-use crate::management_auth::decode_complete;
 use crate::management_record::ManagementRecord;
 use crate::replica_snapshot::{
     MAX_BYTES, MAX_RECORDS, Manifest, Receipt, ReceivedHistory, ReplicaProgress, Snapshot,
@@ -12,7 +11,7 @@ use p2panda_sync::protocols::LogSyncMessage;
 
 impl SavedNode {
     fn control_state(&self) -> Result<serde_json::Value, JsValue> {
-        let auth = self.verify()?.ok_or_else(rejected)?;
+        let auth = self.management_view()?.ok_or_else(rejected)?;
         Ok(
             serde_json::json!({"records":self.records.len(),"pending":self.pending.len(),"members":auth.nodes().iter().map(|(id,access)|serde_json::json!({"id":id.to_string(),"administrator":*access==Access::manage()})).collect::<Vec<_>>() }),
         )
@@ -112,7 +111,7 @@ impl BrowserNetwork {
                 let _scope = RequestConnection(Some(connection.clone()));
                 self.check_store().await?;
                 let saved = self.gate.service_snapshot()?;
-                let auth = saved.verify()?.ok_or_else(rejected)?;
+                let auth = saved.management_view()?.ok_or_else(rejected)?;
                 let records: Vec<_> = saved
                     .records
                     .iter()
@@ -138,11 +137,11 @@ impl BrowserNetwork {
 }
 impl BrowserNetwork {
     fn replica_session(&self, connection: &Connection) -> serde_json::Value {
-        let gate = self.gate.0.lock().unwrap();
+        let gate = self.gate.session_status(connection);
         let mut observation = serde_json::json!({"stableId":connection.stable_id(),"remoteId":connection.remote_id().to_string(),
             "alpn":String::from_utf8_lossy(connection.alpn()),"closed":connection.close_reason().is_some(),
-            "currentPermission":Self::replica_allowed_at(&gate, connection),
-            "secretGeneration":gate.saved.as_ref().map(|saved| saved.generation),
+            "currentPermission":gate["currentPermission"],
+            "secretGeneration":gate["secretGeneration"],
             "paths":connection.paths().iter().map(|path| {
                 let stats=path.stats();
                 let is_rtc={
@@ -158,17 +157,14 @@ impl BrowserNetwork {
                     "streamFramesReceived":stats.frame_rx.stream,"datagramFramesSent":stats.frame_tx.datagram,"datagramFramesReceived":stats.frame_rx.datagram})
             }).collect::<Vec<_>>()});
         observation["sourceRevision"] = serde_json::json!(
-            gate.qualification_revision
-                .load(std::sync::atomic::Ordering::Acquire)
+            gate["sourceRevision"]
         );
         #[cfg(feature = "rtc-probe")]
         {
             observation["bootstrap"] =
-                serde_json::json!(gate.member_reports.get(&connection.stable_id()));
+                serde_json::json!(gate["bootstrap"]);
             observation["permissionRevision"] = serde_json::json!(
-                gate.rtc_qualifications
-                    .get(&connection.stable_id())
-                    .map(|source| source.revision.load(std::sync::atomic::Ordering::Acquire))
+                gate["permissionRevision"]
             );
             observation["resourceRevision"] =
                 serde_json::json!(self.rtc_transport.resource_revision());
@@ -179,13 +175,7 @@ impl BrowserNetwork {
         observation
     }
     fn replica_allowed(&self, connection: &Connection) -> bool {
-        Self::replica_allowed_at(&self.gate.0.lock().unwrap(), connection)
-    }
-    fn replica_allowed_at(gate: &GateState, connection: &Connection) -> bool {
-        connection.alpn() == REPLICA_ALPN
-            && gate.saved.as_ref().is_some_and(|saved| {
-                BrowserGate::proved_member_current(gate, saved, connection)
-            })
+        self.gate.replica_allowed(connection)
     }
     pub(super) async fn ingest_record(
         &mut self,
@@ -217,8 +207,7 @@ impl BrowserNetwork {
             exchange.send_message(ControlMessageFormat::Fixed { length: 4 }, b"REPL")
                 .await.map_err(|_| error("replica transport failed"))?;
             let mut received = ReceivedHistory::default();
-            let known_ids: std::collections::BTreeMap<_, _> = self.saved.records.iter().enumerate()
-                .map(|(index, (header, _))| (Hash::digest(header), index)).collect();
+            let known_ids = self.saved.records.original_index();
             loop {
                 if !self.replica_allowed(connection) { return Err(rejected()); }
                 let bytes = exchange.recv_message(ControlMessageFormat::LengthPrefixed32 { maximum: MAX_BYTES })
@@ -227,13 +216,13 @@ impl BrowserNetwork {
                 let mut manifest: Manifest = p2panda_core::cbor::decode_cbor(bytes.as_slice()).map_err(|_| rejected())?;
                 let more = manifest.more;
                 if manifest.ids.len() > MAX_RECORDS { return Err(rejected()); }
-                let auth = self.saved.verify()?.ok_or_else(rejected)?;
+                let auth = self.saved.management_view()?.ok_or_else(rejected)?;
                 let mut known_records = Vec::new();
                 let mut known_bytes = 0;
                 let mut saved = std::collections::BTreeSet::new();
                 for id in &manifest.ids {
-                    if let Some(index) = known_ids.get(id) {
-                        let (header, body) = &self.saved.records[*index];
+                    if let Some(record) = known_ids.records.get(id) {
+                        let (header, body) = record.as_ref();
                         known_bytes += header.len() + body.as_ref().map_or(0, Vec::len);
                         if known_bytes > MAX_BYTES { return Err(rejected()); }
                         let verified = auth.header_by_hash(*id).ok_or_else(rejected)?;
@@ -270,12 +259,18 @@ impl BrowserNetwork {
             let applied_ids: std::collections::BTreeSet<_> = self.saved.records.iter()
                 .map(|(header, _)| Hash::digest(header)).collect();
             let applied: Vec<_> = received.scope.iter().filter(|id| applied_ids.contains(id)).copied().collect();
+            let retained_ids: std::collections::BTreeSet<_> = applied_ids.into_iter()
+                .chain(self.saved.pending.iter().map(|record| Hash::digest(&record.0))).collect();
+            // A record saved while missing its predecessor may have been
+            // determined invalid and retired by a later page in this exchange.
+            received.saved.retain(|id| retained_ids.contains(id));
             let receipt = received.receipt(&applied);
             let complete = receipt.records_saved && receipt.view_applied;
             let outcome = serde_json::json!({"source":connection.remote_id().to_string(), "scope":received.scope.iter().map(ToString::to_string).collect::<Vec<_>>(),
                 "saved":received.saved.iter().map(ToString::to_string).collect::<Vec<_>>(),"applied":applied.iter().map(ToString::to_string).collect::<Vec<_>>(),
                 "streamId":stream_id,"transport_done":true,"complete":complete,
-                "received":progress.received,"reused":progress.reused,"completedPages":progress.completed_pages});
+                "received":progress.received,"reused":progress.reused,"completedPages":progress.completed_pages,
+                "lookup":{"indexedRecords":known_ids.records.len(),"chunkVisits":known_ids.chunks}});
             if !self.replica_allowed(connection) { return Err(rejected()); }
             codec_sink::<Receipt>(&exchange, 64).send(receipt).await.map_err(|_| error("replica transport failed"))?;
             let ack = codec_stream::<Receipt>(&exchange, 64).next().await
@@ -333,38 +328,11 @@ impl SavedNode {
     pub(super) fn merge_records(&self, records: Records) -> Result<Self, JsValue> {
         let anchor = self.invitation()?.anchor;
         let mut next = self.clone();
-        let mut auth = next.records.verified(anchor).map_err(error)?.clone();
-        for (header, body) in records {
-            let id = decode_complete(&header, body.as_deref(), anchor)
-                .map_err(error)?
-                .hash();
-            if !auth.contains_operation(id) && !next.pending.iter()
-                .any(|(h, _)| Hash::digest(h) == id)
-            {
-                next.pending.push((header, body));
-            }
-        }
-        loop {
-            let mut progress = false;
-            let mut waiting = Vec::new();
-            for record in std::mem::take(&mut next.pending) {
-                match auth.accept_record(&record.0, record.1.as_deref()) {
-                    Ok(_) => {
-                        next.records.push(record);
-                        progress = true;
-                    }
-                    Err(
-                        crate::management_auth::AuthError::MissingHistory
-                        | crate::management_auth::AuthError::InvalidLog,
-                    ) => waiting.push(record),
-                    Err(err) => return Err(error(err)),
-                }
-            }
-            next.pending = waiting;
-            if !progress {
-                break;
-            }
-        }
+        let settled = crate::pending_management::settle(
+            next.records.verified(anchor).map_err(error)?, anchor,
+            std::mem::take(&mut next.pending), records,
+        ).map_err(error)?;
+        next.pending = settled.pending;
         if crate::management_record::history_page(&next.pending)
             .map_err(error)?
             .len()
@@ -374,7 +342,10 @@ impl SavedNode {
                 "unresolved management history exceeds the pending limit",
             ));
         }
-        next.records.remember_verified(anchor, auth);
+        if !settled.applied.is_empty() {
+            next.records.extend(settled.applied);
+            next.records.remember_verified(anchor, settled.auth);
+        }
         Ok(next)
     }
 }

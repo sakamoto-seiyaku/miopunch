@@ -2,8 +2,11 @@
 
 Copied from the locked crates.io package, checksum
 `ab2dfec4540ec2021949ae1e90788948528f51d76e50827895d821ffda76272e`.
-`Cargo.toml.orig` retains the original upstream manifest. Protocol, scheduler,
-and all other Rust sources remain byte-identical to the published crate.
+`Cargo.toml.orig` retains the original upstream manifest. In
+`src/protocols/log_sync.rs`, the sent-byte metric reads the length of the
+borrowed body, saving one payload copy for each operation sent. The metric
+still counts the original header and body bytes. The messages and ordering
+follow the published protocol.
 
 The normalized manifest has two dependency adaptations:
 

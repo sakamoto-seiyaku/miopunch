@@ -1,5 +1,8 @@
 # Management authorization copy cost
 
+The initial sections record the 11-28 implementation. The 11-29 follow-up below
+describes the current prepared-store path and its newer comparison baseline.
+
 The native signed-record path previously cloned `ManagementAuth` to stage a
 durable commit, cloned its `GroupCrdtState` again to preserve failed acceptance,
 then copied the graph, filter sets and historical membership snapshots before
@@ -92,3 +95,62 @@ The pinned fork's 50 existing unit tests also passed, including nested groups,
 cycles, both StrongRemove filters, mutual removals and serialization; its
 selected build receipt is `/tmp/auth-vendor-tests/receipt.json` (85 Fresh,
 6 rebuilt artifacts).
+
+## 2026-11-29 durable append follow-up
+
+The current store prepares a checked operation before opening its view-update
+transaction. An ordered preparation retains the operation and new membership
+snapshot. A concurrent resolver rebuild retains its isolated result. SQLite
+stores the prepared member projection, then the existing independent COMMIT
+owner publishes the prepared change into the single committed authorization
+under a short write lock. Failed writes discard the preparation. Cancellation
+of the caller continues to leave COMMIT and publication under the same owner.
+Readers borrow a short read guard and release it before asynchronous work.
+Batch application retains its existing isolated complete view.
+
+Local signing preflight also uses the prepared check after verifying the complete
+signed original, replacing its former full authorization clone. Ordinary
+`ManagementAuth::accept` and replay continue through `process_checked_mut`.
+The new explicit `prepare_checked` / `apply_prepared` pair is additive to the
+p2panda API. A preparation is applied only to its unchanged source state.
+Its preview includes any other heads a custom resolver leaves unconsumed.
+
+The comparison below uses the same 128/512 durable fixture on the current
+2026-11-29 source before and after the prepared-store change. The older table
+above records the separate 11-28 improvement. In particular, subsequent graph
+and resolver improvements had already lowered the current concurrent rebuild
+cost before this follow-up.
+
+| Scenario | Records | Current baseline allocation bytes | Prepared-store allocation bytes |
+| --- | ---: | ---: | ---: |
+| Auth ordered append | 128 | 3,642,274 | 3,642,274 |
+| Auth ordered append | 512 | 14,558,770 | 14,558,770 |
+| Store single-record append | 128 | 38,131,290 | 11,318,703 |
+| Store single-record append | 512 | 484,157,526 | 45,186,007 |
+
+Durable append allocation traffic fell 70.3% at 128 records and 90.7% at 512.
+Measured elapsed times after the change were 2.75 and 11.68 seconds in the same
+unoptimized test profile. These measurements establish reduced allocation.
+There is one committed historical graph at rest. An ordered pending commit owns
+only its checked addition and membership snapshot. A concurrent rebuild still
+requires an isolated graph until it commits.
+
+`offline_history_merge_preserves_both_arrival_orders` extends the common signed
+history to 512 and 2,048 records and merges the root demotion and concurrent
+administrator removal in each order. Both orders produce identical members,
+removed identities and causal tips, with the removal filtered by StrongRemove.
+At 512 records, the two orders allocated 6,420,524 and 6,420,636 bytes and took
+41.3 and 38.5 ms. At 2,048, they allocated 25,364,612 and 25,479,300 bytes and
+took 147.1 and 138.7 ms. This fixture shows roughly linear allocation growth in
+that range. The existing resolver handles this case with the measured growth.
+
+The focused build is `/tmp/auth-prepare-final/receipt.json` (466 Fresh, seven
+rebuilt artifacts). Logs `/tmp/auth-prepare-result-{0,1,2,3,4}.log` cover checked
+API compatibility, authorization semantics, durable store behavior, commit
+boundaries and the allocator measurements. Five compatibility tests, seven
+authorization tests, seven store tests and three existing internal store tests
+passed. The compatibility group includes unchanged-source previews and a custom
+resolver that leaves another head outstanding. The internal group includes
+cancellation during SQLite COMMIT followed by reads and a later append on the
+same instance. The added SQL-write-failure regression is part of the final
+integration library build.

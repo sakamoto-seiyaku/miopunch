@@ -1,7 +1,7 @@
 //! Ordinary native application streams on the node-owned member connection.
 use std::{
     collections::BTreeMap,
-    future::{Future, pending},
+    future::Future,
     io,
     sync::{Arc, Mutex, Weak},
     time::Duration,
@@ -316,7 +316,10 @@ impl ServiceTransport {
 
     pub(crate) fn abort(&self, code: u32, legacy_reason: &[u8]) {
         match self {
-            Self::Legacy(connection) => connection.close(code.into(), legacy_reason),
+            Self::Legacy(connection) => {
+                let (code, reason) = crate::file_transfer::legacy_stop(u64::from(code), legacy_reason);
+                connection.close(code, reason);
+            },
             Self::Member(stream) => stream.control.abort(code.into()),
         }
     }
@@ -332,15 +335,9 @@ impl ServiceTransport {
                 PeerStreamEnd::Disconnected
             }
             Self::Member(stream) => {
-                tokio::select! {
-                    _ = stream.control.connection_closed() => PeerStreamEnd::Disconnected,
-                    end = async {
-                        match stream.control.stopped().await {
-                            Ok(Some(code)) if code == 0u32.into() => PeerStreamEnd::ReleasedReader,
-                            Ok(Some(_)) | Err(_) => PeerStreamEnd::Disconnected,
-                            Ok(None) => pending().await,
-                        }
-                    } => end,
+                match crate::member_service::stream_end(&stream.control).await {
+                    Some(code) if code == 0u32.into() => PeerStreamEnd::ReleasedReader,
+                    _ => PeerStreamEnd::Disconnected,
                 }
             }
         }
@@ -369,10 +366,10 @@ impl ServiceTransport {
         }
     }
 
-    pub(crate) fn peer_cancelled(&self) -> bool {
+    pub(crate) fn peer_error(&self) -> Option<crate::file_transfer::FileError> {
         match self {
-            Self::Legacy(connection) => crate::file_transfer::peer_cancelled(connection),
-            Self::Member(stream) => stream.control.stop_code() == Some(1u32.into()),
+            Self::Legacy(connection) => crate::file_transfer::peer_error(connection),
+            Self::Member(stream) => stream.control.stop_code().and_then(|code| crate::file_transfer::stop_error(code.into_inner())),
         }
     }
 }
@@ -384,8 +381,8 @@ impl crate::file_transfer::FileTransport for ServiceTransport {
     fn abort(&self, code: u32, reason: &[u8]) {
         self.abort(code, reason);
     }
-    fn peer_cancelled(&self) -> bool {
-        self.peer_cancelled()
+    fn peer_error(&self) -> Option<crate::file_transfer::FileError> {
+        self.peer_error()
     }
     async fn closed(&self) {
         self.closed().await;
@@ -429,22 +426,9 @@ pub(crate) async fn receive(
                     let connection = connection.clone();
                     let services = services.clone();
                     handlers.spawn(async move {
-                        let Ok(Ok((service, mut stream))) = tokio::time::timeout(Duration::from_secs(60), async {
-                            let mut stream = incoming.accept().await?;
-                            if !stream.is_business() { return Err(io::ErrorKind::InvalidData.into()); }
-                            let mut header = [0];
-                            stream.streams().1.read_exact(&mut header).await.map_err(io::Error::other)?;
-                            let service = *MemberService::ALL.get(usize::from(header[0])).ok_or(io::ErrorKind::InvalidData)?;
-                            Ok::<_, io::Error>((service, stream))
-                        }).await else { return };
+                        let Ok((service, stream)) = MemberService::accept(incoming, Duration::from_secs(60)).await else { return };
                         if let MemberService::Ping = service {
-                            let _ = tokio::time::timeout(Duration::from_secs(5), async {
-                            let (send, recv) = stream.streams();
-                            let request = recv.read_to_end(64).await?;
-                            crate::member_message::respond(&request, send).await?;
-                            let _ = send.stopped().await?;
-                            Ok::<_, crate::native_client::ClientError>(())
-                            }).await;
+                            let _ = crate::member_service::serve_ping(stream, Duration::from_secs(5)).await;
                             return;
                         }
                         let stream = ServiceTransport::member(&connection, stream);

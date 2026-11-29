@@ -23,6 +23,7 @@ use crate::genesis_recovery::{
 use crate::management_auth::ManagementExtension;
 use crate::management_recovery_wire::{history_binding, receive_history, send_history};
 use crate::management_store::{ManagementRecord, ManagementStore, StoreError};
+use crate::manual_admission::AdmissionNode;
 use crate::native_network::{NativeNetwork, NodeError};
 
 /// A distinct wire entry leaves the earlier one-shot proof validation intact.
@@ -94,35 +95,47 @@ impl ManagementStore {
     pub(crate) async fn export_recovery_evidence(
         &self,
     ) -> Result<Vec<crate::management_recovery_wire::RecoveryProof>, StoreError> {
-        let rows=sqlx::query("SELECT target,attempt,authorization,proof_statement,proof_signature,phase FROM management_recoveries ORDER BY target,attempt").fetch_all(&self.pool).await?;
-        rows.into_iter()
-            .map(|row| {
-                let target: Vec<u8> = row.try_get("target")?;
-                let attempt: Vec<u8> = row.try_get("attempt")?;
-                let authorization: Option<Vec<u8>> = row.try_get("authorization")?;
-                Ok(crate::management_recovery_wire::RecoveryProof {
-                    target: VerifyingKey::from_bytes(
-                        &target
-                            .try_into()
+        use crate::management_recovery_wire::RecoveryProof;
+
+        let rows = sqlx::query(
+            "SELECT r.target, r.attempt, r.authorization, r.proof_statement, r.proof_signature,
+                    r.phase, o.tips
+             FROM management_recoveries r LEFT JOIN recovery_history_offers o USING (target, attempt)
+             ORDER BY r.target, r.attempt, o.tips",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut proofs: Vec<RecoveryProof> = Vec::new();
+        for row in rows {
+            let target: &[u8] = row.try_get("target")?;
+            let attempt: &[u8] = row.try_get("attempt")?;
+            let proof = match proofs.last_mut() {
+                Some(proof) if proof.target.as_bytes() == target && proof.attempt == attempt => proof,
+                _ => {
+                    let authorization: Option<Vec<u8>> = row.try_get("authorization")?;
+                    let proof = RecoveryProof {
+                        target: VerifyingKey::from_bytes(target.try_into()
+                            .map_err(|_| StoreError::Corrupt("invalid recovery target"))?)
                             .map_err(|_| StoreError::Corrupt("invalid recovery target"))?,
-                    )
-                    .map_err(|_| StoreError::Corrupt("invalid recovery target"))?,
-                    attempt: attempt
-                        .try_into()
-                        .map_err(|_| StoreError::Corrupt("invalid recovery attempt"))?,
-                    authorization: authorization
-                        .map(|b| {
-                            b.try_into()
-                                .map(Hash::from_bytes)
+                        attempt: attempt.try_into()
+                            .map_err(|_| StoreError::Corrupt("invalid recovery attempt"))?,
+                        authorization: authorization.map(|b| {
+                            b.try_into().map(Hash::from_bytes)
                                 .map_err(|_| StoreError::Corrupt("invalid recovery grant"))
-                        })
-                        .transpose()?,
-                    statement: row.try_get("proof_statement")?,
-                    signature: row.try_get("proof_signature")?,
-                    phase: row.try_get::<i64, _>("phase")? as u8,
-                })
-            })
-            .collect()
+                        }).transpose()?,
+                        statement: row.try_get("proof_statement")?,
+                        signature: row.try_get("proof_signature")?,
+                        phase: row.try_get::<i64, _>("phase")? as u8,
+                        offered_tips: Vec::new(),
+                    };
+                    proofs.push_mut(proof)
+                }
+            };
+            if let Some(tips) = row.try_get::<Option<&[u8]>, _>("tips")? {
+                proof.offered_tips.push(p2panda_core::cbor::decode_cbor(tips)?);
+            }
+        }
+        Ok(proofs)
     }
     pub(crate) async fn import_recovery_evidence(
         &self,
@@ -138,9 +151,14 @@ impl ManagementStore {
             proof
                 .verify(self.anchor(), &records)
                 .map_err(|_| StoreError::Corrupt("invalid portable recovery evidence"))?;
+            let mut tx = self.pool.begin().await?;
             sqlx::query("INSERT INTO management_recoveries (target,attempt,authorization,proof_statement,proof_signature,phase) VALUES (?,?,?,?,?,?)")
                 .bind(proof.target.as_bytes().as_slice()).bind(proof.attempt.as_slice()).bind(proof.authorization.map(|h|h.as_bytes().to_vec()))
-                .bind(&proof.statement).bind(&proof.signature).bind(i64::from(proof.phase)).execute(&self.pool).await?;
+                .bind(&proof.statement).bind(&proof.signature).bind(i64::from(proof.phase)).execute(&mut *tx).await?;
+            for tips in &proof.offered_tips {
+                Self::record_recovery_offer(&mut tx, RecoveryRequest { target: proof.target, attempt: proof.attempt }, tips).await?;
+            }
+            tx.commit().await?;
         }
         Ok(())
     }
@@ -226,6 +244,25 @@ impl ManagementStore {
         Ok(())
     }
 
+    async fn record_recovery_offer(
+        connection: &mut sqlx::SqliteConnection,
+        request: RecoveryRequest,
+        tips: &[Hash],
+    ) -> Result<(), StoreError> {
+        sqlx::query("INSERT OR IGNORE INTO recovery_history_offers(target, attempt, tips) VALUES (?, ?, ?)")
+            .bind(request.target.as_bytes().as_slice()).bind(request.attempt.as_slice())
+            .bind(p2panda_core::cbor::encode_cbor(&tips)?)
+            .execute(connection).await?;
+        Ok(())
+    }
+
+    async fn offered_recovery_history(&self, request: RecoveryRequest, tips: &[Hash]) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM recovery_history_offers WHERE target=? AND attempt=? AND tips=?)")
+            .bind(request.target.as_bytes().as_slice()).bind(request.attempt.as_slice())
+            .bind(p2panda_core::cbor::encode_cbor(&tips)?)
+            .fetch_one(&self.pool).await?)
+    }
+
     /// Persist the exact signed grant and result atomically, before application
     /// or sending. A restarted device resumes these bytes, never another Add.
     async fn save_recovery_grant(
@@ -266,6 +303,9 @@ impl ManagementStore {
         }
         let header = record.verify_complete(self.anchor())?;
         Self::insert_record(&mut tx, &header, record.header(), record.body()).await?;
+        sqlx::query("DELETE FROM recovery_history_offers WHERE target=? AND attempt=?")
+            .bind(request.target.as_bytes().as_slice()).bind(request.attempt.as_slice())
+            .execute(&mut *tx).await?;
         tx.commit().await?;
         #[cfg(feature = "replica-test-hooks")]
         self.observe(crate::management_store::RecordCheckpoint::RecoveryGrantCommitted);
@@ -471,6 +511,7 @@ impl NativeNetwork {
         self.store
             .save_root_proof(request, &statement, &signature)
             .await?;
+        let offered_tips = auth.tips();
         self.store.apply_verified_history(&raw, auth).await?;
         self.store.apply_ready().await?;
         self.refresh_authorization();
@@ -511,7 +552,7 @@ impl NativeNetwork {
                                         member: GroupMember::Individual(request.target),
                                         access: Access::manage(),
                                     },
-                                    dependencies: self.store.tips(),
+                                    dependencies: offered_tips,
                                 },
                             },
                         )
@@ -591,38 +632,63 @@ impl NativeNetwork {
         &mut self,
         connection: &(impl AuthenticatedControl + ?Sized),
     ) -> Result<RecoveryProgress, ManagementRecoveryError> {
-        let (_permit, _session) = SessionGuard::begin(connection)?;
-        tokio::time::timeout(TIMEOUT, self.serve_management_recovery_inner(connection))
-            .await
-            .unwrap_or(Err(ManagementRecoveryError::PathUnavailable))
+        Self::serve_recovery_exchange(AdmissionNode::Direct(self), connection).await
     }
 
-    async fn serve_management_recovery_inner(
-        &mut self,
+    pub(crate) async fn serve_recovery_exchange(
+        owner: AdmissionNode<'_>,
         connection: &(impl AuthenticatedControl + ?Sized),
     ) -> Result<RecoveryProgress, ManagementRecoveryError> {
-        self.store.ensure_admissions_open().await?;
-        self.store.apply_ready().await?;
-        self.refresh_authorization();
+        let (_permit, _session) = SessionGuard::begin(connection)?;
+        tokio::time::timeout(
+            TIMEOUT,
+            Self::serve_management_recovery_inner(owner, connection),
+        )
+        .await
+        .unwrap_or(Err(ManagementRecoveryError::PathUnavailable))
+    }
+
+    async fn recovery_provider_secret(
+        &self,
+        connection: &(impl AuthenticatedControl + ?Sized),
+        scope: &AdmissionScope,
+    ) -> Result<&AdmissionSecret, ManagementRecoveryError> {
         self.recovery_connection(connection)?;
-        let local = SecretKey::from_bytes(self.node_key.as_bytes()).public();
-        if !self.is_member(self.node_key.verifying_key())
-            || self.node_key.verifying_key() == self.anchor.root
-        {
+        let local = self.node_key.verifying_key();
+        if !self.is_member(local) || local == self.anchor.root || &self.scope != scope {
             return Err(ManagementRecoveryError::Rejected);
         }
+        self.store.ensure_admissions_open().await?;
         let secret = self
             .secret
             .as_ref()
             .ok_or(ManagementRecoveryError::Rejected)?;
         if !self
             .store
-            .current_admission_matches(&self.scope, &secret.fingerprint(&self.scope))
+            .current_admission_matches(scope, &secret.fingerprint(scope))
             .await?
         {
             return Err(ManagementRecoveryError::Rejected);
         }
-        let statement = proof_statement(connection, self.anchor, connection.remote_id(), local)?;
+        Ok(secret)
+    }
+
+    async fn serve_management_recovery_inner(
+        mut owner: AdmissionNode<'_>,
+        connection: &(impl AuthenticatedControl + ?Sized),
+    ) -> Result<RecoveryProgress, ManagementRecoveryError> {
+        let (anchor, scope, statement) = {
+            let mut node = owner.lock().await;
+            node.store.ensure_admissions_open().await?;
+            node.store.apply_ready().await?;
+            node.refresh_authorization();
+            node.recovery_provider_secret(connection, &node.scope)
+                .await?;
+            let local = SecretKey::from_bytes(node.node_key.as_bytes()).public();
+            let statement =
+                proof_statement(connection, node.anchor, connection.remote_id(), local)?;
+            (node.anchor, node.scope.clone(), statement)
+        };
         let exchange = connection
             .accept_control_exchange()
             .await
@@ -631,8 +697,7 @@ impl NativeNetwork {
         read_control_fixed(&exchange, &mut signature)
             .await
             .map_err(|_| ManagementRecoveryError::PathUnavailable)?;
-        if !self
-            .anchor
+        if !anchor
             .root
             .verify(&statement, &Signature::from_bytes(&signature))
         {
@@ -646,32 +711,45 @@ impl NativeNetwork {
             target: endpoint_key(connection.remote_id())?,
             attempt,
         };
-        self.store
-            .save_root_proof(request, &statement, &signature)
-            .await?;
-        #[cfg(feature = "replica-test-hooks")]
-        self.store
-            .observe(crate::management_store::RecordCheckpoint::RecoveryProofSaved);
-        let progress = self.store.recovery_result(request).await?;
-        if progress.authorization.is_some() {
-            self.valid_recovery(progress)?;
+        {
+            let (records, authorization) = {
+                let mut node = owner.lock().await;
+                // Finish any cancelled caller's pending publication so the
+                // offered tips and the originals below describe one snapshot.
+                node.store.apply_ready().await?;
+                node.recovery_provider_secret(connection, &scope).await?;
+                node.store
+                    .save_root_proof(request, &statement, &signature)
+                    .await?;
+                #[cfg(feature = "replica-test-hooks")]
+                node.store
+                    .observe(crate::management_store::RecordCheckpoint::RecoveryProofSaved);
+                let progress = node.store.recovery_result(request).await?;
+                if progress.authorization.is_some() {
+                    node.valid_recovery(progress)?;
+                } else {
+                    let tips = node.store.tips();
+                    let mut connection = node.store.pool.acquire().await.map_err(StoreError::from)?;
+                    ManagementStore::record_recovery_offer(&mut connection, request, &tips).await?;
+                }
+                let records = node
+                    .store
+                    .applied_records()
+                    .await?
+                    .into_iter()
+                    .map(|record| (record.header, record.body))
+                    .collect();
+                (records, progress.authorization)
+            };
+            send_history(&exchange, anchor, &records, &authorization)
+                .await
+                .map_err(recovery_history_error)?;
         }
-        let records = self
-            .store
-            .applied_records()
-            .await?
-            .into_iter()
-            .map(|record| (record.header, record.body))
-            .collect();
-        self.store.ensure_admissions_open().await?;
-        send_history(&exchange, self.anchor, &records, &progress.authorization)
-            .await
-            .map_err(recovery_history_error)?;
         let grant =
             ManagementRecord::new(read_control_frame(&exchange, MAX_GRANT_BYTES).await?, None);
         let header = Header::<ManagementExtension>::decode(grant.header())
             .map_err(|_| ManagementRecoveryError::Rejected)?;
-        if header.verifying_key != self.anchor.root
+        if header.verifying_key != anchor.root
             || header.seq_num != 0
             || header.backlink.is_some()
             || !matches!(&header.extensions.group.action,
@@ -680,28 +758,36 @@ impl NativeNetwork {
         {
             return Err(ManagementRecoveryError::Rejected);
         }
-        if let Some(existing) = progress.authorization {
-            if Hash::digest(grant.header()) != existing {
+        let (progress, grant_id) = {
+            let mut node = owner.lock().await;
+            node.recovery_provider_secret(connection, &scope).await?;
+            // History, including another recovery, can advance while the recipient signs.
+            let current = node.store.recovery_result(request).await?;
+            if let Some(existing) = current.authorization {
+                if Hash::digest(grant.header()) != existing {
+                    return Err(ManagementRecoveryError::Rejected);
+                }
+                node.valid_recovery(current)?;
+            } else if node.store.has_author_log_id(anchor.root, header.extensions.log_id)
+                || !node.store.offered_recovery_history(request, &header.extensions.group.dependencies).await?
+            {
                 return Err(ManagementRecoveryError::Rejected);
             }
-            self.valid_recovery(progress)?;
-        } else if self
-            .store
-            .has_author_log_id(self.anchor.root, header.extensions.log_id)
-            || header.extensions.group.dependencies != self.store.tips()
-        {
-            return Err(ManagementRecoveryError::Rejected);
-        }
-        let grant_id = self.store.save_recovery_grant(request, &grant).await?;
-        self.store.apply_ready().await?;
-        self.refresh_authorization();
-        let progress = self.store.recovery_result(request).await?;
-        self.valid_recovery(progress)?;
+            let grant_id = node.store.save_recovery_grant(request, &grant).await?;
+            node.store.apply_ready().await?;
+            node.refresh_authorization();
+            let progress = node.store.recovery_result(request).await?;
+            node.valid_recovery(progress)?;
+            (progress, grant_id)
+        };
         write_control_fixed(&exchange, grant_id.as_bytes())
             .await
             .map_err(|_| ManagementRecoveryError::PathUnavailable)?;
         #[cfg(feature = "replica-test-hooks")]
-        self.store
+        owner
+            .lock()
+            .await
+            .store
             .observe(crate::management_store::RecordCheckpoint::AuthorizationSent);
         let mut ack = [0; 4];
         read_control_fixed(&exchange, &mut ack)
@@ -710,44 +796,43 @@ impl NativeNetwork {
         if &ack != b"AUTH" {
             return Err(ManagementRecoveryError::Rejected);
         }
-        self.valid_recovery(progress)?;
-        self.store.ensure_admissions_open().await?;
-        let secret = self
-            .secret
-            .as_ref()
-            .ok_or(ManagementRecoveryError::Rejected)?;
-        if !self
-            .store
-            .current_admission_matches(&self.scope, &secret.fingerprint(&self.scope))
-            .await?
         {
-            return Err(ManagementRecoveryError::Rejected);
+            // Order the short credential release against revocation and rotation.
+            // The peer's durable receipt is awaited after releasing the node.
+            let node = owner.lock().await;
+            node.valid_recovery(progress)?;
+            let secret = node.recovery_provider_secret(connection, &scope).await?;
+            let mut material = [0; 40];
+            material[..8].copy_from_slice(&scope.secret_generation().to_be_bytes());
+            material[8..].copy_from_slice(secret.saved_bytes());
+            #[cfg(feature = "replica-test-hooks")]
+            node.store
+                .observe(crate::management_store::RecordCheckpoint::SecretPrepared);
+            write_control_fixed(&exchange, &material)
+                .await
+                .map_err(|_| ManagementRecoveryError::PathUnavailable)?;
+            #[cfg(feature = "replica-test-hooks")]
+            node.store
+                .observe(crate::management_store::RecordCheckpoint::SecretSent);
         }
-        let mut material = [0; 40];
-        material[..8].copy_from_slice(&self.scope.secret_generation().to_be_bytes());
-        material[8..].copy_from_slice(secret.saved_bytes());
-        #[cfg(feature = "replica-test-hooks")]
-        self.store
-            .observe(crate::management_store::RecordCheckpoint::SecretPrepared);
-        write_control_fixed(&exchange, &material)
-            .await
-            .map_err(|_| ManagementRecoveryError::PathUnavailable)?;
-        #[cfg(feature = "replica-test-hooks")]
-        self.store
-            .observe(crate::management_store::RecordCheckpoint::SecretSent);
         read_control_fixed(&exchange, &mut ack)
             .await
             .map_err(|_| ManagementRecoveryError::PathUnavailable)?;
         if &ack != b"SAVE" {
             return Err(ManagementRecoveryError::Rejected);
         }
-        #[cfg(feature = "replica-test-hooks")]
-        self.store
-            .observe(crate::management_store::RecordCheckpoint::CompletionAcknowledged);
-        self.store.complete_recovery(progress).await?;
-        #[cfg(feature = "replica-test-hooks")]
-        self.store
-            .observe(crate::management_store::RecordCheckpoint::DeliveryComplete);
+        let complete = {
+            let node = owner.lock().await;
+            #[cfg(feature = "replica-test-hooks")]
+            node.store
+                .observe(crate::management_store::RecordCheckpoint::CompletionAcknowledged);
+            node.valid_recovery(progress)?;
+            node.store.complete_recovery(progress).await?;
+            #[cfg(feature = "replica-test-hooks")]
+            node.store
+                .observe(crate::management_store::RecordCheckpoint::DeliveryComplete);
+            node.store.recovery_result(request).await?
+        };
         write_control_fixed(&exchange, b"DONE")
             .await
             .map_err(|_| ManagementRecoveryError::PathUnavailable)?;
@@ -757,10 +842,7 @@ impl NativeNetwork {
             .map_err(|_| ManagementRecoveryError::PathUnavailable)?;
         // Let the recipient read DONE before closing this one-use TLS session.
         let _ = connection.revocation_handle().closed().await;
-        self.store
-            .recovery_result(request)
-            .await
-            .map_err(Into::into)
+        Ok(complete)
     }
 }
 
@@ -769,5 +851,62 @@ fn recovery_history_error(error: std::io::Error) -> ManagementRecoveryError {
         ManagementRecoveryError::Rejected
     } else {
         ManagementRecoveryError::PathUnavailable
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn portable_recovery_preserves_only_the_history_offered_to_each_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = NativeNetwork::create(dir.path().join("provider")).await.unwrap();
+        let root = node.saved_genesis_credential().unwrap().root;
+        let target = p2panda_core::SigningKey::generate().verifying_key();
+        // The backup stores this historical proof. Live recovery separately
+        // requires a fresh proof for the current session.
+        let mut statement = DOMAIN.to_vec();
+        for field in [node.anchor.root.as_bytes(), node.anchor.genesis.as_bytes(),
+            target.as_bytes(), node.node_key.verifying_key().as_bytes(), &[7; 32]] {
+            statement.extend_from_slice(field);
+        }
+        let signature = root.sign(&statement).to_bytes();
+        let first = RecoveryRequest { target, attempt: [1; 16] };
+        let second = RecoveryRequest { target, attempt: [2; 16] };
+        let first_tips = node.store.tips();
+        node.store.save_root_proof(first, &statement, &signature).await.unwrap();
+        {
+            let mut conn = node.store.pool.acquire().await.unwrap();
+            ManagementStore::record_recovery_offer(&mut conn, first, &first_tips).await.unwrap();
+        }
+        let mut session = node.begin_management_session();
+        node.manage(&mut session, crate::daily_management::ManagementAction::AddMember(target))
+            .await.unwrap();
+        let later_tips = node.store.tips();
+        node.store.save_root_proof(second, &statement, &signature).await.unwrap();
+        {
+            let mut conn = node.store.pool.acquire().await.unwrap();
+            for request in [first, second] {
+                ManagementStore::record_recovery_offer(&mut conn, request, &later_tips).await.unwrap();
+            }
+        }
+        let evidence = node.store.export_recovery_evidence().await.unwrap();
+        assert_eq!(evidence.len(), 2);
+        let encoded = serde_json::to_vec(&evidence).unwrap();
+        let mut imported = ManagementStore::open(dir.path().join("restored.sqlite"), node.anchor)
+            .await.unwrap();
+        for original in node.management_history().await.unwrap() {
+            imported.ingest(&original).await.unwrap();
+        }
+        imported.apply_ready().await.unwrap();
+        let evidence: Vec<_> = serde_json::from_slice(&encoded).unwrap();
+        imported.import_recovery_evidence(&evidence).await.unwrap();
+        assert!(imported.offered_recovery_history(first, &first_tips).await.unwrap());
+        assert!(imported.offered_recovery_history(first, &later_tips).await.unwrap());
+        assert!(imported.offered_recovery_history(second, &later_tips).await.unwrap());
+        assert!(!imported.offered_recovery_history(second, &first_tips).await.unwrap());
+        imported.close().await;
+        node.close().await;
     }
 }

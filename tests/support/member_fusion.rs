@@ -43,6 +43,8 @@ mod delayed_relay;
 mod tcp;
 #[path = "member_fusion_udp.rs"]
 mod udp;
+#[path = "member_fusion_capacity.rs"]
+mod capacity;
 
 const SETUP: Duration = Duration::from_secs(5);
 const REQUEST: &[u8] = b"fusion ping 143";

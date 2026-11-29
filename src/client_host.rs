@@ -100,7 +100,10 @@ impl Request {
     }
 
     pub fn ends_host_session(&self) -> bool {
-        matches!(self.command, Command::Stop | Command::ReplacementPrepare { .. })
+        matches!(
+            self.command,
+            Command::Stop | Command::ReplacementPrepare { .. }
+        )
     }
 
     pub(crate) fn invalid_host_command() -> Value {
@@ -115,6 +118,18 @@ pub struct ClientHost {
 }
 
 impl ClientHost {
+    /// Adopt a node opened by a specialized entry, retaining its existing lease.
+    /// Pairing, recovery and restore then share normal host cancellation/close.
+    pub fn from_client(client: NativeClient, directory_lock: HostLease) -> Self {
+        Self {
+            session: Arc::new(Mutex::new(Some(Arc::new(Session {
+                client: RwLock::new(Some(client)),
+                cancelled: CancellationToken::new(),
+                _directory_lock: directory_lock,
+            })))),
+        }
+    }
+
     pub async fn start(
         &self,
         directory: impl AsRef<Path>,
@@ -183,10 +198,17 @@ impl ClientHost {
         };
         match result {
             Ok(value) => json!({"id":request.id,"ok":true,"result":value}),
-            Err(error) if matches!(error.downcast_ref::<crate::manual_admission::ManualAdmissionError>(),
-                Some(crate::manual_admission::ManualAdmissionError::TimedOut))
-                || matches!(error.downcast_ref::<crate::resources::ResourceContactError>(),
-                Some(crate::resources::ResourceContactError::PathBudget(crate::connection_coordinator::ConnectError::DeadlineExceeded))) => {
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<crate::manual_admission::ManualAdmissionError>(),
+                    Some(crate::manual_admission::ManualAdmissionError::TimedOut)
+                ) || matches!(
+                    error.downcast_ref::<crate::resources::ResourceContactError>(),
+                    Some(crate::resources::ResourceContactError::PathBudget(
+                        crate::connection_coordinator::ConnectError::DeadlineExceeded
+                    ))
+                ) =>
+            {
                 json!({"id":request.id,"ok":false,"error":"admission_timeout"})
             }
             Err(_) => json!({"id":request.id,"ok":false,"error":"operation_failed"}),

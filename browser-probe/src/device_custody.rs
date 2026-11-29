@@ -100,7 +100,7 @@ impl BrowserNetwork {
         );
         let offer = CustodyOffer::new(
             self.saved.invitation()?.anchor,
-            &self.saved.verify()?.ok_or_else(rejected)?,
+            self.saved.verify()?.ok_or_else(rejected)?.as_ref(),
             self.saved.identity(),
             recipient.parse().map_err(error)?,
             &root,
@@ -157,7 +157,7 @@ impl BrowserNetwork {
             offer
                 .check_current(
                     self.saved.invitation()?.anchor,
-                    &self.saved.verify()?.ok_or_else(rejected)?,
+                    self.saved.verify()?.ok_or_else(rejected)?.as_ref(),
                 )
                 .map_err(error)?;
             let seed = self

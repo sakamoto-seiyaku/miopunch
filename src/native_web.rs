@@ -11,7 +11,10 @@ use p2panda_core::VerifyingKey;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::task::JoinSet;
@@ -44,6 +47,7 @@ struct State {
     tls: Option<Arc<rustls::ClientConfig>>,
     sockets: BTreeMap<u64, Arc<socket::SocketSlot>>,
     requests: BTreeMap<u64, Arc<RequestSlot>>,
+    responses: BTreeMap<u64, Arc<web::ResponseSlot>>,
     flows: BTreeMap<u64, Flow>,
     closed: bool,
     completed: u64,
@@ -117,8 +121,26 @@ fn forward_header(name: &str) -> bool {
             | "trailer"
     )
 }
+
+/// Count only waits on the HTTP target. The business stream's backpressure
+/// between these waits must not spend either the total or per-read budget.
+async fn upstream<T>(
+    remaining: &mut Duration,
+    work: impl std::future::Future<Output = Result<T, reqwest::Error>>,
+) -> Result<T, ClientError> {
+    if remaining.is_zero() {
+        return Err("Web upstream time budget exhausted".into());
+    }
+    let started = tokio::time::Instant::now();
+    let result = tokio::time::timeout((*remaining).min(Duration::from_secs(15)), work).await;
+    *remaining = remaining.saturating_sub(started.elapsed());
+    Ok(result??)
+}
 impl NativeWeb {
-    pub fn new(gate: crate::admission_gate::AdmissionGate, handles: Arc<std::sync::atomic::AtomicU64>) -> Arc<Self> {
+    pub fn new(
+        gate: crate::admission_gate::AdmissionGate,
+        handles: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             handles,
             state: Default::default(),
@@ -213,9 +235,17 @@ impl NativeWeb {
         }
     }
     fn awaiting_receipt(&self, owner: &FlowOwner) -> bool {
-        self.state.lock().unwrap().flows.get(&owner.id).is_some_and(|flow| {
-            matches!(flow.phase, "awaiting_response_receipt" | "awaiting_socket_receipt")
-        })
+        self.state
+            .lock()
+            .unwrap()
+            .flows
+            .get(&owner.id)
+            .is_some_and(|flow| {
+                matches!(
+                    flow.phase,
+                    "awaiting_response_receipt" | "awaiting_socket_receipt"
+                )
+            })
     }
     fn authorized_client(
         &self,
@@ -242,7 +272,10 @@ impl NativeWeb {
             .clone()
             .ok_or_else(|| "Web service is off".into())
     }
-    pub async fn receive(self: &Arc<Self>, connection: ServiceTransport) -> Result<(), ClientError> {
+    pub async fn receive(
+        self: &Arc<Self>,
+        connection: ServiceTransport,
+    ) -> Result<(), ClientError> {
         let peer = VerifyingKey::from_bytes(connection.remote_id().as_bytes())?;
         let mut tasks = self.tasks.lock().await;
         while tasks.try_join_next().is_some() {}
@@ -278,7 +311,11 @@ impl NativeWeb {
         });
         Ok(())
     }
-    async fn serve(&self, owner: &FlowOwner, connection: ServiceTransport) -> Result<(), ClientError> {
+    async fn serve(
+        &self,
+        owner: &FlowOwner,
+        connection: ServiceTransport,
+    ) -> Result<(), ClientError> {
         self.phase(owner, "accepting_stream");
         let mut stream = connection.stream(false).await?;
         self.phase(owner, "reading_request");
@@ -303,7 +340,8 @@ impl NativeWeb {
             }
         }
         self.phase(owner, "requesting_target");
-        let mut response = outgoing.send().await?;
+        let mut upstream_budget = Duration::from_secs(30);
+        let mut response = upstream(&mut upstream_budget, outgoing.send()).await?;
         let head = ResponseHead {
             url: response.url().to_string(),
             status: response.status().as_u16(),
@@ -317,7 +355,7 @@ impl NativeWeb {
         self.phase(owner, "writing_response");
         web::write_head(&mut stream, &head).await?;
         let mut received = 0;
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = upstream(&mut upstream_budget, response.chunk()).await? {
             received += chunk.len();
             if received > web::MAX_BODY {
                 return Err("Web response too large".into());
@@ -332,8 +370,11 @@ impl NativeWeb {
         // finish() queues a FIN; closing the connection here would discard
         // queued final bytes. The consumer closes only after reading the
         // complete bounded response, and marks failed reads with another code.
-        if !tokio::time::timeout(Duration::from_secs(30),
-            connection.received(b"Web operation completed", stream.read_chunk())).await?
+        if !tokio::time::timeout(
+            Duration::from_secs(30),
+            connection.received(b"Web operation completed", stream.read_chunk()),
+        )
+        .await?
         {
             return Err("Web consumer did not complete response receipt".into());
         }
@@ -374,8 +415,6 @@ impl NativeWeb {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(0)
             .tls_sslkeylogfile(false)
             .tls_backend_preconfigured(tls.clone());
@@ -399,11 +438,17 @@ impl NativeWeb {
         json!({"provider":true,"enabled":state.client.is_some() && !state.closed,"origins":state.origins,
             "active_flows":state.flows.len(),"max_flows":MAX_FLOWS,"max_response_bytes":web::MAX_BODY,
             "completed":state.completed,"failed":state.failed,"last_failure_phase":state.last_failure_phase,
-            "request_handles":state.requests.len(),"max_request_handles":MAX_FLOWS,
+            "request_handles":state.requests.len()+state.responses.len(),"max_request_handles":MAX_FLOWS,
+            "streaming_response_handles":state.responses.len(),"response_queue_capacity":web::RESPONSE_QUEUE_CAPACITY,
+            "response_chunk_bytes":crate::data_stream::CHUNK_BYTES,
             "socket_handles":state.sockets.len(),"max_socket_message_bytes":web::MAX_SOCKET_MESSAGE,"socket_queue_capacity":16})
     }
     fn cancel_all(&self) {
-        for flow in self.state.lock().unwrap().flows.values() {
+        let state = self.state.lock().unwrap();
+        for response in state.responses.values() {
+            response.cancel.cancel();
+        }
+        for flow in state.flows.values() {
             flow.cancel.cancel();
             if let Some(connection) = &flow.connection {
                 connection.abort(1, b"Web host stopped");
@@ -417,6 +462,7 @@ impl NativeWeb {
         let mut tasks = self.tasks.lock().await;
         while tasks.join_next().await.is_some() {}
         self.state.lock().unwrap().requests.clear();
+        self.state.lock().unwrap().responses.clear();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let notified = self.joined.notified();
@@ -449,7 +495,9 @@ impl NativeClient {
         if let Some(change) = access.declaration_change(Service::Web, true, true) {
             services.apply(&node, &client_runtime.files, change).await?;
         }
-        client_runtime.web.enforce_access(&services.access(&node).await?);
+        client_runtime
+            .web
+            .enforce_access(&services.access(&node).await?);
         Ok(client_runtime.web.status())
     }
     pub async fn disable_web(&self) -> Result<Value, ClientError> {
@@ -480,7 +528,14 @@ impl NativeClient {
     ) -> Result<WebResponse, ClientError> {
         let client_runtime = self.runtime();
         let owner = Self::prepare_web_request(&client_runtime, &address, &request).await?;
-        NativeWeb::exchange(client_runtime.web.clone(), client_runtime.resources.clone(), owner, address, request).await
+        NativeWeb::exchange(
+            client_runtime.web.clone(),
+            client_runtime.resources.clone(),
+            owner,
+            address,
+            request,
+        )
+        .await
     }
     async fn prepare_web_request(
         client_runtime: &NativeClientRuntime,
@@ -510,12 +565,14 @@ impl NativeClient {
         let owner = Self::prepare_web_request(&client_runtime, &address, &request).await?;
         let id = owner.id;
         let slot = Arc::new(RequestSlot {
-            cancel: owner.cancel.clone(), result: Mutex::new(None),
-            done: AtomicBool::new(false), joined: Default::default(),
+            cancel: owner.cancel.clone(),
+            result: Mutex::new(None),
+            done: AtomicBool::new(false),
+            joined: Default::default(),
         });
         {
             let mut state = client_runtime.web.state.lock().unwrap();
-            if state.closed || state.requests.len() >= MAX_FLOWS {
+            if state.closed || state.requests.len() + state.responses.len() >= MAX_FLOWS {
                 return Err("Web request handle limit reached".into());
             }
             state.requests.insert(id, slot.clone());
@@ -524,7 +581,8 @@ impl NativeClient {
         let resources = client_runtime.resources.clone();
         tasks.spawn(async move {
             let result = NativeWeb::exchange(runtime, resources, owner, address, request).await;
-            *slot.result.lock().unwrap() = Some(result.map_err(|_| "Web request failed".to_string()));
+            *slot.result.lock().unwrap() =
+                Some(result.map_err(|_| "Web request failed".to_string()));
             slot.done.store(true, Ordering::Release);
             slot.joined.notify_waiters();
         });
@@ -536,7 +594,8 @@ impl NativeClient {
         let id = id.parse::<u64>()?;
         let slot = {
             let mut state = client_runtime.web.state.lock().unwrap();
-            let std::collections::btree_map::Entry::Occupied(entry) = state.requests.entry(id) else {
+            let std::collections::btree_map::Entry::Occupied(entry) = state.requests.entry(id)
+            else {
                 return Err("unknown Web request handle".into());
             };
             if !entry.get().done.load(Ordering::Acquire) {
@@ -544,7 +603,12 @@ impl NativeClient {
             }
             entry.remove()
         };
-        let result = slot.result.lock().unwrap().take().ok_or("Web request result unavailable")?;
+        let result = slot
+            .result
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or("Web request result unavailable")?;
         match result {
             Ok(response) => Ok(json!({"pending":false,"response":response})),
             Err(error) => Err(error.into()),
@@ -552,20 +616,124 @@ impl NativeClient {
     }
     pub async fn cancel_web_request(&self, id: &str) -> Result<Value, ClientError> {
         let client_runtime = self.runtime();
-        let slot = client_runtime.web.state.lock().unwrap().requests.remove(&id.parse::<u64>()?)
+        let id = id.parse::<u64>()?;
+        let response = client_runtime
+            .web
+            .state
+            .lock()
+            .unwrap()
+            .responses
+            .remove(&id);
+        if let Some(response) = response {
+            response.cancel_and_join().await?;
+            return Ok(json!({"cancelled":true,"joined":true}));
+        }
+        let slot = client_runtime
+            .web
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .remove(&id)
             .ok_or("unknown Web request handle")?;
         slot.cancel.cancel();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let notified = slot.joined.notified();
-                if slot.done.load(Ordering::Acquire) { break; }
+                if slot.done.load(Ordering::Acquire) {
+                    break;
+                }
                 notified.await;
             }
-        }).await?;
+        })
+        .await?;
         Ok(json!({"cancelled":true,"joined":true}))
+    }
+
+    /// Begin a response without retaining its complete body. The content host
+    /// reads head/chunk/finished events and cancels an abandoned handle.
+    pub async fn begin_web_response(
+        &self,
+        address: EndpointAddr,
+        request: WebRequest,
+    ) -> Result<Value, ClientError> {
+        let client_runtime = self.runtime();
+        let mut tasks = client_runtime.web.tasks.lock().await;
+        while tasks.try_join_next().is_some() {}
+        let owner = Self::prepare_web_request(&client_runtime, &address, &request).await?;
+        let id = owner.id;
+        let (slot, sender) = web::ResponseSlot::new(owner.cancel.clone());
+        {
+            let mut state = client_runtime.web.state.lock().unwrap();
+            if state.closed || state.requests.len() + state.responses.len() >= MAX_FLOWS {
+                return Err("Web request handle limit reached".into());
+            }
+            state.responses.insert(id, slot.clone());
+        }
+        let runtime = client_runtime.web.clone();
+        let resources = client_runtime.resources.clone();
+        tasks.spawn(async move {
+            let _ = NativeWeb::stream_response(runtime, resources, owner, address, request, sender)
+                .await;
+            slot.finish();
+        });
+        Ok(json!({"id":id.to_string(),"pending":true}))
+    }
+
+    /// Poll one bounded response event; finished/error consumes the handle.
+    pub async fn read_web_response(&self, id: &str) -> Result<Value, ClientError> {
+        let client_runtime = self.runtime();
+        let id = id.parse::<u64>()?;
+        let slot = client_runtime
+            .web
+            .state
+            .lock()
+            .unwrap()
+            .responses
+            .get(&id)
+            .cloned()
+            .ok_or("unknown Web response handle")?;
+        let (terminal, response) = slot.read().await;
+        if terminal {
+            client_runtime
+                .web
+                .state
+                .lock()
+                .unwrap()
+                .responses
+                .remove(&id);
+        }
+        response.map_err(ClientError::from)
     }
 }
 impl NativeWeb {
+    async fn stream_response(
+        runtime: Arc<Self>,
+        resources: Arc<crate::resources::ResourceEndpoint>,
+        owner: FlowOwner,
+        address: EndpointAddr,
+        request: WebRequest,
+        events: tokio::sync::mpsc::Sender<web::ResponseEvent>,
+    ) -> Result<(), ClientError> {
+        tokio::select! {
+            biased;
+            _ = owner.cancel.cancelled() => Err("Web request cancelled".into()),
+            result = async {
+                let connection = runtime.connecting.connect(&resources, address, MemberService::Web).await?;
+                runtime.attach(&owner, connection.clone())?;
+                runtime.phase(&owner, "streaming_response");
+                let (response, mut body) = web::begin_response(connection.stream(true).await?, request, connection.is_member()).await?;
+                events.send(web::ResponseEvent::Head { response }).await?;
+                while let Some(body) = body.next().await? {
+                    events.send(web::ResponseEvent::Chunk { body }).await?;
+                }
+                events.send(web::ResponseEvent::Finished).await?;
+                runtime.completed(&owner);
+                Ok::<_, ClientError>(())
+            } => result,
+        }
+    }
+
     async fn exchange(
         runtime: Arc<Self>,
         resources: Arc<crate::resources::ResourceEndpoint>,

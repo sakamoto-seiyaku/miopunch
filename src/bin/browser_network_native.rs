@@ -124,6 +124,60 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         println!("{}", json!({"event":line,"activeLinks":member_data.active_links()}));
                     }
                     #[cfg(feature="replica-test-hooks")]
+                    "pending-rejections" | "pending-rejections-wire" => {
+                        use p2panda_auth::{Access, GroupsExtensionArgs, group::{GroupAction, GroupMember}};
+                        use p2panda_core::{Hash, Header, SigningKey};
+                        use miopunch_native_probe::management_auth::ManagementExtension;
+                        use miopunch_native_probe::management_store::ManagementRecord;
+                        let key = SigningKey::from_bytes(&std::fs::read(std::path::Path::new(path).join("node.key"))?.try_into().map_err(|_| "key length")?);
+                        let anchor = node.status().anchor;
+                        let before = node.management_history().await?;
+                        let dependency = Hash::digest(before.last().ok_or("empty history")?.header());
+                        let member = SigningKey::generate().verifying_key();
+                        let candidate = SigningKey::generate().verifying_key();
+                        let log_id = rand::random();
+                        let predecessor = Header::<ManagementExtension>::builder().build(&key, ManagementExtension {
+                            version: 1, log_id, group: GroupsExtensionArgs {
+                                group_id: anchor.root, dependencies: vec![dependency],
+                                action: GroupAction::Add { member: GroupMember::Individual(member), access: Access::read() },
+                            },
+                        }).encode();
+                        let predecessor_id = Hash::digest(&predecessor);
+                        let policy = Header::<ManagementExtension>::builder().build(&key, ManagementExtension {
+                            version: 1, log_id: rand::random(), group: GroupsExtensionArgs {
+                                group_id: anchor.root, dependencies: vec![predecessor_id],
+                                action: GroupAction::Add { member: GroupMember::Individual(candidate), access: Access::manage() },
+                            },
+                        }).encode();
+                        let group = Header::<ManagementExtension>::builder().build(&SigningKey::generate(), ManagementExtension {
+                            version: 1, log_id: rand::random(), group: GroupsExtensionArgs {
+                                group_id: anchor.root, dependencies: vec![predecessor_id],
+                                action: GroupAction::Add { member: GroupMember::Individual(candidate), access: Access::read() },
+                            },
+                        }).encode();
+                        let log = Header::<ManagementExtension>::builder().seq_num(1).backlink(Some(predecessor_id)).build(&key, ManagementExtension {
+                            version: 1, log_id: rand::random(), group: GroupsExtensionArgs {
+                                group_id: anchor.root, dependencies: vec![predecessor_id],
+                                action: GroupAction::Promote { member: GroupMember::Individual(member), access: Access::manage() },
+                            },
+                        }).encode();
+                        node.ingest_management_record(&predecessor, None).await?;
+                        if line == "pending-rejections-wire" {
+                            let originals = [&policy, &group, &log];
+                            let mut pages: Vec<_> = originals.into_iter().cycle().take(128)
+                                .map(|header| ManagementRecord::new(header.clone(), None)).collect();
+                            pages.push(ManagementRecord::new(predecessor.clone(), None));
+                            *replica_fixture.lock().await = Some(pages);
+                        }
+                        let rejected: Vec<_> = [policy, group, log].iter().map(|header| {
+                            json!({"id": Hash::digest(header).to_string(), "header": hex::encode(header)})
+                        }).collect();
+                        println!("{}", json!({"event":"pending-rejections", "predecessor":{
+                            "id":predecessor_id.to_string(),"header":hex::encode(predecessor)},
+                            "rejected":rejected,
+                            "member":member.to_string(),"candidate":candidate.to_string()}));
+                    }
+                    #[cfg(feature="replica-test-hooks")]
                     "prepare-faults" => {
                         use p2panda_auth::{Access,GroupsExtensionArgs,group::{GroupAction,GroupMember}};
                         use p2panda_core::{Hash,Header,SigningKey};
@@ -146,7 +200,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     #[cfg(feature="replica-test-hooks")]
                     "fixture-missing-body" | "fixture-child-only" | "fixture-reversed-duplicates" | "fixture-normal" => {
                         use miopunch_native_probe::management_store::ManagementRecord;
-                        if fault_records.len()!=2 {return Err("prepare faults first".into());}
+                        if line != "fixture-normal" && fault_records.len()!=2 {return Err("prepare faults first".into());}
                         *replica_fixture.lock().await=match line.as_str() {
                             "fixture-missing-body"=>Some(vec![ManagementRecord::new(fault_records[0].header().to_vec(),None)]),
                             "fixture-child-only"=>Some(vec![fault_records[1].clone()]),

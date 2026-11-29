@@ -16,6 +16,6 @@ pub(crate) use crdt::apply_action;
 pub use crdt::state::{GroupMembersState, GroupMembershipError, MemberState};
 pub use crdt::{
     CheckedGroupCrdtError, GroupCrdt, GroupCrdtError, GroupCrdtInnerError, GroupCrdtInnerState,
-    GroupCrdtState, StateChangeResult,
+    GroupCrdtState, PreparedGroupOperation, StateChangeResult,
 };
 pub use member::GroupMember;

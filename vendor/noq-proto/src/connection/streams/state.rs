@@ -87,6 +87,8 @@ pub struct StreamsState {
     max_concurrent_remote_count: [u64; 2],
     /// Whether `max_concurrent_remote_count` has ever changed
     flow_control_adjusted: bool,
+    /// Explicit shared-session policy: application streams leave control credit.
+    pub(super) bi_control_reserve: bool,
     /// Lowest remotely-initiated stream index that haven't actually been opened by the peer
     pub(super) next_remote: [u64; 2],
     /// Whether the remote opened streams which are not yet reported to the application.
@@ -104,6 +106,8 @@ pub struct StreamsState {
     pub(super) pending: PendingStreamsQueue,
     /// Business leases and their assigned send paths, independent of QUIC send-half state.
     business_streams: FxHashMap<StreamId, Option<PathId>>,
+    /// Live business leases per path; draining send halves do not occupy a lease.
+    business_occupancy: FxHashMap<PathId, usize>,
     business_paths: Vec<PathId>,
     preferred_path: Option<PathId>,
 
@@ -167,12 +171,14 @@ impl StreamsState {
             allocated_remote_count: [max_remote_bi.into(), max_remote_uni.into()],
             max_concurrent_remote_count: [max_remote_bi.into(), max_remote_uni.into()],
             flow_control_adjusted: false,
+            bi_control_reserve: false,
             next_remote: [0, 0],
             opened: [false, false],
             next_reported_remote: [0, 0],
             send_streams: 0,
             pending: PendingStreamsQueue::default(),
             business_streams: FxHashMap::default(),
+            business_occupancy: FxHashMap::default(),
             business_paths: Vec::new(),
             preferred_path: None,
             events: VecDeque::new(),
@@ -231,7 +237,7 @@ impl StreamsState {
                     self.pending.remove(&mut stream);
                     self.pending.assign(&mut stream, None);
                 }
-                self.business_streams.remove(&id);
+                self.release_business_stream(id);
                 if let Dir::Bi = dir {
                     self.recv.remove(&id).unwrap();
                 }
@@ -524,6 +530,12 @@ impl StreamsState {
     }
 
     pub(crate) fn set_business_paths(&mut self, preferred: Option<PathId>, paths: &[PathId]) {
+        if self.preferred_path == preferred && self.business_paths == paths
+            && (paths.len() <= 1
+                || self.business_streams.len() == self.business_occupancy.values().sum())
+        {
+            return;
+        }
         let previous = self.preferred_path;
         self.preferred_path = preferred;
         self.business_paths.clear();
@@ -539,6 +551,7 @@ impl StreamsState {
                     continue;
                 }
                 *assigned = Some(path);
+                *self.business_occupancy.entry(path).or_default() += 1;
                 if let Some(stream) = self.send.get_mut(&id).and_then(Option::as_mut) {
                     self.pending.assign(stream, Some(path));
                 }
@@ -552,17 +565,16 @@ impl StreamsState {
         }
         let path = if self.business_paths.len() > 1 {
             self.business_paths.iter().copied().min_by_key(|path| {
-                let count = self
-                    .business_streams
-                    .values()
-                    .filter(|assigned| **assigned == Some(*path))
-                    .count();
+                let count = self.business_occupancy.get(path).copied().unwrap_or(0);
                 (count, Some(*path) != self.preferred_path)
             })
         } else {
             None
         };
         self.business_streams.insert(id, path);
+        if let Some(path) = path {
+            *self.business_occupancy.entry(path).or_default() += 1;
+        }
         if let Some(stream) = self.send.get_mut(&id).and_then(Option::as_mut) {
             self.pending.assign(stream, path);
         }
@@ -570,11 +582,18 @@ impl StreamsState {
 
     pub(crate) fn release_business_stream(&mut self, id: StreamId) {
         // The send half may still be delivering bytes or FIN on the assigned path.
-        self.business_streams.remove(&id);
+        if let Some(Some(path)) = self.business_streams.remove(&id) {
+            let occupancy = self.business_occupancy.get_mut(&path).unwrap();
+            *occupancy -= 1;
+            if *occupancy == 0 {
+                self.business_occupancy.remove(&path);
+            }
+        }
     }
 
     pub(crate) fn release_business_path(&mut self, path: PathId) {
         self.business_paths.retain(|id| *id != path);
+        self.business_occupancy.remove(&path);
         for assigned in self.business_streams.values_mut() {
             if *assigned == Some(path) {
                 *assigned = None;
@@ -588,7 +607,7 @@ impl StreamsState {
     }
 
     pub(crate) fn has_business_on_path(&self, path: PathId) -> bool {
-        self.business_streams.values().any(|assigned| *assigned == Some(path))
+        self.business_occupancy.contains_key(&path)
             || self.has_business_sender_on_path(path)
     }
 
@@ -854,7 +873,9 @@ impl StreamsState {
             let diff = self.max_remote[dir as usize] - self.sent_max_remote[dir as usize];
             // To reduce traffic, only announce updates if at least 1/8 of the flow control window
             // has been consumed.
-            if diff > self.max_concurrent_remote_count[dir as usize] / 8 {
+            if diff > self.max_concurrent_remote_count[dir as usize] / 8
+                || (dir == Dir::Bi && self.bi_control_reserve && diff != 0)
+            {
                 pending.max_stream_id[dir as usize] = true;
                 queued = true;
             }
@@ -894,8 +915,23 @@ impl StreamsState {
 
     pub(crate) fn set_max_concurrent(&mut self, dir: Dir, count: VarInt) {
         self.flow_control_adjusted = true;
-        self.max_concurrent_remote_count[dir as usize] = count.into();
+        let count = u64::from(count);
+        self.max_concurrent_remote_count[dir as usize] =
+            if dir == Dir::Bi && self.bi_control_reserve && count != 0 {
+                (count + 1).min(MAX_STREAM_COUNT)
+            } else {
+                count
+            };
         self.ensure_remote_streams(dir);
+    }
+
+    pub(crate) fn enable_bi_control_reserve(&mut self) {
+        if self.bi_control_reserve {
+            return;
+        }
+        let count = self.max_concurrent_remote_count[Dir::Bi as usize];
+        self.bi_control_reserve = true;
+        self.set_max_concurrent(Dir::Bi, VarInt::from_u64(count).unwrap());
     }
 
     pub(crate) fn max_concurrent(&self, dir: Dir) -> u64 {
@@ -1495,6 +1531,121 @@ mod tests {
 
         assert!(!server.can_send_stream_data(PathId::ZERO, true));
         assert_eq!(server.pending.len(), 0);
+    }
+
+    #[test]
+    fn business_allocation_counts_held_leases_across_release_and_retirement() {
+        let mut sender = make(Side::Client);
+        sender.set_params(&TransportParameters {
+            initial_max_streams_bidi: 8u32.into(),
+            initial_max_data: 128u32.into(),
+            initial_max_stream_data_bidi_remote: 16u32.into(),
+            ..TransportParameters::default()
+        });
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let paths = [PathId::ZERO, PathId::from(1u8), PathId::from(2u8)];
+        let open = |sender: &mut StreamsState, pending: &mut Retransmits| {
+            let id = Streams { state: sender, conn_state: &state }.open(Dir::Bi).unwrap();
+            let mut stream = SendStream { id, state: sender, pending, conn_state: &state };
+            stream.mark_business().unwrap();
+            stream.write(b"held").unwrap();
+            stream.finish().unwrap();
+            id
+        };
+        sender.set_business_paths(Some(paths[0]), &paths[..1]);
+        let first = open(&mut sender, &mut pending);
+        sender.set_business_paths(Some(paths[0]), &paths);
+        let second = open(&mut sender, &mut pending);
+        let third = open(&mut sender, &mut pending);
+        let fourth = open(&mut sender, &mut pending);
+        assert_eq!(sender.business_streams[&first], Some(paths[0]));
+        assert_eq!(sender.business_streams[&second], Some(paths[1]));
+        assert_eq!(sender.business_streams[&third], Some(paths[2]));
+        assert_eq!(sender.business_streams[&fourth], Some(paths[0]));
+
+        sender.release_business_stream(first);
+        sender.release_business_stream(fourth);
+        assert!(sender.has_business_sender_on_path(paths[0]));
+        let fifth = open(&mut sender, &mut pending);
+        assert_eq!(sender.business_streams[&fifth], Some(paths[0]),
+            "released leases do not count the send halves still draining their FIN");
+        sender.assign_business_path(fifth); // Repeated marking does not acquire another lease.
+        sender.release_business_stream(fifth);
+        sender.release_business_stream(fifth);
+        let sixth = open(&mut sender, &mut pending);
+        assert_eq!(sender.business_streams[&sixth], Some(paths[0]));
+
+        sender.release_business_path(paths[2]);
+        sender.set_business_paths(Some(paths[0]), &paths[..2]);
+        assert_eq!(sender.business_streams[&third], Some(paths[0]),
+            "a retired route's lease is assigned even if the filtered path list is unchanged");
+        let seventh = open(&mut sender, &mut pending);
+        assert_eq!(sender.business_streams[&seventh], Some(paths[1]));
+
+        for id in [second, third, sixth, seventh] {
+            sender.release_business_stream(id);
+        }
+        assert!(paths.iter().all(|path| sender.has_business_on_path(*path) == sender.has_business_sender_on_path(*path)));
+        open(&mut sender, &mut pending);
+        sender.zero_rtt_rejected();
+        assert!(paths.iter().all(|path| !sender.has_business_on_path(*path)),
+            "rejected early streams release both their lease and draining sender");
+    }
+
+    #[test]
+    #[ignore = "targeted business path allocation cost measurement"]
+    fn business_path_allocation_cost() {
+        use std::{hint::black_box, time::Instant};
+
+        for count in [16u32, 100, 1024, 4096] {
+            for path_count in [1, 2, 3] {
+                let mut samples = Vec::new();
+                let mut updates = Vec::new();
+                for _ in 0..7 {
+                    let mut sender = make(Side::Client);
+                    sender.set_params(&TransportParameters {
+                        initial_max_streams_bidi: count.into(),
+                        ..TransportParameters::default()
+                    });
+                    let (mut pending, state) = (Retransmits::default(), ConnState::established());
+                    let paths = [PathId::ZERO, PathId::from(1u8), PathId::from(2u8)];
+                    let paths = &paths[..path_count];
+                    sender.set_business_paths(Some(paths[0]), paths);
+                    let mut ids = Vec::new();
+                    for _ in 0..count {
+                        let id = Streams { state: &mut sender, conn_state: &state }
+                            .open(Dir::Bi).unwrap();
+                        SendStream {
+                            id, state: &mut sender, pending: &mut pending, conn_state: &state,
+                        }.set_priority(0).unwrap();
+                        ids.push(id);
+                    }
+                    let start = Instant::now();
+                    for &id in &ids {
+                        SendStream {
+                            id, state: &mut sender, pending: &mut pending, conn_state: &state,
+                        }.mark_business().unwrap();
+                    }
+                    samples.push(start.elapsed().as_nanos());
+                    let start = Instant::now();
+                    for _ in 0..100 {
+                        sender.set_business_paths(Some(paths[0]), black_box(paths));
+                    }
+                    updates.push(start.elapsed().as_nanos() / 100);
+                    assert_eq!(sender.business_streams.len(), count as usize);
+                    if path_count > 1 {
+                        let occupancy: Vec<_> = paths.iter().map(|path| sender.business_streams
+                            .values().filter(|assigned| **assigned == Some(*path)).count()).collect();
+                        assert!(occupancy.iter().max().unwrap() - occupancy.iter().min().unwrap() <= 1);
+                    }
+                    black_box(sender);
+                }
+                samples.sort_unstable();
+                updates.sort_unstable();
+                eprintln!("BUSINESS_ALLOCATION_COST streams={count} paths={path_count} median_total_ns={} median_ns_per_stream={} same_paths_update_ns={}",
+                    samples[3], samples[3] / u128::from(count), updates[3]);
+            }
+        }
     }
 
     #[test]

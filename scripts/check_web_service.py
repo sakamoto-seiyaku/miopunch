@@ -175,6 +175,19 @@ class WebRunner(Runner):
             result = {"id": result["id"], "ok": True, "result": {
                 "status": response["status"], "body_bytes": len(base64.b64decode(response["body"])),
                 "headers_and_body_omitted": True}}
+        elif operation in {"web_response_read", "read_web_response"} and result.get("ok"):
+            value = result["result"]
+            event = value.get("event")
+            public = {"pending": value["pending"]}
+            if event:
+                public["event"] = {"type": event["type"]}
+                if event["type"] == "head":
+                    public["event"]["status"] = event["response"]["status"]
+                elif event["type"] == "chunk":
+                    encoded = event["body"]
+                    public["event"]["body_bytes"] = len(encoded) * 3 // 4 - (len(encoded) - len(encoded.rstrip("=")))
+                public["headers_and_body_omitted"] = True
+            result = {"id": result["id"], "ok": True, "result": public}
         elif operation in {"web_socket_read", "read_web_socket"} and result.get("ok"):
             response = result["result"]
             message = response.get("message", {})

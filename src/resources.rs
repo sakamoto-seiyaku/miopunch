@@ -1361,12 +1361,9 @@ impl ResourceEndpoint {
         }
         let attempt = self.begin_contact_attempt_until(target.id, ContactClass::Standby, deadline.into())
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::WouldBlock, error))?;
-        let result = tokio::select! {
-            biased;
-            _ = gate.member_contact_ended(target.id) => Err(std::io::ErrorKind::PermissionDenied.into()),
-            _ = tokio::time::sleep_until(deadline) => Err(std::io::ErrorKind::TimedOut.into()),
-            result = self.connect_member_with_class(target, deadline, ContactClass::Standby) => result,
-        };
+        let result = self
+            .connect_member_with_class(target, deadline, ContactClass::Standby)
+            .await;
         match &result {
             Ok(_) => attempt.succeeded(),
             Err(error) => { attempt.failed(error.to_string()); }
@@ -1385,10 +1382,28 @@ impl ResourceEndpoint {
         class: ContactClass,
     ) -> std::io::Result<iroh::endpoint::MemberConnection> {
         let deadline = deadline.min(tokio::time::Instant::now() + self.timeout);
-        let (owner, _) = self
+        let (owner, gate) = self
             .member_fusion
             .as_ref()
             .ok_or(std::io::ErrorKind::Unsupported)?;
+        // Bound caller waiting across contact-cache IO, reuse, dialing and
+        // observation. Already dispatched blocking writes retain publication
+        // ownership when this future is dropped; iroh retains the session.
+        tokio::select! {
+            biased;
+            _ = gate.member_contact_ended(target.id) => Err(std::io::ErrorKind::PermissionDenied.into()),
+            _ = tokio::time::sleep_until(deadline) => Err(std::io::ErrorKind::TimedOut.into()),
+            result = self.connect_member_routes_until(owner, target, deadline, class) => result,
+        }
+    }
+
+    async fn connect_member_routes_until(
+        &self,
+        owner: &iroh::endpoint::MemberFusionEndpoint,
+        target: iroh::EndpointAddr,
+        deadline: tokio::time::Instant,
+        class: ContactClass,
+    ) -> std::io::Result<iroh::endpoint::MemberConnection> {
         if let Some(connection) = owner.reuse_until(target.id, deadline).await? {
             let restricted = self.restricted_member_contacts(&target.addrs);
             if !restricted.is_empty() {

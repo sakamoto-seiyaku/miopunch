@@ -114,7 +114,7 @@ impl BrowserClipboard {
             setup: tokio::sync::Mutex::new(()),
             connection: RefCell::new(None),
         });
-        gate.0.lock().unwrap().clipboard = Some(service.state.clone());
+        gate.attach_clipboard(service.state.clone());
         let owner = Running::new(&service);
         wasm_bindgen_futures::spawn_local(async move {
             let service = owner.0.clone();
@@ -216,7 +216,7 @@ impl BrowserClipboard {
         request: ClipboardRequest,
     ) -> Result<PreparedClipboard, ClipboardError> {
         let claim = ClipboardClaim::new(self.state.clone(), peer, request)?;
-        let baseline = match self.sample(claim.lease()).await {
+        let baseline = match clipboard::sample_current(self.as_ref(), claim.lease()).await {
             Ok(baseline) => baseline,
             Err(failure) => {
                 claim.fail(failure);
@@ -265,7 +265,7 @@ impl BrowserClipboard {
             }
             .map_err(|_| ClipboardError::Transport)?;
             clipboard::begin(&mut stream, initiator).await?;
-            self.sample(lease).await?;
+            clipboard::sample_current(self.as_ref(), lease).await?;
             Ok::<_, ClipboardError>(stream)
         };
         let stream = {
@@ -306,7 +306,7 @@ impl BrowserClipboard {
             .map_err(|_| ClipboardError::Denied)?;
         if !matches!(saved.stage(), "Complete" | "GuestActive")
             || !clipboard::permitted(
-                &saved.service_access().map_err(|_| ClipboardError::Denied)?,
+                saved.service_access().map_err(|_| ClipboardError::Denied)?.as_ref(),
                 lease.peer,
             )
         {
@@ -332,7 +332,9 @@ impl ClipboardHost for BrowserClipboard {
         self.check(lease)?;
         let text = clipboard_read().await.map_err(read_failure)?;
         self.check(lease)?;
-        if text.is_null() {
+        if text.is_undefined() {
+            Err(ClipboardError::SnapshotChanged)
+        } else if text.is_null() {
             Ok(None)
         } else {
             text.as_string().map(Some).ok_or(ClipboardError::Read)

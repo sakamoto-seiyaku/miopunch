@@ -112,3 +112,40 @@ Cargo.toml.orig (Cargo generates that reserved member); the original file and
 licenses remain in the repository. Default features and runtime algorithms are
 unchanged. Source-package verification and the companion Noq fork's explicit
 patch requirements are documented in docs/notes/2026-10-19-vendor-distribution.md.
+
+## Stream scheduling, NAT traversal and path retirement
+
+The following changes also apply relative to the pinned 1.3.0 release.
+
+- **Member stream credit.** With the control reserve enabled, a positive
+  bidirectional limit grants one additional stream for connection maintenance,
+  up to the QUIC stream limit. The receiver promptly returns released credit
+  through MAX_STREAMS. An explicit zero limit grants no additional credit.
+  [Stream limits](src/connection/streams/state.rs)
+- **Business path occupancy.** A business lease updates its path count when it
+  is assigned or released. Opening a stream compares the candidate path counts.
+  Pending STREAM frames keep their own path assignment until they drain.
+  [Stream state](src/connection/streams/state.rs)
+
+- **STREAM scheduling.** Pending senders are indexed by their assigned path.
+  When unassigned work is eligible, the packet builder compares its queue head
+  with the selected path's queue head, using priority and the existing fairness
+  setting. Single-path senders use the unassigned queue. When the caller
+  supplies multiple business paths, new business streams prefer the least
+  occupied eligible path. Releasing a business stream ends its occupancy count.
+  Its send half can still drain on that path through FIN. Retiring the path
+  returns its senders to the unassigned queue. The stream tests cover priority,
+  both fairness settings, release and FIN. [Queue implementation](src/connection/streams/mod.rs) · [Assignment and regressions](src/connection/streams/state.rs)
+- **QUIC NAT traversal.** The fork tracks remaining probe attempts per address
+  and can pause or defer probing by address family. A matching response retires
+  the outstanding challenge. By default the server rejects excess REACH_OUT
+  addresses at its negotiated limit. With independent families enabled, it
+  can replace an entry of the other family within that same limit so a paused
+  family cannot consume all slots. The regression cases exercise a full paused
+  family, late candidates, retry counts and backoff. [Traversal state and regressions](src/n0_nat_traversal.rs)
+- **PATH_ABANDON.** The receiver checks multipath negotiation and the advertised
+  path ID limit. The first remote close marks an existing path as draining
+  and starts a three-PTO timer. An unused ID also gets a timer, using the
+  configured initial RTT. Each ID replenishes path credit once. The multipath
+  tests cover duplicate abandonment of an unopened path, the advertised limit
+  and continued data on a surviving path. [Frame processing](src/connection/mod.rs) · [Multipath regressions](src/tests/multipath.rs)

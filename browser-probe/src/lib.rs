@@ -201,6 +201,10 @@ mod rtc_wire;
 
 #[path = "../../src/applied_history.rs"]
 mod applied_history;
+mod saved_services;
+mod pending_management;
 
 #[path = "../../src/member_service.rs"]
 mod member_service;
+#[path = "../../src/member_message.rs"]
+mod member_message;

@@ -154,7 +154,7 @@ impl SavedNode {
             .is_some_and(|id| auth.membership_authorization_valid(id, self.identity()))
     }
 
-    fn rotation_auth(&self) -> Result<ManagementAuth, JsValue> {
+    fn rotation_auth(&self) -> Result<Arc<ManagementAuth>, JsValue> {
         let auth = self.verify()?.ok_or_else(rejected)?;
         if !self.local_membership(&auth) {
             return Err(rejected());
@@ -307,7 +307,7 @@ impl SavedNode {
         if let Some(progress) = rotation.completed_progress(anchor.root).map_err(error)? {
             return Ok(Some(progress));
         }
-        let retained = self.retained(&self.verify()?.ok_or_else(rejected)?)?;
+        let retained = self.retained(self.management_view()?.ok_or_else(rejected)?.as_ref())?;
         let mut acknowledged = Vec::new();
         for (key, signed) in &self.rotation.as_ref().unwrap().acknowledgements {
             let peer = verify_ack(signed, &rotation).map_err(error)?;
@@ -386,7 +386,7 @@ impl SavedNode {
         }
         let key = SigningKey::from_bytes(&self.key);
         let ack = rotation.sign_ack(&key).map_err(error)?;
-        let retained = self.retained(&self.rotation_auth()?)?;
+        let retained = self.retained(self.rotation_auth()?.as_ref())?;
         let state = self.rotation.as_mut().unwrap();
         state.staged = Some(bytes);
         state
@@ -474,24 +474,7 @@ impl BrowserGate {
             }
             None => {}
         }
-        let gate = self.0.lock().unwrap();
-        let stable = connection.stable_id();
-        if !gate.control_sessions.get(&stable).is_some_and(|session| {
-            session.alpn == connection.alpn()
-                && session.peer == connection.remote_id()
-                && session.permitted(saved)
-        }) || connection.alpn() == ADMISSION_ROTATION_ALPN
-            && !Self::proved_id_current(
-                &gate,
-                saved,
-                stable,
-                connection.remote_id(),
-                connection.alpn(),
-            )
-        {
-            return Err(rejected());
-        }
-        Ok(())
+        self.check_rotation_session(saved, connection)
     }
 }
 
@@ -599,7 +582,7 @@ async fn receive_rotation(
     let (history, verified) = if let Some(history) = offer.inline {
         (history, None)
     } else {
-        let previous = gate.service_snapshot()?.rotation_history;
+        let previous = gate.service_snapshot()?.rotation_history.clone();
         let (authorization, records, verified) = wire_io(
             deadline,
             crate::admission_history_wire::receive(
@@ -805,7 +788,7 @@ async fn send_rotation(
         gate.update_saved(|saved| {
             is_same_rotation(saved, &rotation)?;
             gate.check_rotation_contact(saved, connection, peer, profile)?;
-            let retained = saved.retained(&saved.rotation_auth()?)?;
+            let retained = saved.retained(saved.rotation_auth()?.as_ref())?;
             let receipts = crate::admission_rotation_wire::verify_delivery_acks(
                 &rotation, peer, &retained, ack, forwarded,
             ).map_err(error)?;
@@ -876,7 +859,7 @@ impl SavedNode {
         {
             return Ok(true);
         }
-        let retained = self.retained(&self.rotation_auth()?)?;
+        let retained = self.retained(self.rotation_auth()?.as_ref())?;
         if rotation.proposal.initiator != *self.identity().as_bytes()
             || retained
                 .iter()
@@ -976,7 +959,7 @@ impl RotationRuntime {
             .map(|resources| resources.maintenance.clone())
             .unwrap_or_default();
         let interval = Duration::from_millis(policy.exploration_interval_ms);
-        let mut changes = gate.0.lock().unwrap().changes.subscribe();
+        let mut changes = gate.subscribe();
         let confirmation = self.confirmation.clone();
         let commit_gate = gate.clone();
         let commit_cancel = cancel.clone();
@@ -1032,7 +1015,7 @@ impl RotationRuntime {
             }
         });
         let endpoint = network.endpoint.clone();
-        let mut changes = gate.0.lock().unwrap().changes.subscribe();
+        let mut changes = gate.subscribe();
         self.spawn(async move {
             let delay = Duration::from_millis(policy.path_retry_base_ms);
             let mut operation = None;

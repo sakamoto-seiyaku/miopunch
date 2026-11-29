@@ -640,15 +640,18 @@ struct OutboundCircuit {
 
 #[derive(Debug)]
 struct QueuedPacket {
-    bytes: Vec<u8>,
+    frame: Vec<u8>,
     traffic: Arc<Traffic>,
 }
 
 impl QueuedPacket {
-    fn new(bytes: Vec<u8>, traffic: Arc<Traffic>) -> Self {
+    fn new(datagram: &[u8], traffic: Arc<Traffic>) -> Self {
+        let mut frame = Vec::with_capacity(2 + datagram.len());
+        frame.extend_from_slice(&(datagram.len() as u16).to_be_bytes());
+        frame.extend_from_slice(datagram);
         let current = traffic.outbound_outstanding.fetch_add(1, Ordering::Relaxed) + 1;
         traffic.outbound_peak.fetch_max(current, Ordering::Relaxed);
-        Self { bytes, traffic }
+        Self { frame, traffic }
     }
 }
 
@@ -721,11 +724,19 @@ struct TcpEndpoint {
 }
 
 #[derive(Debug)]
-struct TcpMapping(portmapper::Client);
+struct TcpMapping {
+    client: portmapper::Client,
+    // Network replacement and endpoint shutdown share one owner. Otherwise a
+    // replacement could enqueue activation just after shutdown's deactivation.
+    changes: tokio::sync::Mutex<()>,
+}
 
 impl CustomEndpointShutdown for TcpMapping {
     fn close(&self) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        Box::pin(self.0.deactivate_and_wait())
+        Box::pin(async {
+            let _change = self.changes.lock().await;
+            self.client.deactivate_and_wait().await;
+        })
     }
 }
 
@@ -923,30 +934,28 @@ impl CustomTransport for TcpTransport {
                 .as_ref()
                 .is_none_or(|policy| policy.allows_custom(&TcpTransport::address(local)))
         {
-            // NAT-PMP targets the default gateway's local address. A listener
-            // bound only to some other interface cannot receive that mapping.
-            let compatible = local.ip().is_unspecified()
-                || netwatch::interfaces::HomeRouter::new()
-                    .is_some_and(|router| router.my_ip == Some(local.ip()));
-            compatible.then(|| {
-                let client = portmapper::Client::new(portmapper::Config {
+            // Keep consent even when the initial network has no usable
+            // gateway. The interface owner activates only compatible bindings.
+            Some(Arc::new(TcpMapping {
+                client: portmapper::Client::new(portmapper::Config {
                     enable_upnp: false,
                     enable_pcp: false,
                     enable_nat_pmp: true,
                     protocol: portmapper::Protocol::Tcp,
-                });
-                client.update_local_port(local.port().try_into().unwrap());
-                Arc::new(TcpMapping(client))
-            })
+                }),
+                changes: tokio::sync::Mutex::new(()),
+            }))
         } else {
             None
         };
         let mut external = mapping
             .as_ref()
-            .map(|mapping| mapping.0.watch_external_address());
+            .map(|mapping| mapping.client.watch_external_address());
         let announced = addresses.clone();
         let network_changed = shared.network_changed.clone();
         let network_shared = shared.clone();
+        let network_mapping = mapping.clone();
+        let mut address_shutdown = shared.shutdown.subscribe();
         let address_task = tokio::spawn(async move {
             use n0_watcher::Watcher;
             let monitor = match netwatch::netmon::Monitor::new().await {
@@ -957,7 +966,12 @@ impl CustomTransport for TcpTransport {
                 }
             };
             let mut interfaces = monitor.interface_state();
+            let mut activity = monitor.network_activity();
+            let mut mapped_gateway = None;
             loop {
+                if *address_shutdown.borrow() {
+                    break;
+                }
                 let state = interfaces.get();
                 let source_exists = |source: std::net::IpAddr| state.interfaces.values().any(|interface| {
                     interface.is_up() && interface.addrs().any(|address| {
@@ -970,6 +984,20 @@ impl CustomTransport for TcpTransport {
                     let channel = channel.lock().unwrap();
                     if channel.local_addr.is_some_and(|local| !source_exists(local.ip())) {
                         channel.cancel.send_replace(true);
+                    }
+                }
+                if let Some(mapping) = &network_mapping {
+                    // A mapping belongs to its real source and gateway, not
+                    // just the listener port. Route-only changes can preserve
+                    // the entire interface snapshot and still change this pair.
+                    let gateway = tcp_mapping_gateway(local, &state);
+                    if gateway != mapped_gateway {
+                        let _change = mapping.changes.lock().await;
+                        mapping.client.deactivate_and_wait().await;
+                        mapped_gateway = gateway;
+                        if gateway.is_some() && !*address_shutdown.borrow() {
+                            mapping.client.update_local_port(local.port().try_into().unwrap());
+                        }
                     }
                 }
                 let mut candidates = BTreeSet::new();
@@ -1005,7 +1033,9 @@ impl CustomTransport for TcpTransport {
                 }
                 announced.set(candidates.into_iter().collect()).ok();
                 tokio::select! {
+                    _ = address_shutdown.changed() => break,
                     _ = interfaces.updated() => {},
+                    _ = activity.updated() => {},
                     _ = network_changed.notified() => { let _ = monitor.network_change().await; },
                     _ = async { match external.as_mut() { Some(watch) => { let _ = watch.changed().await; }, None => std::future::pending().await } } => {},
                 }
@@ -1020,6 +1050,26 @@ impl CustomTransport for TcpTransport {
             mapping,
         }))
     }
+}
+
+fn tcp_mapping_gateway(
+    listener: SocketAddr,
+    interfaces: &netwatch::interfaces::State,
+) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    let router = netwatch::interfaces::HomeRouter::new()?;
+    let (Some(std::net::IpAddr::V4(source)), std::net::IpAddr::V4(gateway)) =
+        (router.my_ip, router.gateway)
+    else {
+        return None;
+    };
+    // An explicit listener on a different interface cannot receive packets
+    // forwarded by this gateway; wildcard listeners can follow network moves.
+    (listener.is_ipv4()
+        && (listener.ip().is_unspecified() || listener.ip() == source)
+        && interfaces.interfaces.values().any(|interface| {
+            interface.is_up() && interface.addrs().any(|address| address.addr() == source)
+        }))
+    .then_some((source, gateway))
 }
 
 impl CustomEndpoint for TcpEndpoint {
@@ -1136,7 +1186,7 @@ impl CustomSender for TcpSender {
                 "TCP carrier closed",
             ))),
             Poll::Ready(Ok(())) => {
-                let packet = QueuedPacket::new(transmit.contents.to_vec(), self.0.traffic.clone());
+                let packet = QueuedPacket::new(transmit.contents, self.0.traffic.clone());
                 Pin::new(&mut channel.sender)
                     .start_send(packet)
                     .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "TCP carrier closed"))?;
@@ -1292,6 +1342,9 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
             return Err(io::Error::new(io::ErrorKind::Interrupted, "TCP endpoint closed"));
         }
         if early_cancel.as_ref().is_some_and(|cancel|*cancel.borrow()) {return Err(io::Error::new(io::ErrorKind::Interrupted,"TCP attempt canceled"));}
+        // QUIC schedules its own ACKs and paced datagrams. Holding a short
+        // carrier frame for a TCP ACK delays progress in both directions.
+        stream.set_nodelay(true)?;
         let socket_local = stream.local_addr()?;
         // This guard follows the real connected socket while its carrier
         // preface is still pending. A tentative lease may release physical
@@ -1365,18 +1418,13 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
         let traffic = shared.traffic.clone();
         let mut writer_task = tokio::spawn(async move {
             while let Some(packet) = queue.next().await {
-                tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    writer
-                        .write_all(&(packet.bytes.len() as u16).to_be_bytes())
-                        .await?;
-                    writer.write_all(&packet.bytes).await
-                })
+                tokio::time::timeout(std::time::Duration::from_secs(5), writer.write_all(&packet.frame))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP write timeout"))??;
                 traffic.sent_packets.fetch_add(1, Ordering::Relaxed);
                 traffic
                     .sent_bytes
-                    .fetch_add(packet.bytes.len() as u64, Ordering::Relaxed);
+                    .fetch_add((packet.frame.len() - 2) as u64, Ordering::Relaxed);
             }
             Ok::<(), io::Error>(())
         });

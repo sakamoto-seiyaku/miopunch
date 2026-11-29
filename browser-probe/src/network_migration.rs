@@ -390,8 +390,7 @@ impl Worker {
             // Only network awaits are cancellable. A write already started
             // must finish installing its snapshot before explicit close.
             let step = self.step(&mut last_peer).await;
-            self.gate.0.lock().unwrap().migration_failure =
-                step.as_ref().err().and_then(JsValue::as_string);
+            self.gate.record_migration_failure(step.as_ref().err().and_then(JsValue::as_string));
             let wait = async {
                 if step.unwrap_or(true) {
                     sleep(RETRY).await;
@@ -473,20 +472,7 @@ impl Worker {
         peer: iroh_base::EndpointId,
         alpn: &'static [u8],
     ) -> Result<ScopedDial, JsValue> {
-        let gate = BrowserGate(Default::default(), Default::default(), self.gate.2.clone());
-        {
-            let active = self.gate.0.lock().unwrap();
-            let mut state = gate.0.lock().unwrap();
-            state.lease = Some(lease);
-            state.migration_owner = Some(Arc::downgrade(&self.gate.0));
-            state.rtc_capability = active.rtc_capability.clone();
-            state.member_data = active.member_data.clone();
-            #[cfg(feature = "rtc-probe")]
-            {
-                state.rtc = active.rtc.clone();
-            }
-        }
-        gate.install(saved);
+        let gate = self.gate.migration_scope(saved, lease);
         let address = saved.address_for(peer)?;
         let preferred = saved
             .complete_invitation
@@ -727,7 +713,7 @@ impl Worker {
         let incoming = self
             .network_until(deadline, async {
                 outbound
-                    .exchange_resuming(&connection, target.invitation()?.anchor, auth.clone(), |records| {
+                    .exchange_resuming(&connection, target.invitation()?.anchor, auth.as_ref().clone(), |records| {
                         let gate = self.gate.clone();
                         let cancel = self.cancel.clone();
                         let capture = capture.clone();
@@ -751,7 +737,7 @@ impl Worker {
                                         || target.generation != expected.2
                                         || target.secret != expected.3
                                         || !capture.is_current(
-                                            &target.verify()?.ok_or_else(rejected)?,
+                                            target.management_view()?.ok_or_else(rejected)?.as_ref(),
                                             target.identity(),
                                         )
                                     {

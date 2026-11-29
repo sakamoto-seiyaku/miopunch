@@ -117,6 +117,19 @@ pub enum Command {
     WebResult {
         job: String,
     },
+    WebResponseBegin {
+        address: iroh::EndpointAddr,
+        url: String,
+        #[serde(default)]
+        method: Option<String>,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+        #[serde(default)]
+        body: String,
+    },
+    WebResponseRead {
+        job: String,
+    },
     WebCancel {
         job: String,
     },
@@ -487,10 +500,25 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
         }
         #[cfg(feature = "replica-test-hooks")]
         Command::MigrationControlOnly { enabled } => {
-            use crate::{admission_gate::{ADMISSION_REQUEST_ALPN, PRECODE_REQUEST_ALPN}, connection_coordinator::ADMISSION_RECEIPT_ALPN};
-            client.runtime().node.lock().await.gate.restrict_lifecycle(enabled.then(|| [
-                ADMISSION_REQUEST_ALPN.to_vec(), PRECODE_REQUEST_ALPN.to_vec(), ADMISSION_RECEIPT_ALPN.to_vec(),
-            ].into_iter().collect()));
+            use crate::{
+                admission_gate::{ADMISSION_REQUEST_ALPN, PRECODE_REQUEST_ALPN},
+                connection_coordinator::ADMISSION_RECEIPT_ALPN,
+            };
+            client
+                .runtime()
+                .node
+                .lock()
+                .await
+                .gate
+                .restrict_lifecycle(enabled.then(|| {
+                    [
+                        ADMISSION_REQUEST_ALPN.to_vec(),
+                        PRECODE_REQUEST_ALPN.to_vec(),
+                        ADMISSION_RECEIPT_ALPN.to_vec(),
+                    ]
+                    .into_iter()
+                    .collect()
+                }));
             Ok(json!({"enabled":enabled}))
         }
         Command::TerminalEnable {
@@ -556,7 +584,28 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
         Command::WebDisable => client.disable_web().await,
         Command::WebStatus => Ok(client.web_status()),
         Command::WebResult { job } => client.web_request_result(&job),
+        Command::WebResponseRead { job } => client.read_web_response(&job).await,
         Command::WebCancel { job } => client.cancel_web_request(&job).await,
+        Command::WebResponseBegin {
+            address,
+            url,
+            method,
+            headers,
+            body,
+        } => {
+            use base64::Engine;
+            client
+                .begin_web_response(
+                    address,
+                    crate::web::WebRequest {
+                        url,
+                        method: method.unwrap_or_else(|| "GET".into()),
+                        headers,
+                        body: base64::engine::general_purpose::STANDARD.decode(body)?,
+                    },
+                )
+                .await
+        }
         Command::WebBegin {
             address,
             url,
@@ -660,17 +709,31 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             client.restore_management_authority(address).await
         }
         Command::ManagementRecoveryStatus => client.management_recovery_status().await,
-        Command::BeginAdmissionRotation { card_path, password_path } => {
+        Command::BeginAdmissionRotation {
+            card_path,
+            password_path,
+        } => {
             let card = read_optional_recovery_card(card_path, password_path)?;
-            Ok(rotation_progress_json(client.begin_admission_rotation(card.as_ref()).await?))
+            Ok(rotation_progress_json(
+                client.begin_admission_rotation(card.as_ref()).await?,
+            ))
         }
-        Command::ConfirmAdmissionRotation { rotation, card_path, password_path } => {
+        Command::ConfirmAdmissionRotation {
+            rotation,
+            card_path,
+            password_path,
+        } => {
             let mut id = [0; 16];
             hex::decode_to_slice(rotation, &mut id)?;
             let card = read_optional_recovery_card(card_path, password_path)?;
-            Ok(rotation_progress_json(client.confirm_admission_rotation(id, card.as_ref()).await?))
+            Ok(rotation_progress_json(
+                client.confirm_admission_rotation(id, card.as_ref()).await?,
+            ))
         }
-        Command::RotationProgress => Ok(client.rotation_progress().await?.map_or(Value::Null, rotation_progress_json)),
+        Command::RotationProgress => Ok(client
+            .rotation_progress()
+            .await?
+            .map_or(Value::Null, rotation_progress_json)),
         Command::CustodyStatus => client.credential_custody().await,
         Command::CustodyPropose { recipient } => client.propose_credential_custody(recipient).await,
         Command::CustodyAccept { offer } => client.accept_credential_custody(offer).await,
@@ -744,10 +807,20 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             .begin_network_migration(&read_invitation(&invitation_path)?)
             .await?
             .public_json()),
-        Command::MigrationProgress => Ok(json!(client.migration_progress().map(|progress| progress.public_json()))),
-        Command::ConfirmMigrationSourceExit { card_path, password_path } => {
+        Command::MigrationProgress => Ok(json!(
+            client
+                .migration_progress()
+                .map(|progress| progress.public_json())
+        )),
+        Command::ConfirmMigrationSourceExit {
+            card_path,
+            password_path,
+        } => {
             let card = read_optional_recovery_card(card_path, password_path)?;
-            Ok(client.confirm_migration_source_exit(card.as_ref()).await?.public_json())
+            Ok(client
+                .confirm_migration_source_exit(card.as_ref())
+                .await?
+                .public_json())
         }
         Command::StateSnapshot => Ok(state_snapshot_json(client.state_snapshot().await?)),
         Command::SetDeviceDisplayName { display_name } => {
@@ -848,9 +921,17 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             json!({"requests":client.requests_with_display_names().await?.iter()
                 .map(|(request, name)| admission_request_json(request, name.as_deref())).collect::<Vec<_>>()}),
         ),
-        Command::AdmissionHistory => Ok(json!(client.admission_history_with_display_names().await?.iter()
-            .map(|(entry, name)| crate::device_name::with_display_name(entry.public_json(), name.as_deref()))
-            .collect::<Vec<_>>())),
+        Command::AdmissionHistory => Ok(json!(
+            client
+                .admission_history_with_display_names()
+                .await?
+                .iter()
+                .map(|(entry, name)| crate::device_name::with_display_name(
+                    entry.public_json(),
+                    name.as_deref()
+                ))
+                .collect::<Vec<_>>()
+        )),
         Command::Approve {
             applicant,
             request_id,
@@ -892,8 +973,13 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             let stage = match client.check_membership_removal(address).await {
                 Ok(true) => "Removed",
                 Ok(false) => "NoNotice",
-                Err(error) if error.downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut) => "TemporarilyUnreachable",
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut) =>
+                {
+                    "TemporarilyUnreachable"
+                }
                 Err(error) => return Err(error),
             };
             Ok(json!({"stage": stage}))

@@ -105,6 +105,7 @@ async fn offline_lan_member() {
             }
         }
         let ipv6_only = std::env::var("MIO_LAN_IPV6_ONLY").is_ok();
+        let ula_only = std::env::var("MIO_LAN_ULA_ONLY").is_ok();
         let other = if role == "server" { "client" } else { "server" };
         let peer = std::fs::read_to_string(directory.join(format!("{other}.id"))).unwrap().parse().unwrap();
         let started = std::time::Instant::now();
@@ -124,10 +125,13 @@ async fn offline_lan_member() {
             let local_index: u32 = std::env::var("MIO_LAN_IFINDEX").unwrap().parse().unwrap();
             assert!(paths.iter().any(|path| path.is_selected() && matches!(path.remote_addr(), iroh::TransportAddr::Ip(std::net::SocketAddr::V6(addr)) if addr.ip().is_unicast_link_local() && addr.scope_id()==local_index)));
         }
+        if ula_only {
+            assert!(paths.iter().any(|path| path.is_selected() && matches!(path.remote_addr(), iroh::TransportAddr::Ip(std::net::SocketAddr::V6(addr)) if addr.ip().segments()[0] == 0xfd00 && addr.scope_id()==0)));
+        }
         let again = client.ping(target).await.unwrap();
         assert_eq!(again["reply"], "PONG");
         assert_eq!(client.test_member_connection(peer).await.unwrap().stable_id(), stable_id);
-        println!("LAN_DATA_OK role={role} ipv6_only={ipv6_only} elapsed_ms={} paths={paths:?} reply={reply}", started.elapsed().as_millis());
+        println!("LAN_DATA_OK role={role} ipv6_only={ipv6_only} ula_only={ula_only} elapsed_ms={} paths={paths:?} reply={reply}", started.elapsed().as_millis());
         std::fs::write(directory.join(format!("{role}.done")), b"data received").unwrap();
         while !directory.join(format!("{other}.done")).exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;

@@ -4,6 +4,41 @@
 implements stories 53/54 under the current M107 non-UI scope.
 The earlier inner-Web prototype remains historical exploration.
 
+## Incremental content responses, 2026-11-29
+
+Native and browser content hosts now use the Web module's incremental response
+interface. `NativeClient::begin_web_response` / `BrowserNetwork.begin_web_response`
+returns a handle; `read_web_response` polls one `head`, `chunk`, `finished` or
+`failed` event. A pending poll returns `pending: true`. The native JSON-lines
+names are `web_response_begin` and `web_response_read`; `web_cancel` and
+`cancel_web_request` cancel either response kind and join its owner. A terminal
+event consumes the streaming handle. A failed or truncated response never
+produces the normal `finished` event.
+
+The shared reader keeps the existing header, request and 8 MiB response limits
+and the existing wire receipt. Each streaming owner has four queued 64 KiB
+records, with backpressure on further reads. Its pump can additionally hold the
+record currently waiting to enter that queue. Native's sixteen and Browser's
+eight handle limits count both response kinds. The content gateway forwards
+headers and chunks as they arrive and cancels its exact handle when the content
+reader closes. Cookie, redirect, target-origin and content-isolation rules use
+the same header handling as the original response path.
+
+`request_web`, `begin_web_request` and their existing result operations retain
+their one-response return format. Those explicit calls still collect a complete
+bounded body; this compatibility path has the corresponding retention cost.
+The new normal content path does not wait for that full-body/Base64 result.
+The receipt means the SDK received the complete allowed body, independently of
+when the renderer finishes consuming it.
+
+HTTP target waits retain a cumulative thirty-second budget, a fifteen-second
+limit on each response-head/body read, and the existing ten-second connection
+limit. Only time actually awaiting the target spends that budget. Waiting to
+write the authorized peer's business stream does not expire the target's next
+read. A real paused-consumer regression holds one healthy response for seventeen
+seconds, then reads the complete 8,323,072 bytes; genuinely stalled header reads
+still fail at fifteen seconds and cumulative upstream waits at thirty seconds.
+
 Status (2026-10-29): the M119 non-UI acceptance criteria are satisfied.
 The [final evidence mapping](../evidence/m119-windows-host-2026-10-25/m119-acceptance-20261029.json)
 combines both Windows/Linux roles, current Native and browser regressions,

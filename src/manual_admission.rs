@@ -151,18 +151,18 @@ fn tls_key(id: EndpointId) -> Result<VerifyingKey, ManualAdmissionError> {
 
 // One admission wire implementation for standalone networks and the running SDK.
 // Only the running SDK shares its node with other requests and observers.
-enum AdmissionNode<'a> {
+pub(crate) enum AdmissionNode<'a> {
     Direct(&'a mut NativeNetwork),
     Shared(&'a tokio::sync::Mutex<NativeNetwork>),
 }
 
-enum AdmissionNodeGuard<'a> {
+pub(crate) enum AdmissionNodeGuard<'a> {
     Direct(&'a mut NativeNetwork),
     Shared(tokio::sync::MutexGuard<'a, NativeNetwork>),
 }
 
 impl AdmissionNode<'_> {
-    async fn lock(&mut self) -> AdmissionNodeGuard<'_> {
+    pub(crate) async fn lock(&mut self) -> AdmissionNodeGuard<'_> {
         match self {
             Self::Direct(node) => AdmissionNodeGuard::Direct(node),
             Self::Shared(node) => AdmissionNodeGuard::Shared(node.lock().await),

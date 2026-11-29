@@ -355,6 +355,26 @@ where
     }
 }
 
+/// A checked change which can be published after an external transaction commits.
+/// Apply it only to the unchanged state from which it was prepared.
+pub struct PreparedGroupOperation<ID: Author, OP: OperationId + Ord, M, C> {
+    operation: M,
+    next: GroupCrdtState<ID, OP, M, C>,
+    incremental: bool,
+}
+
+impl<ID, OP, M, C> PreparedGroupOperation<ID, OP, M, C>
+where
+    ID: Author,
+    OP: OperationId + Ord,
+    M: Operation<ID, OP, C>,
+    C: Conditions,
+{
+    pub fn members(&self, group_id: ID) -> Vec<(ID, Access<C>)> {
+        self.next.members(group_id)
+    }
+}
+
 /// State object for `GroupCrdt` containing an orderer state and the inner
 /// state.
 #[derive(Clone, Debug)]
@@ -575,6 +595,67 @@ where
             *y = next;
         }
         Ok(())
+    }
+
+    /// Prepare a checked append without changing the supplied state. The ordered
+    /// case retains only the new membership snapshot. Concurrent rebuilds keep
+    /// their isolated complete result until publication.
+    #[allow(clippy::type_complexity)]
+    pub fn prepare_checked(
+        y: &GroupCrdtState<ID, OP, M, C>,
+        operation: &M,
+        check: impl FnOnce(Option<&GroupMembersState<GroupMember<ID>, C>>, &M) -> bool,
+    ) -> Result<PreparedGroupOperation<ID, OP, M, C>, CheckedGroupCrdtError<ID, OP, M, C, RS>> {
+        let snapshot = Self::prepare_operation(y, operation, |causal, operation| {
+            if check(causal, operation) {
+                Ok(())
+            } else {
+                Err(CheckedGroupCrdtError::PolicyRejected(operation.id()))
+            }
+        })?;
+        let incremental = snapshot.is_some();
+        let mut next = if incremental { Self::init() } else { y.clone() };
+        if incremental {
+            // Other heads can remain with a resolver that accepts concurrent
+            // appends without rebuilding. Include them in the preview only.
+            let dependencies: HashSet<_> = operation.dependencies().into_iter().collect();
+            for head in y.inner.heads().difference(&dependencies) {
+                next.inner.graph.add_node(*head);
+                if let Some(state) = y.inner.states.get(head) {
+                    next.inner.states.insert(*head, state.clone());
+                }
+            }
+        }
+        Self::add_operation(&mut next, operation);
+        if let Some(snapshot) = snapshot {
+            next.inner.states.insert(operation.id(), snapshot);
+        } else {
+            next.inner = RS::process(next.inner).map_err(GroupCrdtError::Resolver)?;
+        }
+        Ok(PreparedGroupOperation {
+            operation: operation.clone(),
+            next,
+            incremental,
+        })
+    }
+
+    /// Publish a previously checked change into its unchanged source state.
+    pub fn apply_prepared(
+        y: &mut GroupCrdtState<ID, OP, M, C>,
+        mut prepared: PreparedGroupOperation<ID, OP, M, C>,
+    ) {
+        if prepared.incremental {
+            Self::add_operation(y, &prepared.operation);
+            let snapshot = prepared
+                .next
+                .inner
+                .states
+                .remove(&prepared.operation.id())
+                .expect("prepared membership snapshot");
+            y.inner.states.insert(prepared.operation.id(), snapshot);
+        } else {
+            *y = prepared.next;
+        }
     }
 
     #[allow(clippy::type_complexity)]

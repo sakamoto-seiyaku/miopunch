@@ -242,6 +242,7 @@ impl BrowserNetwork {
             return Err(rejected());
         }
         self.refresh_service_snapshot().await?;
+        let offered_tips = auth.tips();
         let mut next = self
             .saved
             .with_verified_management_history(records, Some(auth), network)?;
@@ -252,6 +253,7 @@ impl BrowserNetwork {
             statement,
             signature: signature.to_vec(),
             phase: 1,
+            offered_tips: Vec::new(),
         };
         next.admissions_open()?;
         let index = next.retain_live_proof(proof)?;
@@ -291,7 +293,7 @@ impl BrowserNetwork {
                                 member: GroupMember::Individual(self.saved.identity()),
                                 access: Access::manage(),
                             },
-                            dependencies: auth.tips(),
+                            dependencies: offered_tips,
                         },
                     },
                 )
@@ -305,6 +307,7 @@ impl BrowserNetwork {
         next.authorization = Some(id);
         next.recovery.as_mut().unwrap().authorization = Some(id);
         next.served_recoveries[index].authorization = Some(id);
+        next.served_recoveries[index].offered_tips.clear();
         // A fresh TLS proof refreshes a completed attempt without rolling its
         // durable completion back while the same grant is delivered again.
         next.served_recoveries[index].phase = next.served_recoveries[index].phase.max(2);
@@ -395,27 +398,32 @@ async fn serve_inner(
         return Err(rejected());
     }
     let attempt = recovery_wire(deadline, recv_fixed::<16>(&exchange)).await?;
-    let (mut next, version) = gate.snapshot().await?;
-    next.admissions_open()?;
-    let index = next.retain_live_proof(ServedRecovery {
-        target,
-        attempt,
-        authorization: None,
-        statement,
-        signature: signature.to_vec(),
-        phase: 1,
-    })?;
-    let auth = next.verify()?.ok_or_else(rejected)?;
-    let existing = next.served_recoveries[index].authorization;
-    if existing.is_some_and(|id| !auth.administrator_authorization_valid(id, target)) {
-        return Err(rejected());
-    }
-    version.commit(&next).await?;
-    recovery_wire(
-        deadline,
-        send_history(&exchange, network, &next.records, &existing),
-    )
-    .await?;
+    let (records, existing) = gate.update_saved_owned(move |next| {
+        next.admissions_open()?;
+        let index = next.retain_live_proof(ServedRecovery {
+            target,
+            attempt,
+            authorization: None,
+            statement,
+            signature: signature.to_vec(),
+            phase: 1,
+            offered_tips: Vec::new(),
+        })?;
+        let auth = next.verify()?.ok_or_else(rejected)?;
+        let existing = next.served_recoveries[index].authorization;
+        if existing.is_some_and(|id| !auth.administrator_authorization_valid(id, target)) {
+            return Err(rejected());
+        }
+        if existing.is_none() {
+            let tips = auth.tips();
+            let offers = &mut next.served_recoveries[index].offered_tips;
+            if !offers.contains(&tips) {
+                offers.push(tips);
+            }
+        }
+        Ok((next.records.clone(), existing))
+    }).await?;
+    recovery_wire(deadline, send_history(&exchange, network, &records, &existing)).await?;
     let grant = recovery_wire(deadline, recv_frame(&exchange, 256 * 1024)).await?;
     let header = Header::<ManagementExtension>::decode(&grant).map_err(error)?;
     let id = Hash::digest(&grant);
@@ -426,25 +434,27 @@ async fn serve_inner(
     {
         return Err(rejected());
     }
-    let (mut next, version) = gate.snapshot().await?;
-    let auth = next.verify()?.ok_or_else(rejected)?;
-    next.admissions_open()?;
-    let index = next.proof_index(target, attempt).ok_or_else(rejected)?;
-    if let Some(existing) = next.served_recoveries[index].authorization {
-        if existing != id || !auth.administrator_authorization_valid(id, target) {
-            return Err(rejected());
+    gate.update_saved_owned(move |next| {
+        let auth = next.verify()?.ok_or_else(rejected)?;
+        next.admissions_open()?;
+        let index = next.proof_index(target, attempt).ok_or_else(rejected)?;
+        if let Some(existing) = next.served_recoveries[index].authorization {
+            if existing != id || !auth.administrator_authorization_valid(id, target) {
+                return Err(rejected());
+            }
+        } else {
+            if auth.has_author_log_id(network.root, header.extensions.log_id)
+                || !next.served_recoveries[index].offered_tips.contains(&header.extensions.group.dependencies)
+            {
+                return Err(rejected());
+            }
+            *next = next.merge_records(vec![(grant, None)])?;
         }
-    } else {
-        if auth.has_author_log_id(network.root, header.extensions.log_id)
-            || header.extensions.group.dependencies != auth.tips()
-        {
-            return Err(rejected());
-        }
-        next = next.merge_records(vec![(grant, None)])?;
-    }
-    next.served_recoveries[index].authorization = Some(id);
-    next.served_recoveries[index].phase = next.served_recoveries[index].phase.max(2);
-    version.commit(&next).await?;
+        next.served_recoveries[index].authorization = Some(id);
+        next.served_recoveries[index].offered_tips.clear();
+        next.served_recoveries[index].phase = next.served_recoveries[index].phase.max(2);
+        Ok(())
+    }).await?;
     files.enforce_access();
     recovery_wire(deadline, send_fixed(&exchange, id.as_bytes())).await?;
     if recovery_wire(deadline, recv_fixed::<4>(&exchange)).await? != *b"AUTH" {
@@ -466,16 +476,17 @@ async fn serve_inner(
     if recovery_wire(deadline, recv_fixed::<4>(&exchange)).await? != *b"SAVE" {
         return Err(rejected());
     }
-    let (mut next, version) = gate.snapshot().await?;
-    let index = next.proof_index(target, attempt).ok_or_else(rejected)?;
-    if !next
-        .verify()?
-        .is_some_and(|a| a.administrator_authorization_valid(id, target))
-    {
-        return Err(rejected());
-    }
-    next.served_recoveries[index].phase = 3;
-    version.commit(&next).await?;
+    gate.update_saved_owned(move |next| {
+        let index = next.proof_index(target, attempt).ok_or_else(rejected)?;
+        if !next
+            .verify()?
+            .is_some_and(|a| a.administrator_authorization_valid(id, target))
+        {
+            return Err(rejected());
+        }
+        next.served_recoveries[index].phase = 3;
+        Ok(())
+    }).await?;
     recovery_wire(deadline, send_fixed(&exchange, b"DONE")).await?;
     recovery_wire(deadline, exchange.finish_send()).await?;
     let _ = n0_future::time::timeout(

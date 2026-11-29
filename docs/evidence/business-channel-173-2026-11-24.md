@@ -4,7 +4,7 @@
 
 ## 当前默认值及依据
 
-`ResourceConfig.business_channel` 的 `ChannelPolicy` 默认恢复窗口为 60,000 ms，每通道每方向为 256 KiB，节点每方向为 2 MiB。配置在原节点资源文件保存并由原生节点启动使用。接收窗口随进度交换，允许两端配置不同额度。
+`ResourceConfig.business_channel` 的 `ChannelPolicy` 默认恢复窗口为 60,000 ms，每通道每方向为 256 KiB，节点每方向的基础池为 2 MiB。配置在原节点资源文件保存并由原生节点启动使用。接收窗口随进度交换，允许两端配置不同额度。
 
 在两节点、两个真实应用 socket、自有回环 MQTT 联系和 TCP 数据路径的 debug 测量中，双向各 4 MiB 共 8 MiB 数据逐字节核对通过，耗时 3.5215 秒，合计约 2.38 MB/s。发送保留峰值每节点为 262,144 字节，接收保留峰值为 65,563 字节。整个测试进程的 RSS 从 60,788 KiB 增至 78,600 KiB，后者包含两节点、独立发送/接收数据数组共 16 MiB 和传输运行时。记录在 `/tmp/miopunch-173-rx-green/measure.log`。
 
@@ -68,3 +68,19 @@ rtk proxy python3 scripts/cargo_cache.py run --output /tmp/mio173-build -- \
 共享模块的最小信用回归通过，纯本地数据流在 0.01 秒内跨满接收预留池完成反向 192 KiB。最终生产协议的 WASM 构建通过（294 Fresh／2 rebuilt）；正式 v3 包随后复用为 296 Fresh／0 rebuilt，`exit=0`、`bindgenExit=0`、`sourceFrozenDuringBuild=true`，回执为 `.artifacts/runs/replica-incremental-final-20261128-v3/build.json`。
 
 ACK-loss 定向构建回执为 `/tmp/miopunch-flow15-ack-loss-build/receipt.json`（466 Fresh／3 rebuilt）。故障注入保持原来的接管／交付确认丢失，新增窗口授信仍可发送；测试先核对目标实际收到前缀，再核对发送端仍保留 4,096 字节未确认数据，然后沿原断流、重接、尾部及半关闭断言完成验收。正式新 Native CLI 的来源和冻结回执为 `.artifacts/runs/terminal-recovery-credit-native-20261128/build.json`，供同版浏览器终端验收使用。
+
+## 终端额外额度与短写复制复核（2026-11-29）
+
+用户确认全部终端共用每节点每方向额外 4 KiB，转发继续拥有完整的默认 2 MiB 基础池，终端还能借用基础池。每通道上限继续为 256 KiB。发送待确认字节、接收预留及已接管字节按创建业务通道时的本端类别计量。空闲终端不会分配或占用这份额外额度。[增补决定](../adr/0021-business-channel-continuity.md)
+
+原策略的独立基线用自有 relay、八条真实 TCP 转发和真实 tmux 终端，将发送池填满至 2,097,152 字节。短命令在 300 毫秒观察期间未产生目标文件，释放转发后 67 毫秒执行，八条转发数据逐字节一致。日志为 `/tmp/miocube-default-quota-relay.log`。
+
+新增额度的正例沿用默认基础池和每通道上限。八条转发在两个方向同时持有完整 2 MiB 发送及接收预留，暂缓其进度回执和应用交付。停顿期间，终端在对端写出 `quota-effect` 的精确内容并读到命令回显，实测 373 毫秒。两个节点的转发占用仍各为 2 MiB，合计峰值受基础池加 4 KiB 约束。随后释放全部转发，八条流两个方向的 256 KiB 载荷均逐字节一致。该项通过耗时 5.31 秒。[真实入口](../../tests/native_service_streams.rs) · [日志](/tmp/miocube-terminal-reserve.log)
+
+业务通道交付现在在一次同步写入 poll 中借用接收 deque，并在该 poll 返回前提交写入前缀。256 KiB 缓冲、每次仅接受 31 字节的对照中，原整缓冲快照累计复制 1,108,509,732 字节，直接借用为零。独立未优化循环分别为 6.407 秒和 9.294 毫秒，该耗时只描述复制循环。实际异步回归另覆盖两段 deque、交替 Pending、取消后重入、精确交付和额度归零，共 16,914 次 poll，通过耗时约 30 毫秒。[交付实现及回归](../../src/business_channel.rs)
+
+新增额度构建收据位于 `/tmp/miocube-terminal-reserve-build/receipt.json`，466 Fresh、4 rebuilt。最终原生集成构件收据为 `/tmp/miocube-terminal-reserve-final-build/receipt.json`（466 Fresh、4 rebuilt）。六项业务通道单元回归通过，覆盖终端额外池共用、基础池借用、转发上限、接收预留重接回收、旧窗口双向交付及取消后短写重入。
+
+同轮复核还定位到原生 TCP 载体会延迟发送小帧。在接收池持续占用 96 KiB 的原用例中，发送端和接收端记录的某次反向 QUIC STREAM 偏移连续相符，到 3 秒时仅有 48,555 字节抵达。随后在同一构件上按关、开、开、关的顺序对照 `TCP_NODELAY`，保留原流、192 KiB 反向读回和原 3 秒期限。关闭的两轮均超时，打开的两轮分别在 241 ms 和 323 ms 内交付。测试使用本机 TCP 载体，这组时间只描述该夹具。[对照首轮](/tmp/miocube-tcp-scheduling-1.log) · [打开选项的两轮之一](/tmp/miocube-tcp-scheduling-2.log)
+
+原生 TCP 载体现在启用 `TCP_NODELAY`，在原排队分配中放入两字节长度头和数据报，并以一次写入提交整帧。最终构件在接收池仍满时读回全部 196,608 字节，解除限制后也按序读回原方向的数据。八条转发满载的终端回显在同一构件上用时 384 ms。[载体实现](../../src/tcp_transport.rs) · [反向流验收](/tmp/miocube-review-final-reverse.log) · [终端验收](/tmp/miocube-review-final-terminal.log)

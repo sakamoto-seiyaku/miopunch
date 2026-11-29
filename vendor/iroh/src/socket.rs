@@ -90,6 +90,8 @@ use crate::{
     },
 };
 
+#[cfg(not(wasm_browser))]
+pub(crate) mod binding_scope;
 mod metrics;
 
 pub(crate) mod biased_rtt_path_selector;
@@ -852,7 +854,7 @@ impl UdpTraversalSender {
                     self.socket.udp_socket_pool.get(self.local_socket_id)
                         .map(|socket| socket.binding().local_addr)
                 }.ok_or(io::ErrorKind::AddrNotAvailable)?;
-                crate::endpoint::member_fusion::physical::Scope::route_binding(binding, remote)?.ip()
+                crate::socket::binding_scope::BindingScope::route_binding(binding, remote)?.ip()
             }
         };
         self.sources.lock().expect("round sources").insert(source);
@@ -1570,7 +1572,7 @@ impl EndpointInner {
     pub(crate) fn udp_punching_scope_for(
         &self,
         remote: SocketAddr,
-    ) -> io::Result<(crate::endpoint::member_fusion::physical::Scope, ObservationValidity)> {
+    ) -> io::Result<(crate::socket::binding_scope::BindingScope, ObservationValidity)> {
         let sender = self
             .sock
             .udp_probe_sender
@@ -1580,7 +1582,7 @@ impl EndpointInner {
             .ip_binding_for(None, remote)
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
         let routed =
-            crate::endpoint::member_fusion::physical::Scope::route_binding(configured, remote)?;
+            crate::socket::binding_scope::BindingScope::route_binding(configured, remote)?;
         Ok((self.punching_scope(routed, false)?, self.binding_route_generation(routed, remote)?))
     }
 
@@ -1596,7 +1598,7 @@ impl EndpointInner {
             .await
             .ip_binding_for(None, remote)
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
-        crate::endpoint::member_fusion::physical::Scope::route_binding(configured, remote)
+        crate::socket::binding_scope::BindingScope::route_binding(configured, remote)
     }
 
     #[cfg(not(wasm_browser))]
@@ -1604,8 +1606,8 @@ impl EndpointInner {
         &self,
         binding: SocketAddr,
         tcp: bool,
-    ) -> io::Result<crate::endpoint::member_fusion::physical::Scope> {
-        crate::endpoint::member_fusion::physical::Scope::for_binding(
+    ) -> io::Result<crate::socket::binding_scope::BindingScope> {
+        crate::socket::binding_scope::BindingScope::for_binding(
             binding,
             tcp,
             &self.local_interfaces_watcher.clone().get(),
@@ -1747,14 +1749,18 @@ impl EndpointInner {
         }
         let generation = *self.sock.observation_generation.lock().expect("poisoned");
         let network_generation = *self.sock.network_generation.lock().expect("poisoned");
-        let observers =
-            RelayMap::from_iter(observers.relays::<Vec<_>>().into_iter().filter(|config| {
+        let observers: Vec<_> = observers
+            .relays::<Vec<_>>()
+            .into_iter()
+            .filter(|config| {
                 self.static_config
                     .relay_resource_policy
                     .allows(&config.url, crate::endpoint::RelayResourceUse::Observation)
-            }));
+            })
+            .collect();
+        let observer_map = RelayMap::from_iter(observers.iter().cloned());
         let observe = net_report::observe_mapping_sequence(
-            &observers,
+            &observer_map,
             self.qad_client.clone(),
             self.sock.dns_resolver.clone(),
             self.sock.shutdown.at_close_start.child_token(),
@@ -1766,7 +1772,7 @@ impl EndpointInner {
                     "network changed during mapping observation",
                 ));
             }
-            if observers.relays::<Vec<_>>().iter().any(|config| {
+            if observers.iter().any(|config| {
                 !self
                     .static_config
                     .relay_resource_policy

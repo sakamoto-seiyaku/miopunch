@@ -72,6 +72,40 @@ async function dispatch({ actor: name, op, args = [] }) {
   }
   if (op === 'copy_text') return actor.page.evaluate(text => navigator.clipboard.writeText(text), args[0]);
   if (op === 'read_text') return actor.page.evaluate(() => navigator.clipboard.readText());
+  if (op === 'replace_during_clipboard_sample') return actor.page.evaluate(text => new Promise((resolve, reject) => {
+    const actual = ClipboardItem.prototype.getType;
+    const timer = setTimeout(() => {
+      if (ClipboardItem.prototype.getType === replace) ClipboardItem.prototype.getType = actual;
+      reject(new Error('no real clipboard sample reached getType'));
+    }, 5000);
+    async function replace(...values) {
+      ClipboardItem.prototype.getType = actual;
+      try {
+        // Change the real system clipboard after read() returned its item.
+        // The original browser method supplies the actual stale-item result.
+        await navigator.clipboard.writeText(text);
+        const result = await actual.apply(this, values);
+        resolve({ rejected: false });
+        return result;
+      } catch (error) {
+        resolve({ rejected: true, name: error.name, message: error.message,
+          focused: document.hasFocus(), visibility: document.visibilityState });
+        throw error;
+      } finally { clearTimeout(timer); }
+    }
+    ClipboardItem.prototype.getType = replace;
+  }), args[0]);
+  if (op === 'clipboard_context') return actor.page.evaluate(async () => {
+    const report = { focused: document.hasFocus(), visibility: document.visibilityState,
+      secureContext: isSecureContext };
+    for (const name of ['clipboard-read', 'clipboard-write']) {
+      try { report[name] = (await navigator.permissions.query({ name })).state; }
+      catch (error) { report[name] = { error: error.name, message: error.message }; }
+    }
+    try { report.read = { text: await navigator.clipboard.readText() }; }
+    catch (error) { report.read = { error: error.name, message: error.message }; }
+    return report;
+  });
   if (op === 'api') return actor.page.evaluate(() => Object.fromEntries(['create', 'join', 'pair'].map(name => [name, typeof window.api.BrowserNetwork[name] === 'function'])));
   if (op === 'start') return actor.page.evaluate(async ([action, config, invitation]) => {
     window.node = await window.api.BrowserNetwork[action](config, invitation);

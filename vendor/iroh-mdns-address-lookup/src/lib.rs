@@ -648,9 +648,12 @@ fn configure_interfaces(service: &DropGuard, state: &netwatch::interfaces::State
                         v4.push(net.addr());
                     }
                 }
-                netwatch::interfaces::IpNet::V6 { scope_id, .. } if scope_id != 0 => {
-                    if !v6.contains(&scope_id) {
-                        v6.push(scope_id);
+                netwatch::interfaces::IpNet::V6 { .. } if interface.index() != 0 => {
+                    // Multicast membership names a link. Global and ULA
+                    // addresses correctly have scope zero, while their link
+                    // still has a usable interface index.
+                    if !v6.contains(&interface.index()) {
+                        v6.push(interface.index());
                     }
                 }
                 _ => {}

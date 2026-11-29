@@ -11,7 +11,9 @@ mount --make-rprivate /
 mount -t tmpfs tmpfs /run
 mkdir -p /run/netns
 ip link set lo up
-for mode in ipv4 ipv6; do
+modes=(ipv4 ipv6 ula)
+if [[ $# -ge 3 ]]; then modes=("${@:3}"); fi
+for mode in "${modes[@]}"; do
   directory="$out/$mode"
   mkdir -p "$directory"
   MIO_LAN_DIRECTORY="$directory" MIO_LAN_ROLE=prepare "$binary" --exact offline_lan_member --nocapture >"$directory/prepare.log" 2>&1
@@ -27,6 +29,9 @@ for mode in ipv4 ipv6; do
   for side in a b; do
     ip -n lan-$side link set lo up
     ip -n lan-$side link set lan-${side}0 name lan0
+    if [[ "$mode" == ula ]]; then
+      ip netns exec lan-$side sysctl -qw net.ipv6.conf.lan0.addr_gen_mode=1
+    fi
     if [[ "$mode" == ipv4 ]]; then ip -n lan-$side link set lan0 up; fi
   done
   if [[ "$mode" == ipv4 ]]; then
@@ -34,8 +39,10 @@ for mode in ipv4 ipv6; do
     ip -n lan-b addr add 10.196.0.2/24 dev lan0
     for side in a b; do ip netns exec lan-$side sysctl -qw net.ipv6.conf.all.disable_ipv6=1; done
     extra=()
-  else
+  elif [[ "$mode" == ipv6 ]]; then
     extra=(MIO_LAN_IPV6_ONLY=1 MIO_LAN_HOT_SWAP=1)
+  else
+    extra=(MIO_LAN_ULA_ONLY=1 MIO_LAN_HOT_SWAP=1)
   fi
   for side in a b; do
     ip -n lan-$side addr >"$directory/$side-addresses.txt"
@@ -49,7 +56,7 @@ for mode in ipv4 ipv6; do
   server_pid=$!
   ip netns exec lan-b env MIO_LAN_IFINDEX="$b_index" MIO_LAN_DIRECTORY="$directory" MIO_LAN_ROLE=client "${extra[@]}" "$binary" --exact offline_lan_member --nocapture >"$directory/client.log" 2>&1 &
   client_pid=$!
-  if [[ "$mode" == ipv6 ]]; then
+  if [[ "$mode" != ipv4 ]]; then
     for attempt in {1..200}; do
       if [[ -e "$directory/server.ready" && -e "$directory/client.ready" ]]; then break; fi
       sleep 0.05
@@ -59,8 +66,21 @@ for mode in ipv4 ipv6; do
       ip -n lan-$side link set lan0 up
       ip -n lan-$side -6 addr flush dev lan0
     done
-    ip -n lan-a -6 addr add fe80::196:1/64 dev lan0 nodad
-    ip -n lan-b -6 addr add fe80::196:2/64 dev lan0 nodad
+    if [[ "$mode" == ipv6 ]]; then
+      ip -n lan-a -6 addr add fe80::196:1/64 dev lan0 nodad
+      ip -n lan-b -6 addr add fe80::196:2/64 dev lan0 nodad
+    else
+      ip -n lan-a -6 addr add fd00:196::1/64 dev lan0 nodad
+      ip -n lan-b -6 addr add fd00:196::2/64 dev lan0 nodad
+      for side in a b; do
+        ip -n lan-$side -j -6 addr show dev lan0 >"$directory/$side-ula-addresses.json"
+        python3 - "$directory/$side-ula-addresses.json" <<'PY'
+import json, sys
+addresses = [address['local'] for interface in json.load(open(sys.argv[1])) for address in interface['addr_info']]
+assert len(addresses) == 1 and addresses[0].startswith('fd00:196:'), addresses
+PY
+      done
+    fi
     touch "$directory/network-ready"
   fi
   status=0

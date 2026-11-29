@@ -208,6 +208,11 @@ impl PartialEq for Interface {
 impl Eq for Interface {}
 
 impl Interface {
+    /// The OS-assigned interface index, including links with unscoped addresses.
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
     /// Is this interface up?
     pub fn is_up(&self) -> bool {
         self.flags & IFF_UP != 0

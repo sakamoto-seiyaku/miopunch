@@ -24,11 +24,48 @@ pub type FileFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, FileError>> +
 #[cfg(target_arch = "wasm32")]
 pub type FileFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, FileError>> + 'a>>;
 
+/// Per-file stop codes shared by member streams and dedicated connections.
+pub(crate) fn stop_code(reason: FileError) -> u32 {
+    match reason {
+        FileError::Cancelled => 1,
+        FileError::AccessRevoked => 3,
+        FileError::ServiceDisabled => 4,
+        FileError::Busy => 5,
+        FileError::Rejected => 6,
+        _ => 2,
+    }
+}
+
+pub(crate) fn stop_error(code: u64) -> Option<FileError> {
+    match code {
+        1 => Some(FileError::Cancelled),
+        3 => Some(FileError::AccessRevoked),
+        4 => Some(FileError::ServiceDisabled),
+        5 => Some(FileError::Busy),
+        6 => Some(FileError::Rejected),
+        _ => None,
+    }
+}
+
+/// Dedicated file connections retain their previous close code and reason text.
+/// New peers read the text; older peers still stop without retrying code 1.
+pub(crate) fn legacy_stop(code: u64, reason: &[u8]) -> (iroh::endpoint::VarInt, &[u8]) {
+    match code {
+        3 => (1u32.into(), b"file access revoked"),
+        4 => (1u32.into(), b"file service disabled"),
+        5 => (1u32.into(), b"file receiver busy"),
+        6 => (1u32.into(), b"file rejected"),
+        _ => (iroh::endpoint::VarInt::from_u64(code).unwrap(), reason),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
 pub enum FileError {
     #[error("cancelled")]
     Cancelled,
+    #[error("access_revoked")]
+    AccessRevoked,
     #[error("service_disabled")]
     ServiceDisabled,
     #[error("busy")]
@@ -211,18 +248,23 @@ pub(crate) async fn run_receive<S: FileSink>(
         })
         .fuse();
         let cancelled = cancel.cancelled().fuse();
-        let peer_cancelled = async {
+        let peer_stopped = async {
             connection.closed().await;
-            if !connection.peer_cancelled() { futures_util::future::pending::<()>().await; }
+            match connection.peer_error() {
+                Some(reason) => reason,
+                None => futures_util::future::pending().await,
+            }
         }.fuse();
-        futures_util::pin_mut!(work, cancelled, peer_cancelled);
-        futures_util::select_biased! { _ = cancelled => Err(FileError::Cancelled),
-        _ = peer_cancelled => Err(FileError::Cancelled), result = work => result }
+        futures_util::pin_mut!(work, cancelled, peer_stopped);
+        futures_util::select_biased! { _ = cancelled => Err(tasks.stop_reason(&id)),
+        reason = peer_stopped => Err(reason), result = work => result }
     };
     let mut result = if let Some(receipt) = &partial.receipt {
         Ok(receipt.clone())
-    } else if cancel.is_cancelled() || connection.peer_cancelled() {
-        Err(FileError::Cancelled)
+    } else if cancel.is_cancelled() {
+        Err(tasks.stop_reason(&id))
+    } else if let Some(reason) = connection.peer_error() {
+        Err(reason)
     } else {
         result
     };
@@ -432,14 +474,14 @@ impl FileTaskStatus {
 pub(crate) trait FileTransport: Clone + Send + Sync + 'static {
     fn status(&self) -> serde_json::Value;
     fn abort(&self, code: u32, reason: &[u8]);
-    fn peer_cancelled(&self) -> bool;
+    fn peer_error(&self) -> Option<FileError>;
     fn closed(&self) -> impl std::future::Future<Output = ()> + Send;
 }
 
 impl FileTransport for Connection {
     fn status(&self) -> serde_json::Value { path_status(self) }
-    fn abort(&self, code: u32, reason: &[u8]) { self.close(code.into(), reason); }
-    fn peer_cancelled(&self) -> bool { peer_cancelled(self) }
+    fn abort(&self, code: u32, reason: &[u8]) { let (code, reason) = legacy_stop(u64::from(code), reason); self.close(code, reason); }
+    fn peer_error(&self) -> Option<FileError> { peer_error(self) }
     async fn closed(&self) { self.closed().await; }
 }
 
@@ -499,8 +541,8 @@ impl ReceiveReservation<'_> {
             let closed = connection.closed().fuse();
             futures_util::pin_mut!(decision, cancelled, closed);
             futures_util::select_biased! {
-                _ = cancelled => Err(FileError::Cancelled),
-                _ = closed => Err(FileError::Interrupted),
+                _ = cancelled => Err(self.tasks.stop_reason(&self.id)),
+                _ = closed => Err(connection.peer_error().unwrap_or(FileError::Interrupted)),
                 _ = decision => if *approval.decision.lock().unwrap() == Some(true) { Ok(()) } else { Err(FileError::Rejected) },
             }
         }).await.unwrap_or(Err(FileError::Interrupted));
@@ -531,7 +573,7 @@ impl Drop for ReceiveReservation<'_> {
             }
         } else if !self.preparation_started && !entry.status.state.terminal() {
             let reason = if entry.cancel.is_cancelled() {
-                FileError::Cancelled
+                entry.status.error.unwrap_or(FileError::Cancelled)
             } else {
                 FileError::Interrupted
             };
@@ -837,15 +879,24 @@ impl FileTasks {
     }
 
     pub fn cancel(&self, id: &str) -> Result<bool, FileError> {
+        self.stop(id, FileError::Cancelled)
+    }
+
+    pub(crate) fn stop_reason(&self, id: &str) -> FileError {
+        self.status_for(id).and_then(|task| task.error).unwrap_or(FileError::Cancelled)
+    }
+
+    pub(crate) fn stop(&self, id: &str, reason: FileError) -> Result<bool, FileError> {
         let mut entries = self.0.lock().unwrap();
         let entry = entries
             .iter_mut()
             .find(|entry| entry.status.id == id)
             .ok_or(FileError::UnknownTask)?;
         if !entry.status.state.terminal() && !entry.cancel.is_cancelled() {
+            entry.status.error = Some(reason);
             entry.cancel.cancel();
             if let Some(connection) = &entry.connection {
-                connection(1, b"file cancelled");
+                connection(stop_code(reason), b"file task stopped");
             }
             // Cancellation is a request. The platform owner publishes the
             // terminal state only after its I/O and partial cleanup finish.
@@ -869,9 +920,13 @@ impl FileTasks {
     }
 
     pub fn cancel_all(&self, receives_only: bool) {
+        self.stop_all(receives_only, FileError::Cancelled);
+    }
+
+    pub(crate) fn stop_all(&self, receives_only: bool, reason: FileError) {
         for status in self.status() {
             if !receives_only || status.direction == "receive" {
-                let _ = self.cancel(&status.id);
+                let _ = self.stop(&status.id, reason);
             }
         }
     }
@@ -890,9 +945,27 @@ impl FileTasks {
     }
 }
 
+pub(crate) fn peer_error(connection: &Connection) -> Option<FileError> {
+    let Some(iroh::endpoint::ConnectionError::ApplicationClosed(reason)) = connection.close_reason() else {
+        return None;
+    };
+    // Older dedicated file peers used code 1 and a textual cause.
+    if reason.error_code == 1u32.into() {
+        match reason.reason.as_ref() {
+            b"file access revoked" | b"browser active network changed" => return Some(FileError::AccessRevoked),
+            b"file service disabled" | b"browser file service disabled" |
+            b"file host closed" | b"browser file host closed" | b"browser file host dropped" =>
+                return Some(FileError::ServiceDisabled),
+            b"file receiver busy" => return Some(FileError::Busy),
+            b"file rejected" => return Some(FileError::Rejected),
+            _ => {}
+        }
+    }
+    stop_error(reason.error_code.into_inner())
+}
+
 pub fn peer_cancelled(connection: &Connection) -> bool {
-    matches!(connection.close_reason(), Some(iroh::endpoint::ConnectionError::ApplicationClosed(reason))
-        if reason.error_code == 1u32.into())
+    peer_error(connection) == Some(FileError::Cancelled)
 }
 
 /// A lost connection may still leave an already received file saving locally.
@@ -915,6 +988,91 @@ pub fn path_status(connection: &Connection) -> serde_json::Value {
 mod storage_tests {
     use super::*;
     use std::{io::Write, path::PathBuf};
+
+    #[tokio::test]
+    async fn dedicated_file_connections_decode_previous_and_current_stop_causes() {
+        let client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let server = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .alpns(vec![FILE_ALPN.to_vec()])
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let address = server.bound_sockets()[0];
+        for (code, text, expected) in [
+            (1u32, b"file cancelled".as_slice(), FileError::Cancelled),
+            (1, b"file access revoked", FileError::AccessRevoked),
+            (
+                1,
+                b"browser file service disabled",
+                FileError::ServiceDisabled,
+            ),
+            (1, b"file receiver busy", FileError::Busy),
+            (3, b"file task stopped", FileError::AccessRevoked),
+            (4, b"file task stopped", FileError::ServiceDisabled),
+            (5, b"file task stopped", FileError::Busy),
+            (6, b"file task stopped", FileError::Rejected),
+        ] {
+            let (outgoing, incoming) = tokio::join!(
+                client.connect(
+                    iroh::EndpointAddr::new(server.id()).with_ip_addr(address),
+                    FILE_ALPN
+                ),
+                async { server.accept().await.unwrap().await.unwrap() }
+            );
+            let outgoing = outgoing.unwrap();
+            let (wire_code, wire_reason) = legacy_stop(u64::from(code), text);
+            assert_eq!(wire_code, 1u32.into());
+            incoming.close(wire_code, wire_reason);
+            tokio::time::timeout(std::time::Duration::from_secs(3), outgoing.closed())
+                .await
+                .unwrap();
+            assert_eq!(peer_error(&outgoing), Some(expected));
+        }
+        tokio::join!(client.close(), server.close());
+    }
+
+    #[test]
+    fn first_stop_cause_survives_later_host_cleanup() {
+        for reason in [
+            FileError::Cancelled,
+            FileError::AccessRevoked,
+            FileError::ServiceDisabled,
+        ] {
+            let tasks = FileTasks::default();
+            let token = tasks
+                .begin(FileTaskStatus::new(
+                    "task".into(),
+                    "send",
+                    "peer".into(),
+                    "file".into(),
+                    1,
+                ))
+                .unwrap();
+            assert!(tasks.stop("task", reason).unwrap());
+            tasks.stop_all(false, FileError::ServiceDisabled);
+            assert!(token.is_cancelled());
+            assert_eq!(tasks.stop_reason("task"), reason);
+            assert_eq!(stop_error(u64::from(stop_code(reason))), Some(reason));
+            tasks.finish("task", &Err(reason));
+            let status = tasks.status_for("task").unwrap();
+            assert_eq!(status.error, Some(reason));
+            assert_eq!(
+                status.state,
+                if reason == FileError::Cancelled {
+                    FileState::Cancelled
+                } else {
+                    FileState::Failed
+                }
+            );
+        }
+    }
 
     // An owned storage adapter at the FileSink seam. The exceptional case is
     // an ordinary remove_file error on our own directory, not a host hook.

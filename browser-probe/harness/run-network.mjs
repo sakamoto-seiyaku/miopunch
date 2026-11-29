@@ -1,6 +1,7 @@
 import { artifactPath } from './artifact-path.mjs';
 import { historyScaling } from './history-scaling.mjs';
 import { replicaJournal } from './replica-journal.mjs';
+import { pendingRejections, permissionScaling, historyReuse, permissionGuestExpiry, permissionCorrection } from './authorization-history.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { readFileSync, createReadStream, existsSync, readdirSync, mkdtempSync, rmSync } from 'node:fs';
@@ -21,8 +22,10 @@ const selected = process.argv.includes('--suite') ? 'suite' : caseArgument < 0 ?
 const includes = name => selected === 'suite' || selected === name;
 const mid1Cases = ['mid1-repair', 'mid1-repair-backup', 'mid1-repair-drop'];
 const mid1Repair = mid1Cases.includes(selected);
-assert(['first', 'lifecycle', 'persistent-restart', 'multi-page', 'delivery-interruption', 'storage-clear', 'commit-loss', 'no-relay', 'disabled-relay', 'unavailable-relay', 'tls', 'replica', 'precode', 'management', 'new-code', 'browser-admission', 'replica-faults', 'revocation', 'storage-corrupt', 'browser-precode', 'maintenance-concurrency', 'paged-guest', 'paged-history', 'paged-migration', 'paged-recovery', 'paged-rotation', 'history-scaling', 'replica-journal', 'admission-commit-cancel', 'migration-material-commit', ...mid1Cases, 'suite'].includes(selected), 'unknown browser case');
-const controlCases=['paged-recovery','paged-history','paged-rotation','history-scaling','replica-journal','replica','precode','management','new-code','browser-admission','replica-faults','revocation','storage-corrupt','browser-precode'];
+const authorizationCases = ['pending-rejections', 'permission-scaling', 'history-reuse'];
+assert(['first', 'lifecycle', 'persistent-restart', 'multi-page', 'delivery-interruption', 'storage-clear', 'commit-loss', 'no-relay', 'disabled-relay', 'unavailable-relay', 'tls', 'replica', 'precode', 'management', 'new-code', 'browser-admission', 'replica-faults', 'revocation', 'storage-corrupt', 'browser-precode', 'maintenance-concurrency', 'paged-guest', 'paged-history', 'paged-migration', 'recovery-retry','paged-recovery', 'paged-rotation', 'history-scaling', 'replica-journal', 'admission-commit-cancel', 'migration-material-commit', ...mid1Cases, ...authorizationCases, 'suite'].includes(selected), 'unknown browser case');
+const controlCases=['recovery-retry','paged-recovery','paged-history','paged-rotation','history-scaling','replica-journal','replica','precode','management','new-code','browser-admission','replica-faults','revocation','storage-corrupt','browser-precode'];
+controlCases.push(...authorizationCases);
 const requests = [];
 let browser;
 
@@ -74,16 +77,17 @@ function installAdmissionCommitDelay({ inactive = false, stage = 'invitation' } 
   const put = IDBObjectStore.prototype.put;
   const completion = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'oncomplete');
   const delayed = new WeakMap();
-  const fixture = window.admissionCommitDelay = { armed: stage, completed: [], delayMs: 5000 };
+  const fixture = window.admissionCommitDelay = { armed: stage, durable: [], completed: [], delayMs: 5000 };
   Object.defineProperty(IDBTransaction.prototype, 'oncomplete', { ...completion,
     set(callback) {
       completion.set.call(this, typeof callback === 'function' ? function(event) {
         const stage = delayed.get(this);
-        if (stage) setTimeout(() => {
+        if (!stage) return callback.call(this, event);
+        fixture.durable.push(stage);
+        setTimeout(() => {
           callback.call(this, event);
           fixture.completed.push(stage);
         }, fixture.delayMs);
-        else callback.call(this, event);
       } : callback);
     },
   });
@@ -140,6 +144,7 @@ try {
   if (['admission-commit-cancel', 'migration-material-commit'].includes(selected)) config.maintenance = { contact_timeout_ms: 3000 };
   if (['paged-history', 'paged-migration'].includes(selected)) config.maintenance = { exploration_interval_ms: 60000 };
   if (selected === 'replica-journal') config.maintenance = { exploration_interval_ms: 60000, contact_timeout_ms: 3000 };
+  if (authorizationCases.includes(selected)) config.maintenance = { exploration_interval_ms: 60000, contact_timeout_ms: 60000 };
   if (selected === 'history-scaling') config.maintenance = { exploration_interval_ms: 60000, contact_timeout_ms: 60000 };
   if (selected === 'paged-rotation') config.maintenance = { exploration_interval_ms: 300, contact_timeout_ms: 15000 };
   if (selected === 'maintenance-concurrency') {
@@ -318,6 +323,20 @@ try {
     assert.equal(JSON.parse(await page.evaluate(() => window.network.status())).stage, 'Complete');
     assert.equal(await page.evaluate(() => window.network.exchange('after-refresh')), 'after-refresh');
     events.push({ case: 'first-real-check', browser: first, native: ready.id, stage: 'Complete', count: 2, reload: true, controlledBytes: 26 });
+  }
+  if (authorizationCases.includes(selected)) {
+    const countArgument = process.argv.indexOf('--history-count');
+    const count = countArgument < 0 ? 128 : Number(process.argv[countArgument + 1]);
+    assert(Number.isSafeInteger(count) && count > 0 && count <= 512);
+    const environment = { page, native, ready, first, events, count };
+    if (selected === 'pending-rejections') await pendingRejections(environment);
+    if (selected === 'history-reuse') await historyReuse(environment);
+    if (selected === 'permission-scaling') {
+      await permissionScaling(environment);
+      await permissionGuestExpiry({ page, browserContext, relayUrl, url, config, events });
+      await permissionCorrection({ page, browserContext, native, ready, first, url, config, events,
+        rootCard: `miopunch-recovery:1:${readFileSync(join(temporary, 'admin', 'genesis.credential')).toString('base64url')}` });
+    }
   }
   if (selected === 'history-scaling') {
     const countArgument = process.argv.indexOf('--history-count');
@@ -555,10 +574,12 @@ try {
     events.push({ case: 'paged-guest', durablePrefix: partial.admission_history.records,
       originalBytes: largeHistory.body_bytes, reopened: true });
   }
-  if (selected === 'paged-recovery') {
-    largeHistory = await native.command('large-history', 'large-history');
-    for (const header of largeHistory.headers) {
-      await page.evaluate(h => window.network.ingest_management_record(h, '00'.repeat(6 * 1024 * 1024)), header);
+  if (selected === 'paged-recovery' || selected === 'recovery-retry') {
+    if (selected === 'paged-recovery') {
+      largeHistory = await native.command('large-history', 'large-history');
+      for (const header of largeHistory.headers) {
+        await page.evaluate(h => window.network.ingest_management_record(h, '00'.repeat(6 * 1024 * 1024)), header);
+      }
     }
     const credential = readFileSync(join(temporary, 'admin', 'genesis.credential'));
     const recoveringContext = await browserContext();
@@ -570,9 +591,27 @@ try {
       const { BrowserNetwork } = await import('/pkg/miopunch_browser_probe.js');
       window.network = await BrowserNetwork.prepare_management_recovery(JSON.stringify(config), card, undefined, contact);
     }, { config, card: `miopunch-recovery:1:${credential.toString('base64url')}`, contact: first });
+    let savedGrant;
+    if (selected === 'recovery-retry') {
+      // Reload after the actual grant commit, before the recipient can send it.
+      await recovering.evaluate(installAdmissionCommitDelay, { stage: 'authorization' });
+      const interrupted = recovering.evaluate(id => window.network.restore_management_authority(id), first).catch(() => {});
+      await recovering.waitForFunction(() => window.admissionCommitDelay.durable.includes('authorization'));
+      await recovering.reload();
+      await interrupted;
+      await bounded(recovering.evaluate(() => window.ready), 'reopen pending grant');
+      const pending = JSON.parse(await recovering.evaluate(() => window.network.management_recovery_status()));
+      assert.equal(pending.stage, 'AuthorizationSaved');
+      savedGrant = pending.authorization;
+      const { record } = await native.command('record', 'record');
+      const updated = JSON.parse(await page.evaluate(id => window.network.sync_replica(id), ready.id));
+      assert(updated.complete && updated.applied.includes(record));
+      await page.reload();
+      assert.equal(await bounded(page.evaluate(() => window.ready), 'reopen recovery provider'), first);
+    }
     let result;
     let lastFailure;
-    for (let contact = 0; contact < largeHistory.count + 2; contact++) {
+    for (let contact = 0; contact < (largeHistory ? largeHistory.count + 2 : 1); contact++) {
       try {
         result = JSON.parse(await recovering.evaluate(id => window.network.restore_management_authority(id), first));
         break;
@@ -585,10 +624,18 @@ try {
     assert(result?.saved_locally && result.stage === 'Complete', String(lastFailure));
     await recovering.reload();
     await bounded(recovering.evaluate(() => window.ready), 'reopen recovered authority');
-    assert(JSON.parse(await recovering.evaluate(() => window.network.management_recovery_status())).effective_administrator_locally);
+    const reopened = JSON.parse(await recovering.evaluate(() => window.network.management_recovery_status()));
+    assert(reopened.effective_administrator_locally);
+    if (savedGrant) {
+      assert.equal(reopened.authorization, savedGrant);
+      const original = id => JSON.parse(window.network.control_record(id));
+      assert.deepEqual(await recovering.evaluate(original, savedGrant), await page.evaluate(original, savedGrant));
+    }
     await verifyLargeBodies(recovering);
     await recoveringContext.close();
-    events.push({ case: 'paged-recovery', bytes: largeHistory.body_bytes, originals: largeHistory.ids.length });
+    events.push(largeHistory
+      ? { case: selected, bytes: largeHistory.body_bytes, originals: largeHistory.ids.length }
+      : { case: selected, sameGrantAfterReopen: true, providerHistoryAdvanced: true });
   }
   if (selected === 'paged-migration') {
     const targetPath = join(temporary, 'migration-target');

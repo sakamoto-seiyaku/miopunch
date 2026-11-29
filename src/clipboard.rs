@@ -63,6 +63,9 @@ pub enum ClipboardError {
     Unavailable,
     #[error("clipboard_read_failed")]
     Read,
+    /// The host item was replaced before its contents could be sampled.
+    #[error("clipboard_snapshot_changed")]
+    SnapshotChanged,
     #[error("clipboard_write_failed")]
     Write,
     #[error("clipboard_text_too_large")]
@@ -363,6 +366,25 @@ pub trait ClipboardHost {
     async fn apply(&self, lease: &ClipboardLease, text: &str) -> Result<(), ClipboardError>;
 }
 
+/// Establish a baseline without treating a superseded host snapshot as a read
+/// failure. Existing permission checks run again on every normal polling turn.
+pub(crate) async fn sample_current(
+    host: &impl ClipboardHost,
+    lease: &ClipboardLease,
+) -> Result<Option<String>, ClipboardError> {
+    loop {
+        match host.sample(lease).await {
+            Err(ClipboardError::SnapshotChanged) => {
+                tokio::select! {
+                    _ = lease.cancellation.cancelled() => return Err(ClipboardError::Stopped),
+                    _ = n0_future::time::sleep(POLL) => {},
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Header {
@@ -503,21 +525,26 @@ pub async fn synchronize(
                 },
                 _ = tick => {
                     state.current(lease)?;
-                    let current = host.sample(lease).await?;
-                    if in_flight.is_none() && current != baseline {
-                        if let Some(text) = &current {
-                            if text.len() > MAX_TEXT_BYTES {
-                                return Err(ClipboardError::TooLarge);
+                    match host.sample(lease).await {
+                        Err(ClipboardError::SnapshotChanged) => {},
+                        Err(error) => return Err(error),
+                        Ok(current) => {
+                            if in_flight.is_none() && current != baseline {
+                                if let Some(text) = &current {
+                                    if text.len() > MAX_TEXT_BYTES {
+                                        return Err(ClipboardError::TooLarge);
+                                    }
+                                    sequence = sequence.checked_add(1).ok_or(ClipboardError::Protocol)?;
+                                    write_header(&mut writer, &Header::Change { sequence, bytes: text.len() }).await?;
+                                    for chunk in text.as_bytes().chunks(CHUNK_BYTES) {
+                                        writer.write_chunk(chunk).await.map_err(|_| ClipboardError::Transport)?;
+                                    }
+                                    in_flight = Some(sequence);
+                                    state.count(Counter::Sent);
+                                }
+                                baseline = current;
                             }
-                            sequence = sequence.checked_add(1).ok_or(ClipboardError::Protocol)?;
-                            write_header(&mut writer, &Header::Change { sequence, bytes: text.len() }).await?;
-                            for chunk in text.as_bytes().chunks(CHUNK_BYTES) {
-                                writer.write_chunk(chunk).await.map_err(|_| ClipboardError::Transport)?;
-                            }
-                            in_flight = Some(sequence);
-                            state.count(Counter::Sent);
                         }
-                        baseline = current;
                     }
                     heartbeat += 1;
                     if heartbeat == 20 {

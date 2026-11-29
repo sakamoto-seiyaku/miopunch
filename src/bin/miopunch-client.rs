@@ -1,14 +1,18 @@
 //! Minimal non-UI host for the public NativeClient operations.
 use miopunch_native_probe::{
+    client_host::{ClientHost, HostLease},
     native_client::{ClientError, ClientInvitation, NativeClient},
     native_pairing::NativePairing,
 };
 use serde_json::{Value, json};
-use std::{io::Write, net::Ipv4Addr};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use std::{io::Write, net::Ipv4Addr, sync::Arc};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    task::JoinSet,
+};
 
 use miopunch_native_probe::client_commands::{
-    Command, Request, dispatch, read_invitation, save_invitation, save_private, status,
+    Command, Request, read_invitation, save_invitation, save_private, status,
 };
 
 fn emit(value: Value) {
@@ -148,7 +152,7 @@ async fn main() -> Result<(), ClientError> {
         ),
         _ => false,
     };
-    let _directory_lease = if owns_directory {
+    let directory_lease = if owns_directory {
         let lease = miopunch_native_probe::client_host::HostLease::acquire(&args[1])?;
         args[1] = lease
             .directory()
@@ -187,7 +191,13 @@ async fn main() -> Result<(), ClientError> {
         let Some(client) = pairing_host(pairing, &mut input).await? else {
             return Ok(());
         };
-        return run_client(client, input, false).await;
+        return run_client(
+            client,
+            directory_lease.ok_or("node directory lease missing")?,
+            input,
+            false,
+        )
+        .await;
     }
     let client = match args.as_slice() {
         [action, path, backup] if action == "restore" => {
@@ -267,10 +277,17 @@ async fn main() -> Result<(), ClientError> {
             );
         }
     };
-    run_client(client, input, true).await
+    run_client(
+        client,
+        directory_lease.ok_or("node directory lease missing")?,
+        input,
+        true,
+    )
+    .await
 }
 async fn run_client(
     client: NativeClient,
+    directory_lease: HostLease,
     mut input: BufReader<tokio::io::Stdin>,
     ready: bool,
 ) -> Result<(), ClientError> {
@@ -281,11 +298,28 @@ async fn run_client(
     if ready {
         emit(json!({"event":"ready","status":status(&client).await,"address":client.address()}));
     }
+    let host = Arc::new(ClientHost::from_client(client, directory_lease));
+    let mut observations = JoinSet::new();
+    // Observations wait independently; mutating/ordinary commands remain serial.
+    // Match installed hosts' active-command capacity without an unbounded task list.
+    const MAX_OBSERVATIONS: usize = 16;
     // Limit control input as well as network messages; malformed/oversized
     // commands cannot force an unbounded JSON-lines allocation.
     let result = async {
         loop {
-            let request = match read_control(&mut input).await? {
+            // Keep the same framing future across observation replies: dropping
+            // read_control after it consumed a partial line would lose that input.
+            let next = read_control(&mut input);
+            tokio::pin!(next);
+            let incoming = loop {
+                tokio::select! {
+                    result = observations.join_next(), if !observations.is_empty() => {
+                        if let Some(response) = result { emit(response?); }
+                    }
+                    incoming = &mut next => break incoming?,
+                }
+            };
+            let request = match incoming {
                 ControlInput::Eof => break,
                 ControlInput::Invalid => {
                     emit(json!({"id":null,"ok":false,"error":"invalid_command"}));
@@ -299,28 +333,50 @@ async fn run_client(
             if let Command::ReplacementPrepare { path } = request.command {
                 return Ok(Some(Ending::Replace(request.id, path)));
             }
-            match dispatch(&client, request.command).await {
-                Ok(value) => emit(json!({"id":request.id,"ok":true,"result":value})),
-                Err(_) => emit(json!({"id":request.id,"ok":false,"error":"operation_failed"})),
+            if matches!(request.command, Command::ObserveState { .. }) {
+                if observations.len() >= MAX_OBSERVATIONS {
+                    emit(json!({"id":request.id,"ok":false,"error":"host_busy"}));
+                } else {
+                    let host = host.clone();
+                    observations.spawn(async move { host.dispatch_request(request).await });
+                }
+            } else {
+                emit(host.dispatch_request(request).await);
             }
         }
         Ok(None)
     }
     .await;
     // A stop response is emitted only after the SDK and owned tasks close.
-    match result {
-        Ok(Some(Ending::Replace(id, path))) => match client.prepare_node_replacement(path).await {
-            Ok(value) => emit(json!({"id":id,"ok":true,"result":value})),
-            Err(_) => {
-                emit(json!({"id":id,"ok":false,"error":"replacement_export_failed_host_stopped"}))
+    let ending_response = match result {
+        Ok(Some(Ending::Replace(id, path))) => {
+            let mut response = host
+                .dispatch_request(Request {
+                    id,
+                    command: Command::ReplacementPrepare { path },
+                })
+                .await;
+            if response["ok"] != true {
+                response["error"] = "replacement_export_failed_host_stopped".into();
             }
-        },
-        other => {
-            client.close().await?;
-            if let Some(Ending::Stop(id)) = other? {
-                emit(json!({"id":id,"ok":true,"result":{"stopped":true}}));
-            }
+            Ok(Some(response))
         }
+        other => host
+            .stop()
+            .await
+            .and_then(|()| other)
+            .map(|ending| match ending {
+                Some(Ending::Stop(id)) => {
+                    Some(json!({"id":id,"ok":true,"result":{"stopped":true}}))
+                }
+                _ => None,
+            }),
+    };
+    while let Some(response) = observations.join_next().await {
+        emit(response?);
+    }
+    if let Some(response) = ending_response? {
+        emit(response);
     }
     Ok(())
 }

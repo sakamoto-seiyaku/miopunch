@@ -37,7 +37,15 @@ export async function clipboard_read() {
   const items = await navigator.clipboard.read();
   for (const item of items) {
     if (!item.types.includes("text/plain")) continue;
-    const blob = await item.getType("text/plain");
+    let blob;
+    try { blob = await item.getType("text/plain"); }
+    catch (error) {
+      // A newer system copy invalidates this lazy item before materialization.
+      // Report an unobserved sample; the existing poll will read the new item.
+      if (error?.name === "InvalidStateError"
+          && error.message?.endsWith("Clipboard data has changed")) return undefined;
+      throw error;
+    }
     if (blob.size > limit) throw new Error("clipboard_text_too_large");
     const text = await blob.text();
     if (new TextEncoder().encode(text).byteLength > limit) throw new Error("clipboard_text_too_large");

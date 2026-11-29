@@ -5,7 +5,7 @@
 //! replays the committed records through the same authority verifier.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 
 use p2panda_auth::Access;
 use p2panda_auth::group::GroupCrdtError;
@@ -19,7 +19,8 @@ use crate::admission_progress::{
 };
 use crate::admission_proof::{AdmissionScope, AdmissionSecret};
 use crate::management_auth::{
-    AuthError, ManagementAuth, ManagementExtension, NetworkAnchor, decode_complete,
+    AuthError, ManagementAuth, ManagementExtension, NetworkAnchor, PreparedManagementRecord,
+    decode_complete,
 };
 use crate::management_orderer;
 use crate::manual_admission::{AdmissionRequest, AdmissionStage, ApprovedAdmission};
@@ -75,8 +76,7 @@ pub enum StoreError {
 pub struct ManagementStore {
     pub(crate) pool: SqlitePool,
     anchor: NetworkAnchor,
-    auth: ManagementAuth,
-    applied_count: i64,
+    view: Arc<RwLock<CommittedView>>,
     pending_commit: Option<PendingCommit>,
     authorization_gate: Option<crate::admission_gate::AdmissionGate>,
     publication: Arc<Mutex<()>>,
@@ -97,8 +97,20 @@ struct CommittedView {
 }
 
 struct PendingCommit {
-    committed: Arc<OnceLock<CommittedView>>,
     task: tokio::task::JoinHandle<Result<(), StoreError>>,
+}
+
+pub(crate) struct AuthorizationRead<'a>(RwLockReadGuard<'a, CommittedView>);
+impl std::ops::Deref for AuthorizationRead<'_> {
+    type Target = ManagementAuth;
+    fn deref(&self) -> &ManagementAuth {
+        &self.0.auth
+    }
+}
+
+enum AuthorizationChange {
+    Replace(ManagementAuth),
+    Append(PreparedManagementRecord),
 }
 
 pub(crate) struct LocalAdmissionDelivery<'a> {
@@ -217,6 +229,15 @@ impl ManagementStore {
                 phase INTEGER NOT NULL CHECK (phase BETWEEN 1 AND 3),
                 PRIMARY KEY (target, attempt)
             )",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS recovery_history_offers (
+                target BLOB NOT NULL, attempt BLOB NOT NULL, tips BLOB NOT NULL,
+                PRIMARY KEY (target, attempt, tips),
+                FOREIGN KEY (target, attempt) REFERENCES management_recoveries(target, attempt)
+            ) WITHOUT ROWID",
         )
         .execute(&pool)
         .await?;
@@ -363,8 +384,10 @@ impl ManagementStore {
         let store = Self {
             pool,
             anchor,
-            auth,
-            applied_count,
+            view: Arc::new(RwLock::new(CommittedView {
+                auth,
+                applied_count,
+            })),
             pending_commit: None,
             authorization_gate: None,
             publication: Arc::default(),
@@ -905,7 +928,7 @@ impl ManagementStore {
         records: &crate::service_protocol::ManagementRecords,
     ) -> Result<(), StoreError> {
         self.finish_pending_commit().await?;
-        let mut next = self.auth.clone();
+        let mut next = self.authorization().clone();
         let mut additions = Vec::new();
         for (header, body) in records {
             if !next.contains_operation(Hash::digest(header)) {
@@ -917,7 +940,7 @@ impl ManagementStore {
             return Ok(());
         }
         let mut tx = self.pool.begin().await?;
-        let mut next_count = self.applied_count;
+        let mut next_count = self.applied_count();
         for (id, header, body) in additions {
             let verified = next.header_by_hash(id).expect("accepted header");
             Self::insert_record(&mut tx, &verified, header, body.as_deref()).await?;
@@ -945,15 +968,18 @@ impl ManagementStore {
         {
             return Err(StoreError::Corrupt("verified management records differ"));
         }
-        if !verified.headers().starts_with(self.auth.headers()) {
+        if !verified
+            .headers()
+            .starts_with(self.authorization().headers())
+        {
             return self.apply_batch(records).await;
         }
-        let existing = self.auth.headers().len();
+        let existing = self.authorization().headers().len();
         if existing == records.len() {
             return Ok(());
         }
         let mut tx = self.pool.begin().await?;
-        let mut count = self.applied_count;
+        let mut count = self.applied_count();
         for (header, body) in records.iter().skip(existing) {
             let id = Hash::digest(header);
             let typed = verified
@@ -976,8 +1002,17 @@ impl ManagementStore {
         auth: ManagementAuth,
         applied_count: i64,
     ) -> Result<(), StoreError> {
-        let committed = Arc::new(OnceLock::new());
-        let result = committed.clone();
+        self.commit_change(tx, AuthorizationChange::Replace(auth), applied_count)
+            .await
+    }
+
+    async fn commit_change(
+        &mut self,
+        tx: sqlx::Transaction<'static, sqlx::Sqlite>,
+        change: AuthorizationChange,
+        applied_count: i64,
+    ) -> Result<(), StoreError> {
+        let view = self.view.clone();
         let gate = self.authorization_gate.clone();
         let publication = self.publication.clone();
         let changes = self.changes.clone();
@@ -990,18 +1025,21 @@ impl ManagementStore {
                 observer(RecordCheckpoint::AfterGroupsCommit);
             }
             let _publication = publication.lock().expect("management publication lock");
-            if let Some(gate) = gate {
-                Self::update_gate(&auth, &gate);
+            let mut committed = view.write().expect("management view lock");
+            match change {
+                AuthorizationChange::Replace(auth) => committed.auth = auth,
+                AuthorizationChange::Append(record) => {
+                    committed.auth.apply_prepared(record);
+                }
             }
-            let inserted = result.set(CommittedView {
-                auth,
-                applied_count,
-            });
-            assert!(inserted.is_ok(), "management view published once");
+            committed.applied_count = applied_count;
+            if let Some(gate) = gate {
+                Self::update_gate(&committed.auth, &gate);
+            }
             changes.publish();
             Ok(())
         });
-        self.pending_commit = Some(PendingCommit { committed, task });
+        self.pending_commit = Some(PendingCommit { task });
         self.finish_pending_commit().await
     }
 
@@ -1009,21 +1047,8 @@ impl ManagementStore {
         let Some(pending) = &mut self.pending_commit else {
             return Ok(());
         };
-        // Borrow the handle until it completes: cancelling this wait must leave
-        // the handle and its independently readable committed view in the store.
         let result = (&mut pending.task).await;
-        let pending = self
-            .pending_commit
-            .take()
-            .expect("pending management commit");
-        if let Ok(committed) = Arc::try_unwrap(pending.committed) {
-            if let Some(view) = committed.into_inner() {
-                self.auth = view.auth;
-                self.applied_count = view.applied_count;
-            }
-        } else {
-            unreachable!("completed commit task has released its view");
-        }
+        self.pending_commit.take();
         result.map_err(|_| StoreError::Corrupt("management commit task failed"))?
     }
 
@@ -1047,7 +1072,7 @@ impl ManagementStore {
             .lock()
             .expect("management publication lock");
         if let Some(gate) = &self.authorization_gate {
-            Self::update_gate(self.authorization(), gate);
+            Self::update_gate(&self.authorization(), gate);
         }
     }
 
@@ -1085,13 +1110,23 @@ impl ManagementStore {
         count: i64,
         auth: &ManagementAuth,
     ) -> Result<(), StoreError> {
+        self.save_member_view(connection, count, auth.member_view_bytes()?)
+            .await
+    }
+
+    async fn save_member_view(
+        &self,
+        connection: &mut sqlx::SqliteConnection,
+        count: i64,
+        bytes: Vec<u8>,
+    ) -> Result<(), StoreError> {
         let updated = sqlx::query(
             "UPDATE management_view SET applied_count = ?, state = ?
              WHERE singleton = 1 AND applied_count = ?",
         )
         .bind(count)
-        .bind(auth.member_view_bytes()?)
-        .bind(self.applied_count)
+        .bind(bytes)
+        .bind(self.applied_count())
         .execute(connection)
         .await?;
         if updated.rows_affected() != 1 {
@@ -1127,45 +1162,50 @@ impl ManagementStore {
             if interrupted(Checkpoint::AfterOrdererSelect) {
                 return Err(StoreError::Interrupted);
             }
-            let mut next = self.auth.clone();
-            if let Err(error) = next.accept_decoded_record(&bytes, header) {
-                // A signed but unauthorized record cannot become authorized by
-                // records outside its causal past. Quarantine it durably so it
-                // cannot poison every subsequent drain or process restart.
-                if matches!(error, AuthError::Group(GroupCrdtError::Inner(_)))
-                    || !matches!(
-                        error,
-                        AuthError::Group(_)
-                            | AuthError::PolicyRejected(_)
-                            | AuthError::InvalidLog
-                            | AuthError::InvalidCausality
-                    )
-                {
-                    return Err(StoreError::Auth(error));
-                }
-                let mut tx = self.pool.begin().await?;
-                sqlx::query(
-                    "UPDATE management_records SET rejected_reason = ?
+            let next = self.authorization().prepare_decoded_record(&bytes, header);
+            let next = match next {
+                Ok(next) => next,
+                Err(error) => {
+                    // A signed but unauthorized record cannot become authorized by
+                    // records outside its causal past. Quarantine it durably so it
+                    // cannot poison every subsequent drain or process restart.
+                    if matches!(error, AuthError::Group(GroupCrdtError::Inner(_)))
+                        || !matches!(
+                            error,
+                            AuthError::Group(_)
+                                | AuthError::PolicyRejected(_)
+                                | AuthError::InvalidLog
+                                | AuthError::InvalidCausality
+                        )
+                    {
+                        return Err(StoreError::Auth(error));
+                    }
+                    let mut tx = self.pool.begin().await?;
+                    sqlx::query(
+                        "UPDATE management_records SET rejected_reason = ?
                      WHERE id = ? AND applied_order IS NULL AND rejected_reason IS NULL",
-                )
-                .bind(error.to_string())
-                .bind(&id)
-                .execute(&mut *tx)
-                .await?;
-                management_orderer::retire(&mut tx, &id).await?;
-                tx.commit().await?;
-                continue;
-            }
-            let next_count = self.applied_count + 1;
+                    )
+                    .bind(error.to_string())
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
+                    management_orderer::retire(&mut tx, &id).await?;
+                    tx.commit().await?;
+                    continue;
+                }
+            };
+            let next_count = self.applied_count() + 1;
             let mut tx = self.pool.begin().await?;
             Self::mark_record_applied(&mut tx, &id, next_count).await?;
-            self.save_view(&mut tx, next_count, &next).await?;
+            self.save_member_view(&mut tx, next_count, next.member_view_bytes(self.anchor)?)
+                .await?;
             if interrupted(Checkpoint::BeforeGroupsCommit) {
                 return Err(StoreError::Interrupted);
             }
             #[cfg(feature = "replica-test-hooks")]
             self.observe(RecordCheckpoint::BeforeGroupsCommit);
-            self.commit_view(tx, next, next_count).await?;
+            self.commit_change(tx, AuthorizationChange::Append(next), next_count)
+                .await?;
             if interrupted(Checkpoint::AfterGroupsCommit) {
                 return Err(StoreError::Interrupted);
             }
@@ -1178,17 +1218,14 @@ impl ManagementStore {
         self.authorization().nodes()
     }
 
-    pub(crate) fn authorization(&self) -> &ManagementAuth {
-        self.authorization_snapshot().0
+    pub(crate) fn authorization(&self) -> AuthorizationRead<'_> {
+        AuthorizationRead(self.view.read().expect("management view lock"))
     }
 
-    pub(crate) fn authorization_snapshot(&self) -> (&ManagementAuth, i64) {
-        self.pending_commit
-            .as_ref()
-            .and_then(|pending| pending.committed.get())
-            .map_or((&self.auth, self.applied_count), |view| {
-                (&view.auth, view.applied_count)
-            })
+    pub(crate) fn authorization_snapshot(&self) -> (AuthorizationRead<'_>, i64) {
+        let view = self.authorization();
+        let count = view.0.applied_count;
+        (view, count)
     }
 
     pub fn known_removed(&self, target: VerifyingKey) -> bool {
@@ -1240,10 +1277,11 @@ impl ManagementStore {
         &self,
         record: &ManagementRecord,
     ) -> Result<Hash, StoreError> {
-        Ok(self
-            .authorization()
-            .clone()
-            .accept_record(record.header(), record.body())?)
+        let header = decode_complete(record.header(), record.body(), self.anchor)?;
+        let id = header.hash();
+        self.authorization()
+            .prepare_decoded_record(record.header(), header)?;
+        Ok(id)
     }
 
     pub fn has_author_log_id(&self, author: VerifyingKey, log_id: [u8; 16]) -> bool {
@@ -1626,6 +1664,33 @@ mod tests {
             genesis: Hash::digest(&header),
         };
         (anchor, ManagementRecord::new(header, None))
+    }
+
+    #[tokio::test]
+    async fn failed_view_write_discards_prepared_authorization_before_retry() {
+        let root = SigningKey::generate();
+        let admin = SigningKey::generate();
+        let (anchor, original) = genesis(&root, &admin);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("management.sqlite");
+        let mut store = ManagementStore::open(&path, anchor).await.unwrap();
+        store.ingest(&original).await.unwrap();
+        sqlx::query("CREATE TRIGGER reject_view BEFORE UPDATE ON management_view BEGIN SELECT RAISE(ABORT, 'view write failed'); END")
+            .execute(&store.pool).await.unwrap();
+        assert!(store.apply_ready().await.is_err());
+        assert_eq!(store.applied_count(), 0);
+        assert!(store.nodes().is_empty());
+        assert!(store.authorization().headers().is_empty());
+        assert!(store.applied_records().await.unwrap().is_empty());
+        sqlx::query("DROP TRIGGER reject_view").execute(&store.pool).await.unwrap();
+        assert_eq!(store.apply_ready().await.unwrap(), 1);
+        assert_eq!(store.applied_count(), 1);
+        assert!(store.nodes().contains(&(admin.verifying_key(), Access::manage())));
+        store.close().await;
+        let reopened = ManagementStore::open(&path, anchor).await.unwrap();
+        assert_eq!(reopened.applied_count(), 1);
+        assert_eq!(reopened.applied_records().await.unwrap(), vec![original]);
+        reopened.close().await;
     }
 
     #[tokio::test]

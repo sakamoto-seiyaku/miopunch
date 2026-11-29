@@ -41,6 +41,9 @@ use crate::{
     },
 };
 
+mod connection_routing;
+use connection_routing::ConnectionRouting;
+
 mod member_udp;
 use member_udp::{DirectPaths, MemberUdpProbes, ProbeConditions};
 
@@ -275,7 +278,7 @@ struct MemberPaths {
     physical: Arc<
         std::sync::Mutex<
             std::collections::HashMap<
-                crate::endpoint::member_fusion::physical::Scope,
+                crate::socket::binding_scope::BindingScope,
                 (crate::endpoint::member_fusion::physical::MemberPunching, crate::socket::ObservationValidity),
             >,
         >,
@@ -286,7 +289,7 @@ struct MemberPaths {
             FxHashMap<
                 SocketAddr,
                 (
-                    crate::endpoint::member_fusion::physical::Scope,
+                    crate::socket::binding_scope::BindingScope,
                     crate::socket::ObservationValidity,
                 ),
             >,
@@ -2470,154 +2473,19 @@ impl RemoteStateActor {
                     .state
                     .open_path_on_conn(*conn_id, conn_state, &conn, &selected, false);
             }
-            if self.state.connection_path_selector.is_none()
-                && conn_state.purpose == ConnectionPurpose::Ordinary
-                && self.state.selected_path.is_none()
-                && conn_state.member_paths.is_none()
-            {
-                // The legacy empty result does not create a selection.
-                continue;
-            }
-            let current_id = conn_state.path_state.selected_id();
-            let health_interval = health_interval.or_else(|| {
-                conn_state.member_paths.as_ref().map(|_| {
-                    self.state
-                        .reevaluation_interval
-                        .unwrap_or(MEMBER_REEVALUATION_INTERVAL)
-                })
-            });
-            if let Some(interval) = health_interval
-                && conn_state.purpose != ConnectionPurpose::Control
-            {
-                conn_state.update_path_health(&conn, now, interval);
-                conn_state.confirm_member_backups(&conn, current_id, now, interval);
-            }
-            let current = current_id.filter(|id| conn_state.path_is_qualified(*id, &conn));
-            let context = PathSelectionContext::for_connection(
-                current.and_then(|id| conn_state.paths.get(&id)),
+            let Some(routing) = ConnectionRouting::for_connection(conn_state).select(
                 conn_state,
-                health_interval.map(|interval| (now, interval)),
-            );
-            if let Some(member) = &conn_state.member_paths
-                && let Some(health) = &member.policy.direct_health
-            {
-                let healthy = context.paths().any(|path| {
-                    !path.is_suspect()
-                        && (path.network_path().is_ip()
-                            || matches!(path.network_path(), transports::FourTuple::Custom { remote, .. }
-                                if member.policy.acked_custom_transports[0] == Some(remote.id())))
-                        && path.stats().is_some_and(|stats| stats.acknowledgment.is_some())
-                });
-                health.send_if_modified(|previous| {
-                    let changed = *previous != healthy;
-                    *previous = healthy;
-                    changed
-                });
-            }
-            let fused = context.is_member_fusion();
-            let mut stream_paths = Vec::new();
-            let selected_for_conn = if conn_state.purpose == ConnectionPurpose::Control
-                && let Some(exact) = conn_state.retained_control_custom.as_ref()
-            {
-                // Confirmation must traverse the newly qualified exact route,
-                // even when the signaling path has a lower measured latency.
-                conn_state.paths.iter().find_map(|(id, path)| (matches!(&path.address, transports::FourTuple::Custom { remote, .. } if remote == exact) && conn_state.may_select(path)).then_some(*id))
-            } else if let Some(selector) = &self.state.connection_path_selector {
-                let decision = selector.select(&context);
-                let selected = decision.for_connection(conn_state, &conn).or(current);
-                stream_paths = decision.stream_paths;
-                selected
-            } else if conn_state.purpose == ConnectionPurpose::Ordinary
-                && conn_state.member_paths.is_none()
-                && let Some(selected) = self.state.selected_path.as_ref().and_then(|selected| {
-                    conn_state.paths.iter().find_map(|(id, path)| {
-                        (selected == path && conn_state.path_is_qualified(*id, &conn))
-                            .then_some(*id)
-                    })
-                })
-            {
-                // Apply the peer decision without invoking the legacy callback
-                // again. A hint never transfers another connection's capability.
-                Some(selected)
-            } else {
-                // Restricted paths, or a peer preference that this connection
-                // cannot own, use the same built-in scorer on qualified paths.
-                let decision =
-                    super::super::biased_rtt_path_selector::BiasedRttPathSelector::default()
-                        .select(&context);
-                let selected = decision.for_connection(conn_state, &conn).or(current);
-                stream_paths = decision.stream_paths;
-                selected
+                &conn,
+                self.state.selected_path.as_ref(),
+                self.state.connection_path_selector.as_ref(),
+                now,
+                health_interval,
+                self.state.reevaluation_interval,
+            ) else {
+                continue;
             };
-
-            let selected_binding = selected_for_conn.and_then(|id| conn_state.paths.get(&id));
-            let standby_on_direct = conn_state.member_paths.as_ref().is_some_and(|member| {
-                !member.policy.business_active()
-                    && selected_binding.is_some_and(|binding| binding.is_ip())
-                    && selected_for_conn.is_some_and(|id| {
-                        !conn_state.suspect_paths.contains_key(&id)
-                            && conn.path_stats(id).is_some_and(|stats| {
-                                member.has_current_ack(id, &stats) && context.has_fresh_ack(&stats)
-                            })
-                    })
-            });
-            if fused {
-                let mut seen_bindings = Vec::new();
-                let mut business_paths = Vec::new();
-                // Prefer the current binding's exact path ID if more than one
-                // QUIC path names that same binding.
-                if let Some(id) = selected_for_conn
-                    && stream_paths.contains(&(conn_state.connection_id, id))
-                {
-                    seen_bindings.extend(conn_state.paths.get(&id));
-                    business_paths.push(id);
-                }
-                for (owner, id) in stream_paths {
-                    if owner == conn_state.connection_id
-                        && conn_state.path_is_qualified(id, &conn)
-                        && let Some(binding) = conn_state.paths.get(&id)
-                        && !seen_bindings.contains(&binding)
-                    {
-                        seen_bindings.push(binding);
-                        business_paths.push(id);
-                    }
-                }
-                conn.set_business_paths(selected_for_conn, &business_paths);
-            }
-
-            let is_selected = |id, binding| {
-                if fused {
-                    selected_for_conn == Some(id)
-                } else {
-                    selected_binding == Some(binding)
-                }
-            };
-            let failed_current = current_id.filter(|id| {
-                if fused {
-                    Some(*id) != selected_for_conn
-                        && (current.is_none() || conn_state.suspect_paths.contains_key(id))
-                } else {
-                    conn_state.suspect_paths.contains_key(id)
-                        && current.is_some()
-                        && conn_state.paths.get(id) != selected_binding
-                }
-            });
-            let handoff = conn_state.pending_stream_handoff.or(failed_current);
-            if let Some(repair) = conn_state
-                .member_paths
-                .as_ref()
-                .and_then(|member| member.policy.repair.as_ref())
-            {
-                let failed =
-                    selected_for_conn.is_none_or(|id| conn_state.suspect_paths.contains_key(&id));
-                repair.send_if_modified(|current| {
-                    if *current == failed {
-                        return false;
-                    }
-                    *current = failed;
-                    true
-                });
-            }
+            let selected_for_conn = routing.selected;
+            let handoff = routing.handoff(conn_state);
             let mut activated = false;
             for (path_id, path_fourtuple) in conn_state.paths.iter() {
                 let Some(path) = conn.path(*path_id) else {
@@ -2632,14 +2500,14 @@ impl RemoteStateActor {
 
                 // Keep paths with business or validation work. A healthy
                 // direct standby needs only its selected IP binding.
-                let keep_member_path = conn_state.member_paths.as_ref().is_some_and(|member| {
-                    conn.business_on_path(*path_id)
-                        || member.new_path_probes.get(path_id).is_some_and(|(deadline, _)| now < *deadline)
-                        || (!standby_on_direct
-                            && selected_binding != Some(path_fourtuple)
-                            && !conn_state.suspect_paths.contains_key(path_id)
-                            && context.has_fresh_ack(&path.stats()))
-                });
+                let keep_member_path = routing.keep_path(
+                    conn_state,
+                    &conn,
+                    *path_id,
+                    path_fourtuple,
+                    &path.stats(),
+                    now,
+                );
                 // Keep a health-demoted original binding until it proves recovery
                 // or QUIC retires it.
                 //
@@ -2655,7 +2523,7 @@ impl RemoteStateActor {
                         .get(path_id)
                         .is_some_and(|suspect| suspect.retained_for_recovery)
                     && selected_for_conn.is_some()
-                    && !is_selected(*path_id, path_fourtuple)
+                    && !routing.is_selected(conn_state, *path_id, path_fourtuple)
                     && conn_state.paths.values().filter(|a| a.is_ip()).count() > 1
                 {
                     trace!(?path_fourtuple, %conn_id, %path_id, "closing direct path");
@@ -2665,7 +2533,9 @@ impl RemoteStateActor {
                         let stats = path.stats();
                         eprintln!(
                             "PEER_IPV6 actor-path-close stable_id={} path_id={path_id} selected={selected_for_conn:?} rtt={:?} has_ack={}",
-                            conn_id.0, stats.rtt, stats.acknowledgment.is_some(),
+                            conn_id.0,
+                            stats.rtt,
+                            stats.acknowledgment.is_some(),
                         );
                     }
                     match path.close() {
@@ -2685,7 +2555,7 @@ impl RemoteStateActor {
 
                 // Set path status: The selected path becomes Available, all other paths
                 // become Backup.
-                let status = if is_selected(*path_id, path_fourtuple) {
+                let status = if routing.is_selected(conn_state, *path_id, path_fourtuple) {
                     PathStatus::Available
                 } else {
                     PathStatus::Backup
@@ -2695,55 +2565,7 @@ impl RemoteStateActor {
                 }
             }
 
-            if activated {
-                conn_state.pending_stream_handoff = None;
-                if let Some(id) = handoff.filter(|id| Some(*id) != selected_for_conn)
-                    && let Some(path) = conn.path(id)
-                {
-                    // PTO probes the old carrier. Once a replacement is Available,
-                    // let ordinary scheduling send the old path's outstanding data.
-                    path.requeue_unacknowledged_stream_frames();
-                    if let Some(suspect) = conn_state.suspect_paths.get_mut(&id) {
-                        suspect.retained_for_recovery = true;
-                    }
-                }
-                for (&id, suspect) in &mut conn_state.suspect_paths {
-                    if Some(id) != selected_for_conn
-                        && conn.business_on_path(id)
-                        && let Some(path) = conn.path(id)
-                    {
-                        // A split stream can lose its backup without a
-                        // connection-level selection change.
-                        path.requeue_unacknowledged_stream_frames();
-                        suspect.retained_for_recovery = true;
-                    }
-                }
-            } else if fused {
-                // Selection can become empty while the replacement is being
-                // qualified. Preserve the old carrier across that gap.
-                conn_state.pending_stream_handoff = handoff;
-            }
-
-            if let Some(member) = &mut conn_state.member_paths {
-                member.new_path_probes.retain(|id, (deadline, probe)| {
-                    now < *deadline
-                        && !(activated && selected_for_conn == Some(*id))
-                        && probe.is_acknowledged().is_ok()
-                });
-            }
-
-            // Record the new selected path in the path watcher.
-            if fused || selected_for_conn.is_some() {
-                if fused && current_id != selected_for_conn
-                    && std::env::var_os("MIOPUNCH_TRACE_PEER_IPV6").is_some()
-                {
-                    eprintln!(
-                        "PEER_IPV6 member-selected stable_id={} before={current_id:?} after={selected_for_conn:?} binding={selected_binding:?}",
-                        conn_id.0,
-                    );
-                }
-                conn_state.path_state.record_selected(selected_for_conn);
-            }
+            routing.finish(conn_state, &conn, *conn_id, activated, handoff, now);
         }
     }
 

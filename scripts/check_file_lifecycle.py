@@ -136,7 +136,8 @@ class LifecycleRunner(BrowserFilesRunner):
             else:
                 self.disable(receiver)
             terminal = self.wait_task(receiver, identifier)
-            assert terminal["state"] == "cancelled", terminal
+            expected = ("cancelled", "cancelled") if operation == "cancel" else ("failed", "service_disabled")
+            assert (terminal["state"], terminal["error"]) == expected, terminal
             assert not self.files(receiver, directory)
             status = self.receiver_status(receiver)
             assert all(task["state"] in TERMINAL for task in status["tasks"])

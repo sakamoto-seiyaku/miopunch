@@ -349,6 +349,7 @@ impl Fusion {
         if !policy.is_current(control) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        connection.enable_member_control_reserve();
         policy.business_released(connection);
         let standby = match self.retention {
             MemberRetention::IdleTimeout(_) => None,
@@ -450,7 +451,7 @@ impl MemberConnection {
         let (mut send, recv) = self
             .0
             .connection
-            .open_bi()
+            .open_member_bi()
             .await
             .map_err(io::Error::other)?;
         if let Some(lease) = &mut lease {
@@ -511,6 +512,10 @@ pub struct MemberStream {
     lease: MemberStreamLease,
 }
 impl MemberStream {
+    /// Whether this stream carries a local business-activity lease.
+    pub fn is_business(&self) -> bool {
+        self.lease.0.as_ref().is_some_and(ActivityLease::is_business)
+    }
     /// Observe or cancel this stream independently from the connection.
     pub fn control(&self) -> super::StreamControl {
         self.send.control()

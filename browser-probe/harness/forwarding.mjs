@@ -140,7 +140,7 @@ async function load(actor) {
   if (platformRoot) await actor.page.evaluate(async () => { await window.miopunch.ready; });
   else await actor.page.evaluate(async entry => {
       window.api = await import('/' + entry);
-      await window.api.default();
+      window.webMeasurementWasm = await window.api.default();
     }, entry);
   await actor.page.bringToFront();
 }
@@ -299,6 +299,11 @@ async function dispatch({ actor: name, op, args = [] }) {
     await actor.page.locator('#content').evaluate((frame, url) => { frame.src = url; }, args[0]);
     return { opened: true };
   }
+  if (webOptions && op === 'content_wait') {
+    const frame = await (await actor.page.locator('#content').elementHandle()).contentFrame();
+    await frame.waitForURL(webOptions.contentOrigin + args[0], { waitUntil: 'domcontentloaded' });
+    return { url: frame.url() };
+  }
   if (webOptions && op === 'owned_web_liveness') return {
     nodePresent: await actor.page.evaluate(() => !!window.node),
     browserConnected: actor.browser.isConnected(),
@@ -310,6 +315,29 @@ async function dispatch({ actor: name, op, args = [] }) {
     const frame = actor.page.frames().find(frame => frame.parentFrame() === actor.page.mainFrame() && frame.url().startsWith(webOptions.contentOrigin + '/'));
     if (!frame) return null;
     return frame.evaluate(args[0]);
+  }
+  if (op === 'web_memory_snapshot') {
+    const session = await actor.page.context().newCDPSession(actor.page);
+    const browserSession = await actor.browser.newBrowserCDPSession();
+    try {
+      const heap = await session.send('Runtime.getHeapUsage');
+      const processes = await browserSession.send('SystemInfo.getProcessInfo');
+      const resident = await Promise.all(processes.processInfo.map(async process => {
+        try {
+          const status = await readFile(`/proc/${process.id}/status`, 'utf8');
+          const rss = status.match(/^VmRSS:\s+(\d+) kB$/m);
+          return { id: process.id, type: process.type, rssBytes: rss ? Number(rss[1]) * 1024 : null };
+        } catch { return { id: process.id, type: process.type, rssBytes: null }; }
+      }));
+      const wasm = await actor.page.evaluate(() => ({
+        linearMemoryBytes: window.webMeasurementWasm.memory.buffer.byteLength,
+        web: window.node ? JSON.parse(window.node.web_status()) : null,
+      }));
+      return { ...wasm, jsHeap: heap, browserProcesses: resident };
+    } finally {
+      await session.detach();
+      await browserSession.detach();
+    }
   }
   if (webOptions && op === 'management_prepare') return actor.page.evaluate(async value => {
     localStorage.setItem('M119-management-canary', value);
@@ -487,7 +515,7 @@ async function dispatch({ actor: name, op, args = [] }) {
   return actor.page.evaluate(async ([method, values]) => {
     if (method === 'issue_service_guest') values[2] = BigInt(values[2]);
     const result = await window.node[method](...values);
-    if (['status', 'service_status', 'forwarding_status', 'sync_services', 'redeem_guest', 'guest_status', 'end_guest', 'file_status', 'admission_requests', 'request_web', 'begin_web_request', 'web_request_result', 'cancel_web_request', 'web_status', 'open_web_socket', 'read_web_socket', 'close_web_socket', 'request_terminal', 'terminal_status', 'attach_terminal', 'read_terminal', 'detach_terminal', 'cancel_terminal'].includes(method)) return JSON.parse(result);
+    if (['status', 'service_status', 'forwarding_status', 'sync_services', 'redeem_guest', 'guest_status', 'end_guest', 'file_status', 'admission_requests', 'request_web', 'begin_web_request', 'web_request_result', 'begin_web_response', 'read_web_response', 'cancel_web_request', 'web_status', 'open_web_socket', 'read_web_socket', 'close_web_socket', 'request_terminal', 'terminal_status', 'attach_terminal', 'read_terminal', 'detach_terminal', 'cancel_terminal'].includes(method)) return JSON.parse(result);
     return result ?? null;
   }, [op, args]);
 }

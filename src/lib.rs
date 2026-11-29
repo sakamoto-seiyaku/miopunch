@@ -140,3 +140,7 @@ pub mod rtc_wire;
 mod system_clipboard;
 
 mod member_service;
+
+#[cfg(test)]
+#[path = "../browser-probe/src/pending_management.rs"]
+mod browser_pending_management;

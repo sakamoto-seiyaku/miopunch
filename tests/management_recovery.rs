@@ -526,7 +526,14 @@ async fn interruption(
             );
         let child = command.spawn().unwrap();
         let serving = async {
-            let c = me.accept().await.unwrap().await.unwrap();
+            let c = me
+                .accept()
+                .await
+                .unwrap()
+                .accept_control()
+                .unwrap()
+                .await
+                .unwrap();
             let _ = member.serve_management_recovery(&c).await;
         };
         let (_, exit) = tokio::join!(
@@ -568,6 +575,19 @@ async fn interruption(
         _ => assert_eq!(stage, AdmissionStage::PendingMaterials),
     }
     let first_grant = before.authorization;
+    // The recipient has fixed its signed grant, but the provider hasn't seen
+    // it yet. Advance the provider independently before reopening both stores.
+    let advances_history = !contact_crashes && checkpoint == RecordCheckpoint::AuthorizationSaved;
+    if advances_history {
+        let mut creator = NativeNetwork::open(&cp).await.unwrap();
+        let mut session = creator.begin_management_session();
+        creator.manage(&mut session, ManagementAction::AddMember(
+            p2panda_core::SigningKey::generate().verifying_key(),
+        )).await.unwrap();
+        let record = creator.management_history().await.unwrap().pop().unwrap();
+        member.ingest_management_record(record.header(), record.body()).await.unwrap();
+        creator.close().await;
+    }
     // Stop and replay both durable stores, not only the crashed endpoint.
     recovered.close().await;
     member.close().await;
@@ -590,8 +610,9 @@ async fn interruption(
     assert_eq!(restored.stage, RecoveryStage::Complete);
     assert_eq!(served.stage, RecoveryStage::Complete);
     assert_eq!(recovered.admission_stage(), AdmissionStage::Complete);
-    assert_eq!(recovered.status().applied_count, 3);
-    assert_eq!(member.status().applied_count, 3);
+    let expected_count = if advances_history { 4 } else { 3 };
+    assert_eq!(recovered.status().applied_count, expected_count);
+    assert_eq!(member.status().applied_count, expected_count);
     assert!(
         recovered
             .status()
@@ -614,7 +635,7 @@ async fn interruption(
     recovered.close().await;
     member.close().await;
     eprintln!(
-        "MIO36_RESUME checkpoint={checkpoint:?} contact_crashes={contact_crashes} actual_exit=86 same_request_and_grant=true applied=3 no_approval=true durable_complete=true"
+        "MIO36_RESUME checkpoint={checkpoint:?} contact_crashes={contact_crashes} actual_exit=86 same_request_and_grant=true applied={expected_count} no_approval=true durable_complete=true"
     );
 }
 
@@ -794,6 +815,121 @@ async fn security_fixture() -> (
     let original = creator.status();
     creator.close().await;
     (dir, root, original, member)
+}
+
+#[tokio::test]
+async fn client_serves_another_recovery_while_a_recipient_processes_history() {
+    use miopunch_native_probe::{
+        native_client::NativeClient, recovery_card::RecoveryCard, resources::ResourceConfig,
+    };
+
+    let (dir, root, original, member) = security_fixture().await;
+    let local = ResourceConfig {
+        replacement: Some(Vec::new()),
+        ..Default::default()
+    };
+    member.save_resource_configuration(&local).unwrap();
+    member.close().await;
+    let provider = NativeClient::open(dir.path().join("member"), Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    let address = provider.address();
+    let backup = GenesisCredential::from_saved(*root.as_bytes(), original.anchor.genesis);
+    let first_path = dir.path().join("first");
+    let mut first = NativeNetwork::recover(&first_path, &backup, address.id)
+        .await
+        .unwrap();
+    first.save_resource_configuration(&local).unwrap();
+    let second_path = dir.path().join("second");
+    let second = NativeClient::prepare_management_recovery(
+        &second_path,
+        &RecoveryCard::new(*root.as_bytes(), original.anchor.genesis),
+        address.id,
+        Ipv4Addr::LOCALHOST,
+        local,
+    )
+    .await
+    .unwrap();
+    let first_endpoint = recovery_endpoint(&first).await;
+    let udp = *address
+        .ip_addrs()
+        .next()
+        .expect("provider must advertise local UDP");
+    let first_contact = first_endpoint
+        .connect_control(
+            EndpointAddr::new(address.id).with_ip_addr(udp),
+            MANAGEMENT_RECOVERY_ALPN,
+        )
+        .await
+        .unwrap();
+    let proof = signed_proof(
+        &root,
+        &first_contact,
+        original.anchor,
+        first_endpoint.id(),
+        address.id,
+    );
+    let exchange = first_contact.open_control_exchange().await.unwrap();
+    send_field(&exchange, &proof).await.unwrap();
+    let request = first.recovery_progress().await.unwrap().request;
+    send_field(&exchange, &request.attempt).await.unwrap();
+    let mut len = [0; 4];
+    receive_field(&exchange, &mut len).await.unwrap();
+    let mut history = vec![0; u32::from_be_bytes(len) as usize];
+    receive_field(&exchange, &mut history).await.unwrap();
+    let (_, originals): (Option<Hash>, Vec<(Vec<u8>, Option<Vec<u8>>)>) =
+        p2panda_core::cbor::decode_cbor(history.as_slice()).unwrap();
+    let mut auth = miopunch_native_probe::management_auth::ManagementAuth::new(original.anchor);
+    for (header, body) in originals {
+        auth.accept_record(&header, body.as_deref()).unwrap();
+    }
+
+    // The first recipient holds its exchange open after receiving real history.
+    // A second valid request must be accepted and committed in that interval.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    tokio::time::timeout_at(deadline, provider.state_snapshot())
+        .await
+        .expect("provider remains readable during recovery")
+        .unwrap();
+    let result = tokio::time::timeout_at(deadline, second.restore_management_authority(address.clone()))
+        .await
+        .expect("second recovery completes while the first exchange is open")
+        .unwrap();
+    assert_eq!(result["stage"], "Complete");
+    assert!(first_contact.close_reason().is_none());
+    let grant = root_record(&root, p2panda_auth::group::GroupAction::Add {
+        member: p2panda_auth::group::GroupMember::Individual(request.target),
+        access: Access::manage(),
+    }, auth.tips(), rand::random());
+    send_field(&exchange, &(grant.header().len() as u32).to_be_bytes()).await.unwrap();
+    send_field(&exchange, grant.header()).await.unwrap();
+    let mut acknowledged = [0; 32];
+    receive_field(&exchange, &mut acknowledged).await.unwrap();
+    let grant_id = Hash::digest(grant.header());
+    assert_eq!(&acknowledged, grant_id.as_bytes());
+    first_contact.close(0u32.into(), b"retry saved grant");
+    let retry = first_endpoint.connect_control(
+        EndpointAddr::new(address.id).with_ip_addr(udp), MANAGEMENT_RECOVERY_ALPN,
+    ).await.unwrap();
+    let restored = first.restore_management(&retry).await.unwrap();
+    assert_eq!(restored.authorization, Some(grant_id));
+    assert_eq!(restored.stage, RecoveryStage::Complete);
+    first_endpoint.close().await;
+    first.close().await;
+    second.close().await.unwrap();
+    let first = NativeNetwork::open(first_path).await.unwrap();
+    assert_eq!(first.recovery_progress().await.unwrap(), restored);
+    first.close().await;
+    let reopened = NativeNetwork::open(second_path).await.unwrap();
+    assert_eq!(
+        reopened.recovery_progress().await.unwrap().stage,
+        RecoveryStage::Complete
+    );
+    reopened.close().await;
+    provider.close().await.unwrap();
+    let mut provider = NativeNetwork::open(dir.path().join("member")).await.unwrap();
+    assert_eq!(provider.served_management_recovery(request).await.unwrap(), restored);
+    provider.close().await;
 }
 
 fn signed_proof(

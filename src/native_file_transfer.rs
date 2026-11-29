@@ -142,7 +142,7 @@ impl Drop for FileOwner {
     fn drop(&mut self) {
         self.0.stopped.store(true, Ordering::Release);
         self.0.deactivate();
-        self.0.tasks.cancel_all(false);
+        self.0.tasks.stop_all(false, FileError::ServiceDisabled);
         self.0.close_receivers();
     }
 }
@@ -211,12 +211,12 @@ impl NativeFiles {
         self.gate.update_file_policy(access.guest_pairs(), denied);
         for connection in self.receivers.lock().unwrap().values() {
             if !self.permits(&connection.remote_id().to_string(), true) {
-                connection.abort(1, b"file access revoked");
+                connection.abort(file_transfer::stop_code(FileError::AccessRevoked), b"file access revoked");
             }
         }
         for task in self.tasks.status() {
             if !task.state.terminal() && !self.permits(&task.peer, task.direction == "receive") {
-                let _ = self.cancel(&task.id);
+                let _ = self.stop_task(&task.id, FileError::AccessRevoked);
             }
         }
     }
@@ -253,13 +253,13 @@ impl NativeFiles {
         // storage future remains owned and is joined; closing the transport
         // never aborts an in-flight filesystem operation.
         for connection in self.receivers.lock().unwrap().values() {
-            connection.abort(1, b"file service disabled");
+            connection.abort(file_transfer::stop_code(FileError::ServiceDisabled), b"file service disabled");
         }
     }
 
     pub async fn disable(&self) {
         self.deactivate();
-        self.tasks.cancel_all(true);
+        self.tasks.stop_all(true, FileError::ServiceDisabled);
         self.close_receivers();
         let partials: Vec<_> = self
             .partials
@@ -274,7 +274,7 @@ impl NativeFiles {
             file_transfer::discard_partial(
                 &mut *partial.lock().await,
                 &self.tasks,
-                FileError::Cancelled,
+                self.tasks.stop_reason(&id),
             )
             .await;
             self.partials.lock().await.remove(&id);
@@ -299,7 +299,11 @@ impl NativeFiles {
     }
 
     pub fn cancel(self: &Arc<Self>, id: &str) -> Result<bool, FileError> {
-        let requested = self.tasks.cancel(id)?;
+        self.stop_task(id, FileError::Cancelled)
+    }
+
+    fn stop_task(self: &Arc<Self>, id: &str, reason: FileError) -> Result<bool, FileError> {
+        let requested = self.tasks.stop(id, reason)?;
         if requested
             && self
                 .tasks
@@ -314,7 +318,7 @@ impl NativeFiles {
                     file_transfer::discard_partial(
                         &mut *partial.lock().await,
                         &service.tasks,
-                        FileError::Cancelled,
+                        reason,
                     )
                     .await;
                     service.partials.lock().await.remove(&id);
@@ -390,7 +394,7 @@ impl NativeFiles {
                 metadata.len(),
             );
             let result = tokio::select! { biased;
-                _ = cancel.cancelled() => Err(FileError::Cancelled),
+                _ = cancel.cancelled() => Err(service.tasks.stop_reason(&task_id)),
                 result = work => result,
             };
             service.tasks.finish(&task_id, &result);
@@ -451,8 +455,8 @@ impl NativeFiles {
                 .await
             }
             .await;
-            let result = if connection.peer_cancelled() {
-                Err(FileError::Cancelled)
+            let result = if let Some(reason) = connection.peer_error() {
+                Err(reason)
             } else {
                 result
             };
@@ -543,7 +547,7 @@ impl NativeFiles {
         };
         if cancel.is_cancelled() || generation != self.generation.load(Ordering::Acquire) {
             let reason = if cancel.is_cancelled() {
-                FileError::Cancelled
+                self.tasks.stop_reason(&offer.id)
             } else {
                 FileError::ServiceDisabled
             };
@@ -586,11 +590,11 @@ impl NativeFiles {
         {
             let mut receivers = self.receivers.lock().unwrap();
             if self.stopped.load(Ordering::Acquire) {
-                connection.abort(1, b"file host closed");
+                connection.abort(file_transfer::stop_code(FileError::ServiceDisabled), b"file host closed");
                 return;
             }
             if receivers.len() >= 16 {
-                connection.abort(1, b"file receiver busy");
+                connection.abort(file_transfer::stop_code(FileError::Busy), b"file receiver busy");
                 return;
             }
             receivers.insert(connection.flow_id(), connection.clone());
@@ -707,7 +711,7 @@ impl NativeFiles {
 
     pub async fn close(&self) {
         self.stopped.store(true, Ordering::Release);
-        self.tasks.cancel_all(false);
+        self.tasks.stop_all(false, FileError::ServiceDisabled);
         // Invalidate preparation before joining it. A pending create/open
         // must complete under its owner and clean up, rather than becoming a
         // fresh uncancelled receive after the close request.

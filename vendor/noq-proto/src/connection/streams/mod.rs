@@ -45,12 +45,25 @@ impl<'a> Streams<'a> {
     ///
     /// Returns `None` if the streams in the given direction are currently exhausted.
     pub fn open(&mut self, dir: Dir) -> Option<StreamId> {
+        self.open_with_reserve(dir, 0)
+    }
+
+    /// Open an application stream while preserving explicitly enabled control credit.
+    #[doc(hidden)]
+    pub fn open_bi_with_control_reserve(&mut self) -> Option<StreamId> {
+        self.open_with_reserve(Dir::Bi, u64::from(self.state.bi_control_reserve))
+    }
+
+    fn open_with_reserve(&mut self, dir: Dir, reserve: u64) -> Option<StreamId> {
         if self.conn_state.is_closed() {
             return None;
         }
 
         if self.state.next[dir as usize] >= self.state.max[dir as usize] {
             self.state.streams_blocked[dir as usize] = true;
+            return None;
+        }
+        if self.state.max[dir as usize] - self.state.next[dir as usize] <= reserve {
             return None;
         }
 

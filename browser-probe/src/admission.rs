@@ -161,7 +161,7 @@ impl AdmissionService {
                         match delivery {
                             Ok(status) => {
                                 settle_receipt(&gate, lease, receipt).await?;
-                                gate.0.lock().unwrap().receipt_delivery = Some(serde_json::json!({
+                                gate.record_receipt(serde_json::json!({
                                     "request_id":hex::encode(receipt.request_id), "status":status,
                                 }));
                             }
@@ -458,7 +458,7 @@ impl BrowserNetwork {
 }
 
 impl BrowserNetwork {
-    pub(super) fn administrator(&self) -> Result<ManagementAuth, JsValue> {
+    pub(super) fn administrator(&self) -> Result<Arc<ManagementAuth>, JsValue> {
         self.gate.service_snapshot()?.administrator()
     }
 
@@ -511,7 +511,7 @@ impl SavedNode {
         )
     }
 
-    pub(super) fn administrator(&self) -> Result<ManagementAuth, JsValue> {
+    pub(super) fn administrator(&self) -> Result<Arc<ManagementAuth>, JsValue> {
         let auth = self.verify()?.ok_or_else(rejected)?;
         if self.stage() != "Complete"
             || !auth.nodes().contains(&(self.identity(), Access::manage()))
@@ -543,7 +543,7 @@ impl SavedNode {
             .position(|a| (a.applicant, a.request) == (applicant, request))
     }
 
-    fn approve(&mut self, index: usize, mut auth: ManagementAuth) -> Result<Hash, JsValue> {
+    fn approve(&mut self, index: usize, mut auth: Arc<ManagementAuth>) -> Result<Hash, JsValue> {
         let approval = &self.approvals[index];
         let applicant = approval.applicant;
         if approval.rejected || applicant == self.invitation()?.anchor.root {
@@ -570,7 +570,7 @@ impl SavedNode {
                 ManagementAction::AddMember(applicant),
                 None,
             )?;
-            let id = auth.accept(&header).map_err(error)?;
+            let id = Arc::make_mut(&mut auth).accept(&header).map_err(error)?;
             self.records.push((header, None));
             id
         };

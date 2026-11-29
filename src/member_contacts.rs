@@ -40,6 +40,26 @@ pub(crate) struct MemberContacts {
     saved: Mutex<BTreeMap<EndpointId, SavedContact>>,
 }
 impl MemberContacts {
+    #[cfg(test)]
+    pub(crate) fn hold_writer(self: &Arc<Self>) -> std::thread::JoinHandle<()> {
+        self.hold_writer_for(std::time::Duration::from_millis(400))
+    }
+    #[cfg(test)]
+    pub(crate) fn hold_writer_for(
+        self: &Arc<Self>,
+        duration: std::time::Duration,
+    ) -> std::thread::JoinHandle<()> {
+        let store = self.clone();
+        let (entered, waiting) = std::sync::mpsc::sync_channel(0);
+        let writer = std::thread::spawn(move || {
+            // A flush keeps this same serialization lock until publication.
+            let _writing = store.saved.lock().unwrap();
+            entered.send(()).unwrap();
+            std::thread::sleep(duration);
+        });
+        waiting.recv().unwrap();
+        writer
+    }
     // The explicit remember API is synchronous. Async connection/maintenance
     // callers move the entire refresh + lock + flush operation off their
     // runtime thread, so their existing deadline/cancellation can wake.
@@ -371,15 +391,7 @@ mod tests {
     };
 
     fn hold_writer(store: Arc<MemberContacts>) -> std::thread::JoinHandle<()> {
-        let (entered, waiting) = std::sync::mpsc::sync_channel(0);
-        let writer = std::thread::spawn(move || {
-            // A flush keeps this same serialization lock until publication.
-            let _writing = store.saved.lock().unwrap();
-            entered.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(400));
-        });
-        waiting.recv().unwrap();
-        writer
+        store.hold_writer()
     }
 
     #[cfg(target_os = "linux")]

@@ -72,7 +72,7 @@ pub(crate) fn operation_state(node: &NativeNetwork) -> Result<Value, ClientError
     let auth = node.store.authorization();
     let local = node.node_key.verifying_key();
     Ok(
-        json!({"operations":load(node)?.entries.iter().map(|entry| entry.view(local, auth)).collect::<Vec<_>>(),
+        json!({"operations":load(node)?.entries.iter().map(|entry| entry.view(local, &auth)).collect::<Vec<_>>(),
         "holds_genesis":node.directory.join("genesis.credential").exists()}),
     )
 }
@@ -165,7 +165,7 @@ impl NativeClient {
         install(&mut node, &mut services, &client_runtime.files, &approval).await?;
         Ok(journal
             .get(id)?
-            .view(node.node_key.verifying_key(), node.store.authorization()))
+            .view(node.node_key.verifying_key(), &node.store.authorization()))
     }
 
     /// Daily administrator removal or explicitly confirmed ordinary departure.
@@ -194,7 +194,7 @@ impl NativeClient {
         install(&mut node, &mut services, &client_runtime.files, &approval).await?;
         Ok(journal
             .get(id)?
-            .view(node.node_key.verifying_key(), node.store.authorization()))
+            .view(node.node_key.verifying_key(), &node.store.authorization()))
     }
 
     /// Send/resume this one operation at a known custodian. It returns pending
@@ -244,7 +244,7 @@ impl NativeClient {
             Ok::<_, ClientError>(
                 journal
                     .get(id)?
-                    .view(node.node_key.verifying_key(), node.store.authorization()),
+                    .view(node.node_key.verifying_key(), &node.store.authorization()),
             )
         })
         .await;
@@ -296,7 +296,7 @@ impl NativeClient {
             Ok::<_, ClientError>(
                 journal
                     .get(id)?
-                    .view(node.node_key.verifying_key(), node.store.authorization()),
+                    .view(node.node_key.verifying_key(), &node.store.authorization()),
             )
         })
         .await;
@@ -417,7 +417,7 @@ pub(crate) async fn recover_saved_departure(node: &mut NativeNetwork) -> Result<
                 .approval
                 .as_ref()
                 .is_some_and(|approval| !auth.contains_operation(approval.record_id()))
-            && entry.operation.check_current(node.anchor, auth).is_ok()
+            && entry.operation.check_current(node.anchor, &auth).is_ok()
     });
     if let Some(entry) = pending {
         node.store.apply_batch(&entry.receipt_history).await?;
@@ -427,7 +427,7 @@ pub(crate) async fn recover_saved_departure(node: &mut NativeNetwork) -> Result<
 }
 
 pub(crate) fn migration_departure(node: &NativeNetwork) -> Result<SourceExit, ClientError> {
-    Ok(load(node)?.migration_departure(node.status().node_id, node.store.authorization()))
+    Ok(load(node)?.migration_departure(node.status().node_id, &node.store.authorization()))
 }
 
 pub(crate) async fn commit_migration_departure(
@@ -441,17 +441,20 @@ pub(crate) async fn commit_migration_departure(
         (SourceExit::GenesisConfirmationRequired, Some(root)) => root,
         _ => return Ok(()),
     };
-    let auth = node.store.authorization();
-    let local = node.status().node_id;
+    let local = node.node_key.verifying_key();
     let mut journal = load(node)?;
-    let operation = match journal.entries.iter().rev().find(|entry| {
-        entry.is_local_leave(local) && entry.operation.check_current(node.anchor, auth).is_ok()
-    }) {
-        Some(entry) => entry.operation.clone(),
-        None => DeviceOperation::propose(node.anchor, auth, local, DeviceAction::Leave, local)?,
+    let approval = {
+        let auth = node.store.authorization();
+        let operation = match journal.entries.iter().rev().find(|entry| {
+            entry.is_local_leave(local) && entry.operation.check_current(node.anchor, &auth).is_ok()
+        }) {
+            Some(entry) => entry.operation.clone(),
+            None => DeviceOperation::propose(node.anchor, &auth, local, DeviceAction::Leave, local)?,
+        };
+        let approval = operation.approve(node.anchor, &auth, signer)?;
+        journal.retain(operation)?;
+        approval
     };
-    let approval = operation.approve(node.anchor, auth, signer)?;
-    journal.retain(operation)?;
     journal.approve(approval.clone(), receipt_history(node, &approval).await?)?;
     save(node, &journal)?;
     node.ingest_management_record(&approval.record, None).await?;
@@ -488,7 +491,7 @@ async fn deliver_departure_in_scope(
         }
         let journal = load(&node)?;
         let auth = node.store.authorization();
-        let Some(entry) = journal.pending_departure(local, auth) else {
+        let Some(entry) = journal.pending_departure(local, &auth) else {
             return Ok(());
         };
         let peers = auth
@@ -562,17 +565,18 @@ pub(crate) async fn serve_departure(
             if node.secret.is_none() {
                 return Err("completed local admission is required for departure delivery".into());
             }
-            if let Some(records) = delivery.verify(
+            let records = delivery.verify(
                 node.anchor,
-                node.store.authorization(),
+                &node.store.authorization(),
                 node.node_key.verifying_key(),
                 peer,
-            )? {
+            )?;
+            if let Some(records) = records {
                 node.store.apply_batch(&records).await?;
                 node.refresh_authorization();
                 let mut services = services.lock().await;
                 services.refresh_access(&node, files).await?;
-                if !delivery.approval.effect_current(node.store.authorization()) {
+                if !delivery.approval.effect_current(&node.store.authorization()) {
                     return Err("departure decision did not apply".into());
                 }
             }
@@ -603,7 +607,8 @@ pub(crate) async fn serve_removal_notice(
             if node.admission_stage() != crate::manual_admission::AdmissionStage::Complete {
                 return Err("current membership required to serve a removal notice".into());
             }
-            if let Some(decision) = node.store.authorization().removal_decision(grant, peer) {
+            let decision = node.store.authorization().removal_decision(grant, peer);
+            if let Some(decision) = decision {
                 let records = node.store.applied_records().await?.iter()
                     .map(|record| (record.header().to_vec(), record.body().map(Vec::from)))
                     .collect();
@@ -632,11 +637,10 @@ pub(crate) async fn receive_removal_notice(
     let holder = VerifyingKey::from_bytes(address.id.as_bytes())?;
     let (local, grant) = {
         let node = node.lock().await;
-        let auth = node.store.authorization();
         let local = node.node_key.verifying_key();
-        if node.admission_stage() != crate::manual_admission::AdmissionStage::Complete
-            || auth.known_removed(holder)
-        {
+        let admitted = node.admission_stage() == crate::manual_admission::AdmissionStage::Complete;
+        let auth = node.store.authorization();
+        if !admitted || auth.known_removed(holder) {
             return Err("current membership required to request a removal notice".into());
         }
         (local, auth.authorization_origin_at(local, &auth.tips(), false)
@@ -676,11 +680,13 @@ pub(crate) async fn receive_removal_notice(
         if node.admission_stage() != crate::manual_admission::AdmissionStage::Complete {
             return Ok(false);
         }
-        let auth = node.store.authorization();
-        if auth.authorization_origin_at(local, &auth.tips(), false) != Some(grant) {
-            return Ok(false);
-        }
-        let records = notice.verify(auth, grant, local, holder)?;
+        let records = {
+            let auth = node.store.authorization();
+            if auth.authorization_origin_at(local, &auth.tips(), false) != Some(grant) {
+                return Ok(false);
+            }
+            notice.verify(&auth, grant, local, holder)?
+        };
         node.store.apply_batch(&records).await?;
         node.refresh_authorization();
         let mut services = services.lock().await;

@@ -7,7 +7,13 @@ use crate::web::WebSocketMessage;
 use futures_util::{SinkExt, StreamExt};
 use p2panda_core::VerifyingKey;
 use serde_json::{Value, json};
-use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -127,7 +133,9 @@ impl NativeWeb {
                     target_send.send(target_message(message)?).await?;
                 }
                 if closed {
-                    if !acknowledged { return Ok(()); }
+                    if !acknowledged {
+                        return Ok(());
+                    }
                     sent_close = true;
                 }
             }
@@ -177,8 +185,13 @@ impl NativeWeb {
             result = &mut to_target => { result?; tokio::time::timeout(Duration::from_secs(5), &mut from_target).await??; },
         }
         self.phase(owner, "awaiting_socket_receipt");
-        if !acknowledged && !tokio::time::timeout(Duration::from_secs(5),
-            connection.received(b"Web operation completed", std::future::pending())).await? {
+        if !acknowledged
+            && !tokio::time::timeout(
+                Duration::from_secs(5),
+                connection.received(b"Web operation completed", std::future::pending()),
+            )
+            .await?
+        {
             return Err("WebSocket consumer did not complete receipt".into());
         }
         Ok(())
@@ -192,34 +205,34 @@ impl NativeWeb {
     ) -> Result<(), ClientError> {
         let (mut writer, mut reader) = stream.split();
         {
-        let sending = async {
-            loop {
-                let message = outgoing.recv().await.ok_or("WebSocket owner ended")?;
-                let closed = message.is_close();
-                web::write_socket_message(&mut writer, &message).await?;
-                if closed {
-                    return Ok::<_, ClientError>(());
+            let sending = async {
+                loop {
+                    let message = outgoing.recv().await.ok_or("WebSocket owner ended")?;
+                    let closed = message.is_close();
+                    web::write_socket_message(&mut writer, &message).await?;
+                    if closed {
+                        return Ok::<_, ClientError>(());
+                    }
                 }
-            }
-        };
-        let receiving = async {
-            loop {
-                let message = web::read_socket_message(&mut reader).await?;
-                let closed = message.is_close();
-                incoming
-                    .send(message)
-                    .await
-                    .map_err(|_| "WebSocket reader ended")?;
-                if closed {
-                    return Ok::<_, ClientError>(());
+            };
+            let receiving = async {
+                loop {
+                    let message = web::read_socket_message(&mut reader).await?;
+                    let closed = message.is_close();
+                    incoming
+                        .send(message)
+                        .await
+                        .map_err(|_| "WebSocket reader ended")?;
+                    if closed {
+                        return Ok::<_, ClientError>(());
+                    }
                 }
-            }
-        };
-        tokio::pin!(sending, receiving);
-        tokio::select! {
-            result = &mut receiving => result,
-            result = &mut sending => { result?; tokio::time::timeout(Duration::from_secs(5), &mut receiving).await? },
-        }?;
+            };
+            tokio::pin!(sending, receiving);
+            tokio::select! {
+                result = &mut receiving => result,
+                result = &mut sending => { result?; tokio::time::timeout(Duration::from_secs(5), &mut receiving).await? },
+            }?;
         }
         if acknowledge {
             writer.write_chunk(&[]).await?;
@@ -372,9 +385,18 @@ impl NativeClient {
         if protocol.is_err() {
             slot.cancel.cancel();
         }
-        let joined =
-            tokio::time::timeout(Duration::from_secs(1), client_runtime.web.socket_joined(identifier)).await;
-        client_runtime.web.state.lock().unwrap().sockets.remove(&identifier);
+        let joined = tokio::time::timeout(
+            Duration::from_secs(1),
+            client_runtime.web.socket_joined(identifier),
+        )
+        .await;
+        client_runtime
+            .web
+            .state
+            .lock()
+            .unwrap()
+            .sockets
+            .remove(&identifier);
         if joined.is_err() {
             return Err("WebSocket cancelled owner did not finish".into());
         }

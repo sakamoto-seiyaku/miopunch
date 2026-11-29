@@ -2,7 +2,7 @@
 use super::*;
 use super::member_services::ServiceConnection as Connection;
 use crate::business_channel::{
-    BusinessChannel, ChannelBudget, ChannelTransport,
+    BusinessChannel, ChannelBudget, ChannelClass, ChannelTransport,
 };
 use crate::forwarding::{ChannelOrigin, ChannelRequest};
 use crate::connection_coordinator::{AttemptContext, ConnectError, ContactDialFailure};
@@ -256,7 +256,7 @@ impl BrowserNetwork {
         self.check_store().await?;
         let target: iroh_base::EndpointId = peer.parse().map_err(error)?;
         if !BrowserGate::permits(
-            &self.gate.service_snapshot()?,
+            self.gate.service_snapshot()?.as_ref(),
             target,
             terminal::TERMINAL_ALPN,
         ) {
@@ -268,7 +268,7 @@ impl BrowserNetwork {
         self.check_store().await?;
         let attachment = self.terminal.attachment(id)?;
         if !BrowserGate::permits(
-            &self.gate.service_snapshot()?,
+            self.gate.service_snapshot()?.as_ref(),
             attachment.peer,
             terminal::TERMINAL_ALPN,
         ) {
@@ -314,7 +314,11 @@ impl BrowserNetwork {
                 self.connect_service(target, terminal::TERMINAL_ALPN).await?
             };
             self.terminal.attach(&mut owner, connection.clone())?;
-            let (_, response) = terminal::open_on_stream(connection.stream(true).await.map_err(error)?, &request).await.map_err(error)?;
+            let (mut stream, response) = terminal::open_on_stream(connection.stream(true).await.map_err(error)?, &request).await.map_err(error)?;
+            if connection.is_member() {
+                stream.write_chunk(&[]).await.map_err(error)?;
+                stream.finish().map_err(error)?;
+            }
             owner.completed = true;
             Ok(response.to_string())
         }
@@ -343,7 +347,7 @@ impl BrowserNetwork {
         let peer = target;
         let mut owner = self.terminal.claim(target)?;
         let cancel = owner.cancel.clone();
-        let business = BusinessChannel::new(self.terminal.budget.clone());
+        let business = BusinessChannel::new(self.terminal.budget.clone(), ChannelClass::Terminal);
         let (stream, ready, channel_request) = {
             let work = async {
                 let connection = {

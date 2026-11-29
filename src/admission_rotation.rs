@@ -387,7 +387,7 @@ fn publish_current_material(
 
 impl NativeNetwork {
     fn retained_members(&self) -> Vec<[u8; 32]> {
-        retained_members(self.store.authorization(), self.anchor.root)
+        retained_members(&self.store.authorization(), self.anchor.root)
     }
 
     pub(crate) async fn restore_rotation_gate(&self) -> Result<(), NodeError> {

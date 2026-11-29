@@ -52,6 +52,87 @@ class SharedMembers(BrowserServiceRunner):
 
         self.until(read, "original terminal stopped while another service changed")
 
+    def terminal_request_acknowledged(self, caller, provider, request):
+        before = provider.call("terminal_status")
+        response = self.browser.call(caller, "request_terminal", provider.node, json.dumps(request))
+
+        def settled():
+            status = provider.call("terminal_status")
+            if status["active_operations"] == before["active_operations"]:
+                return status
+
+        after = self.until(settled, "terminal provider did not settle the browser management request")
+        assert after["completed_operations"] == before["completed_operations"] + 1, (before, after)
+        assert after["failed_operations"] == before["failed_operations"], (before, after)
+        self.record(provider.label, "browser_terminal_management_receipt", dict(
+            request=request, completedBefore=before["completed_operations"],
+            completedAfter=after["completed_operations"], failedBefore=before["failed_operations"],
+            failedAfter=after["failed_operations"]))
+        return response
+
+    def clipboard_snapshot_replaced(self, caller, provider, original):
+        text = "clipboard-new-snapshot"
+        result = self.browser.call(caller, "replace_during_clipboard_sample", text)
+        assert result["rejected"] and result["name"] == "InvalidStateError", result
+        assert result["message"].endswith("Clipboard data has changed"), result
+        assert result["focused"] and result["visibility"] == "visible", result
+        self.until(lambda: self.browser.call(provider, "read_text") == text,
+                   "superseded clipboard sample ended the live pair")
+        after = self.browser.call(caller, "clipboard_status")
+        assert after["phase"] == "synchronizing" and after["failure"] is None, after
+        assert after["transport"]["connection"] == original["connection"], after
+        assert after["transport"]["stream"] == original["stream"], after
+        self.record(caller, "clipboard_sample_replaced", dict(realHostRejection=result,
+            sameConnection=True, sameStream=True, latestRealClipboardDelivered=True))
+
+    def file_stop_causes(self, caller, provider, clipboard):
+        b = self.browser
+        for cause in ["cancelled", "service_disabled", "access_revoked"]:
+            source, _ = self.make_browser(caller, "stopped-member.bin", 64 * 1024**2)
+            task = self.send_mixed(caller, provider, source)
+            progress = self.wait_progress(caller, provider, task)
+            before_clipboard = {actor: b.call(actor, "clipboard_status") for actor in [caller, provider]}
+            if cause == "cancelled":
+                b.call(provider, "cancel_file", task)
+            elif cause == "service_disabled":
+                b.call(provider, "disable_files")
+            else:
+                previous = b.call(provider, "service_status")["services"][0]["policy"]["revision"]
+                revision = b.call(provider, "set_service_rule", self.identity(provider), "files", previous,
+                    json.dumps(dict(members=True, guests=True, allowed=[], denied=[self.identity(caller)])))
+            sent, received = self.wait_task(caller, task), self.wait_task(provider, task)
+            state = "cancelled" if cause == "cancelled" else "failed"
+            for status in [sent, received]:
+                assert status["state"] == state and status["error"] == cause, status
+                assert status["receipt"] is None, status
+            assert sent["attempts"] == 1, sent
+            assert 0 < progress["bytes"] < progress["size"], progress
+            assert b.call(provider, "file_list") == []
+            if cause == "service_disabled":
+                b.call(provider, "enable_files")
+            elif cause == "access_revoked":
+                b.call(provider, "set_service_rule", self.identity(provider), "files", revision,
+                    json.dumps(dict(members=True, guests=True, allowed=[], denied=[])))
+            b.call(caller, "sync_services", self.identity(provider))
+            text = "clipboard-after-" + cause
+            b.call(caller, "copy_text", text)
+            try:
+                self.until(lambda: b.call(provider, "read_text") == text,
+                           "file stop ended the independent clipboard stream")
+            except AssertionError:
+                self.record(provider, "clipboard_after_file_stop_failure", dict(
+                    cause=cause, copySucceeded=True, expected=text, originalTransport=clipboard,
+                    before=before_clipboard,
+                    after={actor: dict(status=b.call(actor, "clipboard_status"),
+                        services=b.call(actor, "service_status"), context=b.call(actor, "clipboard_context"))
+                        for actor in [caller, provider]}))
+                raise
+            transport = b.call(caller, "clipboard_status")["transport"]
+            assert transport["connection"] == clipboard["connection"], transport
+            self.record(provider, "browser_file_stop_cause", dict(cause=cause,
+                sender=sent, receiver=received, bytesBeforeStop=progress["bytes"],
+                sameClipboardConnection=True, independentOPFSCleanup=True))
+
     def scenario(self):
         b = self.browser
         provider = self.browser_creator("browser-provider")
@@ -75,8 +156,10 @@ class SharedMembers(BrowserServiceRunner):
                                "clipboard did not acquire its shared stream")
         b.call(caller, "copy_text", "shared-member-before")
         self.until(lambda: b.call(provider, "read_text") == "shared-member-before", "clipboard bytes absent")
-        workspace = b.call(caller, "request_terminal", native.node,
-                           json.dumps(dict(operation="create")))["workspace"]
+        self.clipboard_snapshot_replaced(caller, provider, clipboard)
+        workspace = self.terminal_request_acknowledged(caller, native, dict(operation="create"))["workspace"]
+        workspaces = self.terminal_request_acknowledged(caller, native, dict(operation="list"))
+        assert workspace in workspaces["workspaces"], workspaces
         attachment = b.call(caller, "attach_terminal", native.node, workspace, 80, 24)["id"]
         self.terminal_literal(caller, attachment, "SHARED_READY")
         operation = next(row for row in b.call(caller, "terminal_status")["operations"]
@@ -84,6 +167,7 @@ class SharedMembers(BrowserServiceRunner):
         terminal = operation["transport"]
         browser_file = self.transfer_and_compare(caller, provider, clipboard)
         native_file = self.transfer_and_compare(caller, native, terminal, directory)
+        self.file_stop_causes(caller, provider, clipboard)
 
         b.call(caller, "stop_clipboard")
         self.transfer_and_compare(caller, provider, clipboard)
@@ -93,13 +177,15 @@ class SharedMembers(BrowserServiceRunner):
         attachment = b.call(caller, "attach_terminal", native.node, workspace, 80, 24)["id"]
 
         denied = dict(members=True, guests=True, allowed=[], denied=[self.identity(caller)])
-        b.call(provider, "set_service_rule", self.identity(provider), "files", None, json.dumps(denied))
+        previous = b.call(provider, "service_status")["services"][0]["policy"]["revision"]
+        b.call(provider, "set_service_rule", self.identity(provider), "files", previous, json.dumps(denied))
         native.call("service_rule", provider=native.node, service="files", previous=None, rule=denied)
         for target in [provider, native]:
             source, _ = self.make_browser(caller, "denied.bin", 32)
             task = self.send_mixed(caller, target, source)
             failed = self.wait_task(caller, task)
-            assert failed["state"] in {"failed", "cancelled"} and failed["receipt"] is None, failed
+            assert failed["state"] == "failed" and failed["error"] == "rejected", failed
+            assert failed["receipt"] is None, failed
             assert failed["bytes"] == 0, failed
         b.call(caller, "copy_text", "shared-member-after")
         self.until(lambda: b.call(provider, "read_text") == "shared-member-after", "file denial stopped clipboard")
@@ -113,8 +199,19 @@ class SharedMembers(BrowserServiceRunner):
                    "removed member retained provider clipboard")
         self.until(lambda: native.call("terminal_status")["active_operations"] == 0,
                    "removed member retained native terminal")
-        b.call(provider, "request_terminal", native.node,
-               json.dumps(dict(operation="end", workspace=workspace)))
+        self.terminal_request_acknowledged(provider, native, dict(operation="end", workspace=workspace))
+        source, expected = self.generate(native, "browser-reopen.bin", 65536)
+        task = self.send_mixed(native, provider, source)
+        receipt = self.saved_mixed(native, provider, task, expected, retain=True)
+        before = b.call(provider, "status")
+        reopened = b.reopen(provider)
+        assert reopened == before and reopened["stage"] == "Complete", (before, reopened)
+        assert not b.call(provider, "file_status")["enabled"]
+        assert b.call(provider, "file_hash", receipt["saved_name"], False) == expected
+        b.call(provider, "file_remove", receipt["saved_name"])
+        self.remove(source, False)
+        self.record(provider, "browser_saved_file_reopen", dict(identity=reopened["id"],
+            stage=reopened["stage"], savedFile=expected, independentlyReadAfterReopen=True))
         self.qualifications.append(dict(browserToBrowser=browser_file, browserToNative=native_file,
             sameConnections=True, independentStreams=True, serviceCloseIsolated=True,
             serviceRevocationIsolated=True, membershipRevocationEndsBoth=True))
@@ -169,8 +266,9 @@ def main():
     args.harness = Path(__file__).resolve().parents[1] / "browser-probe/harness/service-policy.mjs"
     build = json.loads(args.build_receipt.read_text())
     assert build["exit"] == 0
-    assert args.package.joinpath("miopunch_browser_probe.js").is_file()
-    assert args.package.joinpath("miopunch_browser_probe_bg.wasm").is_file()
+    entry = next(name for name in build["artifacts"] if "/" not in name and name.endswith(".js"))
+    assert args.package.joinpath(entry).is_file()
+    assert args.package.joinpath(entry[:-3] + "_bg.wasm").is_file()
     args.package_sha = build.get("packageSHA256")
     args.windows = args.windows_sha = None
     args.local_only, args.failure_only, args.focus = True, False, "smoke"

@@ -2,6 +2,8 @@
 //! identity-scoped contact attempts; iroh owns the paths of each living session.
 #[cfg(any(feature = "rtc-probe", test))]
 mod active_handler;
+#[cfg(test)]
+mod contact_deadline_tests;
 #[cfg(feature = "rtc-probe")]
 mod rtc;
 

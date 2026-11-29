@@ -1,4 +1,5 @@
 //! Mapping-sensitive work is serialized on its actual local interface.
+use crate::socket::binding_scope::BindingScope;
 use super::{Endpoint, EndpointId, Instant, time};
 use std::{
     collections::HashMap,
@@ -23,7 +24,7 @@ pub(crate) async fn observer_binding(
                 .resolve_observation_addr(&observer, family, port)
                 .await?;
             let binding = match configured {
-                Some(binding) => Scope::route_binding(binding, destination)?,
+                Some(binding) => BindingScope::route_binding(binding, destination)?,
                 None => endpoint.udp_punching_binding_for(destination).await?,
             };
             endpoint.punching_scope(binding, configured.is_some())?;
@@ -39,69 +40,9 @@ pub(crate) async fn observer_binding(
     Err(last_error)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct Scope {
-    interface: String,
-    ipv6: bool,
-    tcp: bool,
-}
-impl Scope {
-    pub(crate) fn is_ipv6(&self) -> bool {
-        self.ipv6
-    }
-    pub(crate) fn route_binding(
-        binding: SocketAddr,
-        destination: SocketAddr,
-    ) -> io::Result<SocketAddr> {
-        if !binding.ip().is_unspecified() {
-            return Ok(binding);
-        }
-        // UDP connect selects a route without transmitting or creating a mapping.
-        let socket = std::net::UdpSocket::bind(SocketAddr::new(binding.ip(), 0))?;
-        socket.connect(destination)?;
-        let mut source = socket.local_addr()?;
-        source.set_port(binding.port());
-        Ok(source)
-    }
-    pub(crate) fn for_binding(
-        binding: SocketAddr,
-        tcp: bool,
-        interfaces: &netwatch::interfaces::State,
-    ) -> io::Result<Self> {
-        let interface = if binding.ip().is_unspecified() {
-            None
-        } else {
-            interfaces
-                .interfaces
-                .iter()
-                .find(|(_, interface)| {
-                    interface.addrs().any(|addr| {
-                        addr.addr() == binding.ip()
-                            || (binding.ip().is_loopback()
-                                && addr.addr().is_loopback()
-                                && matches!((&addr, binding.ip()),
-                                    (netwatch::interfaces::IpNet::V4(net), std::net::IpAddr::V4(ip))
-                                        if net.contains(&ip)))
-                    })
-                })
-                .map(|(name, _)| name.clone())
-        }
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                "punching binding has no current local interface",
-            )
-        })?;
-        Ok(Self {
-            interface,
-            ipv6: binding.is_ipv6(),
-            tcp,
-        })
-    }
-}
 #[derive(Debug, Default)]
 pub(crate) struct Pool {
-    active: Mutex<HashMap<Scope, Weak<Owner>>>,
+    active: Mutex<HashMap<BindingScope, Weak<Owner>>>,
     changed: watch::Sender<()>,
 }
 #[derive(Debug)]
@@ -155,7 +96,7 @@ impl Pool {
     #[cfg(feature = "miopunch-test-hooks")]
     pub(super) fn tcp_held(&self, peer: EndpointId, ipv6: bool) -> bool {
         self.active.lock().expect("physical punching pool").iter().any(|(scope, owner)| {
-            scope.tcp && scope.ipv6 == ipv6 && owner.upgrade().is_some_and(|owner| owner.peer == peer)
+            scope.is_tcp() && scope.is_ipv6() == ipv6 && owner.upgrade().is_some_and(|owner| owner.peer == peer)
         })
     }
 
@@ -165,7 +106,7 @@ impl Pool {
             changed,
         }
     }
-    pub(crate) fn try_acquire(&self, scope: Scope, peer: EndpointId) -> Option<MemberPunching> {
+    pub(crate) fn try_acquire(&self, scope: BindingScope, peer: EndpointId) -> Option<MemberPunching> {
         let mut active = self.active.lock().expect("physical punching pool");
         let owner = if let Some(owner) = active.get(&scope).and_then(Weak::upgrade) {
             if owner.peer != peer {
@@ -186,7 +127,7 @@ impl Pool {
             binding: None,
         })
     }
-    pub(crate) async fn acquire(&self, scope: Scope, peer: EndpointId) -> MemberPunching {
+    pub(crate) async fn acquire(&self, scope: BindingScope, peer: EndpointId) -> MemberPunching {
         let mut changed = self.changed.subscribe();
         loop {
             if let Some(permit) = self.try_acquire(scope.clone(), peer) {

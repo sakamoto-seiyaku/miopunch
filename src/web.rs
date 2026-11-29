@@ -9,13 +9,23 @@ use crate::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use p2panda_core::VerifyingKey;
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::{
+    io,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{Notify, mpsc};
+use tokio_util::sync::CancellationToken;
 
 pub const WEB_ALPN: &[u8] = b"miopunch/web/1";
 pub const MAX_BODY: usize = 8 * 1024 * 1024;
 pub const MAX_REQUEST_BODY: usize = 1024 * 1024;
 pub const MAX_HEADERS: usize = 32 * 1024;
 pub const MAX_SOCKET_MESSAGE: usize = 32 * 1024;
+pub(crate) const RESPONSE_QUEUE_CAPACITY: usize = 4;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +70,95 @@ pub(crate) struct ResponseHead {
     pub url: String,
     pub status: u16,
     pub headers: Vec<(String, String)>,
+}
+
+/// One bounded response queue, shared by installed and browser adapters.
+/// A slow content reader retains at most four wire chunks in this queue.
+pub(crate) struct ResponseSlot {
+    pub cancel: CancellationToken,
+    events: Mutex<mpsc::Receiver<ResponseEvent>>,
+    done: AtomicBool,
+    joined: Notify,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum ResponseEvent {
+    Head {
+        response: ResponseHead,
+    },
+    Chunk {
+        #[serde(with = "body_base64")]
+        body: Vec<u8>,
+    },
+    Finished,
+    Failed,
+}
+
+impl ResponseSlot {
+    pub fn new(cancel: CancellationToken) -> (Arc<Self>, mpsc::Sender<ResponseEvent>) {
+        let (sender, events) = mpsc::channel(RESPONSE_QUEUE_CAPACITY);
+        (
+            Arc::new(Self {
+                cancel,
+                events: Mutex::new(events),
+                done: AtomicBool::new(false),
+                joined: Notify::new(),
+            }),
+            sender,
+        )
+    }
+
+    /// The boolean tells the adapter to retire this completed/failed handle.
+    pub async fn read(&self) -> (bool, Result<serde_json::Value, String>) {
+        let event = self.events.lock().unwrap().try_recv();
+        let (terminal, result) = match event {
+            Ok(event) => {
+                let terminal = matches!(event, ResponseEvent::Finished | ResponseEvent::Failed);
+                (
+                    terminal,
+                    Ok(serde_json::json!({"pending":false,"event":event})),
+                )
+            }
+            Err(mpsc::error::TryRecvError::Empty) => {
+                (false, Ok(serde_json::json!({"pending":true})))
+            }
+            Err(mpsc::error::TryRecvError::Disconnected) => (
+                true,
+                Ok(serde_json::json!({"pending":false,"event":ResponseEvent::Failed})),
+            ),
+        };
+        if terminal {
+            if let Err(failure) = self.join().await {
+                return (false, Err(failure));
+            }
+        }
+        (terminal, result)
+    }
+
+    pub fn finish(&self) {
+        self.done.store(true, Ordering::Release);
+        self.joined.notify_waiters();
+    }
+
+    pub async fn cancel_and_join(&self) -> Result<(), String> {
+        self.cancel.cancel();
+        self.join().await
+    }
+
+    async fn join(&self) -> Result<(), String> {
+        n0_future::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let joined = self.joined.notified();
+                if self.done.load(Ordering::Acquire) {
+                    return;
+                }
+                joined.await;
+            }
+        })
+        .await
+        .map_err(|_| "Web response owner did not finish".to_string())
+    }
 }
 
 pub fn peer_permitted(access: &ServiceAccess, peer: VerifyingKey) -> bool {
@@ -116,10 +215,57 @@ pub async fn request(
 }
 
 pub(crate) async fn request_on_stream(
-    mut stream: DataStream,
+    stream: DataStream,
     request: WebRequest,
     receipt: bool,
 ) -> io::Result<WebResponse> {
+    let (head, mut body) = begin_response(stream, request, receipt).await?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.next().await? {
+        bytes.extend(chunk);
+    }
+    Ok(WebResponse {
+        url: head.url,
+        status: head.status,
+        headers: head.headers,
+        body: bytes,
+    })
+}
+
+pub(crate) struct ResponseBody {
+    stream: DataStream,
+    received: usize,
+    receipt: bool,
+    finished: bool,
+}
+
+impl ResponseBody {
+    pub async fn next(&mut self) -> io::Result<Option<Vec<u8>>> {
+        if self.finished {
+            return Ok(None);
+        }
+        let chunk = self.stream.read_chunk().await?;
+        if chunk.is_empty() {
+            if self.receipt {
+                self.stream.write_chunk(&[]).await?;
+                self.stream.finish()?;
+            }
+            self.finished = true;
+            return Ok(None);
+        }
+        self.received += chunk.len();
+        if self.received > MAX_BODY {
+            return Err(invalid("Web body too large"));
+        }
+        Ok(Some(chunk))
+    }
+}
+
+pub(crate) async fn begin_response(
+    mut stream: DataStream,
+    request: WebRequest,
+    receipt: bool,
+) -> io::Result<(ResponseHead, ResponseBody)> {
     write_head(
         &mut stream,
         &RequestHead {
@@ -135,17 +281,15 @@ pub(crate) async fn request_on_stream(
         stream.finish()?;
     }
     let head: ResponseHead = read_head(&mut stream).await?;
-    let body = read_body(&mut stream, MAX_BODY).await?;
-    if receipt {
-        stream.write_chunk(&[]).await?;
-        stream.finish()?;
-    }
-    Ok(WebResponse {
-        url: head.url,
-        status: head.status,
-        headers: head.headers,
-        body,
-    })
+    Ok((
+        head,
+        ResponseBody {
+            stream,
+            received: 0,
+            receipt,
+            finished: false,
+        },
+    ))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -13,6 +13,7 @@ use std::{
 use p2panda_auth::group::resolver::StrongRemove;
 use p2panda_auth::group::{
     CheckedGroupCrdtError, GroupAction, GroupCrdt, GroupCrdtError, GroupCrdtState, GroupMember,
+    PreparedGroupOperation,
 };
 use p2panda_auth::traits::Resolver as _;
 use p2panda_auth::{Access, GroupsExtensionArgs, GroupsOperation};
@@ -88,6 +89,22 @@ pub struct ManagementAuth {
     verified_headers: HashMap<Hash, Arc<Header<ManagementExtension>>>,
 }
 
+pub(crate) struct PreparedManagementRecord {
+    change: PreparedGroupOperation<VerifyingKey, Hash, GroupsOperation, ()>,
+    header: Arc<Header<ManagementExtension>>,
+    bytes: Vec<u8>,
+}
+impl PreparedManagementRecord {
+    pub(crate) fn member_view_bytes(
+        &self,
+        anchor: NetworkAnchor,
+    ) -> Result<Vec<u8>, p2panda_core::cbor::EncodeError> {
+        let mut members = self.change.members(anchor.root);
+        members.sort_by_key(|(id, _)| *id.as_bytes());
+        p2panda_core::cbor::encode_cbor(&members)
+    }
+}
+
 impl ManagementAuth {
     pub fn new(anchor: NetworkAnchor) -> Self {
         Self {
@@ -120,6 +137,18 @@ impl ManagementAuth {
         bytes: &[u8],
         header: Header<ManagementExtension>,
     ) -> Result<Hash, AuthError> {
+        let operation = self.checked_operation(&header)?;
+        let anchor = self.anchor;
+        Crdt::process_checked_mut(&mut self.state, &operation, |causal, op| {
+            policy(anchor, causal, op)
+        })?;
+        Ok(self.retain_record(Arc::new(header), bytes.to_vec()))
+    }
+
+    fn checked_operation(
+        &self,
+        header: &Header<ManagementExtension>,
+    ) -> Result<GroupsOperation, AuthError> {
         let extension = &header.extensions;
 
         let operation = GroupsOperation {
@@ -149,15 +178,40 @@ impl ManagementAuth {
             _ => return Err(AuthError::InvalidLog),
         }
 
+        Ok(operation)
+    }
+
+    pub(crate) fn prepare_decoded_record(
+        &self,
+        bytes: &[u8],
+        header: Header<ManagementExtension>,
+    ) -> Result<PreparedManagementRecord, AuthError> {
+        let operation = self.checked_operation(&header)?;
         let anchor = self.anchor;
-        Crdt::process_checked_mut(&mut self.state, &operation, |causal, op| {
+        let change = Crdt::prepare_checked(&self.state, &operation, |causal, op| {
             policy(anchor, causal, op)
         })?;
-        self.log_heads
-            .insert(log_key, (header.seq_num, operation.id));
-        self.headers.push(bytes.to_vec());
-        self.verified_headers.insert(operation.id, Arc::new(header));
-        Ok(operation.id)
+        Ok(PreparedManagementRecord {
+            change,
+            header: Arc::new(header),
+            bytes: bytes.to_vec(),
+        })
+    }
+
+    pub(crate) fn apply_prepared(&mut self, record: PreparedManagementRecord) -> Hash {
+        Crdt::apply_prepared(&mut self.state, record.change);
+        self.retain_record(record.header, record.bytes)
+    }
+
+    fn retain_record(&mut self, header: Arc<Header<ManagementExtension>>, bytes: Vec<u8>) -> Hash {
+        let id = header.hash();
+        self.log_heads.insert(
+            (header.verifying_key, header.extensions.log_id),
+            (header.seq_num, id),
+        );
+        self.headers.push(bytes);
+        self.verified_headers.insert(id, header);
+        id
     }
 
     /// Reuse the immutable typed header only after this complete record passed

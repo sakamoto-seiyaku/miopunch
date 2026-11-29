@@ -1,6 +1,6 @@
 //! Real native sockets behind the existing identity, admission and service ACL.
 use crate::{
-    business_channel::{BusinessChannel, ChannelBudget, ChannelError, RecoveryExpired},
+    business_channel::{BusinessChannel, ChannelBudget, ChannelClass, ChannelError, RecoveryExpired},
     data_stream::DataStream,
     forwarding::{self, ChannelOrigin, ChannelReady, ChannelRequest, Protocol},
     native_client::{ClientError, NativeClient, allocate_service_handle},
@@ -563,7 +563,7 @@ impl NativeForwarding {
                 let socket = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(target)).await??;
                 connected.send_replace(true);
                 let (read, write) = socket.into_split();
-                let mut channel = BusinessChannel::new(self.channel_budget.clone());
+                let mut channel = BusinessChannel::new(self.channel_budget.clone(), ChannelClass::Forwarding);
                 #[cfg(feature = "nat-lab-test-hooks")]
                 channel.set_test_hooks(self.channel_hooks.clone());
                 let network = async {
@@ -623,7 +623,7 @@ impl NativeForwarding {
             .ok_or("forward ended")?
             .channel = Some(request.id.clone());
         let (read, write) = socket.into_split();
-        let mut channel = BusinessChannel::new(self.channel_budget.clone());
+        let mut channel = BusinessChannel::new(self.channel_budget.clone(), ChannelClass::Forwarding);
         #[cfg(feature = "nat-lab-test-hooks")]
         channel.set_test_hooks(self.channel_hooks.clone());
         let network = async {

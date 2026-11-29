@@ -627,6 +627,117 @@ async fn native_ping_keeps_lan_candidates() {
 }
 
 #[tokio::test]
+async fn file_stop_causes_are_visible_without_ending_the_member_session() {
+    use miopunch_native_probe::file_transfer::{FileError, FileState};
+    let relay = relay().await;
+    let pair = Pair::admit(relay.http_url().unwrap()).await;
+    let inbox = pair.root.path().join("stop-inbox");
+    let source = pair.root.path().join("stop-source");
+    std::fs::File::create(&source)
+        .unwrap()
+        .set_len(256 * 1024 * 1024)
+        .unwrap();
+    for cause in [
+        FileError::Cancelled,
+        FileError::ServiceDisabled,
+        FileError::AccessRevoked,
+    ] {
+        pair.provider.enable_files(&inbox).await.unwrap();
+        pair.consumer
+            .sync_services(pair.target.clone())
+            .await
+            .unwrap();
+        let before = pair.consumer.ping(pair.target.clone()).await.unwrap();
+        let id = pair
+            .consumer
+            .send_file(pair.target.clone(), &source)
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let status = pair.provider.file_tasks().into_iter().find(|s| s.id == id);
+                if status.is_some_and(|s| s.bytes > 0 && !s.state.terminal()) {
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("actual file bytes precede the stop request");
+        match cause {
+            FileError::Cancelled => {
+                pair.provider.cancel_file(&id).unwrap();
+            }
+            FileError::ServiceDisabled => {
+                pair.provider.disable_files().await.unwrap();
+            }
+            FileError::AccessRevoked => {
+                let provider = pair.provider.status().await.node.node_id;
+                pair.provider
+                    .set_service_rule(
+                        provider,
+                        Service::Files,
+                        None,
+                        ServiceRule {
+                            members: false,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let statuses = timeout(Duration::from_secs(10), async {
+            loop {
+                let send = pair
+                    .consumer
+                    .file_tasks()
+                    .into_iter()
+                    .find(|s| s.id == id)
+                    .unwrap();
+                let receive = pair
+                    .provider
+                    .file_tasks()
+                    .into_iter()
+                    .find(|s| s.id == id)
+                    .unwrap();
+                if send.state.terminal() && receive.state.terminal() {
+                    break [send, receive];
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("both file owners settle");
+        for status in &statuses {
+            assert_eq!(status.error, Some(cause));
+            assert_eq!(
+                status.state,
+                if cause == FileError::Cancelled {
+                    FileState::Cancelled
+                } else {
+                    FileState::Failed
+                }
+            );
+        }
+        assert_eq!(statuses[0].attempts, 1, "explicit stops do not retry");
+        let after = pair.consumer.ping(pair.target.clone()).await.unwrap();
+        assert_eq!(after["reply"], "PONG");
+        assert_eq!(
+            before["transport"]["connection"],
+            after["transport"]["connection"]
+        );
+        if cause == FileError::Cancelled {
+            pair.provider.disable_files().await.unwrap();
+        }
+    }
+    pair.consumer.close().await.unwrap();
+    pair.provider.close().await.unwrap();
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn public_native_file_and_ping_share_the_admitted_member_connection() {
     let relay = relay().await;
     let pair = Pair::admit(relay.http_url().unwrap()).await;
@@ -4146,6 +4257,149 @@ async fn receive_node_quota_is_shared_and_released_by_application_delivery() {
     drop(sender2);
     drop(receiver2);
     cut.close().await;
+}
+
+#[tokio::test]
+#[cfg(feature = "nat-lab-test-hooks")]
+#[ignore = "explicit eight-flow default quota measurement with real tmux"]
+async fn terminal_uses_its_shared_reserve_while_eight_forwarding_channels_hold_the_base_pool() {
+    use miopunch_native_probe::terminal::{TerminalInput, TerminalProvider, TerminalRequest};
+    let relay = relay().await;
+    let pair = Box::pin(Pair::admit(relay.http_url().unwrap())).await;
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let destination = target.local_addr().unwrap();
+    pair.provider
+        .enable_forwarding(Protocol::Tcp, vec![destination])
+        .await
+        .unwrap();
+    let directory = pair.root.path().join("quota-terminal");
+    pair.provider
+        .enable_terminal(TerminalProvider {
+            directory: directory.to_str().unwrap().into(),
+            distribution: None,
+        })
+        .await
+        .unwrap();
+    pair.consumer
+        .sync_services(pair.target.clone())
+        .await
+        .unwrap();
+    let workspace = pair
+        .consumer
+        .request_terminal(pair.target.clone(), TerminalRequest::Create)
+        .await
+        .unwrap()["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let listener = pair
+        .consumer
+        .start_forwarding(
+            pair.target.clone(),
+            Protocol::Tcp,
+            destination,
+            (Ipv4Addr::LOCALHOST, 0).into(),
+        )
+        .await
+        .unwrap();
+    let attached = pair
+        .consumer
+        .attach_terminal(pair.provider.address(), workspace.clone(), 80, 24)
+        .await
+        .unwrap();
+    let id = attached["id"].as_str().unwrap();
+    pair.consumer
+        .send_terminal(
+            id,
+            TerminalInput::Bytes {
+                data: b"stty -echo; printf 'QUOTA_'; printf 'READY\n'\n".to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+    terminal_literal(&pair.consumer, id, b"QUOTA_READY").await;
+    let address: SocketAddr = serde_json::from_value(listener["listen"].clone()).unwrap();
+    let mut peers = Vec::new();
+    for index in 0..8 {
+        let mut sender = TcpStream::connect(address).await.unwrap();
+        let (mut receiver, _) = timeout(IO, target.accept()).await.unwrap().unwrap();
+        sequence_reply(&mut sender, &mut receiver, index).await;
+        peers.push((sender, receiver));
+    }
+    wait_until(|| pair.consumer.forwarding_status()["channel_buffers"]["send_bytes"] == 0).await;
+    pair.consumer.test_limit_channel_delivery(8);
+    pair.consumer.test_pause_channel_progress(true);
+    pair.provider.test_limit_channel_delivery(8);
+    pair.provider.test_pause_channel_progress(true);
+    let payload = vec![0x55; 256 * 1024];
+    let reverse_payload = vec![0x77; payload.len()];
+    for (sender, receiver) in &mut peers {
+        sender.write_all(&payload).await.unwrap();
+        receiver.write_all(&reverse_payload).await.unwrap();
+    }
+    wait_until(|| {
+        [&pair.consumer, &pair.provider].iter().all(|node| {
+            let buffers = node.forwarding_status()["channel_buffers"].clone();
+            buffers["forwarding_send_bytes"] == 2 * 1024 * 1024
+                && buffers["forwarding_receive_reserved_bytes"] == 2 * 1024 * 1024
+        })
+    })
+    .await;
+    let effect = directory.join(&workspace).join("quota-effect");
+    let start = Instant::now();
+    pair.consumer
+        .send_terminal(
+            id,
+            TerminalInput::Bytes {
+                data: b"printf released > quota-effect; printf 'QUOTA_'; printf 'EXECUTED\n'\n"
+                    .to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_millis(1000), async {
+        while !effect.exists() {
+            sleep(Duration::from_millis(5)).await;
+        }
+        terminal_literal(&pair.consumer, id, b"QUOTA_EXECUTED").await;
+    })
+    .await
+    .expect("terminal command and echo proceed while forwarding remains full");
+    assert_eq!(std::fs::read(&effect).unwrap(), b"released");
+    for node in [&pair.consumer, &pair.provider] {
+        let buffers = node.forwarding_status()["channel_buffers"].clone();
+        assert_eq!(buffers["forwarding_send_bytes"], 2 * 1024 * 1024);
+        assert_eq!(
+            buffers["forwarding_receive_reserved_bytes"],
+            2 * 1024 * 1024
+        );
+        assert!(buffers["peak_send_bytes"].as_u64().unwrap() > 2 * 1024 * 1024);
+        assert!(buffers["peak_send_bytes"].as_u64().unwrap() <= 2 * 1024 * 1024 + 4096);
+        assert!(buffers["peak_receive_reserved_bytes"].as_u64().unwrap() <= 2 * 1024 * 1024 + 4096);
+    }
+    eprintln!(
+        "DEFAULT_QUOTA base_bytes=2097152 extra_terminal_bytes=4096 eight_duplex_forwardings_stalled=true command_and_echo_ms={}",
+        start.elapsed().as_millis()
+    );
+    for node in [&pair.consumer, &pair.provider] {
+        node.test_pause_channel_progress(false);
+        node.test_limit_channel_delivery(0);
+    }
+    let mut observed = vec![0; payload.len()];
+    for (sender, receiver) in &mut peers {
+        receiver.read_exact(&mut observed).await.unwrap();
+        assert_eq!(observed, payload);
+        sender.read_exact(&mut observed).await.unwrap();
+        assert_eq!(observed, reverse_payload);
+    }
+    pair.consumer.detach_terminal(id).await.unwrap();
+    pair.consumer
+        .request_terminal(pair.provider.address(), TerminalRequest::End { workspace })
+        .await
+        .unwrap();
+    drop(peers);
+    pair.close().await;
+    relay.shutdown().await.unwrap();
 }
 
 #[tokio::test]

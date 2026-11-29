@@ -46,3 +46,14 @@ serialized member-map format. The product mapping and verification entry point l
 `src/management_auth.rs`; see the MIOPUNCH-23 validation note.
 Allocation and signed-record persistence/reopen measurements for this change
 are in `docs/notes/2026-11-28-management-auth-copy-cost.md` at the repository root.
+
+The 2026-11-29 durable-store follow-up adds `prepare_checked` and
+`apply_prepared`. Ordered preparation retains a checked operation and membership
+snapshot, allowing an external transaction to commit before the graph changes.
+Concurrent rebuilds retain their isolated result. The prepared preview merges
+unconsumed heads for custom resolvers. Callers apply a preparation only to the
+unchanged state from which it was prepared. MioCube's store serializes those
+updates and publishes them after SQLite COMMIT, including when its waiter is
+cancelled. Existing processing interfaces and error enums remain available.
+See `docs/notes/2026-11-28-management-auth-copy-cost.md` in the containing
+repository for current allocation comparisons and semantic checks.

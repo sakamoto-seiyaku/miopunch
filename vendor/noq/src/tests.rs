@@ -795,6 +795,87 @@ async fn rebind_recv() {
 }
 
 #[tokio::test]
+async fn bidi_control_reserve_preserves_zero_and_dynamic_application_capacity() {
+    let _guard = subscribe();
+    let mut cfg = TransportConfig::default();
+    cfg.max_concurrent_bidi_streams(0u32.into());
+    let endpoint = endpoint_with_config(cfg);
+    let (client, server) = tokio::join!(
+        endpoint.connect(endpoint.local_addr().unwrap(), "localhost").unwrap(),
+        async { endpoint.accept().await.unwrap().await },
+    );
+    let (client, server) = (client.unwrap(), server.unwrap());
+    client.enable_bi_control_reserve();
+    server.enable_bi_control_reserve();
+    server.enable_bi_control_reserve(); // Installation does not add another credit.
+    let wait = Duration::from_millis(30);
+    assert!(tokio::time::timeout(wait, client.open_bi()).await.is_err());
+    assert!(tokio::time::timeout(wait, client.open_bi_with_control_reserve()).await.is_err());
+
+    server.set_max_concurrent_bi_streams(1u32.into());
+    let business = tokio::time::timeout(Duration::from_secs(2), async {
+        let (mut send, recv) = client.open_bi_with_control_reserve().await.unwrap();
+        send.write_all(b"held").await.unwrap();
+        let (peer_send, mut peer_recv) = server.accept_bi().await.unwrap();
+        peer_recv.read_exact(&mut [0; 4]).await.unwrap();
+        (send, recv, peer_send, peer_recv)
+    }).await.unwrap();
+    let mut next_business = std::pin::pin!(client.open_bi_with_control_reserve());
+    assert!(tokio::time::timeout(wait, &mut next_business).await.is_err());
+    for _ in 0..4 {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (mut send, recv) = client.open_bi().await.unwrap();
+            send.write_all(b"control").await.unwrap();
+            let (peer_send, mut peer_recv) = server.accept_bi().await.unwrap();
+            peer_recv.read_exact(&mut [0; 7]).await.unwrap();
+            drop((send, recv, peer_send, peer_recv));
+        }).await.expect("control credit is replenished while a normal business stream remains held");
+        assert!(tokio::time::timeout(wait, &mut next_business).await.is_err());
+    }
+
+    server.set_max_concurrent_bi_streams(0u32.into());
+    drop(business);
+    // Already advertised QUIC credit cannot be withdrawn. Consume its final
+    // control slot, then zero prevents further replenishment, as upstream does.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let (mut send, recv) = client.open_bi().await.unwrap();
+        send.write_all(b"last").await.unwrap();
+        let (peer_send, mut peer_recv) = server.accept_bi().await.unwrap();
+        peer_recv.read_exact(&mut [0; 4]).await.unwrap();
+        drop((send, recv, peer_send, peer_recv));
+    }).await.unwrap();
+    assert!(tokio::time::timeout(wait, client.open_bi()).await.is_err());
+    assert!(tokio::time::timeout(wait, &mut next_business).await.is_err());
+    server.set_max_concurrent_bi_streams(1u32.into());
+    let resumed = tokio::time::timeout(Duration::from_secs(2), &mut next_business).await.unwrap().unwrap();
+    drop(resumed);
+    client.close(0u32.into(), b"capacity test complete");
+    endpoint.wait_idle().await;
+}
+
+#[tokio::test]
+async fn ordinary_bidi_credit_keeps_the_configured_limit() {
+    let _guard = subscribe();
+    let mut cfg = TransportConfig::default();
+    cfg.max_concurrent_bidi_streams(1u32.into());
+    let endpoint = endpoint_with_config(cfg);
+    let (client, server) = tokio::join!(
+        endpoint.connect(endpoint.local_addr().unwrap(), "localhost").unwrap(),
+        async { endpoint.accept().await.unwrap().await },
+    );
+    let (client, server) = (client.unwrap(), server.unwrap());
+    let (mut send, recv) = client.open_bi().await.unwrap();
+    send.write_all(b"held").await.unwrap();
+    let peer = server.accept_bi().await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(30), client.open_bi()).await.is_err());
+    drop((send, recv, peer));
+    let next = tokio::time::timeout(Duration::from_secs(2), client.open_bi()).await.unwrap().unwrap();
+    drop(next);
+    client.close(0u32.into(), b"ordinary capacity test complete");
+    endpoint.wait_idle().await;
+}
+
+#[tokio::test]
 async fn stream_id_flow_control() {
     let _guard = subscribe();
     let mut cfg = TransportConfig::default();

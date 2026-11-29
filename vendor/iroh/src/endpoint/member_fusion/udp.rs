@@ -192,7 +192,7 @@ impl Drop for RoundTrace {
 pub(super) struct Planner {
     analyzer: [Mutex<Analyzer>; 2],
     slot: Arc<Slot>,
-    slots: Mutex<std::collections::HashMap<super::physical::Scope, Arc<Slot>>>,
+    slots: Mutex<std::collections::HashMap<crate::socket::binding_scope::BindingScope, Arc<Slot>>>,
     #[cfg(feature = "miopunch-test-hooks")]
     reservation_barrier: Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<AtomicBool>)>>,
     #[cfg(feature = "miopunch-test-hooks")]

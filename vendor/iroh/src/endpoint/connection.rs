@@ -1068,6 +1068,14 @@ impl ConnectionState for OutgoingZeroRtt {
 pub struct RemoteEndpointIdError;
 
 impl<T: ConnectionState> Connection<T> {
+    pub(super) fn enable_member_control_reserve(&self) {
+        self.inner.enable_bi_control_reserve();
+    }
+
+    pub(super) fn open_member_bi(&self) -> noq::OpenBi<'_> {
+        self.inner.open_bi_with_control_reserve()
+    }
+
     #[cfg(not(wasm_browser))]
     pub(super) fn set_nat_traversal_probes_paused(
         &self,

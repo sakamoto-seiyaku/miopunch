@@ -435,16 +435,17 @@ impl Snapshot {
         log: &[u8; 16],
         after: Option<SeqNum>,
         until: Option<SeqNum>,
-    ) -> Option<Vec<Entry>> {
+    ) -> Option<&[Entry]> {
         self.0.get(&(*author, *log)).map(|entries| {
-            entries
-                .iter()
-                .filter(|(op, _)| {
-                    after.is_none_or(|seq| op.header.seq_num > seq)
-                        && until.is_none_or(|seq| op.header.seq_num <= seq)
-                })
-                .cloned()
-                .collect()
+            // Entries in a snapshot log are sorted by sequence number.
+            let start = after.map_or(0, |seq| {
+                entries.partition_point(|(op, _)| op.header.seq_num <= seq)
+            });
+            let tail = &entries[start..];
+            let end = until.map_or(tail.len(), |seq| {
+                tail.partition_point(|(op, _)| op.header.seq_num <= seq)
+            });
+            &tail[..end]
         })
     }
 }
@@ -476,7 +477,7 @@ impl LogStore<ManagementOperation, VerifyingKey, [u8; 16], SeqNum, Hash> for Sna
     ) -> Result<Option<BTreeMap<[u8; 16], SeqNum>>, Self::Error> {
         let mut heights = BTreeMap::new();
         for log in logs {
-            if let Some(op) = self.get_latest_entry(author, log).await? {
+            if let Some((op, _)) = self.0.get(&(*author, *log)).and_then(|entries| entries.last()) {
                 heights.insert(*log, op.header.seq_num);
             }
         }
@@ -495,7 +496,7 @@ impl LogStore<ManagementOperation, VerifyingKey, [u8; 16], SeqNum, Hash> for Sna
                 entries
                     .iter()
                     .map(|(op, header)| {
-                        header.len() + op.body.as_ref().map_or(0, |body| body.to_bytes().len())
+                        header.len() + op.body.as_ref().map_or(0, |body| body.as_bytes().len())
                     })
                     .sum::<usize>() as u32,
             )
@@ -508,7 +509,7 @@ impl LogStore<ManagementOperation, VerifyingKey, [u8; 16], SeqNum, Hash> for Sna
         after: Option<SeqNum>,
         until: Option<SeqNum>,
     ) -> Result<Option<Vec<Entry>>, Self::Error> {
-        Ok(self.range(author, log, after, until))
+        Ok(self.range(author, log, after, until).map(<[Entry]>::to_vec))
     }
     async fn prune_entries(
         &self,
@@ -581,6 +582,52 @@ pub(crate) fn codec_stream<M: serde::de::DeserializeOwned + Send>(
 mod direction_tests {
     use super::*;
     use futures_util::{sink, stream};
+
+    #[tokio::test]
+    async fn log_metadata_matches_the_requested_originals() {
+        use p2panda_auth::{Access, GroupsExtensionArgs, group::{GroupAction, GroupMember}};
+        use p2panda_core::SigningKey;
+
+        let key = SigningKey::from_bytes(&[3; 32]);
+        let author = key.verifying_key();
+        let log = [4; 16];
+        let mut records = Vec::new();
+        let mut previous = None;
+        for (seq, size) in [0, 4 * 1024 * 1024, 6 * 1024 * 1024].into_iter().enumerate() {
+            let body = (size > 0).then(|| vec![seq as u8; size]);
+            let mut builder = Header::builder().seq_num(seq as u32).backlink(previous);
+            if let Some(body) = &body {
+                builder = builder.body(body);
+            }
+            let header = builder.build(&key, ManagementExtension {
+                version: 1, log_id: log,
+                group: GroupsExtensionArgs {
+                    group_id: author,
+                    action: GroupAction::Add { member: GroupMember::Individual(author), access: Access::read() },
+                    dependencies: previous.into_iter().collect(),
+                },
+            });
+            previous = Some(header.hash());
+            records.push(ManagementRecord::from_parts(header.encode(), body));
+        }
+        let anchor = NetworkAnchor { root: author, genesis: Hash::digest(records[0].header()) };
+        let (snapshot, _) = Snapshot::from_records(anchor, &records).unwrap();
+        let heights = snapshot.get_log_heights(&author, &[log, [9; 16]]).await.unwrap().unwrap();
+        assert_eq!(heights, BTreeMap::from([(log, 2)]));
+        for (after, until, expected) in [
+            (None, None, &records[..]),
+            (Some(0), Some(1), &records[1..2]),
+            (Some(1), None, &records[2..]),
+            (Some(2), Some(1), &records[..0]),
+        ] {
+            let bytes: usize = expected.iter()
+                .map(|record| record.header().len() + record.body().map_or(0, <[u8]>::len))
+                .sum();
+            assert_eq!(snapshot.get_log_size(&author, &log, after, until).await.unwrap(),
+                Some((expected.len() as u32, bytes as u32)));
+        }
+        assert_eq!(snapshot.get_log_size(&author, &[9; 16], None, None).await.unwrap(), None);
+    }
 
     #[tokio::test]
     async fn provider_accepts_fetch_control_and_rejects_reverse_operations() {

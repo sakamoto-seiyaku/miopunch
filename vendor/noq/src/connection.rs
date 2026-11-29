@@ -445,6 +445,29 @@ impl Connection {
     pub fn open_bi(&self) -> OpenBi<'_> {
         OpenBi {
             conn: &self.0,
+            control_reserve: false,
+            notify: self.0.shared.stream_budget_available[Dir::Bi as usize].notified(),
+        }
+    }
+
+    /// Opt this connection into one extra bidirectional control credit.
+    /// Both shared-session peers enable this before delivering application streams.
+    /// Nonzero configured and later bidi limits count application streams plus
+    /// this one control credit; zero retains its original disabling behavior.
+    /// Application streams use `open_bi_with_control_reserve`; bounded internal
+    /// control exchanges use ordinary `open_bi`.
+    #[doc(hidden)]
+    pub fn enable_bi_control_reserve(&self) {
+        self.0.lock_and_wake("enable_bi_control_reserve").inner.enable_bi_control_reserve();
+    }
+
+    /// Open an application stream without consuming the installed control credit.
+    /// Its credit check and allocation share the original connection lock.
+    #[doc(hidden)]
+    pub fn open_bi_with_control_reserve(&self) -> OpenBi<'_> {
+        OpenBi {
+            conn: &self.0,
+            control_reserve: true,
             notify: self.0.shared.stream_budget_available[Dir::Bi as usize].notified(),
         }
     }
@@ -1111,6 +1134,8 @@ impl Connection {
     ///
     /// No streams may be opened by the peer unless fewer than `count` are already open. Large
     /// `count`s increase both minimum and worst-case memory consumption.
+    /// After `enable_bi_control_reserve`, a nonzero count excludes that one
+    /// reserved control stream; zero still disables new incoming streams.
     pub fn set_max_concurrent_bi_streams(&self, count: VarInt) {
         let mut conn = self.0.lock_and_wake("set_max_concurrent_bi_streams");
         conn.inner.set_max_concurrent_streams(Dir::Bi, count);
@@ -1385,7 +1410,7 @@ impl Future for OpenUni<'_> {
     type Output = Result<SendStream, ConnectionError>;
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let (conn, id, is_0rtt) = ready!(poll_open(ctx, this.conn, this.notify, Dir::Uni))?;
+        let (conn, id, is_0rtt) = ready!(poll_open(ctx, this.conn, this.notify, Dir::Uni, false))?;
         Poll::Ready(Ok(SendStream::new(conn, id, is_0rtt)))
     }
 }
@@ -1394,6 +1419,7 @@ pin_project! {
     /// Future produced by [`Connection::open_bi`]
     pub struct OpenBi<'a> {
         conn: &'a ConnectionRef,
+        control_reserve: bool,
         #[pin]
         notify: Notified<'a>,
     }
@@ -1403,7 +1429,7 @@ impl Future for OpenBi<'_> {
     type Output = Result<(SendStream, RecvStream), ConnectionError>;
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let (conn, id, is_0rtt) = ready!(poll_open(ctx, this.conn, this.notify, Dir::Bi))?;
+        let (conn, id, is_0rtt) = ready!(poll_open(ctx, this.conn, this.notify, Dir::Bi, *this.control_reserve))?;
 
         Poll::Ready(Ok((
             SendStream::new(conn.clone(), id, is_0rtt),
@@ -1417,11 +1443,18 @@ fn poll_open<'a>(
     conn: &'a ConnectionRef,
     mut notify: Pin<&mut Notified<'a>>,
     dir: Dir,
+    control_reserve: bool,
 ) -> Poll<Result<(ConnectionRef, StreamId, bool), ConnectionError>> {
     let mut state = conn.lock_without_waking("poll_open");
     if let Some(ref e) = state.error {
         return Poll::Ready(Err(e.clone()));
-    } else if let Some(id) = state.inner.streams().open(dir) {
+    }
+    let id = if control_reserve {
+        state.inner.streams().open_bi_with_control_reserve()
+    } else {
+        state.inner.streams().open(dir)
+    };
+    if let Some(id) = id {
         let is_0rtt = state.inner.side().is_client() && state.inner.is_handshaking();
         drop(state); // Release the lock so clone can take it
         return Poll::Ready(Ok((conn.clone(), id, is_0rtt)));

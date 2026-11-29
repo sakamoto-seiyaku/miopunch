@@ -1,6 +1,6 @@
 //! Terminal service ownership, using the existing admitted connection and ACL.
 use crate::{
-    business_channel::{BusinessChannel, ChannelBudget, ChannelError, RecoveryExpired},
+    business_channel::{BusinessChannel, ChannelBudget, ChannelClass, ChannelError, RecoveryExpired},
     data_stream::DataStream,
     forwarding::{ChannelOrigin, ChannelRequest},
     native_client::{ClientError, NativeClient, NativeClientRuntime, allocate_service_handle},
@@ -565,7 +565,7 @@ impl NativeTerminal {
             .await?;
         let response = json!({"ok":true,"workspace":workspace,"attached":true,"channel":request.id,"max_chunk_bytes":terminal::MAX_BYTES,"queue_capacity":terminal::QUEUE_CAPACITY});
         let (logical, read, write) = DataStream::local(terminal::MAX_BYTES);
-        let channel = BusinessChannel::new(self.budget.clone());
+        let channel = BusinessChannel::new(self.budget.clone(), ChannelClass::Terminal);
         let network = async {
             loop {
                 let ready = async {
@@ -820,7 +820,7 @@ impl NativeClient {
             return Err("terminal attachment limit reached".into());
         }
         let owner = Self::terminal_operation(&client_runtime, address.clone()).await?;
-        let business = BusinessChannel::new(client_runtime.terminal.budget.clone());
+        let business = BusinessChannel::new(client_runtime.terminal.budget.clone(), ChannelClass::Terminal);
         let (connection, stream, ready, channel_request) = tokio::select! { biased;
             _ = owner.cancel.cancelled() => return Err("terminal attach cancelled".into()),
             result = async {

@@ -17,12 +17,12 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, text=True, **kwargs)
 
 
-def gateway(directory):
+def gateway(directory, local_address='10.41.0.1', public_address='100.64.41.1', lease=None):
     """Controlled RFC 6886 server; responses follow installed forwarding rules."""
     directory = Path(directory)
     log = (directory / 'gateway.jsonl').open('a', buffering=1)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind(('10.41.0.1', 5351))
+    sock.bind((local_address, 5351))
     active = {}
     start = time.monotonic()
     last_mode = "normal"
@@ -63,8 +63,8 @@ def gateway(directory):
                 (directory / 'address-seen').write_text('')
                 event['address_reply_dropped'] = True
             else:
-                sock.sendto(struct.pack('!BBHI4s', 0, 128, 0, epoch, socket.inet_aton('100.64.41.1')), source)
-                event['public_address'] = '100.64.41.1'
+                sock.sendto(struct.pack('!BBHI4s', 0, 128, 0, epoch, socket.inet_aton(public_address)), source)
+                event['public_address'] = public_address
         elif packet[1] in (1, 2) and len(packet) == 12:
             _, _, _, internal, preferred, lifetime = struct.unpack('!BBHHHI', packet)
             key = (source[0], internal, 'udp' if packet[1] == 1 else 'tcp')
@@ -80,7 +80,7 @@ def gateway(directory):
                 external, granted, result = 0, 0, 3
             else:
                 external = 42041 if mode in ('changed', 'restart') else 41041
-                granted, result = (30 if mode.startswith("allocation-") or packet[1] == 1 else 6), 0
+                granted, result = (int(lease) if lease is not None else 30 if mode.startswith("allocation-") or packet[1] == 1 else 6), 0
                 if key in active and active[key][0] != external:
                     remove(key)
                 if key not in active:

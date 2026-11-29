@@ -175,9 +175,11 @@ class ContentGateway:
             target = self.target_origin + request.path_qs
             self.requests += 1
             phase("callback_started")
+            arguments = dict(url=target, method=request.method, headers=headers, body=base64.b64encode(body).decode())
+            if self.http_callbacks is not None and "stream_begin" in self.http_callbacks:
+                return await self.stream_response(request, arguments, phase)
             try:
-                result = await self.fetch(dict(
-                    url=target, method=request.method, headers=headers, body=base64.b64encode(body).decode()))
+                result = await self.fetch(arguments)
                 payload = base64.b64decode(result["body"], validate=True)
                 if len(payload) > 8 * 1024 * 1024:
                     raise ValueError("Web response exceeds module limit")
@@ -187,43 +189,88 @@ class ContentGateway:
                 # gets a stable failure, and no exception text enters a log.
                 raise web.HTTPBadGateway(text="Web service request failed") from None
             response = web.Response(status=result["status"], body=payload)
-            for name, value in result["headers"]:
-                lower = name.lower()
-                if lower in {"content-length", "connection", "transfer-encoding", "content-security-policy", "content-security-policy-report-only"}:
-                    continue
-                if lower == "location":
-                    destination = urlsplit(value)
-                    if destination.scheme or destination.netloc:
-                        if origin(value) != self.target_origin:
-                            raise web.HTTPBadGateway(text="Open the other origin in a separate Web session")
-                        value = urlunsplit(("", "", destination.path or "/", destination.query, destination.fragment))
-                    elif value.startswith("//"):
-                        raise web.HTTPBadGateway(text="Cross-origin redirect requires a separate Web session")
-                if lower == "set-cookie":
-                    cookies = SimpleCookie()
-                    cookies.load(value)
-                    for key, cookie in cookies.items():
-                        if key == SESSION_COOKIE:
-                            continue
-                        cookie["domain"] = ""
-                        # HTTPS content hosting retains upstream Secure.
-                        response.headers.add("Set-Cookie", cookie.OutputString())
-                    continue
-                response.headers.add(name, value)
-            # An opened page cannot escape to direct network resources or
-            # frames. Navigation is additionally restricted by the real host.
-            response.headers["Content-Security-Policy"] = (
-                "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; "
-                "style-src 'self' 'unsafe-inline'; connect-src 'self'; "
-                "form-action 'self'; frame-src 'self'; object-src 'none'; base-uri 'self'")
-            # no-referrer makes navigate-mode POST Origin:null under Fetch,
-            # which correctly fails our strict Origin check. strict-origin
-            # retains the same-origin form Origin without disclosing a path.
-            response.headers["Referrer-Policy"] = "strict-origin"
-            response.headers["X-Content-Type-Options"] = "nosniff"
-            response.headers["Cache-Control"] = "no-store"
+            self.response_headers(response, result)
             phase("delivered")
             return response
+
+    def response_headers(self, response, result):
+        for name, value in result["headers"]:
+            lower = name.lower()
+            if lower in {"content-length", "connection", "transfer-encoding", "content-security-policy", "content-security-policy-report-only"}:
+                continue
+            if lower == "location":
+                destination = urlsplit(value)
+                if destination.scheme or destination.netloc:
+                    if origin(value) != self.target_origin:
+                        raise web.HTTPBadGateway(text="Open the other origin in a separate Web session")
+                    value = urlunsplit(("", "", destination.path or "/", destination.query, destination.fragment))
+                elif value.startswith("//"):
+                    raise web.HTTPBadGateway(text="Cross-origin redirect requires a separate Web session")
+            if lower == "set-cookie":
+                cookies = SimpleCookie()
+                cookies.load(value)
+                for key, cookie in cookies.items():
+                    if key == SESSION_COOKIE:
+                        continue
+                    cookie["domain"] = ""
+                    response.headers.add("Set-Cookie", cookie.OutputString())
+                continue
+            response.headers.add(name, value)
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline'; connect-src 'self'; "
+            "form-action 'self'; frame-src 'self'; object-src 'none'; base-uri 'self'")
+        response.headers["Referrer-Policy"] = "strict-origin"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Cache-Control"] = "no-store"
+
+    async def stream_response(self, request, arguments, phase):
+        callbacks = self.http_callbacks
+        identifier = None
+        response, received = None, 0
+        try:
+            if self.stopping:
+                raise RuntimeError("content session stopped")
+            identifier = (await self.invoke(callbacks["stream_begin"], arguments))["id"]
+            self.http_jobs.add(identifier)
+            while not self.stopping:
+                if request.transport is None or request.transport.is_closing():
+                    raise ConnectionResetError("content reader closed")
+                result = await self.invoke(callbacks["stream_read"], identifier)
+                if result["pending"]:
+                    await asyncio.sleep(.02)
+                    continue
+                event = result["event"]
+                if event["type"] in {"finished", "failed"}:
+                    self.http_jobs.discard(identifier)
+                if event["type"] == "head" and response is None:
+                    head = event["response"]
+                    response = web.StreamResponse(status=head["status"])
+                    self.response_headers(response, head)
+                    await response.prepare(request)
+                elif event["type"] == "chunk" and response is not None:
+                    payload = base64.b64decode(event["body"], validate=True)
+                    received += len(payload)
+                    if len(payload) > 65536 or received > 8 * 1024 * 1024:
+                        raise ValueError("Web response exceeds module limit")
+                    await response.write(payload)
+                elif event["type"] == "finished" and response is not None:
+                    await response.write_eof()
+                    phase("delivered")
+                    return response
+                else:
+                    raise RuntimeError("Web response failed or has invalid event order")
+            raise RuntimeError("content session stopped")
+        except BaseException:
+            phase("callback_failed")
+            if response is not None and response.prepared and request.transport is not None:
+                # No normal chunked EOF after a failed/truncated module response.
+                request.transport.close()
+            raise web.HTTPBadGateway(text="Web service request failed") from None
+        finally:
+            if identifier in self.http_jobs:
+                self.http_jobs.discard(identifier)
+                await self.invoke(callbacks["cancel"], identifier)
 
     async def invoke(self, callback, *arguments):
         return await asyncio.get_running_loop().run_in_executor(self.executor, callback, *arguments)

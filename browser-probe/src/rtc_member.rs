@@ -214,16 +214,10 @@ impl OwnedRtc {
             let association = self.association.clone();
             let gate = self.cleanup_gate.clone();
             let stable = self.cleanup_stable;
-            gate.0.lock().unwrap().rtc_cleanup_observers += 1;
+            let observer = gate.observe_rtc_cleanup();
             record_retired_rtc(&gate, stable, "immediate", started, &io, &association);
             spawn_local(async move {
-                struct Observer(BrowserGate);
-                impl Drop for Observer {
-                    fn drop(&mut self) {
-                        self.0.0.lock().unwrap().rtc_cleanup_observers -= 1;
-                    }
-                }
-                let _observer = Observer(gate.clone());
+                let _observer = observer;
                 // Independent late observation, never a setup or path budget.
                 n0_future::time::sleep(Duration::from_millis(100)).await;
                 record_retired_rtc(&gate, stable, "late", started, &io, &association);
@@ -352,23 +346,7 @@ pub(super) async fn bootstrap_control_active(
     );
     let mut exporter = [0; 32];
     let record_progress = |stage: &'static str, completed: bool| {
-        let mut state = gate.0.lock().unwrap();
-        if state.member_reports.len() >= 32 && !state.member_reports.contains_key(&stable) {
-            return;
-        }
-        let report = state
-            .member_reports
-            .entry(stable)
-            .or_insert_with(|| json!({}));
-        report["activeRtcPrepareProgress"] = json!({
-            "version": 1,
-            "stage": stage,
-            "completed": completed,
-            "role": if offerer { "offerer" } else { "answerer" },
-            "originalOpen": original.close_reason().is_none(),
-            "controlOpen": control.close_reason().is_none(),
-            "controlPeerMatchesOriginal": control.remote_id() == original.remote_id(),
-        });
+        gate.record_rtc_prepare(original, control, stage, completed, offerer);
     };
     original
         .export_keying_material(&mut exporter, EXPORTER_LABEL, context.as_bytes())
@@ -1027,14 +1005,14 @@ impl BrowserNetwork {
     }
 
     pub fn rtc_invalidation_diagnostics(&self) -> String {
-        let gate = self.gate.0.lock().unwrap();
+        let gate = self.gate.rtc_status();
         json!({"checkpoint":self.rtc_transport.control_fixture_snapshot(),
             "publishedRoutes":self.rtc_transport.published_routes_fixture(),
             "activeAssociations":self.rtc_transport.active_associations(),"activePumpTasks":self.rtc_transport.active_pumps(),
-            "cleanupObservers":gate.rtc_cleanup_observers,"retiredMemberReports":gate.member_reports,
+            "cleanupObservers":gate["cleanupObservers"],"retiredMemberReports":gate["memberBootstraps"],
             "resourceRevision":self.rtc_transport.resource_revision(),"resourceAllowed":self.rtc_transport.resource_allowed(),
-            "sourceRevision":gate.qualification_revision.load(Ordering::Acquire),
-            "secretGeneration":gate.saved.as_ref().map(|saved|saved.generation)}).to_string()
+            "sourceRevision":gate["sourceRevision"],
+            "secretGeneration":gate["secretGeneration"]}).to_string()
     }
 
     pub fn rtc_invalidation_release(&self, attempt: String) -> Result<(), JsValue> {
@@ -1094,7 +1072,7 @@ impl BrowserMemberConnection {
 
     pub fn rtc_path_diagnostics(&self) -> String {
         json!({"memberStableId":self.connection.stable_id(),"closed":self.is_closed(),"activeAssociations":self.rtc_transport.active_associations(),"activePumpTasks":self.rtc_transport.active_pumps(),"resourceRevision":self.rtc_transport.resource_revision(),
-            "bootstrap":self.gate.0.lock().unwrap().member_reports.get(&self.connection.stable_id()),
+            "bootstrap":self.gate.session_status(&self.connection)["bootstrap"],
             "paths":self.connection.paths().iter().map(|path|json!({"pathId":path.id().to_string(),"address":format!("{:?}",path.remote_addr()),"selected":path.is_selected(),"isRelay":path.is_relay(),"isRtc":matches!(path.remote_addr(),iroh::TransportAddr::Custom(address) if address.id()==crate::rtc_transport::TRANSPORT_ID),
                 "isSignal":matches!(path.remote_addr(),iroh::TransportAddr::Custom(address) if matches!(address.id(),crate::mqtt_datagram::TRANSPORT_ID | crate::irc_datagram::TRANSPORT_ID)),
                 "sentBytes":path.stats().udp_tx.bytes,"receivedBytes":path.stats().udp_rx.bytes,"streamFramesSent":path.stats().frame_tx.stream,"streamFramesReceived":path.stats().frame_rx.stream,

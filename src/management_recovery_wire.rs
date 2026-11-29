@@ -159,6 +159,10 @@ pub struct RecoveryProof {
     pub statement: Vec<u8>,
     pub signature: Vec<u8>,
     pub phase: u8,
+    /// History heads offered for this pending request. A recipient may have
+    /// saved its signed grant before the provider learns which offer it used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offered_tips: Vec<Vec<Hash>>,
 }
 impl RecoveryProof {
     pub fn verify(&self, network: NetworkAnchor, records: &ManagementRecords) -> io::Result<()> {
@@ -176,6 +180,7 @@ impl RecoveryProof {
             || !network
                 .root
                 .verify(&self.statement, &Signature::from_bytes(&signature))
+            || (!self.offered_tips.is_empty() && self.phase != 1)
             || !matches!(
                 (self.phase, self.authorization.is_some()),
                 (1, false) | (2 | 3, true)

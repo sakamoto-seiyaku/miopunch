@@ -6,6 +6,7 @@ certificate gets an exact SPKI exception; upstream TLS is verified by provider.
 """
 import hashlib
 import json
+import os
 from pathlib import Path
 import queue
 import shutil
@@ -26,7 +27,8 @@ class BrowserWebRequests:
 
     def __init__(self, peer):
         self.peer, self.browser = peer, None
-        self.callbacks = {"begin": self.begin, "result": self.result, "cancel": self.cancel}
+        self.callbacks = {"begin": self.begin, "result": self.result, "cancel": self.cancel,
+                          "stream_begin": self.begin_response, "stream_read": self.read_response}
 
     def bind(self, browser):
         assert self.browser is None, "Web request Adapter already bound"
@@ -43,6 +45,12 @@ class BrowserWebRequests:
 
     def cancel(self, identifier):
         return self.browser.call("cancel_web_request", identifier)
+
+    def begin_response(self, arguments):
+        return self.browser.call("begin_web_response", self.peer, json.dumps(arguments))
+
+    def read_response(self, identifier):
+        return self.browser.call("read_web_response", identifier)
 
 
 class WebBrowser:
@@ -144,6 +152,10 @@ class WebBrowser:
             value = receiver.get(timeout=90)
             assert value is not None, "browser host ended before public response"
             public = {key: result for key, result in value.items() if key != "privateError"}
+            if not value["ok"]:
+                path = self.runner.output / "private-browser-errors.jsonl"
+                with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as errors:
+                    errors.write(json.dumps(dict(operation=operation, **value)) + "\n")
             if operation in {"export_recovery_card", "invitation", "precode_invitation", "issue_service_guest"}:
                 public.pop("result", None)
                 public["private_return"] = value["ok"]
