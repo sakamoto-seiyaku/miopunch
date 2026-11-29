@@ -118,6 +118,16 @@ impl DataStream {
     }
 
     pub(crate) async fn write_control(&mut self, value: &impl Serialize) -> io::Result<()> {
+        self.send.write_control(value).await
+    }
+
+    pub(crate) async fn read_control<T: DeserializeOwned>(&mut self) -> io::Result<T> {
+        self.recv.read_control().await
+    }
+}
+
+impl DataWriter {
+    pub(crate) async fn write_control(&mut self, value: &impl Serialize) -> io::Result<()> {
         let bytes = serde_json::to_vec(value)?;
         if bytes.len() > CONTROL_BYTES {
             return Err(io::Error::new(
@@ -128,19 +138,6 @@ impl DataStream {
         self.write_chunk(&bytes).await
     }
 
-    pub(crate) async fn read_control<T: DeserializeOwned>(&mut self) -> io::Result<T> {
-        let bytes = self.read_chunk().await?;
-        if bytes.len() > CONTROL_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "control record too large",
-            ));
-        }
-        Ok(serde_json::from_slice(&bytes)?)
-    }
-}
-
-impl DataWriter {
     pub async fn write_chunk(&mut self, bytes: &[u8]) -> io::Result<()> {
         if matches!(self.0, Writer::Local(_)) {
             return self.write_chunk_without_timeout(bytes).await;
@@ -210,7 +207,22 @@ impl Reader {
     }
 }
 
+pub(crate) fn decode_control<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
+    if bytes.len() > CONTROL_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "control record too large",
+        ));
+    }
+    Ok(serde_json::from_slice(bytes)?)
+}
+
 impl DataReader {
+    pub(crate) async fn read_control<T: DeserializeOwned>(&mut self) -> io::Result<T> {
+        let bytes = self.read_chunk().await?;
+        decode_control(&bytes)
+    }
+
     pub async fn read_chunk(&mut self) -> io::Result<Vec<u8>> {
         self.read_chunk_or_end()
             .await?

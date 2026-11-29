@@ -851,6 +851,7 @@ async fn retry_after_lost_file_reply_reuses_actual_collision_name() {
 
     let bytes = b"second copy";
     let offer = FileOffer {
+        tree_entries: None,
         id: "92".repeat(16),
         name: "报价单.pdf".into(),
         size: bytes.len() as u64,
@@ -875,7 +876,7 @@ async fn retry_after_lost_file_reply_reuses_actual_collision_name() {
         .await;
         // Leave the final reply unread, then reconnect and retry only the offer.
         first.close(0u32.into(), b"sender lost the save reply");
-        let retry = endpoint.connect(target, FILE_ALPN).await.unwrap();
+        let retry = endpoint.connect(target.clone(), FILE_ALPN).await.unwrap();
         let mut stream = DataStream::open(&retry).await.unwrap();
         stream.write_chunk(&payload).await.unwrap();
         let reply: serde_json::Value =
@@ -888,6 +889,34 @@ async fn retry_after_lost_file_reply_reuses_actual_collision_name() {
             Some(receipt)
         );
         retry.close(0u32.into(), b"receipt replay complete");
+
+        let directory = FileOffer {
+            tree_entries: Some(0),
+            id: "93".repeat(16),
+            name: "空根".into(),
+            size: 0,
+            sha256: String::new(),
+        };
+        let header = serde_json::to_vec(&directory).unwrap();
+        let first = endpoint.connect(target.clone(), FILE_ALPN).await.unwrap();
+        let mut stream = DataStream::open(&first).await.unwrap();
+        stream.write_chunk(&header).await.unwrap();
+        let ready: serde_json::Value = serde_json::from_slice(&stream.read_chunk().await.unwrap()).unwrap();
+        assert_eq!(ready, serde_json::json!({"type":"tree_ready","next":1,"offset":0,"received":0}));
+        stream.write_chunk(&[]).await.unwrap();
+        stream.finish().unwrap();
+        wait_until(|| received_file_status(&provider, &directory.id)
+            .is_some_and(|s| s.state == FileState::Complete)).await;
+        first.close(0u32.into(), b"sender lost the directory reply");
+        let retry = endpoint.connect(target, FILE_ALPN).await.unwrap();
+        let mut stream = DataStream::open(&retry).await.unwrap();
+        stream.write_chunk(&header).await.unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&stream.read_chunk().await.unwrap()).unwrap();
+        assert_eq!(saved["type"], "saved");
+        assert_eq!(saved["receipt"]["id"], directory.id);
+        assert_eq!(saved["receipt"]["saved_name"], directory.name);
+        assert!(inbox.join(directory.name).is_dir());
+        retry.close(0u32.into(), b"directory receipt replay complete");
     })
     .await
     .unwrap();
@@ -896,7 +925,7 @@ async fn retry_after_lost_file_reply_reuses_actual_collision_name() {
         b"original"
     );
     assert_eq!(std::fs::read(inbox.join("报价单 (2).pdf")).unwrap(), bytes);
-    assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 2);
+    assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 3);
     endpoint.close().await;
     requester.close().await;
     provider.close().await.unwrap();

@@ -77,6 +77,10 @@ pub enum FileError {
     SaveFailed,
     #[error("invalid_file")]
     InvalidFile,
+    #[error("destination already exists")]
+    NameConflict,
+    #[error("directory transfer is unsupported")]
+    UnsupportedDirectory,
     #[error("integrity_mismatch")]
     IntegrityMismatch,
     #[error("interrupted")]
@@ -89,6 +93,9 @@ pub enum FileError {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileOffer {
+    /// Number of descendants of a selected directory (zero for an empty root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_entries: Option<u64>,
     pub id: String,
     pub name: String,
     pub size: u64,
@@ -99,8 +106,10 @@ impl FileOffer {
     pub fn validate(&self) -> Result<(), FileError> {
         if self.id.len() != 32
             || hex::decode(&self.id).is_err()
-            || self.sha256.len() != 64
-            || hex::decode(&self.sha256).is_err()
+            || !match self.tree_entries {
+                Some(_) => self.sha256.is_empty(),
+                None => self.sha256.len() == 64 && hex::decode(&self.sha256).is_ok(),
+            }
             || !is_basename(&self.name)
             || self.name.encode_utf16().count() > MAX_BASENAME
         {
@@ -213,16 +222,48 @@ pub struct FileReceipt {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Reply {
-    Ready { offset: u64 },
-    Saved { receipt: FileReceipt },
-    Failed { reason: FileError },
+    Ready {
+        offset: u64,
+    },
+    TreeReady {
+        next: u64,
+        offset: u64,
+        received: u64,
+    },
+    Saved {
+        receipt: FileReceipt,
+    },
+    Failed {
+        reason: FileError,
+    },
 }
 
 pub trait FileSource {
     fn read_at(&mut self, offset: u64, length: usize) -> FileFuture<'_, Vec<u8>>;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeEntry {
+    pub id: u64,
+    pub parent: u64,
+    pub name: String,
+    pub kind: TreeKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TreeKind {
+    Directory,
+    File { size: u64, sha256: String },
+}
+
 pub trait FileSink {
+    fn begin_entry(&mut self, _entry: &TreeEntry) -> Result<(), FileError> {
+        Err(FileError::UnsupportedDirectory)
+    }
+    fn finish_entry(&mut self) -> FileFuture<'_, ()> {
+        Box::pin(async { Err(FileError::UnsupportedDirectory) })
+    }
     fn write(&mut self, offset: u64, bytes: Vec<u8>) -> FileFuture<'_, ()>;
     fn save(&mut self) -> FileFuture<'_, String>;
     fn local_path(&self) -> Option<&Path> {
@@ -237,6 +278,8 @@ pub struct PartialFile<S> {
     pub offset: u64,
     pub sink: S,
     pub hash: Sha256,
+    next_entry: u64,
+    current_entry: Option<(TreeEntry, u64)>,
     pub receipt: Option<FileReceipt>,
 }
 
@@ -248,12 +291,14 @@ impl<S> PartialFile<S> {
             offset: 0,
             sink,
             hash: Sha256::new(),
+            next_entry: 1,
+            current_entry: None,
             receipt: None,
         }
     }
 }
 
-fn wire(error: std::io::Error) -> FileError {
+pub(crate) fn wire(error: std::io::Error) -> FileError {
     // A receiver can reset its reply after the sender has finished writing.
     // That reset still carries the per-file stop cause on the read half.
     if let Some(ReadError::Reset(code)) = error
@@ -301,10 +346,14 @@ pub async fn send_file(
     }
 }
 
-fn checked_receipt(offer: &FileOffer, receipt: FileReceipt) -> Result<FileReceipt, FileError> {
+pub(crate) fn checked_receipt(
+    offer: &FileOffer,
+    receipt: FileReceipt,
+) -> Result<FileReceipt, FileError> {
     if receipt.id != offer.id
         || receipt.size != offer.size
         || receipt.sha256 != offer.sha256
+        || (offer.tree_entries.is_some() && receipt.saved_name != offer.name)
         || !valid_saved_name(&offer.name, &receipt.saved_name)
     {
         return Err(FileError::IntegrityMismatch);
@@ -463,6 +512,37 @@ pub async fn receive_file<S: FileSink>(
         stream.finish().map_err(wire)?;
         return Ok(receipt.clone());
     }
+    if let Some(count) = partial.offer.tree_entries {
+        receive_tree(stream, partial, count, &mut progress).await?;
+    } else {
+        receive_plain(stream, partial, &mut progress).await?;
+    }
+    progress(partial.offset, true);
+    let saved_name = partial.sink.save().await?;
+    let receipt = FileReceipt {
+        id: partial.offer.id.clone(),
+        size: partial.offset,
+        sha256: partial.offer.sha256.clone(),
+        saved_name,
+    };
+    // Retain the completed receipt before ACK: a lost final reply can be
+    // retried without re-saving or replacing the delivered file.
+    partial.receipt = Some(receipt.clone());
+    stream
+        .write_control(&Reply::Saved {
+            receipt: receipt.clone(),
+        })
+        .await
+        .map_err(wire)?;
+    stream.finish().map_err(wire)?;
+    Ok(receipt)
+}
+
+async fn receive_plain<S: FileSink>(
+    stream: &mut DataStream,
+    partial: &mut PartialFile<S>,
+    mut progress: impl FnMut(u64, bool),
+) -> Result<(), FileError> {
     stream
         .write_control(&Reply::Ready {
             offset: partial.offset,
@@ -495,25 +575,85 @@ pub async fn receive_file<S: FileSink>(
     {
         return Err(FileError::IntegrityMismatch);
     }
-    progress(partial.offset, true);
-    let saved_name = partial.sink.save().await?;
-    let receipt = FileReceipt {
-        id: partial.offer.id.clone(),
-        size: partial.offset,
-        sha256: partial.offer.sha256.clone(),
-        saved_name,
-    };
-    // Retain the completed receipt before ACK: a lost final reply can be
-    // retried without re-saving or replacing the delivered file.
-    partial.receipt = Some(receipt.clone());
+    Ok(())
+}
+
+// A root owns one FileTasks slot. A member is identified by (root task, entry id).
+// Only the final root receipt denotes publication in the user's directory.
+async fn receive_tree<S: FileSink>(
+    stream: &mut DataStream,
+    partial: &mut PartialFile<S>,
+    count: u64,
+    mut progress: impl FnMut(u64, bool),
+) -> Result<(), FileError> {
     stream
-        .write_control(&Reply::Saved {
-            receipt: receipt.clone(),
+        .write_control(&Reply::TreeReady {
+            next: partial.next_entry,
+            offset: partial
+                .current_entry
+                .as_ref()
+                .map_or(0, |(_, offset)| *offset),
+            received: partial.offset,
         })
         .await
         .map_err(wire)?;
-    stream.finish().map_err(wire)?;
-    Ok(receipt)
+    while partial.next_entry <= count {
+        let entry: TreeEntry = stream.read_control().await.map_err(wire)?;
+        if entry.id != partial.next_entry || entry.parent >= entry.id || !is_basename(&entry.name) {
+            return Err(FileError::InvalidFile);
+        }
+        let (size, digest) = match &entry.kind {
+            TreeKind::Directory => (0, None),
+            TreeKind::File { size, sha256 }
+                if sha256.len() == 64 && hex::decode(sha256).is_ok() =>
+            {
+                (*size, Some(sha256))
+            }
+            _ => return Err(FileError::InvalidFile),
+        };
+        let mut offset = match &partial.current_entry {
+            Some((current, offset)) if current == &entry => *offset,
+            Some(_) => return Err(FileError::InvalidFile),
+            None => {
+                if size > partial.offer.size - partial.offset {
+                    return Err(FileError::InvalidFile);
+                }
+                partial.sink.begin_entry(&entry)?;
+                partial.current_entry = Some((entry.clone(), 0));
+                partial.hash = Sha256::new();
+                0
+            }
+        };
+        while offset < size {
+            let bytes = stream.read_chunk().await.map_err(wire)?;
+            if bytes.is_empty() || bytes.len() as u64 > size - offset {
+                return Err(FileError::InvalidFile);
+            }
+            let length = bytes.len() as u64;
+            let mut hash = partial.hash.clone();
+            hash.update(&bytes);
+            partial.sink.write(offset, bytes).await?;
+            partial.hash = hash;
+            offset += length;
+            partial.current_entry.as_mut().expect("active entry").1 = offset;
+            partial.offset += length;
+            progress(partial.offset, false);
+        }
+        if digest.is_some_and(|d| &hex::encode(partial.hash.clone().finalize()) != d) {
+            return Err(FileError::IntegrityMismatch);
+        }
+        partial.sink.finish_entry().await?;
+        partial.current_entry = None;
+        partial.next_entry = partial
+            .next_entry
+            .checked_add(1)
+            .ok_or(FileError::InvalidFile)?;
+    }
+    if !stream.read_chunk().await.map_err(wire)?.is_empty() || partial.offset != partial.offer.size
+    {
+        return Err(FileError::InvalidFile);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -1250,6 +1390,7 @@ mod storage_tests {
 
     fn offer() -> FileOffer {
         FileOffer {
+            tree_entries: None,
             id: "0123456789abcdef0123456789abcdef".into(),
             name: "received.txt".into(),
             size: 0,

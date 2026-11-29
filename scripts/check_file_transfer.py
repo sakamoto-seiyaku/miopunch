@@ -205,7 +205,7 @@ class FileRunner(Runner):
 
     @staticmethod
     def share_finished(items):
-        return all(item["outcome"]["kind"] in {"not_started", "failed_to_start"}
+        return all(item["outcome"]["kind"] in {"not_started", "failed_to_start", "invalid_source"}
                    or (item["outcome"]["kind"] == "task"
                        and item["outcome"]["status"]["state"] in TERMINAL)
                    for item in items)
@@ -224,7 +224,7 @@ class FileRunner(Runner):
         assert self.hash_file(path, receiver.remote) == expected
         return task
 
-    def share_scenario(self, prefix, sender, receiver):
+    def share_third_member(self, prefix, sender, receiver):
         name = prefix + "-third-invite.json"
         sender.call("invite", path=self.path(name, sender.remote))
         invitation = self.transfer(name, sender.remote, receiver.remote)
@@ -235,6 +235,10 @@ class FileRunner(Runner):
         sender.call("approve", **pending[0])
         assert third.call("request", path=invitation)["stage"] == "Complete"
 
+        return third
+
+    def share_scenario(self, prefix, sender, receiver):
+        third = self.share_third_member(prefix, sender, receiver)
         directory = self.enable(receiver, receiver.label)
         third_directory = self.enable(third, third.label)
         distinct_a, distinct_b = [prefix + suffix for suffix in ["-a", "-b"]]
@@ -391,10 +395,100 @@ class FileRunner(Runner):
         self.record(sender.label, "owned_file_share_retained_member_receipts",
                     dict(group=group, retained=len(items), taskHistory=history))
 
+    def tree_scenario(self, prefix, sender, receiver):
+        # Each node has its own profile. Only the verifier reads both filesystems.
+        third = self.share_third_member(prefix, sender, receiver)
+        destination = Path(self.enable(receiver, receiver.label))
+        third_inbox = Path(self.enable(third, third.label))
+        source = self.private_root / "selected"
+        tree = source / "项目"
+        for child in ["甲", "乙", "空目录"]:
+            (tree / child).mkdir(parents=True)
+        (tree / "甲/资料.pdf").write_bytes(b"%PDF-1.4 first document")
+        (tree / "乙/资料.pdf").write_bytes(b"%PDF-1.4 different document")
+        (tree / "空文件").touch()
+        for index in range(48):
+            (tree / (f"条目{index:02d}-" + "m" * 96)).touch()
+        large, expected = self.generate(sender, "selected/项目/乙/body.bin", 16 * 1024**2)
+        roots = [source / "中文一.txt", source / "中文二.txt", source / "空根", tree, source / "尾.txt"]
+        for path in roots[:2] + roots[-1:]:
+            path.write_text(path.name, encoding="utf-8")
+        roots[2].mkdir()
+
+        def submit(paths):
+            return sender.call("file_share_send", peer=receiver.node, paths=list(map(str, paths)))["group"]
+
+        def active_id(group, index):
+            rows = self.wait_share(sender, group, lambda rows: rows[index]["outcome"]["kind"] == "task")
+            task = rows[index]["task_id"]
+            self.wait_task(receiver, task, terminal=False, progress=True)
+            return task
+
+        group = submit(roots)
+        interrupted = active_id(group, 3)
+        sender.call("file_disconnect", task=interrupted)
+        items = self.wait_share(sender, group, self.share_finished)
+        for item, path in zip(items, roots, strict=True):
+            status = item["outcome"]["status"]
+            assert status["state"] == "complete" and status["receipt"]["saved_name"] == path.name, status
+            received = self.wait_task(receiver, item["task_id"])
+            assert received["receipt"] == status["receipt"]
+            assert Path(received["local_path"]) == destination / path.name
+        resumed = items[3]["outcome"]["status"]
+        assert resumed["id"] == interrupted and resumed["attempts"] >= 2 and resumed["resumed_bytes"] > 0
+        assert set(destination.iterdir()) == {destination / path.name for path in roots}
+        for path in source.rglob("*"):
+            saved = destination / path.relative_to(source)
+            assert path.is_dir() == saved.is_dir()
+            if path.is_file():
+                checksum = expected if path == Path(large) else self.hash_file(path, False)
+                assert self.hash_file(saved, False) == checksum
+        assert {p.relative_to(destination) for p in destination.rglob("*")} == {
+            p.relative_to(source) for p in source.rglob("*")}
+
+        # Publication preserves occupied roots and a destination link's target.
+        occupied = source / "原目录"
+        occupied.mkdir()
+        (occupied / "新文件").touch()
+        sentinel = self.private_root / "existing"
+        sentinel.mkdir()
+        (sentinel / "keep").write_text("original")
+        (destination / occupied.name).symlink_to(sentinel, target_is_directory=True)
+        existing = submit([roots[2], occupied])
+        for item in self.wait_share(sender, existing, self.share_finished):
+            task = item["outcome"]["status"]
+            assert task["state"] == "failed" and task["error"] == "name_conflict" and task["receipt"] is None, task
+        assert list(sentinel.iterdir()) == [sentinel / "keep"] and (sentinel / "keep").read_text() == "original"
+        (occupied / "link").symlink_to(sentinel, target_is_directory=True)
+        refused, = self.wait_share(sender, submit([occupied]), self.share_finished)
+        assert refused["outcome"]["kind"] == "invalid_source" and "link" in refused["outcome"]["detail"]
+
+        # Cancel the next copy after the receiver has a partial in its private root.
+        pending = source / "待取消"
+        tree.rename(pending)
+        cancellation = submit([roots[0], pending, roots[1]])
+        active = active_id(cancellation, 1)
+        sender.call("file_share_cancel", group=cancellation)
+        completed, stopped, queued = self.wait_share(sender, cancellation, self.share_finished)
+        assert completed["outcome"]["status"]["state"] == "complete"
+        assert stopped["outcome"]["status"]["state"] == "cancelled"
+        assert queued["outcome"]["kind"] == "not_started"
+        assert self.wait_task(receiver, active)["state"] == "cancelled"
+        assert not (destination / pending.name).exists() and not list(destination.glob(".miopunch-*.partial"))
+        assert (destination / "中文一 (2).txt").read_bytes() == roots[0].read_bytes()
+        assert not (destination / "中文二 (2).txt").exists()
+        assert third.call("files_status")["tasks"] == [] and list(third_inbox.iterdir()) == []
+        self.qualifications.append(dict(roots=len(roots), resumedTask=interrupted, checkedTree=True,
+                                       rootConflictPreserved=True, cancelledTreeCleaned=True, thirdUnaffected=True))
+        third.stop()
+
     def scenario(self, prefix, creator_remote=False):
         a, b = self.paired(prefix, creator_remote)
-        if self.focus == "share":
-            self.share_scenario(prefix, a, b)
+        if self.focus in {"share", "tree"}:
+            if self.focus == "tree":
+                self.tree_scenario(prefix, a, b)
+            else:
+                self.share_scenario(prefix, a, b)
             for host in [a, b]:
                 host.stop()
             return
@@ -538,8 +632,10 @@ def main():
     parser.add_argument("--windows-sha")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--local-only", action="store_true")
-    parser.add_argument("--focus", choices=["smoke", "full", "bounds", "share"], default="full")
+    parser.add_argument("--focus", choices=["smoke", "full", "bounds", "share", "tree"], default="full")
     args = parser.parse_args()
+    if args.focus == "tree" and not args.local_only:
+        parser.error("the tree filesystem fixture requires --local-only")
     args.failure_only = False
     if not args.local_only and not (args.windows and args.windows_sha):
         parser.error("actual Windows pin and hash required")

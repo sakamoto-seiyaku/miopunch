@@ -47,6 +47,7 @@ async fn later_cleanup_does_not_assign_an_old_receipt_to_a_rejected_new_offer() 
     ));
     std::fs::create_dir(&directory).unwrap();
     let offer = shared::FileOffer {
+        tree_entries: None,
         id: "ef".repeat(16),
         name: "original.bin".into(),
         size: 0,
@@ -141,6 +142,7 @@ async fn file_connections() -> (
 
 fn file_offer() -> FileOffer {
     FileOffer {
+        tree_entries: None,
         id: "ab".repeat(16),
         name: "guest.bin".into(),
         size: 11,

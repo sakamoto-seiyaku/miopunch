@@ -177,7 +177,14 @@ pub(crate) fn panel(ui: Ui, snapshot: Snapshot) -> AnyElement {
                 .p_4()
                 .rounded(px(8.0))
                 .bg(move || nsh_base::theme().muted)
-                .child(text("将文件拖到这里"))
+                .child(text("将文件或文件夹拖到这里"))
+                .child(file_picker::button(
+                    "选择文件夹…",
+                    OpenDialog::folders().multiple(true),
+                    ui.owner,
+                    move |paths| send(Action::Select(paths)),
+                    move |_| ui.message.set("无法打开文件夹选择窗口。".into()),
+                ))
                 .child(file_picker::button(
                     "选择文件…",
                     OpenDialog::files().multiple(true),
@@ -274,6 +281,9 @@ fn share_group(group: &FileShareStatus, send: impl Fn(Action) + Copy + 'static) 
                 };
                 (label.into(), None)
             }
+            FileShareItemOutcome::InvalidSource { detail } => {
+                (format!("无法读取 · {detail}"), None)
+            }
             FileShareItemOutcome::NotStarted { .. } => ("已取消 · 未开始".into(), None),
             FileShareItemOutcome::FailedToStart { reason } => {
                 ("发送失败 · 未开始".into(), Some(*reason))
@@ -309,8 +319,13 @@ fn share_group(group: &FileShareStatus, send: impl Fn(Action) + Copy + 'static) 
         .rounded(px(8.0))
         .bg(move || nsh_base::theme().muted)
         .child(text(format!(
-            "发给设备 {peer} · 已保存 {saved} / {} 个文件",
-            group.items.len()
+            "发给设备 {peer} · 已保存 {saved} / {} {}",
+            group.items.len(),
+            if group.items.iter().any(|i| i.directory) {
+                "项"
+            } else {
+                "个文件"
+            }
         )))
         .child(items);
     if can_cancel {

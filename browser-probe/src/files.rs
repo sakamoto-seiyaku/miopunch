@@ -447,6 +447,16 @@ impl BrowserFiles {
             wait_for_sender(&connection).await;
             return;
         }
+        if offer.tree_entries.is_some() {
+            let _ = stream
+                .write_control(&Reply::Failed {
+                    reason: FileError::UnsupportedDirectory,
+                })
+                .await;
+            let _ = stream.finish();
+            wait_for_sender(&connection).await;
+            return;
+        }
         let needs_approval = self.enabled.get()
             && self
                 .gate
@@ -740,6 +750,7 @@ impl BrowserNetwork {
                     offset += length as u64;
                 }
                 let offer = FileOffer {
+                    tree_entries: None,
                     id: task_id.clone(),
                     name: metadata.name,
                     size: metadata.size,

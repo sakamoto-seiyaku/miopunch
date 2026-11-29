@@ -2,31 +2,30 @@ use std::{collections::VecDeque, path::PathBuf, sync::Arc, sync::Mutex, time::Du
 
 use serde::Serialize;
 
-use super::{
-    EndpointAddr, FileError, FileSelection, FileTaskStatus, NativeFiles, ResourceEndpoint,
-};
+use super::tree::{Outgoing, Root};
+use super::{EndpointAddr, FileError, FileTaskStatus, NativeFiles, ResourceEndpoint};
 use crate::{file_transfer::TASK_HISTORY, native_client::ClientError};
 
 /// The source objects behind one picker or drop result.
-pub struct OwnedFileSelection(Vec<FileSelection>);
+pub struct OwnedFileSelection(Vec<Root>);
 
 impl OwnedFileSelection {
     pub async fn open(paths: Vec<PathBuf>) -> Result<Self, ClientError> {
         if paths.is_empty() {
             return Err(FileError::InvalidFile.into());
         }
-        let mut files = Vec::with_capacity(paths.len());
-        for path in paths {
-            let file = FileSelection::open(&path)
-                .await
-                .map_err(|error| format!("{}: {error}", path.display()))?;
-            files.push(file);
-        }
-        Ok(Self(files))
+        let roots = tokio::task::spawn_blocking(move || {
+            paths
+                .into_iter()
+                .map(Root::select)
+                .collect::<std::io::Result<Vec<_>>>()
+        })
+        .await??;
+        Ok(Self(roots))
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.0.iter().map(FileSelection::name)
+        self.0.iter().map(|root| root.name.as_str())
     }
 }
 
@@ -44,6 +43,7 @@ pub struct FileShareItem {
     pub task_id: String,
     pub name: String,
     pub size: u64,
+    pub directory: bool,
     pub outcome: FileShareItemOutcome,
 }
 
@@ -53,6 +53,7 @@ pub enum FileShareItemOutcome {
     Queued { waiting_for_slot: bool },
     NotStarted { reason: FileError },
     FailedToStart { reason: FileError },
+    InvalidSource { detail: String },
     Task { status: Box<FileTaskStatus> },
 }
 
@@ -61,7 +62,9 @@ impl FileShareItemOutcome {
         match self {
             Self::Queued { .. } => false,
             Self::Task { status } => status.state.terminal(),
-            Self::NotStarted { .. } | Self::FailedToStart { .. } => true,
+            Self::InvalidSource { .. } | Self::NotStarted { .. } | Self::FailedToStart { .. } => {
+                true
+            }
         }
     }
 }
@@ -99,6 +102,7 @@ impl NativeFiles {
                         task_id: Self::new_task_id(),
                         name: file.name.clone(),
                         size: file.size,
+                        directory: matches!(file.source, Ok(Outgoing::Directory(_))),
                         outcome: FileShareItemOutcome::Queued {
                             waiting_for_slot: false,
                         },
@@ -191,8 +195,18 @@ impl FileShare {
         resources: &Arc<ResourceEndpoint>,
         address: &EndpointAddr,
         entry_id: usize,
-        file: FileSelection,
+        file: Root,
     ) {
+        let source = match file.source {
+            Ok(source) => source,
+            Err(detail) => {
+                let mut items = self.items.lock().unwrap();
+                if matches!(items[entry_id].outcome, FileShareItemOutcome::Queued { .. }) {
+                    items[entry_id].outcome = FileShareItemOutcome::InvalidSource { detail };
+                }
+                return;
+            }
+        };
         let task_id = self.items.lock().unwrap()[entry_id].task_id.clone();
         let task = FileTaskStatus::new(task_id, "send", self.peer.clone(), file.name, file.size);
         let cancel = loop {
@@ -222,13 +236,7 @@ impl FileShare {
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
         let result = service
-            .send_registered(
-                resources.clone(),
-                address.clone(),
-                &task,
-                file.source,
-                cancel,
-            )
+            .send_registered(resources.clone(), address.clone(), &task, source, cancel)
             .await;
         let mut items = self.items.lock().unwrap();
         let status = service

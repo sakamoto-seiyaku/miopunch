@@ -27,6 +27,9 @@ use crate::{
 };
 
 mod share;
+mod tree;
+mod tree_fs;
+use tree::{Outgoing, TreeSink};
 pub use share::{FileShareItem, FileShareItemOutcome, FileShareStatus, OwnedFileSelection};
 
 pub struct FileSelection {
@@ -320,7 +323,43 @@ impl Drop for NativeSink {
     }
 }
 
-type Partial = Arc<tokio::sync::Mutex<PartialFile<NativeSink>>>;
+enum ReceiveSink {
+    File(NativeSink),
+    Directory(TreeSink),
+}
+impl ReceiveSink {
+    fn sink(&mut self) -> &mut (dyn FileSink + Send) {
+        match self {
+            Self::File(s) => s,
+            Self::Directory(s) => s,
+        }
+    }
+}
+impl FileSink for ReceiveSink {
+    fn begin_entry(&mut self, entry: &file_transfer::TreeEntry) -> Result<(), FileError> {
+        self.sink().begin_entry(entry)
+    }
+    fn finish_entry(&mut self) -> FileFuture<'_, ()> {
+        self.sink().finish_entry()
+    }
+    fn write(&mut self, offset: u64, bytes: Vec<u8>) -> FileFuture<'_, ()> {
+        self.sink().write(offset, bytes)
+    }
+    fn save(&mut self) -> FileFuture<'_, String> {
+        self.sink().save()
+    }
+    fn discard(&mut self) -> FileFuture<'_, ()> {
+        self.sink().discard()
+    }
+    fn local_path(&self) -> Option<&Path> {
+        match self {
+            Self::File(s) => s.local_path(),
+            Self::Directory(s) => s.local_path(),
+        }
+    }
+}
+
+type Partial = Arc<tokio::sync::Mutex<PartialFile<ReceiveSink>>>;
 
 #[derive(Clone)]
 pub(crate) enum ReceiveDirectory {
@@ -399,6 +438,15 @@ impl NativeFiles {
     pub fn update_access(self: &Arc<Self>, access: crate::service_policy::ServiceAccess) {
         *self.access.lock().unwrap() = Some(access);
         self.enforce_access();
+    }
+    fn member_pair(&self, peer: &str) -> bool {
+        peer.parse().ok().is_some_and(|peer| {
+            self.access
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|access| access.member(access.local) && access.member(peer))
+        })
     }
     fn permits(&self, peer: &str, receive: bool) -> bool {
         peer.parse().ok().is_some_and(|peer| {
@@ -592,7 +640,7 @@ impl NativeFiles {
         let service = self.clone();
         let job = tokio::spawn(async move {
             let result = service
-                .send_registered(resources, address, &task, source, cancel)
+                .send_registered(resources, address, &task, Outgoing::File(source), cancel)
                 .await;
             service.tasks.finish(&task.id, &result);
         });
@@ -635,7 +683,7 @@ impl NativeFiles {
         resources: Arc<ResourceEndpoint>,
         address: EndpointAddr,
         task: &FileTaskStatus,
-        source: impl FileSource,
+        source: Outgoing<impl FileSource>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<FileReceipt, FileError> {
         let work = self.send_inner(
@@ -656,30 +704,28 @@ impl NativeFiles {
         self: &Arc<Self>,
         resources: Arc<ResourceEndpoint>,
         address: EndpointAddr,
-        mut source: impl FileSource,
+        mut source: Outgoing<impl FileSource>,
         id: String,
         name: String,
         size: u64,
     ) -> Result<FileReceipt, FileError> {
-        let mut hash = Sha256::new();
-        let mut offset = 0;
-        loop {
-            let length = (size - offset).min(CHUNK_BYTES as u64) as usize;
-            let bytes = source.read_at(offset, length).await?;
-            if bytes.len() != length {
-                return Err(FileError::SourceFailed);
+        let (tree_entries, sha256) = match &mut source {
+            Outgoing::File(file) => (None, source_digest(file, size).await?),
+            Outgoing::Directory(tree) => {
+                let permitted = self.member_pair(&address.id.to_string());
+                if !permitted {
+                    return Err(FileError::Rejected);
+                }
+                tree.prepare().await?;
+                (Some(tree.count()), String::new())
             }
-            hash.update(&bytes);
-            offset += length as u64;
-            if offset == size {
-                break;
-            }
-        }
+        };
         let offer = FileOffer {
+            tree_entries,
             id: id.clone(),
             name,
             size,
-            sha256: hex::encode(hash.finalize()),
+            sha256,
         };
         offer.validate()?;
         for attempt in 0..3 {
@@ -690,14 +736,19 @@ impl NativeFiles {
                 let mut stream = connection.stream(true)
                     .await
                     .map_err(|_| FileError::Interrupted)?;
-                file_transfer::send_file(&mut stream, &offer, &mut source, |bytes, resumed| {
+                let progress = |bytes, resumed| {
                     self.tasks.update(&id, |status| {
                         status.state = FileState::Transferring;
                         status.bytes = bytes;
                         status.resumed_bytes = status.resumed_bytes.max(resumed);
                     });
-                })
-                .await
+                };
+                match &mut source {
+                    Outgoing::File(file) => {
+                        file_transfer::send_file(&mut stream, &offer, file, progress).await
+                    }
+                    Outgoing::Directory(tree) => tree.send(stream, &offer, progress).await,
+                }
             }
             .await;
             let result = if let Some(reason) = connection.peer_error() {
@@ -784,11 +835,11 @@ impl NativeFiles {
         {
             return Err(FileError::Busy);
         }
-        let mut sink = match NativeSink::new(&setting.resolve()?, offer).await {
-            Ok(sink) => sink,
-            Err(reason) => {
-                return Err(reason);
-            }
+        let dir = setting.resolve()?;
+        let mut sink = if offer.tree_entries.is_some() {
+            ReceiveSink::Directory(TreeSink::new(&dir, &offer.name)?)
+        } else {
+            ReceiveSink::File(NativeSink::new(&dir, offer).await?)
         };
         if cancel.is_cancelled() || generation != self.generation.load(Ordering::Acquire) {
             let reason = if cancel.is_cancelled() {
@@ -883,6 +934,16 @@ impl NativeFiles {
                     .as_ref()
                     .is_some_and(|access| !access.member(peer) && access.can_receive(peer))
             });
+        if offer.tree_entries.is_some() && !self.member_pair(&peer) {
+            let _ = stream
+                .write_control(&Reply::Failed {
+                    reason: FileError::Rejected,
+                })
+                .await;
+            let _ = stream.finish();
+            wait_for_sender(&connection).await;
+            return;
+        }
         let reservation = if needs_approval {
             self.tasks.begin_guest_receive(&offer, &peer)
         } else {
@@ -971,4 +1032,22 @@ impl NativeFiles {
 async fn wait_for_sender(connection: &ServiceTransport) {
     let _ = tokio::time::timeout(Duration::from_secs(5), connection.wait_for_drain()).await;
     connection.end(b"file receive ended");
+}
+
+async fn source_digest(source: &mut impl FileSource, size: u64) -> Result<String, FileError> {
+    let mut hash = Sha256::new();
+    let mut offset = 0;
+    loop {
+        let length = (size - offset).min(CHUNK_BYTES as u64) as usize;
+        let bytes = source.read_at(offset, length).await?;
+        if bytes.len() != length {
+            return Err(FileError::SourceFailed);
+        }
+        hash.update(&bytes);
+        offset += length as u64;
+        if offset == size {
+            break;
+        }
+    }
+    Ok(hex::encode(hash.finalize()))
 }
