@@ -382,6 +382,25 @@ class Runner:
         assert report["status"] == "pass", "clipboard acceptance cleanup or controller validation failed; raw receipt retained"
 
 
+def verify_files_after_revocation(runner, source, target):
+    from check_native_client import quote
+
+    directory = source.runtime + "/other-service"
+    path = target.runtime + "/clipboard-acl-independent.txt"
+    value = "MioCube owned file across clipboard revocation"
+    assert source.call("files_enable", directory=directory)["enabled"]
+    target.remote("[IO.File]::WriteAllText(" + quote(path) + "," + quote(value) + ")")
+    task = target.call("file_send", address=source.address, path=path)["task"]
+
+    def receipt():
+        return next((item["receipt"] for item in source.call("files_status")["tasks"]
+                     if item["id"] == task and item["state"] == "complete"), None)
+
+    runner.until(receipt, "allowed Files transfer after Clipboard ACL change")
+    saved = directory + "/" + receipt()["saved_name"]
+    assert source.remote("[IO.File]::ReadAllText(" + quote(saved) + ")").strip() == value
+
+
 def verify_delayed_windows(runner, source, target):
     for host in [source, target]:
         status = host.call("clipboard_enable")
@@ -436,10 +455,11 @@ def verify_delayed_windows(runner, source, target):
     assert not target.send("read_saved", text=pending)["matches"]
     assert source.call("clipboard_status")["served"] == 3
     assert target.call("ping", address=source.address)["reply"] == "PONG"
+    verify_files_after_revocation(runner, source, target)
     target.send("editor_copy", text=marker + " later local")
     assert target.send("read_saved", text=marker + " later local")["matches"]
     runner.record("pair", "windows_undelivered_access_revoked", {"denied": True, "ping_continues": True,
-                  "later_local_copy_preserved": True})
+                  "allowed_file_saved_and_read": True, "later_local_copy_preserved": True})
 
     for host in [source, target]:
         host.call("clipboard_disable")
