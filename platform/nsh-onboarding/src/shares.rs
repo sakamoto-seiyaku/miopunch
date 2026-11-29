@@ -6,7 +6,7 @@ use miopunch_native_probe::{
 };
 use nsh_core::{element, prelude::*};
 
-use crate::{Ui, control, short_id};
+use crate::{Ui, control, file_picker, short_id};
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct SelectionRef {
@@ -107,18 +107,20 @@ impl Controller {
     }
 
     pub(crate) async fn snapshot(&self, client: &NativeClient) -> Snapshot {
+        let mut targets: Vec<_> = client
+            .file_targets()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|peer| peer.to_string())
+            .collect();
+        targets.sort_unstable();
         Snapshot {
             selection: self
                 .selection
                 .as_ref()
                 .map(|(selection, _)| selection.clone()),
-            targets: client
-                .file_targets()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|peer| peer.to_string())
-                .collect(),
+            targets,
             receiving: client.files_enabled(),
             tasks: client.file_tasks(),
         }
@@ -157,20 +159,11 @@ pub(crate) fn panel(ui: Ui, snapshot: Snapshot) -> AnyElement {
                     }
                 })
                 .child(text("将一个文件拖到这里"))
-                .child(control("选择文件…", move || {
-                    spawn(async move {
-                        match element::pick_paths(nsh_core::file_dialog::OpenDialog::files()).await
-                        {
-                            Ok(Some(paths)) if paths.len() == 1 => {
-                                send(Action::Select(
-                                    paths.into_iter().next().expect("selected file"),
-                                ));
-                            }
-                            Ok(_) => (),
-                            Err(_) => ui.message.set("无法打开文件选择窗口。".into()),
-                        }
-                    });
-                })),
+                .child(file_picker::button(
+                    ui.owner,
+                    move |path| send(Action::Select(path)),
+                    move || ui.message.set("无法打开文件选择窗口。".into()),
+                )),
         );
     if let Some(selection) = snapshot.selection {
         let id = selection.id;

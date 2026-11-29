@@ -1,3 +1,5 @@
+#[cfg(any(windows, test))]
+mod file_picker;
 mod node;
 #[cfg(windows)]
 mod shares;
@@ -57,6 +59,8 @@ fn decode_qr(width: usize, height: usize, gray: &[u8]) -> Option<String> {
 #[derive(Clone, Copy)]
 struct Ui {
     worker: &'static Worker,
+    #[cfg(windows)]
+    owner: Owner,
     state: Signal<Snapshot>,
     draft: Signal<String>,
     message: Signal<String>,
@@ -411,6 +415,8 @@ pub fn App() -> impl IntoElement {
     };
     let ui = Ui {
         worker: worker(base),
+        #[cfg(windows)]
+        owner: Owner::current(),
         state: signal(Snapshot::default()),
         draft: signal(String::new()),
         message: signal(String::new()),
