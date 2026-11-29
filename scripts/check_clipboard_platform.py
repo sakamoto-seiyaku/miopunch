@@ -28,9 +28,7 @@ class WindowsHost:
         self.runner, self.label = runner, label
         self.local = label == "main"
         self.binary, self.sha = runner.pins[label]
-        directory = self.remote("[IO.Path]::GetTempPath().Replace([char]92,[char]47).TrimEnd('/')").strip()
-        self.remote_root = directory + "/miocube-clipboard-" + uuid.uuid4().hex
-        self.runtime = self.remote_root + "/runtime"
+        self.direct = self.local and runner.main_stage is not None
         self.mail_sequence = 0
         self.ready = False
         self.process = None
@@ -38,6 +36,18 @@ class WindowsHost:
         self.closed = False
         self.task_terminal = False
         runner.hosts.append(self)
+        if self.direct:
+            self.local_root = runner.main_stage
+            self.remote_root = subprocess.check_output(
+                ["rtk", "proxy", "wslpath", "-w", str(self.local_root)], text=True
+            ).strip().replace("\\", "/")
+            self.runtime = self.remote_root + "/runtime"
+            self.load_ready()
+            return
+
+        directory = self.remote("[IO.Path]::GetTempPath().Replace([char]92,[char]47).TrimEnd('/')").strip()
+        self.remote_root = directory + "/miocube-clipboard-" + uuid.uuid4().hex
+        self.runtime = self.remote_root + "/runtime"
         source = Path(__file__).resolve().parent
         for name in ["windows_clipboard_host.ps1", "windows_clipboard_atomic.cs"]:
             runner.freeze_source(source / name)
@@ -126,15 +136,21 @@ if($result -ne 0){exit 1}
         self.out = (runner.output / (self.label + "-task.stdout")).open("w")
         self.err = (runner.output / (self.label + "-task.stderr")).open("w")
         self.process = subprocess.Popen(self.shell(task), stdout=self.out, stderr=self.err)
+        self.load_ready()
+        if invitation is not None:
+            self.remote("Copy-Item -LiteralPath " + quote(self.remote_root + "/invitation.json")
+                        + " -Destination " + quote(self.runtime + "/invitation.json"))
+
+    def load_ready(self):
         ready = self.wait_json(self.runtime + "/ready.json", 100)
         assert ready["interactive"] and ready["clipboardMarkerOnly"] and ready["ownsFreshState"]
         self.run_id = ready["runId"]
         self.node, self.address = ready["ready"]["status"]["node"], ready["ready"]["address"]
         self.ready = True
-        if invitation is not None:
-            self.remote("Copy-Item -LiteralPath " + quote(self.remote_root + "/invitation.json")
-                        + " -Destination " + quote(self.runtime + "/invitation.json"))
-        runner.record(self.label, "interactive_ready", ready)
+        self.runner.record(self.label, "interactive_ready", ready)
+
+    def local_path(self, path):
+        return self.local_root / path.removeprefix(self.remote_root).lstrip("/")
 
     def shell(self, script):
         if not self.local:
@@ -151,7 +167,7 @@ if($result -ne 0){exit 1}
 
     def get_json(self, path):
         if self.local:
-            location = self.local_root / path.removeprefix(self.remote_root).lstrip("/")
+            location = self.local_path(path)
             return json.loads(location.read_text(encoding="utf-8")) if location.is_file() else None
         value = self.remote("if(Test-Path -LiteralPath " + quote(path)
                             + "){[IO.File]::ReadAllText(" + quote(path) + ")}")
@@ -163,8 +179,10 @@ if($result -ne 0){exit 1}
             value = self.get_json(path)
             if value is not None:
                 return value
-            if self.process is not None and self.process.poll() is not None:
-                final = self.get_json(self.runtime + ".result.json")
+            final_path = self.runtime + ".result.json"
+            if (self.direct and path != final_path and self.local_path(final_path).is_file()
+                    or self.process is not None and self.process.poll() is not None):
+                final = self.get_json(final_path)
                 self.runner.record(self.label, "early_final", final)
                 raise AssertionError("interactive task ended before response")
             time.sleep(.2)
@@ -175,7 +193,7 @@ if($result -ne 0){exit 1}
         request = dict(id=self.mail_sequence, op=operation, **fields)
         path = self.runtime + '/requests/%06d.json' % self.mail_sequence
         if self.local:
-            destination = self.local_root / path.removeprefix(self.remote_root).lstrip("/")
+            destination = self.local_path(path)
             temporary = destination.with_suffix(".pending")
             temporary.write_text(json.dumps(request), encoding="utf-8")
             temporary.rename(destination)
@@ -197,17 +215,47 @@ if($result -ne 0){exit 1}
         assert value["ok"] is ok
         return value.get("result")
 
+    def read_owned_file(self, path):
+        if self.local:
+            return self.local_path(path).read_bytes()
+        result = self.remote("[Convert]::ToBase64String([IO.File]::ReadAllBytes(" + quote(path) + "))")
+        return base64.b64decode(result.strip(), validate=True)
+
+    def write_owned_file(self, path, contents):
+        if self.local:
+            self.local_path(path).write_bytes(contents)
+        else:
+            encoded = base64.b64encode(contents).decode()
+            self.remote("[IO.File]::WriteAllBytes(" + quote(path)
+                        + ",[Convert]::FromBase64String(" + quote(encoded) + "))")
+
     def export_invitation(self, action, **fields):
         remote = self.runtime + "/issued-invitation.json"
         self.call(action, path=remote, **fields)
-        data = self.remote("[Convert]::ToBase64String([IO.File]::ReadAllBytes(" + quote(remote) + "))").strip()
         output = self.runner.private / "invitation.json"
-        output.write_bytes(base64.b64decode(data))
+        output.write_bytes(self.read_owned_file(remote))
         return output
+
+    def close_direct(self):
+        final_path = self.runtime + ".result.json"
+        if self.ready and self.get_json(final_path) is None:
+            self.send("finish")
+        final = self.wait_json(final_path, 45)
+        (self.runner.output / "main-final.json").write_text(json.dumps(final, indent=2))
+        self.task_terminal = final["allOwnedProcessesTerminal"] and final["privateStateRemoved"]
+        self.closed = True
+        passed = self.task_terminal and final["status"] == "pass"
+        self.cleanup_result = {"host": self.label, "terminal": self.terminal(),
+                               "errors": [] if passed else ["interactive_host_failed"], "final": final}
+        if not passed:
+            raise RuntimeError("direct Windows host or its cleanup failed")
+        return self.cleanup_result
 
     def close(self):
         if self.closed:
             return self.cleanup_result
+        if self.direct:
+            return self.close_direct()
         failures = []
         final = None
         if self.process is not None:
@@ -245,6 +293,8 @@ if($result -ne 0){exit 1}
         return self.cleanup_result
 
     def terminal(self):
+        if self.direct:
+            return self.task_terminal
         return self.process is None or (self.process.poll() is not None and self.task_terminal)
 
 
@@ -252,6 +302,7 @@ class PlatformRunner(Runner):
     def __init__(self, args):
         super().__init__(args)
         self.configuration = args.resources.resolve(strict=True) if args.resources else None
+        self.main_stage = args.main_stage.resolve(strict=True) if args.main_stage else None
         self.pins = {
             "main": (args.main_sdk, args.windows_sha),
             "laptop": (args.laptop_sdk, args.windows_sha),
@@ -266,8 +317,9 @@ class PlatformRunner(Runner):
 
 
 def windows_arguments(parser):
-    parser.add_argument("--main-sdk", required=True, help="absolute path of the pinned Windows SDK on MAIN")
-    parser.add_argument("--laptop-sdk", required=True, help="absolute path of the same pin on laptop")
+    parser.add_argument("--main-sdk", required=True, help="absolute path of the Windows miopunch-client.exe on MAIN")
+    parser.add_argument("--main-stage", type=Path, help="owned folder of the directly launched MAIN controller")
+    parser.add_argument("--laptop-sdk", required=True, help="absolute path of the same miopunch-client.exe on LAPTOP")
     parser.add_argument("--windows-sha", required=True)
     parser.add_argument("--resources", type=Path, help="shared owned relay configuration for the Windows nodes")
     parser.add_argument("--output", type=Path, required=True)

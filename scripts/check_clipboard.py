@@ -383,13 +383,11 @@ class Runner:
 
 
 def verify_files_after_revocation(runner, source, target):
-    from check_native_client import quote
-
     directory = source.runtime + "/other-service"
     path = target.runtime + "/clipboard-acl-independent.txt"
     value = "MioCube owned file across clipboard revocation"
     assert source.call("files_enable", directory=directory)["enabled"]
-    target.remote("[IO.File]::WriteAllText(" + quote(path) + "," + quote(value) + ")")
+    target.write_owned_file(path, value.encode("utf-8"))
     task = target.call("file_send", address=source.address, path=path)["task"]
 
     def receipt():
@@ -398,7 +396,7 @@ def verify_files_after_revocation(runner, source, target):
 
     runner.until(receipt, "allowed Files transfer after Clipboard ACL change")
     saved = directory + "/" + receipt()["saved_name"]
-    assert source.remote("[IO.File]::ReadAllText(" + quote(saved) + ")").strip() == value
+    assert source.read_owned_file(saved) == value.encode("utf-8")
 
 
 def verify_delayed_windows(runner, source, target):
