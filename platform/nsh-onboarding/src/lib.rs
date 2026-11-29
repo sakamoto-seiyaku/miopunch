@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod desktop_input;
 #[cfg(any(windows, test))]
 mod file_picker;
 mod node;
@@ -68,6 +70,8 @@ struct Ui {
     message: Signal<String>,
     tab: Signal<Tab>,
     confirmation: Signal<Option<(String, DeviceAction)>>,
+    #[cfg(windows)]
+    desktop_input: desktop_input::Panel,
     #[cfg(target_os = "android")]
     recovery_exported: Signal<bool>,
 }
@@ -79,6 +83,8 @@ enum Tab {
     Add,
     #[cfg(windows)]
     Share,
+    #[cfg(windows)]
+    DesktopInput,
 }
 
 impl Ui {
@@ -247,7 +253,13 @@ impl Ui {
         };
         #[cfg(windows)]
         let tabs = tabs.child(control("分享文件", move || self.tab.set(Tab::Share)));
+        #[cfg(windows)]
+        let tabs = tabs.child(control("键鼠共享", move || self.tab.set(Tab::DesktopInput)));
         let mut pane = view().gap_3().child(tabs);
+        #[cfg(windows)]
+        if self.tab.get() == Tab::DesktopInput {
+            return pane.child(self.desktop_input.render(self, &state)).into_element();
+        }
         #[cfg(windows)]
         if self.tab.get() == Tab::Share {
             return pane.child(shares::panel(self, state.files)).into_element();
@@ -425,6 +437,8 @@ pub fn App() -> impl IntoElement {
         message: signal(String::new()),
         tab: signal(Tab::Devices),
         confirmation: signal(None),
+        #[cfg(windows)]
+        desktop_input: desktop_input::Panel::new(),
         #[cfg(target_os = "android")]
         recovery_exported: signal(false),
     };

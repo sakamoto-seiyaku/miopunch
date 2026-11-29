@@ -128,7 +128,8 @@ impl ResourceEndpoint {
         let alpn = service.legacy_alpn();
         let deadline = Instant::now() + crate::connection_budget::DEFAULT;
         tokio::time::timeout_at(deadline, async {
-            if !gate.member_contact_allowed(target.id)
+            if service != MemberService::DesktopInput
+                && !gate.member_contact_allowed(target.id)
                 && gate.scoped_guest_contact_allowed(target.id, alpn)
             {
                 return Ok(ServiceContact::Legacy(self.connect(target, alpn).await?));
@@ -397,6 +398,7 @@ pub(crate) struct MemberServices {
     pub(crate) forwarding: Arc<crate::native_forwarding::NativeForwarding>,
     pub(crate) web: Arc<crate::native_web::NativeWeb>,
     pub(crate) clipboard: Arc<crate::native_clipboard::NativeClipboard>,
+    pub(crate) desktop_input: Arc<crate::native_desktop_input::NativeDesktopInput>,
     pub(crate) node: Arc<tokio::sync::Mutex<crate::native_network::NativeNetwork>>,
     pub(crate) policies: Arc<tokio::sync::Mutex<crate::native_services::NativeServices>>,
 }
@@ -442,6 +444,7 @@ pub(crate) async fn receive(
                                 let request = services.clipboard.state.request();
                                 let _ = services.clipboard.run(stream, services.node, services.policies, false, request).await;
                             }
+                            MemberService::DesktopInput => { let _ = services.desktop_input.receive(stream).await; }
                             MemberService::Ping => unreachable!("handled before service stream dispatch"),
                         }
                     });

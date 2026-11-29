@@ -39,6 +39,8 @@ pub struct Snapshot {
     pub files: crate::shares::Snapshot,
     #[cfg(windows)]
     pub external_share: u64,
+    #[cfg(windows)]
+    pub desktop_input: crate::desktop_input::ViewState,
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -75,6 +77,8 @@ pub enum Action {
         crate::windows_share::IncomingSelection,
         std::sync::mpsc::Sender<Result<(), String>>,
     ),
+    #[cfg(windows)]
+    DesktopInput(crate::desktop_input::Action),
     #[cfg(windows)]
     Quit(oneshot::Sender<Result<(), String>>),
 }
@@ -141,6 +145,8 @@ struct Controller {
     sync_job: Option<tokio::task::JoinHandle<()>>,
     #[cfg(windows)]
     shares: crate::shares::Controller,
+    #[cfg(windows)]
+    desktop_input_error: Option<String>,
     // Keep ownership while the worker lives, including when its window is hidden.
     lease: Option<HostLease>,
 }
@@ -156,6 +162,8 @@ impl Controller {
             sync_job: None,
             #[cfg(windows)]
             shares: Default::default(),
+            #[cfg(windows)]
+            desktop_input_error: None,
             lease: None,
         }
     }
@@ -216,6 +224,8 @@ impl Controller {
                 }
                 result?;
             }
+            #[cfg(windows)]
+            Action::DesktopInput(action) => action.run(self.client()?).await?,
             Action::Create => {
                 self.require_new()?;
                 self.change(|state| state.stage = Stage::Starting);
@@ -397,11 +407,21 @@ impl Controller {
                 }
             });
         }
-        if let (Some(client), Some(invitation)) = (&self.client, &self.invitation) {
-            let status = client.status().await;
-            if status.membership_ended || status.manual_rejected {
-                return;
-            }
+        let Some(client) = &self.client else { return };
+        let status = client.status().await;
+        if status.membership_ended || status.manual_rejected {
+            return;
+        }
+        #[cfg(windows)]
+        if status.admission == AdmissionStage::Complete
+            && status.recovery_saved
+            && status.replacement_ready
+            && (!client.desktop_input_status().capable || self.desktop_input_error.is_some())
+        {
+            self.desktop_input_error = client.install_desktop_input().await.err()
+                .map(|error| format!("键鼠共享暂不可用。{error}"));
+        }
+        if let Some(invitation) = &self.invitation {
             if status.admission == AdmissionStage::Complete {
                 if self.sync_job.is_none() {
                     let client = client.clone();
@@ -477,6 +497,10 @@ impl Controller {
         };
         let holds_genesis = self.path.join("genesis.credential").is_file();
         #[cfg(windows)]
+        let desktop_input = crate::desktop_input::ViewState::read(
+            client, &status, stage == Stage::Ready, self.desktop_input_error.clone(),
+        );
+        #[cfg(windows)]
         let files = if stage == Stage::Ready {
             self.shares.snapshot(client).await
         } else {
@@ -491,6 +515,7 @@ impl Controller {
             #[cfg(windows)]
             {
                 state.files = files;
+                state.desktop_input = desktop_input;
             }
         });
     }

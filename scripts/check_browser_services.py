@@ -46,11 +46,11 @@ class BrowserServiceRunner(GuestRunner):
         self.browser.call(name, "acknowledge_recovery_saved")
         return name
 
-    def browser_member(self, issuer, name):
+    def browser_member(self, issuer, name, configuration=None):
         filename = name + "-invite.json"
         issuer.call("issue_precode", path=self.path(filename, False), seconds=3600, max_uses=1)
         invitation = Path(self.path(filename, False)).read_text()
-        status = self.browser.start(name, "join", invitation)
+        status = self.browser.start(name, "join", invitation, configuration)
         self.browser_nodes[name] = status["id"]
         assert self.browser.call(name, "request_join", False) == "Complete"
         return name

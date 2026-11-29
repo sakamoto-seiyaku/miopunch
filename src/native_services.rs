@@ -24,6 +24,7 @@ pub(crate) struct NativeServices {
     forwarding: Option<std::sync::Weak<crate::native_forwarding::NativeForwarding>>,
     web: Option<std::sync::Weak<crate::native_web::NativeWeb>>,
     terminal: Option<std::sync::Weak<crate::native_terminal::NativeTerminal>>,
+    desktop_input: Option<std::sync::Weak<crate::native_desktop_input::NativeDesktopInput>>,
 }
 
 struct PublishedAccess {
@@ -46,12 +47,14 @@ impl NativeServices {
         forwarding: &Arc<crate::native_forwarding::NativeForwarding>,
         web: &Arc<crate::native_web::NativeWeb>,
         terminal: &Arc<crate::native_terminal::NativeTerminal>,
+        desktop_input: &Arc<crate::native_desktop_input::NativeDesktopInput>,
         access: ServiceAccess,
     ) {
         self.clipboard = Some(Arc::downgrade(clipboard));
         self.forwarding = Some(Arc::downgrade(forwarding));
         self.web = Some(Arc::downgrade(web));
         self.terminal = Some(Arc::downgrade(terminal));
+        self.desktop_input = Some(Arc::downgrade(desktop_input));
         self.publish_access(files, access);
     }
 
@@ -100,6 +103,9 @@ impl NativeServices {
         if let Some(clipboard) = self.clipboard.as_ref().and_then(std::sync::Weak::upgrade) {
             clipboard.enforce_access(&access);
         }
+        if let Some(input) = self.desktop_input.as_ref().and_then(std::sync::Weak::upgrade) {
+            input.enforce_access(&access);
+        }
         files.update_access(access);
         self.published_access = Some(published);
     }
@@ -134,6 +140,22 @@ impl NativeServices {
         }
         Ok(())
     }
+
+    pub(crate) async fn declare_desktop_input(
+        &mut self,
+        node: &NativeNetwork,
+        files: &Arc<NativeFiles>,
+        (capable, enabled): (bool, bool),
+    ) -> Result<(), ClientError> {
+        let access = self.access_shared(node)?;
+        if self.guest.is_none()
+            && (capable || access.ledger.declaration(access.local, Service::DesktopInput).is_some())
+            && let Some(change) = access.declaration_change(Service::DesktopInput, capable, enabled)
+        {
+            self.apply(node, files, change).await?;
+        }
+        Ok(())
+    }
     pub async fn load(node: &NativeNetwork) -> Result<Self, ClientError> {
         let path = node.directory.join("services.records");
         let records = match std::fs::read(&path) {
@@ -159,6 +181,7 @@ impl NativeServices {
             forwarding: None,
             web: None,
             terminal: None,
+            desktop_input: None,
         };
         state.access_shared(node)?;
         Ok(state)
@@ -209,6 +232,8 @@ impl NativeServices {
             .is_some_and(|web| web.provider_enabled());
         let (terminal_capable, terminal_enabled) = self.terminal.as_ref().and_then(Weak::upgrade)
             .map_or((false, false), |terminal| terminal.provider_capability());
+        let (input_capable, input_enabled) = self.desktop_input.as_ref().and_then(Weak::upgrade)
+            .map_or((false, false), |input| input.capability());
         let declarations = [
             (Service::Files, true, files.enabled()),
             (Service::Clipboard, clipboard_capable, clipboard_enabled),
@@ -216,6 +241,7 @@ impl NativeServices {
             (Service::UdpForward, true, forwarding.as_ref().is_some_and(|host| host.provider_enabled(Protocol::Udp))),
             (Service::Web, true, web_enabled),
             (Service::Terminal, terminal_capable, terminal_enabled),
+            (Service::DesktopInput, input_capable, input_enabled),
         ];
         for (service, capable, enabled) in declarations {
             if let Some(change) = access.refresh_declaration(service, capable, enabled) {
@@ -877,6 +903,9 @@ impl crate::native_client::NativeClient {
             let terminal = client_runtime.terminal.status();
             status["services"].as_array_mut().ok_or("invalid service status")?.push(
                 access.local_service_status(Service::Terminal, terminal["capable"] == true, terminal["enabled"] == true));
+            let (capable, enabled) = client_runtime.desktop_input.capability();
+            status["services"].as_array_mut().ok_or("invalid service status")?.push(
+                access.local_service_status(Service::DesktopInput, capable, enabled));
         }
         Ok(status)
     }
@@ -916,33 +945,43 @@ impl crate::native_client::NativeClient {
             .await
     }
     pub async fn sync_services(&self, address: iroh::EndpointAddr) -> Result<Value, ClientError> {
-        let client_runtime = self.runtime();
-        use crate::resources::ContactClass;
-        client_runtime.require_ready()?;
-        let deadline = client_runtime.resources.contact_deadline();
-        let (connection, attempt) = client_runtime
+        self.runtime()
+            .sync_full_services(address, crate::resources::ContactClass::Foreground)
+            .await?;
+        Ok(json!({"saved_locally":true}))
+    }
+}
+
+impl crate::native_client::NativeClientRuntime {
+    pub(crate) async fn sync_full_services(
+        &self,
+        address: iroh::EndpointAddr,
+        class: crate::resources::ContactClass,
+    ) -> Result<(), ClientError> {
+        self.require_ready()?;
+        let deadline = self.resources.contact_deadline();
+        let (connection, attempt) = self
             .resources
             .connect_data_attempt(
                 address,
                 crate::service_policy::POLICY_ALPN,
-                ContactClass::Foreground,
+                class,
                 deadline,
             )
             .await?;
         attempt.succeeded();
         let result = sync_member(
             &connection,
-            &client_runtime.node,
-            &client_runtime.services,
-            &client_runtime.files,
+            &self.node,
+            &self.services,
+            &self.files,
             MemberSyncMode::Full,
             deadline.into(),
-            &client_runtime.removal_commits,
+            &self.removal_commits,
         )
         .await;
         connection.close(0u32.into(), b"service policy exchange ended");
-        result?;
-        Ok(json!({"saved_locally":true}))
+        result
     }
 }
 

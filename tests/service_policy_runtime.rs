@@ -622,6 +622,62 @@ async fn external_correction_carrier() {
 }
 
 #[tokio::test]
+#[ignore = "signed policy batch for the owned current Native/WASM integration fixture"]
+async fn external_desktop_input_policy_batch() -> Result<()> {
+    use miopunch_native_probe::service_policy::{Service, ServiceAction, ServiceLedger};
+
+    let config: Value = serde_json::from_slice(&fs::read(
+        std::env::var_os("MIOPUNCH_INPUT_POLICY_FIXTURE").expect("private owned config path"),
+    )?)?;
+    let directory = PathBuf::from(config["authorDirectory"].as_str().unwrap());
+    let node = NativeNetwork::open(&directory).await?;
+    let status = node.status();
+    let key = SigningKey::from_bytes(&fs::read(directory.join("node.key"))?.try_into()
+        .map_err(|_| "invalid isolated fixture node key length")?);
+    ensure(key.verifying_key() == status.node_id, "fixture author identity changed")?;
+    let management = records(&directory, status.anchor).await?;
+    let auth = ManagementAuth::replay_records(status.anchor, &management)?;
+    let mut services: Vec<Vec<u8>> = serde_json::from_slice(&fs::read(directory.join("services.records"))?)?;
+    let ledger = ServiceLedger::replay(status.anchor, &auth, &services)?;
+    let service = Service::DesktopInput;
+    let created = now();
+    ensure(
+        ledger.author(status.anchor, &auth, &key, ServiceAction::InviteGuest {
+            provider: status.node_id,
+            service,
+            token_hash: Hash::from_bytes(*status.node_id.as_bytes()),
+            created,
+            expires: created + 60,
+        }).is_err(),
+        "shared ledger accepted a guest invitation to DesktopInput",
+    )?;
+    let declaration = ledger.author(status.anchor, &auth, &key, ServiceAction::Declare {
+        provider: status.node_id,
+        service,
+        previous: None,
+        capable: true,
+        enabled: true,
+    })?;
+    ensure(!service.guest_supported(), "DesktopInput must remain member-only")?;
+    services.push(declaration);
+    node.admission_gate().register_protocol(POLICY_ALPN, ProtocolScope::Member);
+    let resources = node.bind_configured_endpoint(Ipv4Addr::UNSPECIFIED).await?;
+    let address = serde_json::from_value(config["receiver"].clone())?;
+    let connection = resources.connect(address, POLICY_ALPN).await?;
+    let mut stream = DataStream::open(&connection).await?;
+    let sent = async {
+        ServiceBundle { management, services }.write(&mut stream).await?;
+        stream.finish()?;
+        ServiceBundle::read(&mut stream).await
+    }.await;
+    connection.close(0u32.into(), b"input policy fixture ended");
+    resources.close().await;
+    node.close().await;
+    sent?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn member_sync_delivers_history_larger_than_one_encoded_page() {
     use miopunch_native_probe::resources::ResourceConfig;
     let root = tempfile::tempdir().unwrap();
