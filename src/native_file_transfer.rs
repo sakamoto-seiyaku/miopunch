@@ -331,7 +331,7 @@ impl ReceiveDirectory {
         match self {
             Self::Fixed(path) => Ok(path.clone()),
             #[cfg(windows)]
-            Self::Downloads => crate::native_files::windows_downloads_directory()
+            Self::Downloads => crate::native_files::system_downloads_directory()
                 .and_then(std::fs::canonicalize)
                 .map_err(|_| FileError::SaveFailed),
         }
@@ -460,6 +460,17 @@ impl NativeFiles {
         });
         self.generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
+    }
+
+    pub fn receive_directory(&self) -> Result<Option<PathBuf>, FileError> {
+        let setting = self.directory.lock().unwrap().clone();
+        setting.map(|directory| directory.resolve()).transpose()
+    }
+
+    pub fn set_receive_directory(&self, directory: PathBuf) {
+        if let Some(active) = self.directory.lock().unwrap().as_mut() {
+            *active = ReceiveDirectory::Fixed(directory);
+        }
     }
 
     fn deactivate(&self) {
@@ -685,12 +696,6 @@ impl NativeFiles {
             return Err(FileError::Rejected);
         }
         let generation = self.generation.load(Ordering::Acquire);
-        let setting = self
-            .directory
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or(FileError::ServiceDisabled)?;
         self.enforce_access();
         self.expire_partials().await;
         let mut partials = self.partials.lock().await;
@@ -738,12 +743,13 @@ impl NativeFiles {
         {
             return Err(FileError::Busy);
         }
-        let mut sink = match NativeSink::new(&setting.resolve()?, offer).await {
-            Ok(sink) => sink,
-            Err(reason) => {
-                return Err(reason);
-            }
-        };
+        let setting = self
+            .directory
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(FileError::ServiceDisabled)?;
+        let mut sink = NativeSink::new(&setting.resolve()?, offer).await?;
         if cancel.is_cancelled() || generation != self.generation.load(Ordering::Acquire) {
             let reason = if cancel.is_cancelled() {
                 self.tasks.stop_reason(&offer.id)

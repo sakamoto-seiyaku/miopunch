@@ -4,8 +4,46 @@
 use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
+
+/// A local default for new receive tasks. It does not enable receiving.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FileReceiveFolder {
+    #[default]
+    SystemDownloads,
+    ChosenDirectory(PathBuf),
+}
+
+impl FileReceiveFolder {
+    pub(crate) fn directory(&self) -> io::Result<PathBuf> {
+        match self {
+            Self::SystemDownloads => system_downloads_directory(),
+            Self::ChosenDirectory(directory) => Ok(directory.clone()),
+        }
+    }
+
+    pub(crate) fn writable_directory(&self) -> io::Result<PathBuf> {
+        let path = self.directory()?;
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "an absolute folder path is required",
+            ));
+        }
+        let path = path.canonicalize()?;
+        if !path.metadata()?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "the selected path is not a folder",
+            ));
+        }
+        let probe = path.join(format!(".mio-{:032x}", rand::random::<u128>()));
+        drop(create_private_file(&probe)?);
+        std::fs::remove_file(probe)?;
+        Ok(path)
+    }
+}
 
 fn create_private_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
@@ -30,22 +68,29 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Same-directory replacement of a fully flushed private file. Only a file
 /// successfully created by this operation is eligible for temporary cleanup.
 pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    // Opening the directory can fail even when renaming within it is allowed.
     #[cfg(not(windows))]
-    let directory = File::open(parent)?;
-    let temporary = parent.join(format!(".mio-{:032x}", rand::random::<u128>()));
+    let directory = File::open(private_file_parent(path))?;
+    replace_private_contents(path, bytes)?;
+    #[cfg(not(windows))]
+    directory.sync_all()?;
+    Ok(())
+}
+
+fn private_file_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Publish a local preference for normal close and reopen. Replacement is the
+/// last fallible step so callers can switch the live value after publication.
+pub(crate) fn replace_private_contents(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let temporary = private_file_parent(path).join(format!(".mio-{:032x}", rand::random::<u128>()));
     let file = create_private_file(&temporary)?;
     let result = (|| {
         // Drop the file before MoveFileExW on Windows.
         write_private_contents(file, bytes)?;
-        replace_file(&temporary, path)?;
-        #[cfg(not(windows))]
-        directory.sync_all()?;
-        Ok(())
+        replace_file(&temporary, path)
     })();
     let _ = std::fs::remove_file(temporary);
     result
@@ -125,7 +170,7 @@ pub(crate) fn move_windows(source: &Path, target: &Path, replace: bool) -> io::R
 /// Resolve the user's configured Windows Downloads known folder, including
 /// redirected folders. The receiving service binds the resolved directory.
 #[cfg(windows)]
-pub(crate) fn windows_downloads_directory() -> io::Result<std::path::PathBuf> {
+pub(crate) fn system_downloads_directory() -> io::Result<PathBuf> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr::null_mut};
     use windows_sys::Win32::{
         System::Com::CoTaskMemFree,
@@ -157,4 +202,65 @@ pub(crate) fn windows_downloads_directory() -> io::Result<std::path::PathBuf> {
             "Windows Downloads is unavailable (HRESULT {result:#x})"
         ))
     })
+}
+
+#[cfg(target_os = "linux")]
+fn system_downloads_directory() -> io::Result<PathBuf> {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    let home = std::env::home_dir().filter(|path| path.is_absolute());
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| home.as_ref().map(|path| path.join(".config")))
+        .ok_or_else(downloads_unavailable)?;
+    let contents = std::fs::read(config.join("user-dirs.dirs"))?;
+    for line in contents.split(|&byte| byte == b'\n').rev() {
+        let Some(value) = line.trim_ascii().strip_prefix(b"XDG_DOWNLOAD_DIR=") else {
+            continue;
+        };
+        let Some(value) = value.trim_ascii().strip_prefix(b"\"") else {
+            break;
+        };
+        let (mut path, value) = match value.strip_prefix(b"$HOME/") {
+            Some(relative) => (
+                home.as_ref().ok_or_else(downloads_unavailable)?.clone(),
+                relative,
+            ),
+            None if value.starts_with(b"/") => (PathBuf::new(), value),
+            _ => break,
+        };
+        // XDG user-dirs writes a double-quoted absolute path or a path under
+        // $HOME. Read the path without evaluating the file as a shell script.
+        let mut name = Vec::new();
+        let mut bytes = value.iter().copied();
+        while let Some(byte) = bytes.next() {
+            match byte {
+                b'"' => {
+                    path.push(OsString::from_vec(name));
+                    if path.is_absolute() && Some(&path) != home.as_ref() {
+                        return Ok(path);
+                    }
+                    break;
+                }
+                b'\\' => name.extend(bytes.next()),
+                _ => name.push(byte),
+            }
+        }
+        break;
+    }
+    Err(downloads_unavailable())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn system_downloads_directory() -> io::Result<PathBuf> {
+    Err(downloads_unavailable())
+}
+
+#[cfg(not(windows))]
+fn downloads_unavailable() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "the system Downloads folder is unavailable",
+    )
 }

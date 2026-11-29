@@ -3,20 +3,24 @@ use std::path::PathBuf;
 use nsh_core::{element, file_dialog::OpenDialog, prelude::*};
 
 pub(super) fn button(
+    label: &'static str,
+    dialog: OpenDialog,
     app_owner: Owner,
     selected: impl Fn(PathBuf) + Copy + 'static,
-    failed: impl Fn() + Copy + 'static,
+    failed: impl Fn(String) + Copy + 'static,
 ) -> AnyElement {
-    crate::control("选择文件…", move || {
+    crate::control(label, move || {
         // A snapshot update can replace the button while its dialog is open.
+        let dialog = dialog.clone();
         app_owner.run(|| {
             spawn(async move {
-                match element::pick_paths(OpenDialog::files()).await {
+                match element::pick_paths(dialog).await {
                     Ok(Some(paths)) if paths.len() == 1 => {
                         selected(paths.into_iter().next().expect("selected file"));
                     }
-                    Ok(_) => (),
-                    Err(_) => failed(),
+                    Ok(None) => (),
+                    Ok(Some(_)) => failed("请只选择一项。".into()),
+                    Err(error) => failed(error),
                 }
             });
         });
@@ -45,9 +49,11 @@ mod tests {
                 view()
                     .child(text(format!("refresh {}", snapshot.get())))
                     .child(button(
+                        "选择文件…",
+                        OpenDialog::files(),
                         app_owner,
                         move |path| picked.set(Some(path)),
-                        || panic!("file dialog failed"),
+                        |error| panic!("file dialog failed: {error}"),
                     ))
             }))
             .child(text(move || {

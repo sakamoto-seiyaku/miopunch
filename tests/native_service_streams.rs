@@ -1258,21 +1258,63 @@ async fn slow_file_contact_does_not_block_another_peers_healthy_member_session()
 }
 
 #[tokio::test]
-async fn file_resume_still_uses_saved_offsets_and_file_receipts() {
+async fn file_resume_keeps_its_bound_directory_after_the_default_changes() {
+    use miopunch_native_probe::{
+        file_transfer::{FileFuture, FileSource, FileState},
+        native_client::FileReceiveFolder,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    struct PausedFile {
+        bytes: Vec<u8>,
+        initial_read_done: bool,
+        release: CancellationToken,
+    }
+
+    impl FileSource for PausedFile {
+        fn read_at(&mut self, offset: u64, length: usize) -> FileFuture<'_, Vec<u8>> {
+            Box::pin(async move {
+                let offset = offset as usize;
+                let end = offset + length;
+                // The first full read prepares the offer. Let actual transfer
+                // start, then hold it halfway through the setting change.
+                if self.initial_read_done && offset >= self.bytes.len() / 2 {
+                    self.release.cancelled().await;
+                }
+                self.initial_read_done |= end == self.bytes.len();
+                Ok(self.bytes[offset..end].to_vec())
+            })
+        }
+    }
+
     let relay = relay().await;
     let pair = Pair::admit(relay.http_url().unwrap()).await;
     let inbox = pair.root.path().join("resume-inbox");
-    pair.provider.enable_files(&inbox).await.unwrap();
+    let next_inbox = pair.root.path().join("next-inbox");
+    std::fs::create_dir(&inbox).unwrap();
+    std::fs::create_dir(&next_inbox).unwrap();
+    let original = FileReceiveFolder::ChosenDirectory(inbox.clone());
+    let updated = FileReceiveFolder::ChosenDirectory(next_inbox.clone());
+    pair.provider
+        .set_file_receive_folder(original.clone())
+        .await
+        .unwrap();
+    assert!(!pair.provider.files_enabled());
+    pair.provider.enable_preferred_files().await.unwrap();
     pair.consumer
         .sync_services(pair.target.clone())
         .await
         .unwrap();
-    let bytes: Vec<u8> = (0..32 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
-    let source = pair.root.path().join("resume-source.bin");
-    std::fs::write(&source, &bytes).unwrap();
+    let bytes: Vec<u8> = (0..4 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let release = CancellationToken::new();
     let id = pair
         .consumer
-        .send_file(pair.target.clone(), source)
+        .start_file(
+            pair.target.id,
+            "resume-source.bin".into(),
+            bytes.len() as u64,
+            PausedFile { bytes: bytes.clone(), initial_read_done: false, release: release.clone() },
+        )
         .await
         .unwrap();
     let partial = timeout(Duration::from_secs(20), async {
@@ -1281,7 +1323,7 @@ async fn file_resume_still_uses_saved_offsets_and_file_receipts() {
                 .provider
                 .file_tasks()
                 .into_iter()
-                .find(|status| status.id == id && status.bytes > 0)
+                .find(|status| status.id == id && status.bytes >= status.size / 2)
             {
                 break status;
             }
@@ -1291,7 +1333,22 @@ async fn file_resume_still_uses_saved_offsets_and_file_receipts() {
     .await
     .unwrap();
     assert!(partial.bytes < partial.size);
+    assert!(pair.provider.saved_file_path(&id).await.is_err());
+    assert!(pair.provider
+        .set_file_receive_folder(FileReceiveFolder::ChosenDirectory(pair.root.path().join("card")))
+        .await
+        .is_err());
+    assert_eq!(
+        pair.provider.file_receive_folder().unwrap(),
+        (original, inbox.canonicalize().unwrap())
+    );
+    pair.provider
+        .set_file_receive_folder(updated.clone())
+        .await
+        .unwrap();
+    assert!(pair.provider.files_enabled());
     pair.consumer.disconnect_file(&id).unwrap();
+    release.cancel();
     let sent = timeout(Duration::from_secs(60), async {
         loop {
             let status = pair
@@ -1320,6 +1377,11 @@ async fn file_resume_still_uses_saved_offsets_and_file_receipts() {
         .as_ref()
         .expect("file service returns its saved receipt");
     assert_eq!(Some(receipt), received.receipt.as_ref());
+    assert_eq!(received.resumed_bytes, sent.resumed_bytes);
+    assert_eq!(received.resumed_bytes, bytes.len() as u64 / 2);
+    let saved = pair.provider.saved_file_path(&id).await.unwrap();
+    assert_eq!(saved, inbox.canonicalize().unwrap().join(&receipt.saved_name));
+    assert!(pair.consumer.saved_file_path(&id).await.is_err());
     assert_eq!(
         std::fs::read(inbox.join(&receipt.saved_name)).unwrap(),
         bytes
@@ -1328,7 +1390,43 @@ async fn file_resume_still_uses_saved_offsets_and_file_receipts() {
         "MIO171 file partial={} resumed={} attempts={} matching_saved_receipt=true",
         partial.bytes, sent.resumed_bytes, sent.attempts
     );
-    pair.close().await;
+
+    let next_file = pair.root.path().join("next-file.txt");
+    std::fs::write(&next_file, b"new directory").unwrap();
+    let next_id = pair.consumer
+        .send_file(pair.target.clone(), next_file)
+        .await
+        .unwrap();
+    let next_saved = timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(status) = received_file_status(&pair.provider, &next_id)
+                && status.state.terminal()
+            {
+                assert_eq!(status.state, FileState::Complete);
+                break pair.provider.saved_file_path(&next_id).await.unwrap();
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        next_saved,
+        next_inbox.canonicalize().unwrap().join("next-file.txt")
+    );
+    assert_eq!(std::fs::read(&next_saved).unwrap(), b"new directory");
+    assert!(!inbox.join("next-file.txt").exists());
+    std::fs::remove_file(saved).unwrap();
+    assert!(pair.provider.saved_file_path(&id).await.is_err());
+
+    pair.consumer.close().await.unwrap();
+    pair.provider.close().await.unwrap();
+    let reopened = NativeClient::open(pair.root.path().join("provider"), Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    assert_eq!(reopened.file_receive_folder().unwrap(), (updated, next_inbox));
+    assert!(!reopened.files_enabled());
+    reopened.close().await.unwrap();
     relay.shutdown().await.unwrap();
 }
 

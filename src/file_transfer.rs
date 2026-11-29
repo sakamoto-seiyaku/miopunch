@@ -323,7 +323,12 @@ pub(crate) async fn run_receive<S: FileSink>(
     let id = partial.offer.id.clone();
     let cancel = tasks.token(&id).ok_or(FileError::UnknownTask)?;
     tasks.transport(&id, Some(connection));
-    tasks.update(&id, |status| status.state = FileState::Transferring);
+    tasks.update(&id, |status| {
+        status.state = FileState::Transferring;
+        if partial.receipt.is_none() {
+            status.resumed_bytes = status.resumed_bytes.max(partial.offset);
+        }
+    });
     let result = {
         let work = receive_file(stream, partial, |bytes, saving| {
             tasks.update(&id, |status| {
@@ -569,6 +574,15 @@ impl FileTaskStatus {
             local_path: None,
             error: None,
             transport: None,
+        }
+    }
+
+    /// The completed receive location on this node, if the adapter has one.
+    pub fn saved_receive_path(&self) -> Option<&Path> {
+        if self.state == FileState::Complete && self.direction == "receive" {
+            self.local_path.as_deref()
+        } else {
+            None
         }
     }
 }
