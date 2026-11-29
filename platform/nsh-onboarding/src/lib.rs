@@ -1,0 +1,613 @@
+mod node;
+#[cfg(windows)]
+mod desktop_input;
+
+use miopunch_native_probe::device_operation::DeviceAction;
+use node::{Action, Snapshot, Stage, Worker, worker};
+use nsh_base::{button, input, theme};
+use nsh_core::{
+    element::{self, AnyElement, ImageSrc, dynamic, next_url_scheme_open, pick_paths},
+    file_dialog::{FileFilter, OpenDialog},
+    prelude::*,
+};
+use qrcodegen::{QrCode, QrCodeEcc};
+use std::{path::PathBuf, time::Duration};
+
+pub const APP_ID: &str = "org.miocube.onboarding";
+
+fn control(label: impl Into<String>, action: impl Fn() + 'static) -> AnyElement {
+    let label = label.into();
+    button()
+        .px_4()
+        .py_3()
+        .rounded(px(8.0))
+        .bg(move || theme().secondary)
+        .active(|style| style.opacity(0.75))
+        .on_press(action)
+        .child(text(label).text_color(move || theme().foreground))
+        .into_element()
+}
+
+fn code_image(code: &str) -> Option<ImageSrc> {
+    let qr = QrCode::encode_text(code, QrCodeEcc::Low).ok()?;
+    let pixels = ((qr.size() + 8) * 3) as u32;
+    let mut rgba = Vec::with_capacity((pixels * pixels * 4) as usize);
+    for y in 0..pixels {
+        for x in 0..pixels {
+            let color = if qr.get_module(x as i32 / 3 - 4, y as i32 / 3 - 4) {
+                0
+            } else {
+                255
+            };
+            rgba.extend_from_slice(&[color, color, color, 255]);
+        }
+    }
+    Some(ImageSrc::rgba(pixels, pixels, rgba))
+}
+
+fn decode_qr(width: usize, height: usize, gray: &[u8]) -> Option<String> {
+    let mut decoder = quircs::Quirc::default();
+    decoder
+        .identify(width, height, gray)
+        .filter_map(Result::ok)
+        .filter_map(|candidate| candidate.decode().ok())
+        .find_map(|result| String::from_utf8(result.payload).ok())
+}
+
+#[derive(Clone, Copy)]
+struct Ui {
+    worker: &'static Worker,
+    state: Signal<Snapshot>,
+    draft: Signal<String>,
+    message: Signal<String>,
+    tab: Signal<Tab>,
+    confirmation: Signal<Option<(String, DeviceAction)>>,
+    #[cfg(windows)]
+    desktop_input: desktop_input::Panel,
+    #[cfg(target_os = "android")]
+    recovery_exported: Signal<bool>,
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Tab {
+    #[default]
+    Devices,
+    Add,
+    #[cfg(windows)]
+    DesktopInput,
+}
+
+impl Ui {
+    fn send(&self, action: Action) {
+        self.message.set(String::new());
+        let _ = self.worker.sender.send(action);
+    }
+
+    fn load_link(&self, link: String) {
+        let link = normalize_link(link.trim());
+        if !valid_link(&link) {
+            self.message.set("请提供完整邀请或配对二维码。".into());
+            return;
+        }
+        self.draft.set(link);
+        if self.state.get().stage == Stage::Ready {
+            self.tab.set(Tab::Add);
+        }
+    }
+
+    fn recovery(self) -> AnyElement {
+        view()
+            .gap_3()
+            .child(text("保存恢复卡").text_size(px(23.0)))
+            .child(text("如果以后丢失管理员设备，可以用恢复卡找回网络管理权。"))
+            .child(control("导出恢复卡", move || {
+                self.export_recovery();
+            }))
+            .child(control("我已妥善保存", move || {
+                #[cfg(target_os = "android")]
+                if !self.recovery_exported.get() {
+                    self.message.set("请先用系统保存窗口导出恢复卡。".into());
+                    return;
+                }
+                self.send(Action::RecoverySaved)
+            }))
+            .into_element()
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn export_recovery(self) {
+        spawn(async move {
+            let dialog = nsh_core::file_dialog::SaveDialog::new()
+                .file_name("MioCube-恢复卡.txt")
+                .title("保存恢复卡");
+            match element::pick_save_path(dialog).await {
+                Ok(Some(path)) => self.send(Action::ExportRecovery(path, None)),
+                Ok(None) => (),
+                Err(_) => self.message.set("无法打开保存窗口。".into()),
+            }
+        });
+    }
+
+    #[cfg(target_os = "android")]
+    fn export_recovery(self) {
+        let Some(directory) = element::data_dir().or_else(platform_data) else {
+            self.message.set("无法打开应用文件目录。".into());
+            return;
+        };
+        spawn(async move {
+            let filename = directory.join("MioCube-恢复卡.txt");
+            if !filename.exists() {
+                let (done, saved) = tokio::sync::oneshot::channel();
+                self.send(Action::ExportRecovery(filename.clone(), Some(done)));
+                if !matches!(saved.await, Ok(Ok(()))) {
+                    self.message.set("无法导出恢复卡。".into());
+                    return;
+                }
+            }
+            *android::SAVE_PATH.lock().expect("recovery export path") = Some(filename);
+            if !element::open_url("miocube-onboarding-save://open").await {
+                android::SAVE_PATH
+                    .lock()
+                    .expect("recovery export path")
+                    .take();
+                self.message.set("无法打开系统保存窗口。".into());
+            }
+        });
+    }
+
+    fn edit_code(self, live_admin: bool) -> AnyElement {
+        let mut buttons = view()
+            .gap_2()
+            .child(
+                input()
+                    .value(move || self.draft.get())
+                    .placeholder("粘贴完整邀请链接或配对信息")
+                    .on_change(move |value: &str| self.draft.set(value.to_owned())),
+            )
+            .child(control("从剪贴板粘贴", move || {
+                spawn(async move {
+                    self.load_link(element::clipboard_string().await);
+                });
+            }))
+            .child(control("从二维码图片读取", move || {
+                spawn(async move {
+                    let dialog = OpenDialog::files()
+                        .filter(FileFilter::new("二维码图片", ["png", "jpg", "jpeg"]));
+                    if let Ok(Some(paths)) = pick_paths(dialog).await
+                        && let Some(path) = paths.first()
+                    {
+                        match ::image::open(path).ok().and_then(|picture| {
+                            let gray = picture.into_luma8();
+                            decode_qr(gray.width() as usize, gray.height() as usize, gray.as_raw())
+                        }) {
+                            Some(value) => self.load_link(value),
+                            None => self.message.set("图片里没有读到二维码。".into()),
+                        }
+                    }
+                });
+            }));
+        #[cfg(target_os = "android")]
+        {
+            buttons = buttons.child(control("用相机扫描", move || {
+                android::REQUESTED.store(true, std::sync::atomic::Ordering::Release);
+                spawn(async move {
+                    if !element::open_url("miocube-onboarding-scan://open").await {
+                        android::REQUESTED.store(false, std::sync::atomic::Ordering::Release);
+                        self.message.set("无法打开相机。".into());
+                    }
+                });
+            }));
+        }
+        buttons
+            .child(control(
+                if live_admin {
+                    "向这个设备发送邀请"
+                } else {
+                    "申请加入"
+                },
+                move || {
+                    let code = normalize_link(self.draft.get().trim());
+                    if live_admin {
+                        self.send(Action::Deliver(code));
+                    } else {
+                        self.send(Action::Join(code));
+                    }
+                },
+            ))
+            .into_element()
+    }
+
+    fn show_code(self, code: &str, label: &str) -> AnyElement {
+        let code = code.replacen("miopunch://invite/", "miocube-onboarding://invite/", 1);
+        let mut section = view().gap_2().child(text(label.to_owned()));
+        if let Some(image_src) = code_image(&code) {
+            section = section.child(image(image_src).w(px(268.0)).h(px(268.0)));
+        }
+        section
+            .child(control("复制完整链接", move || {
+                element::set_clipboard(code.clone());
+                self.message.set("已复制。请只发给准备加入的设备。".into());
+            }))
+            .into_element()
+    }
+
+    fn ready(self, state: Snapshot) -> AnyElement {
+        let tabs = view()
+            .flex_row()
+            .gap_2()
+            .child(control("设备", move || self.tab.set(Tab::Devices)));
+        let tabs = if state.administrator {
+            tabs.child(control("添加设备", move || self.tab.set(Tab::Add)))
+        } else {
+            tabs
+        };
+        #[cfg(windows)]
+        let tabs = tabs.child(control("键鼠共享", move || self.tab.set(Tab::DesktopInput)));
+        let mut pane = view().gap_3().child(tabs);
+        #[cfg(windows)]
+        if self.tab.get() == Tab::DesktopInput {
+            return pane.child(self.desktop_input.render(self, &state)).into_element();
+        }
+        if self.tab.get() == Tab::Add && state.administrator {
+            pane = pane.child(control("显示邀请二维码", move || {
+                self.send(Action::Invite)
+            }));
+            if !state.code.is_empty() {
+                pane = pane.child(self.show_code(&state.code, "让新设备扫此码，或复制完整邀请。"));
+            }
+            return pane
+                .child(text("也可以扫描新设备出示的配对码。"))
+                .child(self.edit_code(true))
+                .into_element();
+        }
+        for (id, request) in state.requests {
+            let reject_id = id.clone();
+            let reject_request = request.clone();
+            pane = pane.child(
+                view()
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(8.0))
+                    .bg(move || theme().muted)
+                    .child(text(format!("设备 {} 请求加入", short_id(&id))))
+                    .child(
+                        view()
+                            .flex_row()
+                            .gap_2()
+                            .child(control("允许加入", move || {
+                                self.send(Action::Decide(id.clone(), request.clone(), true))
+                            }))
+                            .child(control("拒绝", move || {
+                                self.send(Action::Decide(
+                                    reject_id.clone(),
+                                    reject_request.clone(),
+                                    false,
+                                ))
+                            })),
+                    ),
+            );
+        }
+        for device in state.devices {
+            let role = if device.administrator {
+                "管理员"
+            } else {
+                "成员"
+            };
+            let name = if device.own {
+                "本机"
+            } else {
+                "已加入设备"
+            };
+            let mut row = view()
+                .p_3()
+                .gap_2()
+                .rounded(px(8.0))
+                .bg(move || theme().muted)
+                .child(text(format!("{name} {} · {role}", short_id(&device.id))));
+            if !device.own && state.administrator {
+                if state.holds_genesis {
+                    let action = if device.administrator {
+                        DeviceAction::DemoteAdministrator
+                    } else {
+                        DeviceAction::AppointAdministrator
+                    };
+                    let target = device.id.clone();
+                    row = row.child(control(action_label(action), move || {
+                        self.confirmation.set(Some((target.clone(), action)))
+                    }));
+                }
+                if !device.administrator || state.holds_genesis {
+                    row = row.child(control("移除设备", move || {
+                        self.confirmation
+                            .set(Some((device.id.clone(), DeviceAction::RemoveMember)))
+                    }));
+                }
+            }
+            pane = pane.child(row);
+        }
+        if let Some((device, action)) = self.confirmation.get() {
+            pane = pane.child(
+                view()
+                    .gap_2()
+                    .child(text(format!(
+                        "确认{} {}？",
+                        action_label(action),
+                        short_id(&device)
+                    )))
+                    .child(
+                        view()
+                            .flex_row()
+                            .gap_2()
+                            .child(control("确认", move || {
+                                self.confirmation.set(None);
+                                self.send(Action::Manage(device.clone(), action));
+                            }))
+                            .child(control("取消", move || self.confirmation.set(None))),
+                    ),
+            );
+        }
+        pane.into_element()
+    }
+
+    fn screen(self) -> AnyElement {
+        let state = self.state.get();
+        match state.stage {
+            Stage::Starting => text("正在打开节点…").into_element(),
+            Stage::New => view()
+                .gap_3()
+                .child(control("创建我的网络", move || {
+                    self.send(Action::Create)
+                }))
+                .child(text("加入已有网络").text_size(px(23.0)))
+                .child(self.edit_code(false))
+                .child(control("显示配对二维码", move || {
+                    self.send(Action::Pair)
+                }))
+                .into_element(),
+            Stage::Recovery => self.recovery(),
+            Stage::Pairing => view()
+                .gap_3()
+                .child(self.show_code(&state.code, "请管理员设备扫这个二维码。"))
+                .child(control("取消配对", move || {
+                    self.send(Action::CancelPair)
+                }))
+                .into_element(),
+            Stage::Joining => text("正在联系邀请设备，等待管理员批准。").into_element(),
+            Stage::Saving => text("已批准，正在保存入网资料。").into_element(),
+            Stage::Rejected => view()
+                .gap_3()
+                .child(text("这次加入申请已被拒绝。"))
+                .child(control("重新申请", move || self.send(Action::Retry)))
+                .into_element(),
+            Stage::Ready => self.ready(state),
+            Stage::Removed => text("本机已被移出网络。").into_element(),
+        }
+    }
+}
+
+fn normalize_link(link: &str) -> String {
+    link.replacen("miocube-onboarding://invite/", "miopunch://invite/", 1)
+}
+
+fn valid_link(link: &str) -> bool {
+    link.starts_with("miopunch://invite/") || link.starts_with("miopunch://pair/")
+}
+
+fn action_label(action: DeviceAction) -> &'static str {
+    match action {
+        DeviceAction::AppointAdministrator => "设为管理员",
+        DeviceAction::DemoteAdministrator => "撤销管理员",
+        DeviceAction::RemoveMember => "移除设备",
+        DeviceAction::Leave => "退出网络",
+    }
+}
+
+fn short_id(value: &str) -> &str {
+    value.get(..12).unwrap_or(value)
+}
+
+#[component]
+pub fn App() -> impl IntoElement {
+    let Some(base) = element::data_dir().or_else(platform_data) else {
+        return view().child(text("应用数据目录不可用。"));
+    };
+    let ui = Ui {
+        worker: worker(base),
+        state: signal(Snapshot::default()),
+        draft: signal(String::new()),
+        message: signal(String::new()),
+        tab: signal(Tab::Devices),
+        confirmation: signal(None),
+        #[cfg(windows)]
+        desktop_input: desktop_input::Panel::new(),
+        #[cfg(target_os = "android")]
+        recovery_exported: signal(false),
+    };
+    #[cfg(windows)]
+    keep_window_background(ui);
+    element::set_interval(Duration::from_millis(300), move || {
+        let next = ui
+            .worker
+            .state
+            .lock()
+            .expect("onboarding view state")
+            .clone();
+        if next != ui.state.get() {
+            ui.state.set(next);
+        }
+        #[cfg(target_os = "android")]
+        {
+            if let Some(scanned) = android::take() {
+                ui.load_link(scanned);
+            }
+            if let Some(saved) = android::SAVE_RESULT
+                .lock()
+                .expect("recovery export result")
+                .take()
+            {
+                if saved {
+                    ui.recovery_exported.set(true);
+                    ui.message.set("恢复卡已写入你选的位置。".into());
+                } else {
+                    ui.message.set("恢复卡尚未保存。".into());
+                }
+            }
+        }
+    });
+    spawn(async move {
+        loop {
+            let url = next_url_scheme_open().await;
+            if url.starts_with("miocube-onboarding://invite/") {
+                ui.load_link(url);
+            }
+        }
+    });
+    view()
+        .flex_1()
+        .p_safe_area()
+        .bg(move || theme().background)
+        .text_color(move || theme().foreground)
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .p_5()
+                    .gap_4()
+                    .child(text("MioCube").text_size(px(32.0)))
+                    .child(dynamic(move || ui.screen()))
+                    .child(
+                        text(move || {
+                            let message = ui.message.get();
+                            if message.is_empty() {
+                                ui.state.get().message
+                            } else {
+                                message
+                            }
+                        })
+                        .text_color(move || theme().muted_foreground),
+                    ),
+            ),
+        )
+}
+
+#[cfg(windows)]
+fn keep_window_background(ui: Ui) {
+    use element::desktop::{MenuItem, main_window, quit, set_tray, tray};
+    use nsh_core::desktop::WindowAttributes;
+
+    let window = main_window();
+    let mut attributes = WindowAttributes::default();
+    attributes.close_on_press = Some(false);
+    window.set(attributes);
+    window.on_close_press(|_| main_window().hide());
+    set_tray(
+        tray()
+            .tooltip("MioCube")
+            .on_click(|_| main_window().focus())
+            .menu([
+                MenuItem::new("打开 MioCube").on_select(|| main_window().focus()),
+                MenuItem::new("退出 MioCube").on_select(move || {
+                    let (done, closed) = tokio::sync::oneshot::channel();
+                    ui.send(crate::node::Action::Quit(done));
+                    spawn(async move {
+                        match closed.await {
+                            Ok(Ok(())) => quit(),
+                            Ok(Err(error)) => ui.message.set(error),
+                            Err(_) => ui.message.set("节点未能正常退出。".into()),
+                        }
+                    });
+                }),
+            ]),
+    );
+}
+
+fn platform_data() -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    return Some(PathBuf::from("/data/user/0/org.miocube.onboarding/files"));
+    #[cfg(not(target_os = "android"))]
+    std::env::var_os("LOCALAPPDATA").map(|path| PathBuf::from(path).join(APP_ID))
+}
+
+pub fn root() -> element::Root {
+    element::Root::of::<App>().app_id(APP_ID)
+}
+
+#[cfg(target_os = "android")]
+mod android {
+    use nsh::jni::{
+        JNIEnv,
+        objects::{JByteArray, JClass},
+        sys::{jboolean, jint, jstring},
+    };
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    pub static REQUESTED: AtomicBool = AtomicBool::new(false);
+    static VALUE: Mutex<Option<String>> = Mutex::new(None);
+    pub static SAVE_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+    pub static SAVE_RESULT: Mutex<Option<bool>> = Mutex::new(None);
+
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_org_miocube_onboarding_SaveActivity_requestedFile(
+        env: JNIEnv,
+        _: JClass,
+    ) -> jstring {
+        let Some(path) = SAVE_PATH.lock().expect("recovery export path").take() else {
+            return std::ptr::null_mut();
+        };
+        env.new_string(path.to_string_lossy())
+            .map(|value| value.into_raw())
+            .unwrap_or_default()
+    }
+
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_org_miocube_onboarding_SaveActivity_completed(
+        _: JNIEnv,
+        _: JClass,
+        saved: jboolean,
+    ) {
+        *SAVE_RESULT.lock().expect("recovery export result") = Some(saved != 0);
+    }
+
+    pub fn take() -> Option<String> {
+        VALUE.lock().expect("scanner result").take()
+    }
+
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_org_miocube_onboarding_ScanActivity_requested(
+        _: JNIEnv,
+        _: JClass,
+    ) -> jboolean {
+        REQUESTED.swap(false, Ordering::AcqRel) as jboolean
+    }
+
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_org_miocube_onboarding_ScanActivity_decode(
+        env: JNIEnv,
+        _: JClass,
+        image: JByteArray,
+        width: jint,
+        height: jint,
+    ) -> jstring {
+        let result = env.convert_byte_array(&image).ok().and_then(|bytes| {
+            let (width, height) = (width as usize, height as usize);
+            super::decode_qr(width, height, bytes.get(..width.checked_mul(height)?)?)
+        });
+        let Some(code) = result else {
+            return std::ptr::null_mut();
+        };
+        if !super::valid_link(&super::normalize_link(&code)) {
+            return std::ptr::null_mut();
+        }
+        *VALUE.lock().expect("scanner result") = Some(code.clone());
+        env.new_string(code)
+            .map(|s| s.into_raw())
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(target_os = "android")]
+nsh::ui_sets!(vec![nsh_base::registry()]);
+#[cfg(target_os = "android")]
+nsh::main!(root());

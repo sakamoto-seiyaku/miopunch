@@ -887,7 +887,7 @@ impl BrowserNetwork {
                     capability.read && capability.write,
                     clipboard.enabled,
                 ));
-            for service in [Service::TcpForward, Service::UdpForward, Service::Web, Service::Terminal] {
+            for service in [Service::TcpForward, Service::UdpForward, Service::Web, Service::Terminal, Service::DesktopInput] {
                 status["services"].as_array_mut().ok_or_else(rejected)?.push(access.local_service_status(service, false, false));
             }
         }

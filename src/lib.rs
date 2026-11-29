@@ -24,6 +24,7 @@ pub mod credential_custody;
 pub mod custody_protocol;
 pub mod daily_management;
 pub mod data_stream;
+pub mod desktop_input;
 mod business_channel;
 pub mod device_operation;
 pub mod device_protocol;
@@ -61,6 +62,9 @@ pub mod nat_punch;
 pub mod nat_scheduler;
 pub mod nat_selector;
 pub mod native_client;
+mod native_desktop_input;
+#[cfg(windows)]
+mod windows_desktop_input;
 mod native_admission_rotation;
 mod native_member_services;
 pub mod client_commands;

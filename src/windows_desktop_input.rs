@@ -1,0 +1,948 @@
+//! Capture belongs to the installed interactive host. The Win32 callbacks only
+//! update routing and enqueue events. The node owns authorization and the wire.
+use std::{
+    cell::OnceCell,
+    collections::BTreeSet,
+    io,
+    mem::{size_of, zeroed},
+    ptr::{null, null_mut},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::sync_channel,
+    },
+    thread::{self, JoinHandle},
+};
+
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use windows_sys::Win32::{
+    Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR},
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        StationsAndDesktops::{
+            CloseDesktop, DESKTOP_READOBJECTS, GetProcessWindowStation, GetThreadDesktop,
+            GetUserObjectInformationW, OpenInputDesktop, UOI_FLAGS, UOI_NAME, USEROBJECTFLAGS,
+        },
+        Threading::{GetCurrentProcessId, GetCurrentThreadId},
+    },
+    UI::{
+        HiDpi::{
+            DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            SetThreadDpiAwarenessContext,
+        },
+        Input::{
+            GetRawInputData,
+            KeyboardAndMouse::{
+                GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+                KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE,
+                MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+                MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+                MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+                MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+                VK_LBUTTON, VK_MBUTTON, VK_PAUSE, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+            },
+            MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
+            RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
+        },
+        WindowsAndMessaging::{
+            CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+            GetCursorPos, GetMessageW, HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer,
+            LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW, RegisterClassW,
+            SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL,
+            WH_MOUSE_LL, WM_APP, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+            WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
+            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
+            WM_XBUTTONUP, WNDCLASSW, WSF_VISIBLE, XBUTTON1,
+        },
+    },
+};
+
+use crate::{
+    desktop_input::{Button, Input, PhysicalKey, Point, Rect},
+    native_desktop_input::{Capture, DesktopHost},
+};
+
+thread_local! {
+    static CALLBACK: OnceCell<Arc<HookState>> = const { OnceCell::new() };
+}
+
+struct HookState {
+    events: mpsc::Sender<Capture>,
+    router: Mutex<Router>,
+    alive: AtomicBool,
+    marker: usize,
+    pending_release: Mutex<Vec<Input>>,
+}
+
+#[derive(Default)]
+struct Router {
+    enabled: bool,
+    route: Option<Route>,
+    receiving: Option<Route>,
+    remote_holds: BTreeSet<Press>,
+    local_holds: BTreeSet<Press>,
+}
+
+impl Router {
+    fn active(&mut self) -> Option<&Route> {
+        if self
+            .route
+            .as_ref()
+            .is_some_and(|route| route.cancel.is_cancelled())
+        {
+            self.route = None;
+        }
+        self.route.as_ref()
+    }
+
+    fn stop_incoming(&self) {
+        if let Some(route) = &self.receiving {
+            route.cancel.cancel();
+        }
+    }
+}
+
+struct Route {
+    generation: u64,
+    cancel: CancellationToken,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Press {
+    Key(PhysicalKey),
+    Button(Button),
+}
+
+pub(crate) struct WindowsInput {
+    hook: Arc<HookState>,
+    thread_id: u32,
+    window: usize,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl WindowsInput {
+    pub(crate) fn start(events: mpsc::Sender<Capture>) -> io::Result<Self> {
+        let hook = Arc::new(HookState {
+            events,
+            router: Mutex::new(Router::default()),
+            alive: AtomicBool::new(false),
+            marker: 0x4d69_6f43 ^ unsafe { GetCurrentProcessId() } as usize,
+            pending_release: Mutex::new(Vec::new()),
+        });
+        let (ready, started) = sync_channel(1);
+        let state = hook.clone();
+        let thread = thread::Builder::new()
+            .name("miocube-desktop-input".into())
+            .spawn(move || {
+                let result = HookRegistration::start(state.clone());
+                let registration = match result {
+                    Ok(registration) => registration,
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                };
+                state.alive.store(true, Ordering::Release);
+                if ready
+                    .send(Ok((
+                        unsafe { GetCurrentThreadId() },
+                        registration.window as usize,
+                    )))
+                    .is_ok()
+                {
+                    let mut message = MSG::default();
+                    while unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } > 0 {
+                        unsafe {
+                            DispatchMessageW(&message);
+                        }
+                    }
+                }
+                state.alive.store(false, Ordering::Release);
+                let mut router = state.router.lock().unwrap();
+                router.stop_incoming();
+                if let Some(route) = router.route.take() {
+                    route.cancel.cancel();
+                }
+                drop(router);
+                drop(registration);
+            })?;
+        match started.recv() {
+            Ok(Ok((thread_id, window))) => Ok(Self {
+                hook,
+                thread_id,
+                window,
+                thread: Some(thread),
+            }),
+            error => {
+                let _ = thread.join();
+                Err(match error {
+                    Ok(Err(error)) => error,
+                    _ => io::Error::other("desktop input thread stopped during setup"),
+                })
+            }
+        }
+    }
+}
+
+impl DesktopHost for WindowsInput {
+    fn interactive(&self) -> bool {
+        self.hook.alive.load(Ordering::Acquire) && interactive()
+    }
+
+    fn monitors(&self) -> io::Result<Vec<Rect>> {
+        monitor_rects()
+    }
+
+    fn cursor(&self) -> io::Result<Point> {
+        let _dpi = PhysicalPixels::enter()?;
+        cursor()
+    }
+
+    fn capture(&self, enabled: bool) {
+        self.hook.router.lock().unwrap().enabled = enabled;
+    }
+
+    fn route(&self, generation: u64, cancel: CancellationToken) -> bool {
+        if mouse_buttons_down() {
+            return false;
+        }
+        let mut router = self.hook.router.lock().unwrap();
+        if !router.enabled || !router.local_holds.is_empty() || !router.remote_holds.is_empty() {
+            return false;
+        }
+        router.route = Some(Route { generation, cancel });
+        true
+    }
+
+    fn receive_route(&self, generation: u64, cancel: CancellationToken) -> bool {
+        if !self.hook.pending_release.lock().unwrap().is_empty() {
+            return false;
+        }
+        let mut router = self.hook.router.lock().unwrap();
+        if !router.enabled || !router.local_holds.is_empty() || !router.remote_holds.is_empty() {
+            return false;
+        }
+        router.receiving = Some(Route { generation, cancel });
+        true
+    }
+
+    fn resume_local(&self, generation: u64) {
+        let mut router = self.hook.router.lock().unwrap();
+        if router
+            .route
+            .as_ref()
+            .is_some_and(|route| route.generation == generation)
+        {
+            router.route = None;
+        }
+        if router
+            .receiving
+            .as_ref()
+            .is_some_and(|route| route.generation == generation)
+        {
+            router.receiving = None;
+        }
+    }
+
+    fn place(&self, point: Point) -> io::Result<()> {
+        if !self.interactive() {
+            return Err(io::Error::other("input desktop is unavailable"));
+        }
+        let bounds = Rect::bounds(&monitor_rects()?)
+            .ok_or_else(|| io::Error::other("no desktop monitor"))?;
+        let scale = |value: i32, start: i32, end: i32| {
+            let distance = i64::from(value.clamp(start, end - 1) - start);
+            ((distance * 65_536 + 32_768) / i64::from(end - start)) as i32
+        };
+        send_mouse(
+            self.hook.marker,
+            MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE,
+            0,
+            scale(point.x, bounds.left, bounds.right),
+            scale(point.y, bounds.top, bounds.bottom),
+        )
+    }
+
+    fn inject(&self, event: Input) -> io::Result<()> {
+        if !self.interactive() {
+            return Err(io::Error::other("input desktop is unavailable"));
+        }
+        inject_event(self.hook.marker, event)
+    }
+
+    fn release(&self, event: Input) {
+        if self.inject(event).is_err() {
+            self.hook.pending_release.lock().unwrap().push(event);
+            unsafe {
+                PostMessageW(self.window as HWND, WM_RETRY_RELEASE, 0, 0);
+            }
+        }
+    }
+}
+
+fn inject_event(marker: usize, event: Input) -> io::Result<()> {
+    match event {
+        Input::Key { key, down } => send_key(marker, key, down),
+        Input::Button { button, down } => {
+            let (press, release, data) = match button {
+                Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+                Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+                Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+                Button::Back => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 1),
+                Button::Forward => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 2),
+            };
+            send_mouse(marker, if down { press } else { release }, data, 0, 0)
+        }
+        Input::Wheel { horizontal, delta } => {
+            let flags = if horizontal {
+                MOUSEEVENTF_HWHEEL
+            } else {
+                MOUSEEVENTF_WHEEL
+            };
+            send_mouse(marker, flags, i32::from(delta) as u32, 0, 0)
+        }
+        Input::Motion(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "motion requires a desktop point",
+        )),
+    }
+}
+
+impl Drop for WindowsInput {
+    fn drop(&mut self) {
+        unsafe {
+            PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct HookRegistration {
+    mouse: HHOOK,
+    keyboard: HHOOK,
+    window: HWND,
+    class: Vec<u16>,
+    _dpi: PhysicalPixels,
+}
+
+impl HookRegistration {
+    fn start(state: Arc<HookState>) -> io::Result<Self> {
+        CALLBACK.with(|slot| slot.set(state).ok());
+        let mut hooks = Self {
+            mouse: null_mut(),
+            keyboard: null_mut(),
+            window: null_mut(),
+            class: "MioCubeDesktopInput".encode_utf16().chain([0]).collect(),
+            _dpi: PhysicalPixels::enter()?,
+        };
+        if !interactive() {
+            return Err(io::Error::other(
+                "the Windows console desktop is not active",
+            ));
+        }
+        let instance = unsafe { GetModuleHandleW(null()) };
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(raw_window),
+            hInstance: instance,
+            lpszClassName: hooks.class.as_ptr(),
+            ..WNDCLASSW::default()
+        };
+        if unsafe { RegisterClassW(&class) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        hooks.window = unsafe {
+            CreateWindowExW(
+                0,
+                hooks.class.as_ptr(),
+                null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                instance,
+                null(),
+            )
+        };
+        if hooks.window.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        raw_mouse(hooks.window, RIDEV_INPUTSINK)?;
+        hooks.keyboard =
+            unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), instance, 0) };
+        if hooks.keyboard.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        hooks.mouse = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), instance, 0) };
+        if hooks.mouse.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(hooks)
+    }
+}
+
+impl Drop for HookRegistration {
+    fn drop(&mut self) {
+        if !self.keyboard.is_null() {
+            unsafe {
+                UnhookWindowsHookEx(self.keyboard);
+            }
+        }
+        if !self.mouse.is_null() {
+            unsafe {
+                UnhookWindowsHookEx(self.mouse);
+            }
+        }
+        if !self.window.is_null() {
+            let _ = raw_mouse(null_mut(), RIDEV_REMOVE);
+            unsafe {
+                DestroyWindow(self.window);
+            }
+        }
+        unsafe {
+            UnregisterClassW(self.class.as_ptr(), GetModuleHandleW(null()));
+        }
+    }
+}
+
+fn raw_mouse(window: HWND, flags: u32) -> io::Result<()> {
+    let device = RAWINPUTDEVICE {
+        usUsagePage: 1,
+        usUsage: 2,
+        dwFlags: flags,
+        hwndTarget: window,
+    };
+    checked(unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) } != 0)
+}
+
+fn keyboard_input(state: &HookState, event: &KBDLLHOOKSTRUCT, message: u32) -> bool {
+    if event.dwExtraInfo == state.marker {
+        return false;
+    }
+    let down = match message {
+        WM_KEYDOWN | WM_SYSKEYDOWN => true,
+        WM_KEYUP | WM_SYSKEYUP => false,
+        _ => return false,
+    };
+    let scan = if event.vkCode == u32::from(VK_PAUSE) {
+        PAUSE
+    } else {
+        event.scanCode as u16
+            | if event.flags & LLKHF_EXTENDED != 0 {
+                EXTENDED
+            } else {
+                0
+            }
+    };
+    let Some(key) = physical_key(scan) else {
+        let mut router = state.router.lock().unwrap();
+        router.stop_incoming();
+        return router.active().is_some();
+    };
+    state.press(Press::Key(key), down, Input::Key { key, down })
+}
+
+fn mouse_input(state: &HookState, event: &MSLLHOOKSTRUCT, message: u32) -> bool {
+    if event.dwExtraInfo == state.marker {
+        return false;
+    }
+    let data = (event.mouseData >> 16) as u16;
+    let button = match message {
+        WM_LBUTTONDOWN | WM_LBUTTONUP => Button::Left,
+        WM_RBUTTONDOWN | WM_RBUTTONUP => Button::Right,
+        WM_MBUTTONDOWN | WM_MBUTTONUP => Button::Middle,
+        WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            if data == XBUTTON1 {
+                Button::Back
+            } else {
+                Button::Forward
+            }
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            return state.forward(Input::Wheel {
+                horizontal: message == WM_MOUSEHWHEEL,
+                delta: data as i16,
+            });
+        }
+        WM_MOUSEMOVE => {
+            let mut router = state.router.lock().unwrap();
+            router.stop_incoming();
+            return router.active().is_some();
+        }
+        _ => return false,
+    };
+    let down = matches!(
+        message,
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+    );
+    state.press(Press::Button(button), down, Input::Button { button, down })
+}
+
+impl HookState {
+    fn send(&self, route: &Route, input: Input) -> bool {
+        if self
+            .events
+            .try_send(Capture::Event {
+                generation: route.generation,
+                input,
+            })
+            .is_ok()
+        {
+            return true;
+        }
+        route.cancel.cancel();
+        false
+    }
+
+    fn forward(&self, input: Input) -> bool {
+        let mut router = self.router.lock().unwrap();
+        router.stop_incoming();
+        router.active().is_some_and(|route| self.send(route, input))
+    }
+
+    fn press(&self, press: Press, down: bool, input: Input) -> bool {
+        let mut router = self.router.lock().unwrap();
+        router.stop_incoming();
+        if router.active().is_some_and(|route| self.send(route, input)) {
+            if down {
+                router.remote_holds.insert(press);
+            } else {
+                router.remote_holds.remove(&press);
+            }
+            return true;
+        }
+        if router.remote_holds.contains(&press) {
+            if !down {
+                router.remote_holds.remove(&press);
+            }
+            return true;
+        }
+        if down {
+            router.local_holds.insert(press);
+        } else {
+            router.local_holds.remove(&press);
+        }
+        false
+    }
+
+    fn motion(&self, delta: Point) {
+        if delta == Point::default() {
+            return;
+        }
+        let mut router = self.router.lock().unwrap();
+        if let Some(route) = router.active() {
+            self.send(route, Input::Motion(delta));
+        } else if router.enabled
+            && router.local_holds.is_empty()
+            && router.remote_holds.is_empty()
+            && let Ok(cursor) = cursor()
+        {
+            let _ = self.events.try_send(Capture::Motion { cursor, delta });
+        }
+    }
+}
+
+unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32
+        && CALLBACK.with(|slot| {
+            slot.get().is_some_and(|state| {
+                keyboard_input(
+                    state,
+                    unsafe { &*(data as *const KBDLLHOOKSTRUCT) },
+                    message as u32,
+                )
+            })
+        })
+    {
+        return 1;
+    }
+    unsafe { CallNextHookEx(null_mut(), code, message, data) }
+}
+
+unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32
+        && CALLBACK.with(|slot| {
+            slot.get().is_some_and(|state| {
+                mouse_input(
+                    state,
+                    unsafe { &*(data as *const MSLLHOOKSTRUCT) },
+                    message as u32,
+                )
+            })
+        })
+    {
+        return 1;
+    }
+    unsafe { CallNextHookEx(null_mut(), code, message, data) }
+}
+
+const WM_RETRY_RELEASE: u32 = WM_APP + 1;
+const RELEASE_TIMER: usize = 1;
+
+unsafe extern "system" fn raw_window(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_INPUT {
+        let mut raw = RAWINPUT::default();
+        let mut size = size_of::<RAWINPUT>() as u32;
+        let read = unsafe {
+            GetRawInputData(
+                lparam as _,
+                RID_INPUT,
+                (&mut raw as *mut RAWINPUT).cast(),
+                &mut size,
+                size_of::<RAWINPUTHEADER>() as u32,
+            )
+        };
+        if read != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE && !raw.header.hDevice.is_null() {
+            // Relative hardware motion is delivered only here. The low-level hook
+            // suppresses the ordinary Windows motion while a peer has focus.
+            let mouse = unsafe { raw.data.mouse };
+            if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
+                CALLBACK.with(|slot| {
+                    if let Some(state) = slot.get()
+                        && mouse.ulExtraInformation != state.marker as u32
+                    {
+                        state.motion(Point::new(mouse.lLastX, mouse.lLastY));
+                    }
+                });
+            }
+        }
+    }
+    if message == WM_RETRY_RELEASE {
+        unsafe {
+            SetTimer(window, RELEASE_TIMER, 100, None);
+        }
+    } else if message == WM_TIMER && wparam == RELEASE_TIMER {
+        CALLBACK.with(|slot| {
+            if let Some(state) = slot.get()
+                && interactive()
+            {
+                let mut pending = state.pending_release.lock().unwrap();
+                pending.retain(|event| inject_event(state.marker, *event).is_err());
+                if pending.is_empty() {
+                    unsafe {
+                        KillTimer(window, RELEASE_TIMER);
+                    }
+                }
+            }
+        });
+    }
+    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+fn send_mouse(marker: usize, flags: u32, data: u32, dx: i32, dy: i32) -> io::Result<()> {
+    send_input(INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: marker,
+            },
+        },
+    })
+}
+
+fn send_key(marker: usize, key: PhysicalKey, down: bool) -> io::Result<()> {
+    let scan = KEYS
+        .iter()
+        .find_map(|&(scan, page, usage)| (page == key.page && usage == key.usage).then_some(scan))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unsupported physical key"))?;
+    let release = if down { 0 } else { KEYEVENTF_KEYUP };
+    let (vk, scan, flags) = if scan == PAUSE {
+        (VK_PAUSE, 0, release)
+    } else {
+        let extended = if scan & EXTENDED != 0 {
+            KEYEVENTF_EXTENDEDKEY
+        } else {
+            0
+        };
+        (0, scan & 0xff, KEYEVENTF_SCANCODE | extended | release)
+    };
+    send_input(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: marker,
+            },
+        },
+    })
+}
+
+fn send_input(input: INPUT) -> io::Result<()> {
+    if unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) } != 1 {
+        return Err(io::Error::other("Windows did not insert the input event"));
+    }
+    Ok(())
+}
+
+fn cursor() -> io::Result<Point> {
+    let mut point = POINT::default();
+    checked(unsafe { GetCursorPos(&mut point) } != 0)?;
+    Ok(Point::new(point.x, point.y))
+}
+
+fn mouse_buttons_down() -> bool {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+        .iter()
+        .any(|&key| unsafe { GetAsyncKeyState(i32::from(key)) } < 0)
+}
+
+fn monitor_rects() -> io::Result<Vec<Rect>> {
+    let _dpi = PhysicalPixels::enter()?;
+    let mut monitors = Vec::<Rect>::new();
+    checked(
+        unsafe {
+            EnumDisplayMonitors(
+                null_mut(),
+                null(),
+                Some(collect_monitor),
+                (&mut monitors as *mut Vec<Rect>) as _,
+            )
+        } != 0,
+    )?;
+    monitors.sort_unstable_by_key(|r| (r.left, r.top, r.right, r.bottom));
+    monitors.dedup();
+    Ok(monitors)
+}
+
+unsafe extern "system" fn collect_monitor(
+    _monitor: HMONITOR,
+    _dc: HDC,
+    rect: *mut RECT,
+    data: LPARAM,
+) -> i32 {
+    let target = unsafe { &mut *(data as *mut Vec<Rect>) };
+    let rect = unsafe { &*rect };
+    target.push(Rect::new(rect.left, rect.top, rect.right, rect.bottom));
+    1
+}
+
+fn interactive() -> bool {
+    let mut needed = 0;
+    let mut station: USEROBJECTFLAGS = unsafe { zeroed() };
+    let visible = unsafe {
+        GetUserObjectInformationW(
+            GetProcessWindowStation(),
+            UOI_FLAGS,
+            (&mut station as *mut USEROBJECTFLAGS).cast(),
+            size_of::<USEROBJECTFLAGS>() as u32,
+            &mut needed,
+        ) != 0
+            && station.dwFlags & WSF_VISIBLE as u32 != 0
+    };
+    if !visible {
+        return false;
+    }
+    let desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
+    if desktop.is_null() {
+        return false;
+    }
+    let current = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+    let active = default_desktop(desktop) && default_desktop(current);
+    unsafe {
+        CloseDesktop(desktop);
+    }
+    active
+}
+
+fn default_desktop(handle: HANDLE) -> bool {
+    let mut name = [0_u16; 64];
+    let mut needed = 0;
+    (unsafe {
+        GetUserObjectInformationW(
+            handle,
+            UOI_NAME,
+            name.as_mut_ptr().cast(),
+            size_of::<[u16; 64]>() as u32,
+            &mut needed,
+        )
+    } != 0)
+        && name[..8] == [68, 101, 102, 97, 117, 108, 116, 0]
+}
+
+struct PhysicalPixels(DPI_AWARENESS_CONTEXT);
+
+impl PhysicalPixels {
+    fn enter() -> io::Result<Self> {
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        checked(!previous.is_null())?;
+        Ok(Self(previous))
+    }
+}
+
+impl Drop for PhysicalPixels {
+    fn drop(&mut self) {
+        unsafe {
+            SetThreadDpiAwarenessContext(self.0);
+        }
+    }
+}
+
+fn checked(success: bool) -> io::Result<()> {
+    if success {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+const EXTENDED: u16 = 0x100;
+const PAUSE: u16 = 0x200;
+
+fn physical_key(scan: u16) -> Option<PhysicalKey> {
+    KEYS.iter()
+        .find_map(|&(mapped, page, usage)| (mapped == scan).then_some(PhysicalKey { page, usage }))
+}
+
+// PC Set 1 scan codes and the corresponding USB HID physical usages.
+const KEYS: &[(u16, u16, u16)] = &[
+    (0x01, 7, 0x29),
+    (0x02, 7, 0x1e),
+    (0x03, 7, 0x1f),
+    (0x04, 7, 0x20),
+    (0x05, 7, 0x21),
+    (0x06, 7, 0x22),
+    (0x07, 7, 0x23),
+    (0x08, 7, 0x24),
+    (0x09, 7, 0x25),
+    (0x0a, 7, 0x26),
+    (0x0b, 7, 0x27),
+    (0x0c, 7, 0x2d),
+    (0x0d, 7, 0x2e),
+    (0x0e, 7, 0x2a),
+    (0x0f, 7, 0x2b),
+    (0x10, 7, 0x14),
+    (0x11, 7, 0x1a),
+    (0x12, 7, 0x08),
+    (0x13, 7, 0x15),
+    (0x14, 7, 0x17),
+    (0x15, 7, 0x1c),
+    (0x16, 7, 0x18),
+    (0x17, 7, 0x0c),
+    (0x18, 7, 0x12),
+    (0x19, 7, 0x13),
+    (0x1a, 7, 0x2f),
+    (0x1b, 7, 0x30),
+    (0x1c, 7, 0x28),
+    (0x1d, 7, 0xe0),
+    (0x1e, 7, 0x04),
+    (0x1f, 7, 0x16),
+    (0x20, 7, 0x07),
+    (0x21, 7, 0x09),
+    (0x22, 7, 0x0a),
+    (0x23, 7, 0x0b),
+    (0x24, 7, 0x0d),
+    (0x25, 7, 0x0e),
+    (0x26, 7, 0x0f),
+    (0x27, 7, 0x33),
+    (0x28, 7, 0x34),
+    (0x29, 7, 0x35),
+    (0x2a, 7, 0xe1),
+    (0x2b, 7, 0x31),
+    (0x2c, 7, 0x1d),
+    (0x2d, 7, 0x1b),
+    (0x2e, 7, 0x06),
+    (0x2f, 7, 0x19),
+    (0x30, 7, 0x05),
+    (0x31, 7, 0x11),
+    (0x32, 7, 0x10),
+    (0x33, 7, 0x36),
+    (0x34, 7, 0x37),
+    (0x35, 7, 0x38),
+    (0x36, 7, 0xe5),
+    (0x37, 7, 0x55),
+    (0x38, 7, 0xe2),
+    (0x39, 7, 0x2c),
+    (0x3a, 7, 0x39),
+    (0x3b, 7, 0x3a),
+    (0x3c, 7, 0x3b),
+    (0x3d, 7, 0x3c),
+    (0x3e, 7, 0x3d),
+    (0x3f, 7, 0x3e),
+    (0x40, 7, 0x3f),
+    (0x41, 7, 0x40),
+    (0x42, 7, 0x41),
+    (0x43, 7, 0x42),
+    (0x44, 7, 0x43),
+    (0x45, 7, 0x53),
+    (0x46, 7, 0x47),
+    (0x47, 7, 0x5f),
+    (0x48, 7, 0x60),
+    (0x49, 7, 0x61),
+    (0x4a, 7, 0x56),
+    (0x4b, 7, 0x5c),
+    (0x4c, 7, 0x5d),
+    (0x4d, 7, 0x5e),
+    (0x4e, 7, 0x57),
+    (0x4f, 7, 0x59),
+    (0x50, 7, 0x5a),
+    (0x51, 7, 0x5b),
+    (0x52, 7, 0x62),
+    (0x53, 7, 0x63),
+    (0x56, 7, 0x64),
+    (0x57, 7, 0x44),
+    (0x58, 7, 0x45),
+    (0x64, 7, 0x68),
+    (0x65, 7, 0x69),
+    (0x66, 7, 0x6a),
+    (0x67, 7, 0x6b),
+    (0x68, 7, 0x6c),
+    (0x69, 7, 0x6d),
+    (0x6a, 7, 0x6e),
+    (0x6b, 7, 0x6f),
+    (0x6c, 7, 0x70),
+    (0x6d, 7, 0x71),
+    (0x6e, 7, 0x72),
+    (0x76, 7, 0x73),
+    (0x70, 7, 0x88),
+    (0x73, 7, 0x87),
+    (0x79, 7, 0x8a),
+    (0x7b, 7, 0x8b),
+    (0x7d, 7, 0x89),
+    (0x7e, 7, 0x85),
+    (0x11c, 7, 0x58),
+    (0x11d, 7, 0xe4),
+    (0x135, 7, 0x54),
+    (0x137, 7, 0x46),
+    (0x138, 7, 0xe6),
+    (0x147, 7, 0x4a),
+    (0x148, 7, 0x52),
+    (0x149, 7, 0x4b),
+    (0x14b, 7, 0x50),
+    (0x14d, 7, 0x4f),
+    (0x14f, 7, 0x4d),
+    (0x150, 7, 0x51),
+    (0x151, 7, 0x4e),
+    (0x152, 7, 0x49),
+    (0x153, 7, 0x4c),
+    (0x15b, 7, 0xe3),
+    (0x15c, 7, 0xe7),
+    (0x15d, 7, 0x65),
+    (PAUSE, 7, 0x48),
+    (0x110, 0x0c, 0xb6),
+    (0x119, 0x0c, 0xb5),
+    (0x120, 0x0c, 0xe2),
+    (0x122, 0x0c, 0xcd),
+    (0x124, 0x0c, 0xb7),
+    (0x12e, 0x0c, 0xea),
+    (0x130, 0x0c, 0xe9),
+];

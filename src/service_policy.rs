@@ -157,6 +157,7 @@ pub enum Service {
     UdpForward,
     Web,
     Terminal,
+    DesktopInput,
 }
 impl Service {
     /// One supported invitation boundary shared by encoders and platform APIs.
@@ -346,10 +347,10 @@ impl ServiceAccess {
                 declaration.provider == self.local && !self.declaration_is_current(declaration)
             })
     }
-    fn declaration_is_current(&self, declaration: &ServiceDeclaration) -> bool {
+    pub(crate) fn declaration_is_current(&self, declaration: &ServiceDeclaration) -> bool {
         self.ledger.management.get(&declaration.revision).is_some_and(|dependencies| {
-            self.auth.authorization_origin_at(self.local, dependencies, false)
-                .is_some_and(|grant| self.auth.membership_authorization_valid(grant, self.local))
+            self.auth.authorization_origin_at(declaration.provider, dependencies, false)
+                .is_some_and(|grant| self.auth.membership_authorization_valid(grant, declaration.provider))
         })
     }
     pub fn local_service_status(
@@ -752,7 +753,11 @@ impl ServiceLedger {
                 created,
                 expires,
             } => {
-                if !manager(*provider) || *expires <= *created || *expires > i64::MAX as u64 {
+                if !service.guest_supported()
+                    || !manager(*provider)
+                    || *expires <= *created
+                    || *expires > i64::MAX as u64
+                {
                     return Err(PolicyError::Rejected);
                 }
                 self.guests.insert(

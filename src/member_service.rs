@@ -42,6 +42,7 @@ pub(crate) enum MemberService {
     TcpForward = 4,
     UdpForward = 5,
     Web = 6,
+    DesktopInput = 7,
 }
 
 impl MemberService {
@@ -89,7 +90,7 @@ impl MemberService {
         Ok(stream)
     }
 
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Ping,
         Self::Files,
         Self::Terminal,
@@ -97,6 +98,7 @@ impl MemberService {
         Self::TcpForward,
         Self::UdpForward,
         Self::Web,
+        Self::DesktopInput,
     ];
 
     pub(crate) fn legacy_alpn(self) -> &'static [u8] {
@@ -108,6 +110,7 @@ impl MemberService {
             Self::TcpForward => crate::forwarding::TCP_ALPN,
             Self::UdpForward => crate::forwarding::UDP_ALPN,
             Self::Web => crate::web::WEB_ALPN,
+            Self::DesktopInput => b"miopunch/desktop-input/1",
         }
     }
 }

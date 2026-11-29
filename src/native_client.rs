@@ -122,6 +122,8 @@ pub(crate) struct NativeClientRuntime {
     pub(crate) forwarding: Arc<crate::native_forwarding::NativeForwarding>,
     pub(crate) web: Arc<crate::native_web::NativeWeb>,
     pub(crate) terminal: Arc<crate::native_terminal::NativeTerminal>,
+    pub(crate) desktop_input: Arc<crate::native_desktop_input::NativeDesktopInput>,
+    _desktop_input_owner: crate::native_desktop_input::DesktopInputOwner,
     _terminal_owner: crate::native_terminal::TerminalOwner,
     _web_owner: crate::native_web::WebOwner,
     _forwarding_owner: crate::native_forwarding::ForwardingOwner,
@@ -227,6 +229,7 @@ impl NativeClient {
     }
 
     pub async fn close(self) -> Result<(), ClientError> {
+        self.runtime().desktop_input.close().await;
         self.migration.stop().await?;
         let migration = Arc::try_unwrap(self.migration).map_err(|_| "client migration still owned")?;
         Arc::try_unwrap(migration.into_runtime())
@@ -314,6 +317,8 @@ impl NativeClientRuntime {
         ));
         crate::native_custody::validate(&node)?;
         let mut services = crate::native_services::NativeServices::load(&node).await?;
+        let desktop_input = crate::native_desktop_input::NativeDesktopInput::open(node.directory.join("desktop-input.json"))?;
+        services.declare_desktop_input(&node, &files, desktop_input.capability()).await?;
         services.declare_files(&node, &files, false).await?;
         services
             .declare_clipboard(
@@ -350,7 +355,7 @@ impl NativeClientRuntime {
             forwarding.channel_budget.clone(),
             service_handles.clone(),
         );
-        services.attach_runtimes(&files, &clipboard, &forwarding, &web, &terminal, access);
+        services.attach_runtimes(&files, &clipboard, &forwarding, &web, &terminal, &desktop_input, access);
         let services = Arc::new(Mutex::new(services));
         before_bind.await?;
         let resources = Arc::new(node.bind_application_endpoint(bind).await?);
@@ -409,6 +414,7 @@ impl NativeClientRuntime {
             let members = native_member_services::MemberServices {
                 terminal: terminal.clone(), files: files.clone(), forwarding: forwarding.clone(),
                 web: web.clone(), clipboard: clipboard.clone(), node: node.clone(), policies: services.clone(),
+                desktop_input: desktop_input.clone(),
                 member_contacts: member_contacts.clone(),
             };
             tokio::spawn(async move {
@@ -702,6 +708,8 @@ impl NativeClientRuntime {
             web,
             _terminal_owner: crate::native_terminal::TerminalOwner(terminal.clone()),
             terminal,
+            _desktop_input_owner: crate::native_desktop_input::DesktopInputOwner(desktop_input.clone()),
+            desktop_input,
             cancel,
             _drop_cancel: drop_cancel,
             listener: Mutex::new(Some(listener)),
@@ -1327,6 +1335,7 @@ impl NativeClientRuntime {
     /// close the durable store. Identity and authorization remain on disk.
     pub(crate) async fn stop_transport(&self) -> Result<(), ClientError> {
         self.cancel.cancel();
+        self.desktop_input.close().await;
         if let Some(listener) = self.listener.lock().await.take() {
             listener.await?;
         }

@@ -1,0 +1,464 @@
+//! Drives the same NativeClient and NativePairing operations as the existing hosts.
+use miopunch_native_probe::{
+    device_operation::DeviceAction,
+    invitation_pairing::PairingInfo,
+    manual_admission::{AdmissionRequest, AdmissionStage},
+    native_client::{ClientError, ClientInvitation, NativeClient},
+    native_pairing::NativePairing,
+};
+use p2panda_auth::Access;
+use std::{
+    net::Ipv4Addr,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
+use tokio::sync::{
+    mpsc::{UnboundedSender, unbounded_channel},
+    oneshot,
+};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Device {
+    pub id: String,
+    pub own: bool,
+    pub administrator: bool,
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub struct Snapshot {
+    pub stage: Stage,
+    pub devices: Vec<Device>,
+    pub requests: Vec<(String, String)>,
+    pub administrator: bool,
+    pub holds_genesis: bool,
+    pub code: String,
+    pub message: String,
+    #[cfg(windows)]
+    pub desktop_input: crate::desktop_input::ViewState,
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub enum Stage {
+    #[default]
+    Starting,
+    New,
+    Recovery,
+    Pairing,
+    Joining,
+    Saving,
+    Rejected,
+    Ready,
+    Removed,
+}
+
+pub enum Action {
+    Create,
+    ExportRecovery(PathBuf, Option<oneshot::Sender<Result<(), String>>>),
+    RecoverySaved,
+    Join(String),
+    Pair,
+    CancelPair,
+    Invite,
+    Deliver(String),
+    Decide(String, String, bool),
+    Manage(String, DeviceAction),
+    Retry,
+    #[cfg(windows)]
+    DesktopInput(crate::desktop_input::Action),
+    #[cfg(windows)]
+    Quit(oneshot::Sender<Result<(), String>>),
+}
+
+pub struct Worker {
+    pub sender: UnboundedSender<Action>,
+    pub state: Arc<Mutex<Snapshot>>,
+}
+
+pub fn worker(base: PathBuf) -> &'static Worker {
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (sender, mut receiver) = unbounded_channel();
+        let state = Arc::new(Mutex::new(Snapshot::default()));
+        let view = state.clone();
+        std::thread::Builder::new()
+            .name("miocube-node".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_stack_size(8 * 1024 * 1024)
+                    .enable_all()
+                    .build()
+                    .expect("node runtime")
+                    .block_on(async {
+                        let mut node = Controller::new(base, view);
+                        node.open().await;
+                        let mut clock = tokio::time::interval(Duration::from_secs(2));
+                        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        loop {
+                            tokio::select! {
+                                action = receiver.recv() => {
+                                    let Some(action) = action else { break };
+                                    if let Err(error) = node.perform(action).await {
+                                        node.change(|state| state.message = error.to_string());
+                                    }
+                                    node.refresh().await;
+                                }
+                                _ = clock.tick() => {
+                                    node.advance().await;
+                                    node.refresh().await;
+                                }
+                            }
+                        }
+                    });
+            })
+            .expect("node worker");
+        Worker { sender, state }
+    })
+}
+
+struct Controller {
+    path: PathBuf,
+    state: Arc<Mutex<Snapshot>>,
+    client: Option<Arc<NativeClient>>,
+    pairing: Option<NativePairing>,
+    invitation: Option<ClientInvitation>,
+    sync_job: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(windows)]
+    desktop_input_error: Option<String>,
+}
+
+impl Controller {
+    fn new(base: PathBuf, state: Arc<Mutex<Snapshot>>) -> Self {
+        Self {
+            path: base.join("node"),
+            state,
+            client: None,
+            pairing: None,
+            invitation: None,
+            sync_job: None,
+            #[cfg(windows)]
+            desktop_input_error: None,
+        }
+    }
+
+    fn change(&self, update: impl FnOnce(&mut Snapshot)) {
+        update(&mut self.state.lock().expect("onboarding view state"));
+    }
+
+    async fn open(&mut self) {
+        if !self.path.exists() {
+            self.change(|state| state.stage = Stage::New);
+            return;
+        }
+        match NativeClient::open(&self.path, Ipv4Addr::UNSPECIFIED).await {
+            Ok(client) => {
+                self.invitation = std::fs::read(self.path.join("client.invitation"))
+                    .ok()
+                    .and_then(|bytes| ClientInvitation::decode(&bytes).ok());
+                self.client = Some(Arc::new(client));
+                self.refresh().await;
+            }
+            Err(error) => self.change(|state| state.message = format!("无法打开实验节点：{error}")),
+        }
+    }
+
+    async fn perform(&mut self, action: Action) -> Result<(), ClientError> {
+        self.change(|state| state.message.clear());
+        match action {
+            #[cfg(windows)]
+            Action::Quit(done) => {
+                let _ = done.send(self.close().await.map_err(|error| error.to_string()));
+            }
+            #[cfg(windows)]
+            Action::DesktopInput(action) => action.run(self.client()?).await?,
+            Action::Create => {
+                self.require_new()?;
+                self.change(|state| state.stage = Stage::Starting);
+                let result = NativeClient::create(&self.path, Ipv4Addr::UNSPECIFIED).await;
+                self.install(result)?;
+            }
+            Action::ExportRecovery(path, receipt) => {
+                let export = self.client()?.export_recovery_card_to(&path, None).await;
+                if let Some(receipt) = receipt {
+                    let _ = receipt.send(export.map_err(|error| error.to_string()));
+                } else {
+                    export?;
+                    self.change(|state| state.message = "恢复卡已写入。请确认已妥善保存。".into());
+                }
+            }
+            Action::RecoverySaved => self.client()?.acknowledge_recovery_saved().await?,
+            Action::Join(text) => {
+                let invitation = ClientInvitation::decode(text.trim().as_bytes())
+                    .map_err(|_| "邀请无效，请检查完整链接或二维码")?;
+                if let Some(pairing) = self.pairing.take() {
+                    pairing.close().await?;
+                }
+                self.require_new()?;
+                self.change(|state| {
+                    state.stage = Stage::Starting;
+                    state.code.clear();
+                });
+                let result =
+                    NativeClient::join(&self.path, &invitation, Ipv4Addr::UNSPECIFIED).await;
+                self.install(result)?;
+                self.invitation = Some(invitation);
+                self.change(|state| state.stage = Stage::Joining);
+            }
+            Action::Pair => {
+                self.require_new()?;
+                if self.pairing.is_some() {
+                    return Ok(());
+                }
+                let pairing =
+                    NativePairing::start(&self.path, Ipv4Addr::UNSPECIFIED, Default::default())
+                        .await?;
+                let code = pairing.information().text()?;
+                self.pairing = Some(pairing);
+                self.change(|state| {
+                    state.code = code;
+                    state.stage = Stage::Pairing;
+                });
+            }
+            Action::CancelPair => {
+                if let Some(pairing) = self.pairing.take() {
+                    pairing.close().await?;
+                }
+                self.change(|state| {
+                    state.code.clear();
+                    state.stage = Stage::New;
+                });
+            }
+            Action::Invite => {
+                let code = self.client()?.invitation().await?.text()?;
+                self.change(|state| state.code = code);
+            }
+            Action::Deliver(text) => {
+                let pairing = PairingInfo::decode(text.trim().as_bytes())
+                    .map_err(|_| "配对信息无效，请扫描新设备显示的二维码")?;
+                let client = self.client()?;
+                client
+                    .deliver_invitation(&pairing, &client.invitation().await?)
+                    .await?;
+                self.change(|state| state.message = "已把邀请发给该设备，等待加入申请。".into());
+            }
+            Action::Decide(applicant, id, approve) => {
+                let client = self.client()?;
+                let request = client
+                    .requests()
+                    .await?
+                    .into_iter()
+                    .find(|request| {
+                        request.applicant.to_string() == applicant && request_id(request) == id
+                    })
+                    .ok_or("这条加入申请已处理")?;
+                if approve {
+                    client.approve(&request).await?;
+                    self.change(|state| state.message = "已批准。等待对方保存入网资料。".into());
+                } else {
+                    client.reject(&request).await?;
+                    self.change(|state| state.message = "已拒绝这次加入申请。".into());
+                }
+            }
+            Action::Manage(id, action) => {
+                let client = self.client()?;
+                let target = id.parse()?;
+                let proposal = client.propose_device_operation(action, target).await?;
+                let operation = proposal["operation"]["id"]
+                    .as_str()
+                    .ok_or("缺少操作标识")?
+                    .parse()?;
+                if proposal["requires_genesis"] == false {
+                    client.execute_device_operation(operation).await?;
+                } else {
+                    client.confirm_device_operation(operation).await?;
+                }
+                self.change(|state| state.message = "已保存这次设备权限变更。".into());
+            }
+            Action::Retry => {
+                let invitation = self.invitation.as_ref().ok_or("找不到原邀请")?;
+                self.client()?.new_manual_attempt(invitation).await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    async fn close(&mut self) -> Result<(), ClientError> {
+        if let Some(sync) = self.sync_job.take() {
+            sync.abort();
+            let _ = sync.await;
+        }
+        if let Some(pairing) = self.pairing.take() {
+            pairing.close().await?;
+        }
+        if let Some(client) = self.client.take() {
+            Arc::try_unwrap(client).map_err(|_| "节点仍在使用中")?.close().await?;
+        }
+        Ok(())
+    }
+
+    fn require_new(&self) -> Result<(), ClientError> {
+        if self.client.is_some() || self.path.exists() {
+            return Err("这份实验数据已经有一个网络节点".into());
+        }
+        if let Some(base) = self.path.parent() {
+            std::fs::create_dir_all(base)?;
+        }
+        Ok(())
+    }
+
+    fn install(&mut self, result: Result<NativeClient, ClientError>) -> Result<(), ClientError> {
+        match result {
+            Ok(client) => {
+                self.client = Some(Arc::new(client));
+                Ok(())
+            }
+            Err(error) => {
+                self.change(|state| state.stage = Stage::New);
+                Err(error)
+            }
+        }
+    }
+
+    fn client(&self) -> Result<&NativeClient, ClientError> {
+        self.client.as_deref().ok_or_else(|| "节点尚未打开".into())
+    }
+
+    async fn advance(&mut self) {
+        if let Some(pairing) = self.pairing.as_ref()
+            && pairing.received().await
+        {
+            let pairing = self.pairing.take().expect("pairing checked");
+            let result = async {
+                let invitation = pairing.invitation().await?;
+                self.client = Some(Arc::new(pairing.join(Ipv4Addr::UNSPECIFIED).await?));
+                self.invitation = Some(invitation);
+                Ok::<_, ClientError>(())
+            }
+            .await;
+            self.change(|state| {
+                state.code.clear();
+                state.stage = if result.is_ok() {
+                    Stage::Joining
+                } else {
+                    Stage::New
+                };
+                if let Err(error) = result {
+                    state.message = error.to_string();
+                }
+            });
+        }
+        let Some(client) = &self.client else { return };
+        let status = client.status().await;
+        if status.membership_ended || status.manual_rejected {
+            return;
+        }
+        #[cfg(windows)]
+        if status.admission == AdmissionStage::Complete
+            && status.recovery_saved
+            && status.replacement_ready
+            && (!client.desktop_input_status().capable || self.desktop_input_error.is_some())
+        {
+            self.desktop_input_error = client.install_desktop_input().await.err()
+                .map(|error| format!("键鼠共享暂不可用。{error}"));
+        }
+        if let Some(invitation) = &self.invitation {
+            if status.admission == AdmissionStage::Complete {
+                if self.sync_job.is_none() {
+                    let client = client.clone();
+                    let contact = invitation.address().clone();
+                    self.sync_job = Some(tokio::spawn(async move {
+                        let mut refresh = tokio::time::interval(Duration::from_secs(8));
+                        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        loop {
+                            refresh.tick().await;
+                            if client.status().await.membership_ended {
+                                break;
+                            }
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(12),
+                                client.sync_services(contact.clone()),
+                            )
+                            .await;
+                        }
+                    }));
+                }
+            } else {
+                let result = client.request_admission(invitation).await;
+                self.change(|state| {
+                    state.message = if result.is_ok() {
+                        String::new()
+                    } else {
+                        "正在重新联系邀请设备…".into()
+                    };
+                });
+            }
+        }
+    }
+
+    async fn refresh(&self) {
+        let Some(client) = &self.client else { return };
+        let status = client.status().await;
+        let stage = if !status.recovery_saved {
+            Stage::Recovery
+        } else if status.membership_ended {
+            Stage::Removed
+        } else if status.manual_rejected {
+            Stage::Rejected
+        } else if status.admission == AdmissionStage::Complete {
+            Stage::Ready
+        } else if status.admission == AdmissionStage::PendingMaterials {
+            Stage::Saving
+        } else {
+            Stage::Joining
+        };
+        let devices: Vec<_> = status
+            .node
+            .members
+            .iter()
+            .map(|(key, role)| Device {
+                id: key.to_string(),
+                own: *key == status.node.node_id,
+                administrator: *role == Access::manage(),
+            })
+            .collect();
+        let administrator = devices
+            .iter()
+            .any(|device| device.own && device.administrator);
+        let requests = if administrator && stage == Stage::Ready {
+            client
+                .requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .map(|request| (request.applicant.to_string(), request_id(request)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let holds_genesis = self.path.join("genesis.credential").is_file();
+        #[cfg(windows)]
+        let desktop_input = crate::desktop_input::ViewState::read(
+            client, &status, stage == Stage::Ready, self.desktop_input_error.clone(),
+        );
+        self.change(|state| {
+            state.administrator = administrator;
+            state.holds_genesis = holds_genesis;
+            state.devices = devices;
+            state.requests = requests;
+            state.stage = stage;
+            #[cfg(windows)]
+            { state.desktop_input = desktop_input; }
+        });
+    }
+}
+
+fn request_id(request: &AdmissionRequest) -> String {
+    request
+        .request_id
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
