@@ -438,6 +438,9 @@ def verify_delayed_windows(runner, source, target):
     runner.until(lambda: target.call("clipboard_status")["received"] > before["received"],
                  "new notice accepted while the later local copy holds the clipboard")
     assert target.send("commit_local_copy")["copied"]
+    runner.until(lambda: target.call("clipboard_status")["failed"] > before["failed"],
+                 "overlapping remote entry finishes without installation")
+    assert target.call("clipboard_status")["installed"] == before["installed"]
     assert target.send("read_saved", text=local)["matches"]
     assert source.call("clipboard_status")["served"] == 3
     runner.record("pair", "later_windows_local_copy_preserved", {
