@@ -65,6 +65,8 @@ pub mod native_client;
 mod native_desktop_input;
 #[cfg(windows)]
 mod windows_desktop_input;
+#[cfg(windows)]
+mod windows_file_drag;
 mod native_admission_rotation;
 mod native_member_services;
 pub mod client_commands;

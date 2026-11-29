@@ -851,6 +851,7 @@ async fn retry_after_lost_file_reply_reuses_actual_collision_name() {
 
     let bytes = b"second copy";
     let offer = FileOffer {
+        selected_destination: false,
         tree_entries: None,
         id: "92".repeat(16),
         name: "报价单.pdf".into(),
@@ -890,7 +891,29 @@ async fn retry_after_lost_file_reply_reuses_actual_collision_name() {
         );
         retry.close(0u32.into(), b"receipt replay complete");
 
+        // A selected-destination offer without a matching local drop must not
+        // write into the default inbox, even from an admitted file sender.
+        let unbound = FileOffer {
+            selected_destination: true,
+            id: "94".repeat(16),
+            name: "unclaimed-drop.txt".into(),
+            ..offer.clone()
+        };
+        let connection = endpoint.connect(target.clone(), FILE_ALPN).await.unwrap();
+        let mut stream = DataStream::open(&connection).await.unwrap();
+        stream
+            .write_chunk(&serde_json::to_vec(&unbound).unwrap())
+            .await
+            .unwrap();
+        let rejection: serde_json::Value =
+            serde_json::from_slice(&stream.read_chunk().await.unwrap()).unwrap();
+        assert_eq!(rejection["type"], "failed");
+        assert_eq!(rejection["reason"], "rejected");
+        assert!(!inbox.join("unclaimed-drop.txt").exists());
+        connection.close(0u32.into(), b"unbound destination rejected");
+
         let directory = FileOffer {
+            selected_destination: false,
             tree_entries: Some(0),
             id: "93".repeat(16),
             name: "空根".into(),

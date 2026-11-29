@@ -168,6 +168,16 @@ impl Controller {
             .map(|peer| peer.to_string())
             .collect();
         targets.sort_unstable();
+        let shares = client.file_shares();
+        let grouped: std::collections::BTreeSet<_> = shares
+            .iter()
+            .flat_map(|share| share.items.iter().map(|item| item.task_id.as_str()))
+            .collect();
+        let tasks = client
+            .file_tasks()
+            .into_iter()
+            .filter(|task| task.direction == "receive" || !grouped.contains(task.id.as_str()))
+            .collect();
         Snapshot {
             selection: self
                 .selection
@@ -180,12 +190,8 @@ impl Controller {
                     .file_receive_folder()
                     .map_err(|error| error.to_string()),
             ),
-            shares: client.file_shares(),
-            tasks: client
-                .file_tasks()
-                .into_iter()
-                .filter(|task| task.direction == "receive")
-                .collect(),
+            shares,
+            tasks,
         }
     }
 }
@@ -299,6 +305,11 @@ pub(crate) fn panel(ui: Ui, snapshot: Snapshot) -> AnyElement {
     for task in snapshot.tasks.into_iter().rev() {
         let state = task_state(task.state);
         let peer = short_id(&task.peer);
+        let direction = if task.direction == "receive" {
+            "来自设备"
+        } else {
+            "发给设备"
+        };
         let name = task
             .receipt
             .as_ref()
@@ -308,7 +319,7 @@ pub(crate) fn panel(ui: Ui, snapshot: Snapshot) -> AnyElement {
             .gap_2()
             .rounded(px(8.0))
             .bg(move || nsh_base::theme().muted)
-            .child(text(format!("{name} · 来自设备 {peer}")))
+            .child(text(format!("{name} · {direction} {peer}")))
             .child(text(format!(
                 "{state} · {} / {} 字节",
                 task.bytes, task.size

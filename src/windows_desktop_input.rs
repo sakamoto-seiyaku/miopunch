@@ -74,13 +74,17 @@ struct HookState {
     alive: AtomicBool,
     marker: usize,
     pending_release: Mutex<Vec<Input>>,
+    edge: Mutex<Option<(Point, Point)>>,
+    message_window: std::sync::atomic::AtomicIsize,
 }
 
 #[derive(Default)]
 struct Router {
     enabled: bool,
+    last_local_pointer: Option<Point>,
     route: Option<Route>,
     receiving: Option<Route>,
+    drag_routed: bool,
     remote_holds: BTreeSet<Press>,
     local_holds: BTreeSet<Press>,
 }
@@ -130,6 +134,8 @@ impl WindowsInput {
             alive: AtomicBool::new(false),
             marker: 0x4d69_6f43 ^ unsafe { GetCurrentProcessId() } as usize,
             pending_release: Mutex::new(Vec::new()),
+            edge: Default::default(),
+            message_window: Default::default(),
         });
         let (ready, started) = sync_channel(1);
         let state = hook.clone();
@@ -144,6 +150,9 @@ impl WindowsInput {
                         return;
                     }
                 };
+                state
+                    .message_window
+                    .store(registration.window as isize, Ordering::Release);
                 state.alive.store(true, Ordering::Release);
                 if ready
                     .send(Ok((
@@ -202,16 +211,38 @@ impl DesktopHost for WindowsInput {
 
     fn capture(&self, enabled: bool) {
         self.hook.router.lock().unwrap().enabled = enabled;
+        if !enabled {
+            self.hook.clear_drag_edge();
+        }
     }
 
-    fn route(&self, generation: u64, cancel: CancellationToken) -> bool {
-        if mouse_buttons_down() {
+    fn arm_drag_edge(&self, cursor: Point, delta: Point) {
+        let mut point = self.hook.edge.lock().unwrap();
+        if point.as_ref().is_some_and(|(at, _)| *at == cursor) {
+            return;
+        }
+        *point = Some((cursor, delta));
+        unsafe {
+            PostMessageW(self.window as HWND, WM_DRAG_EDGE, 0, 0);
+        }
+    }
+
+    fn route(&self, generation: u64, cancel: CancellationToken, dragging: bool) -> bool {
+        if !dragging && mouse_buttons_down() {
             return false;
         }
         let mut router = self.hook.router.lock().unwrap();
-        if !router.enabled || !router.local_holds.is_empty() || !router.remote_holds.is_empty() {
+        let held = if dragging {
+            router.local_holds.len() == 1
+                && router.local_holds.contains(&Press::Button(Button::Left))
+                && unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) < 0 }
+        } else {
+            router.local_holds.is_empty()
+        };
+        if !router.enabled || !held || !router.remote_holds.is_empty() {
             return false;
         }
+        router.drag_routed = dragging;
         router.route = Some(Route { generation, cancel });
         true
     }
@@ -389,6 +420,7 @@ impl HookRegistration {
 
 impl Drop for HookRegistration {
     fn drop(&mut self) {
+        crate::windows_file_drag::close_edge();
         if !self.keyboard.is_null() {
             unsafe {
                 UnhookWindowsHookEx(self.keyboard);
@@ -473,7 +505,25 @@ fn mouse_input(state: &HookState, event: &MSLLHOOKSTRUCT, message: u32) -> bool 
         WM_MOUSEMOVE => {
             let mut router = state.router.lock().unwrap();
             router.stop_incoming();
-            return router.active().is_some();
+            if router.active().is_some() {
+                return true;
+            }
+            let cursor = Point::new(event.pt.x, event.pt.y);
+            if let Some(previous) = router.last_local_pointer.replace(cursor)
+                && router.enabled
+                && router.local_holds.len() == 1
+                && router.local_holds.contains(&Press::Button(Button::Left))
+                && previous != cursor
+            {
+                // OLE drags can reach an edge through absolute pointer input.
+                // Only the subsequent IDropTarget::DragEnter identifies a file.
+                let _ = state.events.try_send(Capture::Motion {
+                    cursor,
+                    delta: cursor.relative_to(previous),
+                    left_held: true,
+                });
+            }
+            return false;
         }
         _ => return false,
     };
@@ -506,9 +556,34 @@ impl HookState {
         router.active().is_some_and(|route| self.send(route, input))
     }
 
+    fn clear_drag_edge(&self) {
+        if self.edge.lock().unwrap().take().is_some() {
+            unsafe {
+                PostMessageW(
+                    self.message_window.load(Ordering::Acquire) as HWND,
+                    WM_DRAG_EDGE,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+
     fn press(&self, press: Press, down: bool, input: Input) -> bool {
         let mut router = self.router.lock().unwrap();
         router.stop_incoming();
+        if press == Press::Button(Button::Left) && !down {
+            self.clear_drag_edge();
+            if router.drag_routed {
+                router.drag_routed = false;
+                router.local_holds.remove(&press);
+                if let Some(route) = router.active() {
+                    self.send(route, input);
+                }
+                // The local Explorer drag also needs its real button-up.
+                return false;
+            }
+        }
         if router.active().is_some_and(|route| self.send(route, input)) {
             if down {
                 router.remote_holds.insert(press);
@@ -539,11 +614,17 @@ impl HookState {
         if let Some(route) = router.active() {
             self.send(route, Input::Motion(delta));
         } else if router.enabled
-            && router.local_holds.is_empty()
+            && (router.local_holds.is_empty()
+                || (router.local_holds.len() == 1
+                    && router.local_holds.contains(&Press::Button(Button::Left))))
             && router.remote_holds.is_empty()
             && let Ok(cursor) = cursor()
         {
-            let _ = self.events.try_send(Capture::Motion { cursor, delta });
+            let _ = self.events.try_send(Capture::Motion {
+                cursor,
+                delta,
+                left_held: !router.local_holds.is_empty(),
+            });
         }
     }
 }
@@ -582,6 +663,7 @@ unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -
     unsafe { CallNextHookEx(null_mut(), code, message, data) }
 }
 
+const WM_DRAG_EDGE: u32 = WM_APP + 2;
 const WM_RETRY_RELEASE: u32 = WM_APP + 1;
 const RELEASE_TIMER: usize = 1;
 
@@ -591,6 +673,15 @@ unsafe extern "system" fn raw_window(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_DRAG_EDGE {
+        CALLBACK.with(|slot| {
+            if let Some(state) = slot.get() {
+                let edge = *state.edge.lock().unwrap();
+                crate::windows_file_drag::update_edge(edge, state.events.clone());
+            }
+        });
+        return 0;
+    }
     if message == WM_INPUT {
         let mut raw = RAWINPUT::default();
         let mut size = size_of::<RAWINPUT>() as u32;
@@ -778,10 +869,10 @@ fn default_desktop(handle: HANDLE) -> bool {
         && name[..8] == [68, 101, 102, 97, 117, 108, 116, 0]
 }
 
-struct PhysicalPixels(DPI_AWARENESS_CONTEXT);
+pub(crate) struct PhysicalPixels(DPI_AWARENESS_CONTEXT);
 
 impl PhysicalPixels {
-    fn enter() -> io::Result<Self> {
+    pub(crate) fn enter() -> io::Result<Self> {
         let previous =
             unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         checked(!previous.is_null())?;

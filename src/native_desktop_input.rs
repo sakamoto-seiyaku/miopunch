@@ -1,9 +1,9 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use iroh::EndpointAddr;
@@ -23,6 +23,7 @@ use crate::{
     },
     member_service::MemberService,
     native_client::{ClientError, NativeClient},
+    native_file_transfer::{DragFile, FileSelection},
     native_member_services::ServiceTransport,
     resources::ResourceEndpoint,
     service_policy::{Service, ServiceAccess, now},
@@ -37,6 +38,7 @@ pub struct DesktopInputStatus {
     pub capable: bool,
     pub enabled: bool,
     pub available: bool,
+    pub drop_error: Option<String>,
     pub arrangement: Option<Arrangement>,
     pub controlling: Option<VerifyingKey>,
     pub controlled_by: Option<VerifyingKey>,
@@ -66,10 +68,15 @@ impl SavedLayout {
 enum Request {
     Describe,
     Arrange(SavedLayout),
+    TakeDroppedFile {
+        id: String,
+    },
     Enter {
         gesture: u64,
         edge: Edge,
         position: EdgePosition,
+        #[serde(default)]
+        file: Option<DragFile>,
     },
 }
 
@@ -77,6 +84,7 @@ enum Request {
 enum Reply {
     Monitors(Vec<Rect>),
     Arranged,
+    DropFinished(Result<crate::file_transfer::FileReceipt, crate::file_transfer::FileError>),
     Accepted { gesture: u64, focus: u64 },
     Rejected,
 }
@@ -104,11 +112,23 @@ enum Event {
     },
 }
 
-#[derive(Clone, Copy)]
 #[cfg(windows)]
 pub(crate) enum Capture {
-    Motion { cursor: Point, delta: Point },
-    Event { generation: u64, input: Input },
+    Motion {
+        cursor: Point,
+        delta: Point,
+        left_held: bool,
+    },
+    FileDrag {
+        cursor: Point,
+        delta: Point,
+        path: PathBuf,
+        live: CancellationToken,
+    },
+    Event {
+        generation: u64,
+        input: Input,
+    },
 }
 
 pub(crate) trait DesktopHost: Send + Sync {
@@ -118,7 +138,9 @@ pub(crate) trait DesktopHost: Send + Sync {
     fn cursor(&self) -> io::Result<Point>;
     fn capture(&self, enabled: bool);
     #[cfg(windows)]
-    fn route(&self, generation: u64, cancellation: CancellationToken) -> bool;
+    fn route(&self, generation: u64, cancellation: CancellationToken, dragging: bool) -> bool;
+    #[cfg(windows)]
+    fn arm_drag_edge(&self, cursor: Point, delta: Point);
     fn receive_route(&self, generation: u64, cancellation: CancellationToken) -> bool;
     fn resume_local(&self, generation: u64);
     fn place(&self, point: Point) -> io::Result<()>;
@@ -140,12 +162,22 @@ struct Focus {
     cancel: CancellationToken,
 }
 
+struct ReleasedFile {
+    peer: VerifyingKey,
+    file: FileSelection,
+    descriptor: DragFile,
+    released_at: Instant,
+}
+
 struct State {
     settings: Settings,
     host: Option<Arc<dyn DesktopHost>>,
     access: Option<ServiceAccess>,
     focus: Option<Focus>,
     next_generation: u64,
+    runtime: std::sync::Weak<crate::native_client::NativeClientRuntime>,
+    released: BTreeMap<String, ReleasedFile>,
+    drop_error: Option<String>,
 }
 
 pub(crate) struct NativeDesktopInput {
@@ -178,6 +210,9 @@ impl NativeDesktopInput {
                 access: None,
                 focus: None,
                 next_generation: 1,
+                runtime: Default::default(),
+                released: BTreeMap::new(),
+                drop_error: None,
             }),
             stop: CancellationToken::new(),
             tasks: Mutex::new(Vec::new()),
@@ -201,6 +236,7 @@ impl NativeDesktopInput {
             capable: host.is_some(),
             enabled: host.is_some() && state.settings.enabled,
             available: host.is_some_and(|host| host.interactive()),
+            drop_error: state.drop_error.clone(),
             arrangement: state
                 .settings
                 .layout
@@ -232,6 +268,7 @@ impl NativeDesktopInput {
         {
             focus.cancel.cancel();
         }
+        state.released.retain(|_, file| access.can_send(file.peer));
         state.access = Some(access.clone());
     }
 
@@ -267,6 +304,7 @@ impl NativeDesktopInput {
         if let Some(focus) = &state.focus {
             focus.cancel.cancel();
         }
+        state.released.clear();
         if let Some(host) = state.host.take() {
             host.capture(false);
         }
@@ -295,6 +333,7 @@ impl NativeDesktopInput {
         let (send, receive) = mpsc::channel(256);
         let host = crate::windows_desktop_input::WindowsInput::start(send)?;
         host.capture(state.settings.enabled);
+        state.runtime = Arc::downgrade(runtime);
         state.host = Some(Arc::new(host));
         self.tasks.lock().unwrap().extend([
             tokio::spawn(Arc::clone(self).capture_loop(runtime.resources.clone(), receive)),
@@ -474,7 +513,12 @@ impl NativeDesktopInput {
                 _ = tick.tick() => {},
             }
             let context = {
-                let state = self.state.lock().unwrap();
+                let mut state = self.state.lock().unwrap();
+                // Only the request to claim a release is time-bounded. File hashing
+                // and delivery run separately after that request takes the source.
+                state
+                    .released
+                    .retain(|_, f| f.released_at.elapsed() < Duration::from_secs(30));
                 state.access.as_ref().and_then(|access| {
                     if !access.member(access.local) {
                         return None;
@@ -563,26 +607,66 @@ impl NativeDesktopInput {
                 event = captured.recv() => event,
             };
             let Some(event) = event else { return };
-            let Capture::Motion { cursor, delta } = event else {
-                continue;
+            let (cursor, delta, held, source) = match event {
+                Capture::Motion {
+                    cursor,
+                    delta,
+                    left_held,
+                } => (cursor, delta, left_held, None),
+                Capture::FileDrag {
+                    cursor,
+                    delta,
+                    path,
+                    live,
+                } => (cursor, delta, true, Some((path, live))),
+                Capture::Event { .. } => continue,
             };
             let crossing = {
                 let state = self.state.lock().unwrap();
                 if !state.settings.enabled || state.focus.is_some() {
                     continue;
                 }
-                state.access.as_ref().and_then(|access| {
-                    state.settings.layout.as_ref()?.arrangement.crossing(
-                        access.local,
-                        cursor,
-                        delta,
-                    )
-                })
+                let Some(access) = state.access.as_ref() else {
+                    continue;
+                };
+                let Some(crossing) = state
+                    .settings
+                    .layout
+                    .as_ref()
+                    .and_then(|l| l.arrangement.crossing(access.local, cursor, delta))
+                else {
+                    continue;
+                };
+                if held {
+                    if !permitted(access, crossing.target, Direction::Outgoing)
+                        || !access.can_send(crossing.target)
+                    {
+                        continue;
+                    }
+                    if source.is_none() {
+                        if let Some(host) = &state.host {
+                            host.arm_drag_edge(cursor, delta);
+                        }
+                        continue;
+                    }
+                }
+                crossing
             };
-            if let Some(crossing) = crossing
-                && let Some(lease) = self.reserve(crossing.target, Direction::Outgoing)
-            {
-                let _ = lease.control(&resources, crossing, &mut captured).await;
+            let file = if let Some((path, live)) = source {
+                let Ok(file) = FileSelection::open(path).await else {
+                    continue;
+                };
+                if live.is_cancelled() {
+                    continue;
+                }
+                Some((file, live))
+            } else {
+                None
+            };
+            if let Some(lease) = self.reserve(crossing.target, Direction::Outgoing) {
+                let _ = lease
+                    .control(&resources, crossing, &mut captured, file)
+                    .await;
                 // Events queued before a denied or ended crossing cannot start a new one.
                 while captured.try_recv().is_ok() {}
             }
@@ -600,6 +684,33 @@ impl NativeDesktopInput {
         let mut stream = transport.stream(false).await?;
         let request = tokio::time::timeout(Duration::from_secs(4), stream.read_control()).await??;
         let response = match request {
+            Request::TakeDroppedFile { id } => {
+                let selection = {
+                    let mut state = self.state.lock().unwrap();
+                    if state.released.get(&id).is_some_and(|f| f.peer == peer) {
+                        state.released.remove(&id).zip(state.runtime.upgrade())
+                    } else {
+                        None
+                    }
+                };
+                if let Some((source, runtime)) = selection {
+                    let address = member_address(peer)?;
+                    let reply = runtime.files.start_dropped_file(
+                        runtime.resources.clone(),
+                        address,
+                        source.descriptor,
+                        source.file,
+                    );
+                    drop(runtime);
+                    Reply::DropFinished(
+                        reply
+                            .await
+                            .unwrap_or(Err(crate::file_transfer::FileError::Interrupted)),
+                    )
+                } else {
+                    Reply::Rejected
+                }
+            }
             Request::Describe => match self.host_and_access() {
                 Ok((host, access)) if member_pair(&access, peer) => {
                     Reply::Monitors(host.monitors()?)
@@ -617,12 +728,16 @@ impl NativeDesktopInput {
                 gesture,
                 edge,
                 position,
+                file,
             } => {
+                if file.as_ref().is_some_and(|f| !f.valid()) {
+                    return Err("invalid dragged file".into());
+                }
                 if let Some(lease) = self.reserve(peer, Direction::Incoming)
                     && let Some(landing) =
                         lease.arrangement.landing(lease.local, peer, edge, position)
                 {
-                    return lease.receive(stream, gesture, landing).await;
+                    return lease.receive(stream, gesture, landing, file).await;
                 }
                 Reply::Rejected
             }
@@ -695,7 +810,7 @@ struct Lease {
 }
 
 impl Lease {
-    fn establish(&self, at: Option<Point>) -> Result<(), ClientError> {
+    fn establish(&self, at: Option<Point>, _drag: bool) -> Result<(), ClientError> {
         let mut state = self.owner.state.lock().unwrap();
         if self.cancel.is_cancelled() || !self.host.interactive() {
             return Err("desktop control is unavailable".into());
@@ -710,7 +825,7 @@ impl Lease {
             self.host.place(at)?;
         } else {
             #[cfg(windows)]
-            if !self.host.route(self.generation, self.cancel.clone()) {
+            if !self.host.route(self.generation, self.cancel.clone(), _drag) {
                 return Err("physical input is no longer ready to cross".into());
             }
         }
@@ -728,7 +843,11 @@ impl Lease {
         resources: &ResourceEndpoint,
         crossing: Crossing,
         captured: &mut mpsc::Receiver<Capture>,
+        mut file: Option<(FileSelection, CancellationToken)>,
     ) -> Result<(), ClientError> {
+        let descriptor = file
+            .as_ref()
+            .map(|(file, _)| DragFile::from_selection(file));
         let request = async {
             let mut stream = connect(resources, self.peer).await?;
             stream
@@ -736,6 +855,7 @@ impl Lease {
                     gesture: self.generation,
                     edge: crossing.edge,
                     position: crossing.position,
+                    file: descriptor.clone(),
                 })
                 .await?;
             if let Reply::Accepted { gesture, focus } = stream.read_control().await?
@@ -764,7 +884,10 @@ impl Lease {
             return Ok(());
         }
         while captured.try_recv().is_ok() {}
-        self.establish(None)?;
+        if file.as_ref().is_some_and(|(_, live)| live.is_cancelled()) {
+            return Ok(());
+        }
+        self.establish(None, file.is_some())?;
         let mut sequence = 1;
         loop {
             let next = tokio::select! {
@@ -783,6 +906,37 @@ impl Lease {
             };
             match next {
                 Some(Capture::Event { generation, input }) if generation == self.generation => {
+                    if matches!(
+                        input,
+                        Input::Key {
+                            key: PhysicalKey {
+                                page: 7,
+                                usage: 0x29
+                            },
+                            down: true
+                        }
+                    ) {
+                        file.take();
+                    }
+                    if matches!(
+                        input,
+                        Input::Button {
+                            button: Button::Left,
+                            down: false
+                        }
+                    ) && let Some((file, _)) = file.take()
+                        && let Some(descriptor) = &descriptor
+                    {
+                        self.owner.state.lock().unwrap().released.insert(
+                            descriptor.id.clone(),
+                            ReleasedFile {
+                                peer: self.peer,
+                                file,
+                                descriptor: descriptor.clone(),
+                                released_at: Instant::now(),
+                            },
+                        );
+                    }
                     write(
                         &mut send,
                         &Event::Ordered {
@@ -824,6 +978,7 @@ impl Lease {
         mut stream: DataStream,
         gesture: u64,
         landing: Point,
+        file: Option<DragFile>,
     ) -> Result<(), ClientError> {
         let focus = self.generation;
         stream
@@ -837,7 +992,31 @@ impl Lease {
         if !matches!(first, Event::Begin { focus: started } if started == focus) {
             return Err("desktop input focus was not started".into());
         }
-        self.establish(Some(landing))?;
+        self.establish(Some(landing), false)?;
+        #[cfg(not(windows))]
+        if file.is_some() {
+            return Err("file drag requires a Windows desktop".into());
+        }
+        #[cfg(windows)]
+        let mut drag = if let Some(file) = file {
+            let runtime = self
+                .owner
+                .state
+                .lock()
+                .unwrap()
+                .runtime
+                .upgrade()
+                .ok_or("node closed")?;
+            if !runtime.files.accepts_desktop_drop(&self.peer.to_string()) {
+                return Err("file receive unavailable".into());
+            }
+            Some(crate::windows_file_drag::Incoming::start(
+                file,
+                self.cancel.clone(),
+            )?)
+        } else {
+            None
+        };
         write(&mut send, &Event::Ready { focus }, &self.cancel).await?;
         let mut cursor = landing;
         let mut sequence = 1;
@@ -862,6 +1041,38 @@ impl Lease {
                     sequence = sequence
                         .checked_add(1)
                         .ok_or("desktop input sequence exhausted")?;
+                    #[cfg(windows)]
+                    if let Some(incoming) = &mut drag {
+                        match input {
+                            Input::Button {
+                                button: Button::Left,
+                                down: false,
+                            } => {
+                                let result = incoming.release(cursor).and_then(|target| {
+                                    if let Some((file, directory)) = target {
+                                        self.receive_drop(file, directory)?;
+                                    }
+                                    Ok(())
+                                });
+                                self.owner.state.lock().unwrap().drop_error =
+                                    result.err().map(|e| e.to_string());
+                                drag.take();
+                                continue;
+                            }
+                            Input::Key {
+                                key:
+                                    PhysicalKey {
+                                        page: 7,
+                                        usage: 0x29,
+                                    },
+                                down: true,
+                            } => {
+                                drag.take();
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
                     if let Input::Motion(delta) = input {
                         if let Some(crossing) = self.arrangement.crossing(self.local, cursor, delta)
                             && crossing.target == self.peer
@@ -888,6 +1099,52 @@ impl Lease {
                 _ => return Err("invalid desktop input focus event".into()),
             }
         }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn receive_drop(&self, file: DragFile, directory: PathBuf) -> Result<(), ClientError> {
+        let runtime = self
+            .owner
+            .state
+            .lock()
+            .unwrap()
+            .runtime
+            .upgrade()
+            .ok_or("node closed")?;
+        let peer = self.peer;
+        let binding = runtime
+            .files
+            .bind_destination(&peer.to_string(), &file, directory)?;
+        let resources = runtime.resources.clone();
+        let owner = Arc::downgrade(&self.owner);
+        runtime.files.track_job(tokio::spawn(async move {
+            let job = async {
+                let mut stream = connect(&resources, peer).await?;
+                stream
+                    .write_control(&Request::TakeDroppedFile { id: file.id })
+                    .await?;
+                stream.finish()?;
+                let (_, mut recv) = stream.split();
+                let data = recv
+                    .read_chunk_without_timeout()
+                    .await?
+                    .ok_or("drop result missing")?;
+                match serde_json::from_slice::<Reply>(&data)? {
+                    Reply::DropFinished(result) => {
+                        result?;
+                        Ok::<_, ClientError>(())
+                    }
+                    _ => Err("file drop refused".into()),
+                }
+            };
+            tokio::select! {
+                _ = binding.cancelled() => {}
+                result = job => if let Err(error) = result && let Some(owner) = owner.upgrade() {
+                    owner.state.lock().unwrap().drop_error = Some(error.to_string());
+                }
+            }
+        }));
         Ok(())
     }
 

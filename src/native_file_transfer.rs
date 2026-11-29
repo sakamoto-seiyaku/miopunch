@@ -380,10 +380,68 @@ impl ReceiveDirectory {
     }
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DragFile {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+}
+
+impl DragFile {
+    pub fn from_selection(file: &FileSelection) -> Self {
+        Self {
+            id: NativeFiles::new_task_id(),
+            name: file.name.clone(),
+            size: file.size,
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        self.id.len() == 32
+            && self.id.bytes().all(|b| b.is_ascii_hexdigit())
+            && file_transfer::is_basename(&self.name)
+            && self.name.encode_utf16().count() <= file_transfer::MAX_BASENAME
+    }
+}
+
+struct SelectedDestination {
+    peer: String,
+    file: DragFile,
+    directory: PathBuf,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+/// Retained by the interactive receiver until the source reports its transfer
+/// result, or the control operation is cancelled. Once prepared, the partial
+/// owns the directory across reconnects on the Files service.
+pub(crate) struct DestinationBinding {
+    files: Arc<NativeFiles>,
+    target: Arc<SelectedDestination>,
+}
+
+impl DestinationBinding {
+    pub async fn cancelled(&self) {
+        self.target.cancel.cancelled().await;
+    }
+}
+
+impl Drop for DestinationBinding {
+    fn drop(&mut self) {
+        let mut targets = self.files.destinations.lock().unwrap();
+        if targets
+            .get(&self.target.file.id)
+            .is_some_and(|target| Arc::ptr_eq(target, &self.target))
+        {
+            targets.remove(&self.target.file.id);
+        }
+    }
+}
+
 pub(crate) struct NativeFiles {
     gate: crate::admission_gate::AdmissionGate,
     access: Mutex<Option<crate::service_policy::ServiceAccess>>,
     directory: Mutex<Option<ReceiveDirectory>>,
+    destinations: Mutex<BTreeMap<String, Arc<SelectedDestination>>>,
     partials: tokio::sync::Mutex<BTreeMap<String, Partial>>,
     pub tasks: FileTasks,
     shares: share::FileShares,
@@ -425,6 +483,7 @@ impl NativeFiles {
             gate,
             access: Mutex::new(None),
             directory: Mutex::new(None),
+            destinations: Default::default(),
             partials: Default::default(),
             tasks: Default::default(),
             shares: Default::default(),
@@ -527,7 +586,11 @@ impl NativeFiles {
     }
 
     fn deactivate(&self) {
-        self.directory.lock().unwrap().take();
+        let mut directory = self.directory.lock().unwrap();
+        directory.take();
+        for target in std::mem::take(&mut *self.destinations.lock().unwrap()).into_values() {
+            target.cancel.cancel();
+        }
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -575,7 +638,7 @@ impl NativeFiles {
             })
     }
 
-    fn track_job(&self, job: tokio::task::JoinHandle<()>) {
+    pub(crate) fn track_job(&self, job: tokio::task::JoinHandle<()>) {
         let mut jobs = self.jobs.lock().unwrap();
         jobs.retain(|job| !job.is_finished());
         jobs.push(job);
@@ -637,6 +700,90 @@ impl NativeFiles {
         }
     }
 
+    pub(crate) fn accepts_desktop_drop(&self, peer: &str) -> bool {
+        self.enabled() && self.permits(peer, true) && self.member_pair(peer)
+    }
+
+    pub(crate) fn start_dropped_file(
+        self: &Arc<Self>,
+        resources: Arc<ResourceEndpoint>,
+        address: EndpointAddr,
+        descriptor: DragFile,
+        file: FileSelection,
+    ) -> tokio::sync::oneshot::Receiver<Result<FileReceipt, FileError>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let service = self.clone();
+        self.track_job(tokio::spawn(async move {
+            let result = service
+                .send_drop(resources, address, descriptor, file)
+                .await;
+            let _ = tx.send(result);
+        }));
+        rx
+    }
+
+    pub(crate) fn bind_destination(
+        self: &Arc<Self>,
+        peer: &str,
+        file: &DragFile,
+        directory: PathBuf,
+    ) -> Result<DestinationBinding, FileError> {
+        let directory_setting = self.directory.lock().unwrap();
+        if directory_setting.is_none() || !self.permits(peer, true) || !self.member_pair(peer) {
+            return Err(FileError::Rejected);
+        }
+        if !file.valid() || !directory.is_absolute() || !directory.is_dir() {
+            return Err(FileError::InvalidFile);
+        }
+        let mut destinations = self.destinations.lock().unwrap();
+        if destinations.len() >= ACTIVE_TASKS || destinations.contains_key(&file.id) {
+            return Err(FileError::Busy);
+        }
+        let target = Arc::new(SelectedDestination {
+            peer: peer.to_owned(),
+            file: file.clone(),
+            directory,
+            cancel: Default::default(),
+        });
+        destinations.insert(file.id.clone(), target.clone());
+        Ok(DestinationBinding {
+            files: self.clone(),
+            target,
+        })
+    }
+
+    pub(crate) async fn send_drop(
+        self: &Arc<Self>,
+        resources: Arc<ResourceEndpoint>,
+        address: EndpointAddr,
+        descriptor: DragFile,
+        file: FileSelection,
+    ) -> Result<FileReceipt, FileError> {
+        if !descriptor.valid() || file.name != descriptor.name || file.size != descriptor.size {
+            return Err(FileError::InvalidFile);
+        }
+        let task = FileTaskStatus::new(
+            descriptor.id,
+            "send",
+            address.id.to_string(),
+            file.name,
+            file.size,
+        );
+        let cancel = self.begin_send(&task)?;
+        let result = self
+            .send_registered(
+                resources,
+                address,
+                &task,
+                Outgoing::File(file.source),
+                cancel,
+                true,
+            )
+            .await;
+        self.tasks.finish(&task.id, &result);
+        result
+    }
+
     pub fn start_file(
         self: &Arc<Self>,
         resources: Arc<ResourceEndpoint>,
@@ -651,7 +798,14 @@ impl NativeFiles {
         let service = self.clone();
         let job = tokio::spawn(async move {
             let result = service
-                .send_registered(resources, address, &task, Outgoing::File(source), cancel)
+                .send_registered(
+                    resources,
+                    address,
+                    &task,
+                    Outgoing::File(source),
+                    cancel,
+                    false,
+                )
                 .await;
             service.tasks.finish(&task.id, &result);
         });
@@ -696,15 +850,9 @@ impl NativeFiles {
         task: &FileTaskStatus,
         source: Outgoing<impl FileSource>,
         cancel: tokio_util::sync::CancellationToken,
+        selected_destination: bool,
     ) -> Result<FileReceipt, FileError> {
-        let work = self.send_inner(
-            resources,
-            address,
-            source,
-            task.id.clone(),
-            task.name.clone(),
-            task.size,
-        );
+        let work = self.send_inner(resources, address, source, task, selected_destination);
         tokio::select! { biased;
             _ = cancel.cancelled() => Err(self.tasks.stop_reason(&task.id)),
             result = work => result,
@@ -716,10 +864,11 @@ impl NativeFiles {
         resources: Arc<ResourceEndpoint>,
         address: EndpointAddr,
         mut source: Outgoing<impl FileSource>,
-        id: String,
-        name: String,
-        size: u64,
+        task: &FileTaskStatus,
+        selected_destination: bool,
     ) -> Result<FileReceipt, FileError> {
+        let id = task.id.clone();
+        let size = task.size;
         let (tree_entries, sha256) = match &mut source {
             Outgoing::File(file) => (None, source_digest(file, size).await?),
             Outgoing::Directory(tree) => {
@@ -732,9 +881,10 @@ impl NativeFiles {
             }
         };
         let offer = FileOffer {
+            selected_destination,
             tree_entries,
             id: id.clone(),
-            name,
+            name: task.name.clone(),
             size,
             sha256,
         };
@@ -840,13 +990,26 @@ impl NativeFiles {
         {
             return Err(FileError::Busy);
         }
-        let setting = self
-            .directory
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or(FileError::ServiceDisabled)?;
-        let dir = setting.resolve()?;
+        let dir = if offer.selected_destination {
+            let destinations = self.destinations.lock().unwrap();
+            let binding = destinations
+                .get(&offer.id)
+                .filter(|target| {
+                    target.peer == peer
+                        && target.file.name == offer.name
+                        && target.file.size == offer.size
+                        && offer.tree_entries.is_none()
+                })
+                .ok_or(FileError::Rejected)?;
+            binding.directory.clone()
+        } else {
+            self.directory
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or(FileError::ServiceDisabled)?
+                .resolve()?
+        };
         let mut sink = if offer.tree_entries.is_some() {
             ReceiveSink::Directory(TreeSink::new(&dir, &offer.name)?)
         } else {

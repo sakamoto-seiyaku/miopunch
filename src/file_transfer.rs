@@ -93,6 +93,9 @@ pub enum FileError {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileOffer {
+    /// A clipboard paste or drop must use the destination accepted by the receiving desktop.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub selected_destination: bool,
     /// Number of descendants of a selected directory (zero for an empty root).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_entries: Option<u64>,
@@ -1407,6 +1410,7 @@ mod storage_tests {
 
     fn offer() -> FileOffer {
         FileOffer {
+            selected_destination: false,
             tree_entries: None,
             id: "0123456789abcdef0123456789abcdef".into(),
             name: "received.txt".into(),

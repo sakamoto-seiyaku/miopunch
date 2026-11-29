@@ -244,7 +244,14 @@ impl FileShare {
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
         let result = service
-            .send_registered(resources.clone(), address.clone(), &task, source, cancel)
+            .send_registered(
+                resources.clone(),
+                address.clone(),
+                &task,
+                source,
+                cancel,
+                false,
+            )
             .await;
         let mut items = self.items.lock().unwrap();
         let status = service

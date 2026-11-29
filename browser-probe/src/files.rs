@@ -447,10 +447,14 @@ impl BrowserFiles {
             wait_for_sender(&connection).await;
             return;
         }
-        if offer.tree_entries.is_some() {
+        if offer.selected_destination || offer.tree_entries.is_some() {
             let _ = stream
                 .write_control(&Reply::Failed {
-                    reason: FileError::UnsupportedDirectory,
+                    reason: if offer.selected_destination {
+                        FileError::Rejected
+                    } else {
+                        FileError::UnsupportedDirectory
+                    },
                 })
                 .await;
             let _ = stream.finish();
@@ -750,6 +754,7 @@ impl BrowserNetwork {
                     offset += length as u64;
                 }
                 let offer = FileOffer {
+                    selected_destination: false,
                     tree_entries: None,
                     id: task_id.clone(),
                     name: metadata.name,

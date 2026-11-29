@@ -102,6 +102,9 @@ impl Panel {
                 .child(text("解锁 Windows 桌面后即可共享键鼠。"))
                 .into_element();
         }
+        if let Some(error) = &status.drop_error {
+            pane = pane.child(text(format!("文件投放失败：{error}")));
+        }
         let enabled = status.enabled;
         pane = pane.child(control(
             if enabled {

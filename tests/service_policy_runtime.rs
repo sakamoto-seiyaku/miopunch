@@ -458,6 +458,7 @@ async fn metadata_case(hosts: &mut Hosts, directory: &Path) -> Result<Value> {
         "old receive summary was not evicted",
     )?;
     let offer = FileOffer {
+        selected_destination: false,
         tree_entries: None,
         id: original_id.clone(),
         name: "different-name.bin".into(),
