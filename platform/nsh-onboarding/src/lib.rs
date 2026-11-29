@@ -365,6 +365,7 @@ impl Ui {
         let state = self.state.get();
         match state.stage {
             Stage::Starting => text("正在打开节点…").into_element(),
+            Stage::Unavailable => text("无法打开节点。").into_element(),
             Stage::New => view()
                 .gap_3()
                 .child(control("创建我的网络", move || {
