@@ -465,31 +465,51 @@ pub fn App() -> impl IntoElement {
             }
         }
     });
+    let content = move || {
+        scroll().flex_1().child(
+            view()
+                .p_5()
+                .gap_4()
+                .child(text("MioCube").text_size(px(32.0)))
+                .child(dynamic(move || ui.screen()))
+                .child(
+                    text(move || {
+                        let message = ui.message.get();
+                        if message.is_empty() {
+                            ui.state.get().message
+                        } else {
+                            message
+                        }
+                    })
+                    .text_color(move || theme().muted_foreground),
+                ),
+        )
+    };
+    #[cfg(windows)]
+    let content = {
+        // Keep the OLE drop destination mounted while the share page refreshes.
+        let sharing = computed(move || {
+            ui.tab.get() == Tab::Share && ui.state.with(|s| s.stage == Stage::Ready)
+        });
+        dynamic(move || {
+            let page = content();
+            if sharing.get() {
+                page.on_file_drop(move |event: &element::FileDropEvent| {
+                    shares::accept_drop(ui, event)
+                })
+            } else {
+                page
+            }
+        })
+    };
+    #[cfg(not(windows))]
+    let content = content();
     view()
         .flex_1()
         .p_safe_area()
         .bg(move || theme().background)
         .text_color(move || theme().foreground)
-        .child(
-            scroll().flex_1().child(
-                view()
-                    .p_5()
-                    .gap_4()
-                    .child(text("MioCube").text_size(px(32.0)))
-                    .child(dynamic(move || ui.screen()))
-                    .child(
-                        text(move || {
-                            let message = ui.message.get();
-                            if message.is_empty() {
-                                ui.state.get().message
-                            } else {
-                                message
-                            }
-                        })
-                        .text_color(move || theme().muted_foreground),
-                    ),
-            ),
-        )
+        .child(content)
 }
 
 #[cfg(windows)]

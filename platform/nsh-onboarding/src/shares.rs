@@ -141,6 +141,21 @@ impl Controller {
     }
 }
 
+pub(crate) fn accept_drop(ui: Ui, event: &element::FileDropEvent) {
+    if event.uris.is_empty() {
+        return;
+    }
+    match event
+        .uris
+        .iter()
+        .map(|uri| FileSelection::path_from_drop(uri))
+        .collect()
+    {
+        Some(paths) => ui.send(crate::node::Action::Files(Action::Select(paths))),
+        None => ui.message.set("无法读取拖入的文件。".into()),
+    }
+}
+
 pub(crate) fn panel(ui: Ui, snapshot: Snapshot) -> AnyElement {
     let send = move |action| ui.send(crate::node::Action::Files(action));
     let receiving = snapshot.receiving;
@@ -162,20 +177,6 @@ pub(crate) fn panel(ui: Ui, snapshot: Snapshot) -> AnyElement {
                 .p_4()
                 .rounded(px(8.0))
                 .bg(move || nsh_base::theme().muted)
-                .on_file_drop(move |event: &element::FileDropEvent| {
-                    if event.uris.is_empty() {
-                        return;
-                    }
-                    match event
-                        .uris
-                        .iter()
-                        .map(|uri| FileSelection::path_from_drop(uri))
-                        .collect()
-                    {
-                        Some(paths) => send(Action::Select(paths)),
-                        None => ui.message.set("无法读取拖入的文件。".into()),
-                    }
-                })
                 .child(text("将文件拖到这里"))
                 .child(file_picker::button(
                     "选择文件…",
