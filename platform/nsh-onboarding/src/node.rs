@@ -99,7 +99,9 @@ pub enum Action {
     #[cfg(windows)]
     DesktopInput(crate::desktop_input::Action),
     #[cfg(windows)]
-    PingMember(NetworkAnchor, EndpointId),
+    StartPing(NetworkAnchor, EndpointId),
+    #[cfg(windows)]
+    StopPing(NetworkAnchor, EndpointId),
     #[cfg(windows)]
     Quit(oneshot::Sender<Result<(), String>>),
 }
@@ -254,10 +256,12 @@ impl Controller {
             #[cfg(windows)]
             Action::DesktopInput(action) => action.run(self.client()?).await?,
             #[cfg(windows)]
-            Action::PingMember(network, peer) => {
+            Action::StartPing(network, peer) => {
                 let client = self.client.clone().ok_or("节点尚未打开")?;
-                self.links.ping(client, self.state.clone(), network, peer);
+                self.links.start_ping(client, self.state.clone(), network, peer);
             }
+            #[cfg(windows)]
+            Action::StopPing(network, peer) => self.links.stop_ping(&self.state, network, peer),
             Action::Create(name) => {
                 let alias = optional_alias(&name)?;
                 self.require_new()?;
@@ -523,7 +527,7 @@ impl Controller {
         }
     }
 
-    async fn refresh(&self) {
+    async fn refresh(&mut self) {
         let Some(client) = &self.client else { return };
         let status = client.status().await;
         let stage = if !status.recovery_saved {
@@ -592,22 +596,21 @@ impl Controller {
         } else {
             None
         };
-        self.change(|state| {
-            state.administrator = administrator;
-            state.holds_genesis = holds_genesis;
-            state.devices = devices;
-            state.requests = requests;
-            state.display_name = status.display_name;
-            state.has_device_alias = status.has_device_alias;
-            state.stage = stage;
-            state.clipboard = clipboard;
-            #[cfg(windows)]
-            {
-                state.files = files;
-                state.desktop_input = desktop_input;
-                state.links.refresh(links, self.links.log_error());
-            }
-        });
+        let mut state = self.state.lock().expect("onboarding view state");
+        state.administrator = administrator;
+        state.holds_genesis = holds_genesis;
+        state.devices = devices;
+        state.requests = requests;
+        state.display_name = status.display_name;
+        state.has_device_alias = status.has_device_alias;
+        state.stage = stage;
+        state.clipboard = clipboard;
+        #[cfg(windows)]
+        {
+            state.files = files;
+            state.desktop_input = desktop_input;
+            self.links.refresh(&mut state.links, links);
+        }
     }
 }
 

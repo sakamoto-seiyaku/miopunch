@@ -17,7 +17,10 @@ use nsh_core::{
     element::{self, AnyElement},
     prelude::*,
 };
-use tokio::task::JoinSet;
+use tokio::{
+    task::{AbortHandle, Id, JoinSet},
+    time::{Instant, sleep_until},
+};
 
 use crate::{Ui, control, name_and_short_id, node, shell_path};
 
@@ -30,9 +33,9 @@ pub(crate) struct Snapshot {
 }
 
 #[derive(Clone, PartialEq)]
-enum Ping {
-    Running(u64),
-    Finished(MemberPing),
+struct Ping {
+    task: Option<Id>,
+    last: Option<MemberPing>,
 }
 
 impl Snapshot {
@@ -63,7 +66,7 @@ impl Snapshot {
 pub(crate) struct Controller {
     log: Option<LinkLog>,
     tasks: JoinSet<()>,
-    next_ping: u64,
+    running: BTreeMap<EndpointId, AbortHandle>,
 }
 
 impl Controller {
@@ -82,60 +85,114 @@ impl Controller {
         Self {
             log,
             tasks: JoinSet::new(),
-            next_ping: 0,
+            running: BTreeMap::new(),
         }
     }
 
-    pub(crate) fn log_error(&self) -> Option<String> {
-        self.log
-            .as_ref()?
-            .error()
-            .map(|error| format!("日志写入失败 · {error}"))
+    pub(crate) fn refresh(&mut self, view: &mut Snapshot, current: Option<MemberLinks>) {
+        let log_error = self.log.as_ref().and_then(LinkLog::error);
+        view.refresh(
+            current,
+            log_error.map(|error| format!("日志写入失败 · {error}")),
+        );
+        self.running.retain(|peer, handle| {
+            let active = view.pings.get(peer).and_then(|ping| ping.task) == Some(handle.id());
+            if !active {
+                handle.abort();
+            }
+            active
+        });
+        while self.tasks.try_join_next().is_some() {}
     }
 
-    pub(crate) fn ping(
+    pub(crate) fn start_ping(
         &mut self,
         client: Arc<NativeClient>,
         view: Arc<Mutex<node::Snapshot>>,
         network: NetworkAnchor,
         peer: EndpointId,
     ) {
-        while self.tasks.try_join_next().is_some() {}
-        let request = {
-            let mut state = view.lock().expect("onboarding view state");
-            if !state.links.contains(network, peer)
-                || matches!(state.links.pings.get(&peer), Some(Ping::Running(_)))
-            {
-                return;
-            }
-            self.next_ping += 1;
-            state
+        let mut state = view.lock().expect("onboarding view state");
+        if !state.links.contains(network, peer)
+            || state
                 .links
                 .pings
-                .insert(peer, Ping::Running(self.next_ping));
-            self.next_ping
-        };
-        self.tasks.spawn(async move {
-            let result = client.ping_member(peer).await;
-            let current = client.member_links().await;
-            let mut state = view.lock().expect("onboarding view state");
-            if state.links.pings.get(&peer) != Some(&Ping::Running(request)) {
-                return;
-            }
-            if result.network == network
-                && current.network == network
-                && current.peers.iter().any(|row| row.peer == peer)
-                && state.links.contains(network, peer)
-            {
-                state.links.pings.insert(peer, Ping::Finished(result));
-            } else {
-                state.links.pings.remove(&peer);
+                .get(&peer)
+                .is_some_and(|ping| ping.task.is_some())
+        {
+            return;
+        }
+        let task_view = view.clone();
+        let task = self.tasks.spawn(async move {
+            let id = tokio::task::id();
+            loop {
+                if task_view
+                    .lock()
+                    .expect("onboarding view state")
+                    .links
+                    .pings
+                    .get(&peer)
+                    .and_then(|ping| ping.task)
+                    != Some(id)
+                {
+                    return;
+                }
+                let next = Instant::now() + Duration::from_secs(1);
+                let result = client.ping_member(peer).await;
+                let current = client.member_links().await;
+                {
+                    let mut state = task_view.lock().expect("onboarding view state");
+                    let Some(ping) = state
+                        .links
+                        .pings
+                        .get_mut(&peer)
+                        .filter(|ping| ping.task == Some(id))
+                    else {
+                        return;
+                    };
+                    if result.network != network
+                        || current.network != network
+                        || !current.peers.iter().any(|row| row.peer == peer)
+                    {
+                        state.links.pings.remove(&peer);
+                        return;
+                    }
+                    ping.last = Some(result);
+                }
+                sleep_until(next).await;
             }
         });
+        state.links.pings.insert(
+            peer,
+            Ping {
+                task: Some(task.id()),
+                last: None,
+            },
+        );
+        if let Some(previous) = self.running.insert(peer, task) {
+            previous.abort();
+        }
+    }
+
+    pub(crate) fn stop_ping(
+        &mut self,
+        view: &Mutex<node::Snapshot>,
+        network: NetworkAnchor,
+        peer: EndpointId,
+    ) {
+        let mut state = view.lock().expect("onboarding view state");
+        if state.links.contains(network, peer)
+            && let Some(ping) = state.links.pings.get_mut(&peer)
+            && ping.task.take().is_some()
+            && let Some(handle) = self.running.remove(&peer)
+        {
+            handle.abort();
+        }
     }
 
     pub(crate) async fn stop_pings(&mut self) {
         self.tasks.shutdown().await;
+        self.running.clear();
     }
 
     pub(crate) fn finish_log(&mut self) {
@@ -251,11 +308,14 @@ impl Panel {
         } else {
             row = row.child(text("0 条会话 · 0 条数据路径 · 当前无连接"));
         }
-        if matches!(ping, Some(Ping::Running(_))) {
-            actions = actions.child(text("Ping 进行中…"));
+        let running = ping.is_some_and(|ping| ping.task.is_some());
+        if running {
+            actions = actions.child(control("停止 Ping", move || {
+                ui.send(node::Action::StopPing(network, peer))
+            }));
         } else {
             actions = actions.child(control("Ping", move || {
-                ui.send(node::Action::PingMember(network, peer))
+                ui.send(node::Action::StartPing(network, peer))
             }));
         }
         row = row.child(actions);
@@ -280,8 +340,10 @@ impl Panel {
                 )));
             }
         }
-        if let Some(Ping::Finished(result)) = ping {
+        if let Some(result) = ping.and_then(|ping| ping.last.as_ref()) {
             row = row.child(text(ping_message(result)));
+        } else if running {
+            row = row.child(text("Ping 进行中…"));
         }
         row.into_element()
     }
