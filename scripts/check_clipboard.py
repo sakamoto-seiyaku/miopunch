@@ -402,7 +402,9 @@ def verify_files_after_revocation(runner, source, target):
 def verify_delayed_windows(runner, source, target):
     for host in [source, target]:
         status = host.call("clipboard_enable")
-        assert status["enabled"] and status["capability"]["formats"] == ["text/plain"]
+        assert status["enabled"] and set(status["capability"]["formats"]) == {
+            "text/plain", "text/html", "image/png"
+        }
         assert status["announced"] == status["body_bytes"] == 0
         assert host.send("expect", label="initial", bytes=128)["matches"]
     assert target.call("ping", address=source.address)["reply"] == "PONG"

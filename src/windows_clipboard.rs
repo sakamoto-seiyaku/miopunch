@@ -1,6 +1,8 @@
 //! Win32 clipboard owner on the interactive desktop.
 use super::*;
-use crate::clipboard::{MAX_TEXT_BYTES, OPERATION_TIMEOUT};
+use crate::clipboard::{
+    HtmlFragment, MAX_HTML_BYTES, MAX_PNG_BYTES, MAX_TEXT_BYTES, OPERATION_TIMEOUT,
+};
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
@@ -11,6 +13,11 @@ use std::{
 };
 
 type Handle = *mut c_void;
+
+#[path = "windows_clipboard_html.rs"]
+mod html;
+#[path = "windows_clipboard_image.rs"]
+mod image;
 
 #[repr(C)]
 struct UserFlags {
@@ -86,6 +93,8 @@ unsafe extern "system" {
     fn CloseClipboard() -> i32;
     fn EmptyClipboard() -> i32;
     fn IsClipboardFormatAvailable(format: u32) -> i32;
+    fn RegisterClipboardFormatW(name: *const u16) -> u32;
+    fn EnumClipboardFormats(format: u32) -> u32;
     fn GetClipboardData(format: u32) -> Handle;
     fn SetClipboardData(format: u32, data: Handle) -> Handle;
 }
@@ -104,6 +113,8 @@ unsafe extern "system" {
 
 const WM_POWERBROADCAST: u32 = 0x218;
 const UNICODE_TEXT: u32 = 13;
+const DIB: u32 = 8;
+const DIB_V5: u32 = 17;
 const WM_DESTROY: u32 = 0x0002;
 const WM_CLOSE: u32 = 0x0010;
 const WM_TIMER: u32 = 0x0113;
@@ -148,19 +159,77 @@ fn identity() -> Identity {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Observation {
     snapshot: Snapshot,
     identity: Identity,
 }
 
 enum Command {
-    Read(SourceRead, oneshot::Sender<Result<String, ClipboardError>>),
+    Read(SourceRead, oneshot::Sender<Result<Vec<u8>, ClipboardError>>),
     Install(
         Arc<DelayedEntry>,
         HostRevision,
+        Vec<Format>,
         oneshot::Sender<Result<(), ClipboardError>>,
     ),
+}
+
+#[derive(Clone, Copy)]
+struct FormatIds {
+    html: u32,
+    png: u32,
+}
+
+impl FormatIds {
+    fn register() -> Self {
+        Self {
+            html: unsafe { RegisterClipboardFormatW(::windows::core::w!("HTML Format").as_ptr()) },
+            png: unsafe { RegisterClipboardFormatW(::windows::core::w!("PNG").as_ptr()) },
+        }
+    }
+
+    fn available(self) -> Vec<Format> {
+        let mut formats = vec![Format::PlainUtf8];
+        if self.html != 0 {
+            formats.push(Format::HtmlFragment);
+        }
+        formats.push(Format::ImagePng);
+        formats
+    }
+
+    fn observed(self) -> Vec<Format> {
+        let mut formats = Vec::new();
+        if available(self.html) {
+            formats.push(Format::HtmlFragment);
+        }
+        if available(self.png) || available(DIB_V5) || available(DIB) {
+            formats.push(Format::ImagePng);
+        }
+        if available(UNICODE_TEXT) {
+            formats.push(Format::PlainUtf8);
+        }
+        formats
+    }
+
+    fn render_slots(self, formats: &[Format]) -> Vec<(u32, Format)> {
+        [
+            (self.html, Format::HtmlFragment),
+            (self.png, Format::ImagePng),
+            (DIB_V5, Format::ImagePng),
+            (UNICODE_TEXT, Format::PlainUtf8),
+        ]
+        .into_iter()
+        .filter(|(id, format)| *id != 0 && formats.contains(format))
+        .collect()
+    }
+}
+
+struct Installed {
+    entry: Arc<DelayedEntry>,
+    pending: Vec<(u32, Format)>,
+    materialized: bool,
+    image: Option<Arc<image::PngAndDib>>,
 }
 
 struct Window {
@@ -169,7 +238,8 @@ struct Window {
     requests: mpsc::Sender<RenderRequest>,
     changes: watch::Sender<Snapshot>,
     observed: Arc<Mutex<Observation>>,
-    installed: RefCell<Option<(Arc<DelayedEntry>, bool)>>,
+    formats: FormatIds,
+    installed: RefCell<Option<Installed>>,
     reader_rendered: Cell<Option<Identity>>,
     tokio: tokio::runtime::Handle,
     rendered: Arc<dyn Fn(Result<(), ClipboardError>) + Send + Sync>,
@@ -195,11 +265,7 @@ unsafe extern "system" fn window_proc(
             }
             WM_CLIPBOARDUPDATE => owner.clipboard_changed(window),
             WM_RELAY_COMMAND => owner.commands(window),
-            WM_RENDERFORMAT => {
-                if wparam == UNICODE_TEXT as usize {
-                    owner.render(window);
-                }
-            }
+            WM_RENDERFORMAT => owner.render(window, wparam as u32),
             WM_RENDERALLFORMATS => owner.render_all(window),
             WM_DESTROYCLIPBOARD => owner.lost_owner(),
             WM_TIMER => owner.discard_retired(window),
@@ -218,10 +284,13 @@ impl Window {
         let mut observed = self.observed.lock().unwrap();
         let snapshot = Snapshot {
             revision: HostRevision(observed.snapshot.revision.0.wrapping_add(1)),
-            text: unsafe { IsClipboardFormatAvailable(UNICODE_TEXT) } != 0,
+            formats: self.formats.observed(),
             owned: identity.owner == window as usize,
         };
-        *observed = Observation { snapshot, identity };
+        *observed = Observation {
+            snapshot: snapshot.clone(),
+            identity,
+        };
         snapshot
     }
 
@@ -241,28 +310,36 @@ impl Window {
     }
 
     fn check_revision(&self, revision: HostRevision) -> Result<Snapshot, ClipboardError> {
-        let observed = *self.observed.lock().unwrap();
+        let observed = self.observed.lock().unwrap();
         if observed.snapshot.revision != revision || observed.identity != identity() {
             return Err(ClipboardError::SnapshotChanged);
         }
-        Ok(observed.snapshot)
+        Ok(observed.snapshot.clone())
     }
 
     fn read_if_current(
         &self,
         window: Handle,
         request: SourceRead,
-    ) -> Result<String, ClipboardError> {
+    ) -> Result<Vec<u8>, ClipboardError> {
         let _guard = ClipboardGuard::open(window)?;
         let expected = self.check_revision(request.revision)?;
-        if expected.owned || !expected.text {
+        if expected.owned || !expected.formats.contains(&request.format) {
             return Err(ClipboardError::Gone);
         }
         let before = identity();
         // A delayed source app may block inside GetClipboardData. Start the
         // read under current authority, then release the permit before Win32.
         request.authorize()?;
-        let result = read_unicode();
+        let result = match request.format {
+            Format::PlainUtf8 => read_unicode().map(String::into_bytes),
+            Format::HtmlFragment => read_global(
+                self.formats.html,
+                MAX_HTML_BYTES + html::MAX_HEADER_BYTES,
+                |bytes| html::parse(bytes).map(|fragment| fragment.to_wire()),
+            ),
+            Format::ImagePng => read_image(self.formats.png),
+        };
         let after = identity();
         // GetClipboardData may ask the original application to materialize an
         // advertised format. The reader owns this transaction across both checks.
@@ -278,27 +355,38 @@ impl Window {
         window: Handle,
         delayed: Arc<DelayedEntry>,
         expected: HostRevision,
+        formats: Vec<Format>,
     ) -> Result<(), ClipboardError> {
         let _guard = ClipboardGuard::open(window)?;
         self.check_revision(expected)?;
+        let pending = self.formats.render_slots(&formats);
         delayed.apply(|| {
             if unsafe { EmptyClipboard() } == 0 {
                 return Err(ClipboardError::Write);
             }
-            unsafe { SetClipboardData(UNICODE_TEXT, null_mut()) };
+            for (format, _) in &pending {
+                unsafe { SetClipboardData(*format, null_mut()) };
+            }
             let current = identity();
-            if current.owner != window as usize
-                || unsafe { IsClipboardFormatAvailable(UNICODE_TEXT) } == 0
-            {
+            let mut observed = self.observed.lock().unwrap();
+            observed.snapshot.owned = current.owner == window as usize;
+            observed.snapshot.formats = formats;
+            observed.identity = current;
+            if !observed.snapshot.owned || pending.iter().any(|(format, _)| !available(*format)) {
+                drop(observed);
+                if current.owner == window as usize {
+                    unsafe { EmptyClipboard() };
+                }
                 return Err(ClipboardError::Write);
             }
-            let mut observed = self.observed.lock().unwrap();
-            observed.snapshot.owned = true;
-            observed.snapshot.text = true;
-            observed.identity = current;
             Ok(())
         })?;
-        self.installed.replace(Some((delayed, false)));
+        self.installed.replace(Some(Installed {
+            entry: delayed,
+            pending,
+            materialized: false,
+            image: None,
+        }));
         Ok(())
     }
 
@@ -308,51 +396,109 @@ impl Window {
                 Command::Read(request, reply) if !reply.is_closed() => {
                     let _ = reply.send(self.read_if_current(window, request));
                 }
-                Command::Install(entry, expected, reply) if !reply.is_closed() => {
-                    let _ = reply.send(self.install(window, entry, expected));
+                Command::Install(entry, expected, formats, reply) if !reply.is_closed() => {
+                    let _ = reply.send(self.install(window, entry, expected, formats));
                 }
                 _ => {}
             }
         }
     }
 
-    fn render(&self, window: Handle) {
-        let Some((entry, false)) = self.installed.borrow().clone() else {
+    fn render(&self, window: Handle, id: u32) {
+        let Some((entry, format, cached_image)) =
+            self.installed.borrow().as_ref().and_then(|installed| {
+                let format = installed.pending.iter().find(|(slot, _)| *slot == id)?.1;
+                Some((installed.entry.clone(), format, installed.image.clone()))
+            })
+        else {
             return;
         };
-        let result = self.render_entry(window, &entry);
-        match result {
-            Ok(()) => {
-                self.installed.replace(Some((entry, true)));
+        let result = self.render_entry(window, &entry, id, format, cached_image);
+        match &result {
+            Ok(image) => {
+                if let Some(installed) = self.installed.borrow_mut().as_mut() {
+                    installed.pending.retain(|(slot, _)| *slot != id);
+                    installed.materialized = true;
+                    if format == Format::ImagePng {
+                        installed.image = installed
+                            .pending
+                            .iter()
+                            .any(|(_, format)| *format == Format::ImagePng)
+                            .then(|| image.clone())
+                            .flatten();
+                    }
+                }
             }
             Err(
                 ClipboardError::Gone
                 | ClipboardError::Denied
                 | ClipboardError::Disabled
-                | ClipboardError::Unsupported
                 | ClipboardError::SnapshotChanged,
             ) => entry.retire(),
             Err(_) => {}
         }
-        (self.rendered)(result);
+        (self.rendered)(result.map(drop));
     }
 
     fn render_entry(
         &self,
         window: Handle,
         entry: &Arc<DelayedEntry>,
-    ) -> Result<(), ClipboardError> {
+        id: u32,
+        format: Format,
+        cached_image: Option<Arc<image::PngAndDib>>,
+    ) -> Result<Option<Arc<image::PngAndDib>>, ClipboardError> {
         entry.apply(|| Ok(()))?;
+        let mut image = None;
+        let data = match format {
+            Format::PlainUtf8 => {
+                let body = self.fetch(entry, format)?;
+                let text = std::str::from_utf8(&body).map_err(|_| ClipboardError::Protocol)?;
+                let mut bytes = Vec::with_capacity(body.len() * 2 + 2);
+                for unit in text.encode_utf16().chain(std::iter::once(0)) {
+                    bytes.extend_from_slice(&unit.to_le_bytes());
+                }
+                bytes
+            }
+            Format::HtmlFragment => {
+                let body = self.fetch(entry, format)?;
+                html::encode(&HtmlFragment::from_wire(&body)?)
+            }
+            Format::ImagePng => {
+                image = Some(match cached_image {
+                    Some(image) => image,
+                    None => Arc::new(image::decode(self.fetch(entry, format)?)?),
+                });
+                Vec::new()
+            }
+        };
+        entry.apply(|| {
+            if unsafe { GetClipboardOwner() } != window {
+                return Err(ClipboardError::Gone);
+            }
+            let bytes = match &image {
+                Some(image) if id == DIB_V5 => &image.dib,
+                Some(image) => &image.png,
+                None => &data,
+            };
+            // The requester already holds the clipboard during WM_RENDERFORMAT.
+            write_global(id, bytes)
+        })?;
+        Ok(image)
+    }
+
+    fn fetch(&self, entry: &Arc<DelayedEntry>, format: Format) -> Result<Vec<u8>, ClipboardError> {
         let deadline = entry.deadline().min(Instant::now() + OPERATION_TIMEOUT);
         let (reply, result) = oneshot::channel();
         self.requests
             .try_send(RenderRequest {
                 entry: entry.clone(),
+                format,
                 deadline,
                 reply,
             })
             .map_err(|_| ClipboardError::Busy)?;
-        let text = self.tokio.block_on(async {
+        self.tokio.block_on(async {
             tokio::select! {
                 biased;
                 _ = entry.cancel.cancelled() => Err(ClipboardError::Gone),
@@ -361,29 +507,30 @@ impl Window {
                         .map_err(|_| ClipboardError::Stopped)?
                 },
             }
-        })?;
-        entry.apply(|| {
-            if unsafe { GetClipboardOwner() } != window {
-                return Err(ClipboardError::Gone);
-            }
-            // WM_RENDERFORMAT is sent while the requesting process has the
-            // clipboard open. Set the handle directly for that reader.
-            write_unicode(&text)
         })
     }
 
     fn lost_owner(&self) {
-        if let Some((entry, _)) = self.installed.take() {
-            entry.retire();
+        if let Some(installed) = self.installed.take() {
+            installed.entry.retire();
         }
     }
 
     fn discard_retired(&self, window: Handle) {
-        let Some((entry, false)) = self.installed.borrow().clone() else {
+        let Some((entry, materialized)) = self
+            .installed
+            .borrow()
+            .as_ref()
+            .map(|installed| (installed.entry.clone(), installed.materialized))
+        else {
             return;
         };
-        if entry.apply(|| Ok(())).is_err()
-            && let Ok(_guard) = ClipboardGuard::open(window)
+        if entry.apply(|| Ok(())).is_ok() {
+            return;
+        }
+        if materialized {
+            self.lost_owner();
+        } else if let Ok(_guard) = ClipboardGuard::open(window)
             && unsafe { GetClipboardOwner() } == window
         {
             unsafe { EmptyClipboard() };
@@ -482,6 +629,7 @@ pub(crate) struct RelayHost {
     window: usize,
     commands: SyncSender<Command>,
     observed: Arc<Mutex<Observation>>,
+    formats: FormatIds,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -493,21 +641,23 @@ impl RelayHost {
     ) -> Result<(Arc<Self>, watch::Receiver<Snapshot>), ClipboardError> {
         let snapshot = Snapshot {
             revision: HostRevision(0),
-            text: false,
+            formats: Vec::new(),
             owned: false,
         };
-        let (changes, observer) = watch::channel(snapshot);
+        let (changes, observer) = watch::channel(snapshot.clone());
         let (commands, receiver) = sync_channel(16);
         let observed = Arc::new(Mutex::new(Observation {
             snapshot,
             identity: identity(),
         }));
+        let formats = FormatIds::register();
         let owner = Window {
             commands: receiver,
             wake,
             requests,
             changes,
             observed: observed.clone(),
+            formats,
             installed: RefCell::new(None),
             reader_rendered: Cell::new(None),
             tokio: tokio::runtime::Handle::current(),
@@ -524,6 +674,7 @@ impl RelayHost {
                     window,
                     commands,
                     observed,
+                    formats,
                     thread: Mutex::new(Some(thread)),
                 }),
                 observer,
@@ -536,11 +687,15 @@ impl RelayHost {
     }
 
     pub fn observed(&self) -> Snapshot {
-        self.observed.lock().unwrap().snapshot
+        self.observed.lock().unwrap().snapshot.clone()
+    }
+
+    pub fn formats(&self) -> Vec<Format> {
+        self.formats.available()
     }
 
     pub fn still_current(&self, revision: HostRevision) -> bool {
-        let current = *self.observed.lock().unwrap();
+        let current = self.observed.lock().unwrap();
         !current.snapshot.owned
             && current.snapshot.revision == revision
             && current.identity == identity()
@@ -556,7 +711,7 @@ impl RelayHost {
         Ok(())
     }
 
-    pub async fn read_if_current(&self, request: SourceRead) -> Result<String, ClipboardError> {
+    pub async fn read_if_current(&self, request: SourceRead) -> Result<Vec<u8>, ClipboardError> {
         let (reply, result) = oneshot::channel();
         self.post(Command::Read(request, reply))?;
         result.await.map_err(|_| ClipboardError::Stopped)?
@@ -566,9 +721,10 @@ impl RelayHost {
         &self,
         entry: Arc<DelayedEntry>,
         expected: HostRevision,
+        formats: Vec<Format>,
     ) -> Result<(), ClipboardError> {
         let (reply, result) = oneshot::channel();
-        self.post(Command::Install(entry, expected, reply))?;
+        self.post(Command::Install(entry, expected, formats, reply))?;
         result.await.map_err(|_| ClipboardError::Stopped)?
     }
 
@@ -591,7 +747,7 @@ impl Drop for RelayHost {
 
 pub(crate) fn capability() -> ClipboardCapability {
     match interactive() {
-        Ok(()) => ClipboardCapability::available("windows/delayed-unicode"),
+        Ok(()) => available_capability(),
         Err(error) => {
             ClipboardCapability::unavailable("windows/delayed-unicode", error.to_string())
         }
@@ -600,12 +756,23 @@ pub(crate) fn capability() -> ClipboardCapability {
 
 pub(crate) async fn current_capability() -> ClipboardCapability {
     match tokio::task::spawn_blocking(|| ClipboardGuard::open(null_mut()).map(drop)).await {
-        Ok(Ok(())) => ClipboardCapability::available("windows/delayed-unicode"),
+        Ok(Ok(())) => available_capability(),
         _ => ClipboardCapability::unavailable(
             "windows/delayed-unicode",
             ClipboardError::Unavailable.to_string(),
         ),
     }
+}
+
+fn available_capability() -> ClipboardCapability {
+    ClipboardCapability::with_formats(
+        "windows/delayed-unicode",
+        &FormatIds::register().available(),
+    )
+}
+
+fn available(format: u32) -> bool {
+    format != 0 && unsafe { IsClipboardFormatAvailable(format) } != 0
 }
 
 fn desktop_name(handle: Handle) -> Option<Vec<u16>> {
@@ -695,11 +862,9 @@ fn read_unicode() -> Result<String, ClipboardError> {
         Ok(text)
     }
 }
-fn write_unicode(text: &str) -> Result<(), ClipboardError> {
-    clipboard::validate_text(text)?;
-    let units: Vec<_> = text.encode_utf16().chain(std::iter::once(0)).collect();
+fn write_global(format: u32, bytes: &[u8]) -> Result<(), ClipboardError> {
     unsafe {
-        let memory = GlobalAlloc(2, units.len() * 2); // GMEM_MOVEABLE
+        let memory = GlobalAlloc(2, bytes.len()); // GMEM_MOVEABLE
         if memory.is_null() {
             return Err(ClipboardError::Write);
         }
@@ -708,13 +873,69 @@ fn write_unicode(text: &str) -> Result<(), ClipboardError> {
             GlobalFree(memory);
             return Err(ClipboardError::Write);
         }
-        std::ptr::copy_nonoverlapping(units.as_ptr(), pointer.cast::<u16>(), units.len());
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.cast::<u8>(), bytes.len());
         GlobalUnlock(memory);
-        if SetClipboardData(UNICODE_TEXT, memory).is_null() {
+        if SetClipboardData(format, memory).is_null() {
             GlobalFree(memory);
             return Err(ClipboardError::Write);
         }
         // The system owns memory after successful SetClipboardData.
     }
     Ok(())
+}
+
+fn read_global<T>(
+    format: u32,
+    limit: usize,
+    read: impl FnOnce(&[u8]) -> Result<T, ClipboardError>,
+) -> Result<T, ClipboardError> {
+    if !available(format) {
+        return Err(ClipboardError::Unsupported);
+    }
+    unsafe {
+        let memory = GetClipboardData(format);
+        if memory.is_null() {
+            return Err(ClipboardError::Read);
+        }
+        let len = GlobalSize(memory).min(limit);
+        let pointer = GlobalLock(memory);
+        if pointer.is_null() {
+            return Err(ClipboardError::Read);
+        }
+        let result = read(std::slice::from_raw_parts(pointer.cast::<u8>(), len));
+        GlobalUnlock(memory);
+        result
+    }
+}
+
+fn read_image(png: u32) -> Result<Vec<u8>, ClipboardError> {
+    // Explicit formats precede synthesized conversions in the Win32 order.
+    let mut ordered = Vec::new();
+    let mut id = 0;
+    loop {
+        id = unsafe { EnumClipboardFormats(id) };
+        if id == 0 {
+            break;
+        }
+        if id == png || id == DIB || id == DIB_V5 {
+            ordered.push(id);
+        }
+    }
+    // Prefer the explicit PNG, which can carry transparency absent in a DIB.
+    if let Some(index) = ordered.iter().position(|format| *format == png) {
+        ordered[..=index].rotate_right(1);
+    }
+    let mut last_error = ClipboardError::Unsupported;
+    for id in ordered {
+        let body = if id == png {
+            read_global(id, MAX_PNG_BYTES, image::read_png)
+        } else {
+            read_global(id, image::MAX_DIB_BYTES, image::dib_to_png)
+        };
+        match body {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
 }

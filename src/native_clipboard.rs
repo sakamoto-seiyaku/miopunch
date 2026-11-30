@@ -213,7 +213,7 @@ impl NativeClipboard {
                 _ = session.cancel.cancelled() => break,
                 updated = changes.changed() => {
                     if updated.is_err() { break; }
-                    let change = *changes.borrow_and_update();
+                    let change = changes.borrow_and_update().clone();
                     if change.owned { continue; }
                     let entry = self.local_changed(change);
                     if let Some(previous) = notification.take() { previous.abort(); }
@@ -264,24 +264,27 @@ impl NativeClipboard {
         state.source_cancel = CancellationToken::new();
         state
             .local
-            .publish(snapshot.revision, snapshot.text, Instant::now())
+            .publish(snapshot.revision, snapshot.formats, Instant::now())
     }
 
     fn backing(
         &self,
         session: &Session,
         entry: EntryRef,
+        format: Option<Format>,
     ) -> Result<(HostRevision, CancellationToken), ClipboardError> {
         let state = self.state.lock().unwrap();
         let revision = state
             .local
             .backing(entry, Instant::now())
             .ok_or(ClipboardError::Gone)?;
-        if session.host.still_current(revision) {
-            Ok((revision, state.source_cancel.clone()))
-        } else {
-            Err(ClipboardError::Gone)
+        if !session.host.still_current(revision) {
+            return Err(ClipboardError::Gone);
         }
+        if format.is_some_and(|format| !state.local.advertises(format)) {
+            return Err(ClipboardError::Unsupported);
+        }
+        Ok((revision, state.source_cancel.clone()))
     }
 
     async fn participants(&self, session: &Session) -> Vec<Arc<PeerPermit>> {
@@ -313,7 +316,7 @@ impl NativeClipboard {
         let deadline = Instant::now() + OPERATION_TIMEOUT;
         let result = bounded(session, &permit.cancel, deadline, async {
             let (connection, mut stream) = outgoing(session, &permit).await?;
-            self.backing(session, entry)?;
+            self.backing(session, entry, None)?;
             permit.apply(|| Ok(()))?;
             clipboard::send(
                 &mut stream,
@@ -363,16 +366,24 @@ impl NativeClipboard {
                 .await
                 .map_err(|_| ClipboardError::Transport)?;
             let hello = clipboard::read_hello(&mut stream).await;
+            let multi_format = hello.as_ref().is_ok_and(|hello| hello.multi_format);
             let permit = match (hello, &session) {
-                (Ok(()), Some(session)) => self.authority(session, peer).await,
-                (Ok(()), None) => Err(ClipboardError::Disabled),
+                (Ok(_), Some(session)) => self.authority(session, peer).await,
+                (Ok(_), None) => Err(ClipboardError::Disabled),
                 (Err(error), _) => Err(error),
             };
             let ready = permit
                 .as_ref()
                 .map_err(|error| *error)
                 .and_then(|permit| permit.apply(|| Ok(())));
-            if let Err(error) = clipboard::write_ready(&mut stream, ready).await {
+            let mut formats = session
+                .as_ref()
+                .map(|session| session.host.formats())
+                .unwrap_or_default();
+            if !multi_format {
+                formats.retain(|format| *format == Format::PlainUtf8);
+            }
+            if let Err(error) = clipboard::write_ready(&mut stream, ready, &formats).await {
                 finish(&mut stream)?;
                 if !connection.is_member() {
                     connection.wait_for_drain().await;
@@ -407,7 +418,7 @@ impl NativeClipboard {
                     }
                 }
                 Request::Current => {
-                    let response = match self.current_offer(session, &permit) {
+                    let response = match self.current_offer(session, &permit, &formats) {
                         Ok(offer) => Reply::Current { offer },
                         Err(error) => error.into(),
                     };
@@ -435,16 +446,29 @@ impl NativeClipboard {
                         return Err(error);
                     }
                 }
-                Request::Fetch {
-                    entry,
-                    format: Format::PlainUtf8,
-                } => {
+                Request::Fetch { entry, format } => {
+                    if !formats.contains(&format) {
+                        clipboard::send(&mut stream, &Reply::from(ClipboardError::Unsupported))
+                            .await?;
+                        finish(&mut stream)?;
+                        if !connection.is_member() {
+                            connection.wait_for_drain().await;
+                        }
+                        return Err(ClipboardError::Unsupported);
+                    }
                     let entry = EntryRef {
                         source: self.state.lock().unwrap().local.source(),
                         version: entry,
                     };
                     let response = self
-                        .serve_fetch(session, &permit, entry, deadline.into_std(), &mut stream)
+                        .serve_fetch(
+                            session,
+                            &permit,
+                            entry,
+                            format,
+                            deadline.into_std(),
+                            &mut stream,
+                        )
                         .await;
                     if let Err(error) = response {
                         self.state.lock().unwrap().status.failed += 1;
@@ -465,18 +489,22 @@ impl NativeClipboard {
         &self,
         session: &Session,
         permit: &PeerPermit,
+        formats: &[Format],
     ) -> Result<Option<Offer>, ClipboardError> {
         let state = self.state.lock().unwrap();
         permit.apply(|| {
             let local = &state.local;
-            Ok(local.offer(Instant::now()).filter(|offer| {
+            Ok(local.offer(Instant::now()).and_then(|mut offer| {
+                offer.formats.retain(|format| formats.contains(format));
                 let key = EntryRef {
                     source: local.source(),
                     version: offer.entry,
                 };
-                local
-                    .backing(key, Instant::now())
-                    .is_some_and(|revision| session.host.still_current(revision))
+                (!offer.formats.is_empty()
+                    && local
+                        .backing(key, Instant::now())
+                        .is_some_and(|revision| session.host.still_current(revision)))
+                .then_some(offer)
             }))
         })
     }
@@ -508,25 +536,27 @@ impl NativeClipboard {
         session: &Session,
         permit: &Arc<PeerPermit>,
         entry: EntryRef,
+        format: Format,
         deadline: Instant,
         stream: &mut DataStream,
     ) -> Result<(), ClipboardError> {
         let read = bounded(session, &permit.cancel, deadline, async {
-            let (revision, cancel) = self.backing(session, entry)?;
+            let (revision, cancel) = self.backing(session, entry, Some(format))?;
             let request = SourceRead {
                 revision,
+                format,
                 permit: permit.clone(),
                 cancel: cancel.clone(),
             };
-            let text = tokio::select! {
+            let body = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(ClipboardError::Gone),
-                result = self.source_text(session, permit, entry, request) => result,
+                result = self.source_body(session, permit, entry, request) => result,
             }?;
-            Ok((text, cancel))
+            Ok((body, cancel))
         })
         .await;
-        let (text, source) = match read {
+        let (body, source) = match read {
             Ok(read) => read,
             Err(error) => {
                 self.state.lock().unwrap().status.failed += 1;
@@ -539,7 +569,7 @@ impl NativeClipboard {
                 biased;
                 _ = source.cancelled() => Err(ClipboardError::Gone),
                 result = async {
-                    clipboard::write_body(stream, &text, |bytes| {
+                    clipboard::write_body(stream, format, &body, |bytes| {
                         self.state.lock().unwrap().status.body_bytes += bytes as u64;
                     }).await?;
                     self.finish_source(session, entry, permit, stream)
@@ -555,19 +585,20 @@ impl NativeClipboard {
         Ok(())
     }
 
-    async fn source_text(
+    async fn source_body(
         &self,
         session: &Session,
         permit: &PeerPermit,
         entry: EntryRef,
         request: SourceRead,
-    ) -> Result<String, ClipboardError> {
+    ) -> Result<Vec<u8>, ClipboardError> {
         permit.apply(|| Ok(()))?;
-        let text = session.host.read_if_current(request).await?;
-        clipboard::validate_text(&text)?;
+        let format = request.format;
+        let body = session.host.read_if_current(request).await?;
+        format.validate_body(&body)?;
         permit.apply(|| Ok(()))?;
-        self.backing(session, entry)?;
-        Ok(text)
+        self.backing(session, entry, Some(format))?;
+        Ok(body)
     }
 
     fn reserve_remote(
@@ -705,7 +736,9 @@ impl NativeClipboard {
                 if offer.entry != delayed.key.version {
                     return Err(ClipboardError::Gone);
                 }
-                if offer.formats != [Format::PlainUtf8] {
+                let mut formats = session.host.formats();
+                formats.retain(|format| offer.formats.contains(format));
+                if formats.is_empty() {
                     return Err(ClipboardError::Unsupported);
                 }
                 if offer.remaining_ms == 0 || u128::from(offer.remaining_ms) > ENTRY_TTL.as_millis()
@@ -715,7 +748,7 @@ impl NativeClipboard {
                 delayed.shorten_deadline(started + Duration::from_millis(offer.remaining_ms));
                 session
                     .host
-                    .install_delayed(delayed.clone(), expected)
+                    .install_delayed(delayed.clone(), expected, formats)
                     .await
             },
         )
@@ -762,13 +795,13 @@ impl NativeClipboard {
                     &mut stream,
                     &Request::Fetch {
                         entry: entry.key.version,
-                        format: Format::PlainUtf8,
+                        format: request.format,
                     },
                 )
                 .await?;
-                let text = clipboard::read_body(&mut stream).await;
+                let body = clipboard::read_body(&mut stream, request.format).await;
                 connection.end(b"clipboard data read");
-                entry.apply(|| text)
+                entry.apply(|| body)
             };
             tokio::select! {
                 _ = request.reply.closed() => return,

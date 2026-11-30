@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import subprocess
 
 from check_clipboard import Desktop, Host
 from check_clipboard_browser import Browser, BrowserRunner
@@ -27,10 +28,16 @@ class FormatsRunner(BrowserRunner):
             assert browser.call("clipboard_status")["capability"]["formats"] == []
             browser.call("copy_owned_png")
             self.until(lambda: browser_desktop.read() is None, "owned image has no text target")
+            image = subprocess.run(
+                [str(self.tools / "xclip"), "-selection", "clipboard", "-out", "-target", "image/png"],
+                env=browser_desktop.env, capture_output=True, check=True, timeout=3).stdout
+            assert image[:16] == b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR"
+            assert image[16:24] == b"\0\0\0\1\0\0\0\1"
             browser_desktop.copy("")
             assert browser_desktop.read() == ""
             assert native_desktop.read() == "M117 owned native format baseline"
             self.record("formats", "independent_system_formats", {"image_has_no_text": True,
+                        "png_target_contains_expected_dimensions": True,
                         "empty_text_target_exists": True, "other_selection_unchanged": True})
         finally:
             if hasattr(self, "browser"):

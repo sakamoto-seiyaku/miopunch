@@ -1,6 +1,6 @@
-//! The native relay's system boundary. Windows owns a delayed Unicode selection.
+//! The native relay's system boundary for delayed clipboard representations.
 use crate::{
-    clipboard::{self, ClipboardCapability, ClipboardError, EntryRef, HostRevision},
+    clipboard::{self, ClipboardCapability, ClipboardError, EntryRef, Format, HostRevision},
     service_policy::ServiceAccess,
 };
 use p2panda_core::VerifyingKey;
@@ -11,10 +11,10 @@ use std::{
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Snapshot {
     pub revision: HostRevision,
-    pub text: bool,
+    pub formats: Vec<Format>,
     pub owned: bool,
 }
 
@@ -95,6 +95,7 @@ impl PeerPermit {
 
 pub(crate) struct SourceRead {
     pub revision: HostRevision,
+    pub format: Format,
     pub permit: Arc<PeerPermit>,
     pub cancel: CancellationToken,
 }
@@ -160,8 +161,9 @@ impl DelayedEntry {
 
 pub(crate) struct RenderRequest {
     pub entry: Arc<DelayedEntry>,
+    pub format: Format,
     pub deadline: Instant,
-    pub reply: oneshot::Sender<Result<String, ClipboardError>>,
+    pub reply: oneshot::Sender<Result<Vec<u8>, ClipboardError>>,
 }
 
 #[cfg(target_os = "windows")]
@@ -190,7 +192,7 @@ impl RelayHost {
         false
     }
 
-    pub async fn read_if_current(&self, _: SourceRead) -> Result<String, ClipboardError> {
+    pub async fn read_if_current(&self, _: SourceRead) -> Result<Vec<u8>, ClipboardError> {
         Err(ClipboardError::Unsupported)
     }
 
@@ -198,8 +200,13 @@ impl RelayHost {
         &self,
         _: Arc<DelayedEntry>,
         _: HostRevision,
+        _: Vec<Format>,
     ) -> Result<(), ClipboardError> {
         Err(ClipboardError::Unsupported)
+    }
+
+    pub fn formats(&self) -> Vec<Format> {
+        Vec::new()
     }
 
     pub async fn close(&self) {}
