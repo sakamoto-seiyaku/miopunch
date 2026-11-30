@@ -182,21 +182,27 @@ async fn released_selection_saves_all_roots_only_in_the_chosen_folder() -> Resul
 }
 
 #[derive(Default)]
-struct RecordingHost(Mutex<Vec<Input>>);
+struct RecordingHost(Mutex<Vec<Input>>, Mutex<Point>, Mutex<Option<Vec<Rect>>>);
 
 impl DesktopHost for RecordingHost {
     fn interactive(&self) -> bool {
         true
     }
     fn monitors(&self) -> io::Result<Vec<Rect>> {
-        Ok(vec![Rect::new(0, 0, 100, 100)])
+        Ok(self
+            .2
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| vec![Rect::new(0, 0, 100, 100)]))
     }
     fn capture(&self, _: bool) {}
     fn receive_route(&self, _: u64, _: CancellationToken) -> bool {
         true
     }
     fn resume_local(&self, _: u64) {}
-    fn place(&self, _: Point) -> io::Result<()> {
+    fn place(&self, point: Point) -> io::Result<()> {
+        *self.1.lock().unwrap() = point;
         Ok(())
     }
     fn inject(&self, input: Input) -> io::Result<()> {
@@ -206,9 +212,8 @@ impl DesktopHost for RecordingHost {
     fn release(&self, input: Input) {
         self.0.lock().unwrap().push(input);
     }
-    #[cfg(windows)]
     fn cursor(&self) -> io::Result<Point> {
-        unreachable!()
+        Ok(*self.1.lock().unwrap())
     }
     #[cfg(windows)]
     fn route(&self, _: u64, _: CancellationToken, _: bool) -> bool {
@@ -221,6 +226,397 @@ impl DesktopHost for RecordingHost {
     #[cfg(windows)]
     fn held_input(&self) -> (Instant, HeldInput) {
         unreachable!()
+    }
+}
+
+fn connected_streams() -> (DataStream, DataStream) {
+    let (a, mut a_out, mut a_in) = DataStream::local(8192);
+    let (b, mut b_out, mut b_in) = DataStream::local(8192);
+    tokio::spawn(async move { tokio::io::copy(&mut a_out, &mut b_in).await });
+    tokio::spawn(async move { tokio::io::copy(&mut b_out, &mut a_in).await });
+    (a, b)
+}
+
+#[test]
+fn inset_edge_stays_attached_after_display_width_changes() -> Result<(), ClientError> {
+    let a = p2panda_core::SigningKey::from_bytes(&[1; 32]).verifying_key();
+    let b = p2panda_core::SigningKey::from_bytes(&[2; 32]).verifying_key();
+    let target = vec![Rect::new(0, 0, 100, 50)];
+    let layout = Arrangement::new(vec![
+        Placement {
+            node: a,
+            offset: Point::default(),
+            monitors: vec![Rect::new(0, 0, 80, 100), Rect::new(80, 0, 130, 50)],
+        },
+        Placement {
+            node: b,
+            offset: Point::new(80, 50),
+            monitors: target.clone(),
+        },
+    ])?;
+    let live = vec![Rect::new(0, 0, 100, 100), Rect::new(100, 0, 150, 50)];
+    for (from, to, edge, point, source_screens, target_screens, expected) in [
+        (
+            a,
+            b,
+            Edge::Right,
+            Point::new(99, 75),
+            live.clone(),
+            target.clone(),
+            Point::new(1, 25),
+        ),
+        (
+            b,
+            a,
+            Edge::Left,
+            Point::new(0, 25),
+            target,
+            live,
+            Point::new(98, 75),
+        ),
+    ] {
+        assert!(layout.shares_side(from, to, edge));
+        let approach = Approach {
+            desktop: from,
+            edge,
+            point,
+            monitors: source_screens,
+        };
+        let projected = approach.project(&layout, to, target_screens).unwrap();
+        let crossing = approach.crossing(&projected).unwrap();
+        assert_eq!(
+            projected.landing(to, from, crossing.edge, crossing.position),
+            Some(expected)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prepared_handoff_waits_for_commit_and_uses_the_final_edge_point() -> Result<(), ClientError>
+{
+    let directory = tempfile::tempdir()?;
+    let owner = NativeDesktopInput::open(directory.path().join("input.json"))?;
+    let a = p2panda_core::SigningKey::from_bytes(&[7; 32]).verifying_key();
+    let b = p2panda_core::SigningKey::from_bytes(&[8; 32]).verifying_key();
+    let old = Rect::new(0, 0, 80, 100);
+    let current = Rect::new(0, 0, 200, 100);
+    let target = Rect::new(0, 0, 100, 100);
+    let saved = Arrangement::new(vec![
+        Placement {
+            node: a,
+            offset: Point::default(),
+            monitors: vec![old],
+        },
+        Placement {
+            node: b,
+            offset: Point::new(80, 0),
+            monitors: vec![target],
+        },
+    ])?;
+    let approach = Approach {
+        desktop: a,
+        edge: Edge::Right,
+        point: Point::new(199, 20),
+        monitors: vec![current],
+    };
+    assert!(approach.crossing(&saved).is_none());
+    let arrangement = approach.project(&saved, b, vec![target]).unwrap();
+    let start = Point::new(63, 7);
+    for (commit, resized) in [(false, false), (true, false), (true, true)] {
+        let host = Arc::new(RecordingHost::default());
+        host.place(start)?;
+        let focus = 7;
+        let cancel = CancellationToken::new();
+        owner.state.lock().unwrap().focus = Some(Focus {
+            generation: focus,
+            peer: a,
+            direction: Direction::Incoming,
+            established: false,
+            cancel: cancel.clone(),
+        });
+        let lease = Lease {
+            owner: owner.clone(),
+            host: host.clone(),
+            generation: focus,
+            local: b,
+            peer: a,
+            direction: Direction::Incoming,
+            cancel,
+            keys: Default::default(),
+            buttons: Default::default(),
+            layout: SavedLayout {
+                revision: 1,
+                author: a,
+                arrangement: saved.clone(),
+            },
+            arrangement: arrangement.clone(),
+        };
+        let (remote, local) = connected_streams();
+        let receiver =
+            tokio::spawn(lease.receive(local, 1, Point::new(1, 20), Some(approach.clone()), None));
+        let (mut send, mut recv) = remote.split();
+        assert!(matches!(
+            recv.read_control::<Reply>().await?,
+            Reply::Accepted {
+                monitors: Some(_),
+                ..
+            }
+        ));
+        send.write_control(&Event::Begin { focus }).await?;
+        assert!(matches!(read(&mut recv).await?, Event::Ready { focus: 7 }));
+        assert_eq!(host.cursor()?, start);
+        assert!(
+            !owner
+                .state
+                .lock()
+                .unwrap()
+                .focus
+                .as_ref()
+                .unwrap()
+                .established
+        );
+        if commit {
+            if resized {
+                *host.2.lock().unwrap() = Some(vec![Rect::new(0, 0, 120, 100)]);
+            }
+            send.write_control(&Event::Commit {
+                focus,
+                point: Point::new(199, 60),
+            })
+            .await?;
+            let result = tokio::time::timeout(Duration::from_secs(1), read(&mut recv)).await??;
+            if resized {
+                assert!(matches!(
+                    result,
+                    Event::Aborted {
+                        focus: 7,
+                        issue: DesktopInputIssue::DisplayChanged
+                    }
+                ));
+                assert_eq!(host.cursor()?, start);
+                let error = receiver.await?.unwrap_err();
+                assert_eq!(handoff_issue(&error), DesktopInputIssue::DisplayChanged);
+            } else {
+                let Event::Grant { grant, .. } = result else {
+                    panic!("expected an active focus grant")
+                };
+                assert_eq!(host.cursor()?, Point::new(1, 60));
+                let toward_source = Input::Motion(Point::new(-10, 0));
+                for (index, input) in [
+                    Input::Button {
+                        button: Button::Left,
+                        down: true,
+                    },
+                    toward_source,
+                    Input::Button {
+                        button: Button::Left,
+                        down: false,
+                    },
+                    toward_source,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    send.write_control(&Event::Ordered {
+                        focus,
+                        grant,
+                        sequence: index as u64 + 1,
+                        input,
+                    })
+                    .await?;
+                }
+                loop {
+                    if matches!(read(&mut recv).await?, Event::Edge { focus: 7, .. }) {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    *host.0.lock().unwrap(),
+                    [
+                        Input::Button {
+                            button: Button::Left,
+                            down: true
+                        },
+                        Input::Button {
+                            button: Button::Left,
+                            down: false
+                        },
+                    ]
+                );
+                receiver.await??;
+            }
+        } else {
+            send.finish()?;
+            receiver.await??;
+            assert_eq!(host.cursor()?, start);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn middle_screen_stays_active_until_it_can_yield_at_the_current_edge()
+-> Result<(), ClientError> {
+    let directory = tempfile::tempdir()?;
+    let owner = NativeDesktopInput::open(directory.path().join("input.json"))?;
+    let [a, b, c] =
+        [1, 2, 3].map(|seed| p2panda_core::SigningKey::from_bytes(&[seed; 32]).verifying_key());
+    let host = Arc::new(RecordingHost::default());
+    let monitors = host.monitors()?;
+    let saved = Arrangement::new(vec![
+        Placement {
+            node: a,
+            offset: Point::default(),
+            monitors: monitors.clone(),
+        },
+        Placement {
+            node: b,
+            offset: Point::new(100, 0),
+            monitors: monitors.clone(),
+        },
+        Placement {
+            node: c,
+            offset: Point::new(200, 40),
+            monitors: monitors.clone(),
+        },
+    ])?;
+    let approach = Approach {
+        desktop: a,
+        edge: Edge::Right,
+        point: Point::new(99, 60),
+        monitors: monitors.clone(),
+    };
+    let focus = 7;
+    let cancel = CancellationToken::new();
+    owner.state.lock().unwrap().focus = Some(Focus {
+        generation: focus,
+        peer: a,
+        direction: Direction::Incoming,
+        established: false,
+        cancel: cancel.clone(),
+    });
+    let lease = Lease {
+        owner: owner.clone(),
+        host: host.clone(),
+        generation: focus,
+        local: b,
+        peer: a,
+        direction: Direction::Incoming,
+        cancel,
+        layout: SavedLayout {
+            revision: 1,
+            author: a,
+            arrangement: saved.clone(),
+        },
+        arrangement: approach.project(&saved, b, monitors.clone()).unwrap(),
+        keys: Default::default(),
+        buttons: Default::default(),
+    };
+    let (remote, local) = connected_streams();
+    let at = approach.point;
+    let receiver = tokio::spawn(lease.receive(local, 1, Point::new(1, 60), Some(approach), None));
+    let (mut send, mut recv) = remote.split();
+    assert!(matches!(
+        recv.read_control::<Reply>().await?,
+        Reply::Accepted { .. }
+    ));
+    send.write_control(&Event::Begin { focus }).await?;
+    assert!(matches!(read(&mut recv).await?, Event::Ready { .. }));
+    send.write_control(&Event::Commit { focus, point: at })
+        .await?;
+    send.write_control(&Event::Ordered {
+        focus,
+        grant: 0,
+        sequence: 1,
+        input: Input::Motion(Point::new(130, 0)),
+    })
+    .await?;
+    assert!(matches!(
+        read(&mut recv).await?,
+        Event::Boundary { approach: Some(edge), .. } if edge.point == Point::new(99, 60)
+    ));
+    for (screen, expected) in [
+        (vec![Rect::new(0, 0, 100, 10)], None),
+        (monitors, Some(Point::new(99, 65))),
+    ] {
+        if expected.is_some() {
+            host.place(Point::new(99, 65))?;
+        }
+        send.write_control(&Event::Yield {
+            focus,
+            target: c,
+            edge: Edge::Right,
+            monitors: screen,
+        })
+        .await?;
+        loop {
+            if let Event::Released { point, .. } = read(&mut recv).await? {
+                assert_eq!(point, expected);
+                break;
+            }
+        }
+        if expected.is_none() {
+            assert!(
+                owner
+                    .state
+                    .lock()
+                    .unwrap()
+                    .focus
+                    .as_ref()
+                    .unwrap()
+                    .established
+            );
+        }
+    }
+    receiver.await??;
+    assert!(owner.state.lock().unwrap().focus.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn capture_merges_only_consecutive_motion_and_marks_discrete_overflow() {
+    let queue = CaptureQueue::default();
+    let now = Instant::now();
+    let gesture = |input| Capture::Event {
+        generation: 3,
+        captured_at: now,
+        input,
+    };
+    let down = Input::Button {
+        button: Button::Left,
+        down: true,
+    };
+    for input in [
+        Input::Motion(Point::new(2, 0)),
+        Input::Motion(Point::new(3, 0)),
+        down,
+        Input::Motion(Point::new(7, 0)),
+    ] {
+        assert!(queue.push(gesture(input)));
+    }
+    for expected in [
+        Input::Motion(Point::new(5, 0)),
+        down,
+        Input::Motion(Point::new(7, 0)),
+    ] {
+        assert!(matches!(queue.recv().await, Capture::Event { input, .. } if input == expected));
+    }
+    assert!(queue.push(gesture(Input::Motion(Point::new(1, 0)))));
+    for _ in 0..255 {
+        assert!(queue.push(gesture(down)));
+    }
+    let up = Input::Button {
+        button: Button::Left,
+        down: false,
+    };
+    assert!(queue.push(gesture(up)));
+    assert!(!queue.overflowed(3));
+    assert!(queue.push(gesture(Input::Motion(Point::new(1, 0)))));
+    assert!(!queue.push(gesture(down)));
+    assert!(queue.overflowed(3));
+    for expected in std::iter::repeat_n(down, 255).chain([up]) {
+        assert!(matches!(queue.recv().await, Capture::Event { input, .. } if input == expected));
     }
 }
 
@@ -260,15 +656,17 @@ async fn pause_preserves_shift_discards_click_and_releases_on_timeout() -> Resul
         peer,
         direction: Direction::Incoming,
         cancel,
+        layout: SavedLayout {
+            revision: 1,
+            author: peer,
+            arrangement: arrangement.clone(),
+        },
         arrangement,
         keys: Default::default(),
         buttons: Default::default(),
     };
-    let (a, mut a_out, mut a_in) = DataStream::local(8192);
-    let (b, mut b_out, mut b_in) = DataStream::local(8192);
-    let _forward = tokio::spawn(async move { tokio::io::copy(&mut a_out, &mut b_in).await });
-    let _back = tokio::spawn(async move { tokio::io::copy(&mut b_out, &mut a_in).await });
-    let receiver = tokio::spawn(lease.receive(b, 1, Point::new(5, 5), None));
+    let (a, b) = connected_streams();
+    let receiver = tokio::spawn(lease.receive(b, 1, Point::new(5, 5), None, None));
     let (mut send, mut recv) = a.split();
     assert!(matches!(
         recv.read_control::<Reply>().await?,

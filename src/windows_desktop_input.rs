@@ -14,7 +14,6 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::{
     Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -56,23 +55,24 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             CallNextHookEx, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW,
             DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
-            HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, MSG,
-            MSLLHOOKSTRUCT, PBT_APMSUSPEND, PostMessageW, PostThreadMessageW, RegisterClassW,
-            SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SetTimer,
-            SetWindowsHookExW, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL,
-            WM_APP, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-            WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUIT,
-            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-            WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WSF_VISIBLE,
-            WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
-            XBUTTON1,
+            HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT,
+            PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW, PostThreadMessageW,
+            RegisterClassW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+            SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL,
+            WH_MOUSE_LL, WM_APP, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
+            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+            WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+            WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN,
+            WM_XBUTTONUP, WNDCLASSW, WSF_VISIBLE, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT,
+            WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
+            WTS_SESSION_UNLOCK, XBUTTON1,
         },
     },
 };
 
 use crate::{
     desktop_input::{Button, Input, PhysicalKey, Point, Rect},
-    native_desktop_input::{Capture, DesktopHost, HeldInput},
+    native_desktop_input::{Capture, CaptureQueue, DesktopHost, HeldInput},
 };
 
 thread_local! {
@@ -80,8 +80,9 @@ thread_local! {
 }
 
 struct HookState {
-    events: mpsc::Sender<Capture>,
+    events: Arc<CaptureQueue>,
     router: Mutex<Router>,
+    monitors: Mutex<Arc<[Rect]>>,
     alive: AtomicBool,
     marker: usize,
     pending_release: Mutex<Vec<Input>>,
@@ -140,10 +141,11 @@ pub(crate) struct WindowsInput {
 }
 
 impl WindowsInput {
-    pub(crate) fn start(events: mpsc::Sender<Capture>) -> io::Result<Self> {
+    pub(crate) fn start(events: Arc<CaptureQueue>) -> io::Result<Self> {
         let hook = Arc::new(HookState {
             events,
             router: Mutex::new(Router::default()),
+            monitors: Mutex::new(monitor_rects()?.into()),
             alive: AtomicBool::new(false),
             marker: 0x4d69_6f43 ^ unsafe { GetCurrentProcessId() } as usize,
             pending_release: Mutex::new(Vec::new()),
@@ -215,6 +217,10 @@ impl DesktopHost for WindowsInput {
 
     fn monitors(&self) -> io::Result<Vec<Rect>> {
         monitor_rects()
+    }
+
+    fn monitor_snapshot(&self) -> Arc<[Rect]> {
+        self.hook.monitors.lock().unwrap().clone()
     }
 
     fn cursor(&self) -> io::Result<Point> {
@@ -314,7 +320,7 @@ impl DesktopHost for WindowsInput {
         if !self.interactive() {
             return Err(io::Error::other("input desktop is unavailable"));
         }
-        let bounds = Rect::bounds(&monitor_rects()?)
+        let bounds = Rect::bounds(&self.monitor_snapshot())
             .ok_or_else(|| io::Error::other("no desktop monitor"))?;
         let scale = |value: i32, start: i32, end: i32| {
             let distance = i64::from(value.clamp(start, end - 1) - start);
@@ -432,7 +438,7 @@ impl HookRegistration {
                 0,
                 0,
                 0,
-                HWND_MESSAGE,
+                null_mut(),
                 null_mut(),
                 instance,
                 null(),
@@ -569,7 +575,7 @@ fn mouse_input(state: &HookState, event: &MSLLHOOKSTRUCT, message: u32) -> bool 
             {
                 // The OS pointer can reach the seam via relative or absolute
                 // input. Only a later OLE DragEnter identifies a held file.
-                let _ = state.events.try_send(Capture::Motion {
+                let _ = state.events.push(Capture::Motion {
                     cursor,
                     delta: cursor.relative_to(previous),
                     left_held,
@@ -588,15 +594,11 @@ fn mouse_input(state: &HookState, event: &MSLLHOOKSTRUCT, message: u32) -> bool 
 
 impl HookState {
     fn send(&self, route: &Route, input: Input) -> bool {
-        if self
-            .events
-            .try_send(Capture::Event {
-                generation: route.generation,
-                captured_at: std::time::Instant::now(),
-                input,
-            })
-            .is_ok()
-        {
+        if self.events.push(Capture::Event {
+            generation: route.generation,
+            captured_at: std::time::Instant::now(),
+            input,
+        }) {
             return true;
         }
         route.cancel.cancel();
@@ -606,7 +608,11 @@ impl HookState {
     fn forward(&self, input: Input) -> bool {
         let mut router = self.router.lock().unwrap();
         router.stop_incoming();
-        router.active().is_some_and(|route| self.send(route, input))
+        if let Some(route) = router.active() {
+            self.send(route, input);
+            return true;
+        }
+        false
     }
 
     fn clear_drag_edge(&self) {
@@ -625,6 +631,17 @@ impl HookState {
     fn press(&self, press: Press, down: bool, input: Input) -> bool {
         let mut router = self.router.lock().unwrap();
         router.stop_incoming();
+        let key = |usage| Press::Key(PhysicalKey { page: 7, usage });
+        if down
+            && press == key(0x29)
+            && router.remote_holds.contains(&key(0xe0))
+            && router.remote_holds.contains(&key(0xe2))
+            && let Some(route) = router.active()
+        {
+            route.cancel.cancel();
+            router.remote_holds.insert(press);
+            return true;
+        }
         if down
             && router.drag_routed
             && matches!(
@@ -649,7 +666,10 @@ impl HookState {
                 return false;
             }
         }
-        if router.active().is_some_and(|route| self.send(route, input)) {
+        if let Some(route) = router.active() {
+            // Admission failure may end the route, but this press already
+            // belonged to it. Its down and up both stay out of the local app.
+            self.send(route, input);
             if down {
                 router.remote_holds.insert(press);
             } else {
@@ -685,13 +705,33 @@ impl HookState {
             && router.remote_holds.is_empty()
             && let Ok(cursor) = cursor()
         {
-            let _ = self.events.try_send(Capture::Motion {
+            let _ = self.events.push(Capture::Motion {
                 cursor,
                 delta,
                 left_held: !router.local_holds.is_empty(),
             });
         }
     }
+}
+
+fn refresh_displays(state: &HookState) {
+    let Ok(monitors) = monitor_rects() else {
+        return;
+    };
+    let mut snapshot = state.monitors.lock().unwrap();
+    if snapshot.as_ref() == monitors {
+        return;
+    }
+    *snapshot = monitors.into();
+    drop(snapshot);
+    let mut router = state.router.lock().unwrap();
+    if let Some(route) = router.route.take() {
+        route.cancel.cancel();
+    }
+    router.stop_incoming();
+    router.last_local_pointer = None;
+    router.last_absolute = None;
+    state.clear_drag_edge();
 }
 
 unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
@@ -738,6 +778,21 @@ unsafe extern "system" fn raw_window(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_DISPLAYCHANGE
+        || message == WM_DEVICECHANGE
+        || (message == WM_POWERBROADCAST && wparam as u32 == PBT_APMRESUMEAUTOMATIC)
+        || (message == WM_WTSSESSION_CHANGE
+            && matches!(
+                wparam as u32,
+                WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT | WTS_SESSION_UNLOCK
+            ))
+    {
+        CALLBACK.with(|slot| {
+            if let Some(state) = slot.get() {
+                refresh_displays(state);
+            }
+        });
+    }
     if (message == WM_POWERBROADCAST && wparam as u32 == PBT_APMSUSPEND)
         || (message == WM_WTSSESSION_CHANGE
             && matches!(

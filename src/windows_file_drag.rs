@@ -1,6 +1,6 @@
 //! Windows owns both sides of an Explorer gesture. Only an OLE file offer at an
 //! arranged edge can hand off a held button. The receiver chooses its own path.
-use std::{cell::RefCell, ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+use std::{cell::RefCell, ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, sync::Arc};
 
 use tokio_util::sync::CancellationToken;
 use windows::{
@@ -26,7 +26,10 @@ use windows::{
     core::{Ref, Result, implement, w},
 };
 
-use crate::{desktop_input::Point, native_desktop_input::Capture};
+use crate::{
+    desktop_input::Point,
+    native_desktop_input::{Capture, CaptureQueue},
+};
 
 mod explorer;
 mod incoming;
@@ -53,11 +56,7 @@ struct EdgeWindow {
     _apartment: Apartment,
 }
 impl EdgeWindow {
-    fn open(
-        point: Point,
-        delta: Point,
-        events: tokio::sync::mpsc::Sender<Capture>,
-    ) -> Result<Self> {
+    fn open(point: Point, delta: Point, events: Arc<CaptureQueue>) -> Result<Self> {
         let apartment = Apartment::open()?;
         // This small target exists only while a left-button gesture reaches an
         // eligible screen edge. Keep the user's source window in the foreground.
@@ -115,10 +114,7 @@ impl Drop for EdgeWindow {
 thread_local! {
     static EDGE: RefCell<Option<EdgeWindow>> = const { RefCell::new(None) };
 }
-pub(crate) fn update_edge(
-    edge: Option<(Point, Point)>,
-    events: tokio::sync::mpsc::Sender<Capture>,
-) {
+pub(crate) fn update_edge(edge: Option<(Point, Point)>, events: Arc<CaptureQueue>) {
     EDGE.with(|slot| {
         let Some((point, delta)) = edge else {
             slot.borrow_mut().take();
@@ -172,7 +168,7 @@ fn dragged_files(data: &IDataObject) -> Option<Vec<PathBuf>> {
 
 #[implement(IDropTarget)]
 struct EdgeTarget {
-    events: tokio::sync::mpsc::Sender<Capture>,
+    events: Arc<CaptureQueue>,
     delta: Point,
     live: RefCell<Option<CancellationToken>>,
 }
@@ -187,16 +183,12 @@ impl IDropTarget_Impl for EdgeTarget_Impl {
         self.DragLeave()?;
         if let Some(paths) = data.as_ref().and_then(dragged_files) {
             let live = CancellationToken::new();
-            if self
-                .events
-                .try_send(Capture::FileDrag {
-                    cursor: Point::new(at.x, at.y),
-                    delta: self.delta,
-                    paths,
-                    live: live.clone(),
-                })
-                .is_ok()
-            {
+            if self.events.push(Capture::FileDrag {
+                cursor: Point::new(at.x, at.y),
+                delta: self.delta,
+                paths,
+                live: live.clone(),
+            }) {
                 self.live.replace(Some(live));
             }
         }

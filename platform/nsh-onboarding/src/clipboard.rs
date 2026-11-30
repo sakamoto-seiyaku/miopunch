@@ -1,4 +1,4 @@
-use crate::{Ui, control, node::Action, short_id};
+use crate::{Ui, control, node::Action, peer_label};
 use miopunch_native_probe::{
     clipboard::ClipboardStatus,
     native_client::{ClientError, NativeClient},
@@ -42,7 +42,7 @@ impl Panel {
         Ok(Self { status, peers })
     }
 
-    pub fn view(self, ui: Ui) -> AnyElement {
+    pub fn view(self, ui: Ui, devices: &[crate::node::Device]) -> AnyElement {
         if !self.status.capability.read || !self.status.capability.write {
             return text("当前系统无法接力剪贴板。").into_element();
         }
@@ -74,7 +74,7 @@ impl Panel {
             let label = format!(
                 "{} {}",
                 if allowed { "禁止" } else { "允许" },
-                short_id(&peer)
+                peer_label(devices, &peer)
             );
             panel = panel.child(control(label, move || {
                 ui.send(Action::ClipboardAccess(peer.clone(), !allowed));

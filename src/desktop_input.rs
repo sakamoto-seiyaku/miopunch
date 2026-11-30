@@ -1,7 +1,9 @@
 use p2panda_core::VerifyingKey;
 use serde::{Deserialize, Serialize};
 
-pub use crate::native_desktop_input::DesktopInputStatus;
+pub use crate::native_desktop_input::{
+    DesktopInputIssue, DesktopInputStatus, DesktopLayoutVersion,
+};
 
 const COORDINATE_LIMIT: i32 = 1_000_000;
 const EDGE_SCALE: i64 = 1 << 24;
@@ -151,7 +153,6 @@ impl Edge {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn outward(self, distance: i32) -> Point {
         let sign = match self {
             Self::Left | Self::Top => -1,
@@ -192,10 +193,29 @@ impl Placement {
         })
     }
 
-    fn physical_monitors(&self) -> impl Iterator<Item = Rect> + '_ {
+    /// Monitor rectangles in the shared arrangement coordinate space.
+    pub fn physical_monitors(&self) -> impl Iterator<Item = Rect> + '_ {
         self.monitors
             .iter()
             .map(|rect| rect.translated(self.offset))
+    }
+
+    /// Shared lines in arrangement coordinates. The edge axis has zero width
+    /// or height so the editor can render the seam independently of its scale.
+    pub fn shared_edges(&self, other: &Self) -> Vec<Rect> {
+        let mut segments = Vec::new();
+        for local in self.physical_monitors() {
+            for remote in other.physical_monitors() {
+                for edge in Edge::ALL {
+                    if let Some((start, end)) = overlap(edge, local, remote) {
+                        let a = edge.point(edge.line(local), start);
+                        let b = edge.point(edge.line(local), end);
+                        segments.push(Rect::new(a.x, a.y, b.x, b.y));
+                    }
+                }
+            }
+        }
+        segments
     }
 }
 
@@ -235,48 +255,111 @@ impl Arrangement {
         self.0.iter().find(|placement| placement.node == node)
     }
 
+    // The saved rectangles establish the user's direction and along-edge
+    // offset. Live dimensions can change without changing that relationship.
+    fn side(&self, source: VerifyingKey, target: VerifyingKey, edge: Edge) -> Option<i32> {
+        let source = self.desktop(source)?;
+        let target = self.desktop(target)?;
+        let a = Rect::bounds(&source.monitors)?.translated(source.offset);
+        let b = Rect::bounds(&target.monitors)?.translated(target.offset);
+        (edge.line(a) == edge.opposite().line(b)).then(|| edge.span(b).0 - edge.span(a).0)
+    }
+
+    pub(crate) fn shares_side(
+        &self,
+        source: VerifyingKey,
+        target: VerifyingKey,
+        edge: Edge,
+    ) -> bool {
+        self.side(source, target, edge).is_some()
+            || self
+                .desktop(source)
+                .zip(self.desktop(target))
+                .is_some_and(|(a, b)| {
+                    a.physical_monitors()
+                        .any(|a| b.physical_monitors().any(|b| overlap(edge, a, b).is_some()))
+                })
+    }
+
+    pub(crate) fn live_pair(
+        &self,
+        source: VerifyingKey,
+        target: VerifyingKey,
+        edge: Edge,
+        point: Point,
+        source_monitors: &[Rect],
+        target_monitors: Vec<Rect>,
+    ) -> Option<Self> {
+        if !valid_monitors(source_monitors) || !valid_monitors(&target_monitors) {
+            return None;
+        }
+        let local = Placement {
+            node: source,
+            offset: Point::default(),
+            monitors: source_monitors.to_vec(),
+        };
+        let crosses = |remote: Placement| {
+            Self::new(vec![local.clone(), remote])
+                .ok()
+                .filter(|layout| layout.crossing(source, point, edge.outward(2)).is_some())
+        };
+        if let Some(along) = self.side(source, target, edge)
+            && let Some(remote) =
+                Placement::beside(target, target_monitors.clone(), &local, edge, along)
+            && let Some(layout) = crosses(remote)
+        {
+            return Some(layout);
+        }
+
+        // An inset screen can have its own seam even when the desktop's
+        // outer bounds are wider. Keep the contact on the configured monitors.
+        let saved_source = self.desktop(source)?;
+        let saved_target = self.desktop(target)?;
+        let here = *source_monitors
+            .iter()
+            .find(|screen| screen.contains(point))?;
+        let old_here = saved_source
+            .monitors
+            .iter()
+            .find(|screen| (screen.left, screen.top) == (here.left, here.top))?
+            .translated(saved_source.offset);
+        let mut matched = None;
+        for old_remote in &saved_target.monitors {
+            let old_contact = old_remote.translated(saved_target.offset);
+            if overlap(edge, old_here, old_contact).is_none() {
+                continue;
+            }
+            let Some(&there) = target_monitors
+                .iter()
+                .find(|screen| (screen.left, screen.top) == (old_remote.left, old_remote.top))
+            else {
+                continue;
+            };
+            let along = edge.span(old_contact).0 - edge.span(old_here).0;
+            let offset = edge.point(
+                edge.line(here) - edge.opposite().line(there),
+                edge.span(here).0 - edge.span(there).0 + along,
+            );
+            if let Some(layout) = crosses(Placement {
+                node: target,
+                offset,
+                monitors: target_monitors.clone(),
+            }) {
+                if matched.as_ref().is_some_and(|prior| prior != &layout) {
+                    return None;
+                }
+                matched = Some(layout);
+            }
+        }
+        matched
+    }
+
     pub fn crossing(&self, source: VerifyingKey, pointer: Point, delta: Point) -> Option<Crossing> {
         let desktop = self.desktop(source)?;
-        let from = pointer.translated(desktop.offset);
-        let to = from.translated(delta);
-        let monitor = desktop
-            .physical_monitors()
-            .find(|rect| rect.contains(from))?;
-        if desktop.physical_monitors().any(|rect| rect.contains(to)) {
-            return None;
-        }
-        let (edge, boundary, along) = Edge::ALL
-            .into_iter()
-            .filter_map(|side| {
-                let (start, start_along) = side.coordinates(from);
-                let (end, end_along) = side.coordinates(to);
-                let line = side.line(monitor);
-                let boundary_pixel = match side {
-                    Edge::Left | Edge::Top if end < line => line,
-                    Edge::Right | Edge::Bottom if end >= line => line - 1,
-                    _ => return None,
-                };
-                let steps = i64::from(end) - i64::from(start);
-                let distance = i64::from(boundary_pixel - start);
-                let traveled = distance * EDGE_SCALE / steps;
-                let along = i64::from(start_along)
-                    + (i64::from(end_along) - i64::from(start_along)) * distance / steps;
-                Some((traveled, side, line, along as i32))
-            })
-            .min_by_key(|(traveled, _, _, _)| *traveled)
-            .map(|(_, side, line, along)| (side, line, along))?;
-
-        // Another local monitor flush with this edge owns the transition.
-        let across = match edge {
-            Edge::Left | Edge::Top => boundary - 1,
-            Edge::Right | Edge::Bottom => boundary,
-        };
-        if desktop
-            .physical_monitors()
-            .any(|rect| rect.contains(edge.point(across, along)))
-        {
-            return None;
-        }
+        let (edge, monitor, along) = leaving_edge(&desktop.monitors, pointer, delta)?;
+        let monitor = monitor.translated(desktop.offset);
+        let along = along + edge.coordinates(desktop.offset).1;
+        let boundary = edge.line(monitor);
         let entry = edge.opposite();
         for peer in self.0.iter().filter(|placement| placement.node != source) {
             for target in peer.physical_monitors() {
@@ -332,6 +415,45 @@ impl Arrangement {
         }
         None
     }
+}
+
+pub(crate) fn leaving_edge(
+    monitors: &[Rect],
+    from: Point,
+    delta: Point,
+) -> Option<(Edge, Rect, i32)> {
+    let to = from.translated(delta);
+    let monitor = *monitors.iter().find(|rect| rect.contains(from))?;
+    if monitors.iter().any(|rect| rect.contains(to)) {
+        return None;
+    }
+    let (_, edge, boundary, along) = Edge::ALL
+        .into_iter()
+        .filter_map(|side| {
+            let (start, start_along) = side.coordinates(from);
+            let (end, end_along) = side.coordinates(to);
+            let line = side.line(monitor);
+            let boundary_pixel = match side {
+                Edge::Left | Edge::Top if end < line => line,
+                Edge::Right | Edge::Bottom if end >= line => line - 1,
+                _ => return None,
+            };
+            let steps = i64::from(end) - i64::from(start);
+            let distance = i64::from(boundary_pixel - start);
+            let traveled = distance * EDGE_SCALE / steps;
+            let along = i64::from(start_along)
+                + (i64::from(end_along) - i64::from(start_along)) * distance / steps;
+            Some((traveled, side, line, along as i32))
+        })
+        .min_by_key(|(traveled, _, _, _)| *traveled)?;
+    let across = match edge {
+        Edge::Left | Edge::Top => boundary - 1,
+        Edge::Right | Edge::Bottom => boundary,
+    };
+    (!monitors
+        .iter()
+        .any(|rect| rect.contains(edge.point(across, along))))
+    .then_some((edge, monitor, along))
 }
 
 fn overlap(side: Edge, source: Rect, target: Rect) -> Option<(i32, i32)> {

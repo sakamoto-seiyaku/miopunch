@@ -297,7 +297,11 @@ impl Ui {
         #[cfg(windows)]
         let tabs = tabs.child(control("分享文件", move || self.tab.set(Tab::Share)));
         #[cfg(windows)]
-        let tabs = tabs.child(control("键鼠共享", move || self.tab.set(Tab::DesktopInput)));
+        let tabs = tabs.child(control("键鼠共享", move || {
+            self.tab.set(Tab::DesktopInput);
+            self.state
+                .with(|state| self.desktop_input.open(self, state));
+        }));
         let tabs = tabs.child(control("剪贴板", move || self.tab.set(Tab::Clipboard)));
         #[cfg(windows)]
         let tabs = tabs.flex_wrap().child(control("链路信息", move || self.tab.set(Tab::Links)));
@@ -308,16 +312,20 @@ impl Ui {
         }
         #[cfg(windows)]
         if self.tab.get() == Tab::Share {
-            return pane.child(shares::panel(self, state.files)).into_element();
+            return pane
+                .child(shares::panel(self, state.files, &state.devices))
+                .into_element();
         }
         #[cfg(windows)]
         if self.tab.get() == Tab::Links {
-            return pane.child(self.links.render(self, &state.links)).into_element();
+            return pane
+                .child(self.links.render(self, &state.links, &state.devices))
+                .into_element();
         }
         if self.tab.get() == Tab::Clipboard {
             let panel = state.clipboard.map_or_else(
                 || text("剪贴板状态暂不可用。").into_element(),
-                |panel| panel.view(self),
+                |panel| panel.view(self, &state.devices),
             );
             return pane.child(panel).into_element();
         }
@@ -508,6 +516,27 @@ fn name_and_short_id(id: &str, name: Option<&str>) -> String {
     match name.filter(|name| *name != short) {
         Some(name) => format!("{name} · {short}"),
         None => short.to_owned(),
+    }
+}
+
+fn peer_label(devices: &[node::Device], id: &str) -> String {
+    let Some(name) = devices
+        .iter()
+        .find(|device| device.id == id)
+        .and_then(|device| device.display_name.as_deref())
+    else {
+        return format!("未命名设备 · {}", short_id(id));
+    };
+    if devices.iter().any(|device| {
+        device.id != id
+            && device
+                .display_name
+                .as_deref()
+                .is_some_and(|other| other.eq_ignore_ascii_case(name))
+    }) {
+        format!("{name} · {}", short_id(id))
+    } else {
+        name.to_owned()
     }
 }
 

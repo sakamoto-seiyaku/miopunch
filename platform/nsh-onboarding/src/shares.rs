@@ -10,7 +10,10 @@ use miopunch_native_probe::{
 use nsh_core::{element, file_dialog::OpenDialog, prelude::*};
 use tokio::sync::oneshot;
 
-use crate::{Ui, control, file_picker, shell_path, short_id, windows_share::IncomingSelection};
+use crate::{
+    Ui, control, file_picker, node::Device, peer_label, shell_path,
+    windows_share::IncomingSelection,
+};
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct SelectionRef {
@@ -208,7 +211,7 @@ pub(crate) fn accept_drop(ui: Ui, event: &element::FileDropEvent) {
     }
 }
 
-pub(crate) fn panel(ui: Ui, snapshot: Snapshot) -> AnyElement {
+pub(crate) fn panel(ui: Ui, snapshot: Snapshot, devices: &[Device]) -> AnyElement {
     let send = move |action| ui.send(crate::node::Action::Files(action));
     let receiving = snapshot.receiving;
     let mut section = view().gap_3();
@@ -286,7 +289,7 @@ pub(crate) fn panel(ui: Ui, snapshot: Snapshot) -> AnyElement {
         }
         for peer in snapshot.targets {
             section = section.child(control(
-                format!("发送给设备 {}", short_id(&peer)),
+                format!("发送给 {}", peer_label(devices, &peer)),
                 move || {
                     send(Action::Submit {
                         selection: id,
@@ -297,11 +300,11 @@ pub(crate) fn panel(ui: Ui, snapshot: Snapshot) -> AnyElement {
         }
     }
     for group in snapshot.shares.iter().rev() {
-        section = section.child(share_group(group, send));
+        section = section.child(share_group(group, peer_label(devices, &group.peer), send));
     }
     for task in snapshot.tasks.into_iter().rev() {
         let state = task_state(task.state);
-        let peer = short_id(&task.peer);
+        let peer = peer_label(devices, &task.peer);
         let direction = if task.direction == "receive" {
             "来自设备"
         } else {
@@ -363,9 +366,12 @@ pub(crate) fn panel(ui: Ui, snapshot: Snapshot) -> AnyElement {
     section.into_element()
 }
 
-fn share_group(group: &FileShareStatus, send: impl Fn(Action) + Copy + 'static) -> AnyElement {
+fn share_group(
+    group: &FileShareStatus,
+    peer: String,
+    send: impl Fn(Action) + Copy + 'static,
+) -> AnyElement {
     let id = group.id;
-    let peer = short_id(&group.peer);
     let (mut saved, mut can_cancel) = (0, false);
     let mut items = view().gap_2();
     for item in &group.items {

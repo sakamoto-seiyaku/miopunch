@@ -9,10 +9,11 @@ use crate::{
 use std::{
     cell::Cell,
     path::PathBuf,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use windows::{
     Win32::{
@@ -52,21 +53,24 @@ pub(crate) struct Incoming {
     save: Arc<Mutex<Option<SaveDrop>>>,
     application_file: bool,
     thread_id: u32,
+    activation: Option<oneshot::Sender<()>>,
 }
 
 impl Incoming {
-    pub(crate) fn start(
+    pub(crate) async fn prepare(
         selection: DragSelection,
         focus: CancellationToken,
         save: SaveDrop,
         claim: Box<dyn FnOnce() -> tokio_util::sync::DropGuard + Send>,
-    ) -> Result<Self> {
+        timeout: Duration,
+    ) -> std::result::Result<Self, ClientError> {
         let cancel = focus.child_token();
         let release = Arc::new(Mutex::new(None));
         let save = Arc::new(Mutex::new(Some(save)));
         let application_file =
             matches!(selection.items.as_slice(), [file] if file.tree_entries.is_none());
-        let (ready, start) = mpsc::sync_channel(1);
+        let (ready, start) = oneshot::channel();
+        let (activation, activate) = oneshot::channel();
         let extraction = Arc::new(data::Extraction::for_release(claim));
         let thread_save = save.clone();
         let source_cancel = cancel.clone();
@@ -108,7 +112,10 @@ impl Incoming {
                     extraction: extraction.clone(),
                 }
                 .into();
-                if ready.send(Ok(thread_id)).is_err() {
+                if ready.send(Ok(thread_id)).is_err()
+                    || activate.blocking_recv().is_err()
+                    || source_cancel.is_cancelled()
+                {
                     return;
                 }
                 let mut effect = DROPEFFECT::default();
@@ -130,16 +137,26 @@ impl Incoming {
                 }
             })
             .map_err(|error| windows::core::Error::new(E_FAIL, error.to_string()))?;
-        let thread_id = start
-            .recv_timeout(Duration::from_secs(4))
-            .map_err(|error| windows::core::Error::new(E_FAIL, error.to_string()))??;
+        let thread_id = tokio::select! {
+            _ = cancel.cancelled() => return Err("drop preparation cancelled".into()),
+            result = tokio::time::timeout(timeout, start) => result???,
+        };
         Ok(Self {
             cancel,
             release,
             save,
             application_file,
             thread_id,
+            activation: Some(activation),
         })
+    }
+
+    pub(crate) fn activate(&mut self) -> std::result::Result<(), ClientError> {
+        self.activation
+            .take()
+            .ok_or("drop already active")?
+            .send(())
+            .map_err(|_| "drop preparation ended".into())
     }
 
     pub(crate) fn release(&self, point: Point) -> std::result::Result<(), ClientError> {

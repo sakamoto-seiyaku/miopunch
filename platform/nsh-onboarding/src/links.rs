@@ -22,7 +22,7 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
-use crate::{Ui, control, name_and_short_id, node, shell_path};
+use crate::{Ui, control, node, peer_label, shell_path};
 
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct Snapshot {
@@ -231,7 +231,7 @@ impl Panel {
         }
     }
 
-    pub(crate) fn render(self, ui: Ui, state: &Snapshot) -> AnyElement {
+    pub(crate) fn render(self, ui: Ui, state: &Snapshot, devices: &[node::Device]) -> AnyElement {
         let mut panel = view().gap_3();
         if let Some(path) = &state.log_path {
             let path = path.clone();
@@ -263,7 +263,9 @@ impl Panel {
                 .into_element();
         }
         for link in &links.peers {
-            panel = panel.child(self.row(ui, links.network, link, state.pings.get(&link.peer)));
+            let label = peer_label(devices, &link.peer.to_string());
+            panel =
+                panel.child(self.row(ui, links.network, link, state.pings.get(&link.peer), label));
         }
         panel.into_element()
     }
@@ -274,14 +276,12 @@ impl Panel {
         network: NetworkAnchor,
         link: &MemberLink,
         ping: Option<&Ping>,
+        label: String,
     ) -> AnyElement {
         let peer = link.peer;
         let key = (network, peer);
         let expanded = self.expanded.get() == Some(key);
-        let mut row = view().gap_2().child(text(name_and_short_id(
-            &peer.to_string(),
-            link.display_name.as_deref(),
-        )));
+        let mut row = view().gap_2().child(text(label));
         let mut actions = view().flex_row().flex_wrap().gap_2();
         if let Some(session) = &link.session {
             let selected = session.paths.iter().find(|path| path.selected).map_or(
