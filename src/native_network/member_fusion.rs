@@ -219,6 +219,7 @@ fn attempt_log(connection: &ControlConnection) -> AttemptLog {
         log.local_id = attempt;
         log.route_phase_id = Some(route);
     }
+    log.incoming_attempt_id = connection.diagnostic_incoming_member_attempt();
     let mut attempt = [0; 16];
     if connection
         .export_keying_material(&mut attempt, ATTEMPT_EXPORTER_LABEL, b"")
@@ -281,11 +282,8 @@ impl MemberFusionAdmission for Authorization {
         let log = attempt_log(connection);
         let admission = log.phase("member-admission", json!({"peer": connection.remote_id()}));
         if let Err(error) = self.gate.authenticate_fusion_member(connection).await {
-            if error.kind() == io::ErrorKind::PermissionDenied {
-                admission.finish("rejected");
-            } else {
-                admission.finish_with("failed", json!({"kind": format!("{:?}", error.kind())}));
-            }
+            let result = if error.kind() == io::ErrorKind::PermissionDenied { "rejected" } else { "failed" };
+            admission.finish_with(result, json!({"kind": format!("{:?}", error.kind()), "reason": error.to_string()}));
             return Err(error);
         }
         admission.finish("succeeded");

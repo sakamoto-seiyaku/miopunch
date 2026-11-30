@@ -209,6 +209,8 @@ pub(crate) struct AttemptLog {
     role: AttemptRole,
     source: &'static str,
     peer: Option<iroh::EndpointId>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) incoming_attempt_id: Option<usize>,
 }
 
 impl AttemptLog {
@@ -223,6 +225,8 @@ impl AttemptLog {
             role,
             source,
             peer: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            incoming_attempt_id: None,
         }
     }
 
@@ -266,6 +270,10 @@ impl AttemptLog {
         }
         if let Some(peer) = self.peer {
             report["peer"] = json!(peer);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(id) = self.incoming_attempt_id {
+            report["incomingAttemptId"] = json!(id);
         }
         emit(report);
     }

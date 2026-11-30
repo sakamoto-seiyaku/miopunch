@@ -32,6 +32,8 @@ pub(super) struct Peer {
 pub(super) struct PeerState {
     pub(super) dial: Option<Arc<Dial>>,
     pub(super) incoming: usize,
+    #[cfg(not(wasm_browser))]
+    pub(super) incoming_attempt_id: Option<usize>,
     pub(super) preferred: Vec<Qualification>,
     pub(super) selection: Option<usize>,
     pub(super) live: Option<MemberConnection>,
@@ -115,6 +117,8 @@ impl Drop for Waiter {
 pub(in crate::endpoint) struct Candidate {
     pub(super) peer: Arc<Peer>,
     pub(super) incoming: bool,
+    #[cfg(not(wasm_browser))]
+    pub(in crate::endpoint) incoming_attempt_id: Option<usize>,
     pub(super) qualified: Option<CandidateBinding>,
     pub(super) shutdown: CancellationToken,
     pub(super) retention: MemberRetention,
@@ -129,6 +133,10 @@ impl Drop for Candidate {
             let mut state = self.peer.state.lock().expect("member peer lock");
             if self.incoming {
                 state.incoming -= 1;
+                #[cfg(not(wasm_browser))]
+                if state.incoming == 0 {
+                    state.incoming_attempt_id = None;
+                }
             }
             state
                 .preferred

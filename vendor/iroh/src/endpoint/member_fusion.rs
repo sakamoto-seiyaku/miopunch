@@ -51,6 +51,8 @@ pub enum MemberAcquisition {
     Joined {
         /// Application diagnostic ID of the outbound dial, when one exists.
         local_attempt_id: Option<usize>,
+        /// Diagnostic ID shared by the peer's overlapping inbound candidates.
+        incoming_attempt_id: Option<usize>,
     },
     /// The caller started a shared outbound dial.
     Started {
@@ -1040,6 +1042,7 @@ impl MemberFusionEndpoint {
             if let Some(waiter) = state.dial.as_ref().and_then(Dial::join) {
                 let acquisition = MemberAcquisition::Joined {
                     local_attempt_id: waiter.0.local_attempt_id,
+                    incoming_attempt_id: state.incoming_attempt_id,
                 };
                 (waiter, acquisition)
             } else {
@@ -1131,6 +1134,7 @@ async fn await_selected(
     mut observe: Option<&mut (dyn FnMut(MemberAcquisition) + Send)>,
 ) -> io::Result<Option<MemberConnection>> {
     let mut changed = peer.changed.subscribe();
+    let mut observed = None;
     loop {
         let (result, acquisition) = {
             let state = peer.state.lock().expect("member peer lock");
@@ -1158,15 +1162,19 @@ async fn await_selected(
                 let acquisition = (state.incoming != 0 || waiter.is_some()).then(|| {
                     MemberAcquisition::Joined {
                         local_attempt_id: waiter.as_ref().and_then(|waiter| waiter.0.local_attempt_id),
+                        incoming_attempt_id: state.incoming_attempt_id,
                     }
                 });
                 (result, acquisition)
             }
         };
-        if let Some(observe) = observe.take()
+        if let Some(observe) = observe.as_mut()
             && let Some(acquisition) = acquisition
+            && Some(acquisition) != observed
+            && (acquisition != MemberAcquisition::Reused || observed.is_none())
         {
             observe(acquisition);
+            observed = Some(acquisition);
         }
         if let Some(result) = result {
             return result;
@@ -1412,12 +1420,17 @@ impl Fusion {
     pub(super) fn candidate(&self, connection: &Connection) -> Candidate {
         let peer = self.peer(connection.remote_id());
         let incoming = connection.side().is_server();
-        if incoming {
-            peer.state.lock().expect("member peer lock").incoming += 1;
-        }
+        let incoming_attempt_id = incoming.then(|| {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(1);
+            let mut state = peer.state.lock().expect("member peer lock");
+            state.incoming += 1;
+            *state.incoming_attempt_id.get_or_insert_with(|| NEXT.fetch_add(1, Ordering::Relaxed))
+        });
         Candidate {
             peer,
             incoming,
+            incoming_attempt_id,
             qualified: None,
             shutdown: self.shutdown.clone(),
             retention: *self.retention.get().expect("bound retention policy"),

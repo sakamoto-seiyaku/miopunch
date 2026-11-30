@@ -233,21 +233,23 @@ impl PingTrace {
         if !self.enabled {
             return;
         }
-        let (acquisition, local_attempt) = match self.acquisition {
-            Some(MemberAcquisition::Reused) => (Some("reused"), None),
-            Some(MemberAcquisition::Joined { local_attempt_id }) => {
-                (Some("joined"), local_attempt_id)
-            }
+        let (acquisition, local_attempt, incoming_attempt) = match self.acquisition {
+            Some(MemberAcquisition::Reused) => (Some("reused"), None, None),
+            Some(MemberAcquisition::Joined {
+                local_attempt_id,
+                incoming_attempt_id,
+            }) => (Some("joined"), local_attempt_id, incoming_attempt_id),
             Some(MemberAcquisition::Started { local_attempt_id }) => {
-                (Some("started"), local_attempt_id)
+                (Some("started"), local_attempt_id, None)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         emit_link(json!({
             "event": "member-ping", "requestId": self.request, "peer": self.peer,
             "sessionId": self.session_id, "phase": stage, "result": result,
             "durationMs": duration.as_millis() as u64, "elapsedMs": self.started.elapsed().as_millis() as u64,
-            "acquisition": acquisition, "localAttemptId": local_attempt, "reason": reason,
+            "acquisition": acquisition, "localAttemptId": local_attempt,
+            "incomingAttemptId": incoming_attempt, "reason": reason,
         }));
     }
 
@@ -299,11 +301,24 @@ fn ping_error(error: &(dyn Error + 'static)) -> String {
     let mut cause = Some(error);
     while let Some(source) = cause {
         if let Some(closed) = source.downcast_ref::<ConnectionError>() {
-            return close_reason(Some(closed)).into();
+            return link_close_error(closed);
         }
         cause = source.source();
     }
     error.to_string()
+}
+
+fn link_close_error(error: &ConnectionError) -> String {
+    // Record the transport code while omitting peer-supplied close text.
+    match error {
+        ConnectionError::ApplicationClosed(close) => {
+            format!("Peer application closed (code {})", close.error_code)
+        }
+        ConnectionError::ConnectionClosed(close) => {
+            format!("Peer QUIC close (code {})", close.error_code)
+        }
+        _ => error.to_string(),
+    }
 }
 
 fn session_id(connection: &MemberConnection) -> Option<String> {
@@ -443,7 +458,7 @@ pub(crate) async fn observe_session(
     report(
         "member-session",
         "closed",
-        json!({"reason": close_reason(Some(&closed))}),
+        json!({"reason": close_reason(Some(&closed)), "error": link_close_error(&closed)}),
     );
 }
 

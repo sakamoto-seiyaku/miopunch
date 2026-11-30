@@ -461,6 +461,13 @@ async fn link_information_reports_member_ping_and_its_connection_timeline() {
         && row["requestId"] == first.request_id && row["localAttemptId"] == dial));
     assert!(events.iter().any(|row| row["phase"] == "member-path-validation"
         && row["result"] == "succeeded" && row["localAttemptId"] == dial && row["attemptId"] == session));
+    let inbound = events.iter().find(|row| row["phase"] == "member-admission"
+        && row["role"] == "responder" && row["attemptId"] == session)
+        .and_then(|row| row["incomingAttemptId"].as_u64())
+        .expect("the responder's incoming attempt ID");
+    assert!(events.iter().any(|row| row["phase"] == "member-path-validation"
+        && row["result"] == "succeeded" && row["incomingAttemptId"] == inbound
+        && row["attemptId"] == session));
     assert!(events.iter().any(|row| row["event"] == "member-session"
         && row["result"] == "closed" && row["sessionId"] == warm_session));
     assert!(events.iter().any(|row| row["event"] == "member-ping"

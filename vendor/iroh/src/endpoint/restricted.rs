@@ -1087,6 +1087,8 @@ impl IntoFuture for ControlAccepting {
 pub struct ControlConnection {
     control: ControlHandle,
     close_on_drop: bool,
+    #[cfg(not(wasm_browser))]
+    incoming_member_attempt_id: Option<usize>,
 }
 
 /// Retain restricted control work without obtaining business I/O or an endpoint.
@@ -1111,6 +1113,12 @@ impl std::ops::Deref for ControlConnection {
 }
 
 impl ControlConnection {
+    /// Local diagnostic ID for the active inbound member setup, when present.
+    #[cfg(not(wasm_browser))]
+    pub fn diagnostic_incoming_member_attempt(&self) -> Option<usize> {
+        self.incoming_member_attempt_id
+    }
+
     /// Retain a narrowed helper for owned control or candidate preparation.
     /// It cannot release business, clone this owner, or expose a full endpoint.
     pub fn control_handle(&self) -> ControlHandle {
@@ -2039,6 +2047,8 @@ pub(super) async fn finish_admission(
                 member_udp,
             },
             close_on_drop: true,
+            #[cfg(not(wasm_browser))]
+            incoming_member_attempt_id: member.as_ref().and_then(|candidate| candidate.incoming_attempt_id),
         };
         let (permit, confirmation) = match policy.admit(&control).await.map_err(&report)? {
             AdmissionOutcome::Accept(permit) => (Some(permit), None),
