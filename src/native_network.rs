@@ -21,7 +21,7 @@ use thiserror::Error;
 
 use crate::admission_gate::AdmissionGate;
 use crate::admission_proof::{AdmissionScope, AdmissionSecret};
-use crate::device_name::{DeviceAlias, DeviceNames};
+use crate::device_name::{DeviceAlias, DeviceNames, DeviceNaming};
 use crate::genesis_recovery::GenesisCredential;
 use crate::management_auth::{ManagementExtension, NetworkAnchor};
 use crate::management_recovery::RecoveryBinding;
@@ -188,8 +188,7 @@ pub struct NativeNetwork {
     pub(crate) recovery: Option<RecoveryBinding>,
     pub(crate) management_instance: [u8; 16],
     pub(crate) directory: PathBuf,
-    pub(crate) device_names: DeviceNames,
-    pub(crate) explicit_device_alias: bool,
+    pub(crate) device_naming: DeviceNaming,
     udp: Arc<NatConnector>,
     control_udp_rounds: Arc<OnceLock<RoundState>>,
 }
@@ -303,12 +302,12 @@ impl NativeNetwork {
         let prepared = prepared.and_then(|()| {
             if let Some(alias) = alias {
                 let key = SigningKey::from_bytes(&read_array::<32>(&staging.join(NODE_KEY))?);
-                let mut names = DeviceNames::default();
-                names.set_alias(&key, alias)?;
+                let mut naming = DeviceNaming::default();
+                naming.set_alias(&key, alias)?;
                 write_private(
                     &staging.join(DEVICE_NAMES),
-                    &names
-                        .to_native_storage(key.verifying_key(), true)
+                    &naming
+                        .to_native_storage(key.verifying_key())
                         .map_err(std::io::Error::other)?,
                 )?;
                 sync_directory(&staging)?;
@@ -597,15 +596,15 @@ impl NativeNetwork {
         {
             udp = configured;
         }
-        let (device_names, explicit_device_alias) = match fs::read(path.join(DEVICE_NAMES)) {
-            Ok(raw) => DeviceNames::from_native_storage(&raw, node_key.verifying_key())
+        let device_naming = match fs::read(path.join(DEVICE_NAMES)) {
+            Ok(raw) => DeviceNaming::from_native_storage(&raw, node_key.verifying_key())
                 .map_err(|_| NodeError::InvalidData)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                (DeviceNames::default(), false)
+                DeviceNaming::default()
             }
             Err(error) => return Err(error.into()),
         };
-        if !device_names.is_valid() {
+        if !device_naming.names.is_valid() {
             return Err(NodeError::InvalidData);
         }
         let mut node = Self {
@@ -620,8 +619,7 @@ impl NativeNetwork {
             recovery,
             management_instance: rand::random(),
             directory: path.to_path_buf(),
-            device_names,
-            explicit_device_alias,
+            device_naming,
             udp: Arc::new(udp),
             control_udp_rounds: Arc::default(),
         };
@@ -666,25 +664,25 @@ impl NativeNetwork {
         &mut self,
         edit: impl FnOnce(&mut DeviceNames) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        let mut names = self.device_names.clone();
-        edit(&mut names)?;
-        self.save_device_names(names, self.explicit_device_alias)
+        let mut naming = self.device_naming.clone();
+        edit(&mut naming.names)?;
+        self.save_device_naming(naming)
     }
 
     pub(crate) fn set_device_alias(&mut self, alias: &DeviceAlias) -> std::io::Result<()> {
-        let mut names = self.device_names.clone();
-        names.set_alias(&self.node_key, alias)?;
-        self.save_device_names(names, true)
+        let mut naming = self.device_naming.clone();
+        naming.set_alias(&self.node_key, alias)?;
+        self.save_device_naming(naming)
     }
 
     pub(crate) fn use_system_device_name(&mut self, name: &str) -> std::io::Result<()> {
-        let mut names = self.device_names.clone();
-        names.set_local(&self.node_key, name)?;
-        self.save_device_names(names, false)
+        let mut naming = self.device_naming.clone();
+        naming.set_system_name(&self.node_key, name)?;
+        self.save_device_naming(naming)
     }
 
     pub(crate) fn refresh_system_device_name(&mut self, name: Option<&str>) -> std::io::Result<()> {
-        if !self.explicit_device_alias
+        if !self.device_naming.has_alias()
             && let Some(name) = name.filter(|name| crate::device_name::valid_name(name.trim()))
         {
             self.use_system_device_name(name)?;
@@ -692,18 +690,25 @@ impl NativeNetwork {
         Ok(())
     }
 
-    pub(crate) fn save_device_names(
-        &mut self,
-        names: DeviceNames,
-        explicit_alias: bool,
-    ) -> std::io::Result<()> {
-        if names != self.device_names || explicit_alias != self.explicit_device_alias {
+    pub(crate) fn copy_local_device_name_from(&mut self, source: &Self) -> std::io::Result<()> {
+        let local = self.node_key.verifying_key();
+        if self.device_naming.names.record(local) == source.device_naming.names.record(local)
+            && self.device_naming.has_alias() == source.device_naming.has_alias()
+        {
+            return Ok(());
+        }
+        let mut naming = self.device_naming.clone();
+        naming.copy_local_from(local, &source.device_naming);
+        self.save_device_naming(naming)
+    }
+
+    fn save_device_naming(&mut self, naming: DeviceNaming) -> std::io::Result<()> {
+        if naming != self.device_naming {
             crate::native_files::write_private_atomic(
                 &self.directory.join(DEVICE_NAMES),
-                &names.to_native_storage(self.node_key.verifying_key(), explicit_alias)?,
+                &naming.to_native_storage(self.node_key.verifying_key())?,
             )?;
-            self.device_names = names;
-            self.explicit_device_alias = explicit_alias;
+            self.device_naming = naming;
             self.store.changes.publish();
         }
         Ok(())

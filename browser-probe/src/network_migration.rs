@@ -247,9 +247,7 @@ impl BrowserNetwork {
                 .ok_or_else(rejected)?
                 .migration_target(active.complete_invitation.as_ref(), &invitation)?;
             let mut target = SavedNode::fresh(active.key);
-            target.device_names = active
-                .device_names
-                .for_members(&[(active.identity(), Access::read())]);
+            target.device_naming.copy_local_from(active.identity(), &active.device_naming);
             target.resources = Some(resources);
             target.select_invitation(invitation)?;
             target.reset_admission_progress();
@@ -800,12 +798,7 @@ impl Worker {
             write.commit(&active).await?;
             return Ok(false);
         }
-        target.device_names.merge_members(
-            &[(target.identity(), Access::read())],
-            active
-                .device_names
-                .for_members(&[(active.identity(), Access::read())]),
-        );
+        target.device_naming.copy_local_from(active.identity(), &active.device_naming);
         migration.inactive = Box::new(active);
         migration.verified = Some(VerifiedTarget {
             peer,

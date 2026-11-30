@@ -207,7 +207,7 @@ impl NativeServices {
     ) -> Result<MemberSync, ClientError> {
         Ok(MemberSync::new(
             self.snapshot(node).await?,
-            node.device_names.for_members(&node.store.nodes()),
+            node.device_naming.names.for_members(&node.store.nodes()),
             mode,
         ))
     }

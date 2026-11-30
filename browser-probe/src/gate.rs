@@ -132,7 +132,7 @@ impl BrowserGate {
         status["records"] = serde_json::json!(saved.records.len());
         status["members"] = serde_json::json!(members.iter().map(|(id, access)| with_display_name(
             serde_json::json!({"node":id.to_string(),"role":if *access == Access::manage() {"admin"} else {"member"}}),
-            saved.device_names.name(*id),
+            saved.device_naming.names.name(*id),
         )).collect::<Vec<_>>());
         Ok(serde_json::json!({"cursor":cursor.to_string(),"status":status,
             "pending_admissions":saved.pending_admissions(),"admission_history":saved.admission_history(),

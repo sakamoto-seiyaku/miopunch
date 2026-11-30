@@ -21,6 +21,93 @@ fn expiry() -> u64 {
 }
 
 #[tokio::test]
+async fn clearing_an_alias_while_migration_is_pending_survives_the_switch() {
+    use miopunch_native_probe::{
+        native_client::NativeClient,
+        resources::{Resource, ResourceConfig, ResourceUse},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut relay_config = iroh_relay::server::ServerConfig::default();
+    relay_config.relay = Some(iroh_relay::server::RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+    let relay = iroh_relay::server::Server::spawn(relay_config).await.unwrap();
+    let resources = ResourceConfig {
+        replacement: Some(vec![Resource {
+            url: relay.http_url().unwrap().to_string(),
+            uses: [ResourceUse::DataRelay].into(),
+            limitation: "local migration fixture".into(),
+        }]),
+        ..Default::default()
+    };
+    let source_path = dir.path().join("source");
+    let mover = NativeClient::create_with_resources(
+        &source_path,
+        Ipv4Addr::LOCALHOST,
+        resources.clone(),
+    )
+    .await
+    .unwrap();
+    let destination = NativeClient::create_with_resources(
+        dir.path().join("destination"),
+        Ipv4Addr::LOCALHOST,
+        resources,
+    )
+    .await
+    .unwrap();
+    for node in [&mover, &destination] {
+        node.export_recovery_card(None).await.unwrap();
+        node.acknowledge_recovery_saved().await.unwrap();
+    }
+
+    mover.set_device_display_name("Before migration").await.unwrap();
+    let id = mover.status().await.node.node_id;
+    let invitation = destination.invitation().await.unwrap();
+    mover.begin_network_migration(&invitation).await.unwrap();
+    let request = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some((request, name)) = destination
+                .requests_with_display_names()
+                .await
+                .unwrap()
+                .pop()
+            {
+                assert_eq!(request.applicant, id);
+                assert_eq!(name.as_deref(), Some("Before migration"));
+                break request;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    mover.use_system_device_name().await.unwrap();
+    let machine_name = mover.status().await.display_name.unwrap();
+    destination.approve(&request).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !mover.migration_progress().is_some_and(|progress| progress.switched) {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let status = mover.status().await;
+    assert_eq!(status.node.node_id, id);
+    assert_eq!(status.node.anchor, destination.status().await.node.anchor);
+    assert_eq!(status.display_name.as_deref(), Some(machine_name.as_str()));
+    assert!(!status.has_device_alias);
+    mover.close().await.unwrap();
+    let mover = NativeClient::open(&source_path, Ipv4Addr::LOCALHOST).await.unwrap();
+    let status = mover.status().await;
+    assert_eq!(status.display_name.as_deref(), Some(machine_name.as_str()));
+    assert!(!status.has_device_alias);
+    mover.close().await.unwrap();
+    destination.close().await.unwrap();
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn rejected_client_migration_releases_retry_and_replacement_after_reopen() {
     use miopunch_native_probe::{
         admission_progress::ApplicationProgress,

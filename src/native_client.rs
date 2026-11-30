@@ -784,10 +784,10 @@ impl NativeClientRuntime {
         };
         let status = node.status();
         let membership_ended = node.membership_ended();
-        let member_display_names = node.device_names.display_names(status.members.iter().map(|(id, _)| *id));
+        let member_display_names = node.device_naming.names.display_names(status.members.iter().map(|(id, _)| *id));
         ClientStatus {
-            display_name: node.device_names.name(status.node_id).map(str::to_owned),
-            has_device_alias: node.explicit_device_alias,
+            display_name: node.device_naming.names.name(status.node_id).map(str::to_owned),
+            has_device_alias: node.device_naming.has_alias(),
             member_display_names,
             node: status,
             admission: node.admission_stage(),
@@ -808,6 +808,7 @@ impl NativeClient {
     /// Persist this device's display name, including while its peers are offline.
     pub async fn set_device_display_name(&self, display_name: &str) -> Result<(), ClientError> {
         let alias = DeviceAlias::new(display_name)?;
+        let _transition = self.migration.transition.lock().await;
         let client_runtime = self.runtime();
         let mut node = client_runtime.node.lock().await;
         node.set_device_alias(&alias)?;
@@ -817,6 +818,7 @@ impl NativeClient {
     /// Clear the explicit alias and publish the current machine name.
     pub async fn use_system_device_name(&self) -> Result<(), ClientError> {
         let name = host_device_name().ok_or("system device name unavailable")?;
+        let _transition = self.migration.transition.lock().await;
         let client_runtime = self.runtime();
         let mut node = client_runtime.node.lock().await;
         node.use_system_device_name(&name)?;
@@ -831,7 +833,7 @@ impl NativeClientRuntime {
         node.recover_admission_state().await?;
         let pending_admissions = node.store.pending_admissions().await?;
         let admission_history = node.store.admission_history().await?;
-        let admission_display_names = node.device_names.display_names(
+        let admission_display_names = node.device_naming.names.display_names(
             pending_admissions
                 .iter()
                 .map(|request| request.applicant)
@@ -1231,7 +1233,7 @@ impl NativeClient {
             .await?
             .into_iter()
             .map(|request| {
-                let name = node.device_names.name(request.applicant).map(str::to_owned);
+                let name = node.device_naming.names.name(request.applicant).map(str::to_owned);
                 (request, name)
             })
             .collect())
@@ -1257,7 +1259,7 @@ impl NativeClient {
         Ok(node.store.admission_history().await?
             .into_iter()
             .map(|entry| {
-                let name = node.device_names.name(entry.applicant).map(str::to_owned);
+                let name = node.device_naming.names.name(entry.applicant).map(str::to_owned);
                 (entry, name)
             })
             .collect())
@@ -1994,7 +1996,7 @@ mod tests {
         let path = work.path().join("node");
         let node = NativeNetwork::create(&path).await.unwrap();
         let id = node.node_key.verifying_key();
-        let mut legacy = node.device_names.clone();
+        let mut legacy = node.device_naming.names.clone();
         legacy.set_local(&node.node_key, "Main").unwrap();
         std::fs::write(
             path.join(crate::native_network::DEVICE_NAMES),
@@ -2003,29 +2005,29 @@ mod tests {
         node.close().await;
 
         let mut node = NativeNetwork::open(&path).await.unwrap();
-        assert!(!node.explicit_device_alias);
+        assert!(!node.device_naming.has_alias());
         node.refresh_system_device_name(Some("LAPTOP")).unwrap();
-        assert_eq!(node.device_names.name(id), Some("LAPTOP"));
-        let advertised = node.device_names.clone();
+        assert_eq!(node.device_naming.names.name(id), Some("LAPTOP"));
+        let advertised = node.device_naming.names.clone();
         node.set_device_alias(&DeviceAlias::new("LAPTOP").unwrap()).unwrap();
-        assert_eq!(node.device_names, advertised);
+        assert_eq!(node.device_naming.names, advertised);
         node.close().await;
 
         let mut node = NativeNetwork::open(&path).await.unwrap();
-        assert!(node.explicit_device_alias);
+        assert!(node.device_naming.has_alias());
         node.refresh_system_device_name(Some("LAPTOP-NEW")).unwrap();
-        assert_eq!(node.device_names.name(id), Some("LAPTOP"));
+        assert_eq!(node.device_naming.names.name(id), Some("LAPTOP"));
         assert!(node.use_system_device_name(" ").is_err());
-        assert!(node.explicit_device_alias);
+        assert!(node.device_naming.has_alias());
         node.use_system_device_name("LAPTOP-NEW").unwrap();
         node.close().await;
 
         let mut node = NativeNetwork::open(&path).await.unwrap();
-        assert!(!node.explicit_device_alias);
+        assert!(!node.device_naming.has_alias());
         node.refresh_system_device_name(None).unwrap();
-        assert_eq!(node.device_names.name(id), Some("LAPTOP-NEW"));
+        assert_eq!(node.device_naming.names.name(id), Some("LAPTOP-NEW"));
         node.refresh_system_device_name(Some("LAPTOP-FINAL")).unwrap();
-        assert_eq!(node.device_names.name(id), Some("LAPTOP-FINAL"));
+        assert_eq!(node.device_naming.names.name(id), Some("LAPTOP-FINAL"));
         node.close().await;
     }
 

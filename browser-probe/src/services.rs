@@ -127,7 +127,7 @@ impl SavedNode {
     pub(super) fn member_sync(&self, members: &[(VerifyingKey, Access)], mode: MemberSyncMode) -> MemberSync {
         MemberSync::new(
             self.service_bundle(),
-            self.device_names.for_members(members),
+            self.device_naming.names.for_members(members),
             mode,
         )
     }
@@ -139,7 +139,7 @@ impl SavedNode {
         let (mut next, auth, policy_error) = self.reconcile_service_bundle(&incoming.bundle)?;
         let members = auth.ok_or_else(rejected)?.nodes();
         if policy_error.is_none() && incoming.mode() == MemberSyncMode::Full {
-            next.device_names.merge_members(&members, incoming.device_names);
+            next.device_naming.names.merge_members(&members, incoming.device_names);
         }
         Ok((next, members, policy_error))
     }

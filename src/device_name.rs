@@ -44,12 +44,10 @@ fn checked_name(name: &str) -> io::Result<&str> {
     Ok(name)
 }
 
-/// A user-selected name validated before creating or joining a native node.
-#[cfg(not(target_arch = "wasm32"))]
+/// A user-selected name validated before it is saved.
 #[derive(Clone)]
 pub struct DeviceAlias(String);
 
-#[cfg(not(target_arch = "wasm32"))]
 impl DeviceAlias {
     pub fn new(name: &str) -> io::Result<Self> {
         checked_name(name).map(|name| Self(name.to_owned()))
@@ -76,6 +74,15 @@ pub(crate) fn with_display_name(
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct DeviceNames(BTreeMap<VerifyingKey, DeviceName>);
 
+/// Signed display names and this device's local naming choice.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct DeviceNaming {
+    #[serde(rename = "device_names", default, skip_serializing_if = "DeviceNames::is_empty")]
+    pub(crate) names: DeviceNames,
+    #[serde(rename = "explicit_device_alias", default, skip_serializing_if = "std::ops::Not::not")]
+    explicit_alias: bool,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Deserialize, Serialize)]
 // Keep the local choice alongside the signed name on disk. Peers receive DeviceName.
@@ -86,32 +93,52 @@ struct StoredDeviceName {
     explicit_alias: bool,
 }
 
-impl DeviceNames {
+impl DeviceNaming {
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn from_native_storage(
-        bytes: &[u8],
-        local: VerifyingKey,
-    ) -> serde_json::Result<(Self, bool)> {
+    pub(crate) fn has_alias(&self) -> bool {
+        self.explicit_alias
+    }
+
+    pub(crate) fn set_alias(&mut self, key: &SigningKey, alias: &DeviceAlias) -> io::Result<()> {
+        self.names.sign_local(key, &alias.0)?;
+        self.explicit_alias = true;
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_system_name(&mut self, key: &SigningKey, name: &str) -> io::Result<()> {
+        self.names.set_local(key, name)?;
+        self.explicit_alias = false;
+        Ok(())
+    }
+
+    /// Copy the shared identity's naming state without copying source peers.
+    pub(crate) fn copy_local_from(&mut self, local: VerifyingKey, source: &Self) {
+        if let Some(record) = source.names.record(local) {
+            self.names.remember(record.clone());
+        }
+        self.explicit_alias = source.explicit_alias;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn from_native_storage(bytes: &[u8], local: VerifyingKey) -> serde_json::Result<Self> {
         let stored: BTreeMap<VerifyingKey, StoredDeviceName> = serde_json::from_slice(bytes)?;
         let explicit_alias = stored.get(&local).is_some_and(|name| name.explicit_alias);
-        Ok((
-            Self(
+        Ok(Self {
+            names: DeviceNames(
                 stored
                     .into_iter()
                     .map(|(id, name)| (id, name.record))
                     .collect(),
             ),
             explicit_alias,
-        ))
+        })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn to_native_storage(
-        &self,
-        local: VerifyingKey,
-        explicit_alias: bool,
-    ) -> serde_json::Result<Vec<u8>> {
+    pub(crate) fn to_native_storage(&self, local: VerifyingKey) -> serde_json::Result<Vec<u8>> {
         let stored: BTreeMap<_, _> = self
+            .names
             .0
             .iter()
             .map(|(&id, record)| {
@@ -119,14 +146,16 @@ impl DeviceNames {
                     id,
                     StoredDeviceName {
                         record: record.clone(),
-                        explicit_alias: id == local && explicit_alias,
+                        explicit_alias: id == local && self.explicit_alias,
                     },
                 )
             })
             .collect();
         serde_json::to_vec(&stored)
     }
+}
 
+impl DeviceNames {
     pub(crate) fn name(&self, id: VerifyingKey) -> Option<&str> {
         self.record(id).map(|record| record.name.as_str())
     }
@@ -150,11 +179,6 @@ impl DeviceNames {
 
     pub(crate) fn set_local(&mut self, key: &SigningKey, name: &str) -> io::Result<()> {
         self.sign_local(key, checked_name(name)?)
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn set_alias(&mut self, key: &SigningKey, alias: &DeviceAlias) -> io::Result<()> {
-        self.sign_local(key, &alias.0)
     }
 
     fn sign_local(&mut self, key: &SigningKey, name: &str) -> io::Result<()> {

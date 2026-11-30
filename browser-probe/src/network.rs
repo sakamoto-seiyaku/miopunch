@@ -25,7 +25,7 @@ use crate::admission_proof::{AdmissionScope, AdmissionSecret, BootstrapProof};
 use crate::admission_rotation_wire::{ADMISSION_ROTATION_ALPN, ROTATION_DELIVERY_ALPN};
 use crate::connection_coordinator::ADMISSION_RECEIPT_ALPN;
 use crate::device_protocol::{DEPARTURE_ALPN, REMOVAL_ALPN};
-use crate::device_name::{DeviceNames, with_display_name};
+use crate::device_name::{DeviceAlias, DeviceNaming, with_display_name};
 use crate::management_auth::{ManagementAuth, NetworkAnchor};
 
 const REPLICA_ALPN: &[u8] = crate::connection_coordinator::REPLICA_ALPN;
@@ -136,10 +136,8 @@ struct SavedNode {
     authorization: Option<Hash>,
     generation: u64,
     secret: Option<[u8; 32]>,
-    #[serde(default, skip_serializing_if = "DeviceNames::is_empty")]
-    device_names: DeviceNames,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    explicit_device_alias: bool,
+    #[serde(flatten)]
+    device_naming: DeviceNaming,
     #[serde(default)]
     resources: Option<Configuration>,
     #[serde(default)]
@@ -234,8 +232,7 @@ impl SavedNode {
             authorization: None,
             generation: 0,
             secret: None,
-            device_names: DeviceNames::default(),
-            explicit_device_alias: false,
+            device_naming: DeviceNaming::default(),
             resources: None,
             pending: Vec::new(),
             precode: None,
@@ -323,7 +320,7 @@ impl SavedNode {
             &binding,
             local,
             self.precode,
-            self.device_names.record(local),
+            self.device_naming.names.record(local),
         )
         .await
         .map_err(error)?;
@@ -600,7 +597,7 @@ impl SavedNode {
             })),
             "automatic_retry": !self.manual_retry_stopped() && stage != "Removed", "authorization_saved": self.authorization.is_some(),
             "secret_saved": self.secret.is_some(), "running": running
-        }), self.device_names.name(self.identity()))
+        }), self.device_naming.names.name(self.identity()))
     }
 }
 
@@ -1415,11 +1412,10 @@ impl BrowserNetwork {
 
     /// Persist this device's display name without contacting other members.
     pub async fn set_device_display_name(&mut self, display_name: String) -> Result<(), JsValue> {
+        let alias = DeviceAlias::new(&display_name).map_err(error)?;
         self.gate.update_saved(|saved| {
             let key = SigningKey::from_bytes(&saved.key);
-            saved.device_names.set_local(&key, &display_name).map_err(error)?;
-            saved.explicit_device_alias = true;
-            Ok(())
+            saved.device_naming.set_alias(&key, &alias).map_err(error)
         })
         .await?;
         self.refresh_service_snapshot().await

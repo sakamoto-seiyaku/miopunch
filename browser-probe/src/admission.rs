@@ -481,7 +481,7 @@ impl SavedNode {
         serde_json::json!(self.approvals.iter().map(|a| with_display_name(
             serde_json::json!({"applicant":a.applicant.to_string(),"request":hex::encode(a.request),
                 "approved":a.authorization.is_some(),"rejected":a.rejected,"delivery_confirmed":a.complete}),
-            self.device_names.name(a.applicant),
+            self.device_naming.names.name(a.applicant),
         )).collect::<Vec<_>>())
     }
 
@@ -489,7 +489,7 @@ impl SavedNode {
         serde_json::json!(self.approvals.iter().filter(|a| a.authorization.is_none() && !a.rejected)
             .map(|a| with_display_name(
                 serde_json::json!({"applicant":a.applicant.to_string(),"request_id":hex::encode(a.request)}),
-                self.device_names.name(a.applicant),
+                self.device_naming.names.name(a.applicant),
             ))
             .collect::<Vec<_>>())
     }
@@ -505,7 +505,7 @@ impl SavedNode {
                         approval.applicant, approval.request, approval.authorization,
                         approval.rejected, approval.complete,
                     );
-                    with_display_name(entry.public_json(), self.device_names.name(approval.applicant))
+                    with_display_name(entry.public_json(), self.device_naming.names.name(approval.applicant))
                 })
                 .collect::<Vec<_>>()
         )
@@ -624,7 +624,7 @@ impl SavedNode {
             self.approve(index, auth)?;
         }
         if let Some(name) = wire.name {
-            self.device_names.remember(name);
+            self.device_naming.names.remember(name);
         }
         Ok(self.approvals[index].clone())
     }

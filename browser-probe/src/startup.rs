@@ -51,7 +51,7 @@ impl PreparedNode {
         saved.verify()?;
         saved.validate_rotation()?;
         saved.validate_migration()?;
-        if !saved.device_names.is_valid() {
+        if !saved.device_naming.names.is_valid() {
             return Err(error("browser device display names are invalid"));
         }
         if saved.replacement_source.is_some() {
@@ -132,7 +132,8 @@ impl PreparedNode {
         }
         if let Some(name) = input.host_device_name {
             saved
-                .device_names
+                .device_naming
+                .names
                 .seed_local(&SigningKey::from_bytes(&saved.key), &name);
         }
         configuration.maintenance.validate().map_err(error)?;

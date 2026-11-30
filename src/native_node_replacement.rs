@@ -122,8 +122,7 @@ async fn export_paused(source: &Path, destination: &Path) -> Result<Value, Clien
             key: *node.node_key.as_bytes(), network: node.anchor, records: bundle.management,pending_records,
             authorization: auth.authorization_origin_at(node.status().node_id, &auth.tips(), false),
             generation: node.scope.secret_generation(), secret: node.secret.as_ref().map(|s| *s.saved_bytes()),
-            device_names: node.device_names.clone(),
-            explicit_device_alias: node.explicit_device_alias,
+            device_naming: node.device_naming.clone(),
             genesis_seed: root, recovery_exported: recovery["exported"].as_bool().unwrap_or(false),
             recovery_saved: recovery["saved"].as_bool().unwrap_or(false), complete_invitation: invitation,
             services: bundle.services, guest: services.guest, operations, custody,
@@ -593,10 +592,10 @@ async fn import_native(backup: &NodeBackup, target: &Path) -> Result<NativeNetwo
         write("resources.json", &serde_json::to_vec(&native_configuration(&n.settings)?)?)?;
         write(SETTINGS, &serde_json::to_vec(&n.settings)?)?;
         write("services.records", &serde_json::to_vec(&n.services)?)?;
-        if !n.device_names.is_empty() {
+        if !n.device_naming.names.is_empty() {
             write(
                 crate::native_network::DEVICE_NAMES,
-                &n.device_names.to_native_storage(n.identity(), n.explicit_device_alias)?,
+                &n.device_naming.to_native_storage(n.identity())?,
             )?;
         }
         if let Some(guest)=&n.guest { write("services.guest-invitation",&guest.encode()?)?; }

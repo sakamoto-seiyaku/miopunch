@@ -299,6 +299,10 @@ impl MigrationDriver {
                     continue;
                 }
             } else {
+                {
+                    let source = source.lock().await;
+                    target.copy_local_device_name_from(&source)?;
+                }
                 for transport in transports {
                     if self
                         .receive_target(transport, &mut target, invitation)
@@ -345,6 +349,7 @@ impl MigrationDriver {
             let source = source.lock().await;
             NativeNetwork::check_replacement_open(&source.directory)?;
             update_exit_progress(&source, &mut selected_progress)?;
+            target.copy_local_device_name_from(&source)?;
             source.directory.clone()
         };
         let prepared = async {
@@ -628,14 +633,6 @@ async fn open_target(
         }
         if crate::client_contact::load_invitation(&node)?.is_none() {
             crate::client_contact::save_invitation(&node, invitation)?;
-        }
-        let local = source.node_key.verifying_key();
-        if node.device_names.record(local).is_none()
-            && let Some(record) = source.device_names.record(local)
-        {
-            let mut names = node.device_names.clone();
-            names.remember(record.clone());
-            node.save_device_names(names, source.explicit_device_alias)?;
         }
         node.gate.restrict_lifecycle(Some(BTreeSet::from([
             ADMISSION_REQUEST_ALPN.to_vec(),

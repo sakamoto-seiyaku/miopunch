@@ -782,7 +782,7 @@ impl NativeNetwork {
                 &wire_binding.encode(),
                 local,
                 token,
-                self.device_names.record(local),
+                self.device_naming.names.record(local),
             )
             .await
             .map_err(|_| ManualAdmissionError::PathUnavailable)?;

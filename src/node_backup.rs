@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     client_invitation::{BootstrapContact, ClientInvitation},
     credential_custody::CustodyJournal,
-    device_name::DeviceNames,
+    device_name::DeviceNaming,
     device_operation::OperationJournal,
     management_auth::NetworkAnchor,
     service_policy::GuestInvitation,
@@ -72,10 +72,8 @@ pub struct PortableNode {
     pub authorization: Option<Hash>,
     pub generation: u64,
     pub secret: Option<[u8; 32]>,
-    #[serde(default, skip_serializing_if = "DeviceNames::is_empty")]
-    pub(crate) device_names: DeviceNames,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) explicit_device_alias: bool,
+    #[serde(flatten)]
+    pub(crate) device_naming: DeviceNaming,
     pub genesis_seed: Option<[u8; 32]>,
     pub recovery_exported: bool,
     pub recovery_saved: bool,
@@ -116,7 +114,7 @@ impl PortableNode {
         if self.pending_records.len() > crate::management_record::MAX_PAGE_RECORDS {
             return Err(invalid());
         }
-        if !self.device_names.is_valid() {
+        if !self.device_naming.names.is_valid() {
             return Err(invalid());
         }
         for (header, body) in &self.pending_records {
