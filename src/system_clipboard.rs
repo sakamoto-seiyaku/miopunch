@@ -26,21 +26,22 @@ pub(crate) struct PeerPermit {
 }
 
 pub(crate) struct CurrentQueries {
-    active: tokio::sync::Mutex<()>,
+    // The receive sequence reserved by the preceding Current query to this peer.
+    active: tokio::sync::Mutex<Option<u64>>,
     waiting: tokio::sync::Semaphore,
 }
 
 impl Default for CurrentQueries {
     fn default() -> Self {
         Self {
-            active: tokio::sync::Mutex::new(()),
+            active: tokio::sync::Mutex::new(None),
             waiting: tokio::sync::Semaphore::new(1),
         }
     }
 }
 
 impl CurrentQueries {
-    pub async fn acquire(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+    pub async fn acquire(&self) -> Option<tokio::sync::MutexGuard<'_, Option<u64>>> {
         // A reconnect can arrive while the previous connection is still timing out.
         // Keep one follow-up; further notifications share that pending query.
         let waiting = self.waiting.try_acquire().ok()?;

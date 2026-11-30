@@ -622,12 +622,31 @@ impl NativeClipboard {
     }
 
     async fn refresh_current(&self, session: &Session, permit: Arc<PeerPermit>) {
-        let observed = {
+        let requested = {
             let state = self.state.lock().unwrap();
             (session.host.observed().revision, state.status.received)
         };
-        let Some(_single) = permit.refresh.acquire().await else {
+        let Some(mut previous_reservation) = permit.refresh.acquire().await else {
             return;
+        };
+        let observed = {
+            let state = self.state.lock().unwrap();
+            let host = session.host.observed();
+            let current = (host.revision, state.status.received);
+            let same_peer_owns_clipboard = host.owned
+                && state
+                    .installed
+                    .as_ref()
+                    .is_some_and(|entry| entry.key.source == permit.peer);
+            if !can_refresh_after_wait(
+                requested,
+                current,
+                *previous_reservation,
+                same_peer_owns_clipboard,
+            ) {
+                return;
+            }
+            current
         };
         let started = Instant::now();
         let Ok(Some(offer)) = bounded(
@@ -643,6 +662,8 @@ impl NativeClipboard {
         if let Ok((entry, expected, _)) =
             self.reserve_remote(session, &permit, offer.entry, Some(observed))
         {
+            // reserve_remote validated this sequence and incremented it under the state lock.
+            *previous_reservation = Some(observed.1 + 1);
             self.install_offer(session, entry, expected, started, Ok(Some(offer)))
                 .await;
         }
@@ -756,6 +777,25 @@ impl NativeClipboard {
         };
         let _ = request.reply.send(result);
     }
+}
+
+fn can_refresh_after_wait(
+    requested: (HostRevision, u64),
+    current: (HostRevision, u64),
+    previous_reservation: Option<u64>,
+    same_peer_owns_clipboard: bool,
+) -> bool {
+    if requested == current {
+        return true;
+    }
+    // The preceding query may reserve and install V1 while V2 waits. Only that
+    // query's own changes can advance the baseline for V2.
+    let (requested_revision, requested_count) = requested;
+    let (current_revision, current_count) = current;
+    previous_reservation == Some(current_count)
+        && (requested_count == current_count
+            || requested_count.checked_add(1) == Some(current_count))
+        && (requested_revision == current_revision || same_peer_owns_clipboard)
 }
 
 async fn query_current(
@@ -912,5 +952,37 @@ impl NativeClientRuntime {
                 false,
             )
             .await
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::{HostRevision, can_refresh_after_wait};
+
+    #[test]
+    fn queued_refresh_accepts_its_predecessor_but_preserves_competing_changes() {
+        let scheduled = (HostRevision(7), 3);
+        let installed = (HostRevision(8), 4);
+        assert!(can_refresh_after_wait(scheduled, installed, Some(4), true));
+        assert!(can_refresh_after_wait(
+            (HostRevision(7), 4),
+            installed,
+            Some(4),
+            true
+        ));
+        // The user copied locally, or another announcement was accepted.
+        assert!(!can_refresh_after_wait(
+            scheduled,
+            (HostRevision(9), 4),
+            Some(4),
+            false
+        ));
+        assert!(!can_refresh_after_wait(
+            scheduled,
+            (HostRevision(8), 5),
+            Some(4),
+            true
+        ));
+        assert!(!can_refresh_after_wait(scheduled, installed, Some(3), true));
     }
 }
