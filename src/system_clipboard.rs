@@ -22,7 +22,32 @@ pub(crate) struct PeerPermit {
     pub peer: VerifyingKey,
     access: Mutex<Option<Arc<ServiceAccess>>>,
     pub cancel: CancellationToken,
-    pub refresh: tokio::sync::Mutex<()>,
+    pub refresh: CurrentQueries,
+}
+
+pub(crate) struct CurrentQueries {
+    active: tokio::sync::Mutex<()>,
+    waiting: tokio::sync::Semaphore,
+}
+
+impl Default for CurrentQueries {
+    fn default() -> Self {
+        Self {
+            active: tokio::sync::Mutex::new(()),
+            waiting: tokio::sync::Semaphore::new(1),
+        }
+    }
+}
+
+impl CurrentQueries {
+    pub async fn acquire(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        // A reconnect can arrive while the previous connection is still timing out.
+        // Keep one follow-up; further notifications share that pending query.
+        let waiting = self.waiting.try_acquire().ok()?;
+        let active = self.active.lock().await;
+        drop(waiting);
+        Some(active)
+    }
 }
 
 impl PeerPermit {
@@ -31,7 +56,7 @@ impl PeerPermit {
             peer,
             access: Mutex::new(Some(access)),
             cancel: CancellationToken::new(),
-            refresh: tokio::sync::Mutex::new(()),
+            refresh: CurrentQueries::default(),
         }
     }
 
@@ -187,4 +212,32 @@ pub(crate) fn capability() -> ClipboardCapability {
 #[cfg(not(target_os = "windows"))]
 pub(crate) async fn current_capability() -> ClipboardCapability {
     std::future::ready(capability()).await
+}
+
+#[cfg(test)]
+mod current_query_tests {
+    use super::CurrentQueries;
+    use std::pin::pin;
+
+    #[tokio::test]
+    async fn reconnect_during_a_current_query_keeps_one_followup_per_peer() {
+        let peer = CurrentQueries::default();
+        let other = CurrentQueries::default();
+        let active = peer.acquire().await.unwrap();
+        let mut reconnect = pin!(peer.acquire());
+        assert!(
+            futures_util::poll!(&mut reconnect).is_pending(),
+            "reconnect was dropped"
+        );
+        assert!(
+            peer.acquire().await.is_none(),
+            "duplicate refresh was queued"
+        );
+        assert!(other.acquire().await.is_some(), "one peer blocked another");
+        drop(active);
+        assert!(
+            reconnect.await.is_some(),
+            "reconnect never acquired its turn"
+        );
+    }
 }

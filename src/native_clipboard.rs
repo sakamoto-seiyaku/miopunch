@@ -207,7 +207,6 @@ impl NativeClipboard {
     ) {
         let mut tasks = JoinSet::new();
         let mut notification: Option<tokio::task::AbortHandle> = None;
-        let mut refresh: Option<tokio::task::AbortHandle> = None;
         loop {
             tokio::select! {
                 biased;
@@ -225,16 +224,14 @@ impl NativeClipboard {
                     }
                 }
                 _ = session.wake.notified() => {
-                    if refresh.as_ref().is_none_or(|task| task.is_finished()) {
-                        let relay = self.clone();
-                        let session = session.clone();
-                        refresh = Some(tasks.spawn(async move {
-                            let peers = relay.participants(&session).await;
-                            stream::iter(peers).for_each_concurrent(None, |permit| {
-                                relay.refresh_current(&session, permit)
-                            }).await;
-                        }));
-                    }
+                    let relay = self.clone();
+                    let session = session.clone();
+                    tasks.spawn(async move {
+                        let peers = relay.participants(&session).await;
+                        stream::iter(peers).for_each_concurrent(None, |permit| {
+                            relay.refresh_current(&session, permit)
+                        }).await;
+                    });
                 }
                 Some(render) = renders.recv() => {
                     let relay = self.clone();
@@ -625,12 +622,12 @@ impl NativeClipboard {
     }
 
     async fn refresh_current(&self, session: &Session, permit: Arc<PeerPermit>) {
-        let Ok(_single) = permit.refresh.try_lock() else {
-            return;
-        };
         let observed = {
             let state = self.state.lock().unwrap();
             (session.host.observed().revision, state.status.received)
+        };
+        let Some(_single) = permit.refresh.acquire().await else {
+            return;
         };
         let started = Instant::now();
         let Ok(Some(offer)) = bounded(
