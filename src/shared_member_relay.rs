@@ -1,5 +1,5 @@
 //! The MID1 consumer on a selected native or browser member session.
-use crate::member_data_wire::{self as wire, Budget, Route};
+use crate::member_data_wire::{self as wire, Route};
 use futures_util::{Stream, StreamExt, stream};
 use iroh::{
     EndpointId, TransportAddr,
@@ -18,8 +18,8 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::{CancellationToken, PollSender};
 
 pub(crate) const FIND: u8 = 0;
 pub(crate) const ATTACH: u8 = 1;
@@ -87,7 +87,6 @@ struct Received {
     via: EndpointId,
     link: Arc<Link>,
     packet: Packet,
-    _queue_slot: OwnedSemaphorePermit,
 }
 
 #[derive(Debug)]
@@ -109,7 +108,7 @@ struct State {
     enabled: Option<CancellationToken>,
     outers: BTreeMap<EndpointId, Outer>,
     links: BTreeMap<EndpointId, Arc<Link>>,
-    incoming: Option<mpsc::UnboundedSender<Received>>,
+    incoming: Option<mpsc::Sender<Received>>,
 }
 
 #[derive(Debug)]
@@ -418,7 +417,6 @@ impl MemberRelay {
         let outer = outer.clone();
         n0_future::task::spawn(async move {
             let _registration = registration;
-            let slots = Arc::new(Semaphore::new(wire::QUEUE_DEPTH));
             let invalid = async {
                 let mut events = outer.connection().path_events();
                 while eligible_outer(&outer) && events.next().await.is_some() {}
@@ -427,13 +425,13 @@ impl MemberRelay {
                 timeout(STREAM_SETUP, send.write_all(&[1]))
                     .await
                     .map_err(|_| io::ErrorKind::TimedOut)??;
-                let mut budget = Budget::new();
                 while let Some(packet) = sending.recv().await {
-                    if budget.take(packet.bytes.len()) {
-                        send.write_all(&wire::header(packet.route, packet.bytes.len())?)
-                            .await?;
-                        send.write_all(&packet.bytes).await?;
+                    if !link.live() {
+                        return Err(io::ErrorKind::NotConnected.into());
                     }
+                    send.write_all(&wire::header(packet.route, packet.bytes.len())?)
+                        .await?;
+                    send.write_all(&packet.bytes).await?;
                 }
                 Ok::<_, io::Error>(())
             };
@@ -448,17 +446,13 @@ impl MemberRelay {
                     recv.read_exact(&mut bytes)
                         .await
                         .map_err(io::Error::other)?;
-                    if let Ok(slot) = slots.clone().try_acquire_owned()
-                        && incoming
-                            .send(Received {
-                                via,
-                                link: link.clone(),
-                                packet: Packet { route, bytes },
-                                _queue_slot: slot,
-                            })
-                            .is_err()
-                    {
-                        return Ok::<_, io::Error>(());
+                    match incoming.try_send(Received {
+                        via,
+                        link: link.clone(),
+                        packet: Packet { route, bytes },
+                    }) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => return Ok::<_, io::Error>(()),
                     }
                 }
             };
@@ -522,7 +516,7 @@ impl Drop for LinkRegistration {
 #[derive(Debug)]
 struct RelayEndpoint {
     relay: MemberRelay,
-    incoming: mpsc::UnboundedReceiver<Received>,
+    incoming: mpsc::Receiver<Received>,
 }
 
 impl CustomTransport for MemberRelay {
@@ -531,7 +525,7 @@ impl CustomTransport for MemberRelay {
         if state.incoming.is_some() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        let (send, incoming) = mpsc::unbounded_channel();
+        let (send, incoming) = mpsc::channel(wire::QUEUE_DEPTH);
         state.incoming = Some(send);
         Ok(Box::new(RelayEndpoint {
             relay: self.clone(),
@@ -546,7 +540,7 @@ impl CustomEndpoint for RelayEndpoint {
     }
 
     fn create_sender(&self) -> Arc<dyn CustomSender> {
-        Arc::new(self.relay.clone())
+        Arc::new(MemberSender::new(self.relay.clone()))
     }
 
     fn poll_recv(
@@ -578,24 +572,52 @@ impl CustomEndpoint for RelayEndpoint {
     }
 }
 
-impl CustomSender for MemberRelay {
+#[derive(Debug)]
+struct MemberSender {
+    relay: MemberRelay,
+    // Only pending bindings retain reservations. Retiring one remote/local
+    // tuple cannot remove another tuple's wake, even on the same relay queue.
+    sending: Mutex<BTreeMap<(CustomAddr, Option<CustomAddr>), (Arc<Link>, PollSender<Packet>)>>,
+}
+
+impl MemberSender {
+    fn new(relay: MemberRelay) -> Self {
+        Self {
+            relay,
+            sending: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl CustomSender for MemberSender {
+    fn cancel_pending(&self, remote: &CustomAddr, local: Option<&CustomAddr>) {
+        self.sending
+            .lock()
+            .unwrap()
+            .remove(&(remote.clone(), local.cloned()));
+    }
+
+    fn independent_sender(&self) -> Option<Arc<dyn CustomSender>> {
+        Some(Arc::new(Self::new(self.relay.clone())))
+    }
+
     fn is_valid_send_addr(&self, address: &CustomAddr) -> bool {
-        self.permits_address(address)
+        self.relay.permits_address(address)
     }
 
     fn can_bootstrap_connection(&self, address: &CustomAddr) -> bool {
-        self.permits_address(address)
+        self.relay.permits_address(address)
     }
 
     fn poll_send(
         &self,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         destination: &CustomAddr,
         source: Option<&CustomAddr>,
         transmit: &Transmit<'_>,
     ) -> Poll<io::Result<()>> {
         let Some((via, link)) =
-            relay_via(destination).and_then(|via| self.link(via).map(|link| (via, link)))
+            relay_via(destination).and_then(|via| self.relay.link(via).map(|link| (via, link)))
         else {
             return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
         };
@@ -608,13 +630,156 @@ impl CustomSender for MemberRelay {
         let route = destination.data()[32..]
             .try_into()
             .expect("validated MID1 address");
-        let result = link.outbound.try_send(Packet {
-            route,
-            bytes: transmit.contents.to_vec(),
-        });
-        Poll::Ready(match result {
-            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(io::ErrorKind::NotConnected.into()),
+        let mut sending = self.sending.lock().unwrap();
+        sending.retain(|_, (link, _)| link.live());
+        let binding = (destination.clone(), source.cloned());
+        let (waiting_link, mut sender) = sending
+            .remove(&binding)
+            .unwrap_or_else(|| (link.clone(), PollSender::new(link.outbound.clone())));
+        match sender.poll_reserve(cx) {
+            Poll::Pending => {
+                sending.insert(binding, (waiting_link, sender));
+                Poll::Pending
+            }
+            Poll::Ready(Err(_)) => Poll::Ready(Err(io::ErrorKind::NotConnected.into())),
+            Poll::Ready(Ok(())) => {
+                if !waiting_link.live() {
+                    return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+                }
+                Poll::Ready(
+                    sender
+                        .send_item(Packet {
+                            route,
+                            bytes: transmit.contents.to_vec(),
+                        })
+                        .map_err(|_| io::ErrorKind::NotConnected.into()),
+                )
+            }
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod receive_queue_tests {
+    use super::*;
+    use iroh::{Endpoint, endpoint::presets};
+    use std::net::Ipv4Addr;
+
+    #[tokio::test]
+    async fn retired_link_generations_share_one_bounded_receive_queue() {
+        const ALPN: &[u8] = b"miocube/mid1-receive-bound/1";
+        let builder = || {
+            Endpoint::builder(presets::Minimal)
+                .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+                .relay_mode(iroh::RelayMode::Disabled)
+                .bind_addr((Ipv4Addr::LOCALHOST, 0))
+                .unwrap()
+                .alpns(vec![ALPN.to_vec()])
+        };
+        let a = builder().bind().await.unwrap();
+        let b = builder().bind().await.unwrap();
+        let (original, remote) = timeout(Duration::from_secs(3), async {
+            tokio::join!(a.connect(b.addr(), ALPN), async {
+                b.accept().await.unwrap().await
+            })
         })
+        .await
+        .unwrap();
+        let original = original.unwrap();
+        let remote = remote.unwrap();
+        let relay = MemberRelay::new(true);
+        let mut endpoint = relay.bind().unwrap();
+        let incoming = relay.0.state.lock().unwrap().incoming.clone().unwrap();
+        let mut generations = Vec::new();
+        for generation in 0u8..128 {
+            let (outbound, _) = mpsc::channel(1);
+            let link = Arc::new(Link {
+                route: [generation; 16],
+                original: original.weak_handle(),
+                stopped: CancellationToken::new(),
+                outbound,
+            });
+            for _ in 0..wire::QUEUE_DEPTH {
+                let _ = incoming.try_send(Received {
+                    via: b.id(),
+                    link: link.clone(),
+                    packet: Packet {
+                        route: [1; 16],
+                        bytes: vec![generation; 64],
+                    },
+                });
+            }
+            link.stopped.cancel();
+            generations.push(Arc::downgrade(&link));
+            drop(link);
+            assert!(
+                generations
+                    .iter()
+                    .filter(|link| link.upgrade().is_some())
+                    .count()
+                    <= 1,
+                "retired registrations must not each retain another receive queue's worth of packets"
+            );
+        }
+        let mut control = original.open_uni().await.unwrap();
+        control
+            .write_all(b"outer control still progresses")
+            .await
+            .unwrap();
+        control.finish().unwrap();
+        let mut received = remote.accept_uni().await.unwrap();
+        assert_eq!(
+            received.read_to_end(128).await.unwrap(),
+            b"outer control still progresses"
+        );
+        let mut storage = [0; wire::MAX_DATAGRAM];
+        let mut bufs = [io::IoSliceMut::new(&mut storage)];
+        let mut metas = [noq_udp::RecvMeta::default()];
+        let mut infos = [RecvInfo::new(relay_address(b.id(), [1; 16]), None)];
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(
+            endpoint
+                .poll_recv(&mut cx, &mut bufs, &mut metas, &mut infos)
+                .is_pending()
+        );
+        assert!(generations.iter().all(|link| link.upgrade().is_none()));
+        let (outbound, _) = mpsc::channel(1);
+        let current = Arc::new(Link {
+            route: [0xff; 16],
+            original: original.weak_handle(),
+            stopped: CancellationToken::new(),
+            outbound,
+        });
+        incoming
+            .try_send(Received {
+                via: b.id(),
+                link: current.clone(),
+                packet: Packet {
+                    route: [1; 16],
+                    bytes: b"current".to_vec(),
+                },
+            })
+            .unwrap();
+        assert!(matches!(
+            endpoint.poll_recv(&mut cx, &mut bufs, &mut metas, &mut infos),
+            Poll::Ready(Ok(1))
+        ));
+        assert_eq!(&bufs[0][..metas[0].len], b"current");
+        drop(endpoint);
+        assert!(
+            incoming
+                .try_send(Received {
+                    via: b.id(),
+                    link: current,
+                    packet: Packet {
+                        route: [1; 16],
+                        bytes: vec![1]
+                    },
+                })
+                .is_err()
+        );
+        original.close(0u32.into(), b"owned test ended");
+        remote.close(0u32.into(), b"owned test ended");
+        tokio::join!(a.close(), b.close());
     }
 }

@@ -371,9 +371,20 @@ impl Connection {
             None => next,
         });
         let permit = state.path_permit.as_ref().unwrap().clone();
-        state
-            .buffered_transmits
-            .retain(|t| (permit.0)(t.transmit.network_path()));
+        let State {
+            sender,
+            buffered_transmits,
+            ..
+        } = &mut **state;
+        buffered_transmits.retain(|pending| {
+            let path = pending.transmit.network_path();
+            if (permit.0)(path) {
+                true
+            } else {
+                sender.as_mut().cancel_pending(path);
+                false
+            }
+        });
     }
 
     /// Gate ordinary frames separately from path validation. The callback is
@@ -2053,6 +2064,7 @@ impl State {
         while pending_index < self.buffered_transmits.len() {
             let pending = self.buffered_transmits.remove(pending_index);
             if !self.transmit_permitted(&pending.transmit) {
+                self.sender.as_mut().cancel_pending(pending.transmit.network_path());
                 continue;
             }
             let count = transmit_datagrams(pending.transmit.transmit());

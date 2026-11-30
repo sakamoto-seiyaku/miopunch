@@ -1,41 +1,10 @@
 //! Existing native MID1 client envelope. This is a port, not a new protocol.
 use std::io;
-use std::time::Duration;
 
 pub(super) const MAGIC: &[u8; 4] = b"MID1";
 pub(super) const DATA_TRANSPORT_ID: u64 = 0x6d696f646174;
 pub(super) const MAX_DATAGRAM: usize = 2048;
 pub(super) const QUEUE_DEPTH: usize = 64;
-pub(super) const BYTES_PER_SECOND: usize = 1024 * 1024;
-pub(super) const PACKETS_PER_SECOND: usize = 4096;
-
-pub(super) struct Budget {
-    started: n0_future::time::Instant,
-    bytes: usize,
-    packets: usize,
-}
-
-impl Budget {
-    pub(super) fn new() -> Self {
-        Self {
-            started: n0_future::time::Instant::now(),
-            bytes: 0,
-            packets: 0,
-        }
-    }
-
-    pub(super) fn take(&mut self, bytes: usize) -> bool {
-        if self.started.elapsed() >= Duration::from_secs(1) {
-            *self = Self::new();
-        }
-        if self.bytes + bytes > BYTES_PER_SECOND || self.packets >= PACKETS_PER_SECOND {
-            return false;
-        }
-        self.bytes += bytes;
-        self.packets += 1;
-        true
-    }
-}
 pub(super) type Route = [u8; 16];
 
 pub(super) fn hello(own: Route) -> [u8; 20] {

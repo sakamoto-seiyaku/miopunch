@@ -92,6 +92,18 @@ struct ResourceBoundSender {
 }
 
 impl CustomSender for ResourceBoundSender {
+    fn independent_sender(&self) -> Option<Arc<dyn CustomSender>> {
+        self.inner.independent_sender().map(|inner| Arc::new(Self {
+            inner,
+            resource: self.resource.clone(),
+            policy: self.policy.clone(),
+        }) as Arc<dyn CustomSender>)
+    }
+
+    fn cancel_pending(&self, remote: &CustomAddr, local: Option<&CustomAddr>) {
+        self.inner.cancel_pending(remote, local);
+    }
+
     fn network_changed(&self) {
         self.inner.network_changed();
     }
@@ -135,6 +147,7 @@ impl CustomSender for ResourceBoundSender {
                 .as_ref()
                 .is_some_and(|(url, usage)| !self.policy.allows(url, *usage))
         {
+            self.inner.cancel_pending(dst, src);
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "custom transport resource or peer address is forbidden",
@@ -214,6 +227,18 @@ impl std::fmt::Display for Box<dyn CustomEndpoint> {
 /// only be called with addresses for which [CustomSender::is_valid_send_addr]
 /// returns true.
 pub trait CustomSender: std::fmt::Debug + Send + Sync + 'static {
+    /// Create an independent polling handle when a transport sender is cloned
+    /// for another driver (including first-flight routing). Queue-backed
+    /// carriers use this to keep capacity reservations and wakers owned by that
+    /// driver. Returning `None` retains the existing shared `Arc` behavior.
+    fn independent_sender(&self) -> Option<Arc<dyn CustomSender>> { None }
+
+    /// Release an abandoned readiness wait for this exact remote/local binding.
+    /// This synchronous cleanup may run under the QUIC connection lock and must
+    /// not re-enter that connection. Cleanup must be idempotent and other
+    /// bindings must retain their waits.
+    fn cancel_pending(&self, _remote: &CustomAddr, _local: Option<&CustomAddr>) {}
+
     /// Notify a carrier that local interfaces may have changed. Default custom
     /// transports retain their existing lifecycle and need no explicit refresh.
     fn network_changed(&self) {}

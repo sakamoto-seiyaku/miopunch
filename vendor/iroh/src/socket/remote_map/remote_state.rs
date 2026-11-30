@@ -2,6 +2,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{BTreeSet, HashSet, VecDeque},
+    future::Future,
     net::SocketAddr,
     pin::Pin,
     sync::Arc,
@@ -21,7 +22,7 @@ use noq::{Closed, PathStats, PathStatus, WeakConnectionHandle};
 use noq_proto::{PathError, PathEvent as NoqPathEvent, PathId, n0_nat_traversal};
 use rustc_hash::FxHashMap;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tracing::{Instrument, Level, Span, debug, error, event, info_span, instrument, trace, warn};
 
 use self::path_state::RemotePathState;
@@ -907,9 +908,14 @@ impl RemoteStateActor {
     async fn handle_message(&mut self, msg: RemoteStateMessage) {
         // trace!("handling message");
         match msg {
-            RemoteStateMessage::SendDatagram(sender, transmit) => {
+            RemoteStateMessage::SendDatagram(sender, transmit, cancelled) => {
                 self.bootstrap_sends
-                    .push_back(BootstrapSend { sender, transmit });
+                    .push_back(BootstrapSend {
+                        sender,
+                        transmit,
+                        cancelled: Box::pin(cancelled.cancelled_owned()),
+                        pending_paths: Vec::new(),
+                    });
             }
             RemoteStateMessage::AddConnection(handle, restricted, tx) => {
                 self.handle_msg_add_connection(handle, restricted, tx);
@@ -3064,6 +3070,9 @@ const BOOTSTRAP_SEND_SLOTS: usize = 8;
 struct BootstrapSend {
     sender: Box<TransportsSender>,
     transmit: OwnedTransmit,
+    cancelled: Pin<Box<WaitForCancellationFutureOwned>>,
+    // Identities only: the existing item still owns the single encoded payload.
+    pending_paths: Vec<transports::PathBinding>,
 }
 
 fn poll_bootstrap_sends(
@@ -3074,6 +3083,19 @@ fn poll_bootstrap_sends(
     let mut index = 0;
     while index < pending.len() {
         let work = &mut pending[index];
+        if work.cancelled.as_mut().poll(cx).is_ready() {
+            pending.remove(index);
+            return std::task::Poll::Ready(());
+        }
+        let sender = &work.sender;
+        work.pending_paths.retain(|pending| {
+            if paths.iter().any(|(path, _)| path == pending) {
+                true
+            } else {
+                sender.cancel_pending(&pending.address);
+                false
+            }
+        });
         let transmit = transports::Transmit {
             ecn: work.transmit.ecn,
             contents: work.transmit.contents.as_ref(),
@@ -3083,14 +3105,21 @@ fn poll_bootstrap_sends(
         let mut waiting = false;
         for (path, selected) in paths {
             match Pin::new(&mut *work.sender).poll_send(cx, path, &transmit) {
-                std::task::Poll::Pending => waiting = true,
+                std::task::Poll::Pending => {
+                    waiting = true;
+                    if !work.pending_paths.contains(path) {
+                        work.pending_paths.push(path.clone());
+                    }
+                }
                 std::task::Poll::Ready(Ok(())) => {
+                    work.pending_paths.retain(|pending| pending != path);
                     sent = true;
                     if *selected {
                         break;
                     }
                 }
                 std::task::Poll::Ready(Err(error)) => {
+                    work.pending_paths.retain(|pending| pending != path);
                     debug!(%path, %error, "bootstrap carrier send failed");
                 }
             }
@@ -3118,7 +3147,7 @@ pub(crate) enum RemoteStateMessage {
     /// operation with a bunch more copying.  So it should only be used for sending QUIC
     /// Initial packets.
     #[debug("SendDatagram(..)")]
-    SendDatagram(Box<TransportsSender>, OwnedTransmit),
+    SendDatagram(Box<TransportsSender>, OwnedTransmit, CancellationToken),
     /// Adds an active connection to this remote endpoint.
     ///
     /// The actor will downgrade the connection to a [`noq::WeakConnectionHandle`] as soon

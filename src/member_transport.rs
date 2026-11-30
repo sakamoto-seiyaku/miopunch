@@ -4,7 +4,7 @@
 //! the ordinary endpoint gate owns each inner connection's admission.
 
 use crate::admission_gate::{AdmissionGate, ProtocolScope};
-use crate::member_data_wire::{self as wire, Budget};
+use crate::member_data_wire as wire;
 use futures_util::StreamExt;
 use iroh::{
     EndpointId,
@@ -24,6 +24,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 use tokio::sync::watch;
+use tokio_util::sync::PollSender;
 
 #[cfg(feature = "member-signaling-test-hooks")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -141,7 +142,6 @@ async fn transmit_packets(
     queue: &mut mpsc::Receiver<Packet>,
     permission: Option<&watch::Receiver<bool>>,
 ) -> io::Result<()> {
-    let mut budget = Budget::new();
     while let Some(packet) = queue.recv().await {
         // Queueing permission is not a grant to start a later frame after
         // disable/re-enable. Already begun outer writes remain in flight.
@@ -152,9 +152,6 @@ async fn transmit_packets(
                 io::ErrorKind::PermissionDenied,
                 "member data relay changed before egress",
             ));
-        }
-        if matches!(carrier, Carrier::Data) && !budget.take(packet.bytes.len()) {
-            continue;
         }
         carrier.check(gate, connection)?;
         write_packet(send, packet).await?;
@@ -207,10 +204,11 @@ pub struct MemberForwarder {
 #[derive(Debug, Default)]
 struct ForwardFaults {
     duplicate: AtomicBool,
+    forward_delay_ms: AtomicU64,
     observed: Mutex<Vec<Vec<u8>>>,
     forwarded: AtomicU64,
     unknown_route: AtomicU64,
-    rate_dropped: AtomicU64,
+    queue_dropped: AtomicU64,
 }
 impl MemberForwarder {
     pub fn new(gate: AdmissionGate) -> Self {
@@ -252,7 +250,7 @@ impl MemberForwarder {
         (
             self.faults.forwarded.load(Ordering::Relaxed),
             self.faults.unknown_route.load(Ordering::Relaxed),
-            self.faults.rate_dropped.load(Ordering::Relaxed),
+            self.faults.queue_dropped.load(Ordering::Relaxed),
         )
     }
 
@@ -271,12 +269,11 @@ impl MemberForwarder {
                 "member data relay disabled",
             ));
         }
-        let (send, recv) =
-            tokio::time::timeout(Duration::from_secs(5), connection.accept_bi())
-                .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "member signaling stream timeout")
-                })??;
+        let (send, recv) = tokio::time::timeout(Duration::from_secs(5), connection.accept_bi())
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "member signaling stream timeout")
+            })??;
         let (lease, _) = self
             .register(connection, send, recv, Some(lifetime))
             .await?;
@@ -379,15 +376,16 @@ impl MemberForwarder {
             let _registration = registration;
             let permission = enabled.clone();
             let receive = async {
-                let mut budget = Budget::new();
                 loop {
                     let packet = read_packet(&mut recv).await?;
-                    carrier.check(&gate, &connection)?;
-                    if matches!(carrier, Carrier::Data) && !budget.take(packet.bytes.len()) {
-                        #[cfg(feature = "member-signaling-test-hooks")]
-                        faults.rate_dropped.fetch_add(1, Ordering::Relaxed);
-                        continue;
+                    #[cfg(feature = "member-signaling-test-hooks")]
+                    {
+                        let delay_ms = faults.forward_delay_ms.load(Ordering::Relaxed);
+                        if delay_ms != 0 {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
                     }
+                    carrier.check(&gate, &connection)?;
                     if packet.peer == own {
                         continue;
                     }
@@ -400,7 +398,10 @@ impl MemberForwarder {
                     }
                     if let Some(target) = links.get(&packet.peer) {
                         carrier.check(&gate, &target.connection)?;
-                        if target.expires.is_some_and(|end| tokio::time::Instant::now() >= end) {
+                        if target
+                            .expires
+                            .is_some_and(|end| tokio::time::Instant::now() >= end)
+                        {
                             continue;
                         }
                         #[cfg(feature = "member-signaling-test-hooks")]
@@ -418,10 +419,16 @@ impl MemberForwarder {
                             }
                         }
                         // Full target queues drop packets; QUIC owns retransmission.
-                        let _ = target.sender.try_send(Packet {
+                        let result = target.sender.try_send(Packet {
                             peer: own,
                             bytes: packet.bytes,
                         });
+                        #[cfg(feature = "member-signaling-test-hooks")]
+                        if matches!(result, Err(mpsc::error::TrySendError::Full(_))) {
+                            faults.queue_dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                        #[cfg(not(feature = "member-signaling-test-hooks"))]
+                        let _ = result;
                     } else {
                         #[cfg(feature = "member-signaling-test-hooks")]
                         faults.unknown_route.fetch_add(1, Ordering::Relaxed);
@@ -441,7 +448,9 @@ impl MemberForwarder {
             let operation = async {
                 let invalid = async {
                     let mut paths = connection.path_events();
-                    while carrier.check(&gate, &connection).is_ok() && paths.next().await.is_some() {}
+                    while carrier.check(&gate, &connection).is_ok() && paths.next().await.is_some()
+                    {
+                    }
                 };
                 tokio::select! {
                     result = receive => result,
@@ -652,6 +661,7 @@ impl CustomEndpoint for MemberEndpoint {
             carrier: self.carrier,
             via: self.via,
             outbound: self.outbound.clone(),
+            sending: Mutex::new(HashMap::new()),
             addresses: self.addresses.clone(),
         })
     }
@@ -694,9 +704,22 @@ struct MemberSender {
     carrier: Carrier,
     via: EndpointId,
     outbound: mpsc::Sender<Packet>,
+    sending: Mutex<HashMap<(Route, Option<CustomAddr>), PollSender<Packet>>>,
     addresses: Watchable<Vec<CustomAddr>>,
 }
 impl CustomSender for MemberSender {
+    fn cancel_pending(&self, remote: &CustomAddr, local: Option<&CustomAddr>) {
+        if let Ok(peer) = route(self.carrier, remote, self.via) {
+            self.sending.lock().unwrap().remove(&(peer, local.cloned()));
+        }
+    }
+
+    fn independent_sender(&self) -> Option<Arc<dyn CustomSender>> {
+        if matches!(self.carrier, Carrier::Signaling) {
+            return None;
+        }
+        Some(Arc::new(self.independent()))
+    }
     fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
         route(self.carrier, addr, self.via).is_ok()
             && (matches!(self.carrier, Carrier::Signaling) || !self.outbound.is_closed())
@@ -708,7 +731,7 @@ impl CustomSender for MemberSender {
     }
     fn poll_send(
         &self,
-        _cx: &mut Context,
+        cx: &mut Context,
         dst: &CustomAddr,
         _src: Option<&CustomAddr>,
         transmit: &Transmit<'_>,
@@ -723,17 +746,64 @@ impl CustomSender for MemberSender {
                 "invalid member datagram size",
             )));
         }
-        let result = match self.outbound.try_send(Packet {
-            peer,
-            bytes: transmit.contents.to_vec(),
-        }) {
-            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(io::Error::new(
+        self.poll_datagram(cx, peer, _src, transmit.contents)
+    }
+}
+impl MemberSender {
+    fn independent(&self) -> Self {
+        Self {
+            carrier: self.carrier,
+            via: self.via,
+            outbound: self.outbound.clone(),
+            sending: Mutex::new(HashMap::new()),
+            addresses: self.addresses.clone(),
+        }
+    }
+    fn poll_datagram(
+        &self,
+        cx: &mut Context<'_>,
+        peer: Route,
+        source: Option<&CustomAddr>,
+        contents: &[u8],
+    ) -> Poll<io::Result<()>> {
+        if matches!(self.carrier, Carrier::Signaling) {
+            return Poll::Ready(
+                match self.outbound.try_send(Packet {
+                    peer,
+                    bytes: contents.to_vec(),
+                }) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        Err(io::ErrorKind::BrokenPipe.into())
+                    }
+                },
+            );
+        }
+        let mut sending = self.sending.lock().unwrap();
+        let binding = (peer, source.cloned());
+        let mut sender = sending
+            .remove(&binding)
+            .unwrap_or_else(|| PollSender::new(self.outbound.clone()));
+        match sender.poll_reserve(cx) {
+            Poll::Pending => {
+                sending.insert(binding, sender);
+                Poll::Pending
+            }
+            Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "member signaling stopped",
-            )),
-        };
-        Poll::Ready(result)
+                "member sending queue stopped",
+            ))),
+            Poll::Ready(Ok(())) => Poll::Ready(
+                sender
+                    .send_item(Packet {
+                        peer,
+                        bytes: contents.to_vec(),
+                    })
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::BrokenPipe, "member signaling stopped")
+                    }),
+            ),
+        }
     }
 }
 
@@ -773,9 +843,15 @@ impl MemberDataRelay {
 
     pub(crate) fn registered_route(&self, connection: &Connection) -> Option<Route> {
         self.0.carrier.check(&self.0.gate, connection).ok()?;
-        self.0.links.lock().unwrap().iter().find_map(|(route, link)| {
-            (link.expires.is_none() && link.connection.stable_id() == connection.stable_id()).then_some(*route)
-        })
+        self.0
+            .links
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(route, link)| {
+                (link.expires.is_none() && link.connection.stable_id() == connection.stable_id())
+                    .then_some(*route)
+            })
     }
 
     pub(crate) async fn register_member_stream(
@@ -790,11 +866,21 @@ impl MemberDataRelay {
         lease.0.take();
         Ok(route)
     }
+    /// Delay each actual forwarding operation before its current permission check.
+    /// Existing operation cancellation also cancels this test-only delay.
+    #[cfg(feature = "member-signaling-test-hooks")]
+    pub fn test_forward_delay_ms(&self, delay_ms: u64) {
+        self.0
+            .faults
+            .forward_delay_ms
+            .store(delay_ms, Ordering::Relaxed);
+    }
+
     #[cfg(feature = "member-signaling-test-hooks")]
     pub fn test_observed_datagrams(&self) -> Vec<Vec<u8>> {
         self.0.test_observed_datagrams()
     }
-    /// Actual forwarding, unknown destination, and budget drop counts. No
+    /// Actual forwarding attempts, unknown destination, and full-target drops. No
     /// inner plaintext, keys or per-packet private routing state is retained.
     #[cfg(feature = "member-signaling-test-hooks")]
     pub fn test_counts(&self) -> (u64, u64, u64) {
@@ -839,5 +925,247 @@ impl MemberDataTransport {
 impl CustomTransport for MemberDataTransport {
     fn bind(&self) -> io::Result<Box<dyn CustomEndpoint>> {
         self.0.bind()
+    }
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Wake, Waker};
+
+    #[derive(Default)]
+    struct Wakes(AtomicUsize);
+    impl Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn sender(outbound: mpsc::Sender<Packet>) -> MemberSender {
+        let via = iroh::SecretKey::generate().public();
+        MemberSender {
+            carrier: Carrier::Data,
+            via,
+            sending: Mutex::new(HashMap::new()),
+            outbound,
+            addresses: Watchable::new(vec![address(Carrier::Data, via, [1; 16])]),
+        }
+    }
+
+    #[test]
+    fn full_data_sender_waits_before_accepting_another_datagram() {
+        let (outbound, mut received) = mpsc::channel(1);
+        outbound
+            .try_send(Packet {
+                peer: [1; 16],
+                bytes: vec![1],
+            })
+            .unwrap();
+        let sender = sender(outbound);
+        let contents = b"pending original bytes";
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            sender
+                .poll_datagram(&mut cx, [2; 16], None, contents)
+                .is_pending()
+        );
+        assert_eq!(received.try_recv().unwrap().bytes, [1]);
+        assert!(matches!(
+            received.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            sender.poll_datagram(&mut cx, [2; 16], None, contents),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(received.try_recv().unwrap().bytes, contents);
+        assert!(matches!(
+            received.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn independent_waiters_wake_and_closing_the_queue_ends_both_waits() {
+        let (outbound, mut received) = mpsc::channel(1);
+        outbound
+            .try_send(Packet {
+                peer: [1; 16],
+                bytes: vec![1],
+            })
+            .unwrap();
+        let first = sender(outbound);
+        let second = first.independent();
+        let a = Arc::new(Wakes::default());
+        let b = Arc::new(Wakes::default());
+        let wa = Waker::from(a.clone());
+        let wb = Waker::from(b.clone());
+        let mut ca = Context::from_waker(&wa);
+        let mut cb = Context::from_waker(&wb);
+        assert!(
+            first
+                .poll_datagram(&mut ca, [2; 16], None, b"first")
+                .is_pending()
+        );
+        assert!(
+            second
+                .poll_datagram(&mut cb, [2; 16], None, b"second")
+                .is_pending()
+        );
+        assert_eq!(a.0.load(Ordering::Relaxed) + b.0.load(Ordering::Relaxed), 0);
+        received.try_recv().unwrap();
+        assert!(a.0.load(Ordering::Relaxed) > 0);
+        assert!(matches!(
+            first.poll_datagram(&mut ca, [2; 16], None, b"first"),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(received.try_recv().unwrap().bytes, b"first");
+        assert!(b.0.load(Ordering::Relaxed) > 0);
+        assert!(matches!(
+            second.poll_datagram(&mut cb, [2; 16], None, b"second"),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(received.try_recv().unwrap().bytes, b"second");
+        first
+            .outbound
+            .try_send(Packet {
+                peer: [1; 16],
+                bytes: vec![1],
+            })
+            .unwrap();
+        assert!(
+            first
+                .poll_datagram(&mut ca, [2; 16], None, b"late-a")
+                .is_pending()
+        );
+        assert!(
+            second
+                .poll_datagram(&mut cb, [2; 16], None, b"late-b")
+                .is_pending()
+        );
+        let before = (a.0.load(Ordering::Relaxed), b.0.load(Ordering::Relaxed));
+        received.close();
+        assert!(a.0.load(Ordering::Relaxed) > before.0);
+        assert!(b.0.load(Ordering::Relaxed) > before.1);
+        for (sender, cx) in [(&first, &mut ca), (&second, &mut cb)] {
+            assert!(matches!(
+                sender.poll_datagram(cx, [2; 16], None, b"late"),
+                Poll::Ready(Err(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn dropping_cancelled_senders_releases_waiters_while_capacity_stays_full() {
+        let (outbound, mut received) = mpsc::channel(1);
+        outbound
+            .try_send(Packet {
+                peer: [1; 16],
+                bytes: vec![1],
+            })
+            .unwrap();
+        let original = sender(outbound);
+        let wakes = Arc::new(Wakes::default());
+        for _ in 0..128 {
+            let cancelled = original.independent();
+            let waker = Waker::from(wakes.clone());
+            let mut cx = Context::from_waker(&waker);
+            assert!(
+                cancelled
+                    .poll_datagram(&mut cx, [2; 16], None, b"cancelled")
+                    .is_pending()
+            );
+            drop(cancelled);
+            drop(waker);
+            assert_eq!(
+                Arc::strong_count(&wakes),
+                1,
+                "a cancelled driver retains no task waker"
+            );
+        }
+        assert_eq!(received.try_recv().unwrap().bytes, [1]);
+        assert!(matches!(
+            received.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            wakes.0.load(Ordering::Relaxed),
+            0,
+            "cancellation does not busy-wake"
+        );
+    }
+
+    #[test]
+    fn cancelling_one_binding_releases_only_its_waiter_in_a_retained_sender() {
+        let (outbound, mut received) = mpsc::channel(1);
+        outbound
+            .try_send(Packet {
+                peer: [1; 16],
+                bytes: vec![1],
+            })
+            .unwrap();
+        let sender = sender(outbound);
+        let remote = address(Carrier::Data, sender.via, [2; 16]);
+        let first = address(Carrier::Data, sender.via, [3; 16]);
+        let second = address(Carrier::Data, sender.via, [4; 16]);
+        let a = Arc::new(Wakes::default());
+        let b = Arc::new(Wakes::default());
+        let contents = b"still owned by Noq";
+        {
+            let wa = Waker::from(a.clone());
+            let wb = Waker::from(b.clone());
+            assert!(
+                sender
+                    .poll_datagram(
+                        &mut Context::from_waker(&wa),
+                        [2; 16],
+                        Some(&first),
+                        contents
+                    )
+                    .is_pending()
+            );
+            assert!(
+                sender
+                    .poll_datagram(
+                        &mut Context::from_waker(&wb),
+                        [2; 16],
+                        Some(&second),
+                        contents
+                    )
+                    .is_pending()
+            );
+        }
+        sender.cancel_pending(&remote, Some(&second));
+        assert_eq!(
+            Arc::strong_count(&b),
+            1,
+            "abandoned binding releases its task waker while the queue stays Full"
+        );
+        assert!(
+            Arc::strong_count(&a) > 1,
+            "the other binding in the same driver keeps its own readiness wait"
+        );
+        assert_eq!(received.try_recv().unwrap().bytes, [1]);
+        assert!(a.0.load(Ordering::Relaxed) > 0);
+        let wa = Waker::from(a.clone());
+        assert!(matches!(
+            sender.poll_datagram(
+                &mut Context::from_waker(&wa),
+                [2; 16],
+                Some(&first),
+                contents
+            ),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(received.try_recv().unwrap().bytes, contents);
+        assert!(matches!(
+            received.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 }

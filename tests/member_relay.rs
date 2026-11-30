@@ -5,6 +5,9 @@ mod native_connections;
 mod fused_member_data;
 #[path = "support/member_relay_rate_baseline.rs"]
 mod member_relay_rate_baseline;
+#[cfg(feature = "member-signaling-test-hooks")]
+#[path = "support/member_relay_backpressure.rs"]
+mod member_relay_backpressure;
 use iroh::endpoint::RestrictedEndpoint;
 
 use iroh::{
@@ -377,6 +380,28 @@ enum RelayLoss {
     Removed,
     StreamInterrupted,
 }
+
+fn relay_path_snapshot(connection: &Connection, since: std::time::Instant) -> serde_json::Value {
+    let paths = connection.paths().iter().map(|path| {
+        let stats = path.stats();
+        serde_json::json!({
+            "id":path.id().to_string(),"remote":path.remote_addr(),
+            "local":format!("{:?}",path.local_addr()),"selected":path.is_selected(),
+            "listed_open":true,"quic_status":"not exposed by the public Path API",
+            "rtt_us":stats.rtt.as_micros(),"cwnd_bytes":stats.cwnd,
+            "acknowledgment":stats.acknowledgment.map(|ack| serde_json::json!({
+                "sent_at":format!("{:?}",ack.sent_at),"received_at":format!("{:?}",ack.received_at),
+                "sent_after_since":ack.sent_at>=since,
+                "sent_offset_us":ack.sent_at.checked_duration_since(since).map(|d|d.as_micros()),
+            })),
+            "stream_tx":stats.frame_tx.stream,"stream_rx":stats.frame_rx.stream,
+            "path_response_rx":stats.frame_rx.path_response,
+        })
+    }).collect::<Vec<_>>();
+    serde_json::json!({"connection":connection.stable_id(),"closed":connection.close_reason().map(|error|error.to_string()),
+        "since":format!("{since:?}"),"elapsed_ms":since.elapsed().as_millis(),"paths":paths})
+}
+
 async fn backup_survives(loss: RelayLoss) {
     let mut topology = Topology::with_options(LEASE, true).await;
     let (client, server) = business(&topology).await;
@@ -387,9 +412,10 @@ async fn backup_survives(loss: RelayLoss) {
     let mut bytes = [0; 6];
     recv.read_exact(&mut bytes).await.unwrap();
     assert_eq!(&bytes, b"before");
+    let expected_backup = *topology.c.addr().ip_addrs().next().unwrap();
     topology
         .a
-        .open_data_path(&client, *topology.c.addr().ip_addrs().next().unwrap())
+        .open_data_path(&client, expected_backup)
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -400,6 +426,7 @@ async fn backup_survives(loss: RelayLoss) {
     .await
     .unwrap();
     assert!(client.paths().iter().any(|p| p.is_selected() && matches!(p.remote_addr(), TransportAddr::Custom(a) if a.id() == miopunch_native_probe::member_transport::DATA_TRANSPORT_ID)));
+    let since = std::time::Instant::now();
     match loss {
         RelayLoss::Disabled => topology.forwarder.set_enabled(false),
         RelayLoss::Disconnected => topology.b.close().await,
@@ -456,7 +483,11 @@ async fn backup_survives(loss: RelayLoss) {
     .await
     .expect("the same stream continues on its existing allowed backup");
     assert_eq!((client.stable_id(), server.stable_id()), ids);
-    assert!(client.paths().iter().any(|p| p.is_ip() && p.is_selected()));
+    let selected_ip = client.paths().iter().any(|p| p.is_ip() && p.is_selected());
+    assert!(selected_ip, "relay withdrawal selection snapshot: {}", serde_json::json!({
+        "expected_backup":expected_backup,"selected_ip_at_assertion":selected_ip,
+        "client":relay_path_snapshot(&client,since),"server":relay_path_snapshot(&server,since),
+    }));
     println!(
         "MEMBER_DATA_BACKUP_PASS original_ids_unchanged=true same_stream=true retired_member_candidate=true"
     );
@@ -694,7 +725,7 @@ async fn forged_destinations_and_retired_tokens_cannot_redirect_member_data() {
 }
 #[cfg(feature = "member-signaling-test-hooks")]
 #[tokio::test]
-async fn malformed_and_over_budget_member_frames_have_bounded_forwarding() {
+async fn malformed_and_unknown_member_frames_have_bounded_forwarding() {
     let mut topology = Topology::new().await;
     release_a_data_registration(&mut topology).await;
     let (mut send, _recv, lease) = raw_link(&topology, [0x51; 16]).await;
@@ -705,13 +736,14 @@ async fn malformed_and_over_budget_member_frames_have_bounded_forwarding() {
         send.write_all(&frame).await.unwrap();
     }
     tokio::time::timeout(Duration::from_secs(5), async {
-        while topology.forwarder.test_counts().2 == 0 {
+        while topology.forwarder.test_counts().1 < 2048 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("actual source rate budget drops excess datagrams");
+    .expect("all valid frames are processed without a source rate budget");
     assert_eq!(topology.forwarder.test_counts().0, 0);
+    assert_eq!(topology.forwarder.test_counts().2, 0);
     // An oversized length ends the reserved stream before payload allocation.
     let mut oversized = vec![0xff; 16];
     oversized.extend_from_slice(&2049u16.to_be_bytes());
@@ -726,7 +758,7 @@ async fn malformed_and_over_budget_member_frames_have_bounded_forwarding() {
     assert_eq!(topology.forwarder.active_links(), 1);
     echo(&topology.ab.0, &topology.ab.1).await;
     println!(
-        "MEMBER_DATA_BOUNDS_PASS rate_drops_observed=true unknown_target_forwarded=0 oversized_frame_rejected=true member_link_alive=true queue_bound=64 datagram_bound=2048 active_links_bound=16"
+        "MEMBER_DATA_BOUNDS_PASS unknown_frames_processed=2048 unknown_target_forwarded=0 oversized_frame_rejected=true member_link_alive=true queue_bound=64 datagram_bound=2048 active_links_bound=16"
     );
     topology.close().await;
 }

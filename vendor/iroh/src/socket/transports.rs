@@ -13,7 +13,7 @@ use iroh_base::{CustomAddr, EndpointId, RelayUrl, TransportAddr};
 use iroh_relay::RelayMap;
 use n0_watcher::Watcher;
 use relay::{RelayNetworkChangeSender, RelaySender};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{debug, error, instrument, trace, warn};
 
 use super::{Socket, mapped_addrs::MultipathMappedAddr};
@@ -1059,7 +1059,7 @@ impl fmt::Display for PathBinding {
 }
 
 /// A sender that sends to all our transports.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct TransportsSender {
     #[cfg(not(wasm_browser))]
     ip: IpTransportsSender,
@@ -1068,7 +1068,29 @@ pub(crate) struct TransportsSender {
     max_transmit_segments: NonZeroUsize,
 }
 
+impl Clone for TransportsSender {
+    fn clone(&self) -> Self {
+        Self {
+            #[cfg(not(wasm_browser))]
+            ip: self.ip.clone(),
+            relay: self.relay.clone(),
+            custom: self.custom.iter().map(|(sender, limit)| (
+                sender.independent_sender().unwrap_or_else(|| sender.clone()), *limit,
+            )).collect(),
+            max_transmit_segments: self.max_transmit_segments,
+        }
+    }
+}
+
 impl TransportsSender {
+    pub(crate) fn cancel_pending(&self, network_path: &FourTuple) {
+        if let FourTuple::Custom { remote, local } = network_path {
+            for (sender, _) in &self.custom {
+                sender.cancel_pending(remote, local.as_ref());
+            }
+        }
+    }
+
     fn max_transmit_segments_for(&self, path: &FourTuple, local_socket: Option<noq::LocalSocketId>) -> NonZeroUsize {
         if let Some(socket) = local_socket {
             #[cfg(not(wasm_browser))]
@@ -1263,12 +1285,17 @@ impl TransportsSender {
             }
             FourTuple::Custom { remote, local } => {
                 let mut pending = false;
-                for (sender, _) in &mut self.custom {
+                for (sender, _) in &self.custom {
                     if sender.is_valid_send_addr(remote) {
                         match sender.poll_send(cx, remote, local.as_ref(), transmit) {
                             Poll::Pending => pending = true,
-                            Poll::Ready(res) => return Poll::Ready(res),
+                            Poll::Ready(res) => {
+                                self.cancel_pending(network_path);
+                                return Poll::Ready(res);
+                            }
                         }
+                    } else {
+                        sender.cancel_pending(remote, local.as_ref());
                     }
                 }
                 if pending {
@@ -1329,9 +1356,12 @@ impl Transport {
     }
 
     fn sender(&self) -> Sender {
+        let bootstrap_cancel = CancellationToken::new();
         Sender {
             sock: self.sock.clone(),
             sender: self.transports.create_sender(),
+            _bootstrap_owner: bootstrap_cancel.clone().drop_guard(),
+            bootstrap_cancel,
             #[cfg(not(wasm_browser))]
             exact_relay: None,
             #[cfg(not(wasm_browser))]
@@ -1457,6 +1487,10 @@ pub(crate) struct Sender {
     qad: Option<QadSubmission>,
     #[pin]
     sender: TransportsSender,
+    // First-flight clones belong to this exact Noq sender, not to the peer's
+    // actor lifetime. Dropping it wakes and retires still-pending actor work.
+    _bootstrap_owner: DropGuard,
+    bootstrap_cancel: CancellationToken,
 }
 
 #[cfg(not(wasm_browser))]
@@ -1531,6 +1565,20 @@ impl Sender {
 }
 
 impl noq::UdpSender for Sender {
+    fn cancel_pending(self: Pin<&mut Self>, path: noq::FourTuple) {
+        let MultipathMappedAddr::Custom(mapped) = MultipathMappedAddr::from(path.remote()) else {
+            return;
+        };
+        let Some(remote) = self.sock.mapped_addrs.custom_addrs.lookup(&mapped) else {
+            return;
+        };
+        let local = path
+            .local_ip()
+            .and_then(|ip| CustomMappedAddr::try_from(ip).ok())
+            .and_then(|mapped| self.sock.mapped_addrs.custom_addrs.lookup(&mapped));
+        self.sender.cancel_pending(&FourTuple::Custom { remote, local });
+    }
+
     fn supports_local_socket(&self, socket: noq::LocalSocketId) -> bool {
         #[cfg(not(wasm_browser))]
         {
@@ -1598,6 +1646,7 @@ impl noq::UdpSender for Sender {
                     super::RemoteStateMessage::SendDatagram(
                         Box::new(self.sender.clone()),
                         OwnedTransmit::from(noq_transmit),
+                        self.bootstrap_cancel.clone(),
                     ),
                 ) {
                     Ok(()) => {

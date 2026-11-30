@@ -149,6 +149,13 @@ pub trait UdpSender: Send + Sync + Debug + 'static {
         self.poll_send(transmit, cx)
     }
 
+    /// Abandon a previously pending send on this exact physical binding.
+    ///
+    /// Release readiness registrations and capacity reservations for this path,
+    /// without affecting other pending bindings. Called synchronously under the
+    /// connection lock; implementations must not re-enter `Connection`.
+    fn cancel_pending(self: Pin<&mut Self>, _path: crate::FourTuple) {}
+
     /// Maximum number of datagrams that a [`Transmit`] may encode.
     fn max_transmit_segments(&self) -> NonZeroUsize {
         NonZeroUsize::MIN

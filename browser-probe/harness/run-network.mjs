@@ -984,7 +984,7 @@ try {
     assert.equal(repair.outcome, 'unreachable', JSON.stringify(repair));
     assert.equal(repair.stableId, ids[0]);
     assert(repair.elapsedMs < 2250);
-    assert(repair.failure.includes('DataPathUnavailable'), JSON.stringify(repair));
+    assert.equal(repair.failure, 'no permitted direct mechanism', JSON.stringify(repair));
     await exchange(page, peer, 11);
     await exchange(peer, page, 12);
 

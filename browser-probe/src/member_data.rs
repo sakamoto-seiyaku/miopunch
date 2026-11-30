@@ -1,7 +1,7 @@
 //! Browser client of the existing, explicitly enabled one-hop MID1 data service.
 //! The outer link is an already qualified member/1 M; inner QUIC datagrams stay
 //! opaque. No signaling address or successful transport handshake grants membership.
-use crate::member_data_wire::{self as wire, Budget};
+use crate::member_data_wire as wire;
 pub(super) const DATA_TRANSPORT_ID: u64 = wire::DATA_TRANSPORT_ID;
 
 use crate::connection_coordinator::AttemptContext;
@@ -19,6 +19,7 @@ use iroh::{
 use iroh_base::CustomAddr;
 use n0_watcher::{Direct, Watchable, Watcher};
 use std::{
+    collections::HashMap,
     io,
     sync::{
         Arc, Mutex,
@@ -28,7 +29,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, PollSender};
 
 /// Only the private gate/resource owner may mint this after checking the saved
 /// explicit ForwardData permission and the actual outer member's current proof.
@@ -416,14 +417,9 @@ async fn forward(
     }
     .fuse();
     let transmit = async {
-        let mut budget = Budget::new();
         while let Some(packet) = poll_fn(|cx| queues.sending.lock().unwrap().poll_recv(cx)).await {
             if !permission.permitted() {
                 return Err(denied("MID1 egress permission changed"));
-            }
-            if !budget.take(packet.bytes.len()) {
-                shared.dropped.fetch_add(1, Ordering::Relaxed);
-                continue;
             }
             send.write_all(&wire::header(packet.peer, packet.bytes.len())?)
                 .await?;
@@ -478,6 +474,7 @@ impl CustomEndpoint for MemberEndpoint {
         Arc::new(MemberSender {
             shared: self.shared.clone(),
             queues: self.queues.clone(),
+            sending: Mutex::new(HashMap::new()),
         })
     }
     fn poll_recv(
@@ -531,17 +528,31 @@ impl CustomEndpointShutdown for MemberEndpoint {
 struct MemberSender {
     shared: Arc<Shared>,
     queues: Arc<Queues>,
+    sending: Mutex<HashMap<(wire::Route, Option<CustomAddr>), PollSender<Packet>>>,
 }
 impl CustomSender for MemberSender {
+    fn cancel_pending(&self, remote: &CustomAddr, local: Option<&CustomAddr>) {
+        if let Ok(peer) = wire::route(remote.id(), remote.data(), self.shared.via.as_bytes()) {
+            self.sending.lock().unwrap().remove(&(peer, local.cloned()));
+        }
+    }
+
+    fn independent_sender(&self) -> Option<Arc<dyn CustomSender>> {
+        Some(Arc::new(Self {
+            shared: self.shared.clone(),
+            queues: self.queues.clone(),
+            sending: Mutex::new(HashMap::new()),
+        }))
+    }
     fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
         self.shared.permitted()
             && wire::route(addr.id(), addr.data(), self.shared.via.as_bytes()).is_ok()
     }
     fn poll_send(
         &self,
-        _cx: &mut Context,
+        cx: &mut Context,
         dst: &CustomAddr,
-        _src: Option<&CustomAddr>,
+        src: Option<&CustomAddr>,
         transmit: &Transmit<'_>,
     ) -> Poll<io::Result<()>> {
         if !self.shared.permitted() {
@@ -555,41 +566,38 @@ impl CustomSender for MemberSender {
         if let Err(error) = wire::header(peer, transmit.contents.len()) {
             return Poll::Ready(Err(error));
         }
-        Poll::Ready(
-            match self.queues.outbound.try_send(Packet {
-                peer,
-                bytes: transmit.contents.to_vec(),
-            }) {
-                Ok(()) => Ok(()),
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    self.shared.dropped.fetch_add(1, Ordering::Relaxed);
-                    Ok(())
+        let mut sending = self.sending.lock().unwrap();
+        let binding = (peer, src.cloned());
+        let mut sender = sending
+            .remove(&binding)
+            .unwrap_or_else(|| PollSender::new(self.queues.outbound.clone()));
+        match sender.poll_reserve(cx) {
+            Poll::Pending => {
+                sending.insert(binding, sender);
+                Poll::Pending
+            }
+            Poll::Ready(Err(_)) => Poll::Ready(Err(broken("MID1 sending queue stopped"))),
+            Poll::Ready(Ok(())) => {
+                if !self.shared.permitted() {
+                    self.shared.close();
+                    return Poll::Ready(Err(denied("MID1 sending permission changed")));
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    Err(broken("MID1 sending queue stopped"))
-                }
-            },
-        )
+                Poll::Ready(
+                    sender
+                        .send_item(Packet {
+                            peer,
+                            bytes: transmit.contents.to_vec(),
+                        })
+                        .map_err(|_| broken("MID1 sending queue stopped")),
+                )
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rate_ceiling_limits_small_packets_and_large_payloads_independently() {
-        let mut packets = Budget::new();
-        for _ in 0..wire::PACKETS_PER_SECOND {
-            assert!(packets.take(1));
-        }
-        assert!(!packets.take(1));
-        let mut bytes = Budget::new();
-        for _ in 0..wire::BYTES_PER_SECOND / wire::MAX_DATAGRAM {
-            assert!(bytes.take(wire::MAX_DATAGRAM));
-        }
-        assert!(!bytes.take(1));
-    }
 
     #[test]
     fn closing_both_bounded_queues_discards_pending_payload_and_refuses_late_sender() {

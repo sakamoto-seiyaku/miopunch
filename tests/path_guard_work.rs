@@ -1,6 +1,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 #[path = "support/admitted_ip.rs"]
 mod admitted_ip;
+#[path = "support/retained_pending.rs"]
+mod retained_pending;
 
 use futures_util::future::poll_fn;
 use iroh::{

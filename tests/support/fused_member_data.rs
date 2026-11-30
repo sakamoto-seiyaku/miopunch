@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     BUSINESS, LEASE, MemberDataRelay, MemberDataTransport, NativeNetwork, SignalingLease, connect,
-    endpoint, nodes,
+    endpoint, nodes, relay_path_snapshot,
 };
 
 #[path = "delayed_relay.rs"]
@@ -374,7 +374,11 @@ async fn fused_member_data_can_win_against_a_slower_native_relay_on_the_original
             .all(|connection| connection.initial_data_path() == &relay)
     );
     let ids = connections.each_ref().map(MemberConnection::stable_id);
-    timeout(FUSION_BUDGET, async {
+    let started = Instant::now();
+    let mut stage = "opening_original_stream";
+    let mut selection_since = None;
+    let mut suppression_released = false;
+    let result = timeout(FUSION_BUDGET, async {
         let mut stream = OriginalStream::open(&connections[0], &connections[1]).await;
         #[cfg(feature = "nat-lab-test-hooks")]
         let suppressed = {
@@ -385,11 +389,13 @@ async fn fused_member_data_can_win_against_a_slower_native_relay_on_the_original
             }
             suppressed
         };
+        stage = "installing_member_candidate";
         topology
             .reuse(0, &topology.addresses[1], &connections[0])
             .await;
         #[cfg(feature = "nat-lab-test-hooks")]
         {
+            stage = "awaiting_suppressed_path_responses";
             let path_id = noq_proto::PathId::from(1u8);
             while !connections.iter().all(|connection| {
                 connection
@@ -416,8 +422,11 @@ async fn fused_member_data_can_win_against_a_slower_native_relay_on_the_original
             }
         }
         let since = Instant::now();
+        selection_since = Some(since);
         #[cfg(feature = "nat-lab-test-hooks")]
         suppressed.store(false, Relaxed);
+        suppression_released = true;
+        stage = "verify_selection";
         let member = topology.addresses.each_ref();
         verify_selection(
             &connections,
@@ -429,30 +438,48 @@ async fn fused_member_data_can_win_against_a_slower_native_relay_on_the_original
         )
         .await;
     })
-    .await
-    .expect("confirmed member backup wins on the original stream");
+    .await;
+    if result.is_err() {
+        eprintln!("MIO238_SELECTION_FAILURE {}", serde_json::json!({
+            "case":"member_beats_native","stage":stage,"suppression_released":suppression_released,
+            "selection_since":selection_since.map(|since|format!("{since:?}")),
+            "expected_selected":[&topology.addresses[1],&topology.addresses[0]],"expected_alternate":[&relay,&relay],
+            "sides":connections.each_ref().map(|connection|relay_path_snapshot(connection.connection(),selection_since.unwrap_or(started))),
+        }));
+    }
+    result.expect("confirmed member backup wins on the original stream");
     assert_eq!(connections.each_ref().map(MemberConnection::stable_id), ids);
     topology.close().await;
     proxy.cancel();
     native.shutdown().await.unwrap();
 }
 
+#[cfg(feature = "member-signaling-test-hooks")]
 #[tokio::test]
 async fn fused_native_relay_can_win_against_a_slower_member_data_backup() {
     let native = native_relay().await;
     let url = native.http_url().unwrap();
     let relay = TransportAddr::Relay(url.clone());
     let topology = FusedRelay::bind(std::slice::from_ref(&url), false).await;
+    // Make the asserted RTT ordering real in both directions. The original
+    // member stream is established after the opaque forwarding delay is active.
+    topology.forwarder.test_forward_delay_ms(20);
     topology.online().await;
     let connections = topology.connect(&topology.addresses[1]).await;
     let member = topology.addresses.each_ref();
     assert_eq!(connections[0].initial_data_path(), member[1]);
     assert_eq!(connections[1].initial_data_path(), member[0]);
     let ids = connections.each_ref().map(MemberConnection::stable_id);
-    timeout(FUSION_BUDGET, async {
+    let started = Instant::now();
+    let mut stage = "opening_original_stream";
+    let mut selection_since = None;
+    let result = timeout(FUSION_BUDGET, async {
         let mut stream = OriginalStream::open(&connections[0], &connections[1]).await;
         let since = Instant::now();
+        selection_since = Some(since);
+        stage = "installing_native_relay_candidate";
         topology.reuse(0, &relay, &connections[0]).await;
+        stage = "verify_selection";
         verify_selection(
             &connections,
             &mut stream,
@@ -463,8 +490,16 @@ async fn fused_native_relay_can_win_against_a_slower_member_data_backup() {
         )
         .await;
     })
-    .await
-    .expect("faster native relay wins on the original member relay stream");
+    .await;
+    if result.is_err() {
+        eprintln!("MIO238_SELECTION_FAILURE {}", serde_json::json!({
+            "case":"native_beats_member","stage":stage,
+            "selection_since":selection_since.map(|since|format!("{since:?}")),
+            "expected_selected":[&relay,&relay],"expected_alternate":[member[1],member[0]],
+            "sides":connections.each_ref().map(|connection|relay_path_snapshot(connection.connection(),selection_since.unwrap_or(started))),
+        }));
+    }
+    result.expect("faster native relay wins on the original member relay stream");
     assert_eq!(connections.each_ref().map(MemberConnection::stable_id), ids);
     topology.close().await;
     native.shutdown().await.unwrap();

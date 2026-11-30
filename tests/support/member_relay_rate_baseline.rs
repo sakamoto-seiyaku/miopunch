@@ -2,7 +2,7 @@
 use super::*;
 use tokio::time::{Instant, sleep_until, timeout};
 
-async fn raw_registration(
+pub(super) async fn raw_registration(
     client: &Connection,
     server: &Connection,
     relay: &MemberDataRelay,

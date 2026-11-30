@@ -227,13 +227,13 @@ function web(name,user) {
     }};
 }
 let serial=0;
-async function transfer(label,sender,receiver,bytes,nodes,{pause=false,other}={}) {
+async function transfer(label,sender,receiver,bytes,nodes,{pause=false,other,healthyBulk}={}) {
   const name='perf-'+(++serial)+'.bin';
   const before=await sender.ping(receiver),receivedBefore=await receiver.ping(sender);
   for(const [status,peer] of [[before,receiver],[receivedBefore,sender]]) {
     assert.equal(status.reply,'PONG');assert.equal(status.transport.peer,peer.id);
     const selected=status.transport.paths.filter(p=>p.selected);
-    if(label.startsWith('mid1')||label==='slow-reader') {
+    if(label.startsWith('mid1')||label.startsWith('slow-reader')) {
       assert(selected.some(p=>p.remote.Custom?.id===0x6d696f646174 && Buffer.from(p.remote.Custom.data.slice(0,32)).toString('hex')===nodes.C.id),JSON.stringify(status));
     } else assert(selected.some(p=>p.remote.Relay),JSON.stringify(status));
   }
@@ -244,6 +244,7 @@ async function transfer(label,sender,receiver,bytes,nodes,{pause=false,other}={}
       relay_source:await c.ping(sender),relay_destination:await c.ping(receiver)};
   };
   const outerBefore=await outerSnapshot();
+  if(healthyBulk)await sender.ping(healthyBulk);
   const collectionErrors=[],cleanupErrors=[],samples=[],pings=[],terminals=[];
   const terminal={requested:!!receiver.cli,workspace:null,attachment:null,setup_error:null};
   if(terminal.requested) {
@@ -257,6 +258,7 @@ async function transfer(label,sender,receiver,bytes,nodes,{pause=false,other}={}
   let id,previous=-1,lastProgress=started,final,fileCompletedMs=null,fileVerified=false,diagnosticStart=null,diagnosticBytes=0;
   let paused=false,slowOccurred=false,pauseOccurred=false,resumeOccurred=false,resumeAt=0,cdp,running=true;
   let after,receivedAfter,outerAfter;
+  let healthyTransfer,pausedAt,resumedAt,healthyResult;
   const interactions=[];
   const observe=()=>({start_ms:performance.now()-started,bytes_at_start:previous,
     started_during_transfer:previous>0&&previous<bytes.length&&fileCompletedMs===null});
@@ -302,6 +304,7 @@ async function transfer(label,sender,receiver,bytes,nodes,{pause=false,other}={}
     while(performance.now()-started<watchdog) {
       if(paused&&performance.now()>=resumeAt) {
         await cdp.send('Debugger.resume');await cdp.send('Emulation.setCPUThrottlingRate',{rate:1});paused=false;resumeOccurred=true;
+        resumedAt=performance.now();
         emit({event:'reader_resumed',label,elapsed_ms:performance.now()-started});
       }
       let task;
@@ -324,7 +327,9 @@ async function transfer(label,sender,receiver,bytes,nodes,{pause=false,other}={}
       if(pause&&!pauseOccurred&&performance.now()-started>=5000&&task?.state==='transferring'&&previous>=512*1024&&previous<bytes.length) {
         await cdp.send('Debugger.enable');await cdp.send('Debugger.pause');
         paused=true;pauseOccurred=true;resumeAt=performance.now()+10000;
+        pausedAt=performance.now();
         emit({event:'reader_paused',label,bytes:previous,elapsed_ms:performance.now()-started});
+        if(healthyBulk)healthyTransfer=transfer('mid1-same-source-healthy',sender,healthyBulk,bytes,nodes);
       }
       if(samples.length%20===0)emit({event:'progress',label,...sample,last_ping_timing:pings.at(-1)?.pong?.timing,last_ping_paths:pings.at(-1)?.pong?.transport?.paths});
       await sleep(50);
@@ -332,12 +337,23 @@ async function transfer(label,sender,receiver,bytes,nodes,{pause=false,other}={}
     if(!final)throw Error('file completion watchdog expired');
     await receiver.verify(final,bytes);fileVerified=true;
     if(pause&&(!pauseOccurred||!resumeOccurred))collectionErrors.push('slow reader pause/resume was not exercised');
+    if(healthyBulk) {
+      assert(healthyTransfer,'healthy bulk must begin while the other receiver is actually paused');
+      healthyResult=await healthyTransfer;
+      assert.equal(healthyResult.collectionFailures+healthyResult.interactionFailures+healthyResult.cleanupFailures,0,'same-source healthy file and interactions');
+      const during=healthyResult.samples.filter(s=>healthyResult.startedAtMs+s.elapsed_ms>=pausedAt&&healthyResult.startedAtMs+s.elapsed_ms<=resumedAt);
+      assert(during.length>=2&&during.at(-1).bytes>Math.max(0,during[0].bytes),'same-source healthy file must advance while B is paused');
+      emit({event:'same_source_isolation',source:sender.name,paused_target:receiver.name,healthy_target:healthyBulk.name,
+        pause_ms:resumedAt-pausedAt,healthy_bytes_during_pause:during.at(-1).bytes-Math.max(0,during[0].bytes),
+        healthy_file_verified:true});
+    }
   }catch(error){
     collectionErrors.push(String(error));
     if(id){try{await sender.cancel(id);}catch(error){cleanupErrors.push('file cancel: '+error);}}
   }finally {
     running=false;
     if(paused){try{await cdp.send('Debugger.resume');resumeOccurred=true;}catch(error){cleanupErrors.push('reader resume: '+error);}}
+    if(healthyTransfer&&!healthyResult)try{healthyResult=await healthyTransfer;}catch(error){cleanupErrors.push('healthy bulk: '+error);}
     await Promise.all(interactions);
     if(cdp){try{await cdp.send('Emulation.setCPUThrottlingRate',{rate:1});await cdp.detach();}catch(error){cleanupErrors.push('debugger detach: '+error);}}
     if(terminal.attachment){try{await sender.terminal('cancel',receiver,{attachment:terminal.attachment});}catch(error){cleanupErrors.push('terminal cancel: '+error);}}
@@ -362,9 +378,9 @@ async function transfer(label,sender,receiver,bytes,nodes,{pause=false,other}={}
     mib_per_second:fileCompletedMs===null?null:(final.bytes/1048576/(fileCompletedMs/1000)),file_verified:fileVerified,
     collection_complete:complete,collection_errors:collectionErrors,cleanup_errors:cleanupErrors,thresholds_evaluated:false,
     interaction_summary:interactionSummary,slow_reader:pause?{slow_occurred:slowOccurred,pause_occurred:pauseOccurred,resume_occurred:resumeOccurred}:undefined,
-    sender:sender.name,receiver:receiver.name,before,after,receivedBefore,receivedAfter,outerBefore,outerAfter,
+    sender:sender.name,receiver:receiver.name,started_at_ms:started,before,after,receivedBefore,receivedAfter,outerBefore,outerAfter,
     receiver_transport:final?.transport,samples,pings,terminals});
-  return {collectionFailures:complete?0:1,interactionFailures,cleanupFailures:cleanupErrors.length};
+  return {collectionFailures:complete?0:1,interactionFailures,cleanupFailures:cleanupErrors.length,startedAtMs:started,samples};
 }
 try {
   emit({event:'environment',platform:platform(),arch:arch(),kernel:release(),cpu:cpus()[0],cpus:cpus().length,
@@ -453,6 +469,11 @@ try {
     await runCase(label,sender,receiver);
   }
   if(cases?.includes('slow-reader'))await runCase('slow-reader',nodes.D,b,{pause:true,other:nodes.E});
+  if(cases?.includes('slow-reader-same-source'))await runCase('slow-reader-same-source',a,b,{pause:true,other:nodes.D,healthyBulk:nodes.D});
+  if(cases?.includes('shared-exit'))await Promise.all([
+    runCase('mid1-shared-exit-browser-native',a,nodes.D),
+    runCase('mid1-shared-exit-native-native',nodes.E,nodes.D),
+  ]);
   if(cases?.includes('ping-authorization')) {
     const stranger=start(clientBinary,['create',join(temp,'stranger'),config],'unrelated network');
     const strangerReady=await stranger.ready();
