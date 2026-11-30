@@ -59,6 +59,7 @@ impl Incoming {
         selection: DragSelection,
         focus: CancellationToken,
         save: SaveDrop,
+        claim: Box<dyn FnOnce() -> tokio_util::sync::DropGuard + Send>,
     ) -> Result<Self> {
         let cancel = focus.child_token();
         let release = Arc::new(Mutex::new(None));
@@ -66,7 +67,7 @@ impl Incoming {
         let application_file =
             matches!(selection.items.as_slice(), [file] if file.tree_entries.is_none());
         let (ready, start) = mpsc::sync_channel(1);
-        let extraction = Arc::new(data::Extraction::default());
+        let extraction = Arc::new(data::Extraction::for_release(claim));
         let thread_save = save.clone();
         let source_cancel = cancel.clone();
         let source_release = release.clone();

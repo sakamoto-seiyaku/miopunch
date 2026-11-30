@@ -45,14 +45,28 @@ enum Phase {
 struct Activity {
     phase: Phase,
     asynchronous: bool,
+    claim: Option<Box<dyn FnOnce() -> tokio_util::sync::DropGuard + Send>>,
+    holder: Option<tokio_util::sync::DropGuard>,
 }
 
 #[derive(Default)]
 pub(super) struct Extraction(Mutex<Activity>);
 
 impl Extraction {
+    pub(super) fn for_release(
+        claim: Box<dyn FnOnce() -> tokio_util::sync::DropGuard + Send>,
+    ) -> Self {
+        Self(Mutex::new(Activity {
+            claim: Some(claim),
+            ..Activity::default()
+        }))
+    }
     pub(super) fn begin_drop(&self) {
-        self.0.lock().unwrap().phase = Phase::Dropping;
+        let mut state = self.0.lock().unwrap();
+        if let Some(claim) = state.claim.take() {
+            state.holder = Some(claim());
+        }
+        state.phase = Phase::Dropping;
     }
 
     pub(super) fn finish_drop(&self, copied: bool) {
@@ -62,6 +76,7 @@ impl Extraction {
         state.phase = if copied && state.phase == Phase::Dropping {
             Phase::Accepted
         } else {
+            state.holder.take();
             Phase::Closed
         };
     }
@@ -413,6 +428,7 @@ impl IDataObjectAsyncCapability_Impl for DragData_Impl {
             return Err(STG_E_ACCESSDENIED.into());
         }
         state.asynchronous = false;
+        state.holder.take();
         state.phase = Phase::Closed;
         eprintln!("desktop OLE extraction returned {result:?}, effect {effect}");
         Ok(())
@@ -441,5 +457,184 @@ fn global_medium(size: usize, initialize: impl FnOnce(*mut u8)) -> Result<STGMED
         initialize(ptr);
         let _ = GlobalUnlock(memory);
         Ok(medium)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
+
+    const NAME: &str = "MioCube-234 资料.txt";
+    const BODY: &[u8] = b"MIO234-COM-STREAM\nbytes-already-verified\n";
+
+    fn fixture(
+        fail: bool,
+    ) -> (
+        IDataObject,
+        Arc<Extraction>,
+        Arc<AtomicUsize>,
+        Arc<Mutex<Option<PathBuf>>>,
+    ) {
+        let selection = DragSelection {
+            items: vec![DragFile {
+                id: "23400000000000000000000000000000".into(),
+                name: NAME.into(),
+                size: BODY.len() as u64,
+                tree_entries: None,
+            }],
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let directory = Arc::new(Mutex::new(None));
+        let saved_directory = directory.clone();
+        let saved_calls = calls.clone();
+        let save: SaveDrop = Box::new(move |path| {
+            saved_calls.fetch_add(1, Ordering::SeqCst);
+            *saved_directory.lock().unwrap() = Some(path.clone());
+            let (done, result) = tokio::sync::oneshot::channel();
+            if fail {
+                done.send(Err("fixture Files save failed".into())).unwrap();
+            } else {
+                std::fs::write(path.join(NAME), BODY)?;
+                done.send(Ok(())).unwrap();
+            }
+            Ok(result)
+        });
+        let extraction = Arc::new(Extraction::default());
+        let object = create(
+            &selection,
+            extraction.clone(),
+            Arc::new(Mutex::new(Some(save))),
+            Arc::new(ApartmentLifetime(0)),
+        )
+        .unwrap();
+        (object, extraction, calls, directory)
+    }
+
+    fn read_exact(stream: &IStream, expected: &[u8]) {
+        let mut bytes = vec![0; expected.len()];
+        let mut count = u32::MAX;
+        let result = unsafe {
+            stream.Read(
+                bytes.as_mut_ptr().cast(),
+                bytes.len() as u32,
+                Some(&mut count),
+            )
+        };
+        assert_eq!(result, S_OK);
+        assert_eq!(count as usize, expected.len());
+        assert_eq!(bytes, expected);
+    }
+
+    fn contents_format() -> FORMATETC {
+        FORMATETC {
+            cfFormat: Formats::register().unwrap().contents,
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: 0,
+            tymed: TYMED_ISTREAM.0 as u32,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn com_contents_wait_for_drop_and_outlive_data_object_without_refetching() {
+        let _apartment = super::super::super::Apartment::open().unwrap();
+        let (object, extraction, calls, directory) = fixture(false);
+        let formats = Formats::register().unwrap();
+        let contents = contents_format();
+        unsafe {
+            let enumeration = object.EnumFormatEtc(DATADIR_GET.0 as u32).unwrap();
+            let mut advertised = [FORMATETC::default(); 8];
+            let mut fetched = 0;
+            enumeration
+                .Next(&mut advertised, Some(&mut fetched))
+                .ok()
+                .unwrap();
+            assert!(
+                advertised[..fetched as usize]
+                    .iter()
+                    .any(|f| f.cfFormat == formats.contents)
+            );
+            for format in &advertised[..fetched as usize] {
+                assert_eq!(object.QueryGetData(format), S_OK);
+                if format.cfFormat != formats.contents {
+                    let mut medium = object.GetData(format).unwrap();
+                    if format.cfFormat == formats.descriptor {
+                        let memory = medium.u.hGlobal;
+                        let pointer = GlobalLock(memory).cast::<FILEGROUPDESCRIPTORW>();
+                        assert!(!pointer.is_null());
+                        let count = (*pointer).cItems;
+                        let name = (*pointer).fgd[0].cFileName;
+                        assert_eq!(count, 1);
+                        let end = name.iter().position(|u| *u == 0).unwrap();
+                        assert_eq!(String::from_utf16(&name[..end]).unwrap(), NAME);
+                        let _ = GlobalUnlock(memory);
+                    }
+                    ReleaseStgMedium(&mut medium);
+                }
+            }
+            assert_eq!(
+                object.GetData(&contents).err().unwrap().code(),
+                STG_E_ACCESSDENIED
+            );
+            let invalid = FORMATETC {
+                lindex: 1,
+                ..contents
+            };
+            assert_eq!(object.GetData(&invalid).err().unwrap().code(), DV_E_LINDEX);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(directory.lock().unwrap().is_none());
+            extraction.begin_drop();
+            assert_eq!(object.GetData(&invalid).err().unwrap().code(), DV_E_LINDEX);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            let mut medium = object.GetData(&contents).unwrap();
+            assert_eq!(medium.tymed, TYMED_ISTREAM.0 as u32);
+            let first = medium.u.pstm.as_ref().unwrap().clone();
+            ReleaseStgMedium(&mut medium);
+            extraction.finish_drop(true);
+            let mut medium = object.GetData(&contents).unwrap();
+            let second = medium.u.pstm.as_ref().unwrap().clone();
+            ReleaseStgMedium(&mut medium);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            read_exact(&first, BODY);
+            first.Seek(5, STREAM_SEEK_SET, None).unwrap();
+            read_exact(&first, &BODY[5..]);
+            read_exact(&second, BODY);
+            let staged = directory.lock().unwrap().clone().unwrap();
+            drop(object);
+            assert!(staged.join(NAME).is_file());
+            second.Seek(0, STREAM_SEEK_SET, None).unwrap();
+            read_exact(&second, BODY);
+            drop(first);
+            assert!(staged.exists());
+            drop(second);
+            assert!(
+                !staged.exists(),
+                "last COM stream release removes its staged file"
+            );
+        }
+    }
+
+    #[test]
+    fn com_contents_report_files_failure_without_retrying_or_leaking_staging() {
+        let _apartment = super::super::super::Apartment::open().unwrap();
+        let (object, extraction, calls, directory) = fixture(true);
+        extraction.begin_drop();
+        extraction.finish_drop(true);
+        for _ in 0..2 {
+            assert_eq!(
+                unsafe { object.GetData(&contents_format()) }
+                    .err()
+                    .unwrap()
+                    .code(),
+                STG_E_READFAULT
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!directory.lock().unwrap().as_ref().unwrap().exists());
     }
 }

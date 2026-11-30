@@ -1,0 +1,342 @@
+use super::*;
+use crate::resources::{Resource, ResourceConfig, ResourceTable, ResourceUse};
+use std::{fs, net::Ipv4Addr};
+
+#[test]
+fn delayed_input_expires_on_the_receivers_clock() {
+    let origin = Instant::now();
+    let mut grants = InputGrants::new(origin);
+    assert!(grants.fresh(0, origin));
+    let grant = grants.issue(origin + GRANT_INTERVAL);
+    assert!(!grants.fresh(grant + 1, origin + GRANT_INTERVAL));
+    assert!(grants.fresh(grant, origin + INPUT_FRESHNESS));
+    let resumed = origin + GRANT_INTERVAL + INPUT_FRESHNESS;
+    let current = grants.issue(resumed);
+    assert!(!grants.fresh(grant, resumed));
+    assert!(grants.fresh(current, resumed));
+}
+
+#[tokio::test]
+async fn released_selection_saves_all_roots_only_in_the_chosen_folder() -> Result<(), ClientError> {
+    let mut config = iroh_relay::server::ServerConfig::default();
+    config.relay = Some(iroh_relay::server::RelayConfig::new((
+        Ipv4Addr::LOCALHOST,
+        0,
+    )));
+    let relay = iroh_relay::server::Server::spawn(config).await?;
+    let mut resources = ResourceConfig::with_defaults(ResourceTable {
+        revision: 1,
+        resources: vec![Resource {
+            url: format!("http://{}/", relay.http_addr().unwrap()),
+            uses: [ResourceUse::DataRelay].into(),
+            limitation: "local file drop test".into(),
+        }],
+    });
+    resources.udp_direct_disabled = true;
+    resources.tcp_direct_disabled = true;
+    let root = tempfile::tempdir()?;
+    let path = root.path();
+    let sender = NativeClient::create_with_resources(
+        path.join("sender"),
+        Ipv4Addr::LOCALHOST,
+        resources.clone(),
+    )
+    .await?;
+    sender
+        .export_recovery_card_to(path.join("card"), None)
+        .await?;
+    sender.acknowledge_recovery_saved().await?;
+    let invitation = sender.issue_precode(now() + 300, Some(1)).await?;
+    let receiver = NativeClient::join_with_resources(
+        path.join("receiver"),
+        &invitation,
+        Ipv4Addr::LOCALHOST,
+        resources,
+    )
+    .await?;
+    assert_eq!(
+        receiver.request_admission(&invitation).await?,
+        crate::manual_admission::AdmissionStage::Complete
+    );
+    let inbox = path.join("default");
+    let target = path.join("chosen");
+    fs::create_dir(&target)?;
+    receiver.enable_files(&inbox).await?;
+    let tree = path.join("资料");
+    fs::create_dir_all(tree.join("empty"))?;
+    for sub in ["first", "second"] {
+        fs::create_dir_all(tree.join(sub))?;
+        fs::write(tree.join(sub).join("same.txt"), sub)?;
+    }
+    let loose = path.join("note.txt");
+    let second = path.join("second.txt");
+    fs::write(&loose, "original selection")?;
+    fs::write(&second, "second root")?;
+    fs::write(target.join("note.txt"), "keep existing")?;
+    let selection = OwnedFileSelection::open(vec![loose.clone(), second, tree.clone()]).await?;
+    let offer = selection.drag_descriptor()?;
+    assert!(offer.valid());
+    let from = VerifyingKey::from_bytes(sender.address().id.as_bytes())?;
+    let to = VerifyingKey::from_bytes(receiver.address().id.as_bytes())?;
+    // The Windows host normally attaches this handle during installation.
+    // This test starts at the file-release boundary without a desktop.
+    for client in [&sender, &receiver] {
+        let runtime = client.runtime();
+        runtime.desktop_input.state.lock().unwrap().runtime = Arc::downgrade(&runtime);
+    }
+    let input = receiver.runtime().desktop_input.clone();
+
+    // Even an admitted receiver cannot take an offer still held on the source.
+    let early = input.receive_drop(from, offer.clone(), target.clone())?;
+    assert!(early.await?.is_err());
+    assert_eq!(fs::read_dir(&target)?.count(), 1);
+    sender
+        .runtime()
+        .desktop_input
+        .state
+        .lock()
+        .unwrap()
+        .released
+        .insert(
+            offer.id().to_owned(),
+            ReleasedSelection {
+                peer: to,
+                files: selection,
+                released_at: Instant::now(),
+                holder: Default::default(),
+            },
+        );
+    // Once an OLE target accepts the release, it can retain the data
+    // object past the unclaimed-offer timeout before asking for bytes.
+    let mut hold = connect(&receiver.runtime().resources, from).await?;
+    hold.write_control(&Request::HoldDroppedFile {
+        id: offer.id().to_owned(),
+    })
+    .await?;
+    assert!(matches!(hold.read_control().await?, Reply::Holding));
+    {
+        let runtime = sender.runtime();
+        let mut state = runtime.desktop_input.state.lock().unwrap();
+        let release = state.released.get_mut(offer.id()).unwrap();
+        release.released_at -= Duration::from_secs(60);
+        assert!(release.held_or_recent());
+    }
+    assert_eq!(fs::read_dir(&target)?.count(), 1);
+    let completed = input.receive_drop(from, offer.clone(), target.clone())?;
+    tokio::time::timeout(Duration::from_secs(30), completed)
+        .await??
+        .map_err(io::Error::other)?;
+    assert_eq!(
+        fs::read_to_string(target.join("note.txt"))?,
+        "keep existing"
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("note (2).txt"))?,
+        "original selection"
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("second.txt"))?,
+        "second root"
+    );
+    assert!(target.join("资料/empty").is_dir());
+    for sub in ["first", "second"] {
+        assert_eq!(
+            fs::read_to_string(target.join("资料").join(sub).join("same.txt"))?,
+            sub
+        );
+        assert_eq!(fs::read_to_string(tree.join(sub).join("same.txt"))?, sub);
+    }
+    assert_eq!(fs::read_dir(&inbox)?.count(), 0);
+    assert_eq!(fs::read_to_string(loose)?, "original selection");
+    let receipt = drop_request(
+        &receiver.runtime().resources,
+        from,
+        Request::DroppedFileResult {
+            id: offer.id().to_owned(),
+        },
+    )
+    .await?;
+    assert!(matches!(receipt, Reply::DropFinished(Ok(_))));
+    assert!(
+        input
+            .receive_drop(from, offer, target.clone())?
+            .await?
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(&target)?.count(), 4);
+    hold.finish()?;
+    receiver.close().await?;
+    sender.close().await?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct RecordingHost(Mutex<Vec<Input>>);
+
+impl DesktopHost for RecordingHost {
+    fn interactive(&self) -> bool {
+        true
+    }
+    fn monitors(&self) -> io::Result<Vec<Rect>> {
+        Ok(vec![Rect::new(0, 0, 100, 100)])
+    }
+    fn capture(&self, _: bool) {}
+    fn receive_route(&self, _: u64, _: CancellationToken) -> bool {
+        true
+    }
+    fn resume_local(&self, _: u64) {}
+    fn place(&self, _: Point) -> io::Result<()> {
+        Ok(())
+    }
+    fn inject(&self, input: Input) -> io::Result<()> {
+        self.0.lock().unwrap().push(input);
+        Ok(())
+    }
+    fn release(&self, input: Input) {
+        self.0.lock().unwrap().push(input);
+    }
+    #[cfg(windows)]
+    fn cursor(&self) -> io::Result<Point> {
+        unreachable!()
+    }
+    #[cfg(windows)]
+    fn route(&self, _: u64, _: CancellationToken, _: bool) -> bool {
+        unreachable!()
+    }
+    #[cfg(windows)]
+    fn arm_drag_edge(&self, _: Point, _: Point) {
+        unreachable!()
+    }
+    #[cfg(windows)]
+    fn held_input(&self) -> (Instant, HeldInput) {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn pause_preserves_shift_discards_click_and_releases_on_timeout() -> Result<(), ClientError> {
+    let directory = tempfile::tempdir()?;
+    let owner = NativeDesktopInput::open(directory.path().join("input.json"))?;
+    let host = Arc::new(RecordingHost::default());
+    let local = p2panda_core::SigningKey::from_bytes(&[1; 32]).verifying_key();
+    let peer = p2panda_core::SigningKey::from_bytes(&[2; 32]).verifying_key();
+    let cancel = CancellationToken::new();
+    let focus = 7;
+    owner.state.lock().unwrap().focus = Some(Focus {
+        generation: focus,
+        peer,
+        direction: Direction::Incoming,
+        established: false,
+        cancel: cancel.clone(),
+    });
+    let arrangement = Arrangement::new(vec![
+        Placement {
+            node: local,
+            monitors: host.monitors()?,
+            offset: Point::default(),
+        },
+        Placement {
+            node: peer,
+            monitors: host.monitors()?,
+            offset: Point::new(100, 0),
+        },
+    ])?;
+    let lease = Lease {
+        owner: owner.clone(),
+        host: host.clone(),
+        generation: focus,
+        local,
+        peer,
+        direction: Direction::Incoming,
+        cancel,
+        arrangement,
+        keys: Default::default(),
+        buttons: Default::default(),
+    };
+    let (a, mut a_out, mut a_in) = DataStream::local(8192);
+    let (b, mut b_out, mut b_in) = DataStream::local(8192);
+    let _forward = tokio::spawn(async move { tokio::io::copy(&mut a_out, &mut b_in).await });
+    let _back = tokio::spawn(async move { tokio::io::copy(&mut b_out, &mut a_in).await });
+    let receiver = tokio::spawn(lease.receive(b, 1, Point::new(5, 5), None));
+    let (mut send, mut recv) = a.split();
+    assert!(matches!(
+        recv.read_control::<Reply>().await?,
+        Reply::Accepted { focus: 7, .. }
+    ));
+    send.write_control(&Event::Begin { focus }).await?;
+    assert!(matches!(read(&mut recv).await?, Event::Ready { focus: 7 }));
+    let shift = PhysicalKey {
+        page: 7,
+        usage: 0xe1,
+    };
+    let shift_down = Input::Key {
+        key: shift,
+        down: true,
+    };
+    send.write_control(&Event::Ordered {
+        focus,
+        grant: 0,
+        sequence: 1,
+        input: shift_down,
+    })
+    .await?;
+    // Stop acknowledging grants while a button-down waits on the old stream.
+    tokio::time::sleep(INPUT_FRESHNESS + Duration::from_millis(50)).await;
+    let click = Input::Button {
+        button: Button::Left,
+        down: true,
+    };
+    send.write_control(&Event::Ordered {
+        focus,
+        grant: 0,
+        sequence: 2,
+        input: click,
+    })
+    .await?;
+    let grant = loop {
+        if let Event::Grant {
+            grant,
+            resync: true,
+            ..
+        } = read(&mut recv).await?
+        {
+            break grant;
+        }
+    };
+    // The physical Shift is still held; the old click has come and gone.
+    send.write_control(&Event::Resume {
+        focus,
+        grant,
+        sequence: 3,
+        held: HeldInput {
+            keys: [shift].into(),
+            ..Default::default()
+        },
+    })
+    .await?;
+    let wheel = Input::Wheel {
+        horizontal: false,
+        delta: 120,
+    };
+    send.write_control(&Event::Ordered {
+        focus,
+        grant,
+        sequence: 3,
+        input: wheel,
+    })
+    .await?;
+    tokio::time::timeout(FOCUS_TIMEOUT + Duration::from_secs(1), receiver).await???;
+    assert_eq!(
+        *host.0.lock().unwrap(),
+        [
+            shift_down,
+            wheel,
+            Input::Key {
+                key: shift,
+                down: false
+            }
+        ]
+    );
+    assert!(owner.state.lock().unwrap().focus.is_none());
+    Ok(())
+}

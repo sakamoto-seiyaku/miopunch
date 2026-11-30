@@ -71,7 +71,7 @@ use windows_sys::Win32::{
 
 use crate::{
     desktop_input::{Button, Input, PhysicalKey, Point, Rect},
-    native_desktop_input::{Capture, DesktopHost},
+    native_desktop_input::{Capture, DesktopHost, HeldInput},
 };
 
 thread_local! {
@@ -95,6 +95,7 @@ struct Router {
     route: Option<Route>,
     receiving: Option<Route>,
     drag_routed: bool,
+    drag_escaped: bool,
     remote_holds: BTreeSet<Press>,
     local_holds: BTreeSet<Press>,
 }
@@ -253,8 +254,28 @@ impl DesktopHost for WindowsInput {
             return false;
         }
         router.drag_routed = dragging;
+        router.drag_escaped = false;
         router.route = Some(Route { generation, cancel });
         true
+    }
+
+    fn held_input(&self) -> (std::time::Instant, HeldInput) {
+        let router = self.hook.router.lock().unwrap();
+        let mut held = HeldInput {
+            dragging: router.drag_routed && !router.drag_escaped,
+            ..HeldInput::default()
+        };
+        for press in &router.remote_holds {
+            match press {
+                Press::Key(key) => {
+                    held.keys.insert(*key);
+                }
+                Press::Button(button) => {
+                    held.buttons.insert(*button);
+                }
+            }
+        }
+        (std::time::Instant::now(), held)
     }
 
     fn receive_route(&self, generation: u64, cancel: CancellationToken) -> bool {
@@ -600,6 +621,18 @@ impl HookState {
     fn press(&self, press: Press, down: bool, input: Input) -> bool {
         let mut router = self.router.lock().unwrap();
         router.stop_incoming();
+        if down
+            && router.drag_routed
+            && matches!(
+                press,
+                Press::Key(PhysicalKey {
+                    page: 7,
+                    usage: 0x29
+                })
+            )
+        {
+            router.drag_escaped = true;
+        }
         if press == Press::Button(Button::Left) && !down {
             self.clear_drag_edge();
             if router.drag_routed {
