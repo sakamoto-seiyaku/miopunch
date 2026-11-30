@@ -44,6 +44,7 @@ pub use crate::native_file_transfer::{
     FileSelection, FileShareItem, FileShareItemOutcome, FileShareStatus, OwnedFileSelection,
 };
 pub use crate::native_files::FileReceiveFolder;
+pub use crate::device_name::DeviceAlias;
 
 pub type ClientError = Box<dyn Error + Send + Sync>;
 pub(crate) use crate::member_service::MEMBER_MESSAGE;
@@ -86,6 +87,7 @@ impl ClientInvitation {
 pub struct ClientStatus {
     pub node: NodeStatus,
     pub display_name: Option<String>,
+    pub has_device_alias: bool,
     pub member_display_names: BTreeMap<VerifyingKey, String>,
     pub admission: AdmissionStage,
     pub admission_attempt: Option<AdmissionAttempt>,
@@ -154,8 +156,25 @@ impl NativeClient {
         bind: Ipv4Addr,
         config: crate::resources::ResourceConfig,
     ) -> Result<Self, ClientError> {
+        Self::create_configured(path, bind, config, None).await
+    }
+
+    pub async fn create_named(
+        path: impl AsRef<Path>,
+        bind: Ipv4Addr,
+        alias: Option<&DeviceAlias>,
+    ) -> Result<Self, ClientError> {
+        Self::create_configured(path, bind, Default::default(), alias).await
+    }
+
+    async fn create_configured(
+        path: impl AsRef<Path>,
+        bind: Ipv4Addr,
+        config: crate::resources::ResourceConfig,
+        alias: Option<&DeviceAlias>,
+    ) -> Result<Self, ClientError> {
         config.validate_contact_facilities()?;
-        let node = NativeNetwork::create(path).await?;
+        let node = NativeNetwork::create_named(path, alias).await?;
         node.save_resource_configuration(&config)?;
         Self::start(node, bind).await
     }
@@ -191,8 +210,27 @@ impl NativeClient {
         bind: Ipv4Addr,
         local: crate::resources::ResourceConfig,
     ) -> Result<Self, ClientError> {
+        Self::join_configured(path, invitation, bind, local, None).await
+    }
+
+    pub async fn join_named(
+        path: impl AsRef<Path>,
+        invitation: &ClientInvitation,
+        bind: Ipv4Addr,
+        alias: Option<&DeviceAlias>,
+    ) -> Result<Self, ClientError> {
+        Self::join_configured(path, invitation, bind, Default::default(), alias).await
+    }
+
+    async fn join_configured(
+        path: impl AsRef<Path>,
+        invitation: &ClientInvitation,
+        bind: Ipv4Addr,
+        local: crate::resources::ResourceConfig,
+        alias: Option<&DeviceAlias>,
+    ) -> Result<Self, ClientError> {
         let config = crate::client_contact::import_contact(local, invitation.bootstrap())?;
-        let node = NativeNetwork::join(path, invitation.material()?).await?;
+        let node = NativeNetwork::join_named(path, invitation.material()?, alias).await?;
         node.save_resource_configuration(&config)?;
         crate::client_contact::save_invitation(&node, invitation)?;
         Self::start(node, bind).await
@@ -265,15 +303,7 @@ impl NativeClientRuntime {
     ) -> Result<Self, ClientError> {
         let mut node = shared_node.lock().await;
         crate::native_device_management::recover_saved_departure(&mut node).await?;
-        if node.device_names.name(node.node_key.verifying_key()).is_none()
-            && let Some(name) = host_device_name()
-        {
-            let key = node.node_key.clone();
-            node.update_device_names(|names| {
-                names.seed_local(&key, &name);
-                Ok(())
-            })?;
-        }
+        node.refresh_system_device_name(host_device_name().as_deref())?;
         Self::remember_existing_admission(&node).await?;
         let recovery_saved = Arc::new(AtomicBool::new(
             recovery_state(&node)?.is_none_or(|state| state.saved),
@@ -757,6 +787,7 @@ impl NativeClientRuntime {
         let member_display_names = node.device_names.display_names(status.members.iter().map(|(id, _)| *id));
         ClientStatus {
             display_name: node.device_names.name(status.node_id).map(str::to_owned),
+            has_device_alias: node.explicit_device_alias,
             member_display_names,
             node: status,
             admission: node.admission_stage(),
@@ -776,10 +807,19 @@ impl NativeClientRuntime {
 impl NativeClient {
     /// Persist this device's display name, including while its peers are offline.
     pub async fn set_device_display_name(&self, display_name: &str) -> Result<(), ClientError> {
+        let alias = DeviceAlias::new(display_name)?;
         let client_runtime = self.runtime();
         let mut node = client_runtime.node.lock().await;
-        let key = node.node_key.clone();
-        node.update_device_names(|names| names.set_local(&key, display_name))?;
+        node.set_device_alias(&alias)?;
+        Ok(())
+    }
+
+    /// Clear the explicit alias and publish the current machine name.
+    pub async fn use_system_device_name(&self) -> Result<(), ClientError> {
+        let name = host_device_name().ok_or("system device name unavailable")?;
+        let client_runtime = self.runtime();
+        let mut node = client_runtime.node.lock().await;
+        node.use_system_device_name(&name)?;
         Ok(())
     }
 
@@ -1947,6 +1987,87 @@ mod tests {
     use super::*;
     use crate::resources::ResourceConfig;
     use std::net::Ipv6Addr;
+
+    #[tokio::test]
+    async fn device_alias_migrates_legacy_names_and_persists_the_user_choice() {
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("node");
+        let node = NativeNetwork::create(&path).await.unwrap();
+        let id = node.node_key.verifying_key();
+        let mut legacy = node.device_names.clone();
+        legacy.set_local(&node.node_key, "Main").unwrap();
+        std::fs::write(
+            path.join(crate::native_network::DEVICE_NAMES),
+            serde_json::to_vec(&legacy).unwrap(),
+        ).unwrap();
+        node.close().await;
+
+        let mut node = NativeNetwork::open(&path).await.unwrap();
+        assert!(!node.explicit_device_alias);
+        node.refresh_system_device_name(Some("LAPTOP")).unwrap();
+        assert_eq!(node.device_names.name(id), Some("LAPTOP"));
+        let advertised = node.device_names.clone();
+        node.set_device_alias(&DeviceAlias::new("LAPTOP").unwrap()).unwrap();
+        assert_eq!(node.device_names, advertised);
+        node.close().await;
+
+        let mut node = NativeNetwork::open(&path).await.unwrap();
+        assert!(node.explicit_device_alias);
+        node.refresh_system_device_name(Some("LAPTOP-NEW")).unwrap();
+        assert_eq!(node.device_names.name(id), Some("LAPTOP"));
+        assert!(node.use_system_device_name(" ").is_err());
+        assert!(node.explicit_device_alias);
+        node.use_system_device_name("LAPTOP-NEW").unwrap();
+        node.close().await;
+
+        let mut node = NativeNetwork::open(&path).await.unwrap();
+        assert!(!node.explicit_device_alias);
+        node.refresh_system_device_name(None).unwrap();
+        assert_eq!(node.device_names.name(id), Some("LAPTOP-NEW"));
+        node.refresh_system_device_name(Some("LAPTOP-FINAL")).unwrap();
+        assert_eq!(node.device_names.name(id), Some("LAPTOP-FINAL"));
+        node.close().await;
+    }
+
+    #[tokio::test]
+    async fn device_alias_reaches_the_same_pending_request_and_member() {
+        let work = tempfile::tempdir().unwrap();
+        let resources = ResourceConfig {
+            replacement: Some(Vec::new()),
+            lan_discovery: crate::resources::LanDiscovery::Disabled,
+            ..Default::default()
+        };
+        let provider = NativeClient::create_with_resources(
+            work.path().join("provider"), Ipv4Addr::LOCALHOST, resources.clone(),
+        ).await.unwrap();
+        provider.export_recovery_card(None).await.unwrap();
+        provider.acknowledge_recovery_saved().await.unwrap();
+        let invitation = provider.invitation().await.unwrap();
+        let path = work.path().join("applicant");
+        let applicant = NativeClient::join_configured(
+            &path, &invitation, Ipv4Addr::LOCALHOST, resources,
+            Some(&DeviceAlias::new("Laptop before approval").unwrap()),
+        ).await.unwrap();
+        let id = applicant.status().await.node.node_id;
+        assert_ne!(id, provider.status().await.node.node_id);
+        assert_eq!(applicant.request_admission(&invitation).await.unwrap(), AdmissionStage::AwaitingApproval);
+        let requests = provider.requests_with_display_names().await.unwrap();
+        let [(request, name)] = requests.as_slice() else { panic!("expected one pending request") };
+        assert_eq!(request.applicant, id);
+        assert_eq!(name.as_deref(), Some("Laptop before approval"));
+
+        applicant.set_device_display_name("Laptop renamed").await.unwrap();
+        applicant.close().await.unwrap();
+        let applicant = NativeClient::open(&path, Ipv4Addr::LOCALHOST).await.unwrap();
+        assert!(applicant.status().await.has_device_alias);
+        assert_eq!(applicant.request_admission(&invitation).await.unwrap(), AdmissionStage::AwaitingApproval);
+        assert_eq!(provider.requests_with_display_names().await.unwrap(), vec![(request.clone(), Some("Laptop renamed".into()))]);
+        provider.approve(request).await.unwrap();
+        assert_eq!(applicant.request_admission(&invitation).await.unwrap(), AdmissionStage::Complete);
+        assert_eq!(provider.status().await.member_display_names.get(&id).map(String::as_str), Some("Laptop renamed"));
+        applicant.close().await.unwrap();
+        provider.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn recent_admission_history_leaves_older_pending_requests_actionable() {

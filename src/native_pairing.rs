@@ -3,7 +3,7 @@ use crate::{
     client_invitation::ClientInvitation,
     control_protocol::{AuthenticatedControl, OwnedControl},
     invitation_pairing::{PAIRING_ALPN, PairingGate, PairingInfo},
-    native_client::{ClientError, NativeClient},
+    native_client::{ClientError, DeviceAlias, NativeClient},
     native_network::{NativeNetwork, NodeError},
     resources::{ResourceConfig, ResourceUse},
 };
@@ -35,6 +35,15 @@ impl NativePairing {
         path: impl AsRef<Path>,
         bind: Ipv4Addr,
         config: ResourceConfig,
+    ) -> Result<Self, ClientError> {
+        Self::start_named(path, bind, config, None).await
+    }
+
+    pub async fn start_named(
+        path: impl AsRef<Path>,
+        bind: Ipv4Addr,
+        config: ResourceConfig,
+        alias: Option<DeviceAlias>,
     ) -> Result<Self, ClientError> {
         if path.as_ref().exists() {
             return Err("pairing target already exists".into());
@@ -98,6 +107,7 @@ impl NativePairing {
                             let path=path.clone();
                             let key=key.clone();
                             let config=config.clone();
+                            let alias=alias.clone();
                             let local=endpoint.id();
                             handlers.spawn(async move {
                                 let _=tokio::time::timeout(Duration::from_secs(30),async {
@@ -111,7 +121,7 @@ impl NativePairing {
                                             if saved.as_ref().is_some_and(|bytes|bytes!=&delivery.bytes) {return Err("paired invitation cannot be replaced".into());}
                                             if saved.is_none() {
                                                 let config=crate::client_contact::import_contact(config,delivery.invitation.bootstrap())?;
-                                                save_pending(&path,&delivery.invitation,&p2panda_core::SigningKey::from_bytes(&key.to_bytes()),&config).await?;
+                                                save_pending(&path,&delivery.invitation,&p2panda_core::SigningKey::from_bytes(&key.to_bytes()),&config,alias.as_ref()).await?;
                                                 *saved=Some(delivery.bytes.clone());
                                             }
                                         }
@@ -181,8 +191,9 @@ async fn save_pending(
     invitation: &ClientInvitation,
     key: &p2panda_core::SigningKey,
     config: &ResourceConfig,
+    alias: Option<&DeviceAlias>,
 ) -> Result<(), ClientError> {
-    let node = match NativeNetwork::join_from_pairing(path, invitation, key, config).await {
+    let node = match NativeNetwork::join_from_pairing(path, invitation, key, config, alias).await {
         Ok(node) => node,
         Err(NodeError::AlreadyExists) => {
             let node = NativeNetwork::open(path).await?;

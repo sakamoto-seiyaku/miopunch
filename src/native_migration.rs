@@ -629,12 +629,13 @@ async fn open_target(
         if crate::client_contact::load_invitation(&node)?.is_none() {
             crate::client_contact::save_invitation(&node, invitation)?;
         }
-        if let Some(name) = source.device_names.name(source.status().node_id) {
-            let key = node.node_key.clone();
-            node.update_device_names(|names| {
-                names.seed_local(&key, name);
-                Ok(())
-            })?;
+        let local = source.node_key.verifying_key();
+        if node.device_names.record(local).is_none()
+            && let Some(record) = source.device_names.record(local)
+        {
+            let mut names = node.device_names.clone();
+            names.remember(record.clone());
+            node.save_device_names(names, source.explicit_device_alias)?;
         }
         node.gate.restrict_lifecycle(Some(BTreeSet::from([
             ADMISSION_REQUEST_ALPN.to_vec(),

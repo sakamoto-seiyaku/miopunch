@@ -138,6 +138,8 @@ struct SavedNode {
     secret: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "DeviceNames::is_empty")]
     device_names: DeviceNames,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    explicit_device_alias: bool,
     #[serde(default)]
     resources: Option<Configuration>,
     #[serde(default)]
@@ -233,6 +235,7 @@ impl SavedNode {
             generation: 0,
             secret: None,
             device_names: DeviceNames::default(),
+            explicit_device_alias: false,
             resources: None,
             pending: Vec::new(),
             precode: None,
@@ -1414,7 +1417,9 @@ impl BrowserNetwork {
     pub async fn set_device_display_name(&mut self, display_name: String) -> Result<(), JsValue> {
         self.gate.update_saved(|saved| {
             let key = SigningKey::from_bytes(&saved.key);
-            saved.device_names.set_local(&key, &display_name).map_err(error)
+            saved.device_names.set_local(&key, &display_name).map_err(error)?;
+            saved.explicit_device_alias = true;
+            Ok(())
         })
         .await?;
         self.refresh_service_snapshot().await

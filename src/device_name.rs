@@ -26,11 +26,34 @@ impl DeviceName {
     }
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_BYTES
         && name.trim() == name
         && !name.chars().any(char::is_control)
+}
+
+fn checked_name(name: &str) -> io::Result<&str> {
+    let name = name.trim();
+    if !valid_name(name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid device display name",
+        ));
+    }
+    Ok(name)
+}
+
+/// A user-selected name validated before creating or joining a native node.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub struct DeviceAlias(String);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DeviceAlias {
+    pub fn new(name: &str) -> io::Result<Self> {
+        checked_name(name).map(|name| Self(name.to_owned()))
+    }
 }
 
 fn statement(revision: u64, name: &str) -> Vec<u8> {
@@ -53,7 +76,57 @@ pub(crate) fn with_display_name(
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct DeviceNames(BTreeMap<VerifyingKey, DeviceName>);
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Deserialize, Serialize)]
+// Keep the local choice alongside the signed name on disk. Peers receive DeviceName.
+struct StoredDeviceName {
+    #[serde(flatten)]
+    record: DeviceName,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    explicit_alias: bool,
+}
+
 impl DeviceNames {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn from_native_storage(
+        bytes: &[u8],
+        local: VerifyingKey,
+    ) -> serde_json::Result<(Self, bool)> {
+        let stored: BTreeMap<VerifyingKey, StoredDeviceName> = serde_json::from_slice(bytes)?;
+        let explicit_alias = stored.get(&local).is_some_and(|name| name.explicit_alias);
+        Ok((
+            Self(
+                stored
+                    .into_iter()
+                    .map(|(id, name)| (id, name.record))
+                    .collect(),
+            ),
+            explicit_alias,
+        ))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn to_native_storage(
+        &self,
+        local: VerifyingKey,
+        explicit_alias: bool,
+    ) -> serde_json::Result<Vec<u8>> {
+        let stored: BTreeMap<_, _> = self
+            .0
+            .iter()
+            .map(|(&id, record)| {
+                (
+                    id,
+                    StoredDeviceName {
+                        record: record.clone(),
+                        explicit_alias: id == local && explicit_alias,
+                    },
+                )
+            })
+            .collect();
+        serde_json::to_vec(&stored)
+    }
+
     pub(crate) fn name(&self, id: VerifyingKey) -> Option<&str> {
         self.record(id).map(|record| record.name.as_str())
     }
@@ -76,13 +149,15 @@ impl DeviceNames {
     }
 
     pub(crate) fn set_local(&mut self, key: &SigningKey, name: &str) -> io::Result<()> {
-        let name = name.trim();
-        if !valid_name(name) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid device display name",
-            ));
-        }
+        self.sign_local(key, checked_name(name)?)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_alias(&mut self, key: &SigningKey, alias: &DeviceAlias) -> io::Result<()> {
+        self.sign_local(key, &alias.0)
+    }
+
+    fn sign_local(&mut self, key: &SigningKey, name: &str) -> io::Result<()> {
         let device = key.verifying_key();
         if self.name(device) == Some(name) {
             return Ok(());
@@ -106,6 +181,7 @@ impl DeviceNames {
     }
 
     /// A host-provided default is a one-time seed; a persisted choice wins.
+    #[cfg(target_arch = "wasm32")]
     pub(crate) fn seed_local(&mut self, key: &SigningKey, name: &str) {
         if self.record(key.verifying_key()).is_none() && valid_name(name.trim()) {
             self.set_local(key, name).expect("valid first device name");

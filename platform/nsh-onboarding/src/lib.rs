@@ -68,6 +68,8 @@ struct Ui {
     owner: Owner,
     state: Signal<Snapshot>,
     draft: Signal<String>,
+    initial_alias: Signal<String>,
+    alias_edit: Signal<Option<String>>,
     message: Signal<String>,
     tab: Signal<Tab>,
     confirmation: Signal<Option<(String, DeviceAction)>>,
@@ -93,6 +95,39 @@ impl Ui {
     fn send(&self, action: Action) {
         self.message.set(String::new());
         let _ = self.worker.sender.send(action);
+    }
+
+    fn current_alias_input(self) -> String {
+        self.alias_edit.get().unwrap_or_else(|| {
+            self.state.with(|state| {
+                if state.has_device_alias {
+                    state.display_name.clone().unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            })
+        })
+    }
+
+    fn edit_alias(self, has_device_alias: bool) -> AnyElement {
+        let mut editor = view()
+            .gap_2()
+            .child(
+                input()
+                    .value(move || self.current_alias_input())
+                    .placeholder("设备别名")
+                    .on_change(move |value: &str| self.alias_edit.set(Some(value.to_owned()))),
+            )
+            .child(control("保存别名", move || {
+                self.send(Action::SaveAlias(self.current_alias_input()))
+            }));
+        if has_device_alias {
+            editor = editor.child(control("使用机器名", move || {
+                self.alias_edit.set(None);
+                self.send(Action::UseSystemName);
+            }));
+        }
+        editor.into_element()
     }
 
     fn load_link(&self, link: String) {
@@ -222,7 +257,7 @@ impl Ui {
                     if live_admin {
                         self.send(Action::Deliver(code));
                     } else {
-                        self.send(Action::Join(code));
+                        self.send(Action::Join(code, self.initial_alias.get()));
                     }
                 },
             ))
@@ -286,7 +321,10 @@ impl Ui {
                 .child(self.edit_code(true))
                 .into_element();
         }
-        for (id, request) in state.requests {
+        for pending in state.requests {
+            let label = name_and_short_id(&pending.applicant, pending.display_name.as_deref());
+            let id = pending.applicant;
+            let request = pending.id;
             let reject_id = id.clone();
             let reject_request = request.clone();
             pane = pane.child(
@@ -295,7 +333,7 @@ impl Ui {
                     .gap_2()
                     .rounded(px(8.0))
                     .bg(move || theme().muted)
-                    .child(text(format!("设备 {} 请求加入", short_id(&id))))
+                    .child(text(format!("设备 {label} 请求加入")))
                     .child(
                         view()
                             .flex_row()
@@ -313,7 +351,7 @@ impl Ui {
                     ),
             );
         }
-        for device in state.devices {
+        for device in &state.devices {
             let role = if device.administrator {
                 "管理员"
             } else {
@@ -324,13 +362,16 @@ impl Ui {
             } else {
                 "已加入设备"
             };
+            let label = name_and_short_id(&device.id, device.display_name.as_deref());
             let mut row = view()
                 .p_3()
                 .gap_2()
                 .rounded(px(8.0))
                 .bg(move || theme().muted)
-                .child(text(format!("{name} {} · {role}", short_id(&device.id))));
-            if !device.own && state.administrator {
+                .child(text(format!("{name} {label} · {role}")));
+            if device.own {
+                row = row.child(self.edit_alias(state.has_device_alias));
+            } else if state.administrator {
                 if state.holds_genesis {
                     let action = if device.administrator {
                         DeviceAction::DemoteAdministrator
@@ -343,22 +384,26 @@ impl Ui {
                     }));
                 }
                 if !device.administrator || state.holds_genesis {
+                    let target = device.id.clone();
                     row = row.child(control("移除设备", move || {
                         self.confirmation
-                            .set(Some((device.id.clone(), DeviceAction::RemoveMember)))
+                            .set(Some((target.clone(), DeviceAction::RemoveMember)))
                     }));
                 }
             }
             pane = pane.child(row);
         }
         if let Some((device, action)) = self.confirmation.get() {
+            let display_name = state.devices.iter()
+                .find(|entry| entry.id == device)
+                .and_then(|entry| entry.display_name.as_deref());
             pane = pane.child(
                 view()
                     .gap_2()
                     .child(text(format!(
                         "确认{} {}？",
                         action_label(action),
-                        short_id(&device)
+                        name_and_short_id(&device, display_name)
                     )))
                     .child(
                         view()
@@ -382,13 +427,19 @@ impl Ui {
             Stage::Unavailable => text("无法打开节点。").into_element(),
             Stage::New => view()
                 .gap_3()
+                .child(
+                    input()
+                        .value(move || self.initial_alias.get())
+                        .placeholder("设备别名（可选）")
+                        .on_change(move |value: &str| self.initial_alias.set(value.to_owned())),
+                )
                 .child(control("创建我的网络", move || {
-                    self.send(Action::Create)
+                    self.send(Action::Create(self.initial_alias.get()))
                 }))
                 .child(text("加入已有网络").text_size(px(23.0)))
                 .child(self.edit_code(false))
                 .child(control("显示配对二维码", move || {
-                    self.send(Action::Pair)
+                    self.send(Action::Pair(self.initial_alias.get()))
                 }))
                 .into_element(),
             Stage::Recovery => self.recovery(),
@@ -399,8 +450,15 @@ impl Ui {
                     self.send(Action::CancelPair)
                 }))
                 .into_element(),
-            Stage::Joining => text("正在联系邀请设备，等待管理员批准。").into_element(),
-            Stage::Saving => text("已批准，正在保存入网资料。").into_element(),
+            Stage::Joining | Stage::Saving => view()
+                .gap_3()
+                .child(text(if state.stage == Stage::Joining {
+                    "正在联系邀请设备，等待管理员批准。"
+                } else {
+                    "已批准，正在保存入网资料。"
+                }))
+                .child(self.edit_alias(state.has_device_alias))
+                .into_element(),
             Stage::Rejected => view()
                 .gap_3()
                 .child(text("这次加入申请已被拒绝。"))
@@ -433,6 +491,14 @@ fn short_id(value: &str) -> &str {
     value.get(..12).unwrap_or(value)
 }
 
+fn name_and_short_id(id: &str, name: Option<&str>) -> String {
+    let short = short_id(id);
+    match name.filter(|name| *name != short) {
+        Some(name) => format!("{name} · {short}"),
+        None => short.to_owned(),
+    }
+}
+
 #[component]
 pub fn App() -> impl IntoElement {
     let Some(base) = element::data_dir().or_else(platform_data) else {
@@ -444,6 +510,8 @@ pub fn App() -> impl IntoElement {
         owner: Owner::current(),
         state: signal(Snapshot::default()),
         draft: signal(String::new()),
+        initial_alias: signal(String::new()),
+        alias_edit: signal(None),
         message: signal(String::new()),
         tab: signal(Tab::Devices),
         confirmation: signal(None),

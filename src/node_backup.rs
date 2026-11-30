@@ -74,6 +74,8 @@ pub struct PortableNode {
     pub secret: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "DeviceNames::is_empty")]
     pub(crate) device_names: DeviceNames,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) explicit_device_alias: bool,
     pub genesis_seed: Option<[u8; 32]>,
     pub recovery_exported: bool,
     pub recovery_saved: bool,

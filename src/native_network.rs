@@ -21,7 +21,7 @@ use thiserror::Error;
 
 use crate::admission_gate::AdmissionGate;
 use crate::admission_proof::{AdmissionScope, AdmissionSecret};
-use crate::device_name::DeviceNames;
+use crate::device_name::{DeviceAlias, DeviceNames};
 use crate::genesis_recovery::GenesisCredential;
 use crate::management_auth::{ManagementExtension, NetworkAnchor};
 use crate::management_recovery::RecoveryBinding;
@@ -189,6 +189,7 @@ pub struct NativeNetwork {
     pub(crate) management_instance: [u8; 16],
     pub(crate) directory: PathBuf,
     pub(crate) device_names: DeviceNames,
+    pub(crate) explicit_device_alias: bool,
     udp: Arc<NatConnector>,
     control_udp_rounds: Arc<OnceLock<RoundState>>,
 }
@@ -199,17 +200,26 @@ impl NativeNetwork {
         invitation: &crate::client_invitation::ClientInvitation,
         key: &SigningKey,
         config: &crate::resources::ResourceConfig,
+        alias: Option<&DeviceAlias>,
     ) -> Result<Self, NodeError> {
         Self::initialize(
             path.as_ref(),
             Initialization::Pairing(invitation, key, config),
+            alias,
         )
         .await
     }
     /// Create a fresh network and device in a new directory. Publishing the
     /// prepared directory is the final step, so readers never see half a Create.
     pub async fn create(path: impl AsRef<Path>) -> Result<Self, NodeError> {
-        Self::initialize(path.as_ref(), Initialization::Create).await
+        Self::create_named(path, None).await
+    }
+
+    pub(crate) async fn create_named(
+        path: impl AsRef<Path>,
+        alias: Option<&DeviceAlias>,
+    ) -> Result<Self, NodeError> {
+        Self::initialize(path.as_ref(), Initialization::Create, alias).await
     }
 
     /// Initialize an independently identified applicant. The trusted invitation
@@ -218,7 +228,15 @@ impl NativeNetwork {
         path: impl AsRef<Path>,
         invitation: ManualInvitation,
     ) -> Result<Self, NodeError> {
-        Self::initialize(path.as_ref(), Initialization::Join(invitation)).await
+        Self::join_named(path, invitation, None).await
+    }
+
+    pub(crate) async fn join_named(
+        path: impl AsRef<Path>,
+        invitation: ManualInvitation,
+        alias: Option<&DeviceAlias>,
+    ) -> Result<Self, NodeError> {
+        Self::initialize(path.as_ref(), Initialization::Join(invitation), alias).await
     }
 
     /// Prepare a new independent device using the trusted original root-key
@@ -230,12 +248,13 @@ impl NativeNetwork {
         credential: &GenesisCredential,
         contact: iroh_base::EndpointId,
     ) -> Result<Self, NodeError> {
-        Self::initialize(path.as_ref(), Initialization::Recover(credential, contact)).await
+        Self::initialize(path.as_ref(), Initialization::Recover(credential, contact), None).await
     }
 
     async fn initialize(
         path: &Path,
         initialization: Initialization<'_>,
+        alias: Option<&DeviceAlias>,
     ) -> Result<Self, NodeError> {
         let path = path.as_ref();
         ensure_absent(path)?;
@@ -281,6 +300,21 @@ impl NativeNetwork {
                 Self::prepare_recovery(&staging, credential, contact).await
             }
         };
+        let prepared = prepared.and_then(|()| {
+            if let Some(alias) = alias {
+                let key = SigningKey::from_bytes(&read_array::<32>(&staging.join(NODE_KEY))?);
+                let mut names = DeviceNames::default();
+                names.set_alias(&key, alias)?;
+                write_private(
+                    &staging.join(DEVICE_NAMES),
+                    &names
+                        .to_native_storage(key.verifying_key(), true)
+                        .map_err(std::io::Error::other)?,
+                )?;
+                sync_directory(&staging)?;
+            }
+            Ok(())
+        });
         if let Err(error) = prepared {
             let _ = fs::remove_dir_all(&staging);
             return Err(error);
@@ -459,7 +493,7 @@ impl NativeNetwork {
         invitation: ManualInvitation,
         key: &SigningKey,
     ) -> Result<Self, NodeError> {
-        Self::initialize(path, Initialization::Migration(invitation, key)).await
+        Self::initialize(path, Initialization::Migration(invitation, key), None).await
     }
 
     pub(crate) async fn open_migration_context(path: &Path) -> Result<Self, NodeError> {
@@ -563,9 +597,12 @@ impl NativeNetwork {
         {
             udp = configured;
         }
-        let device_names = match fs::read(path.join(DEVICE_NAMES)) {
-            Ok(raw) => serde_json::from_slice(&raw).map_err(|_| NodeError::InvalidData)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => DeviceNames::default(),
+        let (device_names, explicit_device_alias) = match fs::read(path.join(DEVICE_NAMES)) {
+            Ok(raw) => DeviceNames::from_native_storage(&raw, node_key.verifying_key())
+                .map_err(|_| NodeError::InvalidData)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (DeviceNames::default(), false)
+            }
             Err(error) => return Err(error.into()),
         };
         if !device_names.is_valid() {
@@ -584,6 +621,7 @@ impl NativeNetwork {
             management_instance: rand::random(),
             directory: path.to_path_buf(),
             device_names,
+            explicit_device_alias,
             udp: Arc::new(udp),
             control_udp_rounds: Arc::default(),
         };
@@ -630,12 +668,42 @@ impl NativeNetwork {
     ) -> std::io::Result<()> {
         let mut names = self.device_names.clone();
         edit(&mut names)?;
-        if names != self.device_names {
+        self.save_device_names(names, self.explicit_device_alias)
+    }
+
+    pub(crate) fn set_device_alias(&mut self, alias: &DeviceAlias) -> std::io::Result<()> {
+        let mut names = self.device_names.clone();
+        names.set_alias(&self.node_key, alias)?;
+        self.save_device_names(names, true)
+    }
+
+    pub(crate) fn use_system_device_name(&mut self, name: &str) -> std::io::Result<()> {
+        let mut names = self.device_names.clone();
+        names.set_local(&self.node_key, name)?;
+        self.save_device_names(names, false)
+    }
+
+    pub(crate) fn refresh_system_device_name(&mut self, name: Option<&str>) -> std::io::Result<()> {
+        if !self.explicit_device_alias
+            && let Some(name) = name.filter(|name| crate::device_name::valid_name(name.trim()))
+        {
+            self.use_system_device_name(name)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save_device_names(
+        &mut self,
+        names: DeviceNames,
+        explicit_alias: bool,
+    ) -> std::io::Result<()> {
+        if names != self.device_names || explicit_alias != self.explicit_device_alias {
             crate::native_files::write_private_atomic(
                 &self.directory.join(DEVICE_NAMES),
-                &serde_json::to_vec(&names)?,
+                &names.to_native_storage(self.node_key.verifying_key(), explicit_alias)?,
             )?;
             self.device_names = names;
+            self.explicit_device_alias = explicit_alias;
             self.store.changes.publish();
         }
         Ok(())

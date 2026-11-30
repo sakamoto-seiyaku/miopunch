@@ -4,7 +4,7 @@ use miopunch_native_probe::{
     device_operation::DeviceAction,
     invitation_pairing::PairingInfo,
     manual_admission::{AdmissionRequest, AdmissionStage},
-    native_client::{ClientError, ClientInvitation, NativeClient},
+    native_client::{ClientError, ClientInvitation, DeviceAlias, NativeClient},
     native_pairing::NativePairing,
 };
 use p2panda_auth::Access;
@@ -22,15 +22,25 @@ use tokio::sync::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Device {
     pub id: String,
+    pub display_name: Option<String>,
     pub own: bool,
     pub administrator: bool,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct PendingRequest {
+    pub applicant: String,
+    pub id: String,
+    pub display_name: Option<String>,
 }
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Snapshot {
     pub stage: Stage,
     pub devices: Vec<Device>,
-    pub requests: Vec<(String, String)>,
+    pub requests: Vec<PendingRequest>,
+    pub display_name: Option<String>,
+    pub has_device_alias: bool,
     pub administrator: bool,
     pub holds_genesis: bool,
     pub code: String,
@@ -60,16 +70,18 @@ pub enum Stage {
 }
 
 pub enum Action {
-    Create,
+    Create(String),
     ExportRecovery(PathBuf, Option<oneshot::Sender<Result<(), String>>>),
     RecoverySaved,
-    Join(String),
-    Pair,
+    Join(String, String),
+    Pair(String),
     CancelPair,
     Invite,
     Deliver(String),
     Decide(String, String, bool),
     Manage(String, DeviceAction),
+    SaveAlias(String),
+    UseSystemName,
     Retry,
     ClipboardEnabled(bool),
     ClipboardAccess(String, bool),
@@ -229,10 +241,13 @@ impl Controller {
             }
             #[cfg(windows)]
             Action::DesktopInput(action) => action.run(self.client()?).await?,
-            Action::Create => {
+            Action::Create(name) => {
+                let alias = optional_alias(&name)?;
                 self.require_new()?;
                 self.change(|state| state.stage = Stage::Starting);
-                let result = NativeClient::create(&self.path, Ipv4Addr::UNSPECIFIED).await;
+                let result =
+                    NativeClient::create_named(&self.path, Ipv4Addr::UNSPECIFIED, alias.as_ref())
+                        .await;
                 self.install(result)?;
             }
             Action::ExportRecovery(path, receipt) => {
@@ -245,7 +260,8 @@ impl Controller {
                 }
             }
             Action::RecoverySaved => self.client()?.acknowledge_recovery_saved().await?,
-            Action::Join(text) => {
+            Action::Join(text, name) => {
+                let alias = optional_alias(&name)?;
                 let invitation = ClientInvitation::decode(text.trim().as_bytes())
                     .map_err(|_| "邀请无效，请检查完整链接或二维码")?;
                 if let Some(pairing) = self.pairing.take() {
@@ -256,20 +272,30 @@ impl Controller {
                     state.stage = Stage::Starting;
                     state.code.clear();
                 });
-                let result =
-                    NativeClient::join(&self.path, &invitation, Ipv4Addr::UNSPECIFIED).await;
+                let result = NativeClient::join_named(
+                    &self.path,
+                    &invitation,
+                    Ipv4Addr::UNSPECIFIED,
+                    alias.as_ref(),
+                )
+                .await;
                 self.install(result)?;
                 self.invitation = Some(invitation);
                 self.change(|state| state.stage = Stage::Joining);
             }
-            Action::Pair => {
+            Action::Pair(name) => {
+                let alias = optional_alias(&name)?;
                 self.require_new()?;
                 if self.pairing.is_some() {
                     return Ok(());
                 }
-                let pairing =
-                    NativePairing::start(&self.path, Ipv4Addr::UNSPECIFIED, Default::default())
-                        .await?;
+                let pairing = NativePairing::start_named(
+                    &self.path,
+                    Ipv4Addr::UNSPECIFIED,
+                    Default::default(),
+                    alias,
+                )
+                .await?;
                 let code = pairing.information().text()?;
                 self.pairing = Some(pairing);
                 self.change(|state| {
@@ -331,6 +357,17 @@ impl Controller {
                     client.confirm_device_operation(operation).await?;
                 }
                 self.change(|state| state.message = "已保存这次设备权限变更。".into());
+            }
+            Action::SaveAlias(name) => {
+                self.client()?.set_device_display_name(&name).await?;
+                self.change(|state| state.message = "已保存设备别名。".into());
+            }
+            Action::UseSystemName => {
+                self.client()?
+                    .use_system_device_name()
+                    .await
+                    .map_err(|error| format!("无法使用机器名。{error}"))?;
+                self.change(|state| state.message = "已切换为机器名。".into());
             }
             Action::ClipboardEnabled(true) => {
                 self.client()?.enable_clipboard().await?;
@@ -489,6 +526,7 @@ impl Controller {
             .iter()
             .map(|(key, role)| Device {
                 id: key.to_string(),
+                display_name: status.member_display_names.get(key).cloned(),
                 own: *key == status.node.node_id,
                 administrator: *role == Access::manage(),
             })
@@ -498,11 +536,15 @@ impl Controller {
             .any(|device| device.own && device.administrator);
         let requests = if administrator && stage == Stage::Ready {
             client
-                .requests()
+                .requests_with_display_names()
                 .await
                 .unwrap_or_default()
-                .iter()
-                .map(|request| (request.applicant.to_string(), request_id(request)))
+                .into_iter()
+                .map(|(request, display_name)| PendingRequest {
+                    applicant: request.applicant.to_string(),
+                    id: request_id(&request),
+                    display_name,
+                })
                 .collect()
         } else {
             Vec::new()
@@ -515,7 +557,9 @@ impl Controller {
         let holds_genesis = self.path.join("genesis.credential").is_file();
         #[cfg(windows)]
         let desktop_input = crate::desktop_input::ViewState::read(
-            client, &status, stage == Stage::Ready, self.desktop_input_error.clone(),
+            client,
+            stage == Stage::Ready,
+            self.desktop_input_error.clone(),
         );
         #[cfg(windows)]
         let files = if stage == Stage::Ready {
@@ -528,6 +572,8 @@ impl Controller {
             state.holds_genesis = holds_genesis;
             state.devices = devices;
             state.requests = requests;
+            state.display_name = status.display_name;
+            state.has_device_alias = status.has_device_alias;
             state.stage = stage;
             state.clipboard = clipboard;
             #[cfg(windows)]
@@ -537,6 +583,13 @@ impl Controller {
             }
         });
     }
+}
+
+fn optional_alias(name: &str) -> Result<Option<DeviceAlias>, ClientError> {
+    if name.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(DeviceAlias::new(name)?))
 }
 
 fn request_id(request: &AdmissionRequest) -> String {

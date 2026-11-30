@@ -199,11 +199,13 @@ result through `state_snapshot` or wait for changes through `observe_state`.
 
 ## Device display names
 
-NativeClient seeds the local display name from the system name when available.
-A browser host can supply `host_device_name` in the startup configuration.
-Call `set_device_display_name` to persist a custom name on either platform.
-The saved name takes precedence over a later startup default, and changing it
-requires no connection.
+NativeClient refreshes its automatic display name from the current machine name
+at startup. A browser host can supply `host_device_name` in the startup
+configuration. Call `set_device_display_name` to persist a custom name on
+either platform, including while offline. On native hosts, a custom name takes
+precedence until `use_system_device_name` switches the device back to automatic
+naming. Native upgrades treat records without an explicit alias marker as
+automatic and publish the current machine name when available.
 
 Pending requests and recent admission history include `display_name` when
 known. Native Rust callers can use `requests_with_display_names` or read the

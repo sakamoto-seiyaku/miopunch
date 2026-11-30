@@ -1,13 +1,11 @@
-use std::collections::BTreeMap;
-
 use miopunch_native_probe::{
     desktop_input::{DesktopInputStatus, Edge, Rect},
-    native_client::{ClientError, ClientStatus, NativeClient},
+    native_client::{ClientError, NativeClient},
 };
 use nsh_base::{input, theme};
 use nsh_core::{element::AnyElement, prelude::*};
 
-use crate::{Ui, control, node, short_id};
+use crate::{Ui, control, name_and_short_id, node, short_id};
 
 pub(crate) enum Action {
     Enable(bool),
@@ -43,14 +41,12 @@ impl Action {
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct ViewState {
     input: DesktopInputStatus,
-    names: BTreeMap<String, String>,
     error: Option<String>,
 }
 
 impl ViewState {
     pub(crate) fn read(
         client: &NativeClient,
-        status: &ClientStatus,
         ready: bool,
         error: Option<String>,
     ) -> Self {
@@ -59,20 +55,30 @@ impl ViewState {
         }
         Self {
             input: client.desktop_input_status(),
-            names: status
-                .member_display_names
-                .iter()
-                .map(|(id, name)| (id.to_string(), name.clone()))
-                .collect(),
             error,
         }
     }
+}
 
-    fn name(&self, id: &str) -> String {
-        self.names
-            .get(id)
-            .cloned()
-            .unwrap_or_else(|| short_id(id).to_owned())
+fn peer_label(devices: &[node::Device], id: &str) -> String {
+    let Some(name) = devices
+        .iter()
+        .find(|device| device.id == id)
+        .and_then(|device| device.display_name.as_deref())
+    else {
+        return short_id(id).to_owned();
+    };
+    if devices.iter().any(|device| {
+        device.id != id
+            && device
+                .display_name
+                .as_deref()
+                .unwrap_or_else(|| short_id(&device.id))
+                .eq_ignore_ascii_case(name)
+    }) {
+        name_and_short_id(id, Some(name))
+    } else {
+        name.to_owned()
     }
 }
 
@@ -93,6 +99,7 @@ impl Panel {
     pub(crate) fn render(self, ui: Ui, snapshot: &node::Snapshot) -> AnyElement {
         let state = &snapshot.desktop_input;
         let status = &state.input;
+        let label = |id: &str| peer_label(&snapshot.devices, id);
         let mut pane = view().gap_3();
         if let Some(error) = &state.error {
             return pane.child(text(error.clone())).into_element();
@@ -117,10 +124,10 @@ impl Panel {
             },
         ));
         if let Some(peer) = status.controlling {
-            pane = pane.child(text(format!("正在控制 {}", state.name(&peer.to_string()))));
+            pane = pane.child(text(format!("正在控制 {}", label(&peer.to_string()))));
         }
         if let Some(peer) = status.controlled_by {
-            pane = pane.child(text(format!("正由 {} 控制", state.name(&peer.to_string()))));
+            pane = pane.child(text(format!("正由 {} 控制", label(&peer.to_string()))));
         }
 
         let Some(local) = snapshot.devices.iter().find(|device| device.own) else {
@@ -157,7 +164,7 @@ impl Panel {
         let mut choices = view().gap_2();
         for device in peers {
             let id = device.id.clone();
-            let name = state.name(&id);
+            let name = label(&id);
             let label = if id == peer.id {
                 format!("已选 {name}")
             } else {
@@ -190,7 +197,7 @@ impl Panel {
                 diagram = diagram.flex_row();
             }
             let local_card = display("此设备", a, local.monitors.len());
-            let remote_card = display(state.name(&peer.id), b, remote.monitors.len());
+            let remote_card = display(label(&peer.id), b, remote.monitors.len());
             diagram = if left || top {
                 diagram.child(remote_card).child(local_card)
             } else {
@@ -239,7 +246,7 @@ impl Panel {
             .ok()
             .is_some_and(|id| status.permitted_members.contains(&id));
         let peer_id = peer.id.clone();
-        let name = state.name(&peer.id);
+        let name = label(&peer.id);
         pane.child(directions)
             .child(control(
                 if allowed {

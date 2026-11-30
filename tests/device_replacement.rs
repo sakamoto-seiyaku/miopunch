@@ -35,6 +35,7 @@ async fn backup_compositions_require_qualification_on_every_open() {
         .unwrap();
     client.export_recovery_card(None).await.unwrap();
     client.acknowledge_recovery_saved().await.unwrap();
+    client.set_device_display_name("Travel laptop").await.unwrap();
     let identity = client.status().await.node.node_id;
     client.close().await.unwrap();
     NativeNetwork::open(&source)
@@ -81,7 +82,10 @@ async fn backup_compositions_require_qualification_on_every_open() {
     )
     .await
     .unwrap();
-    observations.push(("portable import", portable.status().await.replacement_ready));
+    let portable_status = portable.status().await;
+    assert!(portable_status.has_device_alias);
+    assert_eq!(portable_status.display_name.as_deref(), Some("Travel laptop"));
+    observations.push(("portable import", portable_status.replacement_ready));
     portable.close().await.unwrap();
     NativeNetwork::open(owned.join("portable-target"))
         .await
@@ -92,10 +96,10 @@ async fn backup_compositions_require_qualification_on_every_open() {
     let composed = NativeClient::open(owned.join("portable-legacy"), Ipv4Addr::LOCALHOST)
         .await
         .unwrap();
-    observations.push((
-        "portable then legacy backup",
-        composed.status().await.replacement_ready,
-    ));
+    let composed_status = composed.status().await;
+    assert!(composed_status.has_device_alias);
+    assert_eq!(composed_status.display_name.as_deref(), Some("Travel laptop"));
+    observations.push(("portable then legacy backup", composed_status.replacement_ready));
     composed.close().await.unwrap();
     std::fs::remove_dir_all(&owned).unwrap();
     for (composition, ready) in observations {
