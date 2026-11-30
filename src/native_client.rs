@@ -412,7 +412,8 @@ impl NativeClientRuntime {
         services.attach_runtimes(&files, &clipboard, &forwarding, &web, &terminal, &desktop_input, access);
         let services = Arc::new(Mutex::new(services));
         before_bind.await?;
-        let resources = Arc::new(node.bind_application_endpoint(bind).await?);
+        // Keep the transport bind future out of the caller's startup stack.
+        let resources = Arc::new(Box::pin(node.bind_application_endpoint(bind)).await?);
         let (fusion, gate) = resources
             .member_fusion
             .as_ref()
