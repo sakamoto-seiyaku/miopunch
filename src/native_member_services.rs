@@ -493,6 +493,13 @@ pub(crate) fn path_status(connection: &MemberConnection) -> Value {
             json!({"id":path.id().to_string(),"remote":path.remote_addr(),
             "local":format!("{:?}",path.local_addr()),
             "selected":path.is_selected(),"tx_bytes":stats.udp_tx.bytes,"rx_bytes":stats.udp_rx.bytes,
+            "tx_datagrams":stats.udp_tx.datagrams,"rx_datagrams":stats.udp_rx.datagrams,
+            "cwnd_bytes":stats.cwnd,"pto_count":stats.pto_count,
+            "probe_timeout_us":stats.probe_timeout.as_micros(),"lost_packets":stats.lost_packets,
+            "congestion_events":stats.congestion_events,
+            "tx_data_blocked":stats.frame_tx.data_blocked,"rx_data_blocked":stats.frame_rx.data_blocked,
+            "tx_stream_data_blocked":stats.frame_tx.stream_data_blocked,
+            "rx_stream_data_blocked":stats.frame_rx.stream_data_blocked,
             "rx_stream_frames":stats.frame_rx.stream,"tx_stream_frames":stats.frame_tx.stream,
             "rtt_us":stats.rtt.as_micros(),
             "last_ack_age_ms":stats.acknowledgment.map(|ack| ack.received_at.elapsed().as_millis())})

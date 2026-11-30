@@ -3,6 +3,8 @@
 mod native_connections;
 #[path = "support/fused_member_data.rs"]
 mod fused_member_data;
+#[path = "support/member_relay_rate_baseline.rs"]
+mod member_relay_rate_baseline;
 use iroh::endpoint::RestrictedEndpoint;
 
 use iroh::{

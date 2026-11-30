@@ -1,0 +1,213 @@
+{
+  "ticket": "MIOPUNCH-237",
+  "product": "MioCube",
+  "frozen_date": "2026-12-01",
+  "frozen_before_performance_implementation": true,
+  "profile": "repository dev/test profile, rustc 1.98.1, line-tables-only, no extra optimization flags",
+  "rate_fraction": 0.6,
+  "throughput": {
+    "low_rtt": {
+      "native_native": {
+        "reference_mib_per_second": 4.34563946332472,
+        "minimum_mib_per_second": 2.607383677994832,
+        "reference_records": [
+          {
+            "label": "iroh-native-native",
+            "mib_per_second": 5.453360559517671,
+            "path": "/tmp/miocube-237-iroh-references/measurements.jsonl"
+          },
+          {
+            "label": "outer-d-c",
+            "mib_per_second": 4.755077608281408,
+            "path": "/tmp/miocube-237-low-rtt-matrix/measurements.jsonl"
+          },
+          {
+            "label": "outer-c-e",
+            "mib_per_second": 4.34563946332472,
+            "path": "/tmp/miocube-237-outer-directions-long/measurements.jsonl"
+          }
+        ]
+      },
+      "native_browser": {
+        "reference_mib_per_second": 1.1799574174105807,
+        "minimum_mib_per_second": 0.7079744504463484,
+        "reference_records": [
+          {
+            "label": "iroh-native-browser",
+            "mib_per_second": 1.1799574174105807,
+            "path": "/tmp/miocube-237-iroh-references/measurements.jsonl"
+          },
+          {
+            "label": "outer-d-c",
+            "mib_per_second": 4.755077608281408,
+            "path": "/tmp/miocube-237-low-rtt-matrix/measurements.jsonl"
+          },
+          {
+            "label": "outer-c-b",
+            "mib_per_second": 1.2500269859097275,
+            "path": "/tmp/miocube-237-outer-directions-long/measurements.jsonl"
+          }
+        ]
+      },
+      "browser_native": {
+        "reference_mib_per_second": 1.2757908935374114,
+        "minimum_mib_per_second": 0.7654745361224468,
+        "reference_records": [
+          {
+            "label": "iroh-browser-native",
+            "mib_per_second": 1.2757908935374114,
+            "path": "/tmp/miocube-237-iroh-references/measurements.jsonl"
+          },
+          {
+            "label": "outer-b-c",
+            "mib_per_second": 1.3150008235685786,
+            "path": "/tmp/miocube-237-iroh-references/measurements.jsonl"
+          },
+          {
+            "label": "outer-c-d",
+            "mib_per_second": 4.36280403631046,
+            "path": "/tmp/miocube-237-outer-directions-long/measurements.jsonl"
+          }
+        ]
+      },
+      "browser_browser": {
+        "reference_mib_per_second": 1.1868748905247473,
+        "minimum_mib_per_second": 0.7121249343148484,
+        "reference_records": [
+          {
+            "label": "iroh-browser-browser",
+            "mib_per_second": 1.1868748905247473,
+            "path": "/tmp/miocube-237-iroh-references/measurements.jsonl"
+          },
+          {
+            "label": "outer-a-c",
+            "mib_per_second": 1.3317230526599793,
+            "path": "/tmp/miocube-237-iroh-references/measurements.jsonl"
+          },
+          {
+            "label": "outer-c-b",
+            "mib_per_second": 1.2500269859097275,
+            "path": "/tmp/miocube-237-outer-directions-long/measurements.jsonl"
+          }
+        ]
+      },
+      "browser_browser_reverse": {
+        "reference_mib_per_second": 1.032551015493576,
+        "minimum_mib_per_second": 0.6195306092961456,
+        "reference_records": [
+          {
+            "label": "iroh-browser-browser-reverse",
+            "mib_per_second": 1.032551015493576,
+            "path": "/tmp/miocube-237-iroh-browser-reverse/measurements.jsonl"
+          },
+          {
+            "label": "outer-b-c",
+            "mib_per_second": 1.3150008235685786,
+            "path": "/tmp/miocube-237-iroh-references/measurements.jsonl"
+          },
+          {
+            "label": "outer-c-a",
+            "mib_per_second": 1.1800652517678374,
+            "path": "/tmp/miocube-237-outer-directions-long/measurements.jsonl"
+          }
+        ]
+      }
+    },
+    "controlled_high_rtt": {
+      "native_native": {
+        "minimum_mib_per_second": 2.2333751195801965,
+        "basis": "60% of minimum of low-RTT direction reference and measured high-RTT ordinary iroh stream reference",
+        "ordinary_iroh_stream_reference_mib_per_second": [
+          3.7222918659669944,
+          4.9813447084000195,
+          4.788317196515841
+        ]
+      },
+      "native_browser": {
+        "minimum_mib_per_second": 0.7079744504463484,
+        "basis": "60% of measured low-RTT direction-matched reference; explicit high-RTT engineering target, not a measured healthy browser guarantee"
+      },
+      "browser_native": {
+        "minimum_mib_per_second": 0.7654745361224468,
+        "basis": "60% of measured low-RTT direction-matched reference; explicit high-RTT engineering target, not a measured healthy browser guarantee"
+      },
+      "browser_browser": {
+        "minimum_mib_per_second": 0.7121249343148484,
+        "basis": "60% of measured low-RTT direction-matched reference; explicit high-RTT engineering target, not a measured healthy browser guarantee"
+      },
+      "browser_browser_reverse": {
+        "minimum_mib_per_second": 0.6195306092961456,
+        "basis": "60% of measured low-RTT direction-matched reference; explicit high-RTT engineering target, not a measured healthy browser guarantee"
+      }
+    },
+    "private_network": {
+      "a_b": {
+        "reference_mib_per_second": 0.9480165071652683,
+        "minimum_mib_per_second": 0.568809904299161,
+        "normal_file_repetitions_mib_per_second": [
+          1.5862535295305689,
+          1.3003872445154234,
+          1.5607529294100428
+        ],
+        "directional_outer_reference_mib_per_second": {
+          "outer-a-c": 1.9684394467120185,
+          "outer-c-b": 0.9480165071652683
+        }
+      },
+      "b_a": {
+        "reference_mib_per_second": 1.2355875183494849,
+        "minimum_mib_per_second": 0.7413525110096909,
+        "normal_file_repetitions_mib_per_second": [
+          2.142344144914408,
+          2.479983058736462,
+          2.5985008077720537
+        ],
+        "directional_outer_reference_mib_per_second": {
+          "outer-b-c": 1.2355875183494849,
+          "outer-c-a": 1.5193497539391791
+        }
+      }
+    }
+  },
+  "file_workload": {
+    "bytes": 67108864,
+    "minimum_receiver_progress_observation_seconds": 10,
+    "fast_transfer_same_session_repetition_seconds": 20,
+    "verify_complete_independent_read": true,
+    "require_same_inner_and_outer_sessions": true
+  },
+  "interaction": {
+    "original_ping_request_deadline_ms": 5000,
+    "ping_sdk_response_p95_ms_floor": 250,
+    "ping_sdk_response_p95_idle_rtt_multiplier": 3,
+    "request_and_terminal_echo_p95_ms_floor": 1000,
+    "request_and_terminal_echo_p95_idle_rtt_multiplier": 5,
+    "allowed_errors": 0,
+    "rtt_basis": "measured selected-path idle RTT before sustained file load; do not inflate by loaded queueing"
+  },
+  "progress": {
+    "maximum_silence_ms_floor": 2000,
+    "maximum_silence_idle_rtt_multiplier": 5,
+    "exclude_preparation_approval_and_intentional_reader_pause": true,
+    "resume_progress_deadline_ms": 5000
+  },
+  "stopped_reader_low_frequency_probe_only": {
+    "pause_seconds": 10,
+    "relay_cpu_cores_maximum": 0.25,
+    "relay_peak_rss_extra_bytes": 33554432,
+    "tail_window_seconds": 5,
+    "tail_first_to_last_rss_growth_maximum_bytes": 1048576,
+    "healthy_bulk_target_scope": "report CPU and verify bounded resources/no busy waiting; this CPU ceiling does not apply while another healthy target carries a bulk file"
+  },
+  "carrier_frames": {
+    "payload_bytes": 64,
+    "offered_frames_per_second": 10000,
+    "offered_seconds": 10,
+    "receiver_observation_seconds": 12,
+    "minimum_destination_to_source_frame_fraction": 0.9,
+    "keep_route_content_monotonic_sequence_and_outer_echo_assertions": true,
+    "end_to_end_quic": false
+  },
+  "positive_path_switch_required_in_239": true,
+  "baseline_document": "docs/evidence/member-relay-performance-237.md"
+}

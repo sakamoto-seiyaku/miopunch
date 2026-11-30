@@ -360,6 +360,36 @@ impl BrowserNetwork {
     }
 }
 
+#[wasm_bindgen]
+impl BrowserNetwork {
+    /// Product Ping on the selected, admitted shared member session.
+    pub async fn ping(&self, target: String) -> Result<String, JsValue> {
+        let queued = n0_future::time::Instant::now();
+        let peer = target.parse().map_err(error)?;
+        let contact = self
+            .connect_service(peer, MemberService::Ping.legacy_alpn())
+            .await?;
+        let ServiceConnection::Member(flow) = &contact else {
+            return Err(error("product Ping requires the shared member session"));
+        };
+        let (mut send, mut recv) = flow.halves.lock().unwrap().take()
+            .ok_or_else(|| error("service stream already opened"))?;
+        let (sent, received) = n0_future::time::timeout(Duration::from_secs(5), async {
+            send.write_all(b"PING").await.map_err(error)?;
+            send.finish().map_err(error)?;
+            let sent = n0_future::time::Instant::now();
+            let reply = recv.read_to_end(64).await.map_err(error)?;
+            if reply != b"PONG" {
+                return Err(error("invalid product Ping reply"));
+            }
+            Ok::<_, JsValue>((sent, n0_future::time::Instant::now()))
+        }).await.map_err(error)??;
+        serde_json::to_string(&serde_json::json!({"reply":"PONG", "transport":contact.status(),
+            "timing":{"queue_ms":(sent-queued).as_secs_f64()*1000.0,
+                "response_ms":(received-sent).as_secs_f64()*1000.0}})).map_err(error)
+    }
+}
+
 pub(super) fn receive_members(
     incoming: &std::rc::Rc<incoming::IncomingDispatcher>,
     member: &iroh::endpoint::MemberFusionEndpoint,

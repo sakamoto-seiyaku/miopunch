@@ -28,7 +28,8 @@ def quote(value):
 
 
 class Host:
-    def __init__(self, runner, label, remote, action, directory, invitation=None, configuration=None):
+    def __init__(self, runner, label, remote, action, directory, invitation=None, configuration=None,
+                 command=None):
         self.runner, self.label, self.remote = runner, label, remote
         self.directory = directory
         if (configuration is None and action in {"create", "join", "join-guest"}
@@ -37,10 +38,10 @@ class Host:
         args = [action, directory] + ([invitation] if invitation else [])
         if configuration:
             args.append(configuration)
-        if remote:
+        if command is None and remote:
             command = ps("[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); & "
                          + quote(runner.remote_binary) + " " + " ".join(map(quote, args)) + "; exit $LASTEXITCODE")
-        else:
+        elif command is None:
             command = [str(runner.linux), *args]
         self.stderr = (runner.output / (label + ".stderr")).open("w")
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

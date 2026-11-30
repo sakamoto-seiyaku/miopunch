@@ -498,6 +498,7 @@ impl BrowserGate {
         }
         if (alpn != member_services::FUSED_MEMBER_ALPN
             && alpn != BUSINESS_ALPN
+            && alpn != crate::member_service::MEMBER_MESSAGE
             && alpn != crate::service_policy::POLICY_ALPN
             && alpn != crate::device_operation::DEVICE_ALPN
             && alpn != crate::credential_custody::CUSTODY_ALPN
