@@ -1,7 +1,7 @@
 //! Native filesystem adapter for the shared file operation. No file bytes pass
 //! through a host control response; the node reads, streams and saves them.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -385,17 +385,10 @@ pub(crate) struct DragFile {
     pub id: String,
     pub name: String,
     pub size: u64,
+    pub tree_entries: Option<u64>,
 }
 
 impl DragFile {
-    pub fn from_selection(file: &FileSelection) -> Self {
-        Self {
-            id: NativeFiles::new_task_id(),
-            name: file.name.clone(),
-            size: file.size,
-        }
-    }
-
     pub fn valid(&self) -> bool {
         self.id.len() == 32
             && self.id.bytes().all(|b| b.is_ascii_hexdigit())
@@ -404,9 +397,30 @@ impl DragFile {
     }
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DragSelection {
+    pub items: Vec<DragFile>,
+}
+
+impl DragSelection {
+    // The first task ID also identifies this one-shot release on the input stream.
+    pub fn id(&self) -> &str {
+        &self.items[0].id
+    }
+
+    pub fn valid(&self) -> bool {
+        let mut ids = BTreeSet::new();
+        !self.items.is_empty()
+            && self
+                .items
+                .iter()
+                .all(|item| item.valid() && ids.insert(&item.id))
+    }
+}
+
 struct SelectedDestination {
     peer: String,
-    file: DragFile,
+    selection: DragSelection,
     directory: PathBuf,
     cancel: tokio_util::sync::CancellationToken,
 }
@@ -429,10 +443,10 @@ impl Drop for DestinationBinding {
     fn drop(&mut self) {
         let mut targets = self.files.destinations.lock().unwrap();
         if targets
-            .get(&self.target.file.id)
+            .get(self.target.selection.id())
             .is_some_and(|target| Arc::ptr_eq(target, &self.target))
         {
-            targets.remove(&self.target.file.id);
+            targets.remove(self.target.selection.id());
         }
     }
 }
@@ -704,84 +718,43 @@ impl NativeFiles {
         self.enabled() && self.permits(peer, true) && self.member_pair(peer)
     }
 
-    pub(crate) fn start_dropped_file(
-        self: &Arc<Self>,
-        resources: Arc<ResourceEndpoint>,
-        address: EndpointAddr,
-        descriptor: DragFile,
-        file: FileSelection,
-    ) -> tokio::sync::oneshot::Receiver<Result<FileReceipt, FileError>> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let service = self.clone();
-        self.track_job(tokio::spawn(async move {
-            let result = service
-                .send_drop(resources, address, descriptor, file)
-                .await;
-            let _ = tx.send(result);
-        }));
-        rx
-    }
-
     pub(crate) fn bind_destination(
         self: &Arc<Self>,
         peer: &str,
-        file: &DragFile,
+        selection: &DragSelection,
         directory: PathBuf,
     ) -> Result<DestinationBinding, FileError> {
         let directory_setting = self.directory.lock().unwrap();
         if directory_setting.is_none() || !self.permits(peer, true) || !self.member_pair(peer) {
             return Err(FileError::Rejected);
         }
-        if !file.valid() || !directory.is_absolute() || !directory.is_dir() {
+        if !selection.valid() || !directory.is_absolute() || !directory.is_dir() {
             return Err(FileError::InvalidFile);
         }
         let mut destinations = self.destinations.lock().unwrap();
-        if destinations.len() >= ACTIVE_TASKS || destinations.contains_key(&file.id) {
+        let ids: BTreeSet<_> = selection.items.iter().map(|item| &item.id).collect();
+        if destinations.len() >= ACTIVE_TASKS
+            || destinations.values().any(|binding| {
+                binding
+                    .selection
+                    .items
+                    .iter()
+                    .any(|item| ids.contains(&item.id))
+            })
+        {
             return Err(FileError::Busy);
         }
         let target = Arc::new(SelectedDestination {
             peer: peer.to_owned(),
-            file: file.clone(),
+            selection: selection.clone(),
             directory,
             cancel: Default::default(),
         });
-        destinations.insert(file.id.clone(), target.clone());
+        destinations.insert(selection.id().to_owned(), target.clone());
         Ok(DestinationBinding {
             files: self.clone(),
             target,
         })
-    }
-
-    pub(crate) async fn send_drop(
-        self: &Arc<Self>,
-        resources: Arc<ResourceEndpoint>,
-        address: EndpointAddr,
-        descriptor: DragFile,
-        file: FileSelection,
-    ) -> Result<FileReceipt, FileError> {
-        if !descriptor.valid() || file.name != descriptor.name || file.size != descriptor.size {
-            return Err(FileError::InvalidFile);
-        }
-        let task = FileTaskStatus::new(
-            descriptor.id,
-            "send",
-            address.id.to_string(),
-            file.name,
-            file.size,
-        );
-        let cancel = self.begin_send(&task)?;
-        let result = self
-            .send_registered(
-                resources,
-                address,
-                &task,
-                Outgoing::File(file.source),
-                cancel,
-                true,
-            )
-            .await;
-        self.tasks.finish(&task.id, &result);
-        result
     }
 
     pub fn start_file(
@@ -993,12 +966,15 @@ impl NativeFiles {
         let dir = if offer.selected_destination {
             let destinations = self.destinations.lock().unwrap();
             let binding = destinations
-                .get(&offer.id)
-                .filter(|target| {
+                .values()
+                .find(|target| {
                     target.peer == peer
-                        && target.file.name == offer.name
-                        && target.file.size == offer.size
-                        && offer.tree_entries.is_none()
+                        && target.selection.items.iter().any(|item| {
+                            item.id == offer.id
+                                && item.name == offer.name
+                                && item.size == offer.size
+                                && item.tree_entries == offer.tree_entries
+                        })
                 })
                 .ok_or(FileError::Rejected)?;
             binding.directory.clone()

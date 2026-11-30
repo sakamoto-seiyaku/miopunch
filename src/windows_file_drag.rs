@@ -30,7 +30,7 @@ use crate::{desktop_input::Point, native_desktop_input::Capture};
 
 mod explorer;
 mod incoming;
-pub(crate) use incoming::Incoming;
+pub(crate) use incoming::{Incoming, SaveDrop};
 
 struct Apartment;
 impl Apartment {
@@ -142,7 +142,7 @@ pub(crate) fn close_edge() {
     });
 }
 
-fn dragged_file(data: &IDataObject) -> Option<PathBuf> {
+fn dragged_files(data: &IDataObject) -> Option<Vec<PathBuf>> {
     let format = FORMATETC {
         cfFormat: CF_HDROP.0,
         dwAspect: DVASPECT_CONTENT.0,
@@ -155,17 +155,18 @@ fn dragged_file(data: &IDataObject) -> Option<PathBuf> {
     unsafe {
         let mut medium = data.GetData(&format).ok()?;
         let drop = HDROP(medium.u.hGlobal.0);
-        let path = if DragQueryFileW(drop, u32::MAX, None) == 1 {
-            let len = DragQueryFileW(drop, 0, None) as usize;
-            let mut name = vec![0; len + 1];
-            (len > 0 && DragQueryFileW(drop, 0, Some(&mut name)) as usize == len)
-                .then(|| PathBuf::from(OsString::from_wide(&name[..len])))
-                .filter(|p| p.is_absolute())
-        } else {
-            None
-        };
+        let count = DragQueryFileW(drop, u32::MAX, None);
+        let paths = (0..count)
+            .map(|index| {
+                let len = DragQueryFileW(drop, index, None) as usize;
+                let mut name = vec![0; len + 1];
+                (len > 0 && DragQueryFileW(drop, index, Some(&mut name)) as usize == len)
+                    .then(|| PathBuf::from(OsString::from_wide(&name[..len])))
+                    .filter(|p| p.is_absolute())
+            })
+            .collect::<Option<Vec<_>>>();
         ReleaseStgMedium(&mut medium);
-        path
+        paths.filter(|p| !p.is_empty())
     }
 }
 
@@ -184,14 +185,14 @@ impl IDropTarget_Impl for EdgeTarget_Impl {
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         self.DragLeave()?;
-        if let Some(path) = data.as_ref().and_then(dragged_file) {
+        if let Some(paths) = data.as_ref().and_then(dragged_files) {
             let live = CancellationToken::new();
             if self
                 .events
                 .try_send(Capture::FileDrag {
                     cursor: Point::new(at.x, at.y),
                     delta: self.delta,
-                    path,
+                    paths,
                     live: live.clone(),
                 })
                 .is_ok()

@@ -21,6 +21,13 @@ use windows_sys::Win32::{
     Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR},
     System::{
         LibraryLoader::GetModuleHandleW,
+        Power::{
+            HPOWERNOTIFY, RegisterSuspendResumeNotification, UnregisterSuspendResumeNotification,
+        },
+        RemoteDesktop::{
+            NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
+            WTSUnRegisterSessionNotification,
+        },
         StationsAndDesktops::{
             CloseDesktop, DESKTOP_READOBJECTS, GetProcessWindowStation, GetThreadDesktop,
             GetUserObjectInformationW, OpenInputDesktop, UOI_FLAGS, UOI_NAME, USEROBJECTFLAGS,
@@ -47,14 +54,17 @@ use windows_sys::Win32::{
             RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
         },
         WindowsAndMessaging::{
-            CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-            GetCursorPos, GetMessageW, HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer,
-            LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW, RegisterClassW,
-            SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL,
-            WH_MOUSE_LL, WM_APP, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-            WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
-            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
-            WM_XBUTTONUP, WNDCLASSW, WSF_VISIBLE, XBUTTON1,
+            CallNextHookEx, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW,
+            DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HC_ACTION, HHOOK,
+            HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT,
+            PBT_APMSUSPEND, PostMessageW, PostThreadMessageW, RegisterClassW, SetTimer,
+            SetWindowsHookExW, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL,
+            WM_APP, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+            WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUIT,
+            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+            WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WSF_VISIBLE,
+            WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
+            XBUTTON1,
         },
     },
 };
@@ -356,6 +366,8 @@ struct HookRegistration {
     mouse: HHOOK,
     keyboard: HHOOK,
     window: HWND,
+    power: HPOWERNOTIFY,
+    session_notifications: bool,
     class: Vec<u16>,
     _dpi: PhysicalPixels,
 }
@@ -367,6 +379,8 @@ impl HookRegistration {
             mouse: null_mut(),
             keyboard: null_mut(),
             window: null_mut(),
+            power: 0,
+            session_notifications: false,
             class: "MioCubeDesktopInput".encode_utf16().chain([0]).collect(),
             _dpi: PhysicalPixels::enter()?,
         };
@@ -404,6 +418,13 @@ impl HookRegistration {
         if hooks.window.is_null() {
             return Err(io::Error::last_os_error());
         }
+        checked(
+            unsafe { WTSRegisterSessionNotification(hooks.window, NOTIFY_FOR_THIS_SESSION) } != 0,
+        )?;
+        hooks.session_notifications = true;
+        hooks.power =
+            unsafe { RegisterSuspendResumeNotification(hooks.window, DEVICE_NOTIFY_WINDOW_HANDLE) };
+        checked(hooks.power != 0)?;
         raw_mouse(hooks.window, RIDEV_INPUTSINK)?;
         hooks.keyboard =
             unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), instance, 0) };
@@ -434,6 +455,12 @@ impl Drop for HookRegistration {
         if !self.window.is_null() {
             let _ = raw_mouse(null_mut(), RIDEV_REMOVE);
             unsafe {
+                if self.power != 0 {
+                    UnregisterSuspendResumeNotification(self.power);
+                }
+                if self.session_notifications {
+                    WTSUnRegisterSessionNotification(self.window);
+                }
                 DestroyWindow(self.window);
             }
         }
@@ -540,6 +567,7 @@ impl HookState {
             .events
             .try_send(Capture::Event {
                 generation: route.generation,
+                captured_at: std::time::Instant::now(),
                 input,
             })
             .is_ok()
@@ -673,6 +701,34 @@ unsafe extern "system" fn raw_window(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if (message == WM_POWERBROADCAST && wparam as u32 == PBT_APMSUSPEND)
+        || (message == WM_WTSSESSION_CHANGE
+            && matches!(
+                wparam as u32,
+                WTS_CONSOLE_DISCONNECT
+                    | WTS_REMOTE_DISCONNECT
+                    | WTS_SESSION_LOCK
+                    | WTS_SESSION_LOGOFF
+            ))
+    {
+        CALLBACK.with(|slot| {
+            if let Some(state) = slot.get() {
+                let mut router = state.router.lock().unwrap();
+                if let Some(route) = router.route.take() {
+                    route.cancel.cancel();
+                }
+                router.stop_incoming();
+                // Key-up may be delivered to the lock desktop. Start the next
+                // local gesture with the state of the newly active desktop.
+                router.local_holds.clear();
+                router.remote_holds.clear();
+                router.drag_routed = false;
+                router.last_local_pointer = None;
+                state.clear_drag_edge();
+            }
+        });
+        return 1;
+    }
     if message == WM_DRAG_EDGE {
         CALLBACK.with(|slot| {
             if let Some(state) = slot.get() {

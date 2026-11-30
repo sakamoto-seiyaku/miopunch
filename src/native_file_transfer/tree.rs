@@ -16,6 +16,7 @@ pub(super) enum Outgoing<S> {
 }
 
 pub(super) struct Root {
+    pub task_id: String,
     pub name: String,
     pub size: u64,
     pub source: Result<Outgoing<NativeSource>, String>,
@@ -32,7 +33,12 @@ impl Root {
             Ok((size, source)) => (size, Ok(source)),
             Err(e) => (0, Err(format!("{}: {e}", path.display()))),
         };
-        Ok(Self { name, size, source })
+        Ok(Self {
+            task_id: NativeFiles::new_task_id(),
+            name,
+            size,
+            source,
+        })
     }
     fn open(path: &Path, name: &str) -> io::Result<(u64, Outgoing<NativeSource>)> {
         fs::component(name)?;

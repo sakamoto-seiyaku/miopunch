@@ -1,201 +1,296 @@
+mod data;
+mod stream;
+
 use super::{Apartment, explorer};
-use crate::{desktop_input::Point, native_client::ClientError, native_file_transfer::DragFile};
-use std::{path::PathBuf, sync::mpsc, thread, time::Duration};
+use crate::{
+    desktop_input::Point, native_client::ClientError, native_file_transfer::DragSelection,
+    windows_desktop_input::PhysicalPixels,
+};
+use std::{
+    cell::Cell,
+    path::PathBuf,
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 use windows::{
     Win32::{
         Foundation::{
-            DRAGDROP_S_CANCEL, DRAGDROP_S_USEDEFAULTCURSORS, E_OUTOFMEMORY, LPARAM, S_OK, WPARAM,
+            DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, E_FAIL, HWND, LPARAM,
+            POINT, S_OK, WPARAM,
         },
         System::{
-            Com::{
-                DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+            Ole::{
+                DROPEFFECT, DROPEFFECT_COPY, DoDragDrop, IDropSource, IDropSource_Impl,
+                IDropSourceNotify, IDropSourceNotify_Impl,
             },
-            DataExchange::RegisterClipboardFormatW,
-            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
-            Ole::{DROPEFFECT, DROPEFFECT_COPY, IDropSource, IDropSource_Impl, ReleaseStgMedium},
             SystemServices::MODIFIERKEYS_FLAGS,
             Threading::GetCurrentThreadId,
         },
-        UI::{
-            Shell::{
-                CFSTR_FILEDESCRIPTORW, FD_ATTRIBUTES, FD_FILESIZE, FILEDESCRIPTORW,
-                FILEGROUPDESCRIPTORW, SHCreateDataObject,
-            },
-            WindowsAndMessaging::{PostThreadMessageW, WM_MOUSEMOVE},
+        UI::WindowsAndMessaging::{
+            DispatchMessageW, GA_ROOT, GetAncestor, GetClassNameW, GetMessageW,
+            GetPhysicalCursorPos, IsChild, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+            TranslateMessage, WM_MOUSEMOVE, WM_QUIT, WindowFromPoint,
         },
     },
     core::{BOOL, HRESULT, Result, implement},
 };
 
+pub(crate) type SaveDrop = Box<
+    dyn FnOnce(
+            PathBuf,
+        ) -> std::result::Result<
+            tokio::sync::oneshot::Receiver<std::result::Result<(), String>>,
+            ClientError,
+        > + Send,
+>;
+
 pub(crate) struct Incoming {
-    file: DragFile,
     cancel: CancellationToken,
+    release: Arc<Mutex<Option<Point>>>,
+    save: Arc<Mutex<Option<SaveDrop>>>,
+    application_file: bool,
     thread_id: u32,
 }
+
 impl Incoming {
-    pub(crate) fn start(file: DragFile, focus: CancellationToken) -> Result<Self> {
+    pub(crate) fn start(
+        selection: DragSelection,
+        focus: CancellationToken,
+        save: SaveDrop,
+    ) -> Result<Self> {
         let cancel = focus.child_token();
-        let state = cancel.clone();
-        let descriptor = file.clone();
+        let release = Arc::new(Mutex::new(None));
+        let save = Arc::new(Mutex::new(Some(save)));
+        let application_file =
+            matches!(selection.items.as_slice(), [file] if file.tree_entries.is_none());
         let (ready, start) = mpsc::sync_channel(1);
+        let extraction = Arc::new(data::Extraction::default());
+        let thread_save = save.clone();
+        let source_cancel = cancel.clone();
+        let source_release = release.clone();
         thread::Builder::new()
-            .name("miocube-explorer-drag".into())
+            .name("miocube-file-drop".into())
             .spawn(move || {
+                let thread_id = unsafe { GetCurrentThreadId() };
+                let lifetime = Arc::new(ApartmentLifetime(thread_id));
                 let setup = (|| -> Result<_> {
+                    let pixels = PhysicalPixels::enter()
+                        .map_err(|error| windows::core::Error::new(E_FAIL, error.to_string()))?;
                     let apartment = Apartment::open()?;
-                    let data = descriptor_object(&descriptor)?;
-                    Ok((apartment, data))
+                    let data = data::create(
+                        &selection,
+                        extraction.clone(),
+                        thread_save,
+                        lifetime.clone(),
+                    )?;
+                    Ok((pixels, apartment, data))
                 })();
-                let (_apartment, data) = match setup {
+                let (_pixels, _apartment, data) = match setup {
                     Ok(state) => state,
-                    Err(err) => {
-                        let _ = ready.send(Err(err));
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
                         return;
                     }
                 };
+                let mut message = MSG::default();
+                unsafe {
+                    PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+                }
                 let source: IDropSource = Source {
-                    cancel: state.clone(),
+                    cancel: source_cancel.clone(),
+                    release: source_release,
+                    target: Cell::new(HWND::default()),
+                    feedback: Cell::new(None),
+                    refresh_requested: Cell::new(false),
+                    extraction: extraction.clone(),
                 }
                 .into();
-                if ready.send(Ok(unsafe { GetCurrentThreadId() })).is_err() {
+                if ready.send(Ok(thread_id)).is_err() {
                     return;
                 }
+                let mut effect = DROPEFFECT::default();
+                let result = unsafe { DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect) };
+                extraction
+                    .finish_drop(result == DRAGDROP_S_DROP && effect.contains(DROPEFFECT_COPY));
+                source_cancel.cancel();
+                eprintln!("desktop OLE drop returned {result:?}, effect {}", effect.0);
+                drop(source);
+                drop(data);
+                drop(lifetime);
+                // Cross-process COM proxies can outlive DoDragDrop. Keep
+                // dispatching until the last data object or stream releases us.
                 unsafe {
-                    let _ = windows::Win32::UI::Shell::SHDoDragDrop(
-                        None,
-                        &data,
-                        &source,
-                        DROPEFFECT_COPY,
-                    );
+                    while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                        let _ = TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
                 }
-                state.cancel();
             })
-            .map_err(|e| {
-                windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string())
-            })?;
-        let thread_id = start.recv_timeout(Duration::from_secs(4)).map_err(|_| {
-            windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)
-        })??;
+            .map_err(|error| windows::core::Error::new(E_FAIL, error.to_string()))?;
+        let thread_id = start
+            .recv_timeout(Duration::from_secs(4))
+            .map_err(|error| windows::core::Error::new(E_FAIL, error.to_string()))??;
         Ok(Self {
-            file,
             cancel,
+            release,
+            save,
+            application_file,
             thread_id,
         })
     }
 
-    pub(crate) fn release(
-        &self,
-        point: Point,
-    ) -> std::result::Result<Option<(DragFile, PathBuf)>, ClientError> {
+    pub(crate) fn release(&self, point: Point) -> std::result::Result<(), ClientError> {
         if self.cancel.is_cancelled() {
-            return Ok(None);
+            return Ok(());
         }
-        let _dpi = crate::windows_desktop_input::PhysicalPixels::enter()?;
-        let _apartment = Apartment::open()?;
-        let directory = explorer::folder_at(point)?;
-        Ok(directory.map(|path| (self.file.clone(), path)))
+        let _pixels = PhysicalPixels::enter()?;
+        let hit = hit_window(point);
+        if hit.is_invalid() {
+            self.cancel();
+        } else if explorer_window(hit) {
+            let _apartment = Apartment::open()?;
+            let directory = explorer::folder_at(point)?;
+            if !self.cancel.is_cancelled()
+                && let Some(directory) = directory
+                && let Some(save) = self.save.lock().unwrap().take()
+            {
+                // Files writes the Explorer directory directly. Cancel the
+                // Shell hover so it cannot write a second copy.
+                self.cancel();
+                save(directory)?;
+            } else {
+                self.cancel();
+            }
+        } else if self.application_file {
+            *self.release.lock().unwrap() = Some(point);
+            wake_drag(self.thread_id);
+        } else {
+            self.cancel();
+        }
+        Ok(())
+    }
+
+    fn cancel(&self) {
+        self.cancel.cancel();
+        wake_drag(self.thread_id);
     }
 }
+
 impl Drop for Incoming {
     fn drop(&mut self) {
-        self.cancel.cancel();
-        unsafe {
-            let _ = PostThreadMessageW(self.thread_id, WM_MOUSEMOVE, WPARAM(0), LPARAM(0));
+        if self.release.lock().unwrap().is_none() {
+            self.cancel();
         }
     }
 }
 
-#[implement(IDropSource)]
+fn wake_drag(thread_id: u32) {
+    unsafe {
+        let _ = PostThreadMessageW(thread_id, WM_MOUSEMOVE, WPARAM(0), LPARAM(0));
+    }
+}
+
+struct ApartmentLifetime(u32);
+
+impl Drop for ApartmentLifetime {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = PostThreadMessageW(self.0, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn hit_window(point: Point) -> HWND {
+    unsafe {
+        WindowFromPoint(POINT {
+            x: point.x,
+            y: point.y,
+        })
+    }
+}
+
+fn explorer_window(hit: HWND) -> bool {
+    let mut name = [0u16; 64];
+    let len = unsafe { GetClassNameW(GetAncestor(hit, GA_ROOT), &mut name) };
+    len > 0
+        && matches!(
+            String::from_utf16_lossy(&name[..len as usize]).as_str(),
+            "CabinetWClass" | "ExploreWClass" | "Progman" | "WorkerW"
+        )
+}
+
+fn physical_cursor() -> Option<Point> {
+    let mut point = POINT::default();
+    unsafe { GetPhysicalCursorPos(&mut point).ok()? };
+    Some(Point::new(point.x, point.y))
+}
+
+#[implement(IDropSource, IDropSourceNotify, Agile = false)]
 struct Source {
     cancel: CancellationToken,
+    release: Arc<Mutex<Option<Point>>>,
+    target: Cell<HWND>,
+    feedback: Cell<Option<(Point, DROPEFFECT)>>,
+    refresh_requested: Cell<bool>,
+    extraction: Arc<data::Extraction>,
 }
+
 impl IDropSource_Impl for Source_Impl {
     fn QueryContinueDrag(&self, escape: BOOL, _: MODIFIERKEYS_FLAGS) -> HRESULT {
         if escape.as_bool() || self.cancel.is_cancelled() {
-            DRAGDROP_S_CANCEL
-        } else {
-            S_OK
+            self.cancel.cancel();
+            return DRAGDROP_S_CANCEL;
         }
+        let Some(point) = *self.release.lock().unwrap() else {
+            return S_OK;
+        };
+        if physical_cursor() != Some(point) {
+            return DRAGDROP_S_CANCEL;
+        }
+        let hit = hit_window(point);
+        let target = self.target.get();
+        let target_owns_hit =
+            !target.is_invalid() && (target == hit || unsafe { IsChild(target, hit).as_bool() });
+        if !hit.is_invalid() && !explorer_window(hit) {
+            if target_owns_hit
+                && let Some((at, effect)) = self.feedback.get()
+                && at == point
+            {
+                if effect.contains(DROPEFFECT_COPY) {
+                    self.extraction.begin_drop();
+                    return DRAGDROP_S_DROP;
+                }
+                return DRAGDROP_S_CANCEL;
+            }
+            // The final mouse move may still be in OLE's queue. Give it one
+            // pass to update DragOver at the release point.
+            if !self.refresh_requested.replace(true) {
+                wake_drag(unsafe { GetCurrentThreadId() });
+                return S_OK;
+            }
+        }
+        DRAGDROP_S_CANCEL
     }
-    fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT {
+
+    fn GiveFeedback(&self, effect: DROPEFFECT) -> HRESULT {
+        self.feedback
+            .set(physical_cursor().map(|point| (point, effect)));
         DRAGDROP_S_USEDEFAULTCURSORS
     }
 }
 
-/// The hover data object carries only the name and size. The Files task is the
-/// single writer once the physical release selects a filesystem destination.
-fn descriptor_object(file: &DragFile) -> Result<IDataObject> {
-    let mut name = [0u16; 260];
-    for (dst, src) in name.iter_mut().zip(file.name.encode_utf16()) {
-        *dst = src
+impl IDropSourceNotify_Impl for Source_Impl {
+    fn DragEnterTarget(&self, target: HWND) -> Result<()> {
+        self.target.set(target);
+        self.feedback.set(None);
+        Ok(())
     }
-    let group = FILEGROUPDESCRIPTORW {
-        cItems: 1,
-        fgd: [FILEDESCRIPTORW {
-            dwFlags: (FD_ATTRIBUTES.0 | FD_FILESIZE.0) as u32,
-            dwFileAttributes: 0x80,
-            nFileSizeHigh: (file.size >> 32) as u32,
-            nFileSizeLow: file.size as u32,
-            cFileName: name,
-            ..Default::default()
-        }],
-    };
-    unsafe {
-        let data: IDataObject = SHCreateDataObject(None, None, None)?;
-        set_medium(&data, CFSTR_FILEDESCRIPTORW, group)?;
-        use windows::Win32::UI::Shell::{CFSTR_DROPDESCRIPTION, DROPDESCRIPTION, DROPIMAGE_COPY};
-        let mut message = [0; 260];
-        for (dst, src) in message.iter_mut().zip("复制 %1".encode_utf16()) {
-            *dst = src
-        }
-        set_medium(
-            &data,
-            CFSTR_DROPDESCRIPTION,
-            DROPDESCRIPTION {
-                r#type: DROPIMAGE_COPY,
-                szMessage: message,
-                szInsert: name,
-            },
-        )?;
-        Ok(data)
-    }
-}
 
-fn set_medium<T: Copy>(
-    data: &IDataObject,
-    format_name: windows::core::PCWSTR,
-    value: T,
-) -> Result<()> {
-    unsafe {
-        let id = RegisterClipboardFormatW(format_name);
-        if id == 0 {
-            return Err(windows::core::Error::from_thread());
-        }
-        let mem = GlobalAlloc(GMEM_MOVEABLE, size_of::<T>())?;
-        let mut medium = STGMEDIUM {
-            tymed: TYMED_HGLOBAL.0 as u32,
-            u: STGMEDIUM_0 { hGlobal: mem },
-            ..Default::default()
-        };
-        let ptr = GlobalLock(mem).cast::<T>();
-        if ptr.is_null() {
-            ReleaseStgMedium(&mut medium);
-            return Err(E_OUTOFMEMORY.into());
-        }
-        ptr.write_unaligned(value);
-        let _ = GlobalUnlock(mem);
-        let format = FORMATETC {
-            cfFormat: id as u16,
-            dwAspect: DVASPECT_CONTENT.0,
-            lindex: -1,
-            tymed: TYMED_HGLOBAL.0 as u32,
-            ..Default::default()
-        };
-        if let Err(error) = data.SetData(&format, &medium, true) {
-            ReleaseStgMedium(&mut medium);
-            return Err(error);
-        }
+    fn DragLeaveTarget(&self) -> Result<()> {
+        self.target.set(HWND::default());
+        self.feedback.set(None);
         Ok(())
     }
 }
