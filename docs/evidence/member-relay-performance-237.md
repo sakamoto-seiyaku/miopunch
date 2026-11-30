@@ -262,6 +262,9 @@ rtk proxy env MIO_PERF_DELAY_MS=50 node scripts/check_member_relay_performance.m
 `/tmp/miocube-237-browser-pkg-gate`，显式 `--out-name miopunch_browser_probe`。
 最后的高 RTT 完整批次及普通对照使用 `-path-stats` 客户端/WASM，Web 包为
 `/tmp/miocube-237-browser-pkg-path-stats`；只增加现有统计输出，没有产品参数变化。
+独立审查后的最终 Browser Ping 期限修复产物为
+`miopunch_browser_probe-ping-deadline-final.wasm`，Web 包为
+`/tmp/miocube-237-browser-pkg-ping-deadline-final`。
 测试源码为 `tests/member_relay_performance.rs` 和
 `tests/support/member_relay_rate_baseline.rs`，后者由现有 member_relay 集成测试加载。
 
@@ -333,3 +336,13 @@ CLI 二次重开失败及 Browser 宿主测试配置限制也保留。串行分�
 `/tmp/miocube-237-serial-other-failures.log`、
 `/tmp/miocube-237-serial-active-failures.log` 和
 `/tmp/miocube-237-serial-third-relay.log`。本票没有修补这些未触及实现的继承问题。
+
+独立 Spec 审查指出 Browser Ping 原五秒交换计时在开流后才开始。本票已修正为：
+成员获取仍使用原 caller budget，开流、写 service tag 和 Ping/Pong 共用单个五秒
+期限，并保留原获取错误分类、授权复核及普通服务取消语义。最终 WASM 构建为
+295 Fresh / 1 rebuilt；最小真实 1 MiB Browser→Native 文件独立读取、实际文件
+会话/身份、7 次 Ping、3 次终端回显均通过，非同网成员拒绝、当前成员成功及收到
+撤权后的拒绝全部通过，采集/交互/cleanup 错误为 0。证据为
+`/tmp/miocube-237-ping-deadline-final-regression/measurements.jsonl`，构建收据为
+`/tmp/miocube-237-wasm-ping-deadline-final-build/receipt.json`。这是功能回归，不冒充
+64 MiB 性能验收；之前完整性能样本及冻结门槛继续复用。

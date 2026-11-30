@@ -226,6 +226,41 @@ pub(super) struct ServiceDialer {
     relay: crate::shared_member_relay::MemberRelay,
 }
 impl ServiceDialer {
+    async fn acquire_member(
+        &self,
+        address: EndpointAddr,
+        alpn: &[u8],
+    ) -> Result<MemberConnection, crate::connection_coordinator::ContactDialFailure> {
+        use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
+        use futures_util::StreamExt;
+        let candidates = futures_util::stream::iter(self.relay.candidates(address.id)).flatten();
+        let member = self
+            .member
+            .connect_with_relay_candidates(address.clone(), candidates)
+            .await
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::PermissionDenied => {
+                    Failure::Terminal(ConnectError::IdentityOrAdmissionRejected)
+                }
+                io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => {
+                    Failure::Terminal(ConnectError::InvalidControl)
+                }
+                io::ErrorKind::Unsupported => {
+                    Failure::Terminal(ConnectError::ProtocolUnsupported)
+                }
+                _ => Failure::Unavailable(ConnectError::DataPathUnavailable),
+            })?;
+        let saved = self
+            .gate
+            .installed()
+            .await
+            .map_err(|_| Failure::Terminal(ConnectError::IdentityOrAdmissionRejected))?;
+        if !BrowserGate::permits(&saved, address.id, alpn) {
+            return Err(Failure::Terminal(ConnectError::IdentityOrAdmissionRejected));
+        }
+        Ok(member)
+    }
+
     pub(super) async fn connect_classified(
         &self,
         address: EndpointAddr,
@@ -256,32 +291,7 @@ impl ServiceDialer {
         let service =
             service_tag(alpn).ok_or(Failure::Terminal(ConnectError::ProtocolUnsupported))?;
         let work = async {
-            use futures_util::StreamExt;
-            let candidates = futures_util::stream::iter(self.relay.candidates(address.id)).flatten();
-            let member = self
-                .member
-                .connect_with_relay_candidates(address.clone(), candidates)
-                .await
-                .map_err(|error| match error.kind() {
-                    io::ErrorKind::PermissionDenied => {
-                        Failure::Terminal(ConnectError::IdentityOrAdmissionRejected)
-                    }
-                    io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => {
-                        Failure::Terminal(ConnectError::InvalidControl)
-                    }
-                    io::ErrorKind::Unsupported => {
-                        Failure::Terminal(ConnectError::ProtocolUnsupported)
-                    }
-                    _ => Failure::Unavailable(ConnectError::DataPathUnavailable),
-                })?;
-            let saved = self
-                .gate
-                .installed()
-                .await
-                .map_err(|_| Failure::Terminal(ConnectError::IdentityOrAdmissionRejected))?;
-            if !BrowserGate::permits(&saved, address.id, alpn) {
-                return Err(Failure::Terminal(ConnectError::IdentityOrAdmissionRejected));
-            }
+            let member = self.acquire_member(address, alpn).await?;
             let mut stream = member
                 .open_bi()
                 .await
@@ -366,15 +376,38 @@ impl BrowserNetwork {
     pub async fn ping(&self, target: String) -> Result<String, JsValue> {
         let queued = n0_future::time::Instant::now();
         let peer = target.parse().map_err(error)?;
-        let contact = self
-            .connect_service(peer, MemberService::Ping.legacy_alpn())
-            .await?;
-        let ServiceConnection::Member(flow) = &contact else {
+        self.check_store().await?;
+        let alpn = MemberService::Ping.legacy_alpn();
+        let address = self.service_target_address(peer)?;
+        let deadline = n0_future::time::Instant::now() + self.caller_budget;
+        let saved = self.gate.installed().await
+            .map_err(|_| error(crate::connection_coordinator::ConnectError::IdentityOrAdmissionRejected))?;
+        if !BrowserGate::permits(&saved, peer, alpn) {
+            return Err(error(crate::connection_coordinator::ConnectError::IdentityOrAdmissionRejected));
+        }
+        if saved.guest.is_some() || saved.guest_pair(peer, alpn) {
             return Err(error("product Ping requires the shared member session"));
-        };
-        let (mut send, mut recv) = flow.halves.lock().unwrap().take()
-            .ok_or_else(|| error("service stream already opened"))?;
-        let (sent, received) = n0_future::time::timeout(Duration::from_secs(5), async {
+        }
+        let dialer = self.service_dialer();
+        let remaining = deadline.saturating_duration_since(n0_future::time::Instant::now());
+        let member = n0_future::time::timeout(remaining, dialer.acquire_member(address, alpn))
+            .await
+            .map_err(|_| error(crate::connection_coordinator::ConnectError::DeadlineExceeded))?
+            .map_err(|failure| match failure {
+                crate::connection_coordinator::ContactDialFailure::Unavailable(cause)
+                | crate::connection_coordinator::ContactDialFailure::Terminal(cause) => error(cause),
+            })?;
+        let (contact, sent, received) = n0_future::time::timeout(Duration::from_secs(5), async {
+            let mut stream = member.open_bi().await.map_err(error)?;
+            stream.streams().0.write_all(&[MemberService::Ping as u8])
+                .await.map_err(error)?;
+            let contact = ServiceConnection::member(member, stream);
+            contact.track(&self.gate, alpn)?;
+            let ServiceConnection::Member(flow) = &contact else {
+                unreachable!("constructed member service contact");
+            };
+            let (mut send, mut recv) = flow.halves.lock().unwrap().take()
+                .ok_or_else(|| error("service stream already opened"))?;
             send.write_all(b"PING").await.map_err(error)?;
             send.finish().map_err(error)?;
             let sent = n0_future::time::Instant::now();
@@ -382,7 +415,7 @@ impl BrowserNetwork {
             if reply != b"PONG" {
                 return Err(error("invalid product Ping reply"));
             }
-            Ok::<_, JsValue>((sent, n0_future::time::Instant::now()))
+            Ok::<_, JsValue>((contact, sent, n0_future::time::Instant::now()))
         }).await.map_err(error)??;
         serde_json::to_string(&serde_json::json!({"reply":"PONG", "transport":contact.status(),
             "timing":{"queue_ms":(sent-queued).as_secs_f64()*1000.0,
