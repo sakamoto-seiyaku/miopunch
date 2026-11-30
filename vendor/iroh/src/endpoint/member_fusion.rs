@@ -41,6 +41,23 @@ mod dial;
 mod direct;
 pub(super) mod udp;
 pub use dial::{MemberDialOptions, MemberDialSource};
+
+/// How this caller obtained or started waiting for a shared member connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemberAcquisition {
+    /// The owner already had a live, selected connection.
+    Reused,
+    /// The owner was already setting up a connection for this member.
+    Joined {
+        /// Application diagnostic ID of the outbound dial, when one exists.
+        local_attempt_id: Option<usize>,
+    },
+    /// The caller started a shared outbound dial.
+    Started {
+        /// Application diagnostic ID of this dial, when supplied.
+        local_attempt_id: Option<usize>,
+    },
+}
 use direct::{PathCandidates, watch_path_candidates};
 pub use udp::{MemberUdpConfig, MemberUdpPlan, MemberUdpTraversalReport};
 
@@ -184,6 +201,15 @@ pub trait MemberFusionAdmission: std::fmt::Debug + Send + Sync {
         &'a self,
         connection: &'a ControlConnection,
     ) -> impl Future<Output = io::Result<ControlConfirmation>> + Send + 'a;
+
+    /// Observe the actual member data-path qualification following authorization.
+    /// The returned callback is dropped if qualification is cancelled.
+    fn observe_path_validation(
+        &self,
+        _connection: &ControlConnection,
+    ) -> impl FnOnce(Result<Option<PathId>, &io::Error>) + Send + 'static {
+        |_| {}
+    }
 
     /// Optionally prepare an application-owned custom data path during restricted
     /// bootstrap. The default keeps the endpoint's original native behavior.
@@ -336,51 +362,14 @@ impl<A: MemberFusionAdmission> DynEndpointAdmission for Admission<A> {
     ) -> BoxFuture<'a, io::Result<AdmissionOutcome>> {
         Box::pin(async move {
             let confirmation = self.inner.authorize(connection).await?;
-            let mut custom = self.inner.custom_data_transports();
-            if let Some(allowed) = &self.custom_data_limit {
-                custom.retain(|id| allowed.contains(id));
-            }
-            if connection.paths().iter().any(|path| {
-                path.id() == PathId::ZERO
-                    && matches!(path.remote_addr(), TransportAddr::Custom(address)
-                        if self.inner.permits_restricted_contact(address))
-            }) {
-                if let Some(outcome) = self.inner.prepare_member_data(connection, &custom).await? {
-                    return Ok(outcome);
-                }
-                let permit = bootstrap::qualify(connection, custom, self.inner.ip_data_enabled()).await?;
-                return Ok(AdmissionOutcome::AcceptWithConfirmation {
-                    permit,
-                    confirmation,
-                });
-            }
-            let path = connection
-                .paths()
-                .iter()
-                .filter(|path| {
-                    self.inner.permits_data_path(path.remote_addr())
-                        && match path.remote_addr() {
-                            TransportAddr::Relay(url) => connection
-                                .endpoint
-                                .inner
-                                .static_config
-                                .relay_resource_policy
-                                .allows(url, RelayResourceUse::DataRelay),
-                            TransportAddr::Ip(_) => true,
-                            TransportAddr::Custom(addr) => custom.contains(&addr.id()),
-                            _ => false,
-                        }
-                })
-                .max_by_key(|path| path.is_selected())
-                .map(|path| path.id())
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotConnected, "no permitted member data path")
-                })?;
-            let permit = connection.qualify_data_path(path, custom).await?;
-            Ok(AdmissionOutcome::AcceptWithConfirmation {
-                permit,
-                confirmation,
-            })
+            let finish = self.inner.observe_path_validation(connection);
+            let result = self.qualify_data_path(connection, confirmation).await;
+            finish(result.as_ref().map(|outcome| match outcome {
+                AdmissionOutcome::Accept(permit)
+                | AdmissionOutcome::AcceptWithConfirmation { permit, .. } => Some(permit.path_id()),
+                _ => None,
+            }));
+            result
         })
     }
 
@@ -441,6 +430,57 @@ impl<A: MemberFusionAdmission> DynEndpointAdmission for Admission<A> {
 
     fn fusion_event(&self, connection: &ControlConnection, event: MemberFusionEvent) {
         self.inner.selection_event(connection, event);
+    }
+}
+
+impl<A: MemberFusionAdmission> Admission<A> {
+    async fn qualify_data_path(
+        &self,
+        connection: &ControlConnection,
+        confirmation: ControlConfirmation,
+    ) -> io::Result<AdmissionOutcome> {
+        let mut custom = self.inner.custom_data_transports();
+        if let Some(allowed) = &self.custom_data_limit {
+            custom.retain(|id| allowed.contains(id));
+        }
+        let permit = if connection.paths().iter().any(|path| {
+            path.id() == PathId::ZERO
+                && matches!(path.remote_addr(), TransportAddr::Custom(address)
+                    if self.inner.permits_restricted_contact(address))
+        }) {
+            if let Some(outcome) = self.inner.prepare_member_data(connection, &custom).await? {
+                return Ok(outcome);
+            }
+            bootstrap::qualify(connection, custom, self.inner.ip_data_enabled()).await?
+        } else {
+            let path = connection
+                .paths()
+                .iter()
+                .filter(|path| {
+                    self.inner.permits_data_path(path.remote_addr())
+                        && match path.remote_addr() {
+                            TransportAddr::Relay(url) => connection
+                                .endpoint
+                                .inner
+                                .static_config
+                                .relay_resource_policy
+                                .allows(url, RelayResourceUse::DataRelay),
+                            TransportAddr::Ip(_) => true,
+                            TransportAddr::Custom(addr) => custom.contains(&addr.id()),
+                            _ => false,
+                        }
+                })
+                .max_by_key(|path| path.is_selected())
+                .map(|path| path.id())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotConnected, "no permitted member data path")
+                })?;
+            connection.qualify_data_path(path, custom).await?
+        };
+        Ok(AdmissionOutcome::AcceptWithConfirmation {
+            permit,
+            confirmation,
+        })
     }
 }
 
@@ -842,7 +882,7 @@ impl MemberFusionEndpoint {
         deadline: Instant,
         cancellation: &CancellationToken,
     ) -> io::Result<MemberConnection> {
-        self.connect_inner(target, None, deadline, cancellation)
+        self.connect_inner(target, None, deadline, cancellation, None)
             .await
     }
 
@@ -856,7 +896,20 @@ impl MemberFusionEndpoint {
         deadline: Instant,
         cancellation: &CancellationToken,
     ) -> io::Result<MemberConnection> {
-        self.connect_inner(target, Some(routes), deadline, cancellation)
+        self.connect_inner(target, Some(routes), deadline, cancellation, None)
+            .await
+    }
+
+    /// Establish or obtain the shared connection, reporting the owner's decision.
+    pub async fn connect_with_routes_observed_until(
+        &self,
+        target: EndpointAddr,
+        routes: MemberDialOptions,
+        deadline: Instant,
+        cancellation: &CancellationToken,
+        observe: &mut (dyn FnMut(MemberAcquisition) + Send),
+    ) -> io::Result<MemberConnection> {
+        self.connect_inner(target, Some(routes), deadline, cancellation, Some(observe))
             .await
     }
 
@@ -866,6 +919,7 @@ impl MemberFusionEndpoint {
         routes: Option<MemberDialOptions>,
         deadline: Instant,
         cancellation: &CancellationToken,
+        observe: Option<&mut (dyn FnMut(MemberAcquisition) + Send)>,
     ) -> io::Result<MemberConnection> {
         let shared_deadline = if routes.is_some() {
             deadline.min(Instant::now() + self.inner.setup)
@@ -880,7 +934,7 @@ impl MemberFusionEndpoint {
                 // Configured rendezvous relays are also hints for the original
                 // if a member relay wins the first qualified dial.
                 let relays = routes.as_ref().map(|routes| routes.relay_fallbacks().to_vec());
-                let connection = self.shared_connect(target.clone(), routes, shared_deadline).await?;
+                let connection = self.shared_connect(target.clone(), routes, shared_deadline, observe).await?;
                 if let Some(relays) = relays {
                     target.addrs.extend(relays.into_iter().map(TransportAddr::Relay));
                 }
@@ -918,6 +972,30 @@ impl MemberFusionEndpoint {
         id: EndpointId,
         deadline: Instant,
     ) -> io::Result<Option<MemberConnection>> {
+        self.reuse_inner(id, deadline, None).await
+    }
+
+    /// Reuse or wait for the owner's connection, reporting which case applied.
+    pub async fn reuse_observed_until(
+        &self,
+        id: EndpointId,
+        deadline: Instant,
+        observe: &mut (dyn FnMut(MemberAcquisition) + Send),
+    ) -> io::Result<Option<MemberConnection>> {
+        self.reuse_inner(id, deadline, Some(observe)).await
+    }
+
+    /// Read the current selection without starting or joining a dial.
+    pub fn selected_connection(&self, id: EndpointId) -> Option<MemberConnection> {
+        self.inner.fusion.selected(id)
+    }
+
+    async fn reuse_inner(
+        &self,
+        id: EndpointId,
+        deadline: Instant,
+        observe: Option<&mut (dyn FnMut(MemberAcquisition) + Send)>,
+    ) -> io::Result<Option<MemberConnection>> {
         let peer = self
             .inner
             .fusion
@@ -937,7 +1015,7 @@ impl MemberFusionEndpoint {
         tokio::select! { biased;
             _ = self.inner.fusion.shutdown.cancelled() => Err(io::ErrorKind::NotConnected.into()),
             _ = time::sleep_until(deadline) => Err(io::ErrorKind::TimedOut.into()),
-            result = await_selected(peer, waiter) => result,
+            result = await_selected(peer, waiter, observe) => result,
         }
     }
 
@@ -946,21 +1024,34 @@ impl MemberFusionEndpoint {
         target: EndpointAddr,
         routes: Option<MemberDialOptions>,
         deadline: Instant,
+        observe: Option<&mut (dyn FnMut(MemberAcquisition) + Send)>,
     ) -> io::Result<MemberConnection> {
         let owner = &self.inner;
         let peer = owner.fusion.peer(target.id);
-        let waiter = {
+        let (waiter, acquisition) = {
             let mut state = peer.state.lock().expect("member peer lock");
             if let Some(connection) = state.connection() {
+                drop(state);
+                if let Some(observe) = observe {
+                    observe(MemberAcquisition::Reused);
+                }
                 return Ok(connection);
             }
             if let Some(waiter) = state.dial.as_ref().and_then(Dial::join) {
-                waiter
+                let acquisition = MemberAcquisition::Joined {
+                    local_attempt_id: waiter.0.local_attempt_id,
+                };
+                (waiter, acquisition)
             } else {
-                let dial = Arc::new(Dial::new(
+                let mut dial = Dial::new(
                     owner.fusion.shutdown.child_token(),
                     routes.is_some(),
-                ));
+                );
+                dial.local_attempt_id = routes.as_ref().and_then(|routes| routes.local_attempt_id);
+                let acquisition = MemberAcquisition::Started {
+                    local_attempt_id: dial.local_attempt_id,
+                };
+                let dial = Arc::new(dial);
                 let waiter = dial.join().expect("new member dial");
                 state.dial = Some(dial.clone());
                 let endpoint = owner.endpoint.clone();
@@ -994,10 +1085,13 @@ impl MemberFusionEndpoint {
                     }
                     peer.changed.send_modify(|_| {});
                 });
-                waiter
+                (waiter, acquisition)
             }
         };
-        await_selected(peer, Some(waiter))
+        if let Some(observe) = observe {
+            observe(acquisition);
+        }
+        await_selected(peer, Some(waiter), None)
             .await?
             .ok_or_else(|| io::ErrorKind::NotConnected.into())
     }
@@ -1034,32 +1128,48 @@ impl MemberFusionEndpoint {
 async fn await_selected(
     peer: Arc<Peer>,
     waiter: Option<Waiter>,
+    mut observe: Option<&mut (dyn FnMut(MemberAcquisition) + Send)>,
 ) -> io::Result<Option<MemberConnection>> {
     let mut changed = peer.changed.subscribe();
     loop {
-        {
+        let (result, acquisition) = {
             let state = peer.state.lock().expect("member peer lock");
             if let Some(connection) = state.connection() {
                 if let Some(waiter) = &waiter {
                     waiter.0.satisfy();
                 }
-                return Ok(Some(connection));
+                (Some(Ok(Some(connection))), Some(MemberAcquisition::Reused))
+            } else {
+                let dial = waiter
+                    .as_ref()
+                    .map(|waiter| waiter.0.state.lock().expect("member dial lock"));
+                let result = match dial.as_ref().and_then(|dial| dial.result.as_ref()) {
+                    Some(Err(error))
+                        if state.incoming == 0 || error.kind() == io::ErrorKind::PermissionDenied =>
+                    {
+                        Some(Err(io::Error::new(error.kind(), error.clone())))
+                    }
+                    Some(Ok(())) if state.incoming == 0 => {
+                        Some(Err(io::ErrorKind::NotConnected.into()))
+                    }
+                    None if state.incoming == 0 && waiter.is_none() => Some(Ok(None)),
+                    _ => None,
+                };
+                let acquisition = (state.incoming != 0 || waiter.is_some()).then(|| {
+                    MemberAcquisition::Joined {
+                        local_attempt_id: waiter.as_ref().and_then(|waiter| waiter.0.local_attempt_id),
+                    }
+                });
+                (result, acquisition)
             }
-            let dial = waiter
-                .as_ref()
-                .map(|waiter| waiter.0.state.lock().expect("member dial lock"));
-            match dial.as_ref().and_then(|dial| dial.result.as_ref()) {
-                Some(Err(error))
-                    if state.incoming == 0 || error.kind() == io::ErrorKind::PermissionDenied =>
-                {
-                    return Err(io::Error::new(error.kind(), error.clone()));
-                }
-                Some(Ok(())) if state.incoming == 0 => {
-                    return Err(io::ErrorKind::NotConnected.into());
-                }
-                None if state.incoming == 0 && waiter.is_none() => return Ok(None),
-                _ => {}
-            }
+        };
+        if let Some(observe) = observe.take()
+            && let Some(acquisition) = acquisition
+        {
+            observe(acquisition);
+        }
+        if let Some(result) = result {
+            return result;
         }
         let _ = changed.changed().await;
     }

@@ -1,7 +1,4 @@
-use std::{
-    ffi::OsString,
-    path::{Component, Path, PathBuf, Prefix},
-};
+use std::path::PathBuf;
 
 use miopunch_native_probe::{
     file_transfer::{FileState, FileTaskStatus},
@@ -13,7 +10,7 @@ use miopunch_native_probe::{
 use nsh_core::{element, file_dialog::OpenDialog, prelude::*};
 use tokio::sync::oneshot;
 
-use crate::{Ui, control, file_picker, short_id, windows_share::IncomingSelection};
+use crate::{Ui, control, file_picker, shell_path, short_id, windows_share::IncomingSelection};
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct SelectionRef {
@@ -475,26 +472,4 @@ fn open_saved_file(ui: Ui, task: String) {
             }
         });
     });
-}
-
-fn shell_path(path: &Path) -> PathBuf {
-    let mut parts = path.components();
-    let Some(Component::Prefix(prefix)) = parts.next() else {
-        return path.to_owned();
-    };
-    // Windows canonicalization returns extended-length filesystem paths.
-    // The shell's document opener expects the corresponding DOS or UNC path.
-    let mut spelling = match prefix.kind() {
-        Prefix::VerbatimDisk(drive) => OsString::from(format!("{}:", char::from(drive))),
-        Prefix::VerbatimUNC(server, share) => {
-            let mut spelling = OsString::from(r"\\");
-            spelling.push(server);
-            spelling.push(r"\");
-            spelling.push(share);
-            spelling
-        }
-        _ => return path.to_owned(),
-    };
-    spelling.push(parts.as_path());
-    spelling.into()
 }

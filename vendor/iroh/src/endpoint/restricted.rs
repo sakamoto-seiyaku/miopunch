@@ -1787,6 +1787,10 @@ pub struct DataPathPermit {
 }
 
 impl DataPathPermit {
+    pub(super) fn path_id(&self) -> PathId {
+        self.path_id
+    }
+
     pub(super) async fn check(&self, control: &ControlHandle) -> io::Result<()> {
         if self.connection_id != control.stable_id()
             || control.connection.close_reason().is_some()

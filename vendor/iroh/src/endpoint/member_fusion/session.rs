@@ -64,6 +64,8 @@ pub(super) struct Dial {
     pub(super) state: Mutex<DialState>,
     pub(super) cancel: CancellationToken,
     pub(super) race_routes: bool,
+    #[cfg(not(wasm_browser))]
+    pub(super) local_attempt_id: Option<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -79,6 +81,8 @@ impl Dial {
             state: Mutex::default(),
             cancel,
             race_routes,
+            #[cfg(not(wasm_browser))]
+            local_attempt_id: None,
         }
     }
 

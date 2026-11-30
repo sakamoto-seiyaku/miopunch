@@ -33,6 +33,7 @@ use crate::{
     file_transfer::{FileSource, FileTaskStatus},
     manual_admission::{AdmissionRequest, AdmissionStage, ManualExchange, ManualInvitation},
     native_admission_rotation::{self, RotationConfirmation},
+    native_member_links,
     native_member_services::{self, MemberService},
     native_migration::MigrationDriver,
     native_network::{NativeNetwork, NodeStatus},
@@ -45,6 +46,15 @@ pub use crate::native_file_transfer::{
 };
 pub use crate::native_files::FileReceiveFolder;
 pub use crate::device_name::DeviceAlias;
+pub use crate::{
+    connection_coordinator::connection_diagnostic::LinkLog,
+    native_member_links::{
+        MemberLink, MemberLinkPath, MemberLinkSession, MemberLinks, MemberPathQuality, MemberPing,
+        MemberPingFailure, MemberPingStage,
+    },
+    path_selection::MemberPathKind,
+};
+pub use iroh::{EndpointId, endpoint::MemberAcquisition};
 
 pub type ClientError = Box<dyn Error + Send + Sync>;
 pub(crate) use crate::member_service::MEMBER_MESSAGE;
@@ -524,16 +534,21 @@ impl NativeClientRuntime {
                         _ = standby.completed(), if standby.len() > 0 => {},
                         Some(Ok(connection)) = fusion.accept() => {
                             let path_events = connection.path_events();
+                            let link_events = native_member_links::session_events(&connection);
                             let members = members.clone();
                             let member_contacts = member_contacts.clone();
+                            let resources = resources.clone();
                             member_handlers.spawn(async move {
-                                if connection.side().is_server()
-                                    && let Some(contacts) = member_contacts
-                                    && let Err(error) = contacts.observe_member(&connection).await
-                                {
-                                    eprintln!("could not save inbound member data path: {error}");
-                                }
-                                native_member_services::receive(connection, members, path_events).await;
+                                let serving = async {
+                                    if connection.side().is_server()
+                                        && let Some(contacts) = member_contacts
+                                        && let Err(error) = contacts.observe_member(&connection).await
+                                    {
+                                        eprintln!("could not save inbound member data path: {error}");
+                                    }
+                                    native_member_services::receive(connection.clone(), members, path_events).await;
+                                };
+                                tokio::join!(native_member_links::observe_session(&connection, &resources, link_events), serving);
                             });
                         }
                         _ = member_handlers.join_next(), if !member_handlers.is_empty() => {},
@@ -1506,22 +1521,14 @@ impl NativeClient {
         client_runtime.require_ready()?;
         let queued = tokio::time::Instant::now();
         let contact = client_runtime.resources.dial_service(address, MemberService::Ping).await?;
-        let result = tokio::time::timeout(Duration::from_secs(5), async {
-            let transport = contact.open(MemberService::Ping).await?;
-            let (mut send, mut recv) = transport.stream_halves(true).await?;
-            send.write_all(b"PING").await?;
-            send.finish()?;
-            let sent = tokio::time::Instant::now();
-            if recv.read_to_end(64).await? != b"PONG" {
-                return Err("unexpected member response".into());
-            }
+        let result = async {
+            let (sent, received) = native_member_links::exchange_ping(&contact, |_| {}).await?;
             Ok::<_, ClientError>(json!({"reply": "PONG", "transport": contact.status(),
                 "timing": {"queue_ms": (sent - queued).as_secs_f64() * 1000.0,
-                    "response_ms": sent.elapsed().as_secs_f64() * 1000.0}}))
-        })
-        .await;
+                    "response_ms": (received - sent).as_secs_f64() * 1000.0}}))
+        }.await;
         contact.end_legacy(b"client ping ended");
-        result?
+        result
     }
     /// Inspect the real selected connection in an owned transport fixture.
     #[cfg(feature = "nat-lab-test-hooks")]

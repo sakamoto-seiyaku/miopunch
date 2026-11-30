@@ -8,6 +8,8 @@ use miopunch_native_probe::{
     native_pairing::NativePairing,
 };
 use p2panda_auth::Access;
+#[cfg(windows)]
+use miopunch_native_probe::{management_auth::NetworkAnchor, native_client::EndpointId};
 use std::{
     net::Ipv4Addr,
     path::PathBuf,
@@ -51,6 +53,8 @@ pub struct Snapshot {
     pub external_share: u64,
     #[cfg(windows)]
     pub desktop_input: crate::desktop_input::ViewState,
+    #[cfg(windows)]
+    pub links: crate::links::Snapshot,
     pub clipboard: Option<crate::clipboard::Panel>,
 }
 
@@ -94,6 +98,8 @@ pub enum Action {
     ),
     #[cfg(windows)]
     DesktopInput(crate::desktop_input::Action),
+    #[cfg(windows)]
+    PingMember(NetworkAnchor, EndpointId),
     #[cfg(windows)]
     Quit(oneshot::Sender<Result<(), String>>),
 }
@@ -162,12 +168,16 @@ struct Controller {
     shares: crate::shares::Controller,
     #[cfg(windows)]
     desktop_input_error: Option<String>,
+    #[cfg(windows)]
+    links: crate::links::Controller,
     // Keep ownership while the worker lives, including when its window is hidden.
     lease: Option<HostLease>,
 }
 
 impl Controller {
     fn new(base: PathBuf, state: Arc<Mutex<Snapshot>>) -> Self {
+        #[cfg(windows)]
+        let links = crate::links::Controller::start(&base, &state);
         Self {
             path: base.join("node"),
             state,
@@ -179,6 +189,8 @@ impl Controller {
             shares: Default::default(),
             #[cfg(windows)]
             desktop_input_error: None,
+            #[cfg(windows)]
+            links,
             lease: None,
         }
     }
@@ -241,6 +253,11 @@ impl Controller {
             }
             #[cfg(windows)]
             Action::DesktopInput(action) => action.run(self.client()?).await?,
+            #[cfg(windows)]
+            Action::PingMember(network, peer) => {
+                let client = self.client.clone().ok_or("节点尚未打开")?;
+                self.links.ping(client, self.state.clone(), network, peer);
+            }
             Action::Create(name) => {
                 let alias = optional_alias(&name)?;
                 self.require_new()?;
@@ -388,6 +405,7 @@ impl Controller {
 
     #[cfg(windows)]
     async fn close(&mut self) -> Result<(), ClientError> {
+        self.links.stop_pings().await;
         if let Some(sync) = self.sync_job.take() {
             sync.abort();
             let _ = sync.await;
@@ -402,6 +420,7 @@ impl Controller {
                 .await?;
         }
         self.shares.clear_selection();
+        self.links.finish_log();
         Ok(())
     }
 
@@ -567,6 +586,12 @@ impl Controller {
         } else {
             Default::default()
         };
+        #[cfg(windows)]
+        let links = if stage == Stage::Ready {
+            Some(client.member_links().await)
+        } else {
+            None
+        };
         self.change(|state| {
             state.administrator = administrator;
             state.holds_genesis = holds_genesis;
@@ -580,6 +605,7 @@ impl Controller {
             {
                 state.files = files;
                 state.desktop_input = desktop_input;
+                state.links.refresh(links, self.links.log_error());
             }
         });
     }

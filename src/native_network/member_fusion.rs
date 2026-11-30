@@ -12,7 +12,7 @@ use iroh::{
     endpoint::{
         Builder, Connection, ControlConfirmation, ControlConnection, ControlExchange,
         ControlHandle, ExportKeyingMaterialError, MemberConnection, MemberDirectCandidate,
-        MemberDirectPaths, MemberFusionAdmission, MemberFusionEndpoint, MemberFusionEvent, MemberUdpConfig,
+        MemberDirectPaths, MemberFusionAdmission, MemberFusionEndpoint, MemberFusionEvent, MemberUdpConfig, PathId,
         PortmapperConfig, RelayResourcePolicy, RelayResourceUse, RestrictedBuilder,
         RestrictedEndpoint, presets,
     },
@@ -170,7 +170,8 @@ impl crate::resources::ResourceEndpoint {
                     use crate::connection_coordinator::{
                         AttemptRole, connection_diagnostic::AttemptLog,
                     };
-                    let mut log = AttemptLog::new(AttemptRole::Initiator, "member_fusion_repair");
+                    let mut log = AttemptLog::new(AttemptRole::Initiator, "member_fusion_repair")
+                        .with_peer(original.remote_id());
                     log.original = Some(original.stable_id());
                     let phase = log.phase("repair", json!({"originalSide":format!("{:?}", original.side()),
                         "budgetMs":deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis()}));
@@ -211,7 +212,9 @@ pub fn member_fusion_attempt_id(
 const ATTEMPT_EXPORTER_LABEL: &[u8] = b"EXPORTER-miopunch-member-fusion-attempt-1";
 
 fn attempt_log(connection: &ControlConnection) -> AttemptLog {
-    let mut log = AttemptLog::new(AttemptRole::initial(connection), "member_fusion").with_round(1);
+    let mut log = AttemptLog::new(AttemptRole::initial(connection), "member_fusion")
+        .with_round(1)
+        .with_peer(connection.remote_id());
     if let Some((attempt, route)) = connection.diagnostic_dial() {
         log.local_id = attempt;
         log.route_phase_id = Some(route);
@@ -247,7 +250,8 @@ impl Authorization {
         physical: iroh::endpoint::MemberPunching,
     ) -> io::Result<MemberDirectCandidate> {
         let tcp = self.tcp.as_ref().ok_or(io::ErrorKind::Unsupported)?;
-        let mut log = AttemptLog::new(AttemptRole::initial(original), "member_fusion_tcp");
+        let mut log = AttemptLog::new(AttemptRole::initial(original), "member_fusion_tcp")
+            .with_peer(original.remote_id());
         log.original = Some(original.stable_id());
         let mut candidate = tcp
             .prepare_fused(original, exchange, &self.gate, log, bootstrap, physical)
@@ -312,6 +316,22 @@ impl MemberFusionAdmission for Authorization {
                 Ok(())
             })
         }))
+    }
+
+    fn observe_path_validation(
+        &self,
+        connection: &ControlConnection,
+    ) -> impl FnOnce(Result<Option<PathId>, &io::Error>) + Send + 'static {
+        let phase = crate::connection_coordinator::connection_diagnostic::link_log_enabled()
+            .then(|| attempt_log(connection).phase("member-path-validation", serde_json::Value::Null));
+        move |result| {
+            let Some(phase) = phase else { return };
+            match result {
+                Ok(Some(path)) => phase.finish_with("succeeded", json!({"pathId": path.to_string()})),
+                Ok(None) => phase.finish("rejected"),
+                Err(error) => phase.finish_with("failed", json!({"reason": error.to_string()})),
+            }
+        }
     }
 
     async fn prepare_member_data(

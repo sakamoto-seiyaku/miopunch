@@ -52,6 +52,7 @@ pub struct MemberDialOptions {
     identity_confirmed: Option<Box<IdentityConfirmed>>,
     restricted: Vec<iroh_base::CustomAddr>,
     contact_budget: Option<Box<ContactBudget>>,
+    pub(super) local_attempt_id: Option<usize>,
 }
 
 impl MemberDialOptions {
@@ -150,6 +151,12 @@ impl MemberDialOptions {
             let (ids, finished) = started(route, deadline);
             (ids, Box::new(finished))
         }));
+        self
+    }
+
+    /// Attach the application's diagnostic attempt ID to this shared dial.
+    pub fn with_diagnostic_attempt(mut self, id: usize) -> Self {
+        self.local_attempt_id = Some(id);
         self
     }
 
@@ -648,10 +655,7 @@ impl Dial<'_> {
             std::future::pending().await
         };
         let result = tokio::select! { biased;
-            _ = time::sleep_until(end) => {
-                // Dropping the observer marks the still-pending route cancelled.
-                return Err(io::ErrorKind::TimedOut.into());
-            }
+            _ = time::sleep_until(end) => Err(io::ErrorKind::TimedOut.into()),
             result = work => result,
             result = failed_relay => result,
             result = unavailable_contact => result,

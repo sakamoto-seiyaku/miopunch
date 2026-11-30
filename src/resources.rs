@@ -1287,6 +1287,23 @@ impl ResourceEndpoint {
         }
     }
 
+    pub(crate) fn member_path_classifier(
+        &self,
+    ) -> impl Fn(&iroh::TransportAddr) -> Option<crate::path_selection::MemberPathKind> + '_ {
+        #[cfg(feature = "rtc-probe")]
+        let rtc = self.rtc.is_some();
+        #[cfg(not(feature = "rtc-probe"))]
+        let rtc = false;
+        let carriers = crate::path_selection::CarrierClasses::native(rtc);
+        move |path| {
+            let allowed = match path {
+                iroh::TransportAddr::Custom(address) => self.config.allows_custom(address),
+                _ => self.allows_data_path(path),
+            };
+            allowed.then(|| carriers.classify(path)).flatten()
+        }
+    }
+
     pub(crate) fn allows_restricted_contact(&self, address: &iroh_base::CustomAddr) -> bool {
         self.config.allows_member_contact_carrier(address)
     }
@@ -1347,7 +1364,17 @@ impl ResourceEndpoint {
         target: iroh::EndpointAddr,
         deadline: tokio::time::Instant,
     ) -> impl std::future::Future<Output = std::io::Result<iroh::endpoint::MemberConnection>> + Send + '_ {
-        self.connect_member_with_class(target, deadline, ContactClass::Foreground)
+        self.connect_member_with_class(target, deadline, ContactClass::Foreground, None)
+    }
+
+    pub(crate) async fn connect_member_observed(
+        &self,
+        target: iroh::EndpointAddr,
+        deadline: tokio::time::Instant,
+        observe: &mut (dyn FnMut(iroh::endpoint::MemberAcquisition) + Send),
+    ) -> std::io::Result<iroh::endpoint::MemberConnection> {
+        self.connect_member_with_class(target, deadline, ContactClass::Foreground, Some(observe))
+            .await
     }
 
     pub(crate) async fn connect_member_background(
@@ -1362,7 +1389,7 @@ impl ResourceEndpoint {
         let attempt = self.begin_contact_attempt_until(target.id, ContactClass::Standby, deadline.into())
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::WouldBlock, error))?;
         let result = self
-            .connect_member_with_class(target, deadline, ContactClass::Standby)
+            .connect_member_with_class(target, deadline, ContactClass::Standby, None)
             .await;
         match &result {
             Ok(_) => attempt.succeeded(),
@@ -1380,6 +1407,7 @@ impl ResourceEndpoint {
         target: iroh::EndpointAddr,
         deadline: tokio::time::Instant,
         class: ContactClass,
+        observe: Option<&mut (dyn FnMut(iroh::endpoint::MemberAcquisition) + Send)>,
     ) -> std::io::Result<iroh::endpoint::MemberConnection> {
         let deadline = deadline.min(tokio::time::Instant::now() + self.timeout);
         let (owner, gate) = self
@@ -1393,7 +1421,7 @@ impl ResourceEndpoint {
             biased;
             _ = gate.member_contact_ended(target.id) => Err(std::io::ErrorKind::PermissionDenied.into()),
             _ = tokio::time::sleep_until(deadline) => Err(std::io::ErrorKind::TimedOut.into()),
-            result = self.connect_member_routes_until(owner, target, deadline, class) => result,
+            result = self.connect_member_routes_until(owner, target, deadline, class, observe) => result,
         }
     }
 
@@ -1403,8 +1431,13 @@ impl ResourceEndpoint {
         target: iroh::EndpointAddr,
         deadline: tokio::time::Instant,
         class: ContactClass,
+        mut observe: Option<&mut (dyn FnMut(iroh::endpoint::MemberAcquisition) + Send)>,
     ) -> std::io::Result<iroh::endpoint::MemberConnection> {
-        if let Some(connection) = owner.reuse_until(target.id, deadline).await? {
+        let reused = match &mut observe {
+            Some(observe) => owner.reuse_observed_until(target.id, deadline, *observe).await?,
+            None => owner.reuse_until(target.id, deadline).await?,
+        };
+        if let Some(connection) = reused {
             let restricted = self.restricted_member_contacts(&target.addrs);
             if !restricted.is_empty() {
                 connection.learn_repair_contacts(restricted);
@@ -1439,12 +1472,15 @@ impl ResourceEndpoint {
                 .any(|status| status.is_connected() && status.url() == url)
         });
         use crate::connection_coordinator::{AttemptRole, connection_diagnostic::AttemptLog};
-        let log = AttemptLog::new(AttemptRole::Initiator, "member_fusion").with_round(1);
+        let log = AttemptLog::new(AttemptRole::Initiator, "member_fusion")
+            .with_round(1)
+            .with_peer(peer);
         let backoff = self.backoff.clone();
         let (target, routes) =
             iroh::endpoint::MemberDialOptions::from_candidates(peer, candidates, fallbacks);
         let routes = routes
             .with_restricted_contacts(restricted.clone())
+            .with_diagnostic_attempt(log.local_id)
             .with_identity_diagnostics(move |(_, route), peer, stable_id| {
                 let mut route_log = log;
                 route_log.route_phase_id = Some(route);
@@ -1508,14 +1544,13 @@ impl ResourceEndpoint {
         } else {
             routes.with_ip_discovery()
         };
-        let connection = owner
-            .connect_with_routes_until(
-                target,
-                routes,
-                deadline,
-                &tokio_util::sync::CancellationToken::new(),
-            )
-            .await?;
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let connection = match observe {
+            Some(observe) => owner.connect_with_routes_observed_until(
+                target, routes, deadline, &cancellation, observe,
+            ).await?,
+            None => owner.connect_with_routes_until(target, routes, deadline, &cancellation).await?,
+        };
         if !restricted.is_empty() {
             connection.learn_repair_contacts(restricted);
         }

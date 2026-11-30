@@ -68,6 +68,7 @@ mod windows_desktop_input;
 #[cfg(windows)]
 mod windows_file_drag;
 mod native_admission_rotation;
+mod native_member_links;
 mod native_member_services;
 pub mod client_commands;
 pub mod client_host;

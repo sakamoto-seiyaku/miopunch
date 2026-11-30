@@ -13,6 +13,130 @@ use serde_json::{Value, json};
 
 use super::AttemptRole;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod link_log {
+    use std::{
+        fs::{File, OpenOptions},
+        io::{self, Write},
+        path::Path,
+        sync::{Arc, Mutex, mpsc},
+        thread::{self, JoinHandle},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use serde_json::{Value, json};
+
+    static SENDER: Mutex<Option<mpsc::Sender<Value>>> = Mutex::new(None);
+
+    /// Receives this process's member diagnostics for the lifetime of the host.
+    pub struct LinkLog {
+        worker: Option<JoinHandle<io::Result<()>>>,
+        error: Arc<Mutex<Option<String>>>,
+    }
+
+    impl LinkLog {
+        /// Open a new file and enable logging before starting the node.
+        pub fn start(path: impl AsRef<Path>) -> io::Result<Self> {
+            let mut active = SENDER.lock().expect("link log sender");
+            if active.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "link logging is active",
+                ));
+            }
+            let mut file = OpenOptions::new().create_new(true).write(true).open(path)?;
+            write_record(&mut file, timestamp(json!({"event": "link-log-started"})))?;
+            let (sender, receiver) = mpsc::channel();
+            let error = Arc::new(Mutex::new(None));
+            let status = error.clone();
+            let worker = thread::Builder::new()
+                .name("miocube-link-log".into())
+                .spawn(move || {
+                    let result = receiver
+                        .into_iter()
+                        .try_for_each(|row| write_record(&mut file, row));
+                    if let Err(error) = &result {
+                        *status.lock().expect("link log error") = Some(error.to_string());
+                    }
+                    result
+                })?;
+            *active = Some(sender);
+            Ok(Self {
+                worker: Some(worker),
+                error,
+            })
+        }
+
+        /// The write error, if the writer has stopped.
+        pub fn error(&self) -> Option<String> {
+            self.error.lock().expect("link log error").clone()
+        }
+
+        /// Close the file after draining the records already submitted.
+        pub fn finish(mut self) -> io::Result<()> {
+            self.stop()
+        }
+
+        fn stop(&mut self) -> io::Result<()> {
+            let Some(worker) = self.worker.take() else {
+                return Ok(());
+            };
+            SENDER.lock().expect("link log sender").take();
+            worker
+                .join()
+                .map_err(|_| io::Error::other("link log writer stopped"))?
+        }
+    }
+
+    impl Drop for LinkLog {
+        fn drop(&mut self) {
+            let _ = self.stop();
+        }
+    }
+
+    pub(super) fn enabled() -> bool {
+        SENDER.lock().expect("link log sender").is_some()
+    }
+
+    pub(super) fn emit(report: &Value) {
+        if let Some(sender) = &*SENDER.lock().expect("link log sender") {
+            let _ = sender.send(timestamp(report.clone()));
+        }
+    }
+
+    fn timestamp(mut report: Value) -> Value {
+        if report.get("monotonicMs").is_none() {
+            report["monotonicMs"] = json!(super::monotonic_ms());
+        }
+        report["unixMs"] = json!(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64
+        );
+        report
+    }
+
+    fn write_record(file: &mut File, report: Value) -> io::Result<()> {
+        let mut line = serde_json::to_vec(&report)?;
+        line.push(b'\n');
+        file.write_all(&line)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use link_log::LinkLog;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn link_log_enabled() -> bool {
+    link_log::enabled()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn emit_link(report: Value) {
+    link_log::emit(&report);
+}
+
 /// Local clock shared by connection diagnostics in this process.
 pub fn monotonic_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -47,6 +171,12 @@ pub(crate) fn emit(report: Value) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         use std::io::Write;
+        if matches!(
+            report["source"].as_str(),
+            Some("member_fusion" | "member_fusion_repair" | "member_fusion_tcp")
+        ) {
+            link_log::emit(&report);
+        }
         // Keep a whole record together when stdout and stderr share a pipe.
         let _ = std::io::stderr()
             .lock()
@@ -63,7 +193,7 @@ pub(crate) fn emit(report: Value) {
     }
 }
 
-fn next_id() -> usize {
+pub(crate) fn next_id() -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -78,6 +208,7 @@ pub(crate) struct AttemptLog {
     pub(crate) control: Option<usize>,
     role: AttemptRole,
     source: &'static str,
+    peer: Option<iroh::EndpointId>,
 }
 
 impl AttemptLog {
@@ -91,6 +222,7 @@ impl AttemptLog {
             control: None,
             role,
             source,
+            peer: None,
         }
     }
 
@@ -105,6 +237,12 @@ impl AttemptLog {
 
     pub(crate) fn with_shared(mut self, id: [u8; 16]) -> Self {
         self.shared_id = Some(id);
+        self
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_peer(mut self, peer: iroh::EndpointId) -> Self {
+        self.peer = Some(peer);
         self
     }
 
@@ -125,6 +263,9 @@ impl AttemptLog {
         });
         if let Some(round) = self.round {
             report["round"] = json!(round);
+        }
+        if let Some(peer) = self.peer {
+            report["peer"] = json!(peer);
         }
         emit(report);
     }

@@ -3,6 +3,8 @@ mod desktop_input;
 mod clipboard;
 #[cfg(any(windows, test))]
 mod file_picker;
+#[cfg(windows)]
+mod links;
 mod node;
 #[cfg(windows)]
 mod shares;
@@ -75,6 +77,8 @@ struct Ui {
     confirmation: Signal<Option<(String, DeviceAction)>>,
     #[cfg(windows)]
     desktop_input: desktop_input::Panel,
+    #[cfg(windows)]
+    links: links::Panel,
     #[cfg(target_os = "android")]
     recovery_exported: Signal<bool>,
 }
@@ -89,6 +93,8 @@ enum Tab {
     #[cfg(windows)]
     DesktopInput,
     Clipboard,
+    #[cfg(windows)]
+    Links,
 }
 
 impl Ui {
@@ -293,6 +299,8 @@ impl Ui {
         #[cfg(windows)]
         let tabs = tabs.child(control("键鼠共享", move || self.tab.set(Tab::DesktopInput)));
         let tabs = tabs.child(control("剪贴板", move || self.tab.set(Tab::Clipboard)));
+        #[cfg(windows)]
+        let tabs = tabs.flex_wrap().child(control("链路信息", move || self.tab.set(Tab::Links)));
         let mut pane = view().gap_3().child(tabs);
         #[cfg(windows)]
         if self.tab.get() == Tab::DesktopInput {
@@ -301,6 +309,10 @@ impl Ui {
         #[cfg(windows)]
         if self.tab.get() == Tab::Share {
             return pane.child(shares::panel(self, state.files)).into_element();
+        }
+        #[cfg(windows)]
+        if self.tab.get() == Tab::Links {
+            return pane.child(self.links.render(self, &state.links)).into_element();
         }
         if self.tab.get() == Tab::Clipboard {
             let panel = state.clipboard.map_or_else(
@@ -517,6 +529,8 @@ pub fn App() -> impl IntoElement {
         confirmation: signal(None),
         #[cfg(windows)]
         desktop_input: desktop_input::Panel::new(),
+        #[cfg(windows)]
+        links: links::Panel::new(),
         #[cfg(target_os = "android")]
         recovery_exported: signal(false),
     };
@@ -646,6 +660,31 @@ fn keep_window_background(ui: Ui) {
                 }),
             ]),
     );
+}
+
+#[cfg(windows)]
+fn shell_path(path: &std::path::Path) -> PathBuf {
+    use std::{ffi::OsString, path::{Component, Prefix}};
+
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return path.to_owned();
+    };
+    // Windows canonicalization returns extended-length filesystem paths.
+    // The shell's document opener expects the corresponding DOS or UNC path.
+    let mut spelling = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => OsString::from(format!("{}:", char::from(drive))),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut spelling = OsString::from(r"\\");
+            spelling.push(server);
+            spelling.push(r"\");
+            spelling.push(share);
+            spelling
+        }
+        _ => return path.to_owned(),
+    };
+    spelling.push(parts.as_path());
+    spelling.into()
 }
 
 fn platform_data() -> Option<PathBuf> {

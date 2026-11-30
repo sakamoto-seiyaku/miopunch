@@ -385,6 +385,90 @@ async fn startup_and_peer_restart_prepare_the_session_before_first_ping() {
 }
 
 #[tokio::test]
+async fn link_information_reports_member_ping_and_its_connection_timeline() {
+    use miopunch_native_probe::native_client::{LinkLog, MemberAcquisition, MemberPathKind, MemberPingStage};
+
+    let relay = relay().await;
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("link.log");
+    let log = LinkLog::start(&file).unwrap();
+    let config = resources(&relay.http_url().unwrap());
+    let mut cold = config.clone();
+    cold.maintenance.standby_member_limit = Some(0);
+    let (provider, consumer) = admitted(root.path(), &cold).await;
+    let peer = provider.address().id;
+
+    let offline = consumer.member_links().await;
+    assert_eq!(offline.peers.len(), 1);
+    assert_eq!(offline.peers[0].peer, peer);
+    assert!(offline.peers[0].session.is_none());
+    assert!(!consumer.test_member_dial_pending(peer));
+
+    let first = consumer.ping_member(peer).await;
+    assert!(first.failure.is_none(), "{:?}", first.failure);
+    let Some(MemberAcquisition::Started { local_attempt_id: Some(dial) }) = first.acquisition else {
+        panic!("first Ping must start the member dial: {:?}", first.acquisition);
+    };
+    let session = first.session_id.as_deref().expect("established session ID");
+    assert!(first.response_time.unwrap() <= first.total_time);
+    consumer.close().await.unwrap();
+    provider.close().await.unwrap();
+
+    // Reopen under normal standby policy to exercise a retained session.
+    let provider_path = root.path().join("provider");
+    let consumer_path = root.path().join("consumer");
+    for path in [&provider_path, &consumer_path] {
+        let node = NativeNetwork::open(path).await.unwrap();
+        node.save_resource_configuration(&config).unwrap();
+        node.close().await;
+    }
+    let (provider, consumer) = tokio::join!(
+        NativeClient::open(&provider_path, Ipv4Addr::LOCALHOST),
+        NativeClient::open(&consumer_path, Ipv4Addr::LOCALHOST),
+    );
+    let provider = provider.unwrap();
+    let consumer = consumer.unwrap();
+    let retained = standby(&consumer, peer).await;
+    let warm_session = hex::encode(member_fusion_attempt_id(&retained).unwrap());
+    assert_ne!(warm_session, session);
+    let online = consumer.member_links().await;
+    let link = online.peers[0].session.as_ref().unwrap();
+    assert_eq!(link.id.as_deref(), Some(warm_session.as_str()));
+    assert!(link.paths.iter().any(|path| path.kind == MemberPathKind::Relay && path.selected));
+
+    let second = consumer.ping_member(peer).await;
+    assert!(second.failure.is_none(), "{:?}", second.failure);
+    assert_eq!(second.acquisition, Some(MemberAcquisition::Reused));
+    assert_eq!(second.session_id.as_deref(), Some(warm_session.as_str()));
+
+    provider.close().await.unwrap();
+    timeout(Duration::from_secs(4), async {
+        while consumer.member_links().await.peers[0].session.is_some() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("remote exit closes the original session");
+    let failed = consumer.ping_member(peer).await;
+    assert_eq!(failed.failure.as_ref().unwrap().stage, MemberPingStage::Connect);
+    assert!(failed.response_time.is_none());
+    consumer.close().await.unwrap();
+    log.finish().unwrap();
+    relay.shutdown().await.unwrap();
+
+    let text = std::fs::read_to_string(file).unwrap();
+    let events: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(events[0]["event"], "link-log-started");
+    assert!(events.iter().any(|row| row["event"] == "member-ping"
+        && row["requestId"] == first.request_id && row["localAttemptId"] == dial));
+    assert!(events.iter().any(|row| row["phase"] == "member-path-validation"
+        && row["result"] == "succeeded" && row["localAttemptId"] == dial && row["attemptId"] == session));
+    assert!(events.iter().any(|row| row["event"] == "member-session"
+        && row["result"] == "closed" && row["sessionId"] == warm_session));
+    assert!(events.iter().any(|row| row["event"] == "member-ping"
+        && row["requestId"] == failed.request_id && row["result"] == "failed"
+        && row["phase"] == "connect" && row["reason"] == failed.failure.as_ref().unwrap().reason));
+}
+
+#[tokio::test]
 async fn first_product_ping_joins_crossed_background_dials() {
     let relay = relay().await;
     let root = tempfile::tempdir().unwrap();

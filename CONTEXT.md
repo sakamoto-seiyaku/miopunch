@@ -203,6 +203,9 @@ records the concrete behavior discussed so far.
 - **Product ping** is a request to the peer's ping service on a business stream
   of the shared session. A periodic diagnostic check in the native demo uses a
   maintenance stream on that session.
+- **Link information** (链路信息) is the local view of admitted peers, their
+  shared member QUIC sessions, and the data paths on those sessions. It includes
+  peers that have no current session. See [ADR 0020](docs/adr/0020-shared-member-business-connection.md#链路信息与诊断日志).
 - **Local network state** includes verifiable membership, authorization, and
   contact information; a contact list is only one view of it.
 - **Control-state history** retains the shareable network-control and authorization

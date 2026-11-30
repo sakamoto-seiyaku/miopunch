@@ -85,6 +85,8 @@ pub enum PathEvent {
         /// The local address of the newly selected path, if known.
         local_addr: LocalTransportAddr,
     },
+    /// The connection no longer has a selected transmission path.
+    SelectionCleared,
     /// Events were dropped before the subscriber received them.
     ///
     /// Yielded when the subscriber does not poll the stream fast
@@ -234,15 +236,18 @@ impl PathStateSender {
                 return;
             }
             state.selected = id;
-            state
-                .list
-                .iter()
-                .find(|path| Some(path.handle.id()) == id)
-                .map(|path| PathEvent::Selected {
-                    id: path.handle.id(),
-                    remote_addr: path.remote_addr.clone(),
-                    local_addr: path.local_addr.clone(),
-                })
+            match id {
+                Some(id) => state
+                    .list
+                    .iter()
+                    .find(|path| path.handle.id() == id)
+                    .map(|path| PathEvent::Selected {
+                        id,
+                        remote_addr: path.remote_addr.clone(),
+                        local_addr: path.local_addr.clone(),
+                    }),
+                None => Some(PathEvent::SelectionCleared),
+            }
         };
         if let Some(event) = selected {
             let _ = self.events.send(event);

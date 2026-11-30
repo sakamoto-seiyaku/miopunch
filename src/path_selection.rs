@@ -64,6 +64,16 @@ pub(crate) struct CarrierClasses {
     direct: Arc<[u64]>,
     relay: Arc<[u64]>,
 }
+
+/// Kind of data carrier observed on a member session.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemberPathKind {
+    Direct,
+    Relay,
+}
+
 impl CarrierClasses {
     pub(crate) fn new(
         direct: impl IntoIterator<Item = u64>,
@@ -100,6 +110,21 @@ impl CarrierClasses {
         {
             let _ = rtc_installed;
             carriers
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn classify(&self, address: &iroh::TransportAddr) -> Option<MemberPathKind> {
+        match address {
+            iroh::TransportAddr::Ip(_) => Some(MemberPathKind::Direct),
+            iroh::TransportAddr::Relay(_) => Some(MemberPathKind::Relay),
+            iroh::TransportAddr::Custom(addr) if self.direct.contains(&addr.id()) => {
+                Some(MemberPathKind::Direct)
+            }
+            iroh::TransportAddr::Custom(addr) if self.relay.contains(&addr.id()) => {
+                Some(MemberPathKind::Relay)
+            }
+            _ => None,
         }
     }
 
