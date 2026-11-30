@@ -36,6 +36,7 @@ public sealed class OwnedClipboard : IDisposable {
     sealed class Entry { public uint Format; public byte[] Bytes; }
     sealed class Pending { public uint Format; public IntPtr Memory; }
     List<Entry> original;
+    IntPtr ownerWindow;
     uint ownedSequence;
     // null means this controller successfully emptied the clipboard but its
     // subsequent SetClipboardData failed. That clear still has an exact revision.
@@ -45,6 +46,7 @@ public sealed class OwnedClipboard : IDisposable {
     [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr window);
     [DllImport("user32.dll", SetLastError=true)] static extern bool OpenClipboard(IntPtr window);
     [DllImport("user32.dll")] static extern IntPtr GetOpenClipboardWindow();
+    [DllImport("user32.dll")] static extern IntPtr GetClipboardOwner();
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
     [DllImport("user32.dll")] static extern bool CloseClipboard();
     [DllImport("user32.dll")] static extern bool EmptyClipboard();
@@ -61,28 +63,29 @@ public sealed class OwnedClipboard : IDisposable {
     [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr memory);
 
     sealed class Transaction : IDisposable {
-        IntPtr window;
-        bool opened;
-        public Transaction() {
+        readonly OwnedClipboard writer;
+        public bool Changed;
+        public Transaction(OwnedClipboard writer = null) {
             if (!OwnedInteractiveDesktop.Current()) throw new InvalidOperationException("interactive_desktop_required");
-            window = CreateWindowExW(0, "STATIC", "M117 private clipboard host", 0, 0, 0, 0, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
-            if (window == IntPtr.Zero) throw new InvalidOperationException("clipboard_owner_window_failed");
+            this.writer = writer;
+            IntPtr window = writer == null ? IntPtr.Zero : writer.ownerWindow;
             for (int attempt = 0; attempt < 10; attempt++) {
-                if (OpenClipboard(window)) { opened = true; return; }
+                if (OpenClipboard(window)) return;
                 LastOpenError = Marshal.GetLastWin32Error();
                 Thread.Sleep(20);
             }
             uint holder;
             GetWindowThreadProcessId(GetOpenClipboardWindow(), out holder);
             LastOpenHolderPid = holder;
-            DestroyWindow(window); window = IntPtr.Zero;
             throw new InvalidOperationException("clipboard_open_failed");
         }
         public void Dispose() {
-            bool closed = !opened || CloseClipboard();
-            if (window != IntPtr.Zero) DestroyWindow(window);
-            window = IntPtr.Zero; opened = false;
-            if (!closed) throw new InvalidOperationException("clipboard_close_failed");
+            if (!CloseClipboard()) throw new InvalidOperationException("clipboard_close_failed");
+            // Windows can add synthesized formats and advance the sequence at close.
+            if (Changed) {
+                uint committed = Sequence();
+                writer.ownedSequence = GetClipboardOwner() == writer.ownerWindow ? committed : 0;
+            }
         }
     }
 
@@ -146,7 +149,7 @@ public sealed class OwnedClipboard : IDisposable {
         if (end < 0) throw new InvalidOperationException("clipboard_unicode_unterminated");
         return text.Substring(0, end);
     }
-    void WriteUnderLock(string text) {
+    void WriteUnderLock(Transaction transaction, string text) {
         if (text.IndexOf('\0') >= 0 || Encoding.UTF8.GetByteCount(text) > MaximumFixtureBytes) {
             throw new InvalidOperationException("owned_marker_bound_failed");
         }
@@ -154,10 +157,11 @@ public sealed class OwnedClipboard : IDisposable {
         IntPtr memory = Allocate(Encoding.Unicode.GetBytes(text + "\0"));
         try {
             if (!EmptyClipboard()) throw new InvalidOperationException("clipboard_empty_failed");
-            ownedSequence = Sequence(); ownedText = null;
+            transaction.Changed = true;
+            ownedSequence = 0; ownedText = null;
             if (SetClipboardData(UnicodeText, memory) == IntPtr.Zero) throw new InvalidOperationException("clipboard_write_failed");
             memory = IntPtr.Zero; // Ownership transferred to Windows.
-            ownedSequence = Sequence(); ownedText = text;
+            ownedText = text;
         } finally { if (memory != IntPtr.Zero) GlobalFree(memory); }
     }
 
@@ -179,14 +183,16 @@ public sealed class OwnedClipboard : IDisposable {
         if (original != null) throw new InvalidOperationException("clipboard_session_already_begun");
         // Preserve and establish the first marker under the same lock. A user
         // copy cannot slip between snapshot capture and the first test change.
-        using (Transaction transaction = new Transaction()) {
+        ownerWindow = CreateWindowExW(0, "STATIC", "M117 private clipboard host", 0, 0, 0, 0, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        if (ownerWindow == IntPtr.Zero) throw new InvalidOperationException("clipboard_owner_window_failed");
+        using (Transaction transaction = new Transaction(this)) {
             original = CaptureUnderLock();
-            WriteUnderLock(initialMarker);
+            WriteUnderLock(transaction, initialMarker);
         }
     }
     public void WriteText(string text) {
         if (original == null) throw new InvalidOperationException("clipboard_session_not_begun");
-        using (Transaction transaction = new Transaction()) { WriteUnderLock(text); }
+        using (Transaction transaction = new Transaction(this)) { WriteUnderLock(transaction, text); }
     }
     public bool EqualsText(string expected) {
         using (Transaction transaction = new Transaction()) {
@@ -198,11 +204,12 @@ public sealed class OwnedClipboard : IDisposable {
     public bool RestoreIfOwned() {
         JoinStagedWrite();
         if (original == null || ownedSequence == 0) return false;
-        using (Transaction transaction = new Transaction()) {
+        using (Transaction transaction = new Transaction(this)) {
             // These checks and all restoration writes share ONE OpenClipboard
             // critical section. Same-value and empty user copies change the
             // sequence and are preserved; only direct controller writes qualify.
-            if (Sequence() != ownedSequence || !String.Equals(TextUnderLock(), ownedText, StringComparison.Ordinal)) return false;
+            if (GetClipboardOwner() != ownerWindow || Sequence() != ownedSequence ||
+                !String.Equals(TextUnderLock(), ownedText, StringComparison.Ordinal)) return false;
             List<Pending> staged = new List<Pending>();
             try {
                 foreach (Entry entry in original) staged.Add(new Pending { Format = entry.Format, Memory = Allocate(entry.Bytes) });
@@ -233,10 +240,10 @@ public sealed class OwnedClipboard : IDisposable {
         HeldWrite next = new HeldWrite();
         next.Thread = new Thread(delegate() {
             try {
-                using (Transaction transaction = new Transaction()) {
+                using (Transaction transaction = new Transaction(this)) {
                     next.Opened.Set();
                     if (!next.Commit.Wait(15000)) return;
-                    WriteUnderLock(text);
+                    WriteUnderLock(transaction, text);
                     next.Applied = true;
                 }
             } catch (Exception error) { next.Failure = error; }
@@ -270,6 +277,7 @@ public sealed class OwnedClipboard : IDisposable {
 
     public void Dispose() {
         JoinStagedWrite();
+        if (ownerWindow != IntPtr.Zero) { DestroyWindow(ownerWindow); ownerWindow = IntPtr.Zero; }
         original = null;
         ownedText = null;
         ownedSequence = 0;
@@ -279,16 +287,47 @@ public sealed class OwnedClipboard : IDisposable {
 
 public static class OwnedEditorInput {
     [StructLayout(LayoutKind.Sequential)] struct Point { public int x, y; }
+    [StructLayout(LayoutKind.Sequential)] struct Rect { public int left, top, right, bottom; }
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string title);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr menu);
+    [DllImport("user32.dll")] static extern uint GetMenuItemID(IntPtr menu, int index);
+    [DllImport("user32.dll")] static extern bool GetMenuItemRect(IntPtr window, IntPtr menu, uint index, out Rect rect);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
     public static IntPtr Foreground() { return GetForegroundWindow(); }
-    public static void ContextClick(IntPtr window, int x, int y) {
+    public static IntPtr ClassicEdit(IntPtr window) { return FindWindowEx(window, IntPtr.Zero, "Edit", null); }
+    public static bool ClickClassicPaste(IntPtr editorWindow) {
+        uint process;
+        uint thread = GetWindowThreadProcessId(editorWindow, out process);
+        IntPtr popup = IntPtr.Zero;
+        while ((popup = FindWindowEx(IntPtr.Zero, popup, "#32768", null)) != IntPtr.Zero) {
+            if (GetWindowThreadProcessId(popup, out process) != thread) continue;
+            IntPtr menu = SendMessage(popup, 0x01e1 /* MN_GETHMENU */, IntPtr.Zero, IntPtr.Zero);
+            for (int i = 0; i < GetMenuItemCount(menu); i++) {
+                Rect rect;
+                if (GetMenuItemID(menu, i) != 0x0302 /* WM_PASTE */ ||
+                    !GetMenuItemRect(IntPtr.Zero, menu, (uint)i, out rect)) continue;
+                Point hit = new Point { x = (rect.left + rect.right) / 2, y = (rect.top + rect.bottom) / 2 };
+                if (WindowFromPoint(hit) != popup) return false;
+                Click(editorWindow, hit.x, hit.y, false);
+                return true;
+            }
+        }
+        return false;
+    }
+    public static void Click(IntPtr window, int x, int y, bool rightButton) {
         if (window != GetForegroundWindow()) throw new InvalidOperationException("clipboard_editor_not_foreground");
         Point saved;
         if (!GetCursorPos(out saved) || !SetCursorPos(x, y)) throw new InvalidOperationException("clipboard_position_failed");
-        try { mouse_event(0x0008 | 0x0010, 0, 0, 0, UIntPtr.Zero); }
+        try {
+            mouse_event(rightButton ? 0x0008u : 0x0002u, 0, 0, 0, UIntPtr.Zero);
+            mouse_event(rightButton ? 0x0010u : 0x0004u, 0, 0, 0, UIntPtr.Zero);
+        }
         finally { SetCursorPos(saved.x, saved.y); }
     }
 }

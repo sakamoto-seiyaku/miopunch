@@ -22,6 +22,7 @@ $script:lastSdkRead = $null
 $script:sourceEditor = $null
 $script:editorClosed = $true
 $restored = $false
+$finalMarkerWritten = $false
 $allTerminal = $false
 $ownsDirectory = $false
 $cleanupErrors = New-Object System.Collections.Generic.List[string]
@@ -51,7 +52,11 @@ function Close-Editor($Instance) {
             Start-Sleep -Milliseconds 150
         }
         if ($Instance.window -ne [OwnedEditorInput]::Foreground()) { return $false }
-        $Instance.shell.SendKeys('^w')
+        if ([OwnedEditorInput]::ClassicEdit($Instance.window) -ne [IntPtr]::Zero) {
+            $Instance.root.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
+        } else {
+            $Instance.shell.SendKeys('^w')
+        }
         $timer = [Diagnostics.Stopwatch]::StartNew()
         while ($timer.Elapsed.TotalSeconds -lt 3) {
             try {
@@ -103,18 +108,28 @@ function Editor-Action([string]$Operation, [string]$Expected) {
     $null = Start-Process -FilePath notepad.exe -ArgumentList ('"' + $file + '"')
     $window = [IntPtr]::Zero
     $editor = $null
+    $opened = $null
+    $editWindow = [IntPtr]::Zero
     try {
         $timer = [Diagnostics.Stopwatch]::StartNew()
         while ($timer.Elapsed.TotalSeconds -lt 8) {
             $window = [OwnedEditorInput]::Foreground()
             $root = if ($window -ne [IntPtr]::Zero) { [Windows.Automation.AutomationElement]::FromHandle($window) } else { $null }
             if ($null -ne $root -and $root.Current.Name -like ('*' + $name + '*')) {
+                $opened = @{window=$window; name=$name; root=$root; shell=$shell}
                 $types = @([Windows.Automation.ControlType]::Document, [Windows.Automation.ControlType]::Edit)
                 foreach ($type in $types) {
                     $condition = New-Object Windows.Automation.PropertyCondition(
                         [Windows.Automation.AutomationElement]::ControlTypeProperty, $type)
                     $editor = $root.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
                     if ($null -ne $editor) { break }
+                }
+                # Classic Notepad can expose its Win32 Edit as a UIA Pane.
+                if ($null -eq $editor) {
+                    $editWindow = [OwnedEditorInput]::ClassicEdit($window)
+                    if ($editWindow -ne [IntPtr]::Zero) {
+                        $editor = [Windows.Automation.AutomationElement]::FromHandle($editWindow)
+                    }
                 }
                 if ($null -ne $editor) { break }
             }
@@ -124,31 +139,57 @@ function Editor-Action([string]$Operation, [string]$Expected) {
         if ($null -eq $editor -or $window -ne [OwnedEditorInput]::Foreground()) {
             throw 'clipboard_editor_not_foreground'
         }
-        $editor.SetFocus()
+        if ($editWindow -ne [IntPtr]::Zero) {
+            $bounds = $editor.Current.BoundingRectangle
+            [OwnedEditorInput]::Click($window, [int]($bounds.Left + 16), [int]($bounds.Top + 16), $false)
+        } else {
+            $editor.SetFocus()
+        }
         if ($Operation -eq 'editor_copy') {
             $shell.SendKeys('^a')
             $shell.SendKeys('^c')
-            $script:sourceEditor = @{window=$window; name=$name; root=$root; shell=$shell}
+            $script:sourceEditor = $opened
             return @{matches=[OwnedClipboard]::UnicodeFormatAvailable(); app='notepad'; action='copy'}
         }
         if ($Operation -eq 'editor_paste_context') {
             $bounds = $editor.Current.BoundingRectangle
-            [OwnedEditorInput]::ContextClick($window, [int]($bounds.Left + 16), [int]($bounds.Top + 16))
+            [OwnedEditorInput]::Click($window, [int]($bounds.Left + 16), [int]($bounds.Top + 16), $true)
             $timer.Restart()
             $paste = $null
-            while ($timer.Elapsed.TotalSeconds -lt 4 -and $null -eq $paste) {
-                $items = $root.FindAll([Windows.Automation.TreeScope]::Descendants,
+            $clicked = $false
+            while ($timer.Elapsed.TotalSeconds -lt 4) {
+                if ($editWindow -ne [IntPtr]::Zero) {
+                    $clicked = [OwnedEditorInput]::ClickClassicPaste($window)
+                    if ($clicked) { break }
+                    Start-Sleep -Milliseconds 50
+                    continue
+                }
+                $menuRoot = $root
+                $focused = [Windows.Automation.AutomationElement]::FocusedElement
+                while ($focused -and $focused.Current.ProcessId -eq $root.Current.ProcessId) {
+                    if ($focused.Current.ControlType -eq [Windows.Automation.ControlType]::Menu) {
+                        $menuRoot = $focused
+                        break
+                    }
+                    $focused = [Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($focused)
+                }
+                $items = $menuRoot.FindAll([Windows.Automation.TreeScope]::Descendants,
                     (New-Object Windows.Automation.PropertyCondition(
                         [Windows.Automation.AutomationElement]::ControlTypeProperty,
                         [Windows.Automation.ControlType]::MenuItem)))
                 foreach ($item in $items) {
                     $pasteNames = @('Paste', ([string][char]0x7c98 + [char]0x8d34), ([string][char]0x8cbc + [char]0x4e0a))
-                    if (($item.Current.Name -split '\s')[0] -in $pasteNames) { $paste = $item; break }
+                    $label = (($item.Current.Name -split '[\t(]')[0] -replace '&', '').Trim()
+                    if ($item.Current.IsEnabled -and ($label -split '\s')[0] -in $pasteNames) { $paste = $item; break }
                 }
-                if ($null -eq $paste) { Start-Sleep -Milliseconds 50 }
+                if ($null -ne $paste) {
+                    $paste.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+                    $clicked = $true
+                    break
+                }
+                Start-Sleep -Milliseconds 50
             }
-            if ($null -eq $paste) { $shell.SendKeys('{ESC}'); throw 'clipboard_editor_paste_menu_missing' }
-            $paste.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+            if (-not $clicked) { $shell.SendKeys('{ESC}'); throw 'clipboard_editor_paste_menu_missing' }
         } else {
             $shell.SendKeys('^v')
         }
@@ -160,8 +201,8 @@ function Editor-Action([string]$Operation, [string]$Expected) {
         }
         return @{matches=([IO.File]::ReadAllText($file) -ceq $Expected); app='notepad'; action=$Operation}
     } finally {
-        if ($null -eq $editor -or ($Operation -ne 'editor_copy' -and
-            -not (Close-Editor @{window=$window; name=$name; root=$root; shell=$shell}))) {
+        if ($null -eq $opened -or ($null -eq $script:sourceEditor -or $script:sourceEditor.name -ne $name) -and
+            -not (Close-Editor $opened)) {
             $script:editorClosed = $false
         }
     }
@@ -229,14 +270,6 @@ try {
     [IO.File]::WriteAllText((Join-Path $RunDirectory '.owner'), $BinarySha256, $utf8)
     [void](New-Item -ItemType Directory -Path (Join-Path $RunDirectory 'requests'))
     [void](New-Item -ItemType Directory -Path (Join-Path $RunDirectory 'responses'))
-    # Win32 adapter's public enable additionally verifies the visible window
-    # station and current input desktop. This snapshot never reaches receipts.
-    $phase = 'private_snapshot'
-    $clipboard = New-Object OwnedClipboard
-    $initial = @{label='initial';bytes=128}
-    $initialText = Marker $initial
-    $clipboard.Begin($initialText)
-    if (-not $clipboard.EqualsText($initialText)) { throw 'independent_system_clipboard_unavailable' }
     $report.interactive = $true
     $phase = 'sdk_start'
     $start = New-Object Diagnostics.ProcessStartInfo
@@ -273,6 +306,13 @@ try {
         $saved = Call-Sdk ([pscustomobject]@{id=1;op='acknowledge_recovery_saved'})
         if (-not $saved.ok) { throw 'owned_recovery_ack_failed' }
     }
+    # Acquire the test clipboard only after the node is ready to serve it.
+    $phase = 'private_snapshot'
+    $clipboard = New-Object OwnedClipboard
+    $initial = @{label='initial';bytes=128}
+    $initialText = Marker $initial
+    $clipboard.Begin($initialText)
+    if (-not $clipboard.EqualsText($initialText)) { throw 'independent_system_clipboard_unavailable' }
     Write-JsonAtomic (Join-Path $RunDirectory 'ready.json') @{ready=$ready;runId=$runId;interactive=$true;ownsFreshState=$true;clipboardMarkerOnly=$true}
     $phase = 'protocol'
     $sequence = 1
@@ -285,7 +325,12 @@ try {
         if ($request.id -ne $sequence) { throw 'mailbox_sequence_mismatch' }
         $value = $null
         switch ($request.op) {
-            'copy' { $text = Marker $request; $clipboard.WriteText($text); $value = @{matches=$clipboard.EqualsText($text)} }
+            'copy' {
+                $text = Marker $request
+                $clipboard.WriteText($text)
+                $value = @{matches=$clipboard.EqualsText($text)}
+                $finalMarkerWritten = $request.label -eq 'final-owned'
+            }
             'editor_copy' { $value = Editor-Action $request.op $request.text }
             'editor_paste_keyboard' { $value = Editor-Action $request.op $request.text }
             'editor_paste_context' { $value = Editor-Action $request.op $request.text }
@@ -324,8 +369,10 @@ try {
     # Fixed classification only; exception messages/clipboard objects are private.
     $report.failure = 'interactive_controller_failed'
     $report.failure_stage = $phase
+    $report.failure_line = $_.InvocationInfo.ScriptLineNumber
     $cause = $_.Exception
     while ($null -ne $cause.InnerException) { $cause = $cause.InnerException }
+    $report.failure_type = $cause.GetType().Name
     # Fixed native-helper codes only; never serialize an arbitrary exception
     # message because it can include private clipboard or invitation values.
     if ($cause.Message -match '^(clipboard_[a-z_]+|prior_clipboard_format_unsupported|interactive_desktop_required)$') {
@@ -360,7 +407,6 @@ try {
         } catch { $cleanupErrors.Add('owned_sdk_stdout_join_failed') }
         $allTerminal = $processJoined -and $stderrJoined -and $stdoutJoined
     } else { $allTerminal = $true }
-    $allTerminal = $allTerminal -and $script:editorClosed -and ($null -eq $script:sourceEditor)
     if ($null -ne $clipboard -and $clipboard.HasSnapshot -and $allTerminal) {
         try {
             $restored = $clipboard.RestoreIfOwned()
@@ -370,6 +416,10 @@ try {
     if ($null -ne $clipboard) {
         try { $clipboard.Dispose() } catch { $cleanupErrors.Add('private_clipboard_snapshot_dispose_failed') }
     }
+    if ($report.status -eq 'pass' -and $finalMarkerWritten -and -not $restored) {
+        $cleanupErrors.Add('final_clipboard_restoration_unconfirmed')
+    }
+    $allTerminal = $allTerminal -and $script:editorClosed -and ($null -eq $script:sourceEditor)
     # Every cleanup operation is isolated so an owner-file read or removal
     # failure cannot suppress the final failed receipt attempt.
     if ($ownsDirectory -and $allTerminal) {
