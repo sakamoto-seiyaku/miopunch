@@ -73,6 +73,9 @@ impl PreparedNode {
         if let Some(member_data) = &configuration.member_data {
             member_data.validate()?;
         }
+        if let Some(disabled) = input.member_data_relay_disabled {
+            configuration.member_data_relay_disabled = disabled;
+        }
         if let Some(enabled) = input.rtc_enabled {
             configuration.rtc_enabled = enabled;
         }

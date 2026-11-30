@@ -131,6 +131,9 @@ impl Activity {
     }
 
     pub(super) fn lease(self: &Arc<Self>, kind: StreamKind) -> io::Result<Option<ActivityLease>> {
+        if kind == StreamKind::Relay {
+            return Ok(None);
+        }
         let business = kind == StreamKind::Business;
         if !business && self.standby.is_none() {
             return Ok(None);

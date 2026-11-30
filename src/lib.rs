@@ -49,6 +49,9 @@ pub mod member_bootstrap;
 pub mod member_message;
 pub mod member_path_protocol;
 pub mod member_transport;
+mod member_data_wire;
+mod shared_member_relay;
+mod member_relay_provider;
 mod member_contacts;
 #[cfg(not(target_arch = "wasm32"))]
 mod member_standby;

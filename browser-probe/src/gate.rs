@@ -36,6 +36,7 @@ struct GateState {
     rtc: Option<crate::rtc_transport::RtcTransport>,
     member_reports: std::collections::BTreeMap<usize, serde_json::Value>,
     member_data: Option<crate::member_data::BrowserMemberDataTransport>,
+    member_relay: Option<crate::shared_member_relay::MemberRelay>,
     member_data_sources: std::collections::BTreeMap<usize, MemberDataQualificationSource>,
     // Temporary bounded causal-observation trace; no identities or wire values.
     relay_checks: Vec<RelayCheckAttempt>,
@@ -849,9 +850,11 @@ impl BrowserGate {
             iroh::TransportAddr::Relay(url) => origin(url.as_str())
                 .is_ok_and(|value| Self::permitted_relay_origins(saved).contains(&value)),
             iroh::TransportAddr::Custom(address) => gate
-                .member_data
+                .member_relay
                 .as_ref()
-                .is_some_and(|transport| transport.permits_address(address)),
+                .is_some_and(|relay| relay.permits_address(address))
+                || gate.member_data.as_ref()
+                    .is_some_and(|transport| transport.permits_address(address)),
             _ => false,
         }
     }
@@ -1594,7 +1597,7 @@ impl iroh::endpoint::MemberFusionAdmission for BrowserGate {
     fn custom_data_transports(&self) -> Vec<u64> {
         let state = self.0.lock().unwrap();
         let mut transports = Vec::new();
-        if state
+        if state.member_relay.is_some() || state
             .member_data
             .as_ref()
             .is_some_and(|data| data.permitted())
@@ -1634,6 +1637,7 @@ impl BrowserGate {
         saved
             .resources
             .as_ref()
+            .filter(|resources| !resources.member_data_relay_disabled)
             .and_then(|resources| resources.member_data.as_ref())
             .is_some_and(|entry| {
                 entry.forward_data
@@ -1723,6 +1727,7 @@ impl BrowserGate {
         lease: u32,
         capability: crate::rtc_capability::RtcCapability,
         member_data: Option<crate::member_data::BrowserMemberDataTransport>,
+        member_relay: crate::shared_member_relay::MemberRelay,
         pairing: bool,
     ) -> Self {
         let gate = Self::default();
@@ -1731,6 +1736,7 @@ impl BrowserGate {
             state.lease = Some(lease);
             state.rtc_capability = Some(capability);
             state.member_data = member_data;
+            state.member_relay = Some(member_relay);
             state.pairing_receiver = pairing;
         }
         gate.install_encoded(saved, encoded);

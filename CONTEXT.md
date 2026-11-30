@@ -188,6 +188,12 @@ records the concrete behavior discussed so far.
 - **Data relay** is a permitted facility or explicitly authorized forwarding node
   that carries the end-to-end session's application data. Forwarding only
   contact or signaling messages does not make a node a data relay.
+- **Member data relay** carries opaque QUIC datagrams through one admitted
+  native device using its existing sessions with both peers. Native devices
+  provide and use it by default, and browsers use it by default. A local
+  setting can withdraw it. Registrations follow the outer sessions and are
+  created on demand when the peers lack a qualified direct path.
+  See [ADR 0023](docs/adr/0023-default-member-data-relay.md).
 - **Data path** carries the end-to-end session, directly or through an allowed
   relay. Signaling forwarding and application-data relaying are separate uses.
 - **Shared member QUIC session** is the admitted end-to-end session on which two
@@ -205,7 +211,9 @@ records the concrete behavior discussed so far.
   maintenance stream on that session.
 - **Link information** (链路信息) is the local view of admitted peers, their
   shared member QUIC sessions, and the data paths on those sessions. It includes
-  peers that have no current session. See [ADR 0020](docs/adr/0020-shared-member-business-connection.md#链路信息与诊断日志).
+  peers that have no current session. Windows exposes the local member data
+  relay setting and identifies the forwarding device by its display name.
+  See [ADR 0020](docs/adr/0020-shared-member-business-connection.md#链路信息与诊断日志).
 - **Local network state** includes verifiable membership, authorization, and
   contact information; a contact list is only one view of it.
 - **Control-state history** retains the shareable network-control and authorization

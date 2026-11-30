@@ -4,6 +4,8 @@
 //! the ordinary endpoint gate owns each inner connection's admission.
 
 use crate::admission_gate::{AdmissionGate, ProtocolScope};
+use crate::member_data_wire::{self as wire, Budget};
+use futures_util::StreamExt;
 use iroh::{
     EndpointId,
     endpoint::{
@@ -28,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub const TRANSPORT_ID: u64 = 0x6d696f6d656d; // "miomem"
 /// Independently qualified ordinary-member data carrier; never a signaling ID.
-pub const DATA_TRANSPORT_ID: u64 = 0x6d696f646174; // "miodat"
+pub const DATA_TRANSPORT_ID: u64 = wire::DATA_TRANSPORT_ID;
 #[derive(Clone, Copy, Debug)]
 enum Carrier {
     Signaling,
@@ -44,7 +46,7 @@ impl Carrier {
     fn magic(self) -> &'static [u8; 4] {
         match self {
             Self::Signaling => b"MIM1",
-            Self::Data => b"MID1",
+            Self::Data => wire::MAGIC,
         }
     }
     fn check(self, gate: &AdmissionGate, connection: &Connection) -> io::Result<()> {
@@ -58,44 +60,9 @@ impl Carrier {
         Ok(())
     }
 }
-const MAX_DATAGRAM: usize = 2048;
-const QUEUE_DEPTH: usize = 64;
+use wire::{MAX_DATAGRAM, QUEUE_DEPTH, Route};
 const MAX_LINKS: usize = 16;
 const MAX_DATA_REGISTRATIONS: usize = 4096;
-// Hard safety ceilings per link, including handshake/retransmission traffic.
-// Excess packets are dropped; QUIC owns retry and congestion control.
-const DATA_BYTES_PER_SECOND: usize = 1024 * 1024;
-const DATA_PACKETS_PER_SECOND: usize = 4096;
-struct DataBudget {
-    start: tokio::time::Instant,
-    bytes: usize,
-    packets: usize,
-}
-impl DataBudget {
-    fn new() -> Self {
-        Self {
-            start: tokio::time::Instant::now(),
-            bytes: 0,
-            packets: 0,
-        }
-    }
-    fn take(&mut self, carrier: Carrier, bytes: usize) -> bool {
-        if matches!(carrier, Carrier::Signaling) {
-            return true;
-        }
-        if self.start.elapsed() >= Duration::from_secs(1) {
-            *self = Self::new();
-        }
-        if self.bytes + bytes > DATA_BYTES_PER_SECOND || self.packets >= DATA_PACKETS_PER_SECOND {
-            return false;
-        }
-        self.bytes += bytes;
-        self.packets += 1;
-        true
-    }
-}
-type Route = [u8; 16];
-
 fn address(carrier: Carrier, via: EndpointId, route: Route) -> CustomAddr {
     let mut bytes = [0; 48];
     bytes[..32].copy_from_slice(via.as_bytes());
@@ -174,7 +141,7 @@ async fn transmit_packets(
     queue: &mut mpsc::Receiver<Packet>,
     permission: Option<&watch::Receiver<bool>>,
 ) -> io::Result<()> {
-    let mut budget = DataBudget::new();
+    let mut budget = Budget::new();
     while let Some(packet) = queue.recv().await {
         // Queueing permission is not a grant to start a later frame after
         // disable/re-enable. Already begun outer writes remain in flight.
@@ -186,7 +153,7 @@ async fn transmit_packets(
                 "member data relay changed before egress",
             ));
         }
-        if !budget.take(carrier, packet.bytes.len()) {
+        if matches!(carrier, Carrier::Data) && !budget.take(packet.bytes.len()) {
             continue;
         }
         carrier.check(gate, connection)?;
@@ -224,7 +191,7 @@ struct ForwardLink {
     connection: Connection,
     sender: mpsc::Sender<Packet>,
     marker: Arc<()>,
-    expires: tokio::time::Instant,
+    expires: Option<tokio::time::Instant>,
 }
 #[derive(Clone, Debug)]
 pub struct MemberForwarder {
@@ -297,7 +264,6 @@ impl MemberForwarder {
         lifetime: Duration,
     ) -> io::Result<SignalingLease> {
         check_lifetime(lifetime)?;
-        let mut enabled = self.enabled.subscribe();
         self.carrier.check(&self.gate, connection)?;
         if !*self.enabled.borrow() {
             return Err(io::Error::new(
@@ -305,12 +271,27 @@ impl MemberForwarder {
                 "member data relay disabled",
             ));
         }
-        let (mut send, mut recv) =
+        let (send, recv) =
             tokio::time::timeout(Duration::from_secs(5), connection.accept_bi())
                 .await
                 .map_err(|_| {
                     io::Error::new(io::ErrorKind::TimedOut, "member signaling stream timeout")
                 })??;
+        let (lease, _) = self
+            .register(connection, send, recv, Some(lifetime))
+            .await?;
+        Ok(lease)
+    }
+
+    async fn register(
+        &self,
+        connection: &Connection,
+        mut send: SendStream,
+        mut recv: RecvStream,
+        lifetime: Option<Duration>,
+    ) -> io::Result<(SignalingLease, Route)> {
+        let mut enabled = self.enabled.subscribe();
+        self.carrier.check(&self.gate, connection)?;
         let mut hello = [0; 20];
         tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut hello))
             .await
@@ -325,7 +306,7 @@ impl MemberForwarder {
         let own: Route = hello[4..].try_into().unwrap();
         let (sender, mut queue) = mpsc::channel(QUEUE_DEPTH);
         let marker = Arc::new(());
-        let expires = tokio::time::Instant::now() + lifetime;
+        let expires = lifetime.map(|lifetime| tokio::time::Instant::now() + lifetime);
         {
             let mut links = self.links.lock().unwrap();
             self.carrier.check(&self.gate, connection)?;
@@ -375,21 +356,34 @@ impl MemberForwarder {
             .map_err(|_| {
                 io::Error::new(io::ErrorKind::TimedOut, "member signaling reply timeout")
             })??;
+        if lifetime.is_none() {
+            let mut ready = [0];
+            tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut ready))
+                .await
+                .map_err(|_| io::ErrorKind::TimedOut)?
+                .map_err(io::Error::other)?;
+            if ready != [1] {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if !*enabled.borrow() || enabled.has_changed().unwrap_or(true) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
         let carrier = self.carrier;
         let gate = self.gate.clone();
         let connection = connection.clone();
         let links = self.links.clone();
         #[cfg(feature = "member-signaling-test-hooks")]
         let faults = self.faults.clone();
-        Ok(SignalingLease(Some(tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let _registration = registration;
             let permission = enabled.clone();
             let receive = async {
-                let mut budget = DataBudget::new();
+                let mut budget = Budget::new();
                 loop {
                     let packet = read_packet(&mut recv).await?;
                     carrier.check(&gate, &connection)?;
-                    if !budget.take(carrier, packet.bytes.len()) {
+                    if matches!(carrier, Carrier::Data) && !budget.take(packet.bytes.len()) {
                         #[cfg(feature = "member-signaling-test-hooks")]
                         faults.rate_dropped.fetch_add(1, Ordering::Relaxed);
                         continue;
@@ -406,7 +400,7 @@ impl MemberForwarder {
                     }
                     if let Some(target) = links.get(&packet.peer) {
                         carrier.check(&gate, &target.connection)?;
-                        if tokio::time::Instant::now() >= target.expires {
+                        if target.expires.is_some_and(|end| tokio::time::Instant::now() >= end) {
                             continue;
                         }
                         #[cfg(feature = "member-signaling-test-hooks")]
@@ -445,10 +439,25 @@ impl MemberForwarder {
                 matches!(carrier, Carrier::Data).then_some(&permission),
             );
             let operation = async {
-                tokio::select! { result = receive => result, result = transmit => result, _ = enabled.changed() => Ok(()) }
+                let invalid = async {
+                    let mut paths = connection.path_events();
+                    while carrier.check(&gate, &connection).is_ok() && paths.next().await.is_some() {}
+                };
+                tokio::select! {
+                    result = receive => result,
+                    result = transmit => result,
+                    _ = enabled.changed() => Ok(()),
+                    _ = connection.closed() => Ok(()),
+                    _ = invalid, if lifetime.is_none() => Ok(()),
+                }
             };
-            let _ = tokio::time::timeout_at(expires, operation).await;
-        }))))
+            if let Some(end) = expires {
+                let _ = tokio::time::timeout_at(end, operation).await;
+            } else {
+                let _ = operation.await;
+            }
+        });
+        Ok((SignalingLease(Some(task)), own))
     }
 }
 struct Registration {
@@ -760,6 +769,26 @@ impl MemberDataRelay {
         lifetime: Duration,
     ) -> io::Result<SignalingLease> {
         self.0.accept_link(connection, lifetime).await
+    }
+
+    pub(crate) fn registered_route(&self, connection: &Connection) -> Option<Route> {
+        self.0.carrier.check(&self.0.gate, connection).ok()?;
+        self.0.links.lock().unwrap().iter().find_map(|(route, link)| {
+            (link.expires.is_none() && link.connection.stable_id() == connection.stable_id()).then_some(*route)
+        })
+    }
+
+    pub(crate) async fn register_member_stream(
+        &self,
+        connection: &Connection,
+        stream: iroh::endpoint::MemberStream,
+    ) -> io::Result<Route> {
+        let (send, recv, _) = stream.into_parts();
+        let (mut lease, route) = self.0.register(connection, send, recv, None).await?;
+        // The forwarding task owns its registration and ends with this stream
+        // or with the provider's current permission generation.
+        lease.0.take();
+        Ok(route)
     }
     #[cfg(feature = "member-signaling-test-hooks")]
     pub fn test_observed_datagrams(&self) -> Vec<Vec<u8>> {

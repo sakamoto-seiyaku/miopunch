@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use futures_util::{StreamExt, stream::{BoxStream, FuturesUnordered}};
 use tokio::sync::{oneshot, watch};
 use tokio::time::{self, Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -47,6 +47,7 @@ pub enum MemberDialSource {
 pub struct MemberDialOptions {
     priority: BTreeMap<TransportAddr, (MemberDialSource, usize)>,
     relay_fallbacks: Vec<RelayUrl>,
+    relay_candidates: Option<BoxStream<'static, iroh_base::CustomAddr>>,
     discover_ip: bool,
     route_started: Option<Box<RouteStarted>>,
     identity_confirmed: Option<Box<IdentityConfirmed>>,
@@ -117,6 +118,16 @@ impl MemberDialOptions {
     /// Current restricted contact candidates, in application preference order.
     pub fn with_restricted_contacts(mut self, contacts: Vec<iroh_base::CustomAddr>) -> Self {
         self.restricted = contacts;
+        self
+    }
+
+    /// Discover additional permitted relay routes inside this shared dial.
+    /// Discovery races ordinary fallback and never extends the dial deadline.
+    pub fn with_relay_candidates(
+        mut self,
+        candidates: BoxStream<'static, iroh_base::CustomAddr>,
+    ) -> Self {
+        self.relay_candidates = Some(candidates);
         self
     }
 
@@ -312,63 +323,73 @@ impl Dial<'_> {
             authenticated: AtomicBool::new(false),
         };
         let id = target.id;
+        let mut discovered = options.relay_candidates;
         let routes = async {
             let mut first = None;
             let has_race =
                 !recent_direct.is_empty() || !relays.is_empty() || !restricted.is_empty();
             let has_cold = !cold.is_empty();
             if !active.is_empty() {
-                let stages = 1 + u32::from(has_race) + u32::from(has_cold) + u32::from(combined);
+                let stages = 1 + u32::from(has_race || discovered.is_some())
+                    + u32::from(has_cold) + u32::from(combined);
                 let end = split_deadline(self.deadline, stages);
                 match self.ordered(id, active, end, &progress).await {
                     Err(error) if !stops_dial(&error) => first = Some(error),
                     result => return result,
                 }
             }
-            if has_race {
-                let next_stage = split_deadline(self.deadline, 1 + u32::from(has_cold));
-                // Fallback shares the original deadline with the live relay lanes.
-                let end = if combined { self.deadline } else { next_stage };
-                let alternative = async {
-                    if relays.is_empty() {
-                        self.contact(id, restricted, end, &progress, contact_budget)
-                            .await
-                    } else if combined {
-                        self.relays_with_contact(id, relays, restricted, &progress, contact_budget)
-                            .await
-                    } else {
-                        let (clock, _) = watch::channel(None);
-                        self.relays(id, relays, end, &progress, &clock, false).await
-                    }
-                };
-                let primary = async {
-                    if recent_direct.is_empty() {
-                        alternative.await
-                    } else {
-                        race(
-                            self.parallel(id, recent_direct, end, &progress),
-                            alternative,
-                        )
-                        .await
-                    }
-                };
-                tokio::pin!(primary);
-                let result = if combined && has_cold {
-                    tokio::select! { biased;
-                        result = &mut primary => result,
-                        _ = time::sleep_until(next_stage) => {
-                            return race(primary, self.cold(id, cold, &progress, first)).await;
+            // Keep the existing multi-route future off the shared dial's
+            // polling stack when it runs alongside dynamic candidates.
+            let ordinary = Box::pin(async {
+                if has_race {
+                    let next_stage = split_deadline(self.deadline, 1 + u32::from(has_cold));
+                    let end = if combined { self.deadline } else { next_stage };
+                    let alternative = async {
+                        if relays.is_empty() {
+                            self.contact(id, restricted, end, &progress, contact_budget)
+                                .await
+                        } else if combined {
+                            self.relays_with_contact(id, relays, restricted, &progress, contact_budget)
+                                .await
+                        } else {
+                            let (clock, _) = watch::channel(None);
+                            self.relays(id, relays, end, &progress, &clock, false).await
                         }
+                    };
+                    let primary = async {
+                        if recent_direct.is_empty() {
+                            alternative.await
+                        } else {
+                            race(
+                                self.parallel(id, recent_direct, end, &progress),
+                                alternative,
+                            )
+                            .await
+                        }
+                    };
+                    tokio::pin!(primary);
+                    let result = if combined && has_cold {
+                        tokio::select! { biased;
+                            result = &mut primary => result,
+                            _ = time::sleep_until(next_stage) => {
+                                return race(primary, self.cold(id, cold, &progress, first)).await;
+                            }
+                        }
+                    } else {
+                        primary.await
+                    };
+                    match result {
+                        Err(error) if !stops_dial(&error) => first = Some(prefer_error(first, error)),
+                        result => return result,
                     }
-                } else {
-                    primary.await
-                };
-                match result {
-                    Err(error) if !stops_dial(&error) => first = Some(prefer_error(first, error)),
-                    result => return result,
                 }
+                self.cold(id, cold, &progress, first).await
+            });
+            if let Some(discovered) = discovered.as_mut() {
+                race(ordinary, self.discover_relays(id, discovered, &progress)).await
+            } else {
+                ordinary.await
             }
-            self.cold(id, cold, &progress, first).await
         };
         match lookup {
             Some(lookup) => {
@@ -380,6 +401,33 @@ impl Dial<'_> {
             }
             None => routes.await,
         }
+    }
+
+    async fn discover_relays(
+        &self,
+        id: EndpointId,
+        contacts: &mut BoxStream<'static, iroh_base::CustomAddr>,
+        progress: &RouteProgress<'_>,
+    ) -> io::Result<()> {
+        let endpoint = &self.endpoint.inner.inner;
+        let mut routes = FuturesUnordered::new();
+        let mut finished = false;
+        let mut failure = None;
+        while !finished || !routes.is_empty() {
+            tokio::select! {
+                contact = contacts.next(), if !finished => {
+                    let Some(contact) = contact else { finished = true; continue; };
+                    if endpoint.permits_custom_bootstrap(&contact) {
+                        routes.push(self.route(id, TransportAddr::Custom(contact), self.deadline, progress, None, None));
+                    }
+                }
+                Some(result) = routes.next() => match result {
+                    Err(error) if !stops_dial(&error) => failure = Some(prefer_error(failure, error)),
+                    result => return result,
+                },
+            }
+        }
+        Err(failure.unwrap_or_else(|| io::ErrorKind::NotConnected.into()))
     }
 
     async fn relays_with_contact(

@@ -1302,7 +1302,9 @@ impl Fusion {
             .expect("member policy");
         let relay_policy = endpoint.inner.static_config.relay_resource_policy.clone();
         let repair = self.repair_path(endpoint, connection, &activity);
-        let (direct_health, healthy_direct) = tokio::sync::watch::channel(false);
+        let initial_direct = permit.remote.is_ip()
+            || matches!(&permit.remote, TransportAddr::Custom(address) if direct_transport == Some(address.id()));
+        let (direct_health, healthy_direct) = tokio::sync::watch::channel(initial_direct);
         let member_paths = crate::socket::remote_map::MemberPathPolicy::new(
             Some(activity.path_activity()),
             move |address| {
@@ -1852,6 +1854,25 @@ impl MemberConnection {
         self.0.connection.paths()
     }
 
+    /// Whether the current path owner has a qualified direct route.
+    pub fn has_qualified_direct(&self) -> bool {
+        let candidates = self.0.path_candidates.as_ref();
+        candidates.is_some_and(|candidates| candidates.has_qualified_direct())
+            || self.paths().iter().any(|path| {
+                let address = path.remote_addr();
+                path.is_selected()
+                    && path.stats().acknowledgment.is_some()
+                    && (address.is_ip() || candidates.is_some_and(|paths| paths.is_direct(address)))
+            })
+    }
+
+    /// Pass an on-demand member relay hint to this original path owner.
+    pub fn learn_member_relay_candidate(&self, address: iroh_base::CustomAddr) {
+        if let Some(paths) = &self.0.path_candidates {
+            paths.learn(&TransportAddr::Custom(address));
+        }
+    }
+
     /// Read the peer's advertisements received by this original QUIC client.
     #[cfg(feature = "miopunch-test-hooks")]
     #[doc(hidden)]
@@ -1986,6 +2007,12 @@ impl MemberConnection {
         Ok(stream)
     }
 
+    /// Open a relay stream on this connection without claiming a business or
+    /// maintenance activity lease.
+    pub async fn open_relay_bi(&self) -> io::Result<MemberStream> {
+        self.open(StreamKind::Relay).await
+    }
+
     async fn open(&self, kind: StreamKind) -> io::Result<MemberStream> {
         let mut lease = self.0.activity.lease(kind)?;
         let (mut send, recv) = self
@@ -2006,6 +2033,7 @@ impl MemberConnection {
         Ok(MemberStream {
             send,
             recv,
+            kind,
             _lease: lease,
         })
     }
@@ -2050,17 +2078,17 @@ pub struct IncomingMemberStream {
 #[derive(Debug)]
 enum IncomingActivity {
     Unread(Arc<Activity>),
-    Ready(io::Result<Option<ActivityLease>>),
+    Ready(io::Result<(StreamKind, Option<ActivityLease>)>),
 }
 
 impl IncomingMemberStream {
     /// Read and apply this stream's activity scope.
     pub async fn accept(mut self) -> io::Result<MemberStream> {
-        let mut lease = match self.activity {
-            IncomingActivity::Ready(lease) => lease?,
+        let (kind, mut lease) = match self.activity {
+            IncomingActivity::Ready(stream) => stream?,
             IncomingActivity::Unread(activity) => {
-                let kind = StreamKind::business_kind(read_stream_kind(&mut self.recv).await?)?;
-                activity.lease(kind)?
+                let kind = StreamKind::dispatched_kind(read_stream_kind(&mut self.recv).await?)?;
+                (kind, activity.lease(kind)?)
             }
         };
         if let Some(lease) = &mut lease {
@@ -2070,6 +2098,7 @@ impl IncomingMemberStream {
         Ok(MemberStream {
             send: self.send,
             recv: self.recv,
+            kind,
             _lease: lease,
         })
     }
@@ -2119,8 +2148,9 @@ fn watch_streams(
                                 udp.respond(ControlExchange::from_streams(send, recv), &activity, kind).await;
                             }
                         } else {
-                            let lease = StreamKind::business_kind(kind).and_then(|kind| activity.lease(kind));
-                            let _ = outgoing.send(IncomingMemberStream { send, recv, activity: IncomingActivity::Ready(lease) }).await;
+                            let stream = StreamKind::dispatched_kind(kind)
+                                .and_then(|kind| Ok((kind, activity.lease(kind)?)));
+                            let _ = outgoing.send(IncomingMemberStream { send, recv, activity: IncomingActivity::Ready(stream) }).await;
                         }
                     });
                 }
@@ -2135,10 +2165,16 @@ fn watch_streams(
 pub struct MemberStream {
     send: SendStream,
     recv: RecvStream,
+    kind: StreamKind,
     _lease: Option<ActivityLease>,
 }
 
 impl MemberStream {
+    /// Whether the stream belongs to the member relay transport.
+    pub fn is_relay(&self) -> bool {
+        self.kind == StreamKind::Relay
+    }
+
     /// Whether this stream carries a local business-activity lease.
     pub fn is_business(&self) -> bool {
         self._lease.as_ref().is_some_and(ActivityLease::is_business)

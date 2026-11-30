@@ -257,6 +257,15 @@ impl Panel {
         let Some(links) = state.current.as_ref() else {
             return panel.into_element();
         };
+        let enabled = links.member_data_relay_enabled;
+        panel = if links.member_data_relay_available {
+            panel.child(control(
+                if enabled { "成员数据中继已开启 · 关闭" } else { "成员数据中继已关闭 · 开启" },
+                move || ui.send(node::Action::MemberDataRelayEnabled(!enabled)),
+            ))
+        } else {
+            panel.child(text("本机资源设置已关闭成员数据中继。"))
+        };
         if links.peers.is_empty() {
             return panel
                 .child(text("当前网络还没有其他已准入设备。"))
@@ -265,7 +274,7 @@ impl Panel {
         for link in &links.peers {
             let label = peer_label(devices, &link.peer.to_string());
             panel =
-                panel.child(self.row(ui, links.network, link, state.pings.get(&link.peer), label));
+                panel.child(self.row(ui, links.network, link, state.pings.get(&link.peer), label, devices));
         }
         panel.into_element()
     }
@@ -277,6 +286,7 @@ impl Panel {
         link: &MemberLink,
         ping: Option<&Ping>,
         label: String,
+        devices: &[node::Device],
     ) -> AnyElement {
         let peer = link.peer;
         let key = (network, peer);
@@ -284,12 +294,9 @@ impl Panel {
         let mut row = view().gap_2().child(text(label));
         let mut actions = view().flex_row().flex_wrap().gap_2();
         if let Some(session) = &link.session {
-            let selected = session.paths.iter().find(|path| path.selected).map_or(
-                "当前未选中数据路径",
-                |path| match path.kind {
-                    MemberPathKind::Direct => "当前选中直连",
-                    MemberPathKind::Relay => "当前选中中继",
-                },
+            let selected = session.paths.iter().find(|path| path.selected).map_or_else(
+                || "当前未选中数据路径".to_owned(),
+                |path| format!("当前选中{}", path_label(path, devices)),
             );
             row = row.child(text(format!(
                 "1 条会话 · {} 条数据路径 · {selected}",
@@ -322,10 +329,7 @@ impl Panel {
         if expanded && let Some(session) = &link.session {
             for path in &session.paths {
                 let selected = if path.selected { " · 已选中" } else { "" };
-                let kind = match path.kind {
-                    MemberPathKind::Direct => "直连",
-                    MemberPathKind::Relay => "中继",
-                };
+                let kind = path_label(path, devices);
                 let rtt = path
                     .quality
                     .rtt_us
@@ -346,6 +350,16 @@ impl Panel {
             row = row.child(text("Ping 进行中…"));
         }
         row.into_element()
+    }
+}
+
+fn path_label(path: &miopunch_native_probe::native_client::MemberLinkPath, devices: &[node::Device]) -> String {
+    if let Some(via) = path.relay_via {
+        return format!("经 {} 中继", peer_label(devices, &via.to_string()));
+    }
+    match path.kind {
+        MemberPathKind::Direct => "直连".into(),
+        MemberPathKind::Relay => "中继".into(),
     }
 }
 

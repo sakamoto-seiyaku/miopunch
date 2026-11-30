@@ -590,7 +590,7 @@ impl BrowserNetwork {
             return Err(error("Web request body too large"));
         }
         let peer = peer.parse().map_err(error)?;
-        let address = self.target_address(peer)?;
+        let address = self.service_target_address(peer)?;
         let dialer = self.service_dialer();
         let budget = self.caller_budget;
         let gate = self.gate.clone();

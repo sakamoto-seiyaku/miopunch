@@ -1,8 +1,7 @@
 //! Browser client of the existing, explicitly enabled one-hop MID1 data service.
 //! The outer link is an already qualified member/1 M; inner QUIC datagrams stay
 //! opaque. No signaling address or successful transport handshake grants membership.
-#[path = "member_data_wire.rs"]
-mod wire;
+use crate::member_data_wire::{self as wire, Budget};
 pub(super) const DATA_TRANSPORT_ID: u64 = wire::DATA_TRANSPORT_ID;
 
 use crate::connection_coordinator::AttemptContext;
@@ -435,34 +434,6 @@ async fn forward(
     .fuse();
     futures_util::pin_mut!(receive, transmit);
     futures_util::select_biased! { result = receive => result, result = transmit => result }
-}
-
-struct Budget {
-    started: n0_future::time::Instant,
-    bytes: usize,
-    packets: usize,
-}
-impl Budget {
-    fn new() -> Self {
-        Self {
-            started: n0_future::time::Instant::now(),
-            bytes: 0,
-            packets: 0,
-        }
-    }
-    fn take(&mut self, bytes: usize) -> bool {
-        if self.started.elapsed() >= Duration::from_secs(1) {
-            *self = Self::new();
-        }
-        if self.bytes.saturating_add(bytes) > wire::BYTES_PER_SECOND
-            || self.packets >= wire::PACKETS_PER_SECOND
-        {
-            return false;
-        }
-        self.bytes += bytes;
-        self.packets += 1;
-        true
-    }
 }
 
 #[derive(Debug)]

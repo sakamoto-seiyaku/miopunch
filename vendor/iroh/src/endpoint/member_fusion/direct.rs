@@ -150,8 +150,12 @@ impl PathCandidates {
         })
     }
 
-    fn has_qualified_direct(&self) -> bool {
+    pub(super) fn has_qualified_direct(&self) -> bool {
         *self.healthy_direct.borrow()
+    }
+
+    pub(super) fn is_direct(&self, address: &TransportAddr) -> bool {
+        address.is_ip() || matches!(address, TransportAddr::Custom(address) if self.direct == Some(address.id()))
     }
 
     async fn initiate(&self, connection: &Connection) -> io::Result<()> {

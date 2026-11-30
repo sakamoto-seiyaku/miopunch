@@ -7,6 +7,7 @@ use super::{
     restricted::{AdmissionOutcome, BoxFuture, DynEndpointAdmission},
 };
 use n0_future::time::{self, Duration, Instant};
+use futures_util::{Stream, StreamExt, stream as streams};
 use std::{
     collections::HashMap,
     io,
@@ -197,6 +198,16 @@ impl MemberFusionEndpoint {
     }
     /// Join a pending dial or reuse the selected session for this peer.
     pub async fn connect(&self, target: super::EndpointAddr) -> io::Result<MemberConnection> {
+        self.connect_with_relay_candidates(target, streams::empty()).await
+    }
+
+    /// Race ordinary bootstrap with discovered member relay routes under
+    /// the same shared dial and selection.
+    pub async fn connect_with_relay_candidates(
+        &self,
+        target: super::EndpointAddr,
+        candidates: impl Stream<Item = iroh_base::CustomAddr> + Send + 'static,
+    ) -> io::Result<MemberConnection> {
         let peer = self.0.fusion.peer(target.id);
         let mut changed = peer.changed.subscribe();
         let dial = {
@@ -215,19 +226,7 @@ impl MemberFusionEndpoint {
                     n0_future::task::spawn(async move {
                         let result = tokio::select! {
                             _ = dial.cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),
-                            result = async {
-                                let connecting = endpoint.0.endpoint.connect_with_opts(target, &endpoint.0.alpn,
-                                    ConnectOptions::new().with_caller_deadline(Instant::now() + endpoint.0.setup))
-                                    .await.map_err(io::Error::other)?;
-                                connecting.await.map(|_| ()).map_err(|error| {
-                                    let kind = match &error {
-                                        ConnectingError::AdmissionFailed { reason, .. } => reason.kind(),
-                                        ConnectingError::LocallyRejected { .. } => io::ErrorKind::PermissionDenied,
-                                        _ => io::ErrorKind::NotConnected,
-                                    };
-                                    io::Error::new(kind, error)
-                                })
-                            } => result,
+                            result = endpoint.dial_routes(target, candidates) => result,
                         };
                         let mut state = peer.state.lock().expect("member peer lock");
                         dial.state.lock().expect("member dial lock").result =
@@ -265,6 +264,46 @@ impl MemberFusionEndpoint {
         })
         .await
         .map_err(|_| io::ErrorKind::TimedOut)?
+    }
+
+    async fn dial_routes(
+        &self,
+        target: super::EndpointAddr,
+        candidates: impl Stream<Item = iroh_base::CustomAddr>,
+    ) -> io::Result<()> {
+        let deadline = Instant::now() + self.0.setup;
+        let id = target.id;
+        let connect = |address, route| async move {
+            let mut options = ConnectOptions::new().with_caller_deadline(deadline);
+            if let Some(route) = route {
+                options = options.with_bootstrap_route(route);
+            }
+            let connecting = self.0.endpoint.connect_with_opts(address, &self.0.alpn, options)
+                .await.map_err(io::Error::other)?;
+            connecting.await.map(|_| ()).map_err(|error| {
+                let kind = match &error {
+                    ConnectingError::AdmissionFailed { reason, .. } => reason.kind(),
+                    ConnectingError::LocallyRejected { .. } => io::ErrorKind::PermissionDenied,
+                    _ => io::ErrorKind::NotConnected,
+                };
+                io::Error::new(kind, error)
+            })
+        };
+        let member = candidates.map(|address| {
+            let route = TransportAddr::Custom(address);
+            connect(super::EndpointAddr::new(id).with_addrs([route.clone()]), Some(route))
+        }).buffer_unordered(16);
+        let results = streams::select(streams::once(connect(target, None)), member);
+        futures_util::pin_mut!(results);
+        let mut failure = io::Error::from(io::ErrorKind::NotConnected);
+        while let Some(result) = results.next().await {
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Err(error),
+                Err(error) => failure = error,
+            }
+        }
+        Err(failure)
     }
     /// Receive the next selected session independently of its dialing direction.
     pub async fn accept(&self) -> Option<Result<MemberConnection, ConnectingError>> {
@@ -447,7 +486,17 @@ impl MemberConnection {
     }
     /// Open an independent ordinary business stream.
     pub async fn open_bi(&self) -> io::Result<MemberStream> {
-        let mut lease = self.0.activity.lease(StreamKind::Business)?;
+        self.open(StreamKind::Business).await
+    }
+
+    /// Open a relay stream on this connection without claiming a business or
+    /// maintenance activity lease.
+    pub async fn open_relay_bi(&self) -> io::Result<MemberStream> {
+        self.open(StreamKind::Relay).await
+    }
+
+    async fn open(&self, kind: StreamKind) -> io::Result<MemberStream> {
+        let mut lease = self.0.activity.lease(kind)?;
         let (mut send, recv) = self
             .0
             .connection
@@ -457,12 +506,13 @@ impl MemberConnection {
         if let Some(lease) = &mut lease {
             lease.claim_path(&send)?;
         }
-        send.write_all(&[StreamKind::Business as u8])
+        send.write_all(&[kind as u8])
             .await
             .map_err(io::Error::other)?;
         Ok(MemberStream {
             send,
             recv,
+            kind,
             lease: MemberStreamLease(lease),
         })
     }
@@ -491,7 +541,7 @@ pub struct IncomingMemberStream {
 impl IncomingMemberStream {
     /// Receive the next selected session independently of its dialing direction.
     pub async fn accept(mut self) -> io::Result<MemberStream> {
-        let kind = StreamKind::business_kind(read_stream_kind(&mut self.recv).await?)?;
+        let kind = StreamKind::dispatched_kind(read_stream_kind(&mut self.recv).await?)?;
         let mut lease = self.connection.0.activity.lease(kind)?;
         if let Some(lease) = &mut lease {
             lease.claim_path(&self.send)?;
@@ -500,6 +550,7 @@ impl IncomingMemberStream {
         Ok(MemberStream {
             send: self.send,
             recv: self.recv,
+            kind,
             lease: MemberStreamLease(lease),
         })
     }
@@ -509,9 +560,15 @@ impl IncomingMemberStream {
 pub struct MemberStream {
     send: SendStream,
     recv: RecvStream,
+    kind: StreamKind,
     lease: MemberStreamLease,
 }
 impl MemberStream {
+    /// Whether the stream belongs to the member relay transport.
+    pub fn is_relay(&self) -> bool {
+        self.kind == StreamKind::Relay
+    }
+
     /// Whether this stream carries a local business-activity lease.
     pub fn is_business(&self) -> bool {
         self.lease.0.as_ref().is_some_and(ActivityLease::is_business)

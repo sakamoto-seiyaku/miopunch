@@ -72,6 +72,10 @@ pub mod management_recovery_wire;
 #[path = "../../src/migration_progress.rs"]
 mod migration_progress;
 mod member_data;
+#[path = "../../src/member_data_wire.rs"]
+mod member_data_wire;
+#[path = "../../src/shared_member_relay.rs"]
+mod shared_member_relay;
 #[path = "../../src/member_path_protocol.rs"]
 pub mod member_path_protocol;
 mod mqtt;

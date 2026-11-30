@@ -103,6 +103,8 @@ pub enum Action {
     #[cfg(windows)]
     StopPing(NetworkAnchor, EndpointId),
     #[cfg(windows)]
+    MemberDataRelayEnabled(bool),
+    #[cfg(windows)]
     Quit(oneshot::Sender<Result<(), String>>),
 }
 
@@ -262,6 +264,10 @@ impl Controller {
             }
             #[cfg(windows)]
             Action::StopPing(network, peer) => self.links.stop_ping(&self.state, network, peer),
+            #[cfg(windows)]
+            Action::MemberDataRelayEnabled(enabled) => {
+                self.client()?.set_member_data_relay_enabled(enabled).await?;
+            }
             Action::Create(name) => {
                 let alias = optional_alias(&name)?;
                 self.require_new()?;

@@ -739,6 +739,7 @@ impl NativeNetwork {
             &resources,
             false,
             MemberProtocols::Raw,
+            None,
             #[cfg(feature = "rtc-probe")]
             None,
             None,
@@ -756,7 +757,7 @@ impl NativeNetwork {
         rtc: crate::rtc_transport::RtcTransport,
     ) -> Result<RestrictedEndpoint, NodeError> {
         let resources = self.resource_configuration()?;
-        self.bind_endpoint_with_resources(builder, &resources, false, MemberProtocols::Raw, Some(rtc), None)
+        self.bind_endpoint_with_resources(builder, &resources, false, MemberProtocols::Raw, None, Some(rtc), None)
             .await
             .map(|(endpoint, _, _, _, _, _)| endpoint)
     }
@@ -767,6 +768,7 @@ impl NativeNetwork {
         resources: &crate::resources::ResourceConfig,
         configured_startup: bool,
         protocols: MemberProtocols,
+        member_relay: Option<&crate::member_relay_provider::MemberRelayProvider>,
         #[cfg(feature = "rtc-probe")] rtc: Option<crate::rtc_transport::RtcTransport>,
         contact_override: Option<Arc<crate::mqtt_transport::MqttTransport>>,
     ) -> Result<
@@ -815,10 +817,15 @@ impl NativeNetwork {
         let rtc_installed = rtc.is_some();
         #[cfg(not(feature = "rtc-probe"))]
         let rtc_installed = false;
-        let (mut builder, tcp) = resources.configure_with_tcp_and_rtc(builder, rtc_installed)?;
-        if resources.allows_member_data_relay() {
+        let relay_transport = member_relay.map(|relay| relay.transport.clone());
+        let (mut builder, tcp) =
+            resources.configure_with_tcp_and_rtc(builder, rtc_installed, relay_transport.clone())?;
+        if relay_transport.is_some() || resources.allows_member_data_relay() {
             self.gate
                 .register_data_carrier(crate::member_transport::DATA_TRANSPORT_ID);
+        }
+        if let Some(transport) = &relay_transport {
+            builder = builder.add_custom_transport(Arc::new(transport.clone()));
         }
         let mut mqtt = Vec::new();
         let mut contact_listener = None;
@@ -985,7 +992,7 @@ impl NativeNetwork {
         );
         let (endpoint, fusion) = if protocols != MemberProtocols::Raw {
             let (endpoint, fusion) = self
-                .bind_shared_member_fusion(builder, resources, tcp_punch, coordinator)
+                .bind_shared_member_fusion(builder, resources, tcp_punch, coordinator, relay_transport)
                 .await?;
             (endpoint, Some(fusion))
         } else {
@@ -1195,6 +1202,8 @@ impl NativeNetwork {
         let rtc_installed = rtc.is_some();
         #[cfg(not(feature = "rtc-probe"))]
         let rtc_installed = false;
+        let member_relay = (protocols == MemberProtocols::Shared)
+            .then(|| crate::member_relay_provider::MemberRelayProvider::new(self.gate.clone(), &config));
         let (endpoint, tcp, mqtt, contact_listener, native, fusion) = self
             .bind_endpoint_with_resources(
                 builder
@@ -1208,6 +1217,7 @@ impl NativeNetwork {
                 &config,
                 true,
                 protocols,
+                member_relay.as_ref(),
                 #[cfg(feature = "rtc-probe")]
                 rtc.clone(),
                 contact_override,
@@ -1232,6 +1242,7 @@ impl NativeNetwork {
         }
         resources.member_contacts = Some(member_contacts);
         resources.member_fusion = fusion.map(|endpoint| (endpoint, self.gate.clone()));
+        resources.member_relay = member_relay;
         if !resources.recovery_origins().is_empty() {
             resources
                 .endpoint()

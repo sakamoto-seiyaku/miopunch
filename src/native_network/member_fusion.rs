@@ -98,6 +98,7 @@ impl NativeNetwork {
                     gate: self.gate.with_message_bootstrap(),
                     resources,
                     allow_custom: false,
+                    member_relay: None,
                     coordinator: None,
                     udp: self.udp.fusion_permission(),
                     udp_config,
@@ -116,6 +117,7 @@ impl NativeNetwork {
         resources: &ResourceConfig,
         tcp: Option<crate::tcp_punch::TcpPunch>,
         coordinator: crate::connection_coordinator::CoordinatorHook,
+        member_relay: Option<crate::shared_member_relay::MemberRelay>,
     ) -> Result<(RestrictedEndpoint, MemberFusionEndpoint), NodeError> {
         self.gate
             .register_protocol(FUSED_MEMBER_ALPN, ProtocolScope::Member);
@@ -126,6 +128,7 @@ impl NativeNetwork {
                     gate: self.gate.with_message_bootstrap(),
                     resources: resources.clone(),
                     allow_custom: true,
+                    member_relay,
                     coordinator: Some(coordinator),
                     udp: self.udp.fusion_permission(),
                     udp_config: self.udp.fusion_config(resources)?,
@@ -236,6 +239,7 @@ struct Authorization {
     gate: AdmissionGate,
     resources: ResourceConfig,
     allow_custom: bool,
+    member_relay: Option<crate::shared_member_relay::MemberRelay>,
     udp: Arc<AtomicBool>,
     udp_config: MemberUdpConfig,
     tcp: Option<crate::tcp_punch::TcpPunch>,
@@ -385,8 +389,9 @@ impl MemberFusionAdmission for Authorization {
             iroh::TransportAddr::Relay(_) => true,
             iroh::TransportAddr::Ip(_) => self.ip_data_enabled(),
             iroh::TransportAddr::Custom(addr) => match addr.id() {
-                crate::tcp_transport::DATA_TRANSPORT_ID
-                | crate::member_transport::DATA_TRANSPORT_ID => self.resources.allows_custom(addr),
+                crate::tcp_transport::DATA_TRANSPORT_ID => self.resources.allows_custom(addr),
+                crate::member_transport::DATA_TRANSPORT_ID => self.member_relay.as_ref()
+                    .map_or_else(|| self.resources.allows_custom(addr), |relay| relay.permits_address(addr)),
                 id => self.allow_custom && !ResourceConfig::is_restricted_contact_carrier(id),
             },
             _ => false,
@@ -400,7 +405,7 @@ impl MemberFusionAdmission for Authorization {
             .filter(|id| match *id {
                 crate::tcp_transport::DATA_TRANSPORT_ID => !self.resources.tcp_direct_disabled,
                 crate::member_transport::DATA_TRANSPORT_ID => {
-                    self.resources.allows_member_data_relay()
+                    self.member_relay.is_some() || self.resources.allows_member_data_relay()
                 }
                 id => self.allow_custom && !ResourceConfig::is_restricted_contact_carrier(id),
             })
@@ -412,8 +417,7 @@ impl MemberFusionAdmission for Authorization {
     }
 
     fn member_relay_transport(&self) -> Option<u64> {
-        self.resources
-            .allows_member_data_relay()
+        (self.member_relay.is_some() || self.resources.allows_member_data_relay())
             .then_some(crate::member_transport::DATA_TRANSPORT_ID)
     }
 

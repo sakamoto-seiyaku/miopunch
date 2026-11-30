@@ -1,0 +1,620 @@
+//! The MID1 consumer on a selected native or browser member session.
+use crate::member_data_wire::{self as wire, Budget, Route};
+use futures_util::{Stream, StreamExt, stream};
+use iroh::{
+    EndpointId, TransportAddr,
+    endpoint::{
+        MemberConnection, MemberStream, WeakConnectionHandle,
+        transports::{CustomEndpoint, CustomSender, CustomTransport, RecvInfo, Transmit},
+    },
+};
+use iroh_base::CustomAddr;
+use n0_future::time::timeout;
+use n0_watcher::{Direct, Watchable};
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio_util::sync::CancellationToken;
+
+pub(crate) const FIND: u8 = 0;
+pub(crate) const ATTACH: u8 = 1;
+pub(crate) const OFFER: u8 = 2;
+pub(crate) const STREAM_SETUP: Duration = Duration::from_secs(5);
+
+pub(crate) fn relay_address(via: EndpointId, route: Route) -> CustomAddr {
+    CustomAddr::from_parts(
+        wire::DATA_TRANSPORT_ID,
+        &wire::address_data(via.as_bytes(), route),
+    )
+}
+
+pub(crate) fn relay_via(address: &CustomAddr) -> Option<EndpointId> {
+    if address.id() != wire::DATA_TRANSPORT_ID || address.data().len() != 48 {
+        return None;
+    }
+    EndpointId::from_bytes(address.data()[..32].try_into().ok()?).ok()
+}
+
+fn is_member_relay(address: &TransportAddr) -> bool {
+    matches!(address, TransportAddr::Custom(address) if address.id() == wire::DATA_TRANSPORT_ID)
+}
+
+fn has_member_relay(connection: &MemberConnection) -> bool {
+    connection
+        .paths()
+        .iter()
+        .any(|path| is_member_relay(path.remote_addr()))
+}
+
+pub(crate) fn eligible_outer(connection: &MemberConnection) -> bool {
+    connection.close_reason().is_none()
+        && !has_member_relay(connection)
+        && connection
+            .paths()
+            .iter()
+            .any(|path| path.is_selected() || path.stats().acknowledgment.is_some())
+}
+
+pub(crate) async fn read_operation(stream: &mut MemberStream) -> io::Result<u8> {
+    let mut operation = [0];
+    timeout(STREAM_SETUP, stream.streams().1.read_exact(&mut operation))
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
+        .map_err(io::Error::other)?;
+    Ok(operation[0])
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Outer {
+    pub(crate) connection: MemberConnection,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) register: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Debug)]
+struct Packet {
+    route: Route,
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct Received {
+    via: EndpointId,
+    link: Arc<Link>,
+    packet: Packet,
+    _queue_slot: OwnedSemaphorePermit,
+}
+
+#[derive(Debug)]
+struct Link {
+    route: Route,
+    original: WeakConnectionHandle,
+    stopped: CancellationToken,
+    outbound: mpsc::Sender<Packet>,
+}
+
+impl Link {
+    fn live(&self) -> bool {
+        !self.stopped.is_cancelled() && self.original.is_open()
+    }
+}
+
+#[derive(Debug)]
+struct State {
+    enabled: Option<CancellationToken>,
+    outers: BTreeMap<EndpointId, Outer>,
+    links: BTreeMap<EndpointId, Arc<Link>>,
+    incoming: Option<mpsc::UnboundedSender<Received>>,
+}
+
+#[derive(Debug)]
+struct Shared {
+    state: Mutex<State>,
+    addresses: Watchable<Vec<CustomAddr>>,
+    topology: watch::Sender<()>,
+}
+
+/// One endpoint transport whose registrations come and go with its outer sessions.
+#[derive(Clone, Debug)]
+pub(crate) struct MemberRelay(Arc<Shared>);
+
+impl MemberRelay {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self(Arc::new(Shared {
+            state: Mutex::new(State {
+                enabled: enabled.then(CancellationToken::new),
+                outers: BTreeMap::new(),
+                links: BTreeMap::new(),
+                incoming: None,
+            }),
+            addresses: Watchable::new(Vec::new()),
+            topology: watch::Sender::new(()),
+        }))
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.0.state.lock().unwrap().enabled.is_some()
+    }
+
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        {
+            let mut state = self.0.state.lock().unwrap();
+            if enabled == state.enabled.is_some() {
+                return;
+            }
+            if let Some(epoch) = state.enabled.take() {
+                epoch.cancel();
+            }
+            state.links.clear();
+            self.publish(&state);
+            state.enabled = enabled.then(CancellationToken::new);
+        }
+        self.wake_topology();
+    }
+
+    fn wake_topology(&self) {
+        self.0.topology.send_modify(|_| {});
+    }
+
+    pub(crate) fn track(&self, connection: &MemberConnection) -> OuterRegistration {
+        let peer = connection.remote_id();
+        let mut state = self.0.state.lock().unwrap();
+        Self::retire_link(&mut state, peer);
+        state.outers.insert(
+            peer,
+            Outer {
+                connection: connection.clone(),
+                #[cfg(not(target_arch = "wasm32"))]
+                register: Default::default(),
+            },
+        );
+        self.publish(&state);
+        drop(state);
+        self.wake_topology();
+        OuterRegistration {
+            relay: self.clone(),
+            peer,
+            stable: connection.stable_id(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn outer(&self, peer: EndpointId) -> Option<Outer> {
+        self.0.state.lock().unwrap().outers.get(&peer).cloned()
+    }
+
+    fn retire_link(state: &mut State, via: EndpointId) {
+        if let Some(link) = state.links.remove(&via) {
+            link.stopped.cancel();
+        }
+    }
+
+    fn publish(&self, state: &State) {
+        let _ = self.0.addresses.set(
+            state
+                .links
+                .iter()
+                .filter(|(_, link)| link.live())
+                .map(|(via, link)| relay_address(*via, link.route))
+                .collect(),
+        );
+    }
+
+    fn link(&self, via: EndpointId) -> Option<Arc<Link>> {
+        self.0
+            .state
+            .lock()
+            .unwrap()
+            .links
+            .get(&via)
+            .filter(|link| link.live())
+            .cloned()
+    }
+
+    pub(crate) fn permits_address(&self, address: &CustomAddr) -> bool {
+        relay_via(address).is_some_and(|via| self.link(via).is_some())
+    }
+
+    /// Find a route through each current outer session within the caller's
+    /// existing budget. Slow or full providers do not stall the other lanes.
+    pub(crate) fn candidates(
+        &self,
+        peer: EndpointId,
+    ) -> Option<impl Stream<Item = CustomAddr> + use<>> {
+        let (epoch, mut outers) = {
+            let state = self.0.state.lock().unwrap();
+            let outers = state
+                .outers
+                .iter()
+                .filter(|(via, _)| **via != peer)
+                .map(|(_, outer)| outer.connection.clone())
+                .collect::<Vec<_>>();
+            (state.enabled.clone()?, outers)
+        };
+        outers.retain(eligible_outer);
+        if outers.is_empty() {
+            return None;
+        }
+        let relay = self.clone();
+        let register = move |outer: MemberConnection| {
+            let relay = relay.clone();
+            let epoch = epoch.clone();
+            async move {
+                if !eligible_outer(&outer) {
+                    return None;
+                }
+                let request = async {
+                    let mut stream = outer.open_relay_bi().await?;
+                    let (send, recv) = stream.streams();
+                    send.write_all(&[FIND]).await?;
+                    send.write_all(peer.as_bytes()).await?;
+                    send.finish().map_err(io::Error::other)?;
+                    let mut route = [0; 16];
+                    recv.read_exact(&mut route)
+                        .await
+                        .map_err(io::Error::other)?;
+                    let addr = relay_address(outer.remote_id(), route);
+                    if !relay.permits_address(&addr) {
+                        return Err(io::ErrorKind::NotConnected.into());
+                    }
+                    Ok::<_, io::Error>(addr)
+                };
+                tokio::select! {
+                    biased;
+                    _ = epoch.cancelled() => None,
+                    result = timeout(STREAM_SETUP, request) => result.ok()?.ok(),
+                }
+            }
+        };
+        Some(
+            stream::iter(outers)
+                .map(register)
+                .buffer_unordered(16)
+                .filter_map(std::future::ready),
+        )
+    }
+
+    /// Offer a setup result to the original QUIC dialer, which alone can
+    /// open a path. The fallback stream itself carries no application bytes.
+    async fn offer(&self, connection: &MemberConnection, address: &CustomAddr) -> io::Result<()> {
+        let via = relay_via(address).ok_or(io::ErrorKind::InvalidData)?;
+        let link = self.link(via).ok_or(io::ErrorKind::NotConnected)?;
+        let mut stream = connection.open_relay_bi().await?;
+        let send = stream.streams().0;
+        send.write_all(&[OFFER]).await?;
+        send.write_all(relay_address(via, link.route).data())
+            .await?;
+        send.finish().map_err(io::Error::other)
+    }
+
+    pub(crate) async fn receive_offer(
+        &self,
+        connection: &MemberConnection,
+        mut stream: MemberStream,
+    ) -> io::Result<CustomAddr> {
+        if !connection.side().is_client() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut bytes = [0; 48];
+        timeout(STREAM_SETUP, stream.streams().1.read_exact(&mut bytes))
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)?
+            .map_err(io::Error::other)?;
+        let address = CustomAddr::from_parts(wire::DATA_TRANSPORT_ID, &bytes);
+        if !self.permits_address(&address) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        Ok(address)
+    }
+
+    /// Follow original path and topology changes. One attempt is bounded by
+    /// the existing setup budget and carries no lease across attempts.
+    pub(crate) async fn maintain<F: Future<Output = ()> + Send>(
+        &self,
+        connection: &MemberConnection,
+        budget: Duration,
+        needs_relay: impl Fn() -> bool,
+        mut candidate: impl FnMut(CustomAddr) -> F,
+    ) {
+        let mut topology = self.0.topology.subscribe();
+        let mut paths = connection.connection().path_events();
+        loop {
+            if self.link(connection.remote_id()).is_none()
+                && !has_member_relay(connection)
+                && needs_relay()
+                && let Some(addresses) = self.candidates(connection.remote_id())
+            {
+                let attempt = async {
+                    futures_util::pin_mut!(addresses);
+                    while let Some(address) = addresses.next().await {
+                        if !needs_relay() || has_member_relay(connection) {
+                            break;
+                        }
+                        if connection.side().is_client() {
+                            candidate(address).await;
+                        } else if self.offer(connection, &address).await.is_ok() {
+                            break;
+                        }
+                    }
+                };
+                let _ = timeout(budget, attempt).await;
+            }
+            tokio::select! {
+                result = topology.changed() => { if result.is_err() { return; } }
+                event = paths.next() => { if event.is_none() { return; } }
+                _ = connection.closed() => return,
+            }
+        }
+    }
+
+    /// Attach on the same selected outer session. The provider may use the
+    /// new token after it receives our ready byte.
+    pub(crate) async fn attach(
+        &self,
+        outer: &MemberConnection,
+        stream: MemberStream,
+    ) -> io::Result<()> {
+        let via = outer.remote_id();
+        if !eligible_outer(outer) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let (epoch, incoming) = {
+            let state = self.0.state.lock().unwrap();
+            (
+                state
+                    .enabled
+                    .clone()
+                    .ok_or(io::ErrorKind::PermissionDenied)?,
+                state.incoming.clone().ok_or(io::ErrorKind::NotConnected)?,
+            )
+        };
+        let route = rand::random();
+        let (mut send, mut recv, _) = stream.into_parts();
+        let handshake = async {
+            send.write_all(&wire::hello(route)).await?;
+            let mut ack = [0; 4];
+            recv.read_exact(&mut ack).await.map_err(io::Error::other)?;
+            if &ack != wire::MAGIC {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok::<_, io::Error>(())
+        };
+        tokio::select! {
+            biased;
+            _ = epoch.cancelled() => return Err(io::ErrorKind::PermissionDenied.into()),
+            result = timeout(STREAM_SETUP, handshake) => result.map_err(|_| io::ErrorKind::TimedOut)??,
+        }
+        let (outbound, mut sending) = mpsc::channel::<Packet>(wire::QUEUE_DEPTH);
+        let link = Arc::new(Link {
+            route,
+            original: outer.connection().weak_handle(),
+            stopped: epoch.child_token(),
+            outbound,
+        });
+        {
+            let mut state = self.0.state.lock().unwrap();
+            if !link.live()
+                || !state
+                    .outers
+                    .get(&via)
+                    .is_some_and(|current| current.connection.stable_id() == outer.stable_id())
+            {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+            Self::retire_link(&mut state, via);
+            state.links.insert(via, link.clone());
+            self.publish(&state);
+        }
+        let registration = LinkRegistration {
+            relay: self.clone(),
+            via,
+            link: link.clone(),
+        };
+        let outer = outer.clone();
+        n0_future::task::spawn(async move {
+            let _registration = registration;
+            let slots = Arc::new(Semaphore::new(wire::QUEUE_DEPTH));
+            let invalid = async {
+                let mut events = outer.connection().path_events();
+                while eligible_outer(&outer) && events.next().await.is_some() {}
+            };
+            let transmit = async {
+                timeout(STREAM_SETUP, send.write_all(&[1]))
+                    .await
+                    .map_err(|_| io::ErrorKind::TimedOut)??;
+                let mut budget = Budget::new();
+                while let Some(packet) = sending.recv().await {
+                    if budget.take(packet.bytes.len()) {
+                        send.write_all(&wire::header(packet.route, packet.bytes.len())?)
+                            .await?;
+                        send.write_all(&packet.bytes).await?;
+                    }
+                }
+                Ok::<_, io::Error>(())
+            };
+            let receive = async {
+                loop {
+                    let mut header = [0; 18];
+                    recv.read_exact(&mut header)
+                        .await
+                        .map_err(io::Error::other)?;
+                    let (route, length) = wire::parse_header(&header)?;
+                    let mut bytes = vec![0; length];
+                    recv.read_exact(&mut bytes)
+                        .await
+                        .map_err(io::Error::other)?;
+                    if let Ok(slot) = slots.clone().try_acquire_owned()
+                        && incoming
+                            .send(Received {
+                                via,
+                                link: link.clone(),
+                                packet: Packet { route, bytes },
+                                _queue_slot: slot,
+                            })
+                            .is_err()
+                    {
+                        return Ok::<_, io::Error>(());
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = link.stopped.cancelled() => {},
+                _ = outer.closed() => {},
+                _ = invalid => {},
+                _ = transmit => {},
+                _ = receive => {},
+            }
+        });
+        Ok(())
+    }
+}
+
+pub(crate) struct OuterRegistration {
+    relay: MemberRelay,
+    peer: EndpointId,
+    stable: usize,
+}
+
+impl Drop for OuterRegistration {
+    fn drop(&mut self) {
+        let mut state = self.relay.0.state.lock().unwrap();
+        if state
+            .outers
+            .get(&self.peer)
+            .is_some_and(|outer| outer.connection.stable_id() == self.stable)
+        {
+            state.outers.remove(&self.peer);
+            MemberRelay::retire_link(&mut state, self.peer);
+            self.relay.publish(&state);
+            drop(state);
+            self.relay.wake_topology();
+        }
+    }
+}
+
+struct LinkRegistration {
+    relay: MemberRelay,
+    via: EndpointId,
+    link: Arc<Link>,
+}
+
+impl Drop for LinkRegistration {
+    fn drop(&mut self) {
+        self.link.stopped.cancel();
+        let mut state = self.relay.0.state.lock().unwrap();
+        if state
+            .links
+            .get(&self.via)
+            .is_some_and(|other| Arc::ptr_eq(other, &self.link))
+        {
+            state.links.remove(&self.via);
+            self.relay.publish(&state);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RelayEndpoint {
+    relay: MemberRelay,
+    incoming: mpsc::UnboundedReceiver<Received>,
+}
+
+impl CustomTransport for MemberRelay {
+    fn bind(&self) -> io::Result<Box<dyn CustomEndpoint>> {
+        let mut state = self.0.state.lock().unwrap();
+        if state.incoming.is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let (send, incoming) = mpsc::unbounded_channel();
+        state.incoming = Some(send);
+        Ok(Box::new(RelayEndpoint {
+            relay: self.clone(),
+            incoming,
+        }))
+    }
+}
+
+impl CustomEndpoint for RelayEndpoint {
+    fn watch_local_addrs(&self) -> Direct<Vec<CustomAddr>> {
+        self.relay.0.addresses.watch()
+    }
+
+    fn create_sender(&self) -> Arc<dyn CustomSender> {
+        Arc::new(self.relay.clone())
+    }
+
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &mut [io::IoSliceMut<'_>],
+        metas: &mut [noq_udp::RecvMeta],
+        infos: &mut [RecvInfo],
+    ) -> Poll<io::Result<usize>> {
+        if bufs.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        loop {
+            let Some(frame) = std::task::ready!(self.incoming.poll_recv(cx)) else {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            };
+            if frame.link.live() && frame.packet.bytes.len() <= bufs[0].len() {
+                let length = frame.packet.bytes.len();
+                bufs[0][..length].copy_from_slice(&frame.packet.bytes);
+                metas[0].len = length;
+                metas[0].stride = length;
+                infos[0] = RecvInfo::new(
+                    relay_address(frame.via, frame.packet.route),
+                    Some(relay_address(frame.via, frame.link.route)),
+                );
+                return Poll::Ready(Ok(1));
+            }
+        }
+    }
+}
+
+impl CustomSender for MemberRelay {
+    fn is_valid_send_addr(&self, address: &CustomAddr) -> bool {
+        self.permits_address(address)
+    }
+
+    fn can_bootstrap_connection(&self, address: &CustomAddr) -> bool {
+        self.permits_address(address)
+    }
+
+    fn poll_send(
+        &self,
+        _cx: &mut Context<'_>,
+        destination: &CustomAddr,
+        source: Option<&CustomAddr>,
+        transmit: &Transmit<'_>,
+    ) -> Poll<io::Result<()>> {
+        let Some((via, link)) =
+            relay_via(destination).and_then(|via| self.link(via).map(|link| (via, link)))
+        else {
+            return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+        };
+        if source.is_some_and(|source| source != &relay_address(via, link.route)) {
+            return Poll::Ready(Err(io::ErrorKind::AddrNotAvailable.into()));
+        }
+        if transmit.contents.is_empty() || transmit.contents.len() > wire::MAX_DATAGRAM {
+            return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+        }
+        let route = destination.data()[32..]
+            .try_into()
+            .expect("validated MID1 address");
+        let result = link.outbound.try_send(Packet {
+            route,
+            bytes: transmit.contents.to_vec(),
+        });
+        Poll::Ready(match result {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(io::ErrorKind::NotConnected.into()),
+        })
+    }
+}

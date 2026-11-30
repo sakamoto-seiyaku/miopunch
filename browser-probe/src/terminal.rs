@@ -377,7 +377,7 @@ impl BrowserNetwork {
                     Err(_) if connection.network_interrupted() => {
                         let at = business.begin_recovery();
                         let dialer = self.service_dialer();
-                        let address = self.target_address(target)?;
+                        let address = self.service_target_address(target)?;
                         let (_, stream, ready) = n0_future::time::timeout(
                             at.saturating_duration_since(n0_future::time::Instant::now()),
                             self.terminal.reopen(
@@ -429,7 +429,7 @@ impl BrowserNetwork {
         let runtime = self.terminal.clone();
         let gate = self.gate.clone();
         let dialer = self.service_dialer();
-        let address = self.target_address(target)?;
+        let address = self.service_target_address(target)?;
         wasm_bindgen_futures::spawn_local(async move {
             let (logical, read, write) = crate::data_stream::DataStream::local(terminal::MAX_BYTES);
             let channel = business;

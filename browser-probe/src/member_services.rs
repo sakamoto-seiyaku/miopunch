@@ -223,6 +223,7 @@ pub(super) struct ServiceDialer {
     member: iroh::endpoint::MemberFusionEndpoint,
     coordinator: crate::connection_coordinator::ConnectionCoordinator,
     gate: BrowserGate,
+    relay: crate::shared_member_relay::MemberRelay,
 }
 impl ServiceDialer {
     pub(super) async fn connect_classified(
@@ -255,9 +256,11 @@ impl ServiceDialer {
         let service =
             service_tag(alpn).ok_or(Failure::Terminal(ConnectError::ProtocolUnsupported))?;
         let work = async {
+            use futures_util::StreamExt;
+            let candidates = futures_util::stream::iter(self.relay.candidates(address.id)).flatten();
             let member = self
                 .member
-                .connect(address.clone())
+                .connect_with_relay_candidates(address.clone(), candidates)
                 .await
                 .map_err(|error| match error.kind() {
                     io::ErrorKind::PermissionDenied => {
@@ -327,6 +330,7 @@ impl BrowserNetwork {
             member: self.member.clone(),
             coordinator: self.connection_coordinator(),
             gate: self.gate.clone(),
+            relay: self.member_relay.clone(),
         }
     }
     pub(super) async fn connect_service(
@@ -335,14 +339,24 @@ impl BrowserNetwork {
         alpn: &[u8],
     ) -> Result<ServiceConnection, JsValue> {
         self.check_store().await?;
+        let address = self.service_target_address(peer)?;
         self.service_dialer()
             .connect(
-                self.target_address(peer)?,
+                address,
                 alpn,
                 n0_future::time::Instant::now() + self.caller_budget,
                 tokio_util::sync::CancellationToken::new(),
             )
             .await
+    }
+
+    pub(super) fn service_target_address(&self, peer: iroh::EndpointId) -> Result<EndpointAddr, JsValue> {
+        let saved = self.gate.service_snapshot()?;
+        if self.member_relay.enabled() {
+            saved.service_address_for(peer)
+        } else {
+            saved.address_for(peer)
+        }
     }
 }
 
@@ -350,10 +364,13 @@ pub(super) fn receive_members(
     incoming: &std::rc::Rc<incoming::IncomingDispatcher>,
     member: &iroh::endpoint::MemberFusionEndpoint,
     gate: &BrowserGate,
+    endpoint: &RestrictedEndpoint,
+    relay: &crate::shared_member_relay::MemberRelay,
     files: &std::rc::Rc<files::BrowserFiles>,
     clipboard: &std::rc::Rc<clipboard_host::BrowserClipboard>,
     budget: Duration,
 ) {
+    use crate::shared_member_relay::{ATTACH, OFFER, read_operation};
     incoming.install_active(
         FUSED_MEMBER_ALPN,
         32,
@@ -364,15 +381,25 @@ pub(super) fn receive_members(
     );
     let member = member.clone();
     let gate = gate.clone();
+    let endpoint = endpoint.clone();
+    let relay = relay.clone();
     let files = files.clone();
     let clipboard = clipboard.clone();
     wasm_bindgen_futures::spawn_local(async move {
         while let Some(Ok(connection)) = member.accept().await {
+            let relay_registration = relay.track(&connection);
             let gate = gate.clone();
+            let endpoint = endpoint.clone();
+            let relay = relay.clone();
             let files = files.clone();
             let clipboard = clipboard.clone();
             wasm_bindgen_futures::spawn_local(async move {
+                let _relay_registration = relay_registration;
                 use futures_util::{StreamExt, stream::FuturesUnordered};
+                let relay_paths = relay.maintain(&connection, budget, || !has_direct(&connection), |address| {
+                    validate_relay_path(&endpoint, &gate, &connection, budget, address)
+                });
+                let business = async {
                 let mut handlers = FuturesUnordered::new();
                 loop {
                     let incoming = tokio::select! {
@@ -384,14 +411,28 @@ pub(super) fn receive_members(
                     };
                     let connection = connection.clone();
                     let gate = gate.clone();
+                    let endpoint = endpoint.clone();
+                    let relay = relay.clone();
                     let files = files.clone();
                     let clipboard = clipboard.clone();
                     handlers.push(async move {
-                        let Ok((service, stream)) =
-                            MemberService::accept(incoming, budget).await
-                        else {
+                        let opening = n0_future::time::Instant::now();
+                        let Ok(Ok(mut stream)) = n0_future::time::timeout(budget, incoming.accept()).await else { return };
+                        if stream.is_relay() {
+                            match read_operation(&mut stream).await {
+                                Ok(ATTACH) => { let _ = relay.attach(&connection, stream).await; }
+                                Ok(OFFER) if !has_direct(&connection) => {
+                                    if let Ok(address) = relay.receive_offer(&connection, stream).await {
+                                        validate_relay_path(&endpoint, &gate, &connection, budget, address).await;
+                                    }
+                                }
+                                _ => {}
+                            }
                             return;
-                        };
+                        }
+                        let Ok(Ok((service, stream))) = n0_future::time::timeout(
+                            budget.saturating_sub(opening.elapsed()), MemberService::classify(stream)
+                        ).await else { return };
                         let allowed = gate
                             .service_snapshot()
                             .ok()
@@ -433,7 +474,53 @@ pub(super) fn receive_members(
                         }
                     });
                 }
+                };
+                tokio::select! { _ = business => {}, _ = relay_paths => {} }
             });
         }
     });
+}
+
+fn has_direct(connection: &iroh::endpoint::MemberConnection) -> bool {
+    connection.paths().iter().any(|path| {
+        if !path.is_selected() {
+            return false;
+        }
+        #[cfg(feature = "rtc-probe")]
+        if matches!(path.remote_addr(), iroh::TransportAddr::Custom(address)
+            if address.id() == crate::rtc_transport::TRANSPORT_ID)
+        {
+            return true;
+        }
+        path.is_ip()
+    })
+}
+
+async fn validate_relay_path(
+    endpoint: &RestrictedEndpoint,
+    gate: &BrowserGate,
+    member: &iroh::endpoint::MemberConnection,
+    budget: Duration,
+    address: iroh_base::CustomAddr,
+) {
+    use crate::connection_recovery_core::validate_candidates;
+    if has_direct(member) || member.side().is_server() {
+        return;
+    }
+    let original = member.connection();
+    let control = endpoint.control_handle(original);
+    let target = EndpointAddr::new(member.remote_id()).with_addrs([iroh::TransportAddr::Custom(address)]);
+    let permits = |path: &iroh::TransportAddr| gate.permits_repair_survival(original, path);
+    let check = |_: &Connection, _: &ControlHandle| {
+        if member.close_reason().is_some() || has_direct(member) {
+            Err(io::ErrorKind::Interrupted.into())
+        } else {
+            Ok(())
+        }
+    };
+    let validate = async {
+        let mut path = validate_candidates(endpoint, original, &control, target, &permits, &check).await?;
+        path.retain_candidate()
+    };
+    let _ = n0_future::time::timeout(budget, validate).await;
 }

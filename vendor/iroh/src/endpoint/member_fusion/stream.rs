@@ -13,6 +13,7 @@ pub(super) enum StreamKind {
     DirectTraversal,
     DirectTraversalIpv6,
     PathRepair,
+    Relay,
 }
 
 impl StreamKind {
@@ -31,10 +32,11 @@ impl StreamKind {
         .find(|value| *value as u8 == kind)
     }
 
-    pub(super) fn business_kind(kind: u8) -> io::Result<Self> {
+    pub(super) fn dispatched_kind(kind: u8) -> io::Result<Self> {
         match kind {
             0 => Ok(Self::Business),
             1 => Ok(Self::Maintenance),
+            tag if tag == Self::Relay as u8 => Ok(Self::Relay),
             _ => Err(io::ErrorKind::InvalidData.into()),
         }
     }

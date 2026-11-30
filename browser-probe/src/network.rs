@@ -622,6 +622,8 @@ struct Configuration {
     #[serde(default)]
     member_data: Option<MemberDataConfiguration>,
     #[serde(default)]
+    member_data_relay_disabled: bool,
+    #[serde(default)]
     path_selection: crate::path_selection::PathSelectionPolicy,
     #[serde(default)]
     congestion_control: CongestionControl,
@@ -664,7 +666,7 @@ fn target_address(
     target: iroh_base::EndpointId,
     relays: &[RelayUrl],
     routes: &[RuntimeContactRoute],
-) -> Result<EndpointAddr, JsValue> {
+) -> EndpointAddr {
     let mut address = EndpointAddr::new(target);
     address
         .addrs
@@ -675,10 +677,7 @@ fn target_address(
             .filter(|route| route.contact == target)
             .map(|route| iroh_base::TransportAddr::Custom(route.address.clone())),
     );
-    if address.addrs.is_empty() {
-        return Err(error("temporarily unreachable: no allowed contact route"));
-    }
-    Ok(address)
+    address
 }
 
 impl Configuration {
@@ -782,12 +781,20 @@ impl Configuration {
 
 impl SavedNode {
     fn address_for(&self, target: iroh_base::EndpointId) -> Result<EndpointAddr, JsValue> {
+        let address = self.service_address_for(target)?;
+        if address.addrs.is_empty() {
+            return Err(error("temporarily unreachable: no allowed contact route"));
+        }
+        Ok(address)
+    }
+
+    fn service_address_for(&self, target: iroh_base::EndpointId) -> Result<EndpointAddr, JsValue> {
         let resources = self.resources.as_ref().ok_or_else(rejected)?;
-        target_address(
+        Ok(target_address(
             target,
             &resources.allowed_relays()?,
             &resources.runtime_contact_routes(Some(target))?,
-        )
+        ))
     }
 }
 
@@ -796,6 +803,7 @@ impl Default for Configuration {
         Self {
             rtc_enabled: true,
             member_data: None,
+            member_data_relay_disabled: false,
             path_selection: crate::path_selection::PathSelectionPolicy::default(),
             congestion_control: CongestionControl::default(),
             relays: iroh::defaults::prod::default_relay_map()
@@ -820,6 +828,7 @@ impl Default for Configuration {
 struct ConfigurationInput {
     host_device_name: Option<String>,
     member_data: Option<MemberDataConfiguration>,
+    member_data_relay_disabled: Option<bool>,
     path_selection: Option<crate::path_selection::PathSelectionPolicy>,
     congestion_control: Option<CongestionControl>,
     rtc_enabled: Option<bool>,
@@ -894,6 +903,7 @@ pub struct BrowserNetwork {
     endpoint: RestrictedEndpoint,
     incoming: std::rc::Rc<incoming::IncomingDispatcher>,
     member: iroh::endpoint::MemberFusionEndpoint,
+    member_relay: crate::shared_member_relay::MemberRelay,
     admission: admission::AdmissionService,
     rotation: rotation::RotationRuntime,
     migration: migration::Runtime,
@@ -1099,7 +1109,7 @@ impl BrowserNetwork {
         let member_data_transport = configuration
             .member_data
             .as_ref()
-            .filter(|entry| entry.forward_data && !entry.disabled)
+            .filter(|entry| entry.forward_data && !entry.disabled && !configuration.member_data_relay_disabled)
             .map(|entry| {
                 entry
                     .via
@@ -1113,11 +1123,8 @@ impl BrowserNetwork {
         if rtc_capability.effective {
             installed_direct.push(crate::rtc_transport::TRANSPORT_ID);
         }
-        let installed_relay = if member_data_transport.is_some() {
-            vec![crate::member_data::DATA_TRANSPORT_ID]
-        } else {
-            Vec::new()
-        };
+        let member_relay = crate::shared_member_relay::MemberRelay::new(!configuration.member_data_relay_disabled);
+        let installed_relay = vec![crate::member_data::DATA_TRANSPORT_ID];
         let path_selector = configuration
             .path_selection
             .selector_with_carriers(crate::path_selection::CarrierClasses::new(
@@ -1140,7 +1147,7 @@ impl BrowserNetwork {
         let relay_map = RelayMode::custom(relays.clone()).relay_map();
         let allowed_relays = relay_map.clone();
         let gate = BrowserGate::with_runtime(&saved, committed.clone(), lease.0,
-            rtc_capability.clone(), member_data_transport.clone(), pairing_receiver);
+            rtc_capability.clone(), member_data_transport.clone(), member_relay.clone(), pairing_receiver);
         let mut signaling: Vec<iroh::RelayUrl> = mqtt
             .iter()
             .map(|(facility, _)| facility.wss_url.parse().unwrap())
@@ -1159,14 +1166,12 @@ impl BrowserNetwork {
             .collect();
         let rtc_effective = rtc_capability.effective;
         let data_policy = member_data_transport.clone();
+        let relay_policy = member_relay.clone();
         let mut builder = Endpoint::builder(presets::Minimal)
             .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .transport_config(
-                if irc.is_empty()
-                    || !mqtt.is_empty()
-                    || !relays.is_empty()
-                    || rtc_effective
-                    || member_data_transport.is_some()
+                if irc.is_empty() || !mqtt.is_empty() || !relays.is_empty()
+                    || rtc_effective || member_data_transport.is_some()
                 {
                     iroh::endpoint::QuicTransportConfig::default()
                 } else {
@@ -1191,7 +1196,7 @@ impl BrowserNetwork {
                 })
                 .with_custom_addresses(move |addr| {
                     if addr.id() == crate::member_data::DATA_TRANSPORT_ID {
-                        return data_policy
+                        return relay_policy.permits_address(addr) || data_policy
                             .as_ref()
                             .is_some_and(|transport| transport.permits_address(addr));
                     }
@@ -1232,7 +1237,8 @@ impl BrowserNetwork {
                 }
                 alpns
             })
-            .hooks(BrowserBeforeConnect(gate.clone()));
+            .hooks(BrowserBeforeConnect(gate.clone()))
+            .add_custom_transport(Arc::new(member_relay.clone()));
         if let Some(transport) = &member_data_transport {
             builder = builder.add_custom_transport(Arc::new(transport.clone()));
         }
@@ -1338,9 +1344,10 @@ impl BrowserNetwork {
         let service_owner = services::ServiceOwner(services.clone());
         let web = std::rc::Rc::new(web_host::BrowserWeb::default());
         let terminal = std::rc::Rc::new(terminal_host::BrowserTerminal::default());
-        member_services::receive_members(&incoming, &member, &gate, &files, &clipboard, caller_budget);
+        member_services::receive_members(&incoming, &member, &gate, &endpoint, &member_relay, &files, &clipboard, caller_budget);
         let mut network = Self {
             member,
+            member_relay,
             endpoint,
             incoming,
             admission,
@@ -1705,6 +1712,7 @@ impl BrowserNetwork {
         self.delivery = None;
         self.management = None;
         self.gate.finish_pairing();
+        self.member_relay.set_enabled(false);
         self.gate.retire_member_data();
         if let Some(mut lease) = self.member_data_lease.take() {
             let _ = lease.close().await;

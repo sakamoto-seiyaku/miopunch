@@ -718,7 +718,7 @@ impl BrowserNetwork {
         {
             return Err(rejected());
         }
-        let address = self.target_address(target)?;
+        let address = self.service_target_address(target)?;
         let dialer = self.service_dialer();
         let metadata: Metadata = serde_json::from_str(&file_metadata(&file)?).map_err(error)?;
         let id = hex::encode(rand::random::<[u8; 16]>());

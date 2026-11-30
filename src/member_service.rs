@@ -1,6 +1,6 @@
 //! The shared member wire used by Native and Browser business streams.
 use iroh::endpoint::{
-    ControlConnection, ControlMessageFormat, IncomingMemberStream, MemberConnection, MemberStream,
+    ControlConnection, ControlMessageFormat, MemberConnection, MemberStream,
     StreamControl, VarInt,
 };
 use std::{future::pending, io, time::Duration};
@@ -48,27 +48,26 @@ pub(crate) enum MemberService {
 impl MemberService {
     /// The activity prefix and service tag share one opening deadline. The
     /// service owns its remaining lifetime only after classification succeeds.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) async fn accept(
-        incoming: IncomingMemberStream,
+        incoming: iroh::endpoint::IncomingMemberStream,
         budget: Duration,
     ) -> io::Result<(Self, MemberStream)> {
         n0_future::time::timeout(budget, async {
-            let mut stream = incoming.accept().await?;
-            if !stream.is_business() {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let mut tag = [0];
-            stream
-                .streams()
-                .1
-                .read_exact(&mut tag)
-                .await
-                .map_err(io::Error::other)?;
-            let service = Self::from_tag(tag[0]).ok_or(io::ErrorKind::InvalidData)?;
-            Ok((service, stream))
+            Self::classify(incoming.accept().await?).await
         })
         .await
         .map_err(|_| io::ErrorKind::TimedOut)?
+    }
+
+    pub(crate) async fn classify(mut stream: MemberStream) -> io::Result<(Self, MemberStream)> {
+        if !stream.is_business() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut tag = [0];
+        stream.streams().1.read_exact(&mut tag).await.map_err(io::Error::other)?;
+        let service = Self::from_tag(tag[0]).ok_or(io::ErrorKind::InvalidData)?;
+        Ok((service, stream))
     }
 
     pub(crate) fn from_alpn(alpn: &[u8]) -> Option<Self> {

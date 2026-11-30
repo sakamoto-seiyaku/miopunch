@@ -393,6 +393,8 @@ impl crate::file_transfer::FileTransport for ServiceTransport {
 #[derive(Clone)]
 pub(crate) struct MemberServices {
     pub(crate) member_contacts: Option<Arc<crate::member_contacts::MemberContacts>>,
+    pub(crate) member_relay: crate::member_relay_provider::MemberRelayProvider,
+    pub(crate) relay_budget: Duration,
     pub(crate) terminal: Arc<crate::native_terminal::NativeTerminal>,
     pub(crate) files: Arc<crate::native_file_transfer::NativeFiles>,
     pub(crate) forwarding: Arc<crate::native_forwarding::NativeForwarding>,
@@ -408,6 +410,13 @@ pub(crate) async fn receive(
     services: MemberServices,
     mut path_events: iroh::endpoint::PathEventStream,
 ) {
+    use crate::shared_member_relay::{ATTACH, FIND, OFFER, read_operation};
+    let relay = &services.member_relay;
+    let needs_relay = || !connection.has_qualified_direct() && !relay.forwards_on(&connection);
+    let relay_paths = relay.transport.maintain(&connection, services.relay_budget, needs_relay, |address| {
+        connection.learn_member_relay_candidate(address);
+        std::future::ready(())
+    });
     let learning = async {
         while let Some(event) = path_events.next().await {
             if let Some(contacts) = &services.member_contacts
@@ -428,7 +437,26 @@ pub(crate) async fn receive(
                     let connection = connection.clone();
                     let services = services.clone();
                     handlers.spawn(async move {
-                        let Ok((service, stream)) = MemberService::accept(incoming, Duration::from_secs(60)).await else { return };
+                        let budget = Duration::from_secs(60);
+                        let opening = tokio::time::Instant::now();
+                        let Ok(Ok(mut stream)) = tokio::time::timeout(budget, incoming.accept()).await else { return };
+                        if stream.is_relay() {
+                            let relay = &services.member_relay;
+                            match read_operation(&mut stream).await {
+                                Ok(FIND) => { let _ = relay.find(&connection, stream).await; }
+                                Ok(ATTACH) => { let _ = relay.transport.attach(&connection, stream).await; }
+                                Ok(OFFER) if !connection.has_qualified_direct() => {
+                                    if let Ok(address) = relay.transport.receive_offer(&connection, stream).await {
+                                        connection.learn_member_relay_candidate(address);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            return;
+                        }
+                        let Ok(Ok((service, stream))) = tokio::time::timeout(
+                            budget.saturating_sub(opening.elapsed()), MemberService::classify(stream)
+                        ).await else { return };
                         if let MemberService::Ping = service {
                             let _ = crate::member_service::serve_ping(stream, Duration::from_secs(5)).await;
                             return;
@@ -454,7 +482,7 @@ pub(crate) async fn receive(
     // Connection closure wakes business before the remote actor publishes its
     // final path statistics. Let the existing event stream finish naturally.
     let clipboard = services.clipboard.member_connected(connection.remote_id());
-    tokio::join!(business, learning, clipboard);
+    tokio::join!(business, learning, clipboard, relay_paths);
 }
 
 pub(crate) fn path_status(connection: &MemberConnection) -> Value {

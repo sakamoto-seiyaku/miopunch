@@ -471,6 +471,8 @@ impl NativeClientRuntime {
                 web: web.clone(), clipboard: clipboard.clone(), node: node.clone(), policies: services.clone(),
                 desktop_input: desktop_input.clone(),
                 member_contacts: member_contacts.clone(),
+                member_relay: resources.member_relay.as_ref().expect("native member relay").clone(),
+                relay_budget: Duration::from_millis(resources.maintenance_policy().contact_timeout_ms),
             };
             tokio::spawn(async move {
                 let mut handlers = tokio::task::JoinSet::new();
@@ -534,12 +536,14 @@ impl NativeClientRuntime {
                         _ = cancel.cancelled() => break,
                         _ = standby.completed(), if standby.len() > 0 => {},
                         Some(Ok(connection)) = fusion.accept() => {
+                            let relay_registration = members.member_relay.transport.track(&connection);
                             let path_events = connection.path_events();
                             let link_events = native_member_links::session_events(&connection);
                             let members = members.clone();
                             let member_contacts = member_contacts.clone();
                             let resources = resources.clone();
                             member_handlers.spawn(async move {
+                                let _relay_registration = relay_registration;
                                 let serving = async {
                                     if connection.side().is_server()
                                         && let Some(contacts) = member_contacts

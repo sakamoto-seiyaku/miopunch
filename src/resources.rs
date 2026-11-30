@@ -464,13 +464,14 @@ impl ResourceConfig {
         ),
         std::io::Error,
     > {
-        self.configure_with_tcp_and_rtc(builder, false)
+        self.configure_with_tcp_and_rtc(builder, false, None)
     }
 
     pub(crate) fn configure_with_tcp_and_rtc(
         &self,
         builder: iroh::endpoint::Builder,
         rtc_installed: bool,
+        member_relay: Option<crate::shared_member_relay::MemberRelay>,
     ) -> Result<
         (
             iroh::endpoint::Builder,
@@ -532,7 +533,14 @@ impl ResourceConfig {
                         },
                     )
                 })
-                .with_custom_addresses(move |addr| custom_config.allows_custom(addr))
+                .with_custom_addresses(move |addr| {
+                    if addr.id() == crate::member_transport::DATA_TRANSPORT_ID
+                        && let Some(relay) = &member_relay
+                    {
+                        return relay.permits_address(addr);
+                    }
+                    custom_config.allows_custom(addr)
+                })
                 .with_observation_addresses(move |url| {
                     observation_config.observation_dial_addresses(url)
                 }),
@@ -760,6 +768,7 @@ pub struct ResourceEndpoint {
         iroh::endpoint::MemberFusionEndpoint,
         crate::admission_gate::AdmissionGate,
     )>,
+    pub(crate) member_relay: Option<crate::member_relay_provider::MemberRelayProvider>,
     responders: std::sync::Mutex<Vec<(String, crate::mqtt_discovery::LiveResponder)>>,
     tcp: Option<crate::tcp_transport::TcpTransport>,
     native: Option<crate::native_path_adapter::NativePathAdapter>,
@@ -925,6 +934,7 @@ impl ResourceEndpoint {
             contacts: iroh::address_lookup::memory::MemoryLookup::new(),
             member_contacts: None,
             member_fusion: None,
+            member_relay: None,
             responders: Default::default(),
             tcp: None,
             native: None,
@@ -1257,11 +1267,10 @@ impl ResourceEndpoint {
                 .custom_addrs()
                 .into_iter()
                 .filter(|addr| {
-                    matches!(
-                        addr.id(),
-                        crate::tcp_transport::DATA_TRANSPORT_ID
-                            | crate::member_transport::DATA_TRANSPORT_ID
-                    ) && self.config.allows_custom(addr)
+                    (addr.id() == crate::tcp_transport::DATA_TRANSPORT_ID
+                        || (self.member_relay.is_none()
+                            && addr.id() == crate::member_transport::DATA_TRANSPORT_ID))
+                        && self.config.allows_custom(addr)
                 })
                 .map(iroh::TransportAddr::Custom),
         );
@@ -1277,6 +1286,11 @@ impl ResourceEndpoint {
                 self.config.allows(url.as_str(), ResourceUse::DataRelay)
             }
             iroh::TransportAddr::Custom(address) => {
+                if address.id() == crate::member_transport::DATA_TRANSPORT_ID
+                    && let Some(relay) = &self.member_relay
+                {
+                    return relay.transport.permits_address(address);
+                }
                 matches!(
                     address.id(),
                     crate::tcp_transport::DATA_TRANSPORT_ID
@@ -1297,7 +1311,11 @@ impl ResourceEndpoint {
         let carriers = crate::path_selection::CarrierClasses::native(rtc);
         move |path| {
             let allowed = match path {
-                iroh::TransportAddr::Custom(address) => self.config.allows_custom(address),
+                iroh::TransportAddr::Custom(address)
+                    if address.id() != crate::member_transport::DATA_TRANSPORT_ID =>
+                {
+                    self.config.allows_custom(address)
+                }
                 _ => self.allows_data_path(path),
             };
             allowed.then(|| carriers.classify(path)).flatten()
@@ -1543,6 +1561,14 @@ impl ResourceEndpoint {
             routes
         } else {
             routes.with_ip_discovery()
+        };
+        let routes = if let Some(candidates) = self.member_relay.as_ref()
+            .and_then(|relay| relay.transport.candidates(peer))
+        {
+            use futures_util::StreamExt;
+            routes.with_relay_candidates(candidates.boxed())
+        } else {
+            routes
         };
         let cancellation = tokio_util::sync::CancellationToken::new();
         let connection = match observe {

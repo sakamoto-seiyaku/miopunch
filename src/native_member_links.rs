@@ -32,6 +32,8 @@ use crate::{
 pub struct MemberLinks {
     pub network: NetworkAnchor,
     pub peers: Vec<MemberLink>,
+    pub member_data_relay_enabled: bool,
+    pub member_data_relay_available: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,6 +55,8 @@ pub struct MemberLinkPath {
     pub id: String,
     pub kind: MemberPathKind,
     pub selected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_via: Option<EndpointId>,
     #[serde(flatten)]
     pub quality: MemberPathQuality,
 }
@@ -104,6 +108,24 @@ pub struct MemberPing {
 }
 
 impl NativeClient {
+    /// Save the native provider and consumer setting and apply it immediately.
+    pub async fn set_member_data_relay_enabled(&self, enabled: bool) -> Result<(), ClientError> {
+        let runtime = self.runtime();
+        runtime.require_ready()?;
+        let node = runtime.node.lock().await;
+        let relay = runtime.resources.member_relay.as_ref().expect("native member relay");
+        if enabled && !relay.resource_allowed() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied, "member data relay is disabled by resources",
+            ).into());
+        }
+        let mut config = node.resource_configuration()?;
+        config.member_data_relay_disabled = !enabled;
+        node.save_resource_configuration(&config)?;
+        relay.set_enabled(enabled);
+        Ok(())
+    }
+
     /// Read the current admitted peers and the owner's existing sessions.
     pub async fn member_links(&self) -> MemberLinks {
         let runtime = self.runtime();
@@ -114,6 +136,7 @@ impl NativeClient {
             .as_ref()
             .expect("native client member owner");
         let classify = runtime.resources.member_path_classifier();
+        let relay = runtime.resources.member_relay.as_ref().expect("native member relay");
         let peers = gate
             .member_contact_peers()
             .into_iter()
@@ -138,6 +161,8 @@ impl NativeClient {
         MemberLinks {
             network: node.anchor,
             peers,
+            member_data_relay_enabled: relay.transport.enabled(),
+            member_data_relay_available: relay.resource_allowed(),
         }
     }
 
@@ -337,6 +362,10 @@ fn data_paths(
                 id: path.id().to_string(),
                 kind,
                 selected: path.is_selected(),
+                relay_via: match path.remote_addr() {
+                    TransportAddr::Custom(address) => crate::shared_member_relay::relay_via(address),
+                    _ => None,
+                },
                 quality: path.stats().into(),
             })
         })

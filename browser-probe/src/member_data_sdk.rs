@@ -20,6 +20,28 @@ impl MemberDataConfiguration {
 
 #[wasm_bindgen]
 impl BrowserNetwork {
+    /// Whether this browser uses member data relay for its ordinary sessions.
+    pub fn member_data_relay_enabled(&self) -> bool {
+        self.member_relay.enabled()
+    }
+
+    /// Save the local preference and apply it to this running endpoint.
+    pub async fn set_member_data_relay_enabled(&mut self, enabled: bool) -> Result<(), JsValue> {
+        self.gate.update_saved(|saved| {
+            let resources = saved.resources.as_mut().ok_or_else(rejected)?;
+            resources.member_data_relay_disabled = !enabled;
+            Ok(())
+        }).await?;
+        self.member_relay.set_enabled(enabled);
+        if !enabled {
+            self.gate.retire_member_data();
+            if let Some(mut lease) = self.member_data_lease.take() {
+                let _ = lease.close().await;
+            }
+        }
+        self.refresh_service_snapshot().await
+    }
+
     /// Attach this node's startup-installed data client to an admitted outer
     /// member M from this same SDK node. Expiry never closes that outer M.
     pub async fn attach_member_data(

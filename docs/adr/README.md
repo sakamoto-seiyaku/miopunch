@@ -21,5 +21,6 @@ See also [miopunch as an application on modified p2panda and iroh](0019-miopunch
 See also [shared QUIC connection for member business streams](0020-shared-member-business-connection.md).
 See also [continuity of established business channels](0021-business-channel-continuity.md).
 See also [NSH as the product UI framework](0022-native-shell-ux.md).
+See also [member data relay by default](0023-default-member-data-relay.md).
 Working hypotheses and research remain in
 `docs/notes/`; unresolved decisions belong in Plane.
