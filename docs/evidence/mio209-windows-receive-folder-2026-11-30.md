@@ -12,3 +12,11 @@ MAIN、LAPTOP 运行同一 Windows NSH 构建，源码包含 220、210、209 和
 Native 双节点回归在同笔任务断开、续办、保存回执和新目录测试中新增了整目录选集。初次失败于把已保存目录判为非普通文件；修复后从接收任务取得正确类型与落点，通过原断言及新增用例。Windows 重定向或本地化 Downloads 仍待可用的隔离用户环境验证。220 的 Explorer 系统分享入口沿用原有验收，本轮发送端走分享页。
 
 后续在 LAPTOP 启动 `d7044265` 集成版，独立读回已开启文件接收和原先选择的「接收目的地」。MAIN 自动启动调用返回 WSL 互通超时 110，没有发送端就绪回执。因此这次没有发送样本，Explorer 菜单到上述自选目录的组合入口仍待验证。
+
+### LAPTOP 到 u22sz
+
+两台已准入的 Windows 节点经产品内置亚太中继完成服务同步。LAPTOP 在真实 Explorer 选集上执行已注册的「发送到 MioCube」，在弹出的草稿中点名 u22sz。发送端显示「已保存 1 / 1 个文件」和 602 / 602 字节。u22sz 使用后台 SDK 接收节点，在指定目录独立读回 PDF，602 字节与原件完全一致，系统 Downloads 未新增该件。
+
+本次通过 Explorer 的 FolderItems3 执行同一条选集命令。鼠标点击可见菜单的尝试停在前台定位步骤。接收目录由后台 Files 接口指定；从 UI 选择目录和从接收任务打开 PDF 的结果见上表。接收脚本对任务返回路径及文件名的组合断言未通过，未保存字段原值；随后直接从指定目录独立读取成品并比对通过。LAPTOP 的临时菜单注册、任务和测试窗口均已清理。
+
+证据位于 `/tmp/miocube-laptop-u22sz-1130/`，包括 `sender/real-menu.json`、`sender/transfer-receipt.json`、`received.json` 和 `sender/uninstalled.json`。
