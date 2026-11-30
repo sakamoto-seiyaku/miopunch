@@ -50,14 +50,15 @@ use windows_sys::Win32::{
                 MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
                 VK_LBUTTON, VK_MBUTTON, VK_PAUSE, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
             },
-            MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
-            RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
+            MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+            RID_INPUT, RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
         },
         WindowsAndMessaging::{
             CallNextHookEx, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW,
-            DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HC_ACTION, HHOOK,
-            HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT,
-            PBT_APMSUSPEND, PostMessageW, PostThreadMessageW, RegisterClassW, SetTimer,
+            DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
+            HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, MSG,
+            MSLLHOOKSTRUCT, PBT_APMSUSPEND, PostMessageW, PostThreadMessageW, RegisterClassW,
+            SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SetTimer,
             SetWindowsHookExW, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL,
             WM_APP, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
             WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUIT,
@@ -92,6 +93,7 @@ struct HookState {
 struct Router {
     enabled: bool,
     last_local_pointer: Option<Point>,
+    last_absolute: Option<(usize, bool, Point)>,
     route: Option<Route>,
     receiving: Option<Route>,
     drag_routed: bool,
@@ -557,18 +559,20 @@ fn mouse_input(state: &HookState, event: &MSLLHOOKSTRUCT, message: u32) -> bool 
                 return true;
             }
             let cursor = Point::new(event.pt.x, event.pt.y);
+            let left_held = router.local_holds.len() == 1
+                && router.local_holds.contains(&Press::Button(Button::Left));
             if let Some(previous) = router.last_local_pointer.replace(cursor)
                 && router.enabled
-                && router.local_holds.len() == 1
-                && router.local_holds.contains(&Press::Button(Button::Left))
+                && (router.local_holds.is_empty() || left_held)
+                && router.remote_holds.is_empty()
                 && previous != cursor
             {
-                // OLE drags can reach an edge through absolute pointer input.
-                // Only the subsequent IDropTarget::DragEnter identifies a file.
+                // The OS pointer can reach the seam via relative or absolute
+                // input. Only a later OLE DragEnter identifies a held file.
                 let _ = state.events.try_send(Capture::Motion {
                     cursor,
                     delta: cursor.relative_to(previous),
-                    left_held: true,
+                    left_held,
                 });
             }
             return false;
@@ -757,6 +761,7 @@ unsafe extern "system" fn raw_window(
                 router.remote_holds.clear();
                 router.drag_routed = false;
                 router.last_local_pointer = None;
+                router.last_absolute = None;
                 state.clear_drag_edge();
             }
         });
@@ -783,19 +788,46 @@ unsafe extern "system" fn raw_window(
                 size_of::<RAWINPUTHEADER>() as u32,
             )
         };
-        if read != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE && !raw.header.hDevice.is_null() {
-            // Relative hardware motion is delivered only here. The low-level hook
-            // suppresses the ordinary Windows motion while a peer has focus.
+        if read != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE {
             let mouse = unsafe { raw.data.mouse };
-            if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
-                CALLBACK.with(|slot| {
-                    if let Some(state) = slot.get()
-                        && mouse.ulExtraInformation != state.marker as u32
-                    {
-                        state.motion(Point::new(mouse.lLastX, mouse.lLastY));
-                    }
-                });
-            }
+            CALLBACK.with(|slot| {
+                if let Some(state) = slot.get()
+                    && mouse.ulExtraInformation != state.marker as u32
+                {
+                    // Precision touchpads and software input can have a null
+                    // device handle. Filter our own injection by its marker.
+                    let position = Point::new(mouse.lLastX, mouse.lLastY);
+                    let delta = if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
+                        position
+                    } else {
+                        let virtual_desktop = mouse.usFlags & MOUSE_VIRTUAL_DESKTOP != 0;
+                        let (width, height) = if virtual_desktop {
+                            (SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN)
+                        } else {
+                            (SM_CXSCREEN, SM_CYSCREEN)
+                        };
+                        let pixel = |value: i32, metric| {
+                            (i64::from(value) * i64::from(unsafe { GetSystemMetrics(metric) } - 1)
+                                / 65535) as i32
+                        };
+                        let at = Point::new(pixel(position.x, width), pixel(position.y, height));
+                        let device = raw.header.hDevice as usize;
+                        state
+                            .router
+                            .lock()
+                            .unwrap()
+                            .last_absolute
+                            .replace((device, virtual_desktop, at))
+                            .filter(|(prior, screen, _)| {
+                                *prior == device && *screen == virtual_desktop
+                            })
+                            .map_or(Point::default(), |(_, _, previous)| {
+                                at.relative_to(previous)
+                            })
+                    };
+                    state.motion(delta);
+                }
+            });
         }
     }
     if message == WM_RETRY_RELEASE {

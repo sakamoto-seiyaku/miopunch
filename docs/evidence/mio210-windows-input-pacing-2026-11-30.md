@@ -14,3 +14,13 @@ MAIN 和 LAPTOP 使用 MIOPUNCH-210 的已准入测试节点。MAIN 当前为 25
 | 系统光标变化间隔最大值 | 173.04 ms | 31.43 ms |
 
 两轮的最后一条移动均触发返回屏边。统计窗口采用落点后 0.4–3.4 秒。换中继后先重建两个诊断节点的成员会话，以产品的对端显示器查询确认连接，再执行相同轨迹。已将 TCP_NODELAY 接入原验收转发器。产品的 iroh relay 客户端和服务端已分别在 `vendor/iroh-relay/src/client/tls.rs` 和 `vendor/iroh-relay/src/server/streams.rs` 设置该选项。
+
+## u22sz 左侧越界到 LAPTOP
+
+两台 Windows 使用同一份已保存的布局。u22sz 为右侧的 `3a9a8c7bc9d6`，LAPTOP 为左侧的 `401955d543ae`。用户最初在 u22sz 向左推到 x=1，LAPTOP 未接管。测试节点的显示名都是 Main，以节点 ID、宿主和接收窗口辨认方向。
+
+修复 Windows 指针入口后，用系统鼠标事件在 u22sz 再现了握手超时。旧期限把整个成员连接建立和应用应答限制在 750 毫秒，现场一次成功拨号约需 7 秒。最终版本沿用成员连接预算，建连期间保持本地控制并检查指针是否仍在该边缘。成员流就绪后才启动应用握手期限。输入许可的新鲜度计入本次握手测得的往返用时，并继续受 2 秒失联期限约束。
+
+两台部署同一 Windows 构建后，u22sz 使用无按键的相对鼠标移动从左边缘接管。LAPTOP 显示「正由 Main 控制」，其系统光标从 (2926, 540) 移至 (2926, 588)。从 u22sz 发送数字键 5824，在 LAPTOP 专属记事本的原生 Edit 控件中独立读回完全相同的四个字符。最初的 UI Automation 文字断言未匹配，未作为键盘通过依据。修复后的这轮使用 Windows 软件输入驱动，未重复要求用户物理移动鼠标。
+
+现场日志和回执位于 `/tmp/miocube-laptop-u22sz-1130/fix-basic/` 下的 `input-fix-r1/u22sz-product.log`、`input-fix-r2/laptop-actions.json`、`input-fix-r2/u22sz-actions.json` 和 `previous-note.json`。四项针对输入过期、按键释放和文件投放的回归通过，构建回执为 `/tmp/miocube-input-fix-1130-latency/receipt.json`。

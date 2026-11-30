@@ -5,7 +5,7 @@ use std::{fs, net::Ipv4Addr};
 #[test]
 fn delayed_input_expires_on_the_receivers_clock() {
     let origin = Instant::now();
-    let mut grants = InputGrants::new(origin);
+    let mut grants = InputGrants::new(origin, Duration::ZERO);
     assert!(grants.fresh(0, origin));
     let grant = grants.issue(origin + GRANT_INTERVAL);
     assert!(!grants.fresh(grant + 1, origin + GRANT_INTERVAL));
@@ -14,6 +14,17 @@ fn delayed_input_expires_on_the_receivers_clock() {
     let current = grants.issue(resumed);
     assert!(!grants.fresh(grant, resumed));
     assert!(grants.fresh(current, resumed));
+}
+
+#[test]
+fn fresh_input_can_complete_a_relay_round_trip_but_a_stalled_grant_expires() {
+    let origin = Instant::now();
+    let rtt = Duration::from_millis(800);
+    let grants = InputGrants::new(origin, rtt);
+    assert!(grants.fresh(0, origin + rtt));
+    assert!(!grants.fresh(0, origin + rtt + INPUT_FRESHNESS));
+    let slow = InputGrants::new(origin, FOCUS_TIMEOUT);
+    assert!(!slow.fresh(0, origin + FOCUS_TIMEOUT));
 }
 
 #[tokio::test]

@@ -29,7 +29,6 @@ use crate::{
     service_policy::{Service, ServiceAccess, now},
 };
 
-const HANDOFF: Duration = Duration::from_millis(750);
 const WRITE_BUDGET: Duration = Duration::from_secs(1);
 const SERVICE: Service = Service::DesktopInput;
 const GRANT_INTERVAL: Duration = Duration::from_millis(200);
@@ -41,13 +40,17 @@ const FOCUS_TIMEOUT: Duration = Duration::from_secs(2);
 struct InputGrants {
     origin: Instant,
     issued: u64,
+    valid_for: Duration,
 }
 
 impl InputGrants {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, round_trip: Duration) -> Self {
         Self {
             origin: now,
             issued: 0,
+            // The grant first travels to the sender, even for input that was
+            // captured just now. Bound the additional allowance by focus loss.
+            valid_for: (INPUT_FRESHNESS + round_trip).min(FOCUS_TIMEOUT),
         }
     }
 
@@ -61,7 +64,7 @@ impl InputGrants {
             && at
                 .duration_since(self.origin)
                 .saturating_sub(Duration::from_millis(grant))
-                < INPUT_FRESHNESS
+                < self.valid_for
     }
 }
 
@@ -770,9 +773,15 @@ impl NativeDesktopInput {
                 None
             };
             if let Some(lease) = self.reserve(crossing.target, Direction::Outgoing) {
-                let _ = lease
+                if let Err(error) = lease
                     .control(&resources, crossing, &mut captured, file)
-                    .await;
+                    .await
+                {
+                    eprintln!(
+                        "desktop input handoff to {} failed: {error}",
+                        crossing.target
+                    );
+                }
                 // Events queued before a denied or ended crossing cannot start a new one.
                 while captured.try_recv().is_ok() {}
             }
@@ -942,9 +951,11 @@ impl NativeDesktopInput {
                 position,
                 metadata_bytes,
             } => {
-                let selection =
-                    tokio::time::timeout(HANDOFF, read_selection(&mut stream, metadata_bytes))
-                        .await??;
+                let selection = tokio::time::timeout(
+                    FOCUS_TIMEOUT,
+                    read_selection(&mut stream, metadata_bytes),
+                )
+                .await??;
                 return self
                     .enter(peer, stream, gesture, edge, position, Some(selection))
                     .await;
@@ -1164,8 +1175,29 @@ impl Lease {
             .as_ref()
             .map(|(file, _)| file.drag_descriptor())
             .transpose()?;
+        // Contact uses the ordinary member connection budget. Do not consume
+        // the input handshake deadline waiting for a cold relay connection.
+        let contact = connect(resources, self.peer);
+        tokio::pin!(contact);
+        let mut check_edge = tokio::time::interval(GRANT_INTERVAL);
+        check_edge.tick().await;
+        let mut stream = loop {
+            tokio::select! {
+                _ = self.cancel.cancelled() => return Ok(()),
+                connected = &mut contact => break connected?,
+                _ = check_edge.tick() => {
+                    if !self.still_at_edge(crossing)?
+                        || file.as_ref().is_some_and(|(_, live)| live.is_cancelled())
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        if !self.still_at_edge(crossing)? {
+            return Ok(());
+        }
         let request = async {
-            let mut stream = connect(resources, self.peer).await?;
             write_entry(&mut stream, self.generation, crossing, descriptor.as_ref()).await?;
             if let Reply::Accepted { gesture, focus } = stream.read_control().await?
                 && gesture == self.generation
@@ -1176,7 +1208,7 @@ impl Lease {
         };
         let (stream, focus) = tokio::select! {
             _ = self.cancel.cancelled() => return Ok(()),
-            incoming = tokio::time::timeout(HANDOFF, request) => incoming??,
+            incoming = tokio::time::timeout(FOCUS_TIMEOUT, request) => incoming??,
         };
         if !self.still_at_edge(crossing)? {
             return Ok(());
@@ -1185,7 +1217,7 @@ impl Lease {
         write(&mut send, &Event::Begin { focus }, &self.cancel).await?;
         let ready = tokio::select! {
             _ = self.cancel.cancelled() => return Ok(()),
-            received = tokio::time::timeout(HANDOFF, read(&mut recv)) => received??,
+            received = tokio::time::timeout(FOCUS_TIMEOUT, read(&mut recv)) => received??,
         };
         if !matches!(ready, Event::Ready { focus: accepted } if accepted == focus)
             || !self.still_at_edge(crossing)?
@@ -1329,17 +1361,19 @@ impl Lease {
         file: Option<DragSelection>,
     ) -> Result<(), ClientError> {
         let focus = self.generation;
+        let sent_accept = Instant::now();
         stream
             .write_control(&Reply::Accepted { gesture, focus })
             .await?;
         let (mut send, mut recv) = stream.split();
         let first = tokio::select! {
             _ = self.cancel.cancelled() => return Ok(()),
-            received = tokio::time::timeout(HANDOFF, read(&mut recv)) => received??,
+            received = tokio::time::timeout(FOCUS_TIMEOUT, read(&mut recv)) => received??,
         };
         if !matches!(first, Event::Begin { focus: started } if started == focus) {
             return Err("desktop input focus was not started".into());
         }
+        let round_trip = sent_accept.elapsed();
         self.establish(Some(landing), false)?;
         #[cfg(not(windows))]
         if file.is_some() {
@@ -1407,7 +1441,7 @@ impl Lease {
         let mut cursor = landing;
         let mut sequence = 1;
         let mut confirmed = Instant::now();
-        let mut grants = InputGrants::new(confirmed);
+        let mut grants = InputGrants::new(confirmed, round_trip);
         let mut paused = false;
         let mut suppressed = HeldInput::default();
         let mut tick =
@@ -1420,7 +1454,7 @@ impl Lease {
                 _ = tokio::time::sleep_until((confirmed + FOCUS_TIMEOUT).into()) => break,
                 _ = tick.tick() => {
                     let grant = grants.issue(Instant::now());
-                    paused |= confirmed.elapsed() >= INPUT_FRESHNESS;
+                    paused |= confirmed.elapsed() >= grants.valid_for;
                     write(&mut send, &Event::Grant { focus, grant, resync: paused }, &self.cancel).await?;
                     continue;
                 }
