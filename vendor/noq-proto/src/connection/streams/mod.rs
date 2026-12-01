@@ -570,13 +570,19 @@ impl<'a> SendStream<'a> {
 
     /// Include this ordinary business stream in per-path allocation.
     pub fn mark_business(&mut self) -> Result<(), ClosedStream> {
+        self.mark_business_carrier(self.id)
+    }
+
+    /// Include another send carrier of the same ordinary business.
+    #[doc(hidden)]
+    pub fn mark_business_carrier(&mut self, business: StreamId) -> Result<(), ClosedStream> {
         let max_send_data = self.state.max_send_data(self.id);
         self.state
             .send
             .get_mut(&self.id)
             .map(get_or_insert_send(max_send_data))
             .ok_or(ClosedStream { _private: () })?;
-        self.state.assign_business_path(self.id);
+        self.state.assign_business_path(self.id, business);
         Ok(())
     }
 

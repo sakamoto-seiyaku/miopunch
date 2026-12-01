@@ -790,6 +790,26 @@ impl Connection {
         self.0.lock_and_wake("set_business_paths").inner.set_business_paths(preferred, paths);
     }
 
+    /// Publish comparable paths and atomically split an existing business on a newly qualified path.
+    #[doc(hidden)]
+    pub fn set_member_business_paths(
+        &self,
+        preferred: Option<PathId>,
+        paths: &[PathId],
+        split_origin: Option<PathId>,
+        new_split: Option<(PathId, PathId)>,
+    ) {
+        self.0.lock_and_wake("set_member_business_paths")
+            .inner.set_member_business_paths(preferred, paths, split_origin, new_split);
+    }
+
+    /// Return assigned and draining business senders to the selected relay.
+    #[doc(hidden)]
+    pub fn return_business_to_preferred_path(&self) {
+        self.0.lock_and_wake("return_business_to_preferred_path")
+            .inner.return_business_to_preferred_path();
+    }
+
     /// Whether an ordinary business lease or its draining sender still uses this path.
     pub fn business_on_path(&self, path: PathId) -> bool {
         self.0.lock_without_waking("business_on_path").inner.business_on_path(path)
@@ -1331,6 +1351,17 @@ impl Connection {
             .lock_without_waking("nat_traversal_probes_pending")
             .inner
             .nat_traversal_probes_pending()
+    }
+
+    /// Whether a fresh authenticated peer path challenge is waiting for a traversal reply.
+    #[doc(hidden)]
+    pub fn member_response_pending(
+        &self,
+        max_age: Duration,
+        permits: impl Fn(SocketAddr) -> bool,
+    ) -> bool {
+        let state = self.0.lock_without_waking("member_response_pending");
+        state.inner.member_response_pending(state.runtime.now(), max_age, permits)
     }
 
     /// Initiates a new nat traversal round

@@ -693,7 +693,7 @@ pub(super) fn receive_members(
                     let pairs = pairs.clone();
                     handlers.push(async move {
                         let opening = n0_future::time::Instant::now();
-                        let Ok(Ok(mut stream)) = n0_future::time::timeout(budget, incoming.accept()).await else { return };
+                        let Ok(Ok(mut stream)) = n0_future::time::timeout(budget, incoming.accept_unclassified()).await else { return };
                         if stream.is_relay() {
                             match read_operation(&mut stream).await {
                                 Ok(ATTACH) => { let _ = relay.attach(&connection, stream).await; }

@@ -43,7 +43,7 @@ use crate::{
 };
 
 mod connection_routing;
-use connection_routing::ConnectionRouting;
+use connection_routing::{ConnectionRouting, DirectSplit};
 
 mod member_udp;
 use member_udp::{DirectPaths, MemberUdpProbes, ProbeConditions};
@@ -255,6 +255,10 @@ impl MemberPathPolicy {
             .is_none_or(|activity| *activity.borrow())
     }
 
+    fn has_concurrent_business(&self) -> Option<bool> {
+        self.concurrent_business.as_ref().map(|demand| *demand.borrow())
+    }
+
     fn business_active(&self) -> bool {
         self.business_activity
             .as_ref()
@@ -303,6 +307,7 @@ struct MemberPaths {
     #[cfg(not(wasm_browser))]
     restricted_contact: Option<Arc<AtomicBool>>,
     udp_probes: MemberUdpProbes,
+    direct_split: DirectSplit,
     response_deadlines: FxHashMap<SocketAddr, Instant>,
     network_changed_at: FxHashMap<PathId, Instant>,
     new_path_probes: FxHashMap<PathId, (Instant, noq::PathProbe)>,
@@ -325,6 +330,7 @@ impl MemberPaths {
             #[cfg(not(wasm_browser))]
             restricted_contact: None,
             udp_probes: MemberUdpProbes::default(),
+            direct_split: DirectSplit::default(),
             response_deadlines: FxHashMap::default(),
             network_changed_at: FxHashMap::default(),
             new_path_probes: FxHashMap::default(),
@@ -422,6 +428,7 @@ impl MemberPaths {
         verified: &BTreeSet<SocketAddr>,
         now: Instant,
         healthy_return: bool,
+        may_answer_balance_probe: bool,
     ) {
         if self.policy.building.is_none() {
             return;
@@ -459,7 +466,14 @@ impl MemberPaths {
                 !conn.nat_traversal_probes_paused(scope.is_ipv6())
                     && conn.nat_traversal_probes_pending_for_family(scope.is_ipv6())
             });
-        let in_flight = conn.nat_traversal_probes_pending() || waiting_for_peer || validating;
+        // The QUIC client owns the extra outbound probe. A server with the
+        // same demand acquires its own budget only after the authenticated
+        // off-path challenge actually arrives.
+        let replying = may_answer_balance_probe
+            && conn.member_response_pending(HOLEPUNCH_ATTEMPTS_INTERVAL, |remote| {
+                self.policy.permits(transports::Addr::Ip(remote))
+            });
+        let in_flight = conn.nat_traversal_probes_pending() || waiting_for_peer || validating || replying;
         if !in_flight && self.building.is_some() {
             conn.stop_nat_traversal_probes();
             conn.set_nat_traversal_probes_permitted(false);
@@ -1868,7 +1882,7 @@ impl RemoteStateActor {
             .member_paths
             .as_mut()
             .expect("checked member connection");
-        let ready_direct = direct.ready;
+        let ready_direct = direct.ready.len();
         let verified = &direct.verified;
         let all_candidates = self.state.local_candidates();
         let advertised_remote = conn.get_remote_nat_traversal_addresses();
@@ -1876,20 +1890,17 @@ impl RemoteStateActor {
             verified, &all_candidates, advertised_remote.as_deref().ok(),
         );
         let refreshing = refresh_families.iter().any(|refreshing| *refreshing);
-        let concurrent = member
-            .policy
-            .concurrent_business
-            .as_ref()
-            .map(|demand| *demand.borrow());
-        if concurrent == Some(false) {
+        let concurrent = member.policy.has_concurrent_business();
+        if concurrent == Some(false) || ready_direct >= 2 {
             member.udp_probes.clear_additional_direct();
         }
         let balancing = ready_direct != 0 && concurrent.is_some() && !refreshing;
+        let adding_direct = balancing && ready_direct == 1 && concurrent == Some(true);
         #[cfg(not(wasm_browser))]
         let healthy_return = ready_direct != 0
             && !refreshing
             && (!member.policy.business_active() || balancing)
-            && (ready_direct != 1 || concurrent != Some(true));
+            && !adding_direct;
         #[cfg(not(wasm_browser))]
         member.update_probe_permit(
             &conn,
@@ -1898,10 +1909,11 @@ impl RemoteStateActor {
             verified,
             now,
             healthy_return,
+            adding_direct && conn.side().is_server(),
         );
         if ready_direct != 0 && !refreshing && (!member.policy.business_active() || balancing) {
             member.policy.needs_enhanced_udp([false; 2]);
-            if ready_direct != 1 || concurrent != Some(true) {
+            if !adding_direct {
                 // Existing probes retain their position until their bounded ACK/response
                 // work settles. A healthy return must not acquire a new position merely
                 // to drop it and wake this actor again.
@@ -1925,6 +1937,7 @@ impl RemoteStateActor {
         let update = ProbeConditions {
             direct: &direct,
             refresh: refresh_families,
+            adding_direct,
             paused: [ipv4_paused, ipv6_paused],
             now,
         };
@@ -2257,6 +2270,7 @@ impl RemoteStateActor {
                     }
                 }
                 self.select_path();
+                self.update_member_udp(conn_id, false);
             }
             NoqPathEvent::Abandoned { id, reason, .. } => {
                 if let Some(member) = &mut conn_state.member_paths {
@@ -2303,6 +2317,7 @@ impl RemoteStateActor {
 
                 // If the remote closed our selected path, select a new one.
                 self.select_path();
+                self.update_member_udp(conn_id, false);
             }
             NoqPathEvent::Discarded { id, path_stats, .. } => {
                 trace!(%id, ?path_stats, "path discarded");
@@ -2321,7 +2336,10 @@ impl RemoteStateActor {
                     });
                 }
             }
-            NoqPathEvent::ReturnConfirmed { .. } => self.select_path(),
+            NoqPathEvent::ReturnConfirmed { .. } => {
+                self.select_path();
+                self.update_member_udp(conn_id, false);
+            }
             NoqPathEvent::RemoteStatus { .. } | NoqPathEvent::ObservedAddr { .. } => {
                 // Nothing to do for these events.
             }
@@ -3466,12 +3484,16 @@ impl ConnectionState {
             } else {
                 healthy_tcp |= healthy;
             }
-            if healthy && !healthy_direct.contains(&binding) {
-                healthy_direct.push(binding);
+            if healthy {
+                match healthy_direct.iter_mut().find(|(_, other)| *other == binding) {
+                    Some((id, _)) if self.path_state.selected_id() == Some(*path_id) => *id = *path_id,
+                    None => healthy_direct.push((*path_id, binding)),
+                    _ => {}
+                }
             }
         }
         DirectPaths {
-            ready: healthy_direct.len(),
+            ready: healthy_direct.into_iter().map(|(id, _)| id).collect(),
             verified,
             good_udp: good_direct,
             healthy_tcp,

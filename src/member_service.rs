@@ -56,7 +56,7 @@ impl MemberService {
         budget: Duration,
     ) -> io::Result<(Self, MemberStream)> {
         n0_future::time::timeout(budget, async {
-            Self::classify(incoming.accept().await?).await
+            Self::classify(incoming.accept_unclassified().await?).await
         })
         .await
         .map_err(|_| io::ErrorKind::TimedOut)?
@@ -75,8 +75,13 @@ impl MemberService {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let priority = service.send_priority();
-        if !control && priority != 0 {
-            send.set_priority(priority).map_err(io::Error::other)?;
+        if !control {
+            if priority != 0 {
+                send.set_priority(priority).map_err(io::Error::other)?;
+            }
+            if !service.paired() {
+                stream.claim_business()?;
+            }
         }
         Ok((service, stream))
     }

@@ -241,6 +241,13 @@ impl SendStream {
         self.conn.lock_and_wake("mark_business").inner.send_stream(self.stream).mark_business()
     }
 
+    /// Share the path allocation of another carrier of the same logical business.
+    #[doc(hidden)]
+    pub fn mark_business_carrier(&self, business: StreamId) -> Result<(), ClosedStream> {
+        self.conn.lock_and_wake("mark_business_carrier")
+            .inner.send_stream(self.stream).mark_business_carrier(business)
+    }
+
     /// Use the shared member connection's reserved control write credit.
     #[doc(hidden)]
     pub fn mark_member_control(&self) -> Result<(), ClosedStream> {

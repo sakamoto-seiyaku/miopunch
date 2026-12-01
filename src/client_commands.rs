@@ -42,6 +42,12 @@ pub enum Command {
     },
     TerminalDisable,
     TerminalStatus,
+    #[cfg(feature = "nat-lab-test-hooks")]
+    TestPingMemberPaths {
+        peer: iroh::EndpointId,
+        stable: usize,
+        paths: [u32; 2],
+    },
     TerminalEnvironments,
     TerminalCreate {
         address: iroh::EndpointAddr,
@@ -557,6 +563,30 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
         }
         Command::TerminalDisable => client.disable_terminal().await,
         Command::TerminalStatus => Ok(client.terminal_status()),
+        #[cfg(feature = "nat-lab-test-hooks")]
+        Command::TestPingMemberPaths { peer, stable, paths } => {
+            let connection = client.test_member_connection(peer).await?;
+            if connection.stable_id() != stable || paths[0] == paths[1] {
+                return Err("expected two distinct paths on the original connection".into());
+            }
+            let candidates = connection.paths();
+            let [first, second] = paths;
+            let first = candidates.get(first.into()).ok_or("fixture path is closed")?;
+            let second = candidates.get(second.into()).ok_or("fixture path is closed")?;
+            let verified = [&first, &second];
+            let mut sent = [0; 2];
+            for (index, path) in verified.into_iter().enumerate() {
+                let stats = path.stats();
+                if !path.is_ip() || stats.acknowledgment.is_none() {
+                    return Err("fixture path is not a verified UDP path".into());
+                }
+                sent[index] = stats.frame_tx.ping;
+            }
+            for path in verified {
+                path.test_ping()?;
+            }
+            Ok(json!({ "connection": stable, "paths": paths, "ping_tx_before": sent }))
+        }
         Command::TerminalEnvironments => client.terminal_environments().await,
         Command::TerminalCreate { address } => {
             client

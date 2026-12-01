@@ -23,14 +23,15 @@ use super::{
 };
 
 mod stream;
-use stream::*;
+pub use stream::{MemberStream, MemberStreamLease};
+use stream::{StreamKind, read_stream_kind};
 mod session;
 use session::*;
 pub(super) use session::{MEMBER_ADMISSION_DENIED, SUPERSEDED_REASON};
 pub use session::MemberFusionEvent;
 mod activity;
 pub use activity::MemberRetention;
-use activity::{Activity, ActivityLease, StandbyPool};
+use activity::{Activity, StandbyPool};
 mod bootstrap;
 #[cfg(feature = "miopunch-test-hooks")]
 pub(super) mod commit_fixture;
@@ -1880,6 +1881,13 @@ impl MemberConnection {
         self.0.connection.remote_qnt_candidates()
     }
 
+    /// Return the logical business and carrier counts during a real handoff fixture.
+    #[cfg(feature = "miopunch-test-hooks")]
+    #[doc(hidden)]
+    pub fn test_business_holders(&self) -> (usize, usize) {
+        self.0.activity.test_business_holders()
+    }
+
     /// Inspect the controller of an actual path on this original in a transport fixture.
     #[cfg(feature = "miopunch-test-hooks")]
     #[doc(hidden)]
@@ -1999,18 +2007,24 @@ impl MemberConnection {
     /// first when ready on the same path. The priority applies before the
     /// activity prefix is queued and is never sent to the peer.
     pub async fn open_bi_with_priority(&self, priority: i32) -> io::Result<MemberStream> {
-        self.open(StreamKind::Business, priority).await
+        self.open(StreamKind::Business, priority, false).await
+    }
+
+    /// Open a business carrier whose logical ownership is declared after the service header is known.
+    #[doc(hidden)]
+    pub async fn open_paired_data(&self, priority: i32) -> io::Result<MemberStream> {
+        self.open(StreamKind::Business, priority, true).await
     }
 
     /// Open an auxiliary control stream without occupying a business path slot.
     pub async fn open_business_control(&self) -> io::Result<MemberStream> {
-        self.open(StreamKind::BusinessControl, 2).await
+        self.open(StreamKind::BusinessControl, 2, false).await
     }
 
     /// Open a periodic maintenance stream on this already selected connection.
     /// Neither side counts it as business activity or extends its idle lifetime.
     pub async fn open_maintenance_bi(&self) -> io::Result<MemberStream> {
-        let stream = self.open(StreamKind::Maintenance, 0).await?;
+        let stream = self.open(StreamKind::Maintenance, 0, false).await?;
         if self.0.activity.idle_since().is_some()
             && let Some(udp) = &self.0.udp
         {
@@ -2022,33 +2036,19 @@ impl MemberConnection {
     /// Open a relay stream on this connection without claiming a business or
     /// maintenance activity lease.
     pub async fn open_relay_bi(&self) -> io::Result<MemberStream> {
-        self.open(StreamKind::Relay, 0).await
+        self.open(StreamKind::Relay, 0, false).await
     }
 
-    async fn open(&self, kind: StreamKind, priority: i32) -> io::Result<MemberStream> {
-        let mut lease = self.0.activity.lease(kind)?;
-        let (mut send, recv) = self
+    async fn open(&self, kind: StreamKind, priority: i32, defer_business: bool) -> io::Result<MemberStream> {
+        let (send, recv) = self
             .0
             .connection
             .open_member_bi()
             .await
             .map_err(io::Error::other)?;
-        if let Some(lease) = &mut lease {
-            lease.claim_path(&send)?;
-        }
-        if kind == StreamKind::BusinessControl {
-            send.mark_member_control().map_err(io::Error::other)?;
-        }
-        kind.write_prefix(&mut send, priority).await?;
-        if let Some(lease) = &mut lease {
-            lease.track_maintenance(&send);
-        }
-        Ok(MemberStream {
-            send,
-            recv,
-            kind,
-            _lease: lease,
-        })
+        let mut stream = MemberStream::new(send, recv, kind, &self.0.activity, defer_business)?;
+        kind.write_prefix(stream.streams().0, priority).await?;
+        Ok(stream)
     }
 
     /// Accept the next independent stream; its wire prefix identifies activity.
@@ -2091,33 +2091,30 @@ pub struct IncomingMemberStream {
 #[derive(Debug)]
 enum IncomingActivity {
     Unread(Arc<Activity>),
-    Ready(io::Result<(StreamKind, Option<ActivityLease>)>),
+    Ready(io::Result<StreamKind>, Arc<Activity>),
 }
 
 impl IncomingMemberStream {
     /// Read and apply this stream's activity scope.
-    pub async fn accept(mut self) -> io::Result<MemberStream> {
-        let (kind, mut lease) = match self.activity {
-            IncomingActivity::Ready(stream) => stream?,
+    pub async fn accept(self) -> io::Result<MemberStream> {
+        self.accept_with_activity(false).await
+    }
+
+    /// Accept before the application classifies the logical business.
+    #[doc(hidden)]
+    pub async fn accept_unclassified(self) -> io::Result<MemberStream> {
+        self.accept_with_activity(true).await
+    }
+
+    async fn accept_with_activity(mut self, defer_business: bool) -> io::Result<MemberStream> {
+        let (kind, activity) = match self.activity {
+            IncomingActivity::Ready(kind, activity) => (kind?, activity),
             IncomingActivity::Unread(activity) => {
                 let kind = StreamKind::dispatched_kind(read_stream_kind(&mut self.recv).await?)?;
-                (kind, activity.lease(kind)?)
+                (kind, activity)
             }
         };
-        if let Some(lease) = &mut lease {
-            lease.claim_path(&self.send)?;
-            lease.track_maintenance(&self.send);
-        }
-        if kind == StreamKind::BusinessControl {
-            self.send.mark_member_control().map_err(io::Error::other)?;
-            self.send.set_priority(2).map_err(io::Error::other)?;
-        }
-        Ok(MemberStream {
-            send: self.send,
-            recv: self.recv,
-            kind,
-            _lease: lease,
-        })
+        MemberStream::new(self.send, self.recv, kind, &activity, defer_business)
     }
 }
 
@@ -2165,9 +2162,8 @@ fn watch_streams(
                                 udp.respond(ControlExchange::from_streams(send, recv), &activity, kind).await;
                             }
                         } else {
-                            let stream = StreamKind::dispatched_kind(kind)
-                                .and_then(|kind| Ok((kind, activity.lease(kind)?)));
-                            let _ = outgoing.send(IncomingMemberStream { send, recv, activity: IncomingActivity::Ready(stream) }).await;
+                            let kind = StreamKind::dispatched_kind(kind);
+                            let _ = outgoing.send(IncomingMemberStream { send, recv, activity: IncomingActivity::Ready(kind, activity) }).await;
                         }
                     });
                 }
@@ -2175,58 +2171,6 @@ fn watch_streams(
         }
     });
     incoming
-}
-
-/// The two halves of one member stream and its local activity lease, if any.
-#[derive(Debug)]
-pub struct MemberStream {
-    send: SendStream,
-    recv: RecvStream,
-    kind: StreamKind,
-    _lease: Option<ActivityLease>,
-}
-
-impl MemberStream {
-    /// Whether the stream belongs to the member relay transport.
-    pub fn is_relay(&self) -> bool {
-        self.kind == StreamKind::Relay
-    }
-
-    /// Whether this is the auxiliary control half of an application channel.
-    pub fn is_business_control(&self) -> bool {
-        self.kind == StreamKind::BusinessControl
-    }
-
-    /// Whether this stream carries a local business-activity lease.
-    pub fn is_business(&self) -> bool {
-        self._lease.as_ref().is_some_and(ActivityLease::is_business)
-    }
-    /// Independently cancel or observe only this stream.
-    pub fn control(&self) -> noq::StreamControl {
-        self.send.control()
-    }
-
-    /// Access the original QUIC stream halves for this service.
-    pub fn streams(&mut self) -> (&mut SendStream, &mut RecvStream) {
-        (&mut self.send, &mut self.recv)
-    }
-
-    /// Separate transport halves while retaining a stream activity owner.
-    pub fn into_parts(self) -> (SendStream, RecvStream, MemberStreamLease) {
-        (
-            self.send,
-            self.recv,
-            MemberStreamLease {
-                _lease: self._lease,
-            },
-        )
-    }
-}
-
-/// Invokes the existing idle policy when the last owner of a business stream ends.
-#[derive(Debug)]
-pub struct MemberStreamLease {
-    _lease: Option<ActivityLease>,
 }
 
 #[derive(Debug)]

@@ -1354,7 +1354,28 @@ impl Connection {
 
     /// Configure qualified, comparable direct paths for newly marked business streams.
     pub fn set_business_paths(&mut self, preferred: Option<PathId>, paths: &[PathId]) {
-        self.streams.set_business_paths(preferred, paths);
+        self.streams.set_business_paths(preferred, paths, None);
+    }
+
+    /// Publish comparable paths and atomically split an existing business on a newly qualified path.
+    #[doc(hidden)]
+    pub fn set_member_business_paths(
+        &mut self,
+        preferred: Option<PathId>,
+        paths: &[PathId],
+        split_origin: Option<PathId>,
+        new_split: Option<(PathId, PathId)>,
+    ) {
+        self.streams.set_business_paths(preferred, paths, split_origin);
+        if let Some((original, spare)) = new_split {
+            self.streams.split_existing_business(original, spare);
+        }
+    }
+
+    /// Return assigned and draining business senders to the selected relay.
+    #[doc(hidden)]
+    pub fn return_business_to_preferred_path(&mut self) {
+        self.streams.return_business_to_preferred_path();
     }
 
     /// Whether an ordinary business lease or its draining sender still uses this path.
@@ -2368,6 +2389,12 @@ impl Connection {
         })
     }
 
+    fn can_answer_without_probe_budget(&self, binding: FourTuple) -> bool {
+        self.nat_traversal_probe_gate.is_none()
+            || self.retained_nat_mappings.contains_key(&Self::canonical_nat_mapping(binding))
+            || self.find_validated_path_on_network_path(binding).is_some()
+    }
+
     fn send_off_path_path_response(
         &mut self,
         now: Instant,
@@ -2386,22 +2413,17 @@ impl Connection {
             .rev()
             .find(|(_, response_path)| {
                 path_options(*response_path).is_some()
-                    && (self
-                        .retained_nat_mappings
-                        .contains_key(&Self::canonical_nat_mapping(*response_path))
-                        || self
-                            .find_validated_path_on_network_path(*response_path)
-                            .is_some()
-                        || self.nat_traversal_probe_gate.as_ref().is_none_or(|permit| {
-                            self.nat_traversal_probes_permitted
-                                && !self.nat_traversal_probes_paused(
-                                    response_path.remote.ip().to_canonical().is_ipv6(),
-                                )
-                                && permit(SocketAddr::new(
+                    && (self.can_answer_without_probe_budget(*response_path)
+                        || (self.nat_traversal_probes_permitted
+                            && !self.nat_traversal_probes_paused(
+                                response_path.remote.ip().to_canonical().is_ipv6(),
+                            )
+                            && self.nat_traversal_probe_gate.as_ref().is_some_and(|permit| {
+                                permit(SocketAddr::new(
                                     response_path.remote.ip().to_canonical(),
                                     response_path.remote.port(),
                                 ))
-                        }))
+                            })))
             })?;
         let cid_queue = self.remote_cids.get_mut(&path_id)?;
         let pns = self.spaces[SpaceKind::Data].for_path(path_id);
@@ -2438,6 +2460,13 @@ impl Connection {
             builder.write_frame(frame::PathChallenge(token), stats);
             let ip_port = (network_path.remote.ip(), network_path.remote.port());
             self.n0_nat_traversal.mark_probe_sent(ip_port, token);
+            #[cfg(feature = "miopunch-test-hooks")]
+            crate::packet_witness::trace_traversal_probe(
+                "reciprocal",
+                path_id,
+                network_path.remote,
+                cid,
+            );
         }
 
         // Off-path: not tracked in congestion control. The packet is sent to a
@@ -2522,6 +2551,8 @@ impl Connection {
 
         trace!(dst = ?remote, len = buf.len(), "sending off-path NAT probe");
         let destination: SocketAddr = remote.into();
+        #[cfg(feature = "miopunch-test-hooks")]
+        crate::packet_witness::trace_traversal_probe("scheduled", path_id, destination, cid);
         if destination.ip().to_canonical().is_ipv6()
             && std::env::var_os("MIOPUNCH_TRACE_PEER_IPV6").is_some()
         {
@@ -3653,6 +3684,8 @@ impl Connection {
         if ack.largest >= self.spaces[space].for_path(path).next_packet_number {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
         }
+        #[cfg(feature = "miopunch-test-hooks")]
+        let mut recorded_send = false;
         // `Some(pn)` if this ACK raised `largest_acked_packet_pn`.
         let new_largest_pn = {
             let space = &mut self.spaces[space].for_path(path);
@@ -3666,6 +3699,10 @@ impl Connection {
                     // haven't sent. At worst, that will result in us spuriously reducing the
                     // congestion window.
                     space.largest_acked_packet_send_time = info.time_sent;
+                    #[cfg(feature = "miopunch-test-hooks")]
+                    {
+                        recorded_send = true;
+                    }
                 }
                 Some(ack.largest)
             } else {
@@ -3774,10 +3811,26 @@ impl Connection {
                     .largest_acked_packet_send_time,
             );
 
+            #[cfg(feature = "miopunch-test-hooks")]
+            let reported_delay_us = ack.delay << self.peer_params.ack_delay_exponent.0;
             let next_pn = self.spaces[space].for_path(path).next_packet_number;
             let path_data = self.path_data_mut(path);
             // TODO(@divma): should be a method of path, should be contained in a single place
             path_data.rtt.update(ack_delay, rtt);
+            #[cfg(feature = "miopunch-test-hooks")]
+            if space == SpaceId::Data && crate::packet_witness::path_rtt_trace_enabled() {
+                eprintln!(
+                    "PATH_RTT stable={:?} path={path} pn={} raw_us={} ack_delay_us={} min_us={} smoothed_us={} ingress={:?} reported_delay_us={reported_delay_us} recorded_send={recorded_send} binding={:?}",
+                    crate::packet_witness::connection_stable_id(),
+                    ack.largest,
+                    rtt.as_micros(),
+                    ack_delay.as_micros(),
+                    path_data.rtt.min().as_micros(),
+                    path_data.rtt.get().as_micros(),
+                    ingress.map(|(id, _)| id),
+                    ingress.map(|(_, binding)| binding),
+                );
+            }
             if path_data.first_packet_after_rtt_sample.is_none() {
                 path_data.first_packet_after_rtt_sample = Some((space.kind(), next_pn));
             }
@@ -5833,7 +5886,7 @@ impl Connection {
                     self.spaces[SpaceKind::Data]
                         .for_path(path_id)
                         .pending_path_responses
-                        .push(number, challenge.0, network_path);
+                        .push(now, number, challenge.0, network_path);
                     // If we were passively migrated (e.g. NAT rebinding), our local_ip will
                     // not match. Once we processed a non-probing packet the local_ip will
                     // finally be updated.
@@ -8210,6 +8263,33 @@ impl Connection {
     /// Whether this round still has off-path probes queued or scheduled.
     pub fn nat_traversal_probes_pending(&self) -> bool {
         self.n0_nat_traversal.has_probes()
+    }
+
+    /// Whether an authenticated off-path challenge is waiting for its
+    /// responder's existing traversal budget. Stale packets cannot hold it.
+    #[doc(hidden)]
+    pub fn member_response_pending(
+        &self,
+        now: Instant,
+        max_age: Duration,
+        permits: impl Fn(SocketAddr) -> bool,
+    ) -> bool {
+        self.paths.iter().any(|(id, path)| {
+            !self.abandoned_paths.contains(id)
+                && self.spaces[SpaceKind::Data].path_space(*id).is_some_and(|space| {
+                    space.pending_path_responses.has_fresh_off_path(
+                        path.data.network_path,
+                        now,
+                        max_age,
+                        |candidate| {
+                            let remote = candidate.remote.ip().to_canonical();
+                            !self.can_answer_without_probe_budget(candidate)
+                                && !self.nat_traversal_probes_paused(remote.is_ipv6())
+                                && permits(SocketAddr::new(remote, candidate.remote.port()))
+                        },
+                    )
+                })
+        })
     }
 
     /// Initiates a new nat traversal round

@@ -17,6 +17,76 @@ pub(super) struct RoutingDecision {
     mode: ConnectionRouting,
     standby_on_direct: bool,
     health_interval: Option<Duration>,
+    return_business_to_relay: bool,
+}
+
+/// Tracks qualification independently of the RTT samples used for allocation.
+#[derive(Debug, Default)]
+pub(super) struct DirectSplit {
+    single: Option<PathId>,
+    pending: Option<PendingSplit>,
+}
+
+#[derive(Debug)]
+struct PendingSplit {
+    original: PathId,
+    spare: PathId,
+    comparable_since: Option<Instant>,
+}
+
+impl DirectSplit {
+    fn update(
+        &mut self,
+        qualified: &[PathId],
+        comparable: &[PathId],
+        sending_direct: bool,
+        concurrent: bool,
+        (now, interval): (Instant, Duration),
+        conn: &noq::Connection,
+    ) -> Option<(PathId, PathId)> {
+        if let [only] = qualified {
+            self.single = Some(*only);
+            self.pending = None;
+            return None;
+        }
+        let original = self.single.take();
+        if !sending_direct || !concurrent || qualified.len() < 2 {
+            self.pending = None;
+            return None;
+        }
+        if let Some(original) = original
+            && qualified.len() == 2
+            && qualified.contains(&original)
+        {
+            let spare = qualified.iter().copied().find(|id| *id != original)
+                .expect("two distinct direct paths");
+            self.pending = Some(PendingSplit { original, spare, comparable_since: None });
+        }
+        let pending = self.pending.as_mut()?;
+        let pair = [pending.original, pending.spare];
+        if !pair.iter().all(|id| qualified.contains(id)) {
+            self.pending = None;
+            return None;
+        }
+        if !pair.iter().all(|id| comparable.contains(id)) {
+            pending.comparable_since = None;
+            return None;
+        }
+
+        // Initial RTT may still reflect validation or another ACK return
+        // path. Confirm comparable scores on new traffic on both bindings.
+        let since = *pending.comparable_since.get_or_insert(now);
+        if now.duration_since(since) >= interval
+            && pair.iter().all(|id| {
+                conn.path_stats(*id).and_then(|stats| stats.acknowledgment)
+                    .is_some_and(|ack| Instant::from(ack.sent_at) > since)
+            })
+        {
+            self.pending = None;
+            return Some((pair[0], pair[1]));
+        }
+        None
+    }
 }
 
 impl ConnectionRouting {
@@ -134,6 +204,12 @@ impl ConnectionRouting {
                         })
                 })
         });
+        let return_business_to_relay = conn_state.member_paths.as_ref().is_some_and(|member| {
+            selected_binding.is_some_and(|binding| {
+                binding.is_relay() || matches!(binding.remote(), transports::Addr::Custom(remote)
+                    if member.policy.acked_custom_transports[1] == Some(remote.id()))
+            })
+        });
         if fused {
             let mut seen_bindings = Vec::new();
             let mut business_paths = Vec::new();
@@ -155,7 +231,32 @@ impl ConnectionRouting {
                     business_paths.push(id);
                 }
             }
-            conn.set_business_paths(selected_for_conn, &business_paths);
+            let (origin, new_split) = if let Some(member) = &conn_state.member_paths
+                && let Some(concurrent) = member.policy.has_concurrent_business()
+            {
+                let ready = conn_state.direct_path_health(conn, member).ready;
+                let member = conn_state.member_paths.as_mut().expect("checked member paths");
+                let sending_direct = selected_for_conn.is_some_and(|id| ready.contains(&id));
+                if !sending_direct {
+                    // Comparable direct backups must not carry business while
+                    // the current policy selects a healthy relay.
+                    business_paths.clear();
+                }
+                let split = member.direct_split.update(
+                    &ready,
+                    &business_paths,
+                    sending_direct,
+                    concurrent,
+                    (now, health_interval.expect("member reevaluation interval")),
+                    conn,
+                );
+                let origin = split.map(|(original, _)| original)
+                    .or_else(|| member.direct_split.pending.as_ref().map(|pending| pending.original));
+                (origin, split)
+            } else {
+                (None, None)
+            };
+            conn.set_member_business_paths(selected_for_conn, &business_paths, origin, new_split);
         }
 
         if let Some(repair) = conn_state
@@ -181,6 +282,7 @@ impl ConnectionRouting {
             mode: self,
             standby_on_direct,
             health_interval,
+            return_business_to_relay,
         })
     }
 }
@@ -270,6 +372,9 @@ impl RoutingDecision {
                     path.requeue_unacknowledged_stream_frames();
                     suspect.retained_for_recovery = true;
                 }
+            }
+            if self.return_business_to_relay {
+                conn.return_business_to_preferred_path();
             }
         } else if self.mode.is_member() {
             // Selection can become empty while the replacement is being

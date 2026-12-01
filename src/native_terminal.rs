@@ -373,7 +373,7 @@ impl NativeTerminal {
                     channel.finish_open(ChannelReady::Rejected).await?;
                     return Err("invalid terminal channel request".into());
                 };
-                return self.serve_retained(&owner, connection.clone(), channel, workspace, columns, rows, request).await;
+                return self.serve_retained(&owner, connection, channel, workspace, columns, rows, request).await;
             }
             let (mut stream, request) = tokio::select! { biased;
                 _ = owner.cancel.cancelled() => return Err("terminal operation cancelled".into()),

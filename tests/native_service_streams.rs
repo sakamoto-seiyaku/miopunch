@@ -5398,6 +5398,143 @@ async fn terminal_control_failure_recovers_only_the_affected_attachment() {
 
 #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
 #[tokio::test]
+#[ignore = "requires real tmux and a local direct path"]
+async fn one_live_terminal_does_not_probe_a_second_path_during_overlapping_carriers() {
+    use miopunch_native_probe::{resources::LanDiscovery, terminal::{TerminalInput, TerminalProvider, TerminalRequest}};
+
+    let relay = relay().await;
+    let mut resources = ResourceConfig::with_defaults(ResourceTable {
+        revision: 1,
+        resources: vec![relay_resource(&relay.http_url().unwrap())],
+    });
+    resources.lan_discovery = LanDiscovery::Disabled;
+    resources.tcp_direct_disabled = true;
+    let pair = Box::pin(Pair::admit_with_resources(resources)).await;
+    let directory = pair.root.path().join("terminal");
+    pair.provider.enable_terminal(TerminalProvider {
+        directory: directory.to_str().unwrap().into(), distribution: None,
+    }).await.unwrap();
+    pair.provider.sync_services(pair.consumer.address()).await.unwrap();
+    let workspace = pair.consumer.request_terminal(pair.target.clone(), TerminalRequest::Create)
+        .await.unwrap()["workspace"].as_str().unwrap().to_owned();
+    let attachment = pair.consumer.attach_terminal(pair.target.clone(), workspace.clone(), 80, 24)
+        .await.unwrap()["id"].as_str().unwrap().to_owned();
+    pair.consumer.send_terminal(&attachment, TerminalInput::Bytes {
+        data: b"stty -echo; printf '%s\\n' $$ > shell; printf 'MIO246_'; printf 'ORIGINAL\\n'\n".to_vec(),
+    }).await.unwrap();
+    terminal_literal(&pair.consumer, &attachment, b"MIO246_ORIGINAL").await;
+    let consumer = pair.consumer.test_member_connection(pair.target.id).await.unwrap();
+    let provider = pair.provider.test_member_connection(pair.consumer.address().id).await.unwrap();
+    for connection in [&consumer, &provider] {
+        wait_until(|| connection.test_business_holders() == (1, 1)
+            && connection.paths().iter().filter(|path| path.is_ip()).count() == 1
+            && connection.paths().iter().any(|path| {
+                path.is_ip() && path.is_selected() && path.stats().acknowledgment.is_some()
+            })).await;
+    }
+    let alternate = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).await.unwrap();
+    let alternate_address = alternate.local_addr().unwrap();
+    let (client, remote, client_stable) = if consumer.side().is_client() {
+        (&pair.consumer, pair.provider.address().id, consumer.stable_id())
+    } else {
+        (&pair.provider, pair.consumer.address().id, provider.stable_id())
+    };
+    client.test_learn_member_ip_candidates(
+        iroh::EndpointAddr::new(remote).with_ip_addr(alternate_address)
+    ).await.unwrap();
+
+    let status = pair.consumer.terminal_status();
+    let old = &status["operations"][0];
+    let channel = old["channel"].as_str().unwrap();
+    let provider_status = pair.provider.terminal_status();
+    let old_provider = provider_status["operations"].as_array().unwrap().iter()
+        .find(|operation| operation["channel"].as_str() == Some(channel))
+        .expect("original provider terminal operation");
+    assert!(pair.provider.test_delay_terminal_resume_data(channel));
+    assert!(pair.consumer.test_interrupt_terminal_control(&attachment));
+    pair.consumer.send_terminal(&attachment, TerminalInput::Bytes {
+        data: b"printf '%s\\n' $$ > shell-after; printf 'MIO246_'; printf 'RESUMED\\n'\n".to_vec(),
+    }).await.unwrap();
+    wait_until(|| pair.provider.test_terminal_resume_halves(1) == Some((true, true, false))).await;
+    assert_eq!(consumer.test_business_holders(), (1, 2), "old and new data carriers overlap");
+    assert_eq!(provider.test_business_holders(), (1, 1));
+    let mut probe = [0; 1200];
+    eprintln!("MIO246 terminal negative probe interval starts stable={client_stable} target={alternate_address}");
+    assert!(timeout(Duration::from_millis(1250), alternate.recv_from(&mut probe)).await.is_err(),
+        "one live terminal must not trigger QNT on the independent candidate socket");
+    eprintln!("MIO246 terminal negative probe interval ends");
+    assert_eq!(consumer.test_business_holders(), (1, 2));
+    assert!(pair.provider.test_release_terminal_resume_data(1));
+    terminal_literal(&pair.consumer, &attachment, b"MIO246_RESUMED").await;
+    let settled = timeout(IO, async {
+        while consumer.test_business_holders() != (1, 1)
+            || provider.test_business_holders() != (1, 1)
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await;
+    if settled.is_err() {
+        let carriers = |status: serde_json::Value| {
+            status["operations"].as_array().unwrap().iter()
+                .map(|operation| (
+                    operation["channel"].clone(),
+                    operation["transport"]["connection"].clone(),
+                    operation["transport"]["stream"].clone(),
+                    operation["transport"]["control_stream"].clone(),
+                )).collect::<Vec<_>>()
+        };
+        panic!(
+            "resumed terminal {channel} did not release its old carriers: consumer {:?} original {}/{} on {} now {:?}; provider {:?} original {}/{} on {} now {:?}; pairing 1 {:?}, 2 {:?}",
+            consumer.test_business_holders(),
+            old["transport"]["stream"], old["transport"]["control_stream"], old["transport"]["connection"],
+            carriers(pair.consumer.terminal_status()),
+            provider.test_business_holders(),
+            old_provider["transport"]["stream"], old_provider["transport"]["control_stream"],
+            old_provider["transport"]["connection"], carriers(pair.provider.terminal_status()),
+            pair.provider.test_terminal_resume_halves(1), pair.provider.test_terminal_resume_halves(2),
+        );
+    }
+    let status = pair.consumer.terminal_status();
+    let resumed = &status["operations"][0];
+    assert_eq!(resumed["id"], old["id"]);
+    assert_eq!(resumed["channel"], old["channel"]);
+    assert_eq!(resumed["transport"]["connection"], old["transport"]["connection"]);
+    assert_ne!(resumed["transport"]["stream"], old["transport"]["stream"]);
+    let workspace_dir = directory.join(&workspace);
+    assert_eq!(std::fs::read(workspace_dir.join("shell-after")).unwrap(),
+        std::fs::read(workspace_dir.join("shell")).unwrap());
+    // Positive control: this exact hinted socket must see a real probe once
+    // an independent TCP business starts on the same original connection.
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let destination = target.local_addr().unwrap();
+    pair.provider.enable_forwarding(Protocol::Tcp, vec![destination]).await.unwrap();
+    pair.consumer.sync_services(pair.provider.address()).await.unwrap();
+    let listener = pair.consumer.start_forwarding(
+        pair.target.clone(), Protocol::Tcp, destination, (Ipv4Addr::LOCALHOST, 0).into(),
+    ).await.unwrap();
+    let address: SocketAddr = serde_json::from_value(listener["listen"].clone()).unwrap();
+    let mut sender = TcpStream::connect(address).await.unwrap();
+    let (mut receiver, _) = timeout(IO, target.accept()).await.unwrap().unwrap();
+    sequence_reply(&mut sender, &mut receiver, 246).await;
+    assert_eq!(pair.consumer.test_member_connection(pair.target.id).await.unwrap().stable_id(),
+        consumer.stable_id());
+    let (bytes, source) = timeout(IO, alternate.recv_from(&mut probe)).await
+        .expect("the same original actively probes the observed UDP candidate with two businesses")
+        .unwrap();
+    assert!(bytes > 0);
+    eprintln!("MIO246 terminal positive probe received stable={client_stable} target={alternate_address} source={source} bytes={bytes}");
+    drop((sender, receiver));
+    pair.consumer.stop_forwarding(listener["id"].as_str().unwrap()).await.unwrap();
+    assert_eq!(pair.consumer.detach_terminal(&attachment).await.unwrap()["failed"], false);
+    pair.consumer.request_terminal(pair.target.clone(), TerminalRequest::End { workspace })
+        .await.unwrap();
+    eprintln!("MIO246 one terminal: two carrier leases, single business, no second-route UDP, same shell and member QUIC");
+    pair.close().await;
+    relay.shutdown().await.unwrap();
+}
+
+#[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
+#[tokio::test]
 #[ignore = "requires a disposable network namespace and real tmux"]
 async fn terminal_keeps_original_attachment_and_shell_after_member_replacement() {
     use miopunch_native_probe::terminal::{TerminalInput, TerminalProvider, TerminalRequest};

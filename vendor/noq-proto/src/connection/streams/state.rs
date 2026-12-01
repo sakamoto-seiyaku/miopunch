@@ -18,6 +18,14 @@ use crate::{
     transport_parameters::TransportParameters,
 };
 
+/// Independent of the QUIC send-half lifetime, which may end on a half-close.
+#[derive(Debug)]
+struct BusinessRoute {
+    opened: u64,
+    path: Option<PathId>,
+    carriers: Vec<StreamId>,
+}
+
 pub(super) const MEMBER_CONTROL_BYTES: u64 = 64 * 1024;
 const MEMBER_CONTROL_STREAM_BYTES: u64 = 4 * 1024;
 
@@ -110,8 +118,10 @@ pub struct StreamsState {
     pub(super) send_streams: usize,
     /// Streams with outgoing data queued, sorted by priority
     pub(super) pending: PendingStreamsQueue,
-    /// Business leases and their assigned send paths, independent of QUIC send-half state.
-    business_streams: FxHashMap<StreamId, Option<PathId>>,
+    /// Each live carrier maps to its logical business's first carrier ID.
+    business_streams: FxHashMap<StreamId, StreamId>,
+    business_routes: FxHashMap<StreamId, BusinessRoute>,
+    next_business_order: u64,
     /// Live business leases per path; draining send halves do not occupy a lease.
     business_occupancy: FxHashMap<PathId, usize>,
     business_paths: Vec<PathId>,
@@ -193,6 +203,8 @@ impl StreamsState {
             send_streams: 0,
             pending: PendingStreamsQueue::default(),
             business_streams: FxHashMap::default(),
+            business_routes: FxHashMap::default(),
+            next_business_order: 0,
             business_occupancy: FxHashMap::default(),
             business_paths: Vec::new(),
             preferred_path: None,
@@ -624,10 +636,15 @@ impl StreamsState {
         }
     }
 
-    pub(crate) fn set_business_paths(&mut self, preferred: Option<PathId>, paths: &[PathId]) {
+    pub(crate) fn set_business_paths(
+        &mut self,
+        preferred: Option<PathId>,
+        paths: &[PathId],
+        split_origin: Option<PathId>,
+    ) {
         if self.preferred_path == preferred && self.business_paths == paths
             && (paths.len() <= 1
-                || self.business_streams.len() == self.business_occupancy.values().sum::<usize>())
+                || self.business_routes.len() == self.business_occupancy.values().sum::<usize>())
         {
             return;
         }
@@ -635,50 +652,92 @@ impl StreamsState {
         self.preferred_path = preferred;
         self.business_paths.clear();
         self.business_paths.extend_from_slice(paths);
-        // Until the connection can split streams, business follows its
-        // ordinary route, including during a single-path recovery. When a
-        // split becomes possible, keep existing streams on their route.
+        // Until the connection can split streams, unassigned business follows
+        // the ordinary route. Once it can, pin those senders to that old route.
         if paths.len() > 1
-            && let Some(path) = previous.into_iter().chain(preferred).find(|id| paths.contains(id))
+            && let Some(path) = split_origin.into_iter().chain(previous).chain(preferred)
+                .find(|id| paths.contains(id))
         {
-            for (&id, assigned) in &mut self.business_streams {
-                if assigned.is_some() {
-                    continue;
-                }
-                *assigned = Some(path);
+            for route in self.business_routes.values_mut().filter(|route| route.path.is_none()) {
+                route.path = Some(path);
                 *self.business_occupancy.entry(path).or_default() += 1;
-                if let Some(stream) = self.send.get_mut(&id).and_then(Option::as_mut) {
-                    self.pending.assign(stream, Some(path));
+                for id in &route.carriers {
+                    if let Some(stream) = self.send.get_mut(id).and_then(Option::as_mut) {
+                        self.pending.assign(stream, Some(path));
+                    }
                 }
             }
         }
     }
 
-    pub(crate) fn assign_business_path(&mut self, id: StreamId) {
+    /// The caller publishes this event only on qualification of a second
+    /// comparable direct path, rather than on every RTT sample.
+    pub(crate) fn split_existing_business(&mut self, original: PathId, spare: PathId) {
+        if self.business_occupancy.get(&original).copied().unwrap_or(0) < 2
+            || self.business_occupancy.contains_key(&spare)
+        {
+            return;
+        }
+        let route = self.business_routes.values_mut()
+            .filter(|route| route.path == Some(original))
+            .max_by_key(|route| route.opened)
+            .expect("occupied original path");
+        route.path = Some(spare);
+        *self.business_occupancy.get_mut(&original).expect("occupied original path") -= 1;
+        self.business_occupancy.insert(spare, 1);
+        for id in &route.carriers {
+            if let Some(stream) = self.send.get_mut(id).and_then(Option::as_mut) {
+                self.pending.assign(stream, Some(spare));
+            }
+        }
+    }
+
+    pub(crate) fn assign_business_path(&mut self, id: StreamId, business: StreamId) {
         if self.business_streams.contains_key(&id) {
             return;
         }
-        let path = if self.business_paths.len() > 1 {
-            self.business_paths.iter().copied().min_by_key(|path| {
-                let count = self.business_occupancy.get(path).copied().unwrap_or(0);
-                (count, Some(*path) != self.preferred_path)
-            })
+
+        let path = if let Some(route) = self.business_routes.get_mut(&business) {
+            route.carriers.push(id);
+            route.path
         } else {
-            None
+            let path = if self.business_paths.len() > 1 {
+                self.business_paths.iter().copied().min_by_key(|path| {
+                    let count = self.business_occupancy.get(path).copied().unwrap_or(0);
+                    (count, Some(*path) != self.preferred_path)
+                })
+            } else {
+                None
+            };
+            self.business_routes.insert(business, BusinessRoute {
+                opened: self.next_business_order,
+                path,
+                carriers: vec![id],
+            });
+            self.next_business_order += 1;
+            if let Some(path) = path {
+                *self.business_occupancy.entry(path).or_default() += 1;
+            }
+            path
         };
-        self.business_streams.insert(id, path);
-        if let Some(path) = path {
-            *self.business_occupancy.entry(path).or_default() += 1;
-        }
+        self.business_streams.insert(id, business);
         if let Some(stream) = self.send.get_mut(&id).and_then(Option::as_mut) {
             self.pending.assign(stream, path);
         }
     }
 
     pub(crate) fn release_business_stream(&mut self, id: StreamId) {
-        // The send half may still be delivering bytes or FIN on the assigned path.
-        if let Some(Some(path)) = self.business_streams.remove(&id) {
-            let occupancy = self.business_occupancy.get_mut(&path).unwrap();
+        let Some(business) = self.business_streams.remove(&id) else {
+            return;
+        };
+        let route = self.business_routes.get_mut(&business).expect("live business route");
+        route.carriers.retain(|carrier| *carrier != id);
+        if !route.carriers.is_empty() {
+            return;
+        }
+        // The released send half may still be delivering bytes or FIN on this path.
+        if let Some(path) = self.business_routes.remove(&business).expect("live business route").path {
+            let occupancy = self.business_occupancy.get_mut(&path).expect("occupied business path");
             *occupancy -= 1;
             if *occupancy == 0 {
                 self.business_occupancy.remove(&path);
@@ -689,15 +748,29 @@ impl StreamsState {
     pub(crate) fn release_business_path(&mut self, path: PathId) {
         self.business_paths.retain(|id| *id != path);
         self.business_occupancy.remove(&path);
-        for assigned in self.business_streams.values_mut() {
-            if *assigned == Some(path) {
-                *assigned = None;
+        for route in self.business_routes.values_mut() {
+            if route.path == Some(path) {
+                route.path = None;
             }
         }
         for stream in self.send.values_mut().flatten() {
             if stream.path == Some(path) {
                 self.pending.assign(stream, None);
             }
+        }
+    }
+
+    pub(crate) fn return_business_to_preferred_path(&mut self) {
+        self.business_paths.clear();
+        if self.business_occupancy.is_empty() && self.pending.assigned.is_empty() {
+            return;
+        }
+        self.business_occupancy.clear();
+        for route in self.business_routes.values_mut() {
+            route.path = None;
+        }
+        for stream in self.send.values_mut().flatten().filter(|stream| stream.path.is_some()) {
+            self.pending.assign(stream, None);
         }
     }
 
@@ -1717,35 +1790,35 @@ mod tests {
             stream.finish().unwrap();
             id
         };
-        sender.set_business_paths(Some(paths[0]), &paths[..1]);
+        sender.set_business_paths(Some(paths[0]), &paths[..1], None);
         let first = open(&mut sender, &mut pending);
-        sender.set_business_paths(Some(paths[0]), &paths);
+        sender.set_business_paths(Some(paths[0]), &paths, None);
         let second = open(&mut sender, &mut pending);
         let third = open(&mut sender, &mut pending);
         let fourth = open(&mut sender, &mut pending);
-        assert_eq!(sender.business_streams[&first], Some(paths[0]));
-        assert_eq!(sender.business_streams[&second], Some(paths[1]));
-        assert_eq!(sender.business_streams[&third], Some(paths[2]));
-        assert_eq!(sender.business_streams[&fourth], Some(paths[0]));
+        assert_eq!(sender.business_routes[&first].path, Some(paths[0]));
+        assert_eq!(sender.business_routes[&second].path, Some(paths[1]));
+        assert_eq!(sender.business_routes[&third].path, Some(paths[2]));
+        assert_eq!(sender.business_routes[&fourth].path, Some(paths[0]));
 
         sender.release_business_stream(first);
         sender.release_business_stream(fourth);
         assert!(sender.has_business_sender_on_path(paths[0]));
         let fifth = open(&mut sender, &mut pending);
-        assert_eq!(sender.business_streams[&fifth], Some(paths[0]),
+        assert_eq!(sender.business_routes[&fifth].path, Some(paths[0]),
             "released leases do not count the send halves still draining their FIN");
-        sender.assign_business_path(fifth); // Repeated marking does not acquire another lease.
+        sender.assign_business_path(fifth, fifth); // Repeated marking does not acquire another lease.
         sender.release_business_stream(fifth);
         sender.release_business_stream(fifth);
         let sixth = open(&mut sender, &mut pending);
-        assert_eq!(sender.business_streams[&sixth], Some(paths[0]));
+        assert_eq!(sender.business_routes[&sixth].path, Some(paths[0]));
 
         sender.release_business_path(paths[2]);
-        sender.set_business_paths(Some(paths[0]), &paths[..2]);
-        assert_eq!(sender.business_streams[&third], Some(paths[0]),
+        sender.set_business_paths(Some(paths[0]), &paths[..2], None);
+        assert_eq!(sender.business_routes[&third].path, Some(paths[0]),
             "a retired route's lease is assigned even if the filtered path list is unchanged");
         let seventh = open(&mut sender, &mut pending);
-        assert_eq!(sender.business_streams[&seventh], Some(paths[1]));
+        assert_eq!(sender.business_routes[&seventh].path, Some(paths[1]));
 
         for id in [second, third, sixth, seventh] {
             sender.release_business_stream(id);
@@ -1775,7 +1848,7 @@ mod tests {
                     let (mut pending, state) = (Retransmits::default(), ConnState::established());
                     let paths = [PathId::ZERO, PathId::from(1u8), PathId::from(2u8)];
                     let paths = &paths[..path_count];
-                    sender.set_business_paths(Some(paths[0]), paths);
+                    sender.set_business_paths(Some(paths[0]), paths, None);
                     let mut ids = Vec::new();
                     for _ in 0..count {
                         let id = Streams { state: &mut sender, conn_state: &state }
@@ -1794,13 +1867,13 @@ mod tests {
                     samples.push(start.elapsed().as_nanos());
                     let start = Instant::now();
                     for _ in 0..100 {
-                        sender.set_business_paths(Some(paths[0]), black_box(paths));
+                        sender.set_business_paths(Some(paths[0]), black_box(paths), None);
                     }
                     updates.push(start.elapsed().as_nanos() / 100);
                     assert_eq!(sender.business_streams.len(), count as usize);
                     if path_count > 1 {
-                        let occupancy: Vec<_> = paths.iter().map(|path| sender.business_streams
-                            .values().filter(|assigned| **assigned == Some(*path)).count()).collect();
+                        let occupancy: Vec<_> = paths.iter().map(|path| sender.business_routes
+                            .values().filter(|route| route.path == Some(*path)).count()).collect();
                         assert!(occupancy.iter().max().unwrap() - occupancy.iter().min().unwrap() <= 1);
                     }
                     black_box(sender);
@@ -1833,7 +1906,7 @@ mod tests {
             let bound = streams.open(Dir::Uni).unwrap();
             let ordinary = streams.open(Dir::Uni).unwrap();
             let draining = streams.open(Dir::Uni).unwrap();
-            sender.set_business_paths(Some(primary), &[primary]);
+            sender.set_business_paths(Some(primary), &[primary], None);
             let mut first = SendStream {
                 id: bound,
                 state: &mut sender,
@@ -1845,7 +1918,7 @@ mod tests {
             first.finish().unwrap();
 
             // The first sender is already queued when a second route becomes eligible.
-            sender.set_business_paths(Some(primary), &[primary, backup]);
+            sender.set_business_paths(Some(primary), &[primary, backup], None);
             assert!(sender.can_send_stream_data(primary, false));
             assert!(!sender.can_send_stream_data(backup, true));
             let partial = sender.write_frames_for_test(40, fair);

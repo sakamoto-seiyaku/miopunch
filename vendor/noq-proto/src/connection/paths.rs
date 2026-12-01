@@ -906,7 +906,7 @@ pub(crate) struct PathResponses {
 }
 
 impl PathResponses {
-    pub(crate) fn push(&mut self, packet: u64, token: u64, network_path: FourTuple) {
+    pub(crate) fn push(&mut self, now: Instant, packet: u64, token: u64, network_path: FourTuple) {
         /// An arbitrary permissive limit to prevent abuse.
         ///
         /// If we've negotiated the n0 NAT Traversal extension, and one user might have a lot
@@ -925,6 +925,7 @@ impl PathResponses {
             packet,
             token,
             network_path,
+            received_at: now,
         };
         let existing = self
             .pending
@@ -953,6 +954,20 @@ impl PathResponses {
             .map(|response| (response.token, response.network_path))
     }
 
+    pub(crate) fn has_fresh_off_path(
+        &self,
+        network_path: FourTuple,
+        now: Instant,
+        max_age: Duration,
+        permit: impl Fn(FourTuple) -> bool,
+    ) -> bool {
+        self.pending.iter().any(|response| {
+            response.network_path != network_path
+                && now.saturating_duration_since(response.received_at) < max_age
+                && permit(response.network_path)
+        })
+    }
+
     pub(crate) fn pop_on_path(&mut self, network_path: FourTuple) -> Option<u64> {
         let index = self.pending.iter().rposition(|response| response.network_path == network_path)?;
         Some(self.pending.remove(index).token)
@@ -976,6 +991,7 @@ struct PathResponse {
     token: u64,
     /// The path the corresponding PATH_CHALLENGE was received from
     network_path: FourTuple,
+    received_at: Instant,
 }
 
 /// Summary statistics of packets that have been sent on a particular path, but which have not yet
@@ -1242,9 +1258,14 @@ mod tests {
         let ipv6 = FourTuple::from_remote("[2001:db8::1]:42000".parse().unwrap());
         let blocked = FourTuple::from_remote("192.0.2.2:42000".parse().unwrap());
         let mut responses = PathResponses::default();
-        responses.push(1, 11, healthy);
-        responses.push(2, 22, ipv6);
-        responses.push(3, 33, blocked);
+        let now = Instant::now();
+        let budget = Duration::from_secs(5);
+        responses.push(now, 1, 11, healthy);
+        responses.push(now, 2, 22, ipv6);
+        responses.push(now, 3, 33, blocked);
+        assert!(responses.has_fresh_off_path(healthy, now, budget, |candidate| candidate == ipv6));
+        assert!(!responses.has_fresh_off_path(healthy, now, budget, |candidate| candidate == healthy));
+        assert!(!responses.has_fresh_off_path(healthy, now + budget, budget, |_| true));
         assert!(responses.has_pending_on_path(healthy));
         assert_eq!(responses.pop_on_path(healthy), Some(11));
         let allowed = responses.off_path_responses(healthy).rev()

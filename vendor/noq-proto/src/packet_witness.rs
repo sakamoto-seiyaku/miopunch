@@ -26,6 +26,8 @@ static LOST: AtomicUsize = AtomicUsize::new(0);
 static TRACE_PEER_IPV6: OnceLock<bool> = OnceLock::new();
 #[cfg(feature = "miopunch-test-hooks")]
 static TRACE_STREAM_PATHS: OnceLock<bool> = OnceLock::new();
+#[cfg(feature = "miopunch-test-hooks")]
+static TRACE_PATH_RTT: OnceLock<bool> = OnceLock::new();
 thread_local! {
     static CONNECTION: Cell<Option<usize>> = const { Cell::new(None) };
     static EMITTING: Cell<bool> = const { Cell::new(false) };
@@ -116,6 +118,12 @@ fn stream_path_trace_enabled() -> bool {
     *TRACE_STREAM_PATHS.get_or_init(|| std::env::var_os("MIOPUNCH_TRACE_STREAM_PATHS").is_some())
 }
 
+#[cfg(feature = "miopunch-test-hooks")]
+pub(crate) fn path_rtt_trace_enabled() -> bool {
+    stream_path_trace_enabled()
+        && *TRACE_PATH_RTT.get_or_init(|| std::env::var_os("MIOPUNCH_TRACE_PATH_RTT").is_some())
+}
+
 /// Observe offsets and paths at real STREAM frame boundaries without retaining payload.
 #[cfg(feature = "miopunch-test-hooks")]
 pub(crate) fn trace_stream_path(
@@ -133,6 +141,22 @@ pub(crate) fn trace_stream_path(
         );
     }
 }
+/// Attribute a real off-path challenge to its encoding QUIC connection.
+#[cfg(feature = "miopunch-test-hooks")]
+pub(crate) fn trace_traversal_probe(
+    source: &'static str,
+    path: crate::PathId,
+    target: std::net::SocketAddr,
+    cid: crate::ConnectionId,
+) {
+    if stream_path_trace_enabled() {
+        eprintln!(
+            "QNT_PATH source={source} stable={:?} path={path} target={target} cid={cid}",
+            connection_stable_id(),
+        );
+    }
+}
+
 impl Drop for ConnectionScope {
     fn drop(&mut self) {
         if self.active {

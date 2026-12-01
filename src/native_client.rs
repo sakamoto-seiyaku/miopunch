@@ -1576,6 +1576,16 @@ impl NativeClient {
             .ok_or_else(|| "member connection absent".into())
     }
 
+    /// Supply a candidate to an existing path fixture without opening a new business.
+    #[cfg(feature = "nat-lab-test-hooks")]
+    #[doc(hidden)]
+    pub async fn test_learn_member_ip_candidates(&self, address: EndpointAddr) -> Result<(), ClientError> {
+        let runtime = self.runtime();
+        let (fusion, _) = runtime.resources.member_fusion.as_ref().ok_or("member owner absent")?;
+        fusion.learn_ip_candidates(address).await;
+        Ok(())
+    }
+
     #[cfg(feature = "nat-lab-test-hooks")]
     #[doc(hidden)]
     pub fn test_member_dial_pending(&self, peer: iroh::EndpointId) -> bool {

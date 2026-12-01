@@ -132,7 +132,7 @@ def prepare_relay(output, stack, relay_binary):
                                 f'TCP:{local}'], stderr=errors))
     return f'http://10.93.0.1:{port}/'
 
-def setup_nodes(output, state, phone_pid, relay_url, cli, initial_link):
+def setup_nodes(output, state, phone_pid, relay_url, cli, initial_link, *, path_preference=None):
     config = state / 'resources.json'
     values = {
         'defaults': {'revision': 2, 'resources': []},
@@ -140,6 +140,8 @@ def setup_nodes(output, state, phone_pid, relay_url, cli, initial_link):
         'disabled': [], 'disabled_uses': ['Observation', 'Lookup', 'Signaling'],
         'lan_discovery': 'Disabled', 'port_mapping': 'Disabled', 'tcp_direct_disabled': True,
     }
+    if path_preference is not None:
+        values["path_selection"] = {"preference": path_preference}
     config.write_text(json.dumps(values))
     wrapper = state / 'phone-cli'
     wrapper.write_text(f'#!/bin/sh\nexec nsenter -t {phone_pid} -n -- {shlex.quote(str(cli))} "$@"\n')

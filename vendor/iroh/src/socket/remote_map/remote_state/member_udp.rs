@@ -2,7 +2,7 @@
 
 use super::{
     BTreeSet, FxHashMap, HOLEPUNCH_ATTEMPTS_INTERVAL, HashSet, HolepunchAttempt, Instant,
-    LOCAL_PROBE_GRACE, MemberPathPolicy, SocketAddr, transports,
+    LOCAL_PROBE_GRACE, MemberPathPolicy, PathId, SocketAddr, transports,
 };
 
 #[derive(Debug, Default)]
@@ -23,7 +23,7 @@ pub(super) struct MemberUdpProbes {
 }
 
 pub(super) struct DirectPaths {
-    pub(super) ready: usize,
+    pub(super) ready: Vec<PathId>,
     pub(super) good_udp: bool,
     pub(super) healthy_tcp: bool,
     pub(super) verified: BTreeSet<SocketAddr>,
@@ -33,13 +33,14 @@ pub(super) struct DirectPaths {
 pub(super) struct ProbeConditions<'a> {
     pub(super) direct: &'a DirectPaths,
     pub(super) refresh: [bool; 2],
+    pub(super) adding_direct: bool,
     pub(super) paused: [bool; 2],
     pub(super) now: Instant,
 }
 
 impl ProbeConditions<'_> {
     pub(super) fn can_probe(&self, addr: &SocketAddr) -> bool {
-        (!self.direct.healthy_tcp || self.refresh[usize::from(addr.is_ipv6())])
+        (self.adding_direct || !self.direct.healthy_tcp || self.refresh[usize::from(addr.is_ipv6())])
             && !self.paused[usize::from(addr.ip().to_canonical().is_ipv6())]
     }
 }
@@ -122,14 +123,14 @@ impl MemberUdpProbes {
         update: &ProbeConditions<'_>,
     ) -> BTreeSet<SocketAddr> {
         if all.len() > limit
-            && (update.direct.ready == 0 || update.refresh.contains(&true))
+            && (update.direct.ready.is_empty() || update.refresh.contains(&true))
             && self
                 .rotated_at
                 .is_none_or(|last| update.now - last >= HOLEPUNCH_ATTEMPTS_INTERVAL)
         {
             if self.rotated_at.is_some() {
                 for (family, refresh) in self.families.iter_mut().zip(update.refresh) {
-                    if update.direct.ready == 0 || refresh {
+                    if update.direct.ready.is_empty() || refresh {
                         family.cursor = family.cursor.wrapping_add((limit / 2).max(1));
                     }
                 }
@@ -146,7 +147,15 @@ impl MemberUdpProbes {
         balancing: bool,
         update: &ProbeConditions<'_>,
     ) -> Vec<SocketAddr> {
-        self.known_probes.retain(|remote, _| known.contains(remote));
+        self.known_probes.retain(|remote, last| {
+            known.contains(remote) || update.now - *last < HOLEPUNCH_ATTEMPTS_INTERVAL
+        });
+        if let Some(previous) = self.additional_direct
+            && !known.contains(&previous)
+            && !self.known_probes.contains_key(&previous)
+        {
+            self.additional_direct = None;
+        }
         let additional = if balancing {
             self.additional_direct.or_else(|| {
                 explicit

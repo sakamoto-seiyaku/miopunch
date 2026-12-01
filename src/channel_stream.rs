@@ -320,9 +320,9 @@ impl MemberPair {
         previous: Option<&ChannelRequest>,
     ) -> io::Result<(Self, ChannelRequest)> {
         let mut data = connection
-            .open_bi_with_priority(service.send_priority())
+            .open_paired_data(service.send_priority())
             .await?;
-        let send = data.streams().0;
+        let (send, _) = data.streams();
         send.control().configure_member_credit(
             MemberPair::DATA_PREFIX,
             0,
@@ -333,6 +333,8 @@ impl MemberPair {
             None => ChannelRequest::new(Self::origin(connection, service, send.id().into())?),
         };
         let attempt = Attempt::from_request(&request)?;
+        data.claim_paired_business(service as u8, attempt.id)?;
+        let send = data.streams().0;
         let ((), control) = tokio::try_join!(
             async {
                 send.write_all(&[service as u8])
@@ -451,6 +453,7 @@ impl Pairings {
             MemberPair::DATA_PREFIX,
             service == MemberService::TerminalChannel,
         )?;
+        data.claim_paired_business(service as u8, attempt.id)?;
         Ok(Some(MemberPair {
             data,
             control,

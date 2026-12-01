@@ -1,7 +1,9 @@
 //! Stream activity and idle retention on a shared member connection.
 
+use std::collections::HashMap;
+
 use super::{
-    Arc, Connection, Duration, Instant, Mutex, SendStream, StreamKind, Weak, io, time, watch,
+    Arc, Connection, Duration, Instant, Mutex, SendStream, Weak, io, time, watch,
 };
 
 #[cfg(not(wasm_browser))]
@@ -34,10 +36,25 @@ pub(in crate::endpoint) struct Activity {
 struct ActivityState {
     idle_since: Option<Instant>,
     holders: usize,
+    channels: HashMap<ChannelKey, ChannelHolders>,
     checks: usize,
     used: bool,
     handoff: bool,
     ended: bool,
+}
+
+/// A paired service's identifier is scoped to its initiator on this connection.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct ChannelKey {
+    service: u8,
+    id: [u8; 16],
+    initiator: noq::Side,
+}
+
+#[derive(Debug)]
+struct ChannelHolders {
+    first: noq::StreamId,
+    count: usize,
 }
 
 impl Activity {
@@ -49,6 +66,7 @@ impl Activity {
             state: Mutex::new(ActivityState {
                 idle_since: Some(Instant::now()),
                 holders: 0,
+                channels: HashMap::new(),
                 checks: 0,
                 used: false,
                 handoff: true,
@@ -77,6 +95,14 @@ impl Activity {
 
     pub(super) fn permits_path_work(&self) -> bool {
         *self.path_activity.borrow()
+    }
+
+    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+    pub(super) fn test_business_holders(&self) -> (usize, usize) {
+        let state = self.state.lock().expect("member activity lock");
+        let carriers = state.holders - state.channels.len()
+            + state.channels.values().map(|group| group.count).sum::<usize>();
+        (state.holders, carriers)
     }
 
     pub(super) fn idle_since(&self) -> Option<Instant> {
@@ -127,15 +153,12 @@ impl Activity {
     pub(super) fn end(&self) {
         let mut state = self.state.lock().expect("member activity lock");
         state.ended = true;
+        state.channels.clear();
         self.set_business_holders(0, &mut state);
     }
 
-    pub(super) fn lease(self: &Arc<Self>, kind: StreamKind) -> io::Result<Option<ActivityLease>> {
-        if matches!(kind, StreamKind::Relay | StreamKind::BusinessControl) {
-            return Ok(None);
-        }
-        let business = kind == StreamKind::Business;
-        if !business && self.standby.is_none() {
+    pub(super) fn lease_maintenance(self: &Arc<Self>, send: &SendStream) -> io::Result<Option<ActivityLease>> {
+        if self.standby.is_none() {
             return Ok(None);
         }
         let mut state = self.state.lock().expect("member activity lock");
@@ -143,23 +166,59 @@ impl Activity {
             return Err(io::ErrorKind::NotConnected.into());
         }
         state.handoff = false;
-        let kind = if business {
-            self.set_business_holders(state.holders + 1, &mut state);
-            ActivityLeaseKind::Business(None)
-        } else {
-            state.checks += 1;
-            ActivityLeaseKind::Maintenance(None)
-        };
-        Ok(Some(ActivityLease {
-            activity: self.clone(),
-            kind,
-        }))
+        state.checks += 1;
+        #[cfg(not(wasm_browser))]
+        let kind = ActivityLeaseKind::Maintenance(tokio::runtime::Handle::current(), send.control());
+        #[cfg(wasm_browser)]
+        let kind = ActivityLeaseKind::Maintenance(send.control());
+        Ok(Some(ActivityLease { activity: self.clone(), kind }))
     }
 
-    fn finish_business(self: &Arc<Self>) {
+    pub(super) fn lease_business(
+        self: &Arc<Self>,
+        send: &SendStream,
+        channel: Option<(u8, [u8; 16])>,
+    ) -> io::Result<ActivityLease> {
         let mut state = self.state.lock().expect("member activity lock");
         if state.ended {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let key = channel.map(|(service, id)| ChannelKey { service, id, initiator: send.id().initiator() });
+        let existing = key.and_then(|key| state.channels.get_mut(&key));
+        let new_business = if let Some(holders) = existing {
+            send.mark_business_carrier(holders.first).map_err(io::Error::other)?;
+            holders.count += 1;
+            false
+        } else {
+            send.mark_business().map_err(io::Error::other)?;
+            if let Some(key) = key {
+                state.channels.insert(key, ChannelHolders { first: send.id(), count: 1 });
+            }
+            true
+        };
+        state.handoff = false;
+        if new_business {
+            self.set_business_holders(state.holders + 1, &mut state);
+        }
+        Ok(ActivityLease {
+            activity: self.clone(),
+            kind: ActivityLeaseKind::Business { carrier: send.control(), channel: key },
+        })
+    }
+
+    fn finish_business(self: &Arc<Self>, carrier: &noq::StreamControl, channel: Option<ChannelKey>) {
+        let mut state = self.state.lock().expect("member activity lock");
+        carrier.release_business();
+        if state.ended {
             return;
+        }
+        if let Some(key) = channel {
+            let holders = state.channels.get_mut(&key).expect("live channel lease");
+            holders.count -= 1;
+            if holders.count != 0 {
+                return;
+            }
+            state.channels.remove(&key);
         }
         self.set_business_holders(state.holders - 1, &mut state);
         if state.holders == 0 {
@@ -300,73 +359,37 @@ pub(super) struct ActivityLease {
 
 #[derive(Debug)]
 enum ActivityLeaseKind {
-    Business(Option<noq::StreamControl>),
+    Business { carrier: noq::StreamControl, channel: Option<ChannelKey> },
     #[cfg(not(wasm_browser))]
-    Maintenance(Option<(tokio::runtime::Handle, noq::StreamControl)>),
+    Maintenance(tokio::runtime::Handle, noq::StreamControl),
     #[cfg(wasm_browser)]
-    Maintenance(Option<noq::StreamControl>),
-}
-
-impl ActivityLease {
-    pub(super) fn is_business(&self) -> bool {
-        matches!(self.kind, ActivityLeaseKind::Business(_))
-    }
-
-    pub(super) fn claim_path(&mut self, send: &SendStream) -> io::Result<()> {
-        if let ActivityLeaseKind::Business(control) = &mut self.kind {
-            send.mark_business().map_err(io::Error::other)?;
-            *control = Some(send.control());
-        }
-        Ok(())
-    }
-
-    pub(super) fn track_maintenance(&mut self, send: &SendStream) {
-        if let ActivityLeaseKind::Maintenance(control) = &mut self.kind {
-            #[cfg(not(wasm_browser))]
-            {
-                *control = Some((tokio::runtime::Handle::current(), send.control()));
-            }
-            #[cfg(wasm_browser)]
-            {
-                *control = Some(send.control());
-            }
-        }
-    }
+    Maintenance(noq::StreamControl),
 }
 
 impl Drop for ActivityLease {
     fn drop(&mut self) {
         let activity = &self.activity;
-        match &mut self.kind {
-            ActivityLeaseKind::Business(control) => {
-                if let Some(control) = control.take() {
-                    control.release_business();
-                }
-                activity.finish_business();
+        match &self.kind {
+            ActivityLeaseKind::Business { carrier, channel } => {
+                activity.finish_business(carrier, *channel);
             }
             #[cfg(not(wasm_browser))]
-            ActivityLeaseKind::Maintenance(control) => {
-                if let Some((runtime, control)) = control.take() {
-                    let activity = activity.clone();
-                    runtime.spawn(async move {
-                        let _ = control.stopped().await;
-                        activity.finish_check();
-                    });
-                } else {
+            ActivityLeaseKind::Maintenance(runtime, control) => {
+                let activity = activity.clone();
+                let control = control.clone();
+                runtime.spawn(async move {
+                    let _ = control.stopped().await;
                     activity.finish_check();
-                }
+                });
             }
             #[cfg(wasm_browser)]
             ActivityLeaseKind::Maintenance(control) => {
-                if let Some(control) = control.take() {
-                    let activity = activity.clone();
-                    n0_future::task::spawn(async move {
-                        let _ = control.stopped().await;
-                        activity.finish_check();
-                    });
-                } else {
+                let activity = activity.clone();
+                let control = control.clone();
+                n0_future::task::spawn(async move {
+                    let _ = control.stopped().await;
                     activity.finish_check();
-                }
+                });
             }
         }
     }

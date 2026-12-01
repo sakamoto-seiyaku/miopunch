@@ -529,6 +529,13 @@ impl<'conn> Path<'conn> {
             .map_err(std::io::Error::other)
     }
 
+    /// Queue a fixture PING without changing ACK routing or path preference.
+    #[cfg(feature = "miopunch-test-hooks")]
+    #[doc(hidden)]
+    pub fn test_ping(&self) -> std::io::Result<()> {
+        self.data.upgrade(self.conn).ping().map_err(std::io::Error::other)
+    }
+
     /// Accept a fresh ACK on any path and prefer this binding for its own
     /// Backup ACKs only while this probe is held.
     pub fn start_scoped_probe(&self) -> std::io::Result<noq::PathProbe> {

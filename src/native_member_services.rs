@@ -585,7 +585,7 @@ pub(crate) async fn receive(
                     handlers.spawn(async move {
                         let budget = Duration::from_secs(60);
                         let opening = tokio::time::Instant::now();
-                        let Ok(Ok(mut stream)) = tokio::time::timeout(budget, incoming.accept()).await else { return };
+                        let Ok(Ok(mut stream)) = tokio::time::timeout(budget, incoming.accept_unclassified()).await else { return };
                         if stream.is_relay() {
                             let relay = &services.member_relay;
                             match read_operation(&mut stream).await {
