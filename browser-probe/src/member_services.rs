@@ -102,11 +102,11 @@ impl ServiceConnection {
             paired: Some((control_handle, control_send.id().into())),
             _lease: data_stream.2,
         }));
-        let stream = ChannelStream {
-            data: (data_stream.0, data_stream.1),
-            control: DataStream::from_parts(control_send, control_recv),
-            attempt: pair.attempt,
-        };
+        let stream = ChannelStream::new(
+            (data_stream.0, data_stream.1),
+            DataStream::from_parts(control_send, control_recv),
+            pair.attempt,
+        );
         (connection, stream)
     }
 

@@ -138,7 +138,6 @@ impl BrowserTerminal {
         // Recovering attachments share the node's existing per-peer setup
         // queue. A failed dial cannot start a parallel retry or a fresh clock.
         let contact = owner.contact.clone();
-        let _contact = attempt.run(async { Ok(contact.lock().await) }).await.map_err(recovery_error)?;
         loop {
             let saved = gate.service_snapshot().map_err(|_| "terminal policy unavailable")?;
             if !BrowserGate::permits(
@@ -148,7 +147,11 @@ impl BrowserTerminal {
             ) {
                 return Err("terminal authorization ended".into());
             }
-            let (next, stream, sent) = match dialer.terminal_channel(address.clone(), at, owner.cancel.clone(), Some(request)).await {
+            let carrier = {
+                let _setup = attempt.run(async { Ok(contact.lock().await) }).await.map_err(recovery_error)?;
+                dialer.terminal_channel(address.clone(), at, owner.cancel.clone(), Some(request)).await
+            };
+            let (next, stream, sent) = match carrier {
                 Ok(next) => next,
                 Err(ContactDialFailure::Unavailable(_)) => {
                     *request = request.next_attempt()?;
@@ -170,7 +173,7 @@ impl BrowserTerminal {
                 rows,
                 channel: request.clone(),
             };
-            match stream.open_terminal(&wire).await {
+            match stream.open_terminal(&wire, Some(at)).await {
                 Ok(stream) => return Ok((next, stream, ())),
                 Err(error) if error.is::<OpenReceiptLost>() => continue,
                 Err(error) => return Err(error),
@@ -253,7 +256,8 @@ impl BrowserNetwork {
     pub fn terminal_status(&self) -> String {
         serde_json::json!({"provider_platform":false,"capable":false,"enabled":false,"closed":self.terminal.closed.get(),"client_available":!self.terminal.closed.get(),
             "operations":self.terminal.active.borrow().iter().map(|(id,(peer,_,connection))| serde_json::json!({
-                "id":id.to_string(),"peer":peer.to_string(),"transport":connection.as_ref().map(Connection::status)
+                "id":id.to_string(),"peer":peer.to_string(),"transport":connection.as_ref().map(Connection::status),
+                "carrier_closed":connection.as_ref().is_some_and(|connection| connection.close_reason().is_some())
             })).collect::<Vec<_>>(),
             "active_operations":self.terminal.active.borrow().len(),"attachment_handles":self.terminal.attachments.borrow().len(),
             "max_operations":MAX_OPERATIONS,"queue_capacity":terminal::QUEUE_CAPACITY,"max_chunk_bytes":terminal::MAX_BYTES,
@@ -340,27 +344,14 @@ impl BrowserNetwork {
                     rows,
                     channel: channel.clone(),
                 };
-                match stream.open_terminal(&request).await {
+                match stream.open_terminal(&request, None).await {
                     Ok(stream) => Ok::<_, JsValue>((stream, channel)),
                     Err(failure) if failure.is::<OpenReceiptLost>() => {
                         let at = business.begin_recovery();
-                        let (_, stream, ()) = n0_future::time::timeout(
-                            at.saturating_duration_since(n0_future::time::Instant::now()),
-                            self.terminal.reopen(
-                                &mut owner,
-                                &self.gate,
-                                &dialer,
-                                &address,
-                                &workspace,
-                                columns,
-                                rows,
-                                &mut channel,
-                                at,
-                            ),
-                        )
-                        .await
-                        .map_err(error)?
-                        .map_err(error)?;
+                        let (_, stream, ()) = self.terminal.reopen(
+                            &mut owner, &self.gate, &dialer, &address, &workspace,
+                            columns, rows, &mut channel, at,
+                        ).await.map_err(error)?;
                         Ok((stream, channel))
                     }
                     Err(failure) => Err(error(failure)),

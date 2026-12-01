@@ -2836,6 +2836,81 @@ async fn lost_channel_ack_and_interrupted_half_close_preserve_exact_tail() {
 #[tokio::test]
 #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
 #[ignore = "requires a disposable namespace for the old TCP return-path filter"]
+async fn complete_tcp_bytes_without_fin_stay_open_after_member_replacement() {
+    replace_after_complete_tcp_bytes(false).await;
+}
+
+#[tokio::test]
+#[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
+#[ignore = "requires a disposable namespace for the old TCP return-path filter"]
+async fn accepted_tcp_fin_is_not_replayed_when_its_final_confirmation_is_lost() {
+    replace_after_complete_tcp_bytes(true).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
+async fn replace_after_complete_tcp_bytes(fin: bool) {
+    let mut cut = NativeStreamCut::new().await;
+    cut.learn_contact(0).await;
+    let nodes = [&cut.pair.consumer, &cut.pair.provider];
+    wait_until(|| nodes.iter().all(|node| node.test_channel_buffers()["send_bytes"] == 0)).await;
+    let suppressed = nodes.map(|node| node.test_pause_channel_progress(true));
+    let upload: Vec<_> = (0..4096).map(|i| (i % 251) as u8).collect();
+    let download: Vec<_> = (0..8192).map(|i| (i % 239) as u8).collect();
+    cut.sender.write_all(&upload).await.unwrap();
+    cut.receiver.write_all(&download).await.unwrap();
+    if fin {
+        cut.sender.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        timeout(IO, cut.receiver.read_to_end(&mut received)).await.unwrap().unwrap();
+        assert_eq!(received, upload, "the original target independently read the bytes and FIN before the cut");
+    } else {
+        let mut received = vec![0; upload.len()];
+        timeout(IO, cut.receiver.read_exact(&mut received)).await.unwrap().unwrap();
+        assert_eq!(received, upload);
+        assert!(timeout(Duration::from_millis(100), cut.receiver.read_u8()).await.is_err(),
+            "all original bytes do not imply a write half-close");
+    }
+    let mut received = vec![0; download.len()];
+    timeout(IO, cut.sender.read_exact(&mut received)).await.unwrap().unwrap();
+    assert_eq!(received, download);
+    wait_until(|| nodes.iter().zip(suppressed).all(|(node, before)| node.test_pause_channel_progress(true) > before)).await;
+    let unconfirmed = || nodes.map(|node| node.test_channel_buffers()["send_bytes"].as_u64().unwrap());
+    assert_eq!(unconfirmed(), [upload.len() as u64, download.len() as u64]);
+    cut.pair.provider.test_pause_forward_ready(true);
+    cut.interrupt_member().await;
+    wait_until(|| cut.status()[0]["connection"] != cut.before[0]["connection"]).await;
+    assert_eq!(unconfirmed(), [upload.len() as u64, download.len() as u64],
+        "neither retained tail can be freed before replacement reconciliation");
+    for node in nodes { node.test_pause_channel_progress(false); }
+    cut.pair.provider.test_pause_forward_ready(false);
+    wait_until(|| unconfirmed() == [0, 0]).await;
+    for (before, after) in cut.before.iter().zip(cut.status()) {
+        assert_ne!(before["connection"], after["connection"]);
+    }
+    if !fin {
+        assert!(timeout(Duration::from_millis(100), cut.receiver.read_u8()).await.is_err(),
+            "reconciling all bytes without FIN must not end the write half");
+        cut.sender.write_all(b"new bytes before the actual FIN").await.unwrap();
+        cut.sender.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        timeout(IO, cut.receiver.read_to_end(&mut received)).await.unwrap().unwrap();
+        assert_eq!(received, b"new bytes before the actual FIN");
+    }
+    cut.receiver.write_all(b"reverse direction after the original FIN").await.unwrap();
+    cut.receiver.shutdown().await.unwrap();
+    let mut received = Vec::new();
+    timeout(IO, cut.sender.read_to_end(&mut received)).await.unwrap().unwrap();
+    assert_eq!(received, b"reverse direction after the original FIN");
+    assert!(timeout(Duration::from_millis(100), cut.target.accept()).await.is_err());
+    assert_eq!(cut.listener_stats()["accepted"], 1);
+    assert_eq!(cut.listener_stats()["failed"], 0);
+    eprintln!("MIO245 before cut the original target had taken {} bytes, FIN={fin}; reverse had taken {} bytes. Reconciliation released both retained tails; original TCP half-close sequence and final reply were exact.", upload.len(), download.len());
+    cut.close().await;
+}
+
+#[tokio::test]
+#[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
+#[ignore = "requires a disposable namespace for the old TCP return-path filter"]
 async fn ended_tcp_target_is_never_opened_again_after_member_replacement() {
     let mut cut = NativeStreamCut::new().await;
     cut.learn_contact(0).await;
@@ -4207,6 +4282,41 @@ async fn recovery_cancellation_and_target_removal_do_not_revive_original_objects
 #[tokio::test]
 #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
 #[ignore = "requires a disposable network namespace"]
+async fn unsuccessful_redial_does_not_close_the_original_tcp_channel() {
+    use miopunch_native_probe::forwarding::ChannelPolicy;
+
+    let policy = ChannelPolicy { recovery_ms: 12_000, ..Default::default() };
+    let mut cut = NativeStreamCut::new_configured(false, policy, |resources| {
+        resources.maintenance.standby_member_limit = Some(0);
+        resources.maintenance.contact_timeout_ms = 2500;
+    }).await;
+    cut.learn_contact(0).await;
+    let channel = flow(&cut.pair.consumer, Protocol::Tcp)["channel"].clone();
+    let faults = cut.hold_interruption().await;
+    let started = Instant::now();
+    let dialing = || cut.pair.consumer.test_member_dial_pending(cut.pair.target.id);
+    wait_until(dialing).await;
+    wait_until(|| !dialing()).await;
+    assert_eq!(cut.status()[0]["connection"], cut.before[0]["connection"],
+        "the first bounded dial completed without acquiring a replacement");
+    assert!(timeout(Duration::from_millis(100), cut.sender.read_u8()).await.is_err(),
+        "an unsuccessful dial must neither end the original socket nor fabricate data");
+    drop(faults);
+    cut.broker.unmute_datagrams();
+    sequence_reply(&mut cut.sender, &mut cut.receiver, 245).await;
+    assert!(started.elapsed() < Duration::from_secs(12));
+    assert_eq!(flow(&cut.pair.consumer, Protocol::Tcp)["channel"], channel);
+    assert_ne!(cut.status()[0]["connection"], cut.before[0]["connection"]);
+    assert!(timeout(Duration::from_millis(100), cut.target.accept()).await.is_err());
+    assert_eq!(cut.listener_stats()["accepted"], 1);
+    assert_eq!(cut.listener_stats()["failed"], 0);
+    eprintln!("MIO245 one redial completed without a carrier; recovery retained the original socket and succeeded in {:?}", started.elapsed());
+    cut.close().await;
+}
+
+#[tokio::test]
+#[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
+#[ignore = "requires a disposable network namespace"]
 async fn replacement_ready_handshake_cannot_restart_the_recovery_deadline() {
     let policy = miopunch_native_probe::forwarding::ChannelPolicy {
         recovery_ms: 12000,
@@ -4248,6 +4358,78 @@ async fn replacement_ready_handshake_cannot_restart_the_recovery_deadline() {
         "MIO173 new QUIC after={replaced:?}, paused Ready expired once at={:?}, original target accepts=1",
         started.elapsed()
     );
+    cut.close().await;
+}
+
+#[tokio::test]
+#[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
+#[ignore = "requires a disposable network namespace"]
+async fn one_sided_reconciliation_cannot_reset_the_recovery_window() {
+    use miopunch_native_probe::forwarding::ChannelPolicy;
+
+    let policy = ChannelPolicy { recovery_ms: 12_000, ..Default::default() };
+    let mut cut = NativeStreamCut::new_policy(false, policy).await;
+    cut.learn_contact(0).await;
+    let consumer = &cut.pair.consumer;
+    let forward = flow(consumer, Protocol::Tcp);
+    let id = forward["id"].as_str().unwrap();
+    let policy_start = consumer.test_forward_reconciliation();
+    cut.pair.provider.test_pause_forward_reconciliation(true);
+    let faults = cut.hold_interruption().await;
+    let started = Instant::now();
+    drop(faults);
+    cut.broker.unmute_datagrams();
+    wait_until(|| consumer.test_forward_reconciliation().0 > policy_start.0).await;
+    let first = cut.status()[0].clone();
+    assert_ne!(first["connection"], cut.before[0]["connection"]);
+    assert_eq!(consumer.test_forward_reconciliation().1, policy_start.1 + 1);
+    assert!(consumer.test_interrupt_forward_control(id));
+    wait_until(|| consumer.test_forward_reconciliation().0 >= policy_start.0 + 2).await;
+    let second = cut.status()[0].clone();
+    assert_eq!(second["connection"], first["connection"], "the second fault only cuts control");
+    assert_ne!(second["control_stream"], first["control_stream"]);
+    assert_eq!(consumer.test_forward_reconciliation().1, policy_start.1 + 1,
+        "receiving a snapshot while the other endpoint cannot apply ours must retain the original deadline");
+    assert_eq!(timeout(Duration::from_secs(14), cut.sender.read(&mut [0])).await.unwrap().unwrap(), 0);
+    assert!((Duration::from_secs(10)..Duration::from_secs(14)).contains(&started.elapsed()));
+    wait_until(|| cut.listener_stats()["failed"] == 1).await;
+    assert_eq!(cut.listener_stats()["last_error"], "business_channel_recovery_expired");
+    assert!(timeout(Duration::from_millis(100), cut.target.accept()).await.is_err());
+    eprintln!("MIO245 both replacement data/control pairs arrived on one healthy QUIC; two one-sided snapshots used one recovery window ({:?})", started.elapsed());
+    cut.close().await;
+}
+
+#[tokio::test]
+#[cfg(feature = "nat-lab-test-hooks")]
+async fn old_unreported_progress_cannot_reach_the_new_tcp_carrier() {
+    let mut cut = NativeStreamCut::new().await;
+    let consumer = &cut.pair.consumer;
+    let provider = &cut.pair.provider;
+    let forward = flow(consumer, Protocol::Tcp);
+    let id = forward["id"].as_str().unwrap();
+    wait_until(|| consumer.test_channel_buffers()["send_bytes"] == 0).await;
+    let suppressed = provider.test_pause_channel_progress(true);
+    let prefix = [0x6a; 4096];
+    let mut received = [0; 4096];
+    cut.sender.write_all(&prefix).await.unwrap();
+    timeout(IO, cut.receiver.read_exact(&mut received)).await.unwrap().unwrap();
+    assert_eq!(received, prefix);
+    wait_until(|| provider.test_pause_channel_progress(true) > suppressed).await;
+    assert_eq!(consumer.test_channel_buffers()["send_bytes"], prefix.len());
+    assert!(consumer.test_interrupt_forward_control(id));
+    wait_until(|| cut.status()[0]["control_stream"] != cut.before[0]["control_stream"]
+        && consumer.test_channel_buffers()["send_bytes"] == 0).await;
+    for (before, after) in cut.before.iter().zip(cut.status()) {
+        assert_eq!(before["connection"], after["connection"]);
+        assert_ne!(before["control_stream"], after["control_stream"]);
+    }
+    provider.test_pause_channel_progress(false);
+    sequence_reply(&mut cut.sender, &mut cut.receiver, 245).await;
+    sequence_reply(&mut cut.receiver, &mut cut.sender, 246).await;
+    assert!(timeout(Duration::from_millis(100), cut.target.accept()).await.is_err());
+    assert_eq!(cut.listener_stats()["accepted"], 1);
+    assert_eq!(cut.listener_stats()["failed"], 0);
+    eprintln!("MIO245 old control had a parked ACK for 4096 independently read bytes; only the replacement reconciled it, and unpausing delivered exact next input and output");
     cut.close().await;
 }
 
@@ -5183,6 +5365,101 @@ async fn cancelling_while_disconnected_ends_local_io_and_retained_peer_expires()
 
 #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
 #[tokio::test]
+#[ignore = "requires real tmux and a local relay"]
+async fn terminal_control_failure_recovers_only_the_affected_attachment() {
+    use miopunch_native_probe::terminal::{TerminalInput, TerminalProvider, TerminalRequest};
+
+    let relay = relay().await;
+    let pair = Box::pin(Pair::admit(relay.http_url().unwrap())).await;
+    let directory = pair.root.path().join("terminal");
+    pair.provider.enable_terminal(TerminalProvider {
+        directory: directory.to_str().unwrap().into(),
+        distribution: None,
+    }).await.unwrap();
+    pair.provider.sync_services(pair.consumer.address()).await.unwrap();
+    let mut shells = Vec::new();
+    for _ in 0..2 {
+        let workspace = pair.consumer.request_terminal(pair.target.clone(), TerminalRequest::Create)
+            .await.unwrap()["workspace"].as_str().unwrap().to_owned();
+        let id = pair.consumer.attach_terminal(pair.target.clone(), workspace.clone(), 80, 24)
+            .await.unwrap()["id"].as_str().unwrap().to_owned();
+        pair.consumer.send_terminal(&id, TerminalInput::Bytes {
+            data: b"stty -echo; printf '%s\\n' $$ > shell; printf 'before\\n' >> observed; printf 'MIO245_'; printf 'READY\\n'\n".to_vec(),
+        }).await.unwrap();
+        terminal_literal(&pair.consumer, &id, b"MIO245_READY").await;
+        let shell = std::fs::read(directory.join(&workspace).join("shell")).unwrap();
+        shells.push((id, workspace, shell));
+    }
+    let transport = |id: &str| {
+        pair.consumer.terminal_status()["operations"].as_array().unwrap().iter()
+            .find(|operation| operation["id"] == id).unwrap()["transport"].clone()
+    };
+    let [(a, workspace_a, _), (b, _, _)] = shells.as_slice() else { unreachable!() };
+    let before_a = transport(a);
+    let before_b = transport(b);
+    assert_eq!(before_a["connection"], before_b["connection"]);
+    let channel = pair.consumer.terminal_status()["operations"].as_array().unwrap().iter()
+        .find(|operation| operation["id"] == a.as_str()).unwrap()["channel"].as_str().unwrap().to_owned();
+    let provider_carrier = || {
+        pair.provider.terminal_status()["operations"].as_array().unwrap().iter()
+            .find(|operation| operation["channel"] == channel).unwrap()["transport"].clone()
+    };
+    let before_provider = provider_carrier();
+    assert!(pair.provider.test_delay_terminal_resume_data(&channel));
+    assert!(pair.consumer.test_interrupt_terminal_control(a));
+    let send = async |id, step| {
+        let command = format!("printf '%s\\n' $$ >> shell-after; printf '%s\\n' {step} >> observed; printf 'MIO245_'; printf 'STEP_{step}\\n'\n");
+        pair.consumer.send_terminal(id, TerminalInput::Bytes { data: command.into_bytes() })
+            .await.unwrap();
+    };
+    let echo = async |id, step| {
+        terminal_literal(&pair.consumer, id, format!("MIO245_STEP_{step}").as_bytes()).await;
+    };
+    send(a, 1).await;
+    wait_until(|| pair.provider.test_terminal_resume_halves(1) == Some((true, true, false))).await;
+    send(b, 1).await;
+    echo(b, 1).await;
+    assert!(pair.provider.test_interrupt_first_terminal_resume_control());
+    wait_until(|| pair.provider.test_terminal_resume_halves(2) == Some((true, true, false))).await;
+    send(b, 2).await;
+    echo(b, 2).await;
+    assert!(pair.provider.test_release_terminal_resume_data(1));
+    wait_until(|| pair.provider.test_terminal_resume_halves(1) == Some((true, true, true))).await;
+    send(b, 3).await;
+    echo(b, 3).await;
+    assert_eq!(provider_carrier()["control_stream"], before_provider["control_stream"],
+        "old data half cannot publish a replacement for the newer control half");
+    assert_eq!(std::fs::read(directory.join(workspace_a).join("observed")).unwrap(), b"before\n",
+        "a parked replacement cannot execute the queued input");
+    assert!(pair.provider.test_release_terminal_resume_data(2));
+    timeout(IO, async { tokio::join!(echo(a, 1), async { send(b, 4).await; echo(b, 4).await; }); })
+        .await.expect("both original terminal handles keep executing");
+    let after_a = transport(a);
+    let after_b = transport(b);
+    assert_eq!(after_a["connection"], before_a["connection"]);
+    assert_ne!(after_a["control_stream"], before_a["control_stream"]);
+    assert_ne!(after_a["stream"], before_a["stream"]);
+    assert_eq!(after_b["connection"], before_b["connection"]);
+    assert_eq!(after_b["control_stream"], before_b["control_stream"]);
+    assert_eq!(after_b["stream"], before_b["stream"]);
+    assert_eq!(pair.provider.terminal_status()["attachment_process_owners"], 2);
+    for (index, (id, workspace, shell)) in shells.into_iter().enumerate() {
+        let path = directory.join(&workspace);
+        assert_eq!(std::fs::read(path.join("shell-after")).unwrap(), shell.repeat(if index == 0 { 1 } else { 4 }));
+        let expected = if index == 0 { &b"before\n1\n"[..] } else { &b"before\n1\n2\n3\n4\n"[..] };
+        assert_eq!(std::fs::read(path.join("observed")).unwrap(), expected);
+        assert_eq!(pair.consumer.detach_terminal(&id).await.unwrap()["failed"], false);
+        pair.consumer.request_terminal(pair.target.clone(), TerminalRequest::End { workspace })
+            .await.unwrap();
+    }
+    eprintln!("MIO245 terminal A data/control {}/{} -> {}/{} on member {}; B kept both streams",
+        before_a["stream"], before_a["control_stream"], after_a["stream"], after_a["control_stream"], after_a["connection"]);
+    pair.close().await;
+    relay.shutdown().await.unwrap();
+}
+
+#[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
+#[tokio::test]
 #[ignore = "requires a disposable network namespace and real tmux"]
 async fn terminal_keeps_original_attachment_and_shell_after_member_replacement() {
     use miopunch_native_probe::terminal::{TerminalInput, TerminalProvider, TerminalRequest};
@@ -5422,7 +5699,7 @@ async fn terminal_expiry_delivers_queued_confirmed_output_before_failure() {
     };
     let cut = NativeStreamCut::new_policy(false, policy).await;
     cut.learn_contact(0).await;
-    let (_, workspace) = terminal_workspace(&cut).await;
+    let (directory, workspace) = terminal_workspace(&cut).await;
     let attached = cut
         .pair
         .consumer
@@ -5435,18 +5712,26 @@ async fn terminal_expiry_delivers_queued_confirmed_output_before_failure() {
         .send_terminal(
             id,
             TerminalInput::Bytes {
-                data: b"stty -echo; printf 'MIO174_'; printf 'UNREAD\\n'\n".to_vec(),
+                data: b"stty -echo; printf 'MIO174_'; printf 'PREPARED\\n'\n".to_vec(),
             },
         )
         .await
         .unwrap();
+    terminal_literal(&cut.pair.consumer, id, b"MIO174_PREPARED").await;
+    let arrived = || cut.pair.consumer.test_channel_buffers()["terminal_quic_arrived_offset"].as_u64().unwrap();
+    let before = arrived();
+    cut.pair.consumer.send_terminal(id, TerminalInput::Bytes {
+        data: b"printf 'MIO174_'; printf 'UNREAD\\n'; printf '%1024s\\n' ''; printf done > unread-produced\n".to_vec(),
+    }).await.unwrap();
+    let produced = directory.join(&workspace).join("unread-produced");
     wait_until(|| {
-        cut.pair.consumer.terminal_status()["queued_output_records"]
-            .as_u64()
-            .unwrap()
-            > 0
-    })
-    .await;
+        // The large output comes after the marker. Crossing 1 KiB on the
+        // actual terminal stream cannot be the prompt or initial input echo.
+        std::fs::read(&produced).is_ok_and(|bytes| bytes == b"done")
+            && arrived() >= before + 1024
+            && cut.pair.provider.test_channel_buffers()["terminal_send_bytes"] == 0
+            && cut.pair.consumer.terminal_status()["queued_output_records"].as_u64().unwrap() > 0
+    }).await;
     let faults = cut.hold_interruption().await;
     sleep(Duration::from_millis(1600)).await;
     let mut bytes = Vec::new();

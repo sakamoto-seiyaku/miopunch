@@ -1,7 +1,7 @@
 //! Terminal service ownership, using the existing admitted connection and ACL.
 use crate::{
     business_channel::{BusinessChannel, ChannelBudget, ChannelClass, ChannelError, OpenBusy, OpenReceiptLost, RecoveryExpired},
-    channel_stream::{ChannelStream, accept_scoped_terminal},
+    channel_stream::{ChannelStream, accept_scoped_terminal, unavailable_replacement},
     data_stream::DataStream,
     forwarding::{ChannelOrigin, ChannelReady, ChannelRequest},
     native_client::{ClientError, NativeClient, NativeClientRuntime, allocate_service_handle},
@@ -45,6 +45,7 @@ struct RetainedTerminal {
     peer: VerifyingKey,
     workspace: String,
     origin: ChannelOrigin,
+    member: bool,
     generation: u64,
     incoming: mpsc::Sender<(ServiceTransport, ChannelStream)>,
 }
@@ -71,6 +72,8 @@ pub(crate) struct NativeTerminal {
     configuring: AsyncMutex<()>,
     joined: Notify,
     budget: Arc<ChannelBudget>,
+    #[cfg(feature = "nat-lab-test-hooks")]
+    pub(crate) pairing_fault: crate::channel_stream::PairingFault,
     #[cfg(feature = "nat-lab-test-hooks")]
     ready_paused: std::sync::atomic::AtomicBool,
     #[cfg(feature = "nat-lab-test-hooks")]
@@ -134,6 +137,8 @@ impl NativeTerminal {
             state: Default::default(),
             budget,
             #[cfg(feature = "nat-lab-test-hooks")]
+            pairing_fault: Default::default(),
+            #[cfg(feature = "nat-lab-test-hooks")]
             ready_paused: Default::default(),
             #[cfg(feature = "nat-lab-test-hooks")]
             ready_changed: Default::default(),
@@ -149,6 +154,8 @@ impl NativeTerminal {
     }
     fn permitted(state: &State, access: &ServiceAccess, flow: &Flow) -> bool {
         terminal::peer_permitted(access, flow.peer)
+            && (!flow.connection.as_ref().is_some_and(ServiceTransport::is_member)
+                || access.member(access.local) && access.member(flow.peer))
             && (!flow.provider
                 || state.enabled
                     && state.backend.is_some()
@@ -559,6 +566,7 @@ impl NativeTerminal {
                 if retained.peer != peer
                     || retained.workspace != workspace
                     || retained.origin != request.origin
+                    || retained.member != transport.is_member()
                 {
                     Err(ChannelReady::Rejected)
                 } else if request.generation <= retained.generation {
@@ -570,7 +578,7 @@ impl NativeTerminal {
                             state.active.get_mut(&owner.id).unwrap().connection = None;
                             Ok(Some(slot))
                         }
-                        Err(_) => Err(ChannelReady::Connected { attached: false }),
+                        Err(error) => Err(unavailable_replacement(error)),
                     }
                 }
             } else if request.resume
@@ -588,6 +596,7 @@ impl NativeTerminal {
                         peer,
                         workspace: workspace.clone(),
                         origin: request.origin,
+                        member: transport.is_member(),
                         generation: request.generation,
                         incoming: sender,
                     },
@@ -617,7 +626,7 @@ impl NativeTerminal {
         let channel = BusinessChannel::new(self.budget.clone(), ChannelClass::Terminal);
         let network = async {
             loop {
-                let ready = async {
+                let outcome = channel.accept_carrier(stream, &transport, async {
                     #[cfg(feature = "nat-lab-test-hooks")]
                     while self.ready_paused.load(Ordering::SeqCst) {
                         tokio::select! {
@@ -625,19 +634,8 @@ impl NativeTerminal {
                             error = transport.carrier_ended() => return Err(error),
                         }
                     }
-                    stream.control.write_control(&ChannelReady::Connected { attached: true }).await
-                        .map_err(|error| crate::business_channel::carrier_error(&transport, error))
-                };
-                let ready = match channel.recovery_deadline() {
-                    Some(at) => tokio::time::timeout_at(at, ready)
-                        .await
-                        .map_err(|_| RecoveryExpired)?,
-                    None => ready.await,
-                };
-                let outcome = match ready {
-                    Ok(()) => channel.carry(stream, &transport).await,
-                    Err(error) => Err(error),
-                };
+                    Ok(())
+                }).await;
                 match outcome {
                     Ok(()) => return Ok(()),
                     Err(ChannelError::Business(error)) => return Err(error.into()),
@@ -697,10 +695,7 @@ impl NativeTerminal {
                 rows,
                 channel: request.clone(),
             };
-            match tokio::time::timeout_at(at, stream.open_terminal(&wire))
-                .await
-                .map_err(|_| RecoveryExpired)?
-            {
+            match stream.open_terminal(&wire, Some(at)).await {
                 Ok(stream) => return Ok((next, stream, ())),
                 Err(error) if error.is::<OpenReceiptLost>() => continue,
                 Err(error) => return Err(error),
@@ -720,6 +715,33 @@ impl NativeTerminal {
 }
 
 impl NativeClient {
+    #[cfg(feature = "nat-lab-test-hooks")]
+    pub fn test_interrupt_terminal_control(&self, id: &str) -> bool {
+        let Ok(id) = id.parse() else { return false };
+        let runtime = self.runtime();
+        let state = runtime.terminal.state.lock().unwrap();
+        state.active.get(&id)
+            .and_then(|flow| flow.connection.as_ref())
+            .is_some_and(ServiceTransport::test_interrupt_channel_control)
+    }
+
+    #[cfg(feature = "nat-lab-test-hooks")]
+    pub fn test_delay_terminal_resume_data(&self, channel: &str) -> bool {
+        self.runtime().terminal.pairing_fault.arm(channel)
+    }
+    #[cfg(feature = "nat-lab-test-hooks")]
+    pub fn test_terminal_resume_halves(&self, generation: usize) -> Option<(bool, bool, bool)> {
+        self.runtime().terminal.pairing_fault.seen(generation)
+    }
+    #[cfg(feature = "nat-lab-test-hooks")]
+    pub fn test_interrupt_first_terminal_resume_control(&self) -> bool {
+        self.runtime().terminal.pairing_fault.interrupt_first_control()
+    }
+    #[cfg(feature = "nat-lab-test-hooks")]
+    pub fn test_release_terminal_resume_data(&self, generation: usize) -> bool {
+        self.runtime().terminal.pairing_fault.release_data(generation)
+    }
+
     #[cfg(feature = "nat-lab-test-hooks")]
     pub fn test_pause_terminal_ready(&self, paused: bool) {
         let client_runtime = self.runtime();
@@ -872,7 +894,7 @@ impl NativeClient {
                 };
                 client_runtime.terminal.attach_connection(&owner, connection.clone())?;
                 let wire = TerminalRequest::AttachChannel { workspace:workspace.clone(), columns, rows, channel:channel.clone() };
-                match stream.open_terminal(&wire).await {
+                match stream.open_terminal(&wire, None).await {
                     Ok(stream) => Ok::<_,ClientError>((connection, stream, channel)),
                     Err(error) if error.is::<OpenReceiptLost>() => {
                         let at = business.begin_recovery();

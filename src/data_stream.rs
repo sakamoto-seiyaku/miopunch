@@ -53,6 +53,13 @@ impl DataStream {
         }
     }
 
+    pub(crate) fn quic_control(&self) -> iroh::endpoint::StreamControl {
+        match &self.send.0 {
+            Writer::Quic(send) => send.control(),
+            Writer::Local(_) => unreachable!("a carrier control stream is QUIC-backed"),
+        }
+    }
+
     /// The application-facing record stream on a retained byte channel.
     pub(crate) fn local(
         capacity: usize,

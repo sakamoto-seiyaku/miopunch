@@ -473,7 +473,92 @@ class BrowserRunner(TerminalRunner):
             "outage_and_recovery_seconds": time.monotonic() - started,
             "relay_blackout": paused})
 
+    def member_replacement(self):
+        """Use an admitted browser handle after its whole member QUIC expires."""
+        configure_local_resources(self, self.args, owner_factory=register_process)
+        configured = json.loads(self.native_configuration.read_text())
+        blackout = RelayBlackout(self, configured["replacement"][0]["url"])
+        configured["replacement"][0]["url"] = blackout.url
+        configured.update(udp_direct_disabled=True, tcp_direct_disabled=True,
+                          maintenance=dict(standby_member_limit=0, exploration_interval_ms=60000,
+                                           contact_timeout_ms=10000))
+        self.native_configuration.write_text(json.dumps(configured))
+        self.configuration = json.dumps(dict(rtc_enabled=False, relays=[blackout.url],
+            maintenance=dict(contact_timeout_ms=10000, exploration_interval_ms=60000)))
+        provider = OwnedNode(self, "member-replacement-provider")
+        directory = self.private / "terminal"
+        provider.call("terminal_enable", directory=str(directory))
+        browser = self.browser()
+        invitation = self.private / "invitation"
+        provider.call("issue_precode", path=str(invitation), seconds=600, max_uses=1)
+        status = browser.call("start", "join", self.configuration, invitation.read_text())
+        assert browser.call("request_join", False) == "Complete"
+        browser.call("sync_services", provider.identity)
+        consumer = BrowserTerminalNode(browser, status["id"])
+        workspace = consumer.call("terminal_create", address=provider.address)["workspace"]
+        observer = WorkspaceObserver(self, directory)
+        observer.observe_server()
+        attachment = consumer.call("terminal_attach", address=provider.address, workspace=workspace)["id"]
+        self.send(consumer, attachment, "stty -echo; printf '%s' $$ > shell-before; printf 'before\\n' > observed; printf 'MIO245_'; printf 'READY\\n'\n")
+        self.read_until(consumer, attachment, b"MIO245_READY")
+        workspace_path = directory / workspace
+        shell = (workspace_path / "shell-before").read_bytes()
+
+        def carrier():
+            return next(flow for flow in provider.call("terminal_status")["operations"] if flow["channel"])
+
+        before = carrier()
+        browser_connection = consumer.call("terminal_status")["operations"][0]["transport"]["connection"]
+
+        def closed_original_carrier():
+            current = consumer.call("terminal_status")
+            assert current["active_operations"] == current["attachment_handles"] == 1, current
+            operation, = current["operations"]
+            assert operation["id"] == attachment and operation["transport"]["connection"] == browser_connection
+            return operation["carrier_closed"]
+
+        blackout.paused.set()
+        try:
+            self.send(consumer, attachment, "printf '%s' $$ > shell-after; printf 'recovered\\n' >> observed; printf 'MIO245_'; printf 'RECOVERED\\n'\n")
+            self.until(closed_original_carrier,
+                       "the original browser QUIC must close while still blackholed", seconds=40)
+            blocked = blackout.snapshot()
+            assert blocked["paused_waits"] > 0 and blocked["forwarded_bytes"] > 0, blocked
+            assert (workspace_path / "observed").read_bytes() == b"before\n"
+        finally:
+            blackout.paused.clear()
+
+        output = bytearray()
+        end = time.monotonic() + 50
+        while b"MIO245_RECOVERED" not in output and time.monotonic() < end:
+            reply = consumer.call("terminal_read", attachment=attachment, timeout_ms=100)
+            assert reply["attached"], reply
+            if reply.get("message", {}).get("type") == "bytes":
+                output.extend(reply["message"]["data"])
+        for _ in range(3):
+            reply = consumer.call("terminal_read", attachment=attachment, timeout_ms=100)
+            assert reply["attached"], reply
+            if reply.get("message", {}).get("type") == "bytes":
+                output.extend(reply["message"]["data"])
+        assert output.count(b"MIO245_RECOVERED") == 1, output
+        after = carrier()
+        assert before["channel"] == after["channel"]
+        assert before["transport"]["connection"] != after["transport"]["connection"], (before, after)
+        assert (workspace_path / "shell-after").read_bytes() == shell
+        assert (workspace_path / "observed").read_bytes() == b"before\nrecovered\n"
+        assert not consumer.call("terminal_detach", attachment=attachment)["failed"]
+        assert consumer.call("terminal_end", address=provider.address, workspace=workspace)["ended"]
+        self.until(lambda: not observer.is_alive(), "last workspace must exit")
+        self.record("controller", "terminal_member_replacement_retains_the_browser_handle", {
+            "attachment": attachment, "channel": after["channel"], "same_shell": True,
+            "exact_input_and_output": True, "relay_blackout": blocked,
+            "original_browser_quic_closed_during_blackout": browser_connection,
+            "before": before["transport"]["connection"], "after": after["transport"]["connection"]})
+
     def scenario(self):
+        if self.case == "member-replacement":
+            self.member_replacement()
+            return
         if self.case in {"recovery-retry", "recovery-cancel", "recovery-expiry"}:
             self.recovery_retry()
             return

@@ -87,6 +87,18 @@ impl PeerDials {
     }
 }
 
+fn retryable_channel_contact(error: &ClientError) -> bool {
+    use crate::{connection_coordinator::ConnectError, resources::ResourceContactError};
+
+    match error.downcast_ref::<ResourceContactError>() {
+        Some(ResourceContactError::TemporarilyUnreachable { .. }
+            | ResourceContactError::PathBudget(
+                ConnectError::PathDeferred { .. } | ConnectError::LocalNatBudget(_),
+            )) => true,
+        _ => crate::business_channel::retryable(error),
+    }
+}
+
 impl ResourceEndpoint {
     pub(crate) async fn connect_service(
         &self,
@@ -120,7 +132,7 @@ impl ResourceEndpoint {
                 };
                 match result {
                     Ok(next) => return Ok(next),
-                    Err(error) if crate::business_channel::retryable(&error) => {
+                    Err(error) if retryable_channel_contact(&error) => {
                         tokio::time::sleep(self.member_retry_after(target.id, error.to_string()))
                             .await;
                     }
@@ -288,7 +300,7 @@ impl ServiceTransport {
         let data = stream.halves.lock().unwrap().take()
             .ok_or_else(|| io::Error::other("service channel already opened"))?;
         let (send, recv) = paired.halves.lock().unwrap().take().expect("paired control");
-        Ok(Some(ChannelStream { data, control: DataStream::from_parts(send, recv), attempt: paired.attempt }))
+        Ok(Some(ChannelStream::new(data, DataStream::from_parts(send, recv), paired.attempt)))
     }
 
     pub(crate) fn is_member(&self) -> bool {
@@ -332,6 +344,14 @@ impl ServiceTransport {
                 status
             }
         }
+    }
+
+    #[cfg(feature = "nat-lab-test-hooks")]
+    pub(crate) fn test_interrupt_channel_control(&self) -> bool {
+        let Self::Member(flow) = self else { return false };
+        let Some(paired) = &flow.paired else { return false };
+        paired.control.abort(crate::channel_stream::REPLACE_CARRIER.into());
+        true
     }
 
     #[cfg(feature = "nat-lab-test-hooks")]
@@ -585,7 +605,11 @@ pub(crate) async fn receive(
                         }
                         let stream = if service.paired() {
                             let Ok(Ok(Some(pair))) = tokio::time::timeout(
-                                budget.saturating_sub(opening.elapsed()), pairs.match_stream(service, stream)
+                                budget.saturating_sub(opening.elapsed()),
+                                pairs.match_stream(service, stream,
+                                    #[cfg(feature = "nat-lab-test-hooks")]
+                                    &services.terminal.pairing_fault,
+                                )
                             ).await else { return };
                             ServiceTransport::paired(&connection, pair)
                         } else {

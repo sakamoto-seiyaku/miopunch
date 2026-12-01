@@ -16,74 +16,168 @@ use crate::{
     member_service::MemberService,
 };
 
+pub(crate) const END_CHANNEL: u32 = 1;
+pub(crate) const REPLACE_CARRIER: u32 = 2;
+pub(crate) const RECOVERY_EXPIRED: u32 = 3;
+
+/// Fence both halves before dropping QUIC streams: a dropped SendStream
+/// would otherwise send FIN, even when the carrier never finished opening.
+pub(crate) struct CarrierFence {
+    pub(crate) data: iroh::endpoint::StreamControl,
+    pub(crate) control: iroh::endpoint::StreamControl,
+    armed: bool,
+}
+
+impl CarrierFence {
+    pub(crate) fn abort(&mut self, code: u32) {
+        self.data.abort(code.into());
+        self.control.abort(code.into());
+        self.disarm();
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CarrierFence {
+    fn drop(&mut self) {
+        if self.armed {
+            self.abort(END_CHANNEL);
+        }
+    }
+}
+
 pub(crate) struct ChannelStream {
+    // Drop the fence before the streams, including during Open/Ready.
+    pub(crate) fence: CarrierFence,
     pub(crate) data: (SendStream, RecvStream),
     pub(crate) control: DataStream,
     pub(crate) attempt: Attempt,
 }
 
 impl ChannelStream {
+    pub(crate) fn new(
+        data: (SendStream, RecvStream),
+        control: DataStream,
+        attempt: Attempt,
+    ) -> Self {
+        let fence = CarrierFence {
+            data: data.0.control(),
+            control: control.quic_control(),
+            armed: true,
+        };
+        Self { fence, data, control, attempt }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn finish_open(
         mut self,
         ready: crate::forwarding::ChannelReady,
     ) -> io::Result<()> {
-        self.control.write_control(&ready).await?;
-        let (mut send, _recv) = self.control.into_quic_parts();
-        send.finish().map_err(io::Error::other)?;
-        n0_future::time::timeout(std::time::Duration::from_secs(5), send.stopped())
-            .await
-            .map_err(io::Error::other)?
-            .map_err(io::Error::other)?;
-        Ok(())
+        use crate::forwarding::ChannelReady;
+
+        let code = if matches!(ready, ChannelReady::Connected { attached: false }) {
+            REPLACE_CARRIER
+        } else {
+            END_CHANNEL
+        };
+        let drained = async {
+            self.control.write_control(&ready).await?;
+            let (mut send, _recv) = self.control.into_quic_parts();
+            send.finish().map_err(io::Error::other)?;
+            n0_future::time::timeout(std::time::Duration::from_secs(5), send.stopped())
+                .await
+                .map_err(io::Error::other)?
+                .map_err(io::Error::other)?;
+            Ok(())
+        }.await;
+        if drained.is_err() {
+            self.fence.abort(code);
+        } else {
+            self.fence.data.abort(code.into());
+            self.fence.disarm();
+        }
+        drained
     }
 
     pub(crate) async fn open_tcp(
-        mut self,
+        self,
         target: std::net::SocketAddr,
         request: &ChannelRequest,
+        deadline: Option<n0_future::time::Instant>,
     ) -> Result<Self, crate::business_channel::ChannelFailure> {
-        use crate::business_channel::{OpenBusy, OpenOutcomeUnknown, OpenReceiptLost, opening_io};
-        use crate::forwarding::{Open, ChannelReady};
-
-        self.control.write_control(&Open { target, channel: Some(request.clone()) })
-            .await.map_err(opening_io)?;
-        match self.control.read_control::<ChannelReady>().await.map_err(opening_io)? {
-            ChannelReady::Connected { attached: true } => Ok(self),
-            ChannelReady::Connected { attached: false } => Err(OpenReceiptLost(io::ErrorKind::Interrupted.into()).into()),
-            ChannelReady::Ended => Err("original business channel ended".into()),
-            ChannelReady::OpenOutcomeUnknown => Err(OpenOutcomeUnknown.into()),
-            ChannelReady::Busy => Err(OpenBusy.into()),
-            ChannelReady::Rejected => Err("forward opening rejected".into()),
-        }
+        self.open(
+            &crate::forwarding::Open { target, channel: Some(request.clone()) },
+            deadline,
+            "original business channel ended",
+            "forward opening rejected",
+        ).await
     }
 
     pub(crate) async fn open_terminal(
-        mut self,
+        self,
         request: &crate::terminal::TerminalRequest,
+        deadline: Option<n0_future::time::Instant>,
     ) -> Result<Self, crate::business_channel::ChannelFailure> {
-        use crate::business_channel::{OpenBusy, OpenOutcomeUnknown, OpenReceiptLost, opening_io};
+        self.open(request, deadline, "original terminal attachment ended", "terminal attachment rejected").await
+    }
+
+    async fn open(
+        mut self,
+        request: &impl serde::Serialize,
+        deadline: Option<n0_future::time::Instant>,
+        ended: &'static str,
+        rejected: &'static str,
+    ) -> Result<Self, crate::business_channel::ChannelFailure> {
+        use crate::business_channel::{OpenBusy, OpenOutcomeUnknown, OpenReceiptLost, RecoveryExpired, opening_io};
         use crate::forwarding::ChannelReady;
 
-        self.control
-            .write_control(request)
-            .await
-            .map_err(opening_io)?;
-        match self
-            .control
-            .read_control::<ChannelReady>()
-            .await
-            .map_err(opening_io)?
-        {
-            ChannelReady::Connected { attached: true } => Ok(self),
-            ChannelReady::Connected { attached: false } => {
-                Err(OpenReceiptLost(io::ErrorKind::Interrupted.into()).into())
+        let handshake = async {
+            self.control.write_control(request).await.map_err(opening_io)?;
+            match self.control.read_control::<ChannelReady>().await.map_err(opening_io)? {
+                ChannelReady::Connected { attached: true } => Ok(()),
+                ChannelReady::Connected { attached: false } => {
+                    Err(OpenReceiptLost(io::ErrorKind::Interrupted.into()).into())
+                }
+                ChannelReady::Ended => Err(ended.into()),
+                ChannelReady::OpenOutcomeUnknown => Err(OpenOutcomeUnknown.into()),
+                ChannelReady::Busy => Err(OpenBusy.into()),
+                ChannelReady::Rejected => Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    rejected,
+                ).into()),
             }
-            ChannelReady::Ended => Err("original terminal attachment ended".into()),
-            ChannelReady::OpenOutcomeUnknown => Err(OpenOutcomeUnknown.into()),
-            ChannelReady::Busy => Err(OpenBusy.into()),
-            ChannelReady::Rejected => Err("terminal attachment rejected".into()),
+        };
+        let result: Result<(), crate::business_channel::ChannelFailure> = match deadline {
+            Some(deadline) => n0_future::time::timeout(
+                deadline.saturating_duration_since(n0_future::time::Instant::now()),
+                handshake,
+            ).await.unwrap_or_else(|_| Err(RecoveryExpired.into())),
+            None => handshake.await,
+        };
+        match result {
+            Ok(()) => Ok(self),
+            Err(error) => {
+                if error.is::<RecoveryExpired>() {
+                    self.fence.abort(RECOVERY_EXPIRED);
+                } else if error.is::<OpenReceiptLost>() {
+                    self.fence.abort(REPLACE_CARRIER);
+                }
+                Err(error)
+            }
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn unavailable_replacement<T>(error: tokio::sync::mpsc::error::TrySendError<T>) -> crate::forwarding::ChannelReady {
+    use crate::forwarding::ChannelReady;
+    use tokio::sync::mpsc::error::TrySendError;
+
+    match error {
+        TrySendError::Full(_) => ChannelReady::Connected { attached: false },
+        TrySendError::Closed(_) => ChannelReady::Ended,
     }
 }
 
@@ -166,11 +260,7 @@ pub(crate) async fn open_scoped_terminal(
     let attempt = Attempt::from_request(&request)?;
     attempt.write(&mut send).await?;
     Ok((
-        ChannelStream {
-            data: (send, recv),
-            control,
-            attempt,
-        },
+        ChannelStream::new((send, recv), control, attempt),
         request,
     ))
 }
@@ -184,11 +274,7 @@ pub(crate) async fn accept_scoped_terminal(
     let (send, mut recv) = connection.accept_bi().await.map_err(io::Error::other)?;
     let attempt = Attempt::read(&mut recv).await?;
     attempt.matches(request)?;
-    Ok(ChannelStream {
-        data: (send, recv),
-        control,
-        attempt,
-    })
+    Ok(ChannelStream::new((send, recv), control, attempt))
 }
 
 pub(crate) struct MemberPair {
@@ -269,6 +355,12 @@ impl MemberPair {
     }
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "nat-lab-test-hooks"))]
+#[path = "channel_stream/pairing_fault.rs"]
+mod pairing_fault;
+#[cfg(all(not(target_arch = "wasm32"), feature = "nat-lab-test-hooks"))]
+pub(crate) use pairing_fault::PairingFault;
+
 /// First halves are tied to the incoming handler's deadline. A registry is
 /// scoped to one authenticated member connection, not to the node or peer.
 #[cfg(not(target_arch = "wasm32"))]
@@ -287,10 +379,15 @@ impl Pairings {
         &self,
         service: MemberService,
         mut stream: MemberStream,
+        #[cfg(feature = "nat-lab-test-hooks")] fault: &PairingFault,
     ) -> io::Result<Option<MemberPair>> {
         let attempt = Attempt::read(stream.streams().1).await?;
         let key = (service as u8, attempt);
         let control = stream.is_business_control();
+        #[cfg(feature = "nat-lab-test-hooks")]
+        if service == MemberService::TerminalChannel {
+            fault.arrive(attempt, control, &stream).await;
+        }
         let token = Arc::new(());
         let partner = {
             let mut waiting = self.0.lock().unwrap();
@@ -327,11 +424,19 @@ impl Pairings {
             token,
         };
         let carrier = stream.control();
+        #[cfg(feature = "nat-lab-test-hooks")]
+        if service == MemberService::TerminalChannel && !control {
+            fault.waiting_for_partner(attempt);
+        }
         let other = tokio::select! {
-            result = partner => result.map_err(|_| io::ErrorKind::ConnectionAborted)?,
+            biased;
+            _ = stream.streams().1.received_reset() => {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
             _ = crate::member_service::stream_end(&carrier) => {
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
+            result = partner => result.map_err(|_| io::ErrorKind::ConnectionAborted)?,
         };
         let (mut data, control) = if control {
             (other, stream)

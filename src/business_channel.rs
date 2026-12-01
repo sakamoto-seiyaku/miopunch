@@ -13,7 +13,11 @@ use tokio::{
     sync::watch,
 };
 
-use crate::{channel_stream::ChannelStream, data_stream::CHUNK_BYTES, forwarding::ChannelRequest};
+use crate::{
+    channel_stream::{ChannelStream, END_CHANNEL, RECOVERY_EXPIRED, REPLACE_CARRIER},
+    data_stream::CHUNK_BYTES,
+    forwarding::ChannelRequest,
+};
 
 #[path = "business_channel/terminal_credit.rs"]
 mod terminal_credit;
@@ -113,28 +117,6 @@ impl ChannelBudget {
         })
     }
 }
-struct CarrierFence {
-    data: iroh::endpoint::StreamControl,
-    control: iroh::endpoint::StreamControl,
-    armed: bool,
-}
-
-impl CarrierFence {
-    fn abort(&mut self, code: u32) {
-        self.data.abort(code.into());
-        self.control.abort(code.into());
-        self.armed = false;
-    }
-}
-
-impl Drop for CarrierFence {
-    fn drop(&mut self) {
-        if self.armed {
-            self.abort(1);
-        }
-    }
-}
-
 /// A receive lease transfers quota into the retained channel on acceptance.
 /// Cancellation fences the old carrier before these promises become reusable.
 struct ReceiveLease<'a> {
@@ -276,6 +258,9 @@ pub(crate) struct TestHooks {
     pub paused: std::sync::atomic::AtomicBool,
     pub suppressed: std::sync::atomic::AtomicU64,
     pub delivery_limit: std::sync::atomic::AtomicU64,
+    pub reconciliation_paused: std::sync::atomic::AtomicBool,
+    pub reconciliation_snapshots: std::sync::atomic::AtomicU64,
+    pub recovery_windows: std::sync::atomic::AtomicU64,
 }
 impl ChannelRequest {
     pub(crate) fn new(origin: crate::forwarding::ChannelOrigin) -> Self {
@@ -324,8 +309,11 @@ impl std::fmt::Display for OpenReceiptLost {
 impl std::error::Error for OpenReceiptLost {}
 
 pub(crate) fn opening_io(error: io::Error) -> ChannelFailure {
-    if peer_stop(&error).is_some_and(|code| code.into_inner() == 1)
-        || matches!(
+    let stop = peer_stop(&error).map(iroh::endpoint::VarInt::into_inner);
+    if stop == Some(u64::from(RECOVERY_EXPIRED)) {
+        return RecoveryExpired.into();
+    }
+    if stop == Some(u64::from(END_CHANNEL)) || matches!(
             error.kind(),
             io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
         )
@@ -355,6 +343,16 @@ pub(crate) enum ChannelError {
     Business(io::Error),
 }
 
+impl ChannelError {
+    fn stop_code(&self) -> u32 {
+        match self {
+            Self::NetworkInterrupted => REPLACE_CARRIER,
+            Self::RecoveryExpired => RECOVERY_EXPIRED,
+            Self::Business(_) => END_CHANNEL,
+        }
+    }
+}
+
 fn peer_stop(error: &io::Error) -> Option<iroh::endpoint::VarInt> {
     use iroh::endpoint::{ReadError, WriteError};
 
@@ -369,11 +367,24 @@ fn peer_stop(error: &io::Error) -> Option<iroh::endpoint::VarInt> {
 }
 
 pub(crate) fn carrier_error(transport: &impl ChannelTransport, error: io::Error) -> ChannelError {
-    match peer_stop(&error).map(iroh::endpoint::VarInt::into_inner) {
-        Some(1) => ChannelError::Business(error),
-        Some(_) => ChannelError::NetworkInterrupted,
-        None if transport.network_interrupted() => ChannelError::NetworkInterrupted,
-        None => ChannelError::Business(error),
+    use iroh::endpoint::{ReadError, WriteError};
+
+    if let Some(code) = peer_stop(&error) {
+        return match u32::try_from(code.into_inner()) {
+            Ok(END_CHANNEL) => ChannelError::Business(error),
+            Ok(RECOVERY_EXPIRED) => ChannelError::RecoveryExpired,
+            _ => ChannelError::NetworkInterrupted,
+        };
+    }
+    let local_stream_closed = error.get_ref().is_some_and(|cause| {
+        matches!(cause.downcast_ref::<ReadError>(), Some(ReadError::ClosedStream))
+            || matches!(cause.downcast_ref::<WriteError>(), Some(WriteError::ClosedStream))
+            || cause.is::<iroh::endpoint::ClosedStream>()
+    });
+    if local_stream_closed || error.kind() == io::ErrorKind::UnexpectedEof || transport.network_interrupted() {
+        ChannelError::NetworkInterrupted
+    } else {
+        ChannelError::Business(error)
     }
 }
 
@@ -457,6 +468,7 @@ impl State {
             || progress.accepted > self.end()
             || progress.delivered < self.remote_delivered
             || progress.delivered > progress.accepted
+            || self.fin_acknowledged && !progress.fin
             || progress.fin && (!self.local_fin || progress.accepted != self.end())
         {
             return Err(invalid());
@@ -733,6 +745,8 @@ impl BusinessChannel {
             .unwrap()
             .recovery_deadline
             .get_or_insert_with(|| {
+                #[cfg(feature = "nat-lab-test-hooks")]
+                self.hooks.recovery_windows.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 n0_future::time::Instant::now()
                     + std::time::Duration::from_millis(self.budget.policy.recovery_ms)
             })
@@ -753,13 +767,7 @@ impl BusinessChannel {
     {
         let mut opening = true;
         loop {
-            let open = stream.open_tcp(target, &request);
-            let result = match self.recovery_deadline() {
-                Some(at) => n0_future::time::timeout(
-                    at.saturating_duration_since(n0_future::time::Instant::now()), open,
-                ).await.unwrap_or_else(|_| Err(RecoveryExpired.into())),
-                None => open.await,
-            };
+            let result = stream.open_tcp(target, &request, self.recovery_deadline()).await;
             match result {
                 Ok(pair) => {
                     opening = false;
@@ -846,14 +854,32 @@ impl BusinessChannel {
             Err(ChannelError::RecoveryExpired) => return Err(RecoveryExpired.into()),
             Err(ChannelError::NetworkInterrupted) => {}
         }
-        let deadline = self.begin_recovery();
-        let (transport, stream, _) = n0_future::time::timeout(
-            deadline.saturating_duration_since(n0_future::time::Instant::now()),
-            reopen(deadline),
-        )
-        .await
-        .map_err(|_| RecoveryExpired)??;
+        let (transport, stream, _) = reopen(self.begin_recovery()).await?;
         Ok(Some((transport, stream)))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn accept_carrier(
+        &self,
+        mut stream: ChannelStream,
+        transport: &impl ChannelTransport,
+        before_ready: impl Future<Output = Result<(), ChannelError>>,
+    ) -> Result<(), ChannelError> {
+        let ready = async {
+            before_ready.await?;
+            stream.control.write_control(&crate::forwarding::ChannelReady::Connected { attached: true })
+                .await.map_err(|error| carrier_error(transport, error))
+        };
+        let result = match self.recovery_deadline() {
+            Some(deadline) => tokio::time::timeout_at(deadline, ready).await
+                .unwrap_or(Err(ChannelError::RecoveryExpired)),
+            None => ready.await,
+        };
+        if let Err(error) = result {
+            stream.fence.abort(error.stop_code());
+            return Err(error);
+        }
+        self.carry(stream, transport).await
     }
 
     pub(crate) async fn carry(
@@ -863,7 +889,7 @@ impl BusinessChannel {
     ) -> Result<(), ChannelError> {
         let (mut data_send, mut data_recv) = stream.data;
         let (mut control_send, mut control_recv) = stream.control.into_quic_parts();
-        let data = data_send.control();
+        let data = &stream.fence.data;
         let terminal_receive = data.is_member_terminal().then(|| {
             TerminalReceive::register(
                 &self.budget,
@@ -876,36 +902,53 @@ impl BusinessChannel {
             .member_receive_credit()
             .map(|_| ReceiveLease::new(&self.budget, data_recv.bytes_read().unwrap_or_default()));
         // Drop the fence before refunding promises on task cancellation.
-        let mut fence = CarrierFence {
-            data,
-            control: control_send.control(),
-            armed: true,
-        };
+        let mut fence = stream.fence;
         let result = async {
             let mut last_sent = Progress::default();
             if stream.attempt.resume {
-                // QUIC creates a new byte sequence when the carrier changes.
-                // Exchange its two starting offsets only on reattachment.
+                // Reconciliation belongs to the original recovery window. A
+                // peer snapshot alone does not prove that our snapshot reached it.
                 let reconcile = async {
+                    const APPLIED: u8 = 1;
                     last_sent = self.state.lock().unwrap().progress;
                     control_send
                         .write_all(&last_sent.encode())
                         .await
                         .map_err(|error| carrier_error(transport, error.into()))?;
+                    #[cfg(feature = "nat-lab-test-hooks")]
+                    {
+                        use std::sync::atomic::Ordering::SeqCst;
+                        let mut changes = self.budget.changed.subscribe();
+                        while self.hooks.reconciliation_paused.load(SeqCst) {
+                            let _ = changes.changed().await;
+                        }
+                    }
                     let mut record = [0; Progress::LEN];
                     control_recv
                         .read_exact(&mut record)
                         .await
                         .map_err(|error| carrier_error(transport, read_exact_error(error)))?;
-                    self.acknowledge(Progress::decode(record).map_err(ChannelError::Business)?)
+                    self.acknowledge(Progress::decode(record).map_err(ChannelError::Business)?)?;
+                    #[cfg(feature = "nat-lab-test-hooks")]
+                    self.hooks.reconciliation_snapshots.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    control_send.write_all(&[APPLIED]).await
+                        .map_err(|error| carrier_error(transport, error.into()))?;
+                    let mut confirmation = [0];
+                    control_recv.read_exact(&mut confirmation).await
+                        .map_err(|error| carrier_error(transport, read_exact_error(error)))?;
+                    if confirmation != [APPLIED] {
+                        return Err(ChannelError::Business(invalid()));
+                    }
+                    Ok(())
                 };
-                n0_future::time::timeout(
-                    self.begin_recovery()
-                        .saturating_duration_since(n0_future::time::Instant::now()),
-                    reconcile,
-                )
-                .await
-                .map_err(|_| ChannelError::RecoveryExpired)??;
+                let remaining = self.begin_recovery()
+                    .saturating_duration_since(n0_future::time::Instant::now());
+                tokio::select! {
+                    result = n0_future::time::timeout(remaining, reconcile) =>
+                        result.map_err(|_| ChannelError::RecoveryExpired)?,
+                    error = stopped(&fence.data, transport) => Err(error),
+                    error = stopped(&fence.control, transport) => Err(error),
+                }?;
                 self.state.lock().unwrap().recovery_deadline = None;
             }
 
@@ -925,14 +968,9 @@ impl BusinessChannel {
         }
         .await;
         if let Err(error) = &result {
-            let code = if matches!(error, ChannelError::NetworkInterrupted) {
-                2u32
-            } else {
-                1
-            };
-            fence.abort(code);
+            fence.abort(error.stop_code());
         } else {
-            fence.armed = false;
+            fence.disarm();
         }
         result
     }
@@ -960,7 +998,16 @@ impl BusinessChannel {
         transport: &impl ChannelTransport,
     ) -> Result<(), ChannelError> {
         let mut updates = self.budget.changed.subscribe();
-        let mut cursor = self.state.lock().unwrap().acknowledged;
+        let (mut cursor, fin_acknowledged) = {
+            let state = self.state.lock().unwrap();
+            (state.acknowledged, state.fin_acknowledged)
+        };
+        if fin_acknowledged {
+            // Reconciliation proved the peer already took this direction's
+            // FIN. Retire only the unused send half; Drop would issue a FIN.
+            let _ = send.reset(0u32.into());
+            return Ok(());
+        }
         let mut bytes = Vec::new();
         loop {
             updates.borrow_and_update();
@@ -1142,7 +1189,10 @@ impl BusinessChannel {
                 .await
                 .map_err(|error| carrier_error(transport, error.into()))?
             else {
-                return if self.state.lock().unwrap().fin_acknowledged {
+                let state = self.state.lock().unwrap();
+                // The peer is done reporting only once it has accepted our
+                // FIN and seen us accept its FIN. One half-close is not enough.
+                return if state.fin_acknowledged && state.progress.fin {
                     Ok(())
                 } else {
                     Err(ChannelError::NetworkInterrupted)

@@ -1,7 +1,7 @@
 //! Real native sockets behind the existing identity, admission and service ACL.
 use crate::{
     business_channel::{BusinessChannel, ChannelBudget, ChannelClass, ChannelError, OpenBusy, OpenOutcomeUnknown, RecoveryExpired},
-    channel_stream::{ChannelStream, MemberPair},
+    channel_stream::{ChannelStream, MemberPair, unavailable_replacement},
     data_stream::DataStream,
     forwarding::{self, ChannelOrigin, ChannelReady, ChannelRequest, Protocol},
     native_client::{ClientError, NativeClient, allocate_service_handle},
@@ -88,7 +88,7 @@ enum ChannelOpen {
     },
     Replace(tokio::sync::mpsc::OwnedPermit<(ServiceTransport, ChannelStream)>),
     Duplicate(tokio::sync::watch::Receiver<bool>),
-    Unknown,
+    Decline(ChannelReady),
 }
 
 #[derive(Default)]
@@ -495,6 +495,12 @@ impl NativeForwarding {
         let _setup = self.setup.lock().await;
         {
             let mut state = self.state.lock().unwrap();
+            if !state.access.as_ref().is_some_and(|access| {
+                Self::provides(&state, access, peer, Protocol::Tcp)
+                    && state.scopes.get(&Protocol::Tcp).is_some_and(|targets| targets.contains(&target))
+            }) {
+                return Ok(ChannelOpen::Decline(ChannelReady::Rejected));
+            }
             if let Some(retained) = state.channels.get_mut(&request.id) {
                 if retained.peer != peer || retained.target != target || retained.origin != request.origin {
                     return Err("business channel identity mismatch".into());
@@ -502,15 +508,19 @@ impl NativeForwarding {
                 if request.generation <= retained.generation {
                     return Ok(ChannelOpen::Duplicate(retained.connected.clone()));
                 }
-                let slot = retained.incoming.clone().try_reserve_owned().map_err(|_| "business channel busy or ended")?;
-                retained.generation = request.generation;
-                return Ok(ChannelOpen::Replace(slot));
+                return Ok(match retained.incoming.clone().try_reserve_owned() {
+                    Ok(slot) => {
+                        retained.generation = request.generation;
+                        ChannelOpen::Replace(slot)
+                    }
+                    Err(error) => ChannelOpen::Decline(unavailable_replacement(error)),
+                });
             }
         }
         let member = transport.member_connection().ok_or("member channel required")?;
         let data_stream = transport.flow_id().1.ok_or("member stream required")?;
         if request.resume || request.origin != MemberPair::origin(&member, MemberService::TcpChannel, data_stream)? {
-            return Ok(ChannelOpen::Unknown);
+            return Ok(ChannelOpen::Decline(ChannelReady::OpenOutcomeUnknown));
         }
         let owner = self.claim(peer, Protocol::Tcp, target, true, receiver.cancel.child_token())?;
         let (incoming, replacements) = tokio::sync::mpsc::channel(1);
@@ -566,8 +576,8 @@ impl NativeForwarding {
                 }).await?;
                 return Ok(());
             }
-            ChannelOpen::Unknown => {
-                stream.finish_open(ChannelReady::OpenOutcomeUnknown).await?;
+            ChannelOpen::Decline(ready) => {
+                stream.finish_open(ready).await?;
                 return Ok(());
             }
             },
@@ -591,7 +601,7 @@ impl NativeForwarding {
                 channel.set_test_hooks(self.channel_hooks.clone());
                 let network = async {
                 loop {
-                    let result = async {
+                    let result = channel.accept_carrier(stream, &transport, async {
                         #[cfg(feature = "nat-lab-test-hooks")]
                         while self.ready_hook.paused.load(std::sync::atomic::Ordering::SeqCst) {
                             tokio::select! {
@@ -599,17 +609,8 @@ impl NativeForwarding {
                                 error = transport.carrier_ended() => return Err(error),
                             }
                         }
-                        within_recovery(channel.recovery_deadline(), async { stream.control.write_control(&ChannelReady::Connected { attached: true }).await.map_err(Into::into) }).await.map_err(|error| {
-                            if error.is::<RecoveryExpired>() {
-                                ChannelError::RecoveryExpired
-                            } else if let Ok(error) = error.downcast::<std::io::Error>() {
-                                crate::business_channel::carrier_error(&transport, *error)
-                            } else {
-                                unreachable!("Ready can fail only for IO or the recovery deadline")
-                            }
-                        })?;
-                        channel.carry(stream, &transport).await
-                    }.await;
+                        Ok(())
+                    }).await;
                     match result {
                         Ok(()) => {
                             tokio::time::timeout(IDLE, transport.wait_for_drain()).await?;
@@ -664,18 +665,6 @@ impl NativeForwarding {
         }).await
     }
 
-}
-
-async fn within_recovery<T>(
-    deadline: Option<tokio::time::Instant>,
-    future: impl std::future::Future<Output = Result<T, ClientError>>,
-) -> Result<T, ClientError> {
-    match deadline {
-        Some(at) => tokio::time::timeout_at(at, future)
-            .await
-            .map_err(|_| RecoveryExpired)?,
-        None => future.await,
-    }
 }
 
 fn wildcard(target: SocketAddr) -> SocketAddr {
@@ -820,6 +809,31 @@ impl NativeClient {
         use std::sync::atomic::Ordering;
         client_runtime.forwarding.channel_hooks.paused.store(paused, Ordering::SeqCst);
         client_runtime.forwarding.channel_hooks.suppressed.load(Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "nat-lab-test-hooks")]
+    pub fn test_pause_forward_reconciliation(&self, paused: bool) {
+        let runtime = self.runtime();
+        runtime.forwarding.channel_hooks.reconciliation_paused.store(paused, std::sync::atomic::Ordering::SeqCst);
+        runtime.forwarding.channel_budget.notify();
+    }
+
+    #[cfg(feature = "nat-lab-test-hooks")]
+    pub fn test_forward_reconciliation(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let runtime = self.runtime();
+        let hooks = &runtime.forwarding.channel_hooks;
+        (hooks.reconciliation_snapshots.load(SeqCst), hooks.recovery_windows.load(SeqCst))
+    }
+
+    #[cfg(feature = "nat-lab-test-hooks")]
+    pub fn test_interrupt_forward_control(&self, id: &str) -> bool {
+        let Ok(id) = id.parse() else { return false };
+        let runtime = self.runtime();
+        let state = runtime.forwarding.state.lock().unwrap();
+        state.flows.get(&id)
+            .and_then(|flow| flow.connection.as_ref())
+            .is_some_and(ServiceTransport::test_interrupt_channel_control)
     }
 
     #[cfg(feature = "nat-lab-test-hooks")]
