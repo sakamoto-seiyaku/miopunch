@@ -19,8 +19,20 @@ pub(super) struct Pacer {
     /// Inputs [`Self::capacity`] was derived from, or `None` if it was derived from a pacing rate.
     last_window_inputs: Option<WindowInputs>,
     tokens: u64,
+    fractional_bytes: f64,
+    /// Credit earned past an armed pacing deadline, separate from the ordinary burst budget.
+    late_tokens: u64,
+    late_tokens_expire: Option<Instant>,
+    deadline: Option<PacingDeadline>,
     max_bytes_per_second: Option<u64>,
     prev: Instant,
+}
+
+#[derive(Debug)]
+struct PacingDeadline {
+    due: Instant,
+    rate: f64,
+    maximum_lateness: Duration,
 }
 
 /// Inputs a window-derived [`Pacer::capacity`] was calculated from.
@@ -47,6 +59,10 @@ impl Pacer {
             capacity,
             last_window_inputs: Some(WindowInputs { window, mtu }),
             tokens: capacity,
+            fractional_bytes: 0.0,
+            late_tokens: 0,
+            late_tokens_expire: None,
+            deadline: None,
             max_bytes_per_second,
             prev: now,
         }
@@ -59,7 +75,98 @@ impl Pacer {
 
     /// Record that a packet has been transmitted.
     pub(super) fn on_transmit(&mut self, packet_length: u16) {
-        self.tokens = self.tokens.saturating_sub(packet_length.into())
+        let length = u64::from(packet_length);
+        self.late_tokens = self
+            .late_tokens
+            .saturating_sub(length.saturating_sub(self.tokens));
+        self.tokens = self.tokens.saturating_sub(length);
+    }
+
+    /// The path is not waiting on pacing alone. Forget the missed schedule. The regular bucket
+    /// still permits its usual capped burst when traffic resumes, including timely ACKs.
+    pub(super) fn interrupt(&mut self) {
+        self.deadline = None;
+        self.late_tokens = 0;
+        self.late_tokens_expire = None;
+        self.fractional_bytes = 0.0;
+    }
+
+    fn set_capacity(&mut self, capacity: u64, mtu: u16) {
+        if capacity < self.capacity {
+            self.late_tokens = 0;
+            self.late_tokens_expire = None;
+            self.fractional_bytes = 0.0;
+        }
+        self.capacity = capacity;
+        self.tokens = self.tokens.min(capacity);
+        self.late_tokens = self.late_tokens.min(self.late_token_limit(mtu));
+    }
+
+    fn late_token_limit(&self, mtu: u16) -> u64 {
+        let mtu = u64::from(mtu);
+        mtu.min((MAX_BURST_SIZE * mtu).saturating_sub(self.capacity))
+    }
+
+    fn refill(&mut self, now: Instant, rate: f64, mtu: u16) {
+        let Some(elapsed) = now.checked_duration_since(self.prev) else {
+            warn!("received a timestamp earlier than a previous recorded time, ignoring");
+            return;
+        };
+        let earned = self.fractional_bytes + rate * elapsed.as_secs_f64();
+        self.fractional_bytes = earned.fract();
+        self.prev = now;
+        let earned = earned as u64;
+        let credits = self.tokens.saturating_add(earned);
+
+        if self.late_tokens_expire.is_some_and(|expiry| now > expiry) {
+            self.late_tokens = 0;
+            self.late_tokens_expire = None;
+        }
+        // Advance from the scheduled send, not the actual wake: carry the refill past a
+        // full bucket into the next wait. Only an observed pacing wait can earn that credit.
+        // Its lifetime is fixed by the rate that scheduled the wait, not by a later rate drop.
+        if let Some(deadline) = self.deadline.take_if(|deadline| now >= deadline.due)
+            && now - deadline.due <= deadline.maximum_lateness
+            && credits > self.capacity
+        {
+            let lateness = now - deadline.due;
+            let earned_late = (deadline.rate.min(rate) * lateness.as_secs_f64()) as u64;
+            let late_tokens = self
+                .late_tokens
+                .saturating_add(earned_late.min(credits - self.capacity))
+                .min(self.late_token_limit(mtu));
+            if late_tokens > self.late_tokens {
+                self.late_tokens = late_tokens;
+                // Keep the credit for the next scheduled opportunity and its host jitter.
+                self.late_tokens_expire = Some(now + deadline.maximum_lateness * 2);
+            }
+        }
+
+        self.tokens = credits.min(self.capacity);
+    }
+
+    fn send_delay(
+        &mut self,
+        target: u64,
+        refill_target: u64,
+        now: Instant,
+        rate: f64,
+        mtu: u16,
+    ) -> Option<Duration> {
+        let credit = self.tokens + self.late_tokens;
+        if credit >= target {
+            self.deadline = None;
+            return None;
+        }
+        // Early polls must not discard fractional bytes and move the planned send later.
+        let deficit = (refill_target - credit) as f64 - self.fractional_bytes;
+        let delay = send_interval(deficit, rate);
+        self.deadline = Some(PacingDeadline {
+            due: now + delay,
+            rate,
+            maximum_lateness: MAX_BURST_INTERVAL.max(send_interval(f64::from(mtu), rate)),
+        });
+        Some(delay)
     }
 
     /// Return how long we need to wait before sending `bytes_to_send`.
@@ -101,57 +208,25 @@ impl Pacer {
         let window = rate_limited_window(smoothed_rtt, window, self.max_bytes_per_second);
         let inputs = WindowInputs { window, mtu };
         if self.last_window_inputs != Some(inputs) {
-            self.capacity = optimal_capacity(smoothed_rtt, window, mtu);
-
-            // here we cap the number of bytes sent at once during a burst
-            self.tokens = self.capacity.min(self.tokens);
+            self.set_capacity(optimal_capacity(smoothed_rtt, window, mtu), mtu);
             self.last_window_inputs = Some(inputs);
         }
 
-        // if we can already send a packet, there is no need for delay
-        if self.tokens >= bytes_to_send {
+        // We disable window-derived pacing for extremely large windows or no RTT estimate.
+        if window > u64::from(u32::MAX) || smoothed_rtt.is_zero() {
+            self.interrupt();
             return None;
         }
 
-        // we disable pacing for extremely large windows
-        if window > u64::from(u32::MAX) {
-            return None;
-        }
-
-        let window = window as u32;
-
-        let time_elapsed = now.checked_duration_since(self.prev).unwrap_or_else(|| {
-            warn!("received a timestamp early than a previous recorded time, ignoring");
-            Default::default()
-        });
-
-        if smoothed_rtt.as_nanos() == 0 {
-            return None;
-        }
-
-        let elapsed_rtts = time_elapsed.as_secs_f64() / smoothed_rtt.as_secs_f64();
-        let new_tokens = (window as f64 * 1.25 * elapsed_rtts).round() as u64;
-        self.tokens = self.tokens.saturating_add(new_tokens).min(self.capacity);
-
-        // In the unlikely event that we're getting polled faster than tokens are generated, ensure
-        // that `elapsed_rtts` can grow until we make progress.
-        if new_tokens > 0 {
-            self.prev = now;
-        }
-
-        // if we can already send a packet, there is no need for delay
-        if self.tokens >= bytes_to_send {
-            return None;
-        }
-
-        let unscaled_delay = smoothed_rtt
-            .checked_mul((bytes_to_send.max(self.capacity) - self.tokens) as _)
-            .unwrap_or(Duration::MAX)
-            / window;
-
-        // divisions come before multiplications to prevent overflow
-        // this is the time at which the pacing window becomes empty
-        Some((unscaled_delay / 5) * 4)
+        let rate = window as f64 * 1.25 / smoothed_rtt.as_secs_f64();
+        self.refill(now, rate, mtu);
+        self.send_delay(
+            bytes_to_send,
+            bytes_to_send.max(self.capacity),
+            now,
+            rate,
+            mtu,
+        )
     }
 
     /// Return how long we need to wait before sending `bytes_to_send` when the congestion
@@ -176,48 +251,31 @@ impl Pacer {
         }
         .max(1);
 
-        let capacity = rate_capacity(rate, mtu);
-        if capacity != self.capacity {
-            self.capacity = capacity;
-            // here we cap the number of bytes sent at once during a burst
-            self.tokens = self.capacity.min(self.tokens);
-        }
+        self.set_capacity(rate_capacity(rate, mtu), mtu);
         // Invalidate the window path's cache: its inputs no longer describe `capacity`.
         self.last_window_inputs = None;
 
-        let time_elapsed = now.checked_duration_since(self.prev).unwrap_or_else(|| {
-            warn!("received a timestamp early than a previous recorded time, ignoring");
-            Default::default()
-        });
-        let new_tokens = (rate as f64 * time_elapsed.as_secs_f64()) as u64;
-
-        // Advance `prev` only once whole bytes have been earned, so elapsed time too short to
-        // pay for a single byte is carried over rather than discarded. Without this, a slow
-        // rate polled frequently would never accumulate anything.
-        if new_tokens > 0 {
-            self.tokens = self.tokens.saturating_add(new_tokens).min(self.capacity);
-            self.prev = now;
-        }
+        self.refill(now, rate as f64, mtu);
 
         // Capped at the burst budget so that a `bytes_to_send` exceeding the whole bucket is
         // still released eventually, rather than waiting for a level the bucket never reaches.
         let target = Ord::min(bytes_to_send, self.capacity);
-        if self.tokens >= target {
-            return None;
-        }
-
         // Wait for the shortfall only. Deriving the delay from `bytes_to_send` would re-arm
         // the same interval on every poll and never retire, stalling the connection.
-        let deficit = target - self.tokens;
-        Some(Duration::from_secs_f64(deficit as f64 / rate as f64))
+        self.send_delay(target, target, now, rate as f64, mtu)
     }
+}
+
+fn send_interval(bytes: f64, rate: f64) -> Duration {
+    // Round up: the requested wake must pay the entire shortfall even at high rates.
+    Duration::from_secs_f64((bytes * 1e9 / rate).ceil().max(1.0) / 1e9)
 }
 
 /// Calculates a pacer capacity for a pacing rate
 ///
 /// Burst intervals trade distributing datagrams over time against waking the connection up more
-/// often than user-space timer accuracy can service; overshooting one by more than 25% loses the
-/// tokens for the extra elapsed time.
+/// often than user-space timer accuracy can service. Late-wake compensation is accounted for
+/// separately from this ordinary budget.
 fn rate_capacity(pacing_rate: u64, mtu: u16) -> u64 {
     let mtu = u64::from(mtu);
     let bytes_in =
@@ -440,6 +498,141 @@ mod tests {
         assert!(
             sent + slack >= expected,
             "emitted {sent} bytes in {SECONDS}s, underrunning pacing_rate {expected}"
+        );
+    }
+
+    #[test]
+    fn late_wakes_do_not_reduce_continuous_pacing_rate() {
+        const RATE: u64 = 36_300;
+        let mtu = 1452;
+        let rtt = Duration::from_millis(50);
+        let window = 16 * u64::from(mtu);
+        let metrics = paced_metrics(window, RATE, 2 * u64::from(mtu));
+        let start = Instant::now();
+        let end = start + Duration::from_secs(4);
+        let mut pacer = Pacer::new(rtt, window, mtu, None, start);
+
+        let mut now = start;
+        let mut sent = 0;
+        while now < end {
+            let (delay, burst) = burst_until_blocked(&mut pacer, rtt, mtu, now, &metrics)
+                .expect("a backlogged sender must still be paced");
+            assert!(burst <= 2 * u64::from(mtu));
+            sent += burst;
+            now += delay + Duration::from_millis(8);
+        }
+
+        // With a 40ms packet interval and an 8ms late alarm each time, pacing from
+        // each observed wake loses one sixth of the allowed throughput.
+        assert!(
+            (RATE * 4 * 95 / 100..=RATE * 4 + u64::from(mtu)).contains(&sent),
+            "sent {sent} bytes with repeated late alarms, expected about {}",
+            RATE * 4,
+        );
+    }
+
+    #[test]
+    fn repeated_early_polls_preserve_the_planned_send_time() {
+        let mtu = 1452;
+        let rtt = Duration::from_millis(50);
+        let window = 16 * u64::from(mtu);
+        let metrics = paced_metrics(window, 36_300, 2 * u64::from(mtu));
+        let start = Instant::now();
+        let mut pacer = Pacer::new(rtt, window, mtu, None, start);
+
+        let (delay, _) = burst_until_blocked(&mut pacer, rtt, mtu, start, &metrics).unwrap();
+        assert_eq!(delay, Duration::from_millis(40));
+        for i in 1..1000 {
+            let now = start + Duration::from_micros(40 * i);
+            assert!(
+                pacer
+                    .delay(rtt, u64::from(mtu), mtu, now, &metrics)
+                    .is_some()
+            );
+        }
+        assert_eq!(
+            pacer.delay(
+                rtt,
+                u64::from(mtu),
+                mtu,
+                start + delay + Duration::from_nanos(1),
+                &metrics
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn interruption_discards_late_credit_but_keeps_the_ordinary_burst() {
+        let mtu = 1452;
+        let rtt = Duration::from_millis(50);
+        let window = 16 * u64::from(mtu);
+        let metrics = paced_metrics(window, 36_300, 2 * u64::from(mtu));
+        let start = Instant::now();
+        let mut pacer = Pacer::new(rtt, window, mtu, None, start);
+
+        let (delay, burst) = burst_until_blocked(&mut pacer, rtt, mtu, start, &metrics).unwrap();
+        let late = start + delay + Duration::from_millis(8);
+        let (shortened_delay, _) =
+            burst_until_blocked(&mut pacer, rtt, mtu, late, &metrics).unwrap();
+        assert!(shortened_delay < delay);
+
+        pacer.interrupt();
+        let after_idle = late + Duration::from_secs(60);
+        assert_eq!(
+            burst_until_blocked(&mut pacer, rtt, mtu, after_idle, &metrics),
+            Some((delay, burst)),
+        );
+    }
+
+    #[test]
+    fn long_suspension_at_a_pacing_deadline_does_not_increase_the_next_burst() {
+        let mtu = 1452;
+        let rtt = Duration::from_millis(50);
+        let window = 16 * u64::from(mtu);
+        let metrics = paced_metrics(window, 36_300, 2 * u64::from(mtu));
+        let start = Instant::now();
+        let mut pacer = Pacer::new(rtt, window, mtu, None, start);
+
+        let (delay, burst) = burst_until_blocked(&mut pacer, rtt, mtu, start, &metrics).unwrap();
+        let after_suspend = start + Duration::from_secs(60);
+        assert_eq!(
+            burst_until_blocked(&mut pacer, rtt, mtu, after_suspend, &metrics),
+            Some((delay, burst)),
+        );
+
+        // A caller can stop between datagrams while the old wait has already been cleared.
+        let late = after_suspend + delay * 2;
+        assert_eq!(pacer.delay(rtt, u64::from(mtu), mtu, late, &metrics), None);
+        pacer.on_transmit(mtu);
+        assert_eq!(pacer.delay(rtt, u64::from(mtu), mtu, late, &metrics), None);
+        let slow = paced_metrics(window, 1, 2 * u64::from(mtu));
+        assert_eq!(
+            pacer.delay(
+                rtt,
+                u64::from(mtu),
+                mtu,
+                late + Duration::from_secs(60),
+                &slow
+            ),
+            Some(Duration::from_secs(u64::from(mtu) - 60)),
+        );
+    }
+
+    #[test]
+    fn rate_increase_at_the_scheduled_wake_does_not_count_as_lateness() {
+        let mtu = 1452;
+        let rtt = Duration::from_millis(50);
+        let window = 16 * u64::from(mtu);
+        let start = Instant::now();
+        let mut pacer = Pacer::new(rtt, window, mtu, None, start);
+        let slow = paced_metrics(window, 18_150, 2 * u64::from(mtu));
+        let fast = paced_metrics(window, 36_300, 2 * u64::from(mtu));
+
+        let (delay, _) = burst_until_blocked(&mut pacer, rtt, mtu, start, &slow).unwrap();
+        assert_eq!(
+            burst_until_blocked(&mut pacer, rtt, mtu, start + delay, &fast),
+            Some((Duration::from_millis(40), u64::from(mtu)))
         );
     }
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
+import {execFileSync, spawn} from 'node:child_process';
 import {createServer} from 'node:http';
 import net from 'node:net';
 import {appendFileSync, mkdirSync} from 'node:fs';
@@ -37,6 +37,17 @@ const deadline = (promise, label, ms = 25000) => {
   ]).finally(() => clearTimeout(timer));
 };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function debuggerEvent(cdp,event,request,watchdogMs,{replyBeforeEvent=true}={}) {
+  const listener=new AbortController();
+  try {
+    const announced=once(cdp,event,{signal:listener.signal}).then(([details])=>({ms:performance.now(),details}));
+    const sent=request();
+    const observed=replyBeforeEvent
+      ? Promise.all([announced,sent]).then(([result])=>result)
+      : Promise.race([announced,sent.then(()=>{throw Error('reader returned without pausing');})]);
+    return await deadline(observed,event,watchdogMs);
+  }finally{listener.abort();}
+}
 async function until(operation, label, ms = 20000) {
   const limit = Date.now() + ms;
   let last;
@@ -112,7 +123,7 @@ function browserConfig(url) {
 }
 
 const server = createServer((req, res) => {
-  if (req.url === '/') return res.writeHead(200, {'Content-Type':'text/html'}).end('<script type="module">import init,{BrowserNetwork} from "/miopunch_browser_probe.js";window.initSdk=init().then(()=>window.BrowserNetwork=BrowserNetwork);</script>');
+  if (req.url === '/') return res.writeHead(200, {'Content-Type':'text/html'}).end(`<script type="module">import init,{BrowserNetwork} from "/miopunch_browser_probe.js";window.fixtureByte=${fixtureByte};window.initSdk=init().then(()=>window.BrowserNetwork=BrowserNetwork);</script>`);
   const path = resolve(browserPkg, '.' + new URL(req.url, 'http://localhost').pathname);
   if (!path.startsWith(resolve(browserPkg) + '/') || !existsSync(path)) return res.writeHead(404).end();
   res.setHeader('Content-Type', path.endsWith('.wasm') ? 'application/wasm' : 'text/javascript');
@@ -186,12 +197,12 @@ function native(name, cli, id) {
     enable:directory=>cli.run('files_enable',{directory}),
     sync:peer=>cli.run('service_sync',{address:{id:peer.id,addrs:[]}}),
     status:()=>cli.run('files_status'),
-    send:async(peer,name,bytes)=>{
-      const path=join(temp,name); writeFileSync(path,bytes);
+    send:async(peer,name,file)=>{
+      const path=join(temp,name); writeFileSync(path,file.bytes);
       return (await cli.run('file_send',{address:{id:peer.id,addrs:[]},path})).task;
     },
     approve:task=>cli.run('file_approve',{task}), cancel:task=>cli.run('file_cancel',{task}),
-    verify:async(task,expected)=>assert.deepEqual(readFileSync(task.local_path),expected),
+    verify:async(task,file)=>assert.deepEqual(readFileSync(task.local_path),file.bytes),
     terminal:async(op,peer,params={})=>cli.run('terminal_'+op,{address:{id:peer.id,addrs:[]},...params}),
     cli};
 }
@@ -211,23 +222,29 @@ function web(name,user) {
     },
     enable:()=>call('enable_files'), sync:peer=>call('sync_services',peer.id),
     status:()=>call('file_status'), approve:task=>call('approve_file',task), cancel:task=>call('cancel_file',task),
-    send:async(peer,name,bytes)=>user.tab.evaluate(async({peer,name,size})=>{
-      const bytes=new Uint8Array(size);for(let i=0;i<size;i++)bytes[i]=(i*31+17)%251;
+    send:async(peer,name,{size,seed})=>user.tab.evaluate(async({peer,name,size,seed})=>{
+      const bytes=new Uint8Array(size);for(let i=0;i<size;i++)bytes[i]=window.fixtureByte(i,seed);
       return window.network.send_file(peer,new File([bytes],name));
-    },{peer:peer.id,name,size:bytes.length}),
-    verify:async(task,expected)=>{
-      const result=await user.tab.evaluate(async({name,size})=>{
+    },{peer:peer.id,name,size,seed}),
+    verify:async(task,{size,seed})=>{
+      const result=await user.tab.evaluate(async({name,size,seed})=>{
         const file=await window.network.received_file(name);
         const data=new Uint8Array(await file.arrayBuffer());
         if(data.length!==size)return {valid:false,size:data.length};
-        for(let i=0;i<data.length;i++)if(data[i] !== (i*31+17)%251)return {valid:false,offset:i};
+        for(let i=0;i<data.length;i++)if(data[i] !== window.fixtureByte(i,seed))return {valid:false,offset:i};
         return {valid:true,size:data.length};
-      },{name:task.name,size:expected.length});
+      },{name:task.name,size,seed});
       assert.equal(result.valid,true,JSON.stringify(result));
     }};
 }
+function fixtureByte(index,seed) {return (index*31+seed)%251;}
+function fileFixture(size,seed) {
+  const bytes=Buffer.alloc(size);
+  for(let i=0;i<size;i++)bytes[i]=fixtureByte(i,seed);
+  return {size,seed,bytes};
+}
 let serial=0;
-async function transfer(label,sender,receiver,bytes,nodes,{pause=false,other,healthyBulk}={}) {
+async function transfer(label,sender,receiver,file,nodes,{pause=false,other,healthyBulk,onFirstProgress}={}) {
   const name='perf-'+(++serial)+'.bin';
   const before=await sender.ping(receiver),receivedBefore=await receiver.ping(sender);
   for(const [status,peer] of [[before,receiver],[receivedBefore,sender]]) {
@@ -244,7 +261,7 @@ async function transfer(label,sender,receiver,bytes,nodes,{pause=false,other,hea
       relay_source:await c.ping(sender),relay_destination:await c.ping(receiver)};
   };
   const outerBefore=await outerSnapshot();
-  if(healthyBulk)await sender.ping(healthyBulk);
+  if(healthyBulk)await sender.ping(healthyBulk.receiver);
   const collectionErrors=[],cleanupErrors=[],samples=[],pings=[],terminals=[];
   const terminal={requested:!!receiver.cli,workspace:null,attachment:null,setup_error:null};
   if(terminal.requested) {
@@ -255,20 +272,21 @@ async function transfer(label,sender,receiver,bytes,nodes,{pause=false,other,hea
   }
   const started=performance.now();
   const watchdog=Number(caseWatchdogs[label]??process.env.MIO_PERF_FILE_TIMEOUT_MS??300000);
+  const cdpBudget=()=>Math.min(25000,Math.max(0,started+watchdog-performance.now()));
   let id,previous=-1,lastProgress=started,final,fileCompletedMs=null,fileVerified=false,diagnosticStart=null,diagnosticBytes=0;
-  let paused=false,slowOccurred=false,pauseOccurred=false,resumeOccurred=false,resumeAt=0,cdp,running=true;
+  let paused=false,slowOccurred=false,pauseOccurred=false,resumeOccurred=false,debuggerActive=false,resumeAt=0,cdp,running=true;
   let after,receivedAfter,outerAfter;
-  let healthyTransfer,pausedAt,resumedAt,healthyResult;
+  let healthyTransfer,healthyProgress=false,pausedAt,resumedAt,healthyResult;
   const interactions=[];
   const observe=()=>({start_ms:performance.now()-started,bytes_at_start:previous,
-    started_during_transfer:previous>0&&previous<bytes.length&&fileCompletedMs===null});
+    started_during_transfer:previous>0&&previous<file.size&&fileCompletedMs===null});
   try {
     if(pause) {
       cdp=await receiver.tab.context().newCDPSession(receiver.tab);
       await cdp.send('Emulation.setCPUThrottlingRate',{rate:4});slowOccurred=true;
       emit({event:'reader_slowed',label,cpu_throttling_rate:4});
     }
-    id=await sender.send(receiver,name,bytes);
+    id=await sender.send(receiver,name,file);
     if(diagnosticMode!=='solo')interactions.push((async()=>{
       while(running) {
         if(!paused||other) {
@@ -303,14 +321,22 @@ async function transfer(label,sender,receiver,bytes,nodes,{pause=false,other,hea
     })());
     while(performance.now()-started<watchdog) {
       if(paused&&performance.now()>=resumeAt) {
-        await cdp.send('Debugger.resume');await cdp.send('Emulation.setCPUThrottlingRate',{rate:1});paused=false;resumeOccurred=true;
-        resumedAt=performance.now();
-        emit({event:'reader_resumed',label,elapsed_ms:performance.now()-started});
+        ({ms:resumedAt}=await debuggerEvent(cdp,'Debugger.resumed',()=>cdp.send('Debugger.resume'),cdpBudget()));
+        paused=false;
+        await deadline(cdp.send('Debugger.disable'),'disable reader debugger',cdpBudget());debuggerActive=false;
+        await deadline(cdp.send('Emulation.setCPUThrottlingRate',{rate:1}),'restore reader CPU rate',cdpBudget());resumeOccurred=true;
+        emit({event:'reader_resumed',label,elapsed_ms:resumedAt-started,restored_elapsed_ms:performance.now()-started,debugger_disabled:true,cpu_throttling_rate:1});
       }
       let task;
       if(!paused)task=(await receiver.status()).tasks.find(t=>t.name===name);
       if(task?.state==='awaiting_approval')await receiver.approve(task.id);
-      if(task&&task.bytes>previous){previous=task.bytes;lastProgress=performance.now();}
+      if(task&&task.bytes>previous){
+        previous=task.bytes;lastProgress=performance.now();
+        if(task.bytes>0&&onFirstProgress){onFirstProgress();onFirstProgress=undefined;}
+      }
+      if(healthyBulk&&!healthyTransfer&&task?.bytes>0) {
+        healthyTransfer=transfer('mid1-same-source-healthy',sender,healthyBulk.receiver,healthyBulk.file,nodes,{onFirstProgress:()=>{healthyProgress=true;}});
+      }
       const sample={elapsed_ms:performance.now()-started,bytes:previous,quiet_ms:performance.now()-lastProgress,
         state:task?.state,resources:samples.length%10===0?resources(nodes):undefined,reader_paused:paused};
       samples.push(sample);
@@ -324,26 +350,37 @@ async function transfer(label,sender,receiver,bytes,nodes,{pause=false,other,hea
       }
       if(task?.state==='complete'){final=task;fileCompletedMs=performance.now()-started;break;}
       if(['failed','cancelled'].includes(task?.state))throw Error(JSON.stringify(task));
-      if(pause&&!pauseOccurred&&performance.now()-started>=5000&&task?.state==='transferring'&&previous>=512*1024&&previous<bytes.length) {
-        await cdp.send('Debugger.enable');await cdp.send('Debugger.pause');
-        paused=true;pauseOccurred=true;resumeAt=performance.now()+10000;
-        pausedAt=performance.now();
-        emit({event:'reader_paused',label,bytes:previous,elapsed_ms:performance.now()-started});
-        if(healthyBulk)healthyTransfer=transfer('mid1-same-source-healthy',sender,healthyBulk,bytes,nodes);
+      if(pause&&!pauseOccurred&&(!healthyBulk||healthyProgress)&&performance.now()-started>=5000&&task?.state==='transferring'&&previous>=512*1024&&previous<file.size) {
+        await deadline(cdp.send('Debugger.enable'),'enable reader debugger',cdpBudget());debuggerActive=true;
+        // Snapshot synchronously in the same page task just before suspending it. The
+        // previous host status sample could miss writes before the Debugger paused event.
+        const stopped=await debuggerEvent(cdp,'Debugger.paused',()=>receiver.tab.evaluate(name=>{
+          const bytes=JSON.parse(window.network.file_status()).tasks.find(task=>task.name===name)?.bytes;
+          debugger;
+          return bytes;
+        },name),cdpBudget(),{replyBeforeEvent:false});
+        pausedAt=stopped.ms;
+        paused=true;pauseOccurred=true;resumeAt=pausedAt+10000;
+        const {result}=await deadline(cdp.send('Debugger.evaluateOnCallFrame',{
+          callFrameId:stopped.details.callFrames[0].callFrameId,expression:'bytes',returnByValue:true,
+        }),'read suspended file progress',cdpBudget());
+        assert(result.value>=previous&&result.value<file.size,'paused file must still be receiving');
+        previous=result.value;
+        emit({event:'reader_paused',label,bytes:previous,elapsed_ms:pausedAt-started});
       }
       if(samples.length%20===0)emit({event:'progress',label,...sample,last_ping_timing:pings.at(-1)?.pong?.timing,last_ping_paths:pings.at(-1)?.pong?.transport?.paths});
       await sleep(50);
     }
     if(!final)throw Error('file completion watchdog expired');
-    await receiver.verify(final,bytes);fileVerified=true;
+    await receiver.verify(final,file);fileVerified=true;
     if(pause&&(!pauseOccurred||!resumeOccurred))collectionErrors.push('slow reader pause/resume was not exercised');
     if(healthyBulk) {
-      assert(healthyTransfer,'healthy bulk must begin while the other receiver is actually paused');
+      assert(healthyTransfer&&healthyProgress,'healthy bulk must receive valid bytes before the other receiver is paused');
       healthyResult=await healthyTransfer;
       assert.equal(healthyResult.collectionFailures+healthyResult.interactionFailures+healthyResult.cleanupFailures,0,'same-source healthy file and interactions');
       const during=healthyResult.samples.filter(s=>healthyResult.startedAtMs+s.elapsed_ms>=pausedAt&&healthyResult.startedAtMs+s.elapsed_ms<=resumedAt);
       assert(during.length>=2&&during.at(-1).bytes>Math.max(0,during[0].bytes),'same-source healthy file must advance while B is paused');
-      emit({event:'same_source_isolation',source:sender.name,paused_target:receiver.name,healthy_target:healthyBulk.name,
+      emit({event:'same_source_isolation',source:sender.name,paused_target:receiver.name,healthy_target:healthyBulk.receiver.name,
         pause_ms:resumedAt-pausedAt,healthy_bytes_during_pause:during.at(-1).bytes-Math.max(0,during[0].bytes),
         healthy_file_verified:true});
     }
@@ -352,10 +389,13 @@ async function transfer(label,sender,receiver,bytes,nodes,{pause=false,other,hea
     if(id){try{await sender.cancel(id);}catch(error){cleanupErrors.push('file cancel: '+error);}}
   }finally {
     running=false;
-    if(paused){try{await cdp.send('Debugger.resume');resumeOccurred=true;}catch(error){cleanupErrors.push('reader resume: '+error);}}
+    if(debuggerActive){try{await deadline(cdp.send('Debugger.disable'),'release reader debugger');}catch(error){cleanupErrors.push('reader resume: '+error);}}
     if(healthyTransfer&&!healthyResult)try{healthyResult=await healthyTransfer;}catch(error){cleanupErrors.push('healthy bulk: '+error);}
     await Promise.all(interactions);
-    if(cdp){try{await cdp.send('Emulation.setCPUThrottlingRate',{rate:1});await cdp.detach();}catch(error){cleanupErrors.push('debugger detach: '+error);}}
+    if(cdp){
+      try{await deadline(cdp.send('Emulation.setCPUThrottlingRate',{rate:1}),'restore reader CPU rate');}catch(error){cleanupErrors.push(String(error));}
+      try{await deadline(cdp.detach(),'detach reader debugger');}catch(error){cleanupErrors.push(String(error));}
+    }
     if(terminal.attachment){try{await sender.terminal('cancel',receiver,{attachment:terminal.attachment});}catch(error){cleanupErrors.push('terminal cancel: '+error);}}
     if(terminal.workspace){try{await sender.terminal('end',receiver,{workspace:terminal.workspace});}catch(error){cleanupErrors.push('terminal end: '+error);}}
   }
@@ -383,8 +423,9 @@ async function transfer(label,sender,receiver,bytes,nodes,{pause=false,other,hea
   return {collectionFailures:complete?0:1,interactionFailures,cleanupFailures:cleanupErrors.length,startedAtMs:started,samples};
 }
 try {
+  const clockTicksPerSecond=platform()==='linux'?Number(execFileSync('getconf',['CLK_TCK'],{encoding:'utf8'})):null;
   emit({event:'environment',platform:platform(),arch:arch(),kernel:release(),cpu:cpus()[0],cpus:cpus().length,
-    file_bytes:fileBytes,delay_ms_per_tcp_leg:delayMs,diagnostic_mode:diagnosticMode,delay_pipeline:process.env.MIO_PERF_RUST_DELAY_FIXTURE?'rust':'javascript',client:clientBinary,relay:relayBinary,browser_pkg:browserPkg});
+    file_bytes:fileBytes,clock_ticks_per_second:clockTicksPerSecond,delay_ms_per_tcp_leg:delayMs,diagnostic_mode:diagnosticMode,delay_pipeline:process.env.MIO_PERF_RUST_DELAY_FIXTURE?'rust':'javascript',client:clientBinary,relay:relayBinary,browser_pkg:browserPkg});
   const relays=[1,2,3,4].map(i=>start(relayBinary,['relay','0'],'relay '+i));
   const targets=[];
   for(const r of relays) {const line=await r.line(line=>line.startsWith('RELAY '),'address');targets.push(line.slice(6));}
@@ -455,13 +496,13 @@ try {
   }
   for(const node of [a,b,nodes.D,nodes.E])await node.sync(c);
   emit({event:'ready',identities:Object.fromEntries(Object.entries(nodes).filter(([,node])=>node.id).map(([name,node])=>[name,node.id])),primary,routes,reference});
-  const bytes=Buffer.alloc(fileBytes);for(let i=0;i<bytes.length;i++)bytes[i]=(i*31+17)%251;
+  const file=fileFixture(fileBytes,17);
   const matrix=[['outer-d-c',nodes.D,c],['outer-e-c',nodes.E,c],['outer-a-c',a,c],['outer-b-c',b,c],
     ['outer-c-d',c,nodes.D],['outer-c-e',c,nodes.E],['outer-c-a',c,a],['outer-c-b',c,b],
     [reference?'iroh-native-native':'mid1-native-native',nodes.D,nodes.E],[reference?'iroh-native-browser':'mid1-native-browser',nodes.D,b],[reference?'iroh-browser-native':'mid1-browser-native',b,nodes.D],[reference?'iroh-browser-browser':'mid1-browser-browser',a,b],[reference?'iroh-browser-browser-reverse':'mid1-browser-browser-reverse',b,a]];
   let failures=0,interactionFailures=0,cleanupFailures=0;
   const runCase=async(label,sender,receiver,options)=>{
-    try {const result=await transfer(label,sender,receiver,bytes,nodes,options);failures+=result.collectionFailures;interactionFailures+=result.interactionFailures;cleanupFailures+=result.cleanupFailures;}
+    try {const result=await transfer(label,sender,receiver,file,nodes,options);failures+=result.collectionFailures;interactionFailures+=result.interactionFailures;cleanupFailures+=result.cleanupFailures;}
     catch(error){failures++;emit({event:'case_failure',label,error:String(error)});}
   };
   for(const [label,sender,receiver] of matrix) {
@@ -469,7 +510,9 @@ try {
     await runCase(label,sender,receiver);
   }
   if(cases?.includes('slow-reader'))await runCase('slow-reader',nodes.D,b,{pause:true,other:nodes.E});
-  if(cases?.includes('slow-reader-same-source'))await runCase('slow-reader-same-source',a,b,{pause:true,other:nodes.D,healthyBulk:nodes.D});
+  if(cases?.includes('slow-reader-same-source'))await runCase('slow-reader-same-source',a,b,{
+    pause:true,other:nodes.D,healthyBulk:{receiver:nodes.D,file:fileFixture(fileBytes,43)},
+  });
   if(cases?.includes('shared-exit'))await Promise.all([
     runCase('mid1-shared-exit-browser-native',a,nodes.D),
     runCase('mid1-shared-exit-native-native',nodes.E,nodes.D),

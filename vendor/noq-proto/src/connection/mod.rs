@@ -1296,21 +1296,23 @@ impl Connection {
             }
 
             let info = self.scheduling_info(path_id);
-            if let Some(path_limit) = path_options(self.path_data(path_id).network_path)
-                && let Some(transmit) = self.poll_transmit_on_path(
+            if let Some(path_limit) = path_options(self.path_data(path_id).network_path) {
+                if let Some(transmit) = self.poll_transmit_on_path(
                     now,
                     buf,
                     path_id,
                     max_datagrams.min(path_limit),
                     &info,
                     connection_close_pending,
-                )
-            {
-                #[cfg(test)]
-                {
-                    self.partial_stats.transmits_tx += 1;
+                ) {
+                    #[cfg(test)]
+                    {
+                        self.partial_stats.transmits_tx += 1;
+                    }
+                    return Some(transmit);
                 }
-                return Some(transmit);
+            } else {
+                self.interrupt_pacing(path_id, now);
             }
 
             // Continue checking other paths, tail-loss probes may need to be sent
@@ -1563,6 +1565,7 @@ impl Connection {
             if !self.abandoned_paths.contains(&path_id) {
                 debug!(%path_id, "no remote CIDs for path");
             }
+            self.interrupt_pacing(path_id, now);
             return None;
         };
 
@@ -1591,6 +1594,9 @@ impl Connection {
         // Set only when the congestion window itself was full. This is the spec's
         // `C.is_cwnd_limited`, which a pacing delay must not stand in for.
         let mut cwnd_blocked = false;
+        // Preserve the pacing schedule only when work is waiting on it or another
+        // transmit can immediately continue the path's send loop.
+        let mut preserve_pacing = false;
 
         let path = self.path_data(path_id);
 
@@ -1641,16 +1647,21 @@ impl Connection {
                             cwnd_blocked = true;
                             send_blocked = true;
                         }
-                        PathBlocked::Pacing => send_blocked = true,
+                        PathBlocked::Pacing => {
+                            send_blocked = true;
+                            preserve_pacing = true;
+                        }
                     }
                 }
                 PollPathSpaceStatus::WrotePacket {
                     last_packet_number: pn,
                     pad_datagram: pad,
+                    preserve_pacing: more,
                 } => {
                     debug_assert!(!transmit.is_empty(), "transmit must contain packets");
                     last_packet_number = Some(pn);
                     pad_datagram = pad;
+                    preserve_pacing |= more;
                     // Always check higher spaces. If the transmit is full or they have
                     // nothing to send they will not write packets. But if they can, they
                     // must always be allowed to add to this transmit because coalescing may
@@ -1662,6 +1673,7 @@ impl Connection {
                 } => {
                     debug_assert!(!transmit.is_empty(), "transmit must contain packets");
                     last_packet_number = Some(pn);
+                    preserve_pacing = true;
                     break;
                 }
             }
@@ -1679,6 +1691,9 @@ impl Connection {
             );
         }
 
+        if !preserve_pacing {
+            self.interrupt_pacing(path_id, now);
+        }
         let path = self.path_data_mut(path_id);
 
         path.app_limited = last_packet_number.is_none() && !send_blocked;
@@ -1788,6 +1803,7 @@ impl Connection {
                     Some(pn) => PollPathSpaceStatus::WrotePacket {
                         last_packet_number: pn,
                         pad_datagram,
+                        preserve_pacing: false,
                     },
                     None => {
                         // Only log for spaces which have crypto.
@@ -1808,28 +1824,23 @@ impl Connection {
             // if we will need to start a new datagram. If we are coalescing into an already
             // started datagram we do not need to check congestion control again.
             if transmit.datagram_remaining_mut() == 0 {
-                let path_blocked =
-                    self.path_congestion_check(space_id, path_id, transmit, &can_send, now);
-                if path_blocked != PathBlocked::No {
-                    // Previous iterations of this loop may have built packets already.
-                    return match last_packet_number {
-                        Some(pn) => PollPathSpaceStatus::WrotePacket {
-                            last_packet_number: pn,
-                            pad_datagram,
-                        },
-                        None => PollPathSpaceStatus::NothingToSend { path_blocked },
-                    };
+                let batch_full = transmit.num_datagrams() >= transmit.max_datagrams().get();
+                let mut path_blocked =
+                    self.path_congestion_check(space_id, path_id, transmit, &can_send);
+                // A full batch isn't a pacing wait. Return it before arming any new alarm.
+                if !batch_full && path_blocked == PathBlocked::No {
+                    path_blocked = self.path_pacing_check(space_id, path_id, transmit, now);
                 }
-
-                // If the datagram is full (or there never was one started), we need to start a
-                // new one.
-                if transmit.num_datagrams() >= transmit.max_datagrams().get() {
-                    // No more datagrams allowed.
+                if batch_full || path_blocked != PathBlocked::No {
                     // Previous iterations of this loop may have built packets already.
                     return match last_packet_number {
                         Some(pn) => PollPathSpaceStatus::WrotePacket {
                             last_packet_number: pn,
                             pad_datagram,
+                            preserve_pacing: matches!(
+                                path_blocked,
+                                PathBlocked::No | PathBlocked::Pacing
+                            ),
                         },
                         None => PollPathSpaceStatus::NothingToSend { path_blocked },
                     };
@@ -1990,6 +2001,7 @@ impl Connection {
                 return PollPathSpaceStatus::WrotePacket {
                     last_packet_number: last_pn,
                     pad_datagram,
+                    preserve_pacing: false,
                 };
             }
 
@@ -2061,6 +2073,7 @@ impl Connection {
                 return PollPathSpaceStatus::WrotePacket {
                     last_packet_number: last_pn,
                     pad_datagram,
+                    preserve_pacing: false,
                 };
             } else {
                 // We need a new datagram for the next packet.  Finish the current
@@ -2218,7 +2231,6 @@ impl Connection {
         path_id: PathId,
         transmit: &TransmitBuf<'_>,
         can_send: &SendableFrames,
-        now: Instant,
     ) -> PathBlocked {
         // Anti-amplification is only based on `total_sent`, which gets updated after
         // the transmit is sent. Therefore we pass the amount of bytes for datagrams
@@ -2253,7 +2265,17 @@ impl Connection {
             }
         }
 
-        // Pacing check.
+        PathBlocked::No
+    }
+
+    fn path_pacing_check(
+        &mut self,
+        space_id: SpaceId,
+        path_id: PathId,
+        transmit: &TransmitBuf<'_>,
+        now: Instant,
+    ) -> PathBlocked {
+        let bytes_to_send = transmit.segment_size() as u64;
         if let Some(delay) = self.path_data_mut(path_id).pacing_delay(bytes_to_send, now) {
             let resume_time = now + delay;
             self.timers.set(
@@ -2268,6 +2290,14 @@ impl Connection {
         }
 
         PathBlocked::No
+    }
+
+    fn interrupt_pacing(&mut self, path_id: PathId, now: Instant) {
+        self.path_data_mut(path_id).pacing.interrupt();
+        self.timers.stop(
+            Timer::PerPath(path_id, PathTimer::Pacing),
+            self.qlog.with_time(now),
+        );
     }
 
     /// Send PATH_CHALLENGE for a previous path if necessary
@@ -8354,6 +8384,8 @@ enum PollPathSpaceStatus {
         /// If a space did fill an entire datagram, it leaves this to the default of
         /// [`PadDatagram::No`].
         pad_datagram: PadDatagram,
+        /// There are more frames to send; pacing or the caller's batch size deferred them.
+        preserve_pacing: bool,
     },
     /// Send the contents of the transmit immediately.
     ///

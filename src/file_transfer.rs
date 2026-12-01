@@ -1259,7 +1259,7 @@ pub async fn cancelled_by_peer(connection: &Connection) {
 
 pub fn path_status(connection: &Connection) -> serde_json::Value {
     serde_json::json!({"peer":connection.remote_id().to_string(), "connection":connection.stable_id(),
-        "paths":connection.paths().iter().map(|path| serde_json::json!({"remote":path.remote_addr(),
+        "paths":connection.paths().iter().map(|path| serde_json::json!({"id":path.id().to_string(),"remote":path.remote_addr(),
             "selected":path.is_selected(),"tx_bytes":path.stats().udp_tx.bytes,
             "rx_bytes":path.stats().udp_rx.bytes,
             "tx_datagrams":path.stats().udp_tx.datagrams,
