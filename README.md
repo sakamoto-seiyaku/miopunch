@@ -9,7 +9,7 @@ operations across devices: authorized participants fetch the current clipboard
 entry on demand, while a directed file share goes only to the selected device.
 
 Start with the [MioCube module specifications](docs/specs/README.md) for current behavior,
-the [glossary](CONTEXT.md) for terms and the [ADR index](docs/adr/README.md) for the decisions behind them.
+the [glossary](GLOSSARY.md) for terms and the [ADR index](docs/adr/README.md) for the decisions behind them.
 The [tracker guide](docs/agents/issue-tracker.md) links the end-to-end user stories and acceptance work.
 
 The [Linux/browser demo](demo/README.md) and earlier [desktop](platform/desktop/README.md),

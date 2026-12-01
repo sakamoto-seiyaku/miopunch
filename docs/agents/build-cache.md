@@ -10,7 +10,12 @@ manifests, worktrees and delegated work. The invocation's location does not
 justify a new cache. Verification runners use `CheckBuilds` from
 `scripts/check_build_cache.py`: compile the batch's selected targets under the
 shared lease, pin only needed outputs, then run scenarios against those pins.
-Reuse within a runner is in memory; Cargo owns invalidation between invocations.
+Reuse within a runner is in memory; Cargo owns invalidation between invocations;
+do not build a second persistent dependency graph.
+
+Select the package with `-p`, the target with `--lib`, `--bin` or `--test`, and
+only the required features. Use the full workspace only for a cross-package
+change or explicit acceptance requirement.
 
 The root package contains the SDK and its test CLI. The 17 auxiliary programs
 are explicit targets of `miopunch-native-tools`, outside the default root test
@@ -18,6 +23,10 @@ selection. Build them with `-p miopunch-native-tools --bin <name>`; the shared
 command helper also selects their package for existing build drivers. Workspace
 checks include the tools and forward the existing hook features. Binary unit
 tests remain enabled for the programs that contain them.
+
+Keep each tool version under `.artifacts/tools/`; check the installed versions
+and receipts before reporting a missing tool. Do not depend on temporary or
+ticket-specific installations.
 
 The standalone wasm-bindgen 0.2.129 tool lives at
 `.artifacts/tools/wasm-bindgen/0.2.129/wasm-bindgen`, backed by the shared immutable
@@ -30,7 +39,9 @@ retain Cargo's normal `CARGO_BIN_EXE_*` behavior. Browser fixtures and kernel
 labs receive the selected artifact paths from their runner. `--strip-debug`
 transforms an owned deployment copy and removes it after its runtime owner ends.
 
-Run builds from the repository root through the cache entry point:
+Build from the repository root with `--locked`; add `--offline` when the
+dependencies are available locally. Keep the committed toolchain, profiles and
+stable linker paths. Run through the shared cache entry point:
 
 ```sh
 rtk proxy python3 scripts/cargo_cache.py run --output /tmp/my-build-receipt -- \
@@ -43,13 +54,15 @@ rtk proxy python3 scripts/cargo_cache.py run --output /tmp/my-test-build-receipt
 The entry point serializes compilation, checks free space and cache size, and
 records Cargo's actual `fresh`/rebuilt artifact counts and raw logs. Its defaults
 require 10 GiB free and bound the shared cache to 96 GiB before starting another
-build. For an approved build run, set `MIOPUNCH_MAX_CACHE_GIB` in the command or
+build. If either threshold is hit, inspect usage first. Only with explicit
+approval, set `MIOPUNCH_MAX_CACHE_GIB` in the command or
 shell environment to override the cache limit for all shared-lease builders.
 For `cargo_cache.py run`, an explicit `--max-cache-gib` takes precedence. The
 cache path, lease and free-space requirement still apply.
 
 The entry point refuses a per-case target unless `--isolation-reason` explicitly names
-the different source or toolchain requirement. Isolation does not permit copying
+the reason for isolation. For this project, use a separate target only for a
+genuine toolchain or ABI difference. Isolation does not permit copying
 the existing target tree. Preserve the reason and remove the regenerable isolated
 cache when its required artifact has been pinned and its owner has no live jobs.
 
@@ -103,8 +116,11 @@ Investigate unexpected dependency rebuilds before starting another case. Do not
 prune a graph's executable after each case and then rebuild it for the next case;
 pin once and use the verified pin. Compilation failures with zero artifact
 messages are not cache-hit evidence.
-Preserve selected `.d` inputs, source hashes, command exits and SDK artifact
-hashes; a mutable Cargo cache is not an immutable evidence archive.
+Keep command exits, selected inputs (including applicable `.d` records) and logs
+needed to reproduce the result. Reuse an existing passing result when its inputs
+are unchanged. Where a frozen consumer verifies source or artifact identity,
+keep the required hashes with the original receipt; do not rehash inputs or add
+a new receipt layer for routine checks.
 
 ## Native toolchain ABI boundary
 
@@ -151,9 +167,10 @@ stores to bypass it. Include this helper in the build driver's frozen inputs.
 Pins are immutable even if their original mode allowed writes. Never overwrite,
 chmod or strip a pin or store object: every link shares its inode. Make a separate
 owned deployment copy for transformations, and remove that copy when its runtime
-owner has finished. Keep per-run source/lock hashes, selected inputs and logs,
-and record the original receipt and hash when reusing a prior build. Do not pin
-every Cargo `Fresh` executable when the case only needs one selected program.
+owner has finished. When reusing a frozen build, reference its original receipt
+and identity rather than computing them again. Do not pin
+every Cargo `Fresh` executable when the case only needs one selected program, or
+copy sources and binaries per scenario.
 
 The store is an evidence store, not compiler cache, and is excluded from Git.
 Garbage collection requires a reference/retention review; `cargo clean` cannot
@@ -172,7 +189,8 @@ Incremental cleanup removes only top-level compiler IR caches and refuses while
 this repository has live Cargo/rustc processes. It retains executable artifacts,
 libraries, dependency information, toolchains and proof files. Do not run blanket
 `cargo clean`, delete all `deps`, strip accepted originals, or delete another
-agent's active target. Remove idle executables only from an explicit reviewed list, retaining useful
+agent's active target. Remove idle executables only from an explicit reviewed
+list, retaining useful
 dependency libraries so cleanup does not trigger a complete rebuild. Retain
 programs, tools and pins for current consumers, actual publication or required
 reproduction. A newest-per-family rule, a historical log/receipt mention or a
@@ -186,7 +204,8 @@ actual freed blocks; reuse valid checks.
 The 2026-10-21 cleanup removed 220 reviewed obsolete shared-cache executables
 (28.24 GiB) and consolidated 59 duplicate immutable SDK copies (3.60 GiB). It
 retained dependency libraries, depfiles and all SDK paths. A repeated controlled
-library build reported 527 Fresh artifacts and zero rebuilt artifacts. See the audit receipts under
+library build reported 527 Fresh artifacts and zero rebuilt artifacts. See the
+audit receipts under
 `/tmp/wsl-disk-audit-20261021/` for the exact exclusions and hashes. The persistent
 policy is to budget and reuse graphs/pins; temporary audit paths are not a new
 build dependency.
