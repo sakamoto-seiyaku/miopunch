@@ -1004,10 +1004,11 @@ mod projection_tests {
             .await
             .unwrap();
         let mut services = NativeServices::load(&node).await.unwrap();
-        let files = Arc::new(NativeFiles::new(
+        let files = Arc::new(NativeFiles::open(
             node.admission_gate().clone(),
             crate::business_channel::ChannelBudget::new(Default::default()).unwrap(),
-        ));
+            &node.directory,
+        ).unwrap());
         services
             .apply(
                 &node,
@@ -1089,10 +1090,11 @@ mod projection_tests {
         let peer = SigningKey::generate().verifying_key();
         member_record(&mut node, peer, false).await;
         let mut services = NativeServices::load(&node).await.unwrap();
-        let files = Arc::new(NativeFiles::new(
+        let files = Arc::new(NativeFiles::open(
             node.admission_gate().clone(),
             crate::business_channel::ChannelBudget::new(Default::default()).unwrap(),
-        ));
+            &node.directory,
+        ).unwrap());
         let warm = services.access_shared(&node).unwrap();
         assert!(warm.can_receive(peer));
 
@@ -1170,10 +1172,11 @@ mod projection_tests {
             .await
             .unwrap();
         let mut services = NativeServices::load(&node).await.unwrap();
-        let files = Arc::new(NativeFiles::new(
+        let files = Arc::new(NativeFiles::open(
             node.admission_gate().clone(),
             crate::business_channel::ChannelBudget::new(Default::default()).unwrap(),
-        ));
+            &node.directory,
+        ).unwrap());
         let local = node.node_key.verifying_key();
         let guest = SigningKey::generate().verifying_key();
         services

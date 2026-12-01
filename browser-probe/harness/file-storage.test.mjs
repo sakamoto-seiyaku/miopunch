@@ -18,6 +18,7 @@ async function storage(afterMove = async () => {}, destinationMode = 0o600) {
     const temporary = '.partial-file';
     const savedName = 'saved-file';
     let handle = await open(join(directory, temporary), 'wx', 0o600);
+    const identity = await handle.stat();
     const writerHandle = handle;
     const fallbackWriters = new Set();
     await handle.writeFile('received contents');
@@ -32,13 +33,18 @@ async function storage(afterMove = async () => {}, destinationMode = 0o600) {
             path: name => join(directory, name),
             async getFileHandle(name, options = {}) {
                 const path = join(directory, name);
-                try { await stat(path); }
+                let info;
+                try { info = await stat(path); }
                 catch (error) {
                     if (error.code !== 'ENOENT') throw error;
                     if (!options.create) throw new DOMException('absent', 'NotFoundError');
                     await (await open(path, 'wx', destinationMode)).close();
+                    info = await stat(path);
                 }
                 return {
+                    async isSameEntry(other) {
+                        return other.identity?.dev === info.dev && other.identity?.ino === info.ino;
+                    },
                     async createWritable() {
                         const file = await open(path, 'r+');
                         fallbackWriters.add(file);
@@ -62,6 +68,7 @@ async function storage(afterMove = async () => {}, destinationMode = 0o600) {
             },
         },
         file: {
+            identity,
             async getFile() {
                 return new File([await readFile(join(directory, temporary))], temporary);
             },

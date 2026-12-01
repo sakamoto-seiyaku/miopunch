@@ -20,6 +20,10 @@ use crate::data_stream::{CHUNK_BYTES, DataStream};
 
 #[path = "file_transfer/channel.rs"]
 pub(crate) mod channel;
+#[path = "file_transfer/persistence.rs"]
+mod persistence;
+pub(crate) use persistence::{Identity as TaskIdentity, Record as TaskRecord, SendCheckpoint};
+pub use persistence::ReceiveCheckpoint;
 
 pub const FILE_ALPN: &[u8] = b"miopunch/file/1";
 pub const ACTIVE_TASKS: usize = 4;
@@ -342,6 +346,10 @@ impl<T: FileSource + ?Sized> FileSource for Box<T> {
 }
 
 pub(crate) async fn source_digest(source: &mut impl FileSource, size: u64) -> Result<String, FileError> {
+    Ok(hex::encode(source_hash(source, size).await?.finalize()))
+}
+
+pub(crate) async fn source_hash(source: &mut impl FileSource, size: u64) -> Result<Sha256, FileError> {
     let mut hash = Sha256::new();
     let mut offset = 0;
     loop {
@@ -353,7 +361,7 @@ pub(crate) async fn source_digest(source: &mut impl FileSource, size: u64) -> Re
         hash.update(&bytes);
         offset += length as u64;
         if offset == size {
-            return Ok(hex::encode(hash.finalize()));
+            return Ok(hash);
         }
     }
 }
@@ -393,8 +401,23 @@ pub trait FileSink {
     fn resume<'a>(&'a mut self, _offset: u64, _prefix: &'a str) -> FileFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
+    fn persist<'a>(&'a mut self, _checkpoint: &'a ReceiveCheckpoint) -> FileFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn persist_receipt<'a>(&'a mut self, _checkpoint: &'a ReceiveCheckpoint, _receipt: &'a FileReceipt) -> FileFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
     fn save(&mut self) -> FileFuture<'_, String>;
+    fn save_checkpoint<'a>(&'a mut self, _checkpoint: &'a ReceiveCheckpoint) -> FileFuture<'a, String> {
+        self.save()
+    }
+    fn saved_during_close(&mut self) -> FileFuture<'_, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
     fn local_path(&self) -> Option<&Path> {
+        None
+    }
+    fn partial_path(&self) -> Option<PathBuf> {
         None
     }
     fn discard(&mut self) -> FileFuture<'_, ()>;
@@ -409,7 +432,14 @@ pub struct PartialFile<S> {
     tree_digest: Sha256,
     next_entry: u64,
     current_entry: Option<(TreeEntry, u64)>,
+    durable: Option<DurableReceive>,
     pub receipt: Option<FileReceipt>,
+}
+
+struct DurableReceive {
+    stored: Option<(u64, u64)>,
+    last_write: Instant,
+    verified_on_open: bool,
 }
 
 impl<S> PartialFile<S> {
@@ -423,8 +453,29 @@ impl<S> PartialFile<S> {
             tree_digest: Sha256::new(),
             next_entry: 1,
             current_entry: None,
+            durable: None,
             receipt: None,
         }
+    }
+
+    pub(crate) fn durable(offer: FileOffer, peer: String, sink: S) -> Self {
+        let mut partial = Self::new(offer, peer, sink);
+        partial.durable = Some(DurableReceive { stored: None, last_write: Instant::now(), verified_on_open: false });
+        partial
+    }
+
+    pub(crate) fn reopen(checkpoint: ReceiveCheckpoint, entries: Vec<TreeEntry>, sink: S, hash: Sha256) -> Self {
+        let ReceiveCheckpoint { identity, offset, next_entry, current_offset, .. } = checkpoint;
+        let mut partial = Self::durable(identity.offer, identity.peer, sink);
+        partial.offset = offset;
+        partial.hash = hash;
+        partial.next_entry = next_entry;
+        partial.current_entry = current_offset.map(|offset| (entries.last().expect("validated current entry").clone(), offset));
+        for entry in &entries {
+            update_tree_digest(&mut partial.tree_digest, entry);
+        }
+        partial.durable.as_mut().expect("durable partial").verified_on_open = true;
+        partial
     }
 
     fn sink_offset(&self) -> u64 {
@@ -435,6 +486,36 @@ impl<S> PartialFile<S> {
         }
     }
 
+}
+
+impl<S: FileSink> PartialFile<S> {
+    fn checkpoint_record(&self, tasks: &FileTasks) -> Result<ReceiveCheckpoint, FileError> {
+        Ok(ReceiveCheckpoint {
+            identity: tasks.durable_identity(&self.offer)?,
+            offset: self.offset,
+            prefix: hex::encode(self.hash.clone().finalize()),
+            next_entry: self.next_entry,
+            current_offset: self.current_entry.as_ref().map(|(_, offset)| *offset),
+        })
+    }
+
+    async fn persist_progress(&mut self, tasks: Option<&FileTasks>, force: bool) -> Result<(), FileError> {
+        let (Some(tasks), Some(saved)) = (tasks, &self.durable) else { return Ok(()) };
+        // The first chunk of each file is recoverable immediately. After
+        // that, coalesce durable writes while the same file makes progress.
+        if !force && saved.stored.is_some_and(|(offset, file_offset)| file_offset > 0
+            && self.offset - offset < 1024 * 1024 && saved.last_write.elapsed() < Duration::from_secs(1))
+        {
+            return Ok(());
+        }
+        let checkpoint = self.checkpoint_record(tasks)?;
+        self.sink.persist(&checkpoint).await?;
+        let position = (self.offset, self.sink_offset());
+        let saved = self.durable.as_mut().expect("durable partial");
+        saved.stored = Some(position);
+        saved.last_write = Instant::now();
+        Ok(())
+    }
 }
 
 pub(crate) fn wire(error: std::io::Error) -> FileError {
@@ -507,32 +588,70 @@ impl<T> Drop for SendStream<T> {
 
 pub(crate) enum UploadProgress {
     Bytes { sent: u64, resumed: u64 },
-    Finishing,
+}
+
+pub(crate) trait UploadObserver {
+    fn ready(&mut self, offset: u64) -> FileFuture<'_, ()>;
+    fn update(&mut self, progress: UploadProgress);
+    fn finishing(&mut self) -> FileFuture<'_, ()>;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) trait SendJournal: Sync {
+    fn save(&self, checkpoint: SendCheckpoint) -> FileFuture<'_, ()>;
+}
+#[cfg(target_arch = "wasm32")]
+pub(crate) trait SendJournal {
+    fn save(&self, checkpoint: SendCheckpoint) -> FileFuture<'_, ()>;
 }
 
 pub(crate) struct SendProgress<'a> {
     tasks: &'a FileTasks,
-    id: &'a str,
+    offer: &'a FileOffer,
+    journal: Option<&'a dyn SendJournal>,
     accepted: bool,
     commit_possible: bool,
 }
 
-impl SendProgress<'_> {
-    pub(crate) fn update(&mut self, progress: UploadProgress) {
+impl UploadObserver for SendProgress<'_> {
+    fn ready(&mut self, offset: u64) -> FileFuture<'_, ()> {
+        Box::pin(async move {
+            if let Some(journal) = self.journal {
+                journal.save(SendCheckpoint {
+                    identity: self.tasks.durable_identity(self.offer)?, bytes: offset,
+                    resumed: offset, commit_possible: false,
+                }).await?;
+            }
+            self.accepted = true;
+            self.update(UploadProgress::Bytes { sent: offset, resumed: offset });
+            Ok(())
+        })
+    }
+
+    fn update(&mut self, progress: UploadProgress) {
         match progress {
             UploadProgress::Bytes { sent, resumed } => {
-                // A valid Ready enters this path even on an empty file.
-                self.accepted = true;
-                self.tasks.update(self.id, |status| {
+                self.tasks.update(&self.offer.id, |status| {
                     status.state = FileState::Transferring;
                     status.bytes = sent;
                     status.resumed_bytes = status.resumed_bytes.max(resumed);
                 });
             }
-            UploadProgress::Finishing => self.commit_possible = true,
         }
     }
 
+    fn finishing(&mut self) -> FileFuture<'_, ()> {
+        Box::pin(async move {
+            if let Some(journal) = self.journal {
+                journal.save(self.tasks.send_checkpoint(self.offer, true)?).await?;
+            }
+            self.commit_possible = true;
+            Ok(())
+        })
+    }
+}
+
+impl SendProgress<'_> {
     fn failure_before_commit(&self, cause: FileError) -> Option<FileError> {
         // A named stop still cannot tell us whether the receiver saved after
         // the end marker could have reached it. Before that boundary the
@@ -568,6 +687,7 @@ pub(crate) async fn run_send<T, Open>(
     resume: bool,
     mut open: impl FnMut(Instant) -> Open,
     upload: &mut impl FileUpload,
+    journal: Option<&dyn SendJournal>,
 ) -> Result<FileReceipt, FileError>
 where
     T: FileTransport,
@@ -588,7 +708,7 @@ where
         }
     };
     tasks.transport(&offer.id, Some(&owner.connection));
-    let mut progress = SendProgress { tasks, id: &offer.id, accepted: false, commit_possible: false };
+    let mut progress = SendProgress { tasks, offer, journal, accepted: false, commit_possible: false };
     let started = if resume {
         stream.write_control(&FileFollowUp::Resume { offer: offer.clone() }).await
     } else {
@@ -645,7 +765,7 @@ where
     }
 }
 
-async fn lookup_result<T, Open>(
+pub(crate) async fn lookup_result<T, Open>(
     open: &mut impl FnMut(Instant) -> Open,
     offer: &FileOffer,
     deadline: Instant,
@@ -685,6 +805,37 @@ where
     ReceiveResult::Unknown
 }
 
+pub(crate) enum ContinueFrom {
+    Partial,
+    Settled(Result<FileReceipt, FileError>),
+    Unconfirmed,
+}
+
+pub(crate) async fn check_saved_before_resume<T, Open>(
+    offer: &FileOffer,
+    budget: Duration,
+    mut open: impl FnMut(Instant) -> Open,
+) -> ContinueFrom
+where
+    Open: Future<Output = Result<(SendStream<T>, DataStream), FileError>>,
+{
+    match lookup_result(&mut open, offer, Instant::now() + budget).await {
+        ReceiveResult::Saved { receipt } => match checked_receipt(offer, receipt) {
+            Ok(receipt) => ContinueFrom::Settled(Ok(receipt)),
+            Err(_) => ContinueFrom::Unconfirmed,
+        },
+        ReceiveResult::Resumable => ContinueFrom::Partial,
+        ReceiveResult::Failed { reason } => ContinueFrom::Settled(Err(reason)),
+        ReceiveResult::Unknown | ReceiveResult::Pending => ContinueFrom::Unconfirmed,
+    }
+}
+
+pub(crate) enum AfterSend {
+    Keep(Option<SendCheckpoint>),
+    Remove,
+    Untracked,
+}
+
 pub async fn send_file(
     stream: &mut DataStream,
     offer: &FileOffer,
@@ -693,11 +844,19 @@ pub async fn send_file(
 ) -> Result<FileReceipt, FileError> {
     offer.validate()?;
     stream.write_control(offer).await.map_err(wire)?;
-    transfer_file(stream, offer, source, |update| {
-        if let UploadProgress::Bytes { sent, resumed } = update {
-            progress(sent, resumed);
+    struct Observe<F>(F);
+    impl<F: FnMut(u64, u64)> UploadObserver for Observe<F> {
+        fn ready(&mut self, offset: u64) -> FileFuture<'_, ()> {
+            (self.0)(offset, offset);
+            Box::pin(async { Ok(()) })
         }
-    })
+        fn update(&mut self, update: UploadProgress) {
+            let UploadProgress::Bytes { sent, resumed } = update;
+            (self.0)(sent, resumed);
+        }
+        fn finishing(&mut self) -> FileFuture<'_, ()> { Box::pin(async { Ok(()) }) }
+    }
+    transfer_file(stream, offer, source, &mut Observe(&mut progress))
         .await
         .map_err(|error| match error {
             SendError::Failed(reason) | SendError::Unconfirmed(reason) => reason,
@@ -708,7 +867,7 @@ pub(crate) async fn transfer_file(
     stream: &mut DataStream,
     offer: &FileOffer,
     source: &mut impl FileSource,
-    mut progress: impl FnMut(UploadProgress),
+    progress: &mut impl UploadObserver,
 ) -> Result<FileReceipt, SendError> {
     let mut offset = match stream
         .read_control::<Reply>()
@@ -721,10 +880,7 @@ pub(crate) async fn transfer_file(
         _ => return Err(SendError::Unconfirmed(FileError::InvalidFile)),
     };
     let resumed = offset;
-    progress(UploadProgress::Bytes {
-        sent: offset,
-        resumed,
-    });
+    progress.ready(offset).await?;
     while offset < offer.size {
         let wanted = (offer.size - offset).min(CHUNK_BYTES as u64) as usize;
         let bytes = source.read_at(offset, wanted).await?;
@@ -733,12 +889,12 @@ pub(crate) async fn transfer_file(
         }
         stream.write_chunk(&bytes).await.map_err(SendError::wire)?;
         offset += bytes.len() as u64;
-        progress(UploadProgress::Bytes {
+        progress.update(UploadProgress::Bytes {
             sent: offset,
             resumed,
         });
     }
-    progress(UploadProgress::Finishing);
+    progress.finishing().await?;
     stream.write_chunk(&[]).await.map_err(SendError::wire)?;
     stream.finish().map_err(SendError::wire)?;
     match stream
@@ -792,16 +948,18 @@ pub(crate) async fn run_receive<S: FileSink>(
     tasks.transport(&id, Some(connection));
     let result = {
         let work = async {
-            if resume && partial.receipt.is_none() {
+            let verified = partial.durable.as_mut().is_some_and(|durable| std::mem::take(&mut durable.verified_on_open));
+            if resume && partial.receipt.is_none() && !verified {
                 let offset = partial.sink_offset();
                 let prefix = hex::encode(partial.hash.clone().finalize());
                 partial.sink.resume(offset, &prefix).await?;
             }
+            partial.persist_progress(Some(tasks), true).await?;
             tasks.update(&id, |status| {
                 status.state = FileState::Transferring;
                 status.resumed_bytes = status.resumed_bytes.max(partial.offset);
             });
-            save_file(stream, partial, |bytes, saving| {
+            save_file(stream, partial, Some(tasks), |bytes, saving| {
                 tasks.update(&id, |status| {
                     status.bytes = bytes;
                     status.state = if saving {
@@ -838,15 +996,51 @@ pub(crate) async fn run_receive<S: FileSink>(
         result
     };
     tasks.clear_transport(&id);
-    if result == Err(FileError::Interrupted) && !cancel.is_cancelled() {
+    if result == Err(FileError::Interrupted) && partial.durable.is_some() {
+        match partial.sink.saved_during_close().await {
+            Ok(Some(saved_name)) => {
+                let receipt = FileReceipt {
+                    id: id.clone(), size: partial.offset, sha256: partial.offer.sha256.clone(), saved_name,
+                };
+                partial.receipt = Some(receipt.clone());
+                result = Ok(receipt);
+            }
+            Ok(None) => {},
+            Err(reason) => result = Err(reason),
+        }
+    }
+    let published = result.is_ok() && partial.receipt.is_some();
+    if let Ok(receipt) = &result && partial.durable.is_some() {
+        let persisted = match partial.checkpoint_record(tasks) {
+            Ok(checkpoint) => partial.sink.persist_receipt(&checkpoint, receipt).await,
+            Err(reason) => Err(reason),
+        };
+        if let Err(reason) = persisted {
+            partial.receipt = None;
+            result = Err(reason);
+        }
+    }
+    if result == Err(FileError::Interrupted) {
         let offset = partial.sink_offset();
-        if partial.sink.checkpoint(offset).await.is_ok() {
-            tasks.update(&id, |status| status.state = FileState::Paused);
+        let saved = if partial.durable.is_some() {
+            match partial.persist_progress(Some(tasks), true).await {
+                Ok(()) => partial.sink.checkpoint(offset).await,
+                Err(reason) => Err(reason),
+            }
+        } else {
+            partial.sink.checkpoint(offset).await
+        };
+        if saved.is_ok() {
+            tasks.update(&id, |status| {
+                status.state = FileState::Paused;
+                status.error = None;
+                status.local_path = partial.sink.partial_path();
+            });
             return Err(FileError::Paused);
         }
         result = Err(FileError::SaveFailed);
     }
-    if let Err(reason) = result {
+    if let Err(reason) = result && !published {
         if reason == FileError::Cancelled {
             tasks.update(&id, |status| status.state = FileState::Cancelling);
         }
@@ -958,7 +1152,7 @@ pub async fn receive_file<S: FileSink>(
     partial: &mut PartialFile<S>,
     progress: impl FnMut(u64, bool),
 ) -> Result<FileReceipt, FileError> {
-    let receipt = save_file(stream, partial, progress).await?;
+    let receipt = save_file(stream, partial, None, progress).await?;
     stream
         .write_control(&Reply::Saved {
             receipt: receipt.clone(),
@@ -972,18 +1166,25 @@ pub async fn receive_file<S: FileSink>(
 async fn save_file<S: FileSink>(
     stream: &mut DataStream,
     partial: &mut PartialFile<S>,
+    tasks: Option<&FileTasks>,
     mut progress: impl FnMut(u64, bool),
 ) -> Result<FileReceipt, FileError> {
     if let Some(receipt) = &partial.receipt {
         return Ok(receipt.clone());
     }
     if let Some(count) = partial.offer.tree_entries {
-        receive_tree(stream, partial, count, &mut progress).await?;
+        receive_tree(stream, partial, count, tasks, &mut progress).await?;
     } else {
-        receive_plain(stream, partial, &mut progress).await?;
+        receive_plain(stream, partial, tasks, &mut progress).await?;
     }
     progress(partial.offset, true);
-    let saved_name = partial.sink.save().await?;
+    let saved_name = if let Some(tasks) = tasks && partial.durable.is_some() {
+        partial.persist_progress(Some(tasks), true).await?;
+        let checkpoint = partial.checkpoint_record(tasks)?;
+        partial.sink.save_checkpoint(&checkpoint).await?
+    } else {
+        partial.sink.save().await?
+    };
     let receipt = FileReceipt {
         id: partial.offer.id.clone(),
         size: partial.offset,
@@ -997,6 +1198,7 @@ async fn save_file<S: FileSink>(
 async fn receive_plain<S: FileSink>(
     stream: &mut DataStream,
     partial: &mut PartialFile<S>,
+    tasks: Option<&FileTasks>,
     mut progress: impl FnMut(u64, bool),
 ) -> Result<(), FileError> {
     stream
@@ -1024,6 +1226,7 @@ async fn receive_plain<S: FileSink>(
         partial.sink.write(partial.offset, bytes).await?;
         partial.hash = hash;
         partial.offset = end;
+        partial.persist_progress(tasks, false).await?;
         progress(end, false);
     }
     if partial.offset != partial.offer.size
@@ -1040,6 +1243,7 @@ async fn receive_tree<S: FileSink>(
     stream: &mut DataStream,
     partial: &mut PartialFile<S>,
     count: u64,
+    tasks: Option<&FileTasks>,
     mut progress: impl FnMut(u64, bool),
 ) -> Result<(), FileError> {
     stream
@@ -1078,6 +1282,7 @@ async fn receive_tree<S: FileSink>(
                 update_tree_digest(&mut partial.tree_digest, &entry);
                 partial.current_entry = Some((entry.clone(), 0));
                 partial.hash = Sha256::new();
+                partial.persist_progress(tasks, true).await?;
                 0
             }
         };
@@ -1094,6 +1299,7 @@ async fn receive_tree<S: FileSink>(
             offset += length;
             partial.current_entry.as_mut().expect("active entry").1 = offset;
             partial.offset += length;
+            partial.persist_progress(tasks, false).await?;
             progress(partial.offset, false);
         }
         if digest.is_some_and(|d| &hex::encode(partial.hash.clone().finalize()) != d) {
@@ -1105,6 +1311,7 @@ async fn receive_tree<S: FileSink>(
             .next_entry
             .checked_add(1)
             .ok_or(FileError::InvalidFile)?;
+        partial.persist_progress(tasks, true).await?;
     }
     if !stream.read_chunk().await.map_err(wire)?.is_empty() || partial.offset != partial.offer.size
     {
@@ -1165,7 +1372,7 @@ pub struct FileTaskStatus {
     pub attempts: u32,
     pub resumed_bytes: u64,
     pub receipt: Option<FileReceipt>,
-    /// The receiver's own saved location (native path or OPFS basename).
+    /// The receiver's own location: staging while paused, final after save.
     #[serde(serialize_with = "serialize_local_path")]
     pub local_path: Option<PathBuf>,
     pub error: Option<FileError>,
@@ -1363,6 +1570,74 @@ impl Drop for ReceiveReservation<'_> {
 }
 
 impl FileTasks {
+    pub(crate) fn durable_identity(&self, offer: &FileOffer) -> Result<TaskIdentity, FileError> {
+        self.0.lock().unwrap().iter()
+            .find(|entry| entry.status.id == offer.id)
+            .map(|entry| TaskIdentity::from_task(offer, &entry.status))
+            .ok_or(FileError::UnknownTask)
+    }
+
+    pub(crate) fn send_checkpoint(&self, offer: &FileOffer, commit_possible: bool) -> Result<SendCheckpoint, FileError> {
+        self.0.lock().unwrap().iter()
+            .find(|entry| entry.status.id == offer.id)
+            .map(|entry| SendCheckpoint {
+                identity: TaskIdentity::from_task(offer, &entry.status), bytes: entry.status.bytes,
+                resumed: entry.status.resumed_bytes, commit_possible,
+            })
+            .ok_or(FileError::UnknownTask)
+    }
+
+    pub(crate) fn after_send(
+        &self, offer: &FileOffer, closing: bool, durable: bool, commit_possible: bool,
+        result: &mut Result<FileReceipt, FileError>,
+    ) -> Result<AfterSend, FileError> {
+        if closing && durable && *result == Err(FileError::Interrupted) {
+            *result = Err(FileError::Paused);
+        }
+        if *result == Err(FileError::Paused) || durable && commit_possible && *result == Err(FileError::ResultUnconfirmed) {
+            let checkpoint = durable.then(|| self.send_checkpoint(offer, commit_possible)).transpose()?;
+            return Ok(AfterSend::Keep(checkpoint));
+        }
+        Ok(if durable { AfterSend::Remove } else { AfterSend::Untracked })
+    }
+
+    pub(crate) fn restore<S, P, F>(
+        &self,
+        record: &TaskRecord<S, P, F>,
+        local_path: Option<PathBuf>,
+        source_required: bool,
+    ) -> Result<(), FileError> {
+        let identity = record.identity();
+        let offer = &identity.offer;
+        let send = matches!(record, TaskRecord::Send { .. });
+        let mut status = FileTaskStatus::new(
+            offer.id.clone(), if send { "send" } else { "receive" }, identity.peer.clone(),
+            offer.name.clone(), offer.size,
+        );
+        status.directory = offer.tree_entries.is_some();
+        status.attempts = identity.attempts;
+        status.state = FileState::Paused;
+        status.local_path = local_path;
+        match record {
+            TaskRecord::Send { checkpoint, .. } => {
+                status.bytes = checkpoint.bytes;
+                status.resumed_bytes = checkpoint.resumed;
+                status.error = if checkpoint.commit_possible { Some(FileError::ResultUnconfirmed) }
+                    else { source_required.then_some(FileError::SourceFailed) };
+            }
+            TaskRecord::Receive { checkpoint, .. } => status.bytes = checkpoint.offset,
+            TaskRecord::Saved { receipt, .. } => {
+                status.bytes = receipt.size;
+                status.state = FileState::Complete;
+                status.receipt = Some(receipt.clone());
+            }
+            TaskRecord::Publishing { .. } => return Err(FileError::SaveFailed),
+        }
+        let mut entries = self.0.lock().unwrap();
+        Self::insert(&mut entries, status, (!send).then(|| offer.clone()), None, false)?;
+        Ok(())
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg(feature = "nat-lab-test-hooks")]
     pub(crate) fn drop_next_reply(&self, name: String, reply: TestReply) {

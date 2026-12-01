@@ -1,0 +1,419 @@
+//! Small atomic records in the owning node profile. Received bytes remain in
+//! the original staging object; outgoing entries contain only a source path.
+use super::{FileError, FileIdentity, file_identity, path_identity, tree_fs};
+use crate::file_transfer::{self, ReceiveCheckpoint, SendCheckpoint, TaskRecord, TreeEntry};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::SystemTime,
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum Location {
+    File {
+        path: StoredPath,
+        identity: FileIdentity,
+    },
+    Tree {
+        path: StoredPath,
+        identity: FileIdentity,
+    },
+}
+
+impl Location {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::File { path, .. } | Self::Tree { path, .. } => &path.0,
+        }
+    }
+
+    fn owns(&self, path: &Path) -> io::Result<bool> {
+        match self {
+            Self::File { identity, .. } => Ok(path_identity(path)? == Some(*identity)),
+            Self::Tree { identity, .. } => match fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.is_dir() => {
+                    Ok(file_identity(&tree_fs::open_root(path, false)?)? == *identity)
+                }
+                Ok(_) => Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            },
+        }
+    }
+
+    fn is_staging_path(&self) -> bool {
+        self.path().is_absolute()
+            && self
+                .path()
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix(".miopunch-")?.strip_suffix(".partial"))
+                .is_some_and(|token| token.len() == 32 && hex::decode(token).is_ok())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Source {
+    pub path: Option<StoredPath>,
+    pub address: iroh::EndpointAddr,
+}
+
+pub(super) type Record = TaskRecord<Source, Location, StoredPath>;
+
+/// File names on the wire use Unicode. Local parent directories and paths do
+/// not have that restriction and must reopen using their original OS values.
+#[derive(Clone, Debug)]
+pub(super) struct StoredPath(pub PathBuf);
+
+#[cfg(unix)]
+type OsUnit = u8;
+#[cfg(windows)]
+type OsUnit = u16;
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PathEncoding {
+    Text(PathBuf),
+    Native(Vec<OsUnit>),
+}
+
+impl Serialize for StoredPath {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(path) = self.0.to_str() {
+            return serializer.serialize_str(path);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            self.0.as_os_str().as_bytes().serialize(serializer)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            self.0
+                .as_os_str()
+                .encode_wide()
+                .collect::<Vec<_>>()
+                .serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StoredPath {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use std::ffi::OsString;
+        Ok(Self(match PathEncoding::deserialize(deserializer)? {
+            PathEncoding::Text(path) => path,
+            PathEncoding::Native(units) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStringExt;
+                    PathBuf::from(OsString::from_vec(units))
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::ffi::OsStringExt;
+                    PathBuf::from(OsString::from_wide(&units))
+                }
+            }
+        }))
+    }
+}
+
+struct Store {
+    directory: PathBuf,
+    records: Mutex<BTreeMap<String, (SystemTime, Record)>>,
+}
+
+#[derive(Clone)]
+pub(super) struct Journal(Arc<Store>);
+
+impl Journal {
+    pub fn open(profile: &Path) -> io::Result<Self> {
+        let directory = profile.join("file-tasks-v1");
+        fs::create_dir_all(&directory)?;
+        let mut records = BTreeMap::new();
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let mut record: Record = serde_json::from_slice(&fs::read(&path)?)?;
+            record.validate().map_err(io::Error::other)?;
+            let id = record.identity().offer.id.clone();
+            if path.file_stem().and_then(|name| name.to_str()) != Some(&id)
+                || records.contains_key(&id)
+            {
+                return Err(io::Error::other("invalid file task record name"));
+            }
+            let valid_location = match &record {
+                Record::Send {
+                    checkpoint, source, ..
+                } => {
+                    source.address.id.to_string() == checkpoint.identity.peer
+                        && source.path.as_ref().is_none_or(|path| path.0.is_absolute())
+                }
+                Record::Receive { location, .. } => location.is_staging_path(),
+                Record::Publishing {
+                    location,
+                    receipt,
+                    destination,
+                    ..
+                } => {
+                    location.is_staging_path()
+                        && destination.0.parent() == location.path().parent()
+                        && destination.0.file_name().and_then(|name| name.to_str())
+                            == Some(&receipt.saved_name)
+                }
+                Record::Saved {
+                    receipt, location, ..
+                } => {
+                    location.0.is_absolute()
+                        && location.0.file_name().and_then(|name| name.to_str())
+                            == Some(&receipt.saved_name)
+                }
+            };
+            if !valid_location {
+                return Err(io::Error::other("invalid file task location"));
+            }
+            if let Record::Publishing {
+                checkpoint,
+                location,
+                receipt,
+                destination,
+            } = record
+            {
+                if location.owns(&destination.0)?
+                    && (matches!(location, Location::Tree { .. })
+                        || fs::metadata(&destination.0)?.len() == receipt.size)
+                {
+                    // Unix publication can leave a second link at the old
+                    // staging name. Only remove that known inode.
+                    if matches!(location, Location::File { .. })
+                        && location.owns(location.path())?
+                    {
+                        fs::remove_file(location.path())?;
+                        crate::native_files::sync_directory(
+                            destination
+                                .0
+                                .parent()
+                                .expect("validated destination parent"),
+                        )?;
+                    }
+                    record = Record::Saved {
+                        identity: checkpoint.identity,
+                        receipt,
+                        location: destination,
+                    };
+                    crate::native_files::write_private_atomic(
+                        &path,
+                        &serde_json::to_vec(&record)?,
+                    )?;
+                    remove_manifest(&directory, &id)?;
+                } else {
+                    // The intent alone grants no saved receipt. A still-owned
+                    // staging object can be reopened only on explicit Resume.
+                    record = Record::Receive {
+                        checkpoint,
+                        location,
+                    };
+                }
+            }
+            records.insert(id, (entry.metadata()?.modified()?, record));
+        }
+        Ok(Self(Arc::new(Store {
+            directory,
+            records: Mutex::new(records),
+        })))
+    }
+
+    pub fn records(&self) -> Vec<Record> {
+        let records = self.0.records.lock().unwrap();
+        let mut sorted: Vec<_> = records.values().collect();
+        sorted.sort_unstable_by_key(|(modified, record)| {
+            (!matches!(record, Record::Saved { .. }), *modified)
+        });
+        sorted
+            .into_iter()
+            .map(|(_, record)| record.clone())
+            .collect()
+    }
+
+    pub fn receive(&self, id: &str) -> Option<(ReceiveCheckpoint, Location)> {
+        let records = self.0.records.lock().unwrap();
+        match &records.get(id)?.1 {
+            Record::Receive {
+                checkpoint,
+                location,
+            } => Some((checkpoint.clone(), location.clone())),
+            _ => None,
+        }
+    }
+
+    pub fn write(&self, record: Record) -> Result<(), FileError> {
+        let mut records = self.0.records.lock().unwrap();
+        let id = record.identity().offer.id.clone();
+        if !records.contains_key(&id) && records.len() >= file_transfer::TASK_HISTORY {
+            let oldest = records
+                .iter()
+                .filter(|(_, (_, record))| matches!(record, Record::Saved { .. }))
+                .min_by_key(|(_, (modified, _))| *modified)
+                .map(|(key, _)| key.clone())
+                .ok_or(FileError::Busy)?;
+            self.remove_file(&oldest)?;
+            records.remove(&oldest);
+        }
+        let bytes = serde_json::to_vec(&record).map_err(|_| FileError::SaveFailed)?;
+        crate::native_files::write_private_atomic(&self.path(&id), &bytes)
+            .map_err(|_| FileError::SaveFailed)?;
+        if matches!(record, Record::Saved { .. }) {
+            remove_manifest(&self.0.directory, &id).map_err(|_| FileError::SaveFailed)?;
+        }
+        records.insert(id, (SystemTime::now(), record));
+        Ok(())
+    }
+
+    pub fn remove(&self, id: &str) -> Result<(), FileError> {
+        let mut records = self.0.records.lock().unwrap();
+        if records.contains_key(id) {
+            self.remove_file(id)?;
+            records.remove(id);
+        }
+        remove_manifest(&self.0.directory, id).map_err(|_| FileError::SaveFailed)?;
+        Ok(())
+    }
+
+    fn remove_file(&self, id: &str) -> Result<(), FileError> {
+        match fs::remove_file(self.path(id)) {
+            Ok(()) => crate::native_files::sync_directory(&self.0.directory)
+                .map_err(|_| FileError::SaveFailed),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(FileError::SaveFailed),
+        }
+    }
+
+    fn path(&self, id: &str) -> PathBuf {
+        self.0.directory.join(format!("{id}.json"))
+    }
+
+    pub fn tree(&self, id: &str) -> TreeManifest {
+        TreeManifest(self.0.directory.join(format!("{id}.tree")))
+    }
+
+    pub fn before_publish(
+        &self,
+        checkpoint: &ReceiveCheckpoint,
+        location: Location,
+        destination: &Path,
+    ) -> Result<(), FileError> {
+        let name = destination
+            .file_name()
+            .and_then(|part| part.to_str())
+            .ok_or(FileError::SaveFailed)?;
+        self.write(Record::Publishing {
+            checkpoint: checkpoint.clone(),
+            location,
+            receipt: checkpoint.receipt(name.to_owned()),
+            destination: StoredPath(destination.to_owned()),
+        })
+    }
+}
+
+fn remove_manifest(directory: &Path, id: &str) -> io::Result<()> {
+    match fs::remove_dir_all(directory.join(format!("{id}.tree"))) {
+        Ok(()) => crate::native_files::sync_directory(directory),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) struct TreeManifest(PathBuf);
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct ManifestEntry {
+    pub entry: TreeEntry,
+    pub identity: Option<FileIdentity>,
+}
+
+impl TreeManifest {
+    pub fn read(&self, index: u64) -> Result<Option<ManifestEntry>, FileError> {
+        match fs::read(self.0.join(format!("{index}.json"))) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|_| FileError::SaveFailed),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(FileError::SaveFailed),
+        }
+    }
+
+    pub fn write(
+        &self,
+        entry: &TreeEntry,
+        identity: Option<FileIdentity>,
+    ) -> Result<(), FileError> {
+        if entry.id == 1 && !self.0.is_dir() {
+            fs::create_dir(&self.0).map_err(|_| FileError::SaveFailed)?;
+            crate::native_files::sync_directory(
+                self.0.parent().expect("manifest profile directory"),
+            )
+            .map_err(|_| FileError::SaveFailed)?;
+        }
+        let entry = ManifestEntry {
+            entry: entry.clone(),
+            identity,
+        };
+        let bytes = serde_json::to_vec(&entry).map_err(|_| FileError::SaveFailed)?;
+        crate::native_files::write_private_atomic(
+            &self.0.join(format!("{}.json", entry.entry.id)),
+            &bytes,
+        )
+        .map_err(|_| FileError::SaveFailed)
+    }
+}
+
+#[cfg(feature = "nat-lab-test-hooks")]
+pub(super) fn commit_fence(phase: &str, name: &str) {
+    let Ok(selected) = std::env::var("MIOPUNCH_TEST_FILE_FENCE") else {
+        return;
+    };
+    if selected.split_once(':') != Some((phase, name)) {
+        return;
+    }
+    let marker =
+        std::env::var_os("MIOPUNCH_TEST_FILE_FENCE_MARKER").expect("owned fence marker path");
+    fs::write(marker, phase).expect("announce actual file transition");
+    loop {
+        std::thread::park();
+    }
+}
+
+pub(super) struct Sending<'a> {
+    pub journal: &'a Journal,
+    pub source: &'a Source,
+    pub durable: AtomicBool,
+    pub commit_possible: AtomicBool,
+}
+
+impl file_transfer::SendJournal for Sending<'_> {
+    fn save(&self, checkpoint: SendCheckpoint) -> file_transfer::FileFuture<'_, ()> {
+        Box::pin(async move {
+            let commit_possible = checkpoint.commit_possible;
+            self.journal.write(Record::Send {
+                checkpoint,
+                source: self.source.clone(),
+            })?;
+            self.durable.store(true, Ordering::Release);
+            self.commit_possible
+                .store(commit_possible, Ordering::Release);
+            Ok(())
+        })
+    }
+}

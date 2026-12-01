@@ -26,6 +26,12 @@ pub(in super::super) fn open_child(dir: &File, name: &str) -> io::Result<File> {
     )?
     .into())
 }
+pub(in super::super) fn open_staging(dir: &File, name: &str) -> io::Result<File> {
+    Ok(fs::openat(dir, component(name)?, OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?.into())
+}
+pub(in super::super) fn open_partial(dir: &File, name: &str) -> io::Result<File> {
+    Ok(fs::openat(dir, component(name)?, OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())?.into())
+}
 pub(in super::super) fn create_dir(dir: &File, name: &str) -> io::Result<File> {
     let name = component(name)?;
     fs::mkdirat(dir, name, Mode::RWXU)?;

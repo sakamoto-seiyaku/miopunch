@@ -3,6 +3,12 @@ import initialize, { BrowserNetwork } from './pkg/compiled.js';
 let node;
 let lifecycle = Promise.resolve();
 const status = document.querySelector('#status');
+const fileTasks = document.querySelector('#file-tasks');
+const fileList = document.querySelector('#file-list');
+const fileMessage = document.querySelector('#file-message');
+const enableFiles = document.querySelector('#enable-files');
+let fileRefresh;
+let lastFileSnapshot;
 
 function serialize(operation) {
   const result = lifecycle.then(operation);
@@ -17,7 +23,89 @@ function snapshot() {
 function display() {
   const state = snapshot();
   status.textContent = JSON.stringify(state, null, 2);
+  displayFiles();
   return state;
+}
+
+const stateLabels = {
+  awaiting_approval: 'Awaiting approval', preparing: 'Preparing', transferring: 'Transferring',
+  interrupted: 'Interrupted', paused: 'Paused', saving: 'Saving', checking_result: 'Checking result',
+  cancelling: 'Cancelling', complete: 'Saved', not_sent: 'Not sent',
+  result_unconfirmed: 'Send result unconfirmed', failed: 'Failed', cancelled: 'Cancelled',
+};
+const taskErrors = {
+  source_failed: 'The original file is no longer available to this page.',
+  integrity_mismatch: 'The contents do not match the original file.',
+  unknown_task: 'The receiver no longer has the partial file.',
+  service_disabled: 'File receiving is disabled on the other device.',
+  access_revoked: 'File access is no longer allowed.',
+  rejected: 'The other device did not allow this transfer.',
+  result_unconfirmed: 'The receiver may already have saved this file.',
+};
+
+function displayFiles() {
+  clearTimeout(fileRefresh);
+  fileTasks.hidden = !node;
+  if (!node) {
+    lastFileSnapshot = undefined;
+    fileList.replaceChildren();
+    return;
+  }
+  const snapshot = node.file_status();
+  const {enabled, tasks} = JSON.parse(snapshot);
+  const needsFastRefresh = tasks.some(task => ['preparing', 'transferring', 'saving', 'checking_result', 'cancelling'].includes(task.state));
+  fileRefresh = setTimeout(() => serialize(displayFiles), needsFastRefresh ? 400 : 1500);
+  if (snapshot === lastFileSnapshot) return;
+  lastFileSnapshot = snapshot;
+  fileList.replaceChildren();
+  enableFiles.hidden = enabled || !tasks.some(task => task.direction === 'receive' && task.state === 'paused');
+  for (const task of tasks.reverse()) {
+    const row = document.createElement('li');
+    row.dataset.task = task.id;
+    const name = document.createElement('strong');
+    name.textContent = task.name;
+    row.append(name, ` — ${task.direction === 'send' ? 'Sending' : 'Receiving'} · ${stateLabels[task.state]}`);
+    if (task.state === 'paused' && task.direction === 'receive') {
+      row.append(` · ${task.bytes.toLocaleString()} bytes kept`);
+    } else if (task.state !== 'paused') {
+      row.append(` · ${task.bytes.toLocaleString()} of ${task.size.toLocaleString()} bytes`);
+    }
+    if (task.error && taskErrors[task.error]) row.append(` — ${taskErrors[task.error]}`);
+    if (task.receipt) row.append(` — Saved as ${task.receipt.saved_name}`);
+    if (task.direction === 'send' && task.state === 'paused' && task.error !== 'unknown_task') {
+      const needsSource = ['source_failed', 'integrity_mismatch'].includes(task.error);
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = needsSource ? 'Choose original file…' : task.error === 'result_unconfirmed' ? 'Check saved result' : 'Continue';
+      row.append(' ', button);
+      if (needsSource) {
+        const source = document.createElement('input');
+        source.type = 'file';
+        source.hidden = true;
+        row.append(source);
+        button.onclick = () => source.click();
+        source.onchange = () => { if (source.files[0]) continueFile(task.id, source.files[0]); };
+      } else {
+        button.onclick = () => continueFile(task.id);
+      }
+    }
+    fileList.append(row);
+  }
+}
+
+function fileAction(action) {
+  const owner = node;
+  fileMessage.textContent = '';
+  return serialize(async () => {
+    if (owner !== node || !node) return;
+    try { await action(node); }
+    catch (error) { fileMessage.textContent = taskErrors[String(error)] || String(error); }
+    displayFiles();
+  });
+}
+
+function continueFile(task, replacement) {
+  return fileAction(network => network.continue_file(task, replacement));
 }
 
 const ready = (async () => {
@@ -50,6 +138,7 @@ function close() {
       await node.close();
       node.free();
       node = undefined;
+      fileMessage.textContent = '';
     }
     return display();
   });
@@ -68,4 +157,6 @@ Object.defineProperty(globalThis, 'miopunch', { value: Object.freeze({
 const failure = error => { status.textContent = String(error); };
 document.querySelector('#open').onclick = () => start('open').catch(failure);
 document.querySelector('#close').onclick = () => close().catch(failure);
+document.querySelector('#refresh-files').onclick = () => serialize(displayFiles);
+enableFiles.onclick = () => fileAction(network => network.enable_files());
 ready.catch(failure);

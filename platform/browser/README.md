@@ -17,6 +17,16 @@ membership removal; reopening can recover the saved identity and authorization.
 Moving to another origin or clearing browser storage does not preserve that
 state. Use the existing explicit recovery/backup operations when moving it.
 
+After reopening the node, **File tasks** shows transfers that still have a
+saved checkpoint. The sender chooses **Continue** or **Choose original file**
+if the page no longer has access to the source. Choosing another file with the
+same name cannot resume the task unless its contents match. The receiving page
+can re-enable file receiving from the task view; reopening does not switch it
+on. If the receiver may already have saved the file, **Check saved result**
+can recover its receipt without reading the source again. Received prefixes
+stay in OPFS; outgoing tasks retain metadata and any file handle the browser
+can still read.
+
 For a local check from the extracted directory:
 
 ```sh

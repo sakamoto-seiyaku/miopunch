@@ -484,6 +484,7 @@ fn task_state(state: FileState) -> &'static str {
 
 fn task_error(task: &FileTaskStatus) -> Option<String> {
     match task.error? {
+        FileError::ResultUnconfirmed if task.state == FileState::Paused => Some("接收端可能已保存，请核查原任务的结果。".into()),
         FileError::NotSent | FileError::ResultUnconfirmed => None,
         FileError::SaveFailed => Some("保存失败".into()),
         FileError::SourceFailed if task.state == FileState::Paused => Some("无法读取原文件，请重新选择。".into()),
@@ -514,7 +515,8 @@ fn continue_file(ui: Ui, task: &FileTaskStatus, send: impl Fn(Action) + Copy + '
             move |error| ui.message.set(format!("无法打开文件选择窗口：{error}")),
         );
     }
-    control("继续", move || send(Action::Continue { task: id.clone(), source: None }))
+    let label = if task.error == Some(FileError::ResultUnconfirmed) { "核查保存结果" } else { "继续" };
+    control(label, move || send(Action::Continue { task: id.clone(), source: None }))
 }
 
 fn open_saved_file(ui: Ui, task: String) {

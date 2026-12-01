@@ -159,6 +159,48 @@ export function settleAdmissionReceipt(token, wire) {
   }));
 }
 
+const fileTasksKey = scope => ['file-tasks-v1', scope];
+
+export async function readFileTasks(token, scope) {
+  const tasks = await readNode(token, fileTasksKey(scope));
+  return Object.values(tasks ?? {}).sort((a, b) => Number(b.saved) - Number(a.saved) || a.updated - b.updated);
+}
+
+function updateFileTasks(token, scope, edit) {
+  const key = fileTasksKey(scope);
+  return trackSave(token, () => {
+    const lease = leases.get(token);
+    // Rust can cancel a storage future, not the transaction it started.
+    // Serialize writes so a later cancel's removal cannot precede that save.
+    lease.fileWrites = (lease.fileWrites ?? Promise.resolve()).catch(() => {}).then(() => writeNode(store => {
+      const request = store.get(key);
+      request.onsuccess = () => {
+        const tasks = request.result ?? {};
+        try { edit(tasks); }
+        catch { store.transaction.abort(); return; }
+        store.put(tasks, key);
+      };
+    }));
+    return lease.fileWrites;
+  });
+}
+
+export function saveFileTask(token, scope, id, record, handle, saved, limit) {
+  return updateFileTasks(token, scope, tasks => {
+    if (!(id in tasks) && Object.keys(tasks).length >= limit) {
+      const oldest = Object.keys(tasks).filter(key => tasks[key].saved)
+        .reduce((oldest, key) => !oldest || tasks[key].updated < tasks[oldest].updated ? key : oldest, null);
+      if (!oldest) throw new Error('file task history full');
+      delete tasks[oldest];
+    }
+    tasks[id] = { record, handle, saved, updated: Date.now() };
+  });
+}
+
+export function removeFileTask(token, scope, id) {
+  return updateFileTasks(token, scope, tasks => { delete tasks[id]; });
+}
+
 function updateReceipts(store, update) {
   const request = store.get(receiptKey);
   request.onsuccess = () => {

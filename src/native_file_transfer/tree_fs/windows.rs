@@ -66,6 +66,12 @@ fn child(parent: &File, name: &str, access: u32, disposition: u32, kind: u32) ->
 pub(in super::super) fn open_child(parent: &File, name: &str) -> io::Result<File> {
     child(parent, name, GENERIC_READ, nt::FILE_OPEN, 0)
 }
+pub(in super::super) fn open_staging(parent: &File, name: &str) -> io::Result<File> {
+    child(parent, name, GENERIC_READ | GENERIC_WRITE | DELETE, nt::FILE_OPEN, nt::FILE_DIRECTORY_FILE)
+}
+pub(in super::super) fn open_partial(parent: &File, name: &str) -> io::Result<File> {
+    child(parent, name, GENERIC_READ | GENERIC_WRITE, nt::FILE_OPEN, nt::FILE_NON_DIRECTORY_FILE)
+}
 pub(in super::super) fn create_dir(parent: &File, name: &str) -> io::Result<File> {
     child(
         parent,

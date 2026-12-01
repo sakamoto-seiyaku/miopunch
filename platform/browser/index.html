@@ -4,12 +4,22 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https: http: wss: ws:; frame-src 'none'; object-src 'none'; base-uri 'none'">
 <link rel="manifest" href="manifest.webmanifest">
-<title>miopunch browser host</title>
+<title>MioCube browser host</title>
 <script type="module" src="entry.js"></script>
 <body>
-  <p>miopunch browser host — technical verification surface</p>
+  <h1>MioCube browser host</h1>
   <button id="open">Start / reopen node</button>
   <button id="close">Close node</button>
-  <pre id="status">Loading the browser SDK…</pre>
+  <section id="file-tasks" hidden aria-labelledby="file-heading">
+    <h2 id="file-heading">File tasks</h2>
+    <button id="refresh-files" type="button">Refresh tasks</button>
+    <button id="enable-files" type="button" hidden>Enable file receiving</button>
+    <p id="file-message" role="status"></p>
+    <ul id="file-list"></ul>
+  </section>
+  <details>
+    <summary>Node diagnostics</summary>
+    <pre id="status">Loading the browser SDK…</pre>
+  </details>
 </body>
 </html>

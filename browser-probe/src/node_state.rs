@@ -189,14 +189,15 @@ impl NodeVersion<'_> {
         receipt: Option<&str>,
         retire: Option<&Rc<files::BrowserFiles>>,
     ) -> Result<(), JsValue> {
+        let file_network = retire.map(|_| next.invitation().map(|invitation| invitation.anchor.genesis)).transpose()?;
         let previous = JsValue::from_str(&self.previous);
         if let Some(receipt) = receipt {
             save_with_receipt(self.lease, previous, raw.clone(), receipt).await?;
         } else {
             save_node(self.lease, previous, raw.clone()).await?;
         }
-        if let Some(files) = retire {
-            files.reset_for_network();
+        if let Some((files, network)) = retire.zip(file_network) {
+            files.reset_for_network(network);
         }
         self.other_state_bytes = next.other_state_bytes(raw.len());
         self.previous = raw.into();

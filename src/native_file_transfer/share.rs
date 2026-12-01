@@ -355,7 +355,7 @@ impl FileShare {
         let result = service
             .send_registered(
                 resources.clone(),
-                address.clone(),
+                super::journal::Source { address: address.clone(), path: Some(super::journal::StoredPath(file.path)) },
                 &task,
                 source,
                 cancel,

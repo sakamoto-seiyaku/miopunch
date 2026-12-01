@@ -179,7 +179,7 @@ class ResultRunner(BrowserFilesRunner):
                 assert all("error" not in entry for entry in self.cleanup())
 
 
-def main(runner=ResultRunner, focus="file-results"):
+def main(runner=ResultRunner, focus="file-results", configure=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--linux", type=Path, required=True)
     parser.add_argument("--linux-sha", required=True)
@@ -188,6 +188,8 @@ def main(runner=ResultRunner, focus="file-results"):
     parser.add_argument("--build-receipt", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--chromium", type=Path, default=Path.home() / ".cache/ms-playwright/chromium-1243/chrome-linux64/chrome")
+    if configure:
+        configure(parser)
     args = parser.parse_args()
     args.focus = focus
     args.windows = args.windows_sha = None

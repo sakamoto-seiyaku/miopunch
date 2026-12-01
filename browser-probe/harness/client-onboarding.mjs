@@ -11,6 +11,7 @@ const [packagePath, executablePath, privateDirectory] = process.argv.slice(2);
 const packageRoot = path.resolve(packagePath);
 const entry = (await readdir(packageRoot)).find(name => name.endsWith('.js'));
 if (!entry) throw new Error('missing package entry');
+const browserHost = new URL('../../platform/browser/', import.meta.url);
 const actors = new Map();
 const output = value => process.stdout.write(JSON.stringify(value, (_, item) => typeof item === 'bigint' ? Number(item) : item) + '\n');
 const server = http.createServer(async (request, response) => {
@@ -20,7 +21,20 @@ const server = http.createServer(async (request, response) => {
       response.end('<!doctype html><title>miopunch technical onboarding host</title>');
       return;
     }
-    const file = path.resolve(packageRoot, '.' + new URL(request.url, 'http://localhost').pathname);
+    let resource = new URL(request.url, 'http://localhost').pathname;
+    const hostResource = {'/file-host/': ['index.html', 'text/html'], '/file-host/entry.js': ['entry.js', 'text/javascript'],
+      '/file-host/manifest.webmanifest': ['manifest.webmanifest', 'application/manifest+json']}[resource];
+    if (hostResource) {
+      const [document, mime] = hostResource;
+      response.writeHead(200, { 'Content-Type': mime });
+      response.end(await readFile(new URL(document, browserHost)));
+      return;
+    }
+    if (resource.startsWith('/file-host/pkg/')) {
+      resource = resource.slice('/file-host/pkg'.length);
+      if (resource === '/compiled.js') resource = '/' + entry;
+    }
+    const file = path.resolve(packageRoot, '.' + resource);
     if (!file.startsWith(packageRoot + path.sep)) throw new Error('outside owned package');
     const content = await readFile(file);
     response.writeHead(200, { 'Content-Type': file.endsWith('.wasm') ? 'application/wasm' : 'text/javascript' });
@@ -47,6 +61,13 @@ async function load(actor) {
   }, entry);
 }
 
+async function openProfile(name) {
+  const context = await chromium.launchPersistentContext(path.join(privateDirectory, name), {
+    executablePath, headless: true, args: ['--no-sandbox'], ignoreHTTPSErrors: false,
+  });
+  return { context, page: context.pages()[0] ?? await context.newPage() };
+}
+
 async function dispatch(command) {
   const { actor: name, op, args = [] } = command;
   if (op === 'close' && name === 'runner') {
@@ -67,13 +88,10 @@ async function dispatch(command) {
   }
   if (op === 'open') {
     if (actors.has(name)) throw new Error('actor already exists');
-    const context = await chromium.launchPersistentContext(path.join(privateDirectory, name), {
-      executablePath, headless: true, args: ['--no-sandbox'], ignoreHTTPSErrors: false,
-    });
-    const actor = { context, page: context.pages()[0] ?? await context.newPage() };
+    const actor = await openProfile(name);
     actors.set(name, actor);
     await load(actor);
-    return { browserVersion: context.browser().version(), normalPublicTrust: true };
+    return { browserVersion: actor.context.browser().version(), normalPublicTrust: true };
   }
   const actor = actors.get(name);
   if (!actor) throw new Error('unknown actor');
@@ -101,6 +119,48 @@ async function dispatch(command) {
     actor.page = actor.idlePage;
     delete actor.idlePage;
     await load(actor);
+    return true;
+  }
+  if (op === 'reopen_file_task_view') {
+    if (args[1]) {
+      await actor.context.close();
+      Object.assign(actor, await openProfile(name));
+    } else {
+      const reopened = await actor.context.newPage();
+      await actor.page.close();
+      actor.page = reopened;
+    }
+    await actor.page.goto(address + 'file-host/');
+    await actor.page.evaluate(() => window.miopunch.ready);
+    await actor.page.getByRole('button', {name: 'Start / reopen node'}).click();
+    await actor.page.locator(`[data-task="${args[0]}"]`).waitFor();
+    return actor.page.evaluate(() => {
+      window.node = window.miopunch.node;
+      return window.miopunch.status().id;
+    });
+  }
+  if (op === 'file_task_view_text') return actor.page.locator(`[data-task="${args[0]}"]`).innerText();
+  if (op === 'file_task_view_wait_text') {
+    await actor.page.locator(`[data-task="${args[0]}"]`).filter({hasText: args[1]}).waitFor();
+    return true;
+  }
+  if (op === 'file_task_view_screenshot') {
+    await actor.page.screenshot({path: args[0]});
+    return true;
+  }
+  if (op === 'file_task_view_continue') {
+    await actor.page.locator(`[data-task="${args[0]}"]`).getByRole('button', {name: args[1] ?? 'Continue', exact: true}).click();
+    return true;
+  }
+  if (op === 'file_task_view_choose') {
+    const chooser = actor.page.waitForEvent('filechooser');
+    await actor.page.locator(`[data-task="${args[0]}"]`).getByRole('button', {name: 'Choose original file…'}).click();
+    await (await chooser).setFiles(args[1]);
+    return true;
+  }
+  if (op === 'file_task_view_enable_receive') {
+    await actor.page.getByRole('button', {name: 'Enable file receiving'}).click();
+    await actor.page.getByRole('button', {name: 'Enable file receiving'}).waitFor({state: 'hidden'});
     return true;
   }
   if (op === 'begin_observation') {
@@ -293,6 +353,34 @@ async function dispatch(command) {
   if (op === 'file_send_source') {
     return actor.page.evaluate(([target, name]) => window.node.send_file(target, window.sourceFiles.get(name)), args);
   }
+  if (op === 'file_pick_source') {
+    await actor.page.evaluate(() => {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.id = 'fixture-original-file';
+      document.body.append(input);
+    });
+    await actor.page.locator('#fixture-original-file').setInputFiles(args[0]);
+    return actor.page.evaluate(() => {
+      const input = document.querySelector('#fixture-original-file');
+      const file = input.files[0];
+      input.remove();
+      window.sourceFiles ??= new Map();
+      window.sourceFiles.set(file.name, file);
+      return {name: file.name, size: file.size};
+    });
+  }
+  if (op === 'file_retain_source_handle') {
+    return actor.page.evaluate(async name => {
+      const files = await (await navigator.storage.getDirectory()).getDirectoryHandle('fixture-originals', {create: true});
+      const handle = await files.getFileHandle(name, {create: true});
+      const writer = await handle.createWritable();
+      await writer.write(window.sourceFiles.get(name));
+      await writer.close();
+      window.sourceFiles.set(name, handle);
+      return true;
+    }, args[0]);
+  }
   if (op === 'file_continue_source') {
     return actor.page.evaluate(([task, name]) => window.node.continue_file(task,
       name === undefined ? undefined : window.sourceFiles.get(name)), args);
@@ -300,17 +388,17 @@ async function dispatch(command) {
   if (op === 'file_hold_resume') {
     return actor.page.evaluate(() => {
       const proto = FileSystemFileHandle.prototype;
-      const create = proto.createWritable;
+      const original = proto.getFile;
       let release;
       window.resumeOpening = {pending: false, release: () => release()};
       const held = new Promise(onRelease => { release = onRelease; });
-      proto.createWritable = async function(options) {
-        if (options?.keepExistingData) {
+      proto.getFile = async function() {
+        if (this.name.startsWith('.partial-')) {
           window.resumeOpening.pending = true;
-          proto.createWritable = create;
+          proto.getFile = original;
           await held;
         }
-        return create.call(this, options);
+        return original.call(this);
       };
     });
   }
@@ -324,11 +412,19 @@ async function dispatch(command) {
       return (await entry.getFile()).size;
     }, args[0]);
   }
-  if (op === 'file_hash') {
-    const size = await actor.page.evaluate(async ([name, source]) => {
-      window.checksumFile = source ? window.sourceFiles.get(name) : await window.node.received_file(name);
+  if (op === 'file_hash' || op === 'file_partial_hash') {
+    const size = await actor.page.evaluate(async ([operation, name, source]) => {
+      if (operation === 'file_partial_hash') {
+        const root = await navigator.storage.getDirectory();
+        const partials = await root.getDirectoryHandle('miopunch-file-partials-' + window.node.id());
+        const file = await (await partials.getFileHandle('.partial-' + name)).getFile();
+        if (file.size < source) throw new Error('OPFS file is shorter than its checkpoint');
+        window.checksumFile = file.slice(0, source);
+      } else {
+        window.checksumFile = source ? window.sourceFiles.get(name) : await window.node.received_file(name);
+      }
       return window.checksumFile.size;
-    }, args);
+    }, [op, ...args]);
     const hash = createHash('sha256');
     for (let offset = 0; offset < size; offset += 65536) {
       const encoded = await actor.page.evaluate(async offset => {
@@ -358,30 +454,33 @@ async function dispatch(command) {
   }
   if (op === 'file_hold_save' || op === 'file_abort_save') {
     return actor.page.evaluate(operation => {
-      const prototype = FileSystemWritableFileStream.prototype;
-      const original = prototype.close;
-      prototype.close = async function () {
-        prototype.close = original;
+      const prototype = FileSystemFileHandle.prototype;
+      const original = prototype.move;
+      if (typeof original !== 'function') throw new Error('actual OPFS move prerequisite unavailable');
+      prototype.move = async function (...values) {
+        prototype.move = original;
         if (operation === 'file_abort_save') {
-          await this.abort();
           throw new DOMException('owned OPFS write aborted before commit', 'AbortError');
         }
         await new Promise(resolve => { window.releaseFileSave = resolve; });
-        return original.call(this);
+        return original.apply(this, values);
       };
       return true;
     }, op);
   }
   if (op === 'file_release_save') {
+    await actor.page.waitForFunction(() => typeof window.releaseFileSave === 'function');
     return actor.page.evaluate(() => { window.releaseFileSave(); delete window.releaseFileSave; return true; });
   }
   if (op === 'file_hold_abort') {
     return actor.page.evaluate(() => {
-      const prototype = FileSystemWritableFileStream.prototype;
-      const original = prototype.abort;
-      prototype.abort = async function (...values) {
-        prototype.abort = original;
-        await new Promise(resolve => { window.releaseFileAbort = resolve; });
+      const prototype = FileSystemDirectoryHandle.prototype;
+      const original = prototype.removeEntry;
+      prototype.removeEntry = async function (...values) {
+        if (values[0].startsWith('.partial-')) {
+          prototype.removeEntry = original;
+          await new Promise(resolve => { window.releaseFileAbort = resolve; });
+        }
         return original.apply(this, values);
       };
       return true;

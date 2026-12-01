@@ -370,10 +370,11 @@ impl NativeClientRuntime {
         resources_config.validate_contact_facilities()?;
         ResourceEndpoint::validate_contact_timeout(Duration::from_millis(resources_config.maintenance.contact_timeout_ms))?;
         let forwarding = crate::native_forwarding::NativeForwarding::new(node.admission_gate().clone(), resources_config.business_channel, service_handles.clone())?;
-        let files = Arc::new(crate::native_file_transfer::NativeFiles::new(
+        let files = Arc::new(crate::native_file_transfer::NativeFiles::open(
             node.admission_gate().clone(),
             forwarding.channel_budget.clone(),
-        ));
+            &node.directory,
+        )?);
         crate::native_custody::validate(&node)?;
         let mut services = crate::native_services::NativeServices::load(&node).await?;
         let desktop_input = crate::native_desktop_input::NativeDesktopInput::open(node.directory.join("desktop-input.json"))?;
@@ -1072,7 +1073,7 @@ impl NativeClient {
         path: impl AsRef<Path>,
     ) -> Result<String, ClientError> {
         let selection = FileSelection::open(path).await?;
-        self.send_file_source(address, selection.name, selection.size, selection.source)
+        self.send_file_source(address, selection.name, selection.size, selection.source, Some(selection.path))
             .await
     }
 
@@ -1081,7 +1082,7 @@ impl NativeClient {
         peer: iroh::EndpointId,
         selection: FileSelection,
     ) -> Result<String, ClientError> {
-        self.start_file(peer, selection.name, selection.size, selection.source)
+        self.send_file_source(EndpointAddr::new(peer), selection.name, selection.size, selection.source, Some(selection.path))
             .await
     }
 
@@ -1093,7 +1094,7 @@ impl NativeClient {
         size: u64,
         source: impl FileSource + Send + 'static,
     ) -> Result<String, ClientError> {
-        self.send_file_source(EndpointAddr::new(peer), name, size, source)
+        self.send_file_source(EndpointAddr::new(peer), name, size, source, None)
             .await
     }
 
@@ -1103,11 +1104,12 @@ impl NativeClient {
         name: String,
         size: u64,
         source: impl FileSource + Send + 'static,
+        path: Option<PathBuf>,
     ) -> Result<String, ClientError> {
         let runtime = self.ready_file_sender().await?;
         Ok(runtime
             .files
-            .start_file(runtime.resources.clone(), address, name, size, source)?)
+            .start_file(runtime.resources.clone(), address, name, size, source, path)?)
     }
 
     /// Give one immutable device target to all the files in this selection.
@@ -1630,14 +1632,17 @@ impl NativeClientRuntime {
         let forwarding_stop = self.forwarding.close().await;
         let clipboard_stop = self.disable_clipboard().await;
         self.clipboard.close().await;
-        let service_stop = self.disable_files().await;
+        self.files.close().await;
+        let service_stop = {
+            let node = self.node.lock().await;
+            self.services.lock().await.declare_files(&node, &self.files, false).await
+        };
         let contacts_stop = if let Some(contacts) = &self.resources.member_contacts {
             contacts.refresh_async().await
         } else {
             Ok(())
         };
         self.stop_transport().await?;
-        self.files.close().await;
         Arc::try_unwrap(self.resources)
             .map_err(|_| "client resources still owned")?
             .close()
