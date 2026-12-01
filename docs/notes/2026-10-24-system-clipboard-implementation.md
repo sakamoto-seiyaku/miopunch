@@ -1,6 +1,6 @@
 # System clipboard implementation
 
-MIOPUNCH-117 implements the non-UI clipboard path of the current client PRD.
+MIOPUNCH-117 verified the October two-device clipboard path. The current [clipboard service](../specs/services/clipboard.md) notifies all authorized participants; the single selected pair below describes that earlier implementation.
 The public operations are `enable_clipboard`, `start_clipboard`,
 `stop_clipboard`, `disable_clipboard` and `clipboard_status` on NativeClient
 and BrowserNetwork, with equivalent JSON commands on `miopunch-client`.

@@ -1,7 +1,7 @@
 # Linux headless host
 
 `miopunch-client serve DATA_DIR CONTROL_SOCKET` opens an existing native node
-without a window or stdin dependency. It uses the same `ClientHost` and public
+without a window or stdin dependency. See the [product host lifecycle](../../docs/specs/client/hosts.md). It uses the same `ClientHost` and public
 commands as the installed hosts. A closed control connection leaves the node
 running. `stop`, node replacement, SIGTERM and SIGINT close the SDK before the
 service exits.

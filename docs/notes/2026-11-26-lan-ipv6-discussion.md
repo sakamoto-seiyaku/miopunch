@@ -11,11 +11,11 @@
 
 ## 断公网后的局域网互连
 
-原生端已有 mDNS，默认关闭。`Active` 发布节点身份和地址，也能发现对端。`Passive` 只发现。两端都设为 `Active` 时，成员拨号可以按已知节点身份查找并尝试发现的 IP，随后沿用现有身份验证和业务连接。mDNS 的作用范围是同一条可收发组播的本地链路，通常对应同一 VLAN。同一台路由器桥接的网线和 Wi‑Fi 可以互相发现，仍需允许客户端之间的单播才能直连。 [原生 mDNS 接线](../../src/native_network.rs#L835) · [成员拨号](../../vendor/iroh/src/endpoint/member_fusion/dial.rs#L418) · [RFC 6762](https://www.rfc-editor.org/rfc/rfc6762.html#section-3)
+11 月 26 日验证时 mDNS 默认关闭；现行默认见[资源许可与首拨](../specs/network/dial.md)。`Active` 发布节点身份和地址，也能发现对端。`Passive` 只发现。两端都设为 `Active` 时，成员拨号可以按已知节点身份查找并尝试发现的 IP，随后沿用现有身份验证和业务连接。mDNS 的作用范围是同一条可收发组播的本地链路，通常对应同一 VLAN。同一台路由器桥接的网线和 Wi‑Fi 可以互相发现，仍需允许客户端之间的单播才能直连。 [原生 mDNS 接线](../../src/native_network.rs#L835) · [成员拨号](../../vendor/iroh/src/endpoint/member_fusion/dial.rs#L418) · [RFC 6762](https://www.rfc-editor.org/rfc/rfc6762.html#section-3)
 
 普通 LAN 先验证现有能力。两台已准入设备开启 `Active`，接到同一台路由器，断开 WAN，并在缺少有效地址缓存的情况下冷启动。确认两端自动发现彼此，且实际完成一次文件或终端业务。现有验证记录覆盖了发现后发起准入请求。只有 `fe80::` 地址的 LAN 有单独的接口范围问题，当前接收端由 IP 和端口重建地址时未带接收接口。 [现有验证](2026-10-01-resource-policy-validation.md#explicit-lan-disclosure-and-upstream-branch-differences) · [mDNS 依赖源码](https://docs.rs/iroh-mdns-address-lookup/0.5.0/src/iroh_mdns_address_lookup/lib.rs.html#525) · [RFC 4007](https://www.rfc-editor.org/rfc/rfc4007.html#section-6)
 
-显式指定对端 IP 和端口适合组播受限但单播可达的网络。无法直连、双方可达同一内网服务器时，可以配置获准的自建 relay。路由器端口映射默认关闭，用途是允许路由器外部拨入。 [iroh 地址配置](../../vendor/iroh/src/endpoint.rs#L801) · [中继配置](../../src/resources.rs#L333) · [端口映射](2026-10-01-udp-portmap-validation.md#configuration-and-recorded-implementation-choices)
+显式指定对端 IP 和端口适合组播受限但单播可达的网络。无法直连、双方可达同一内网服务器时，可以配置获准的自建 relay。当时关闭的路由器端口映射用于允许路由器外部拨入；不能据此推断现行 NAT-PMP 默认值。 [iroh 地址配置](../../vendor/iroh/src/endpoint.rs#L801) · [中继配置](../../src/resources.rs#L333) · [端口映射](2026-10-01-udp-portmap-validation.md#configuration-and-recorded-implementation-choices)
 
 ## IPv6 公网直连与穿透
 
@@ -54,7 +54,7 @@ IPv6 TCP 直连的价值是提供一条可用性和性能不同的路径。持�
 
 普通 QAD 已能观测 IPv6 UDP 地址和端口。目前增强轮的混合 QAD／STUN 采样和证据编码仍按 IPv4 工作。双栈改造时，观测关联到实际使用的地址族、TCP 或 UDP，以及对应的本地绑定。增强策略根据有状态过滤、前缀改写或端口改写的实际证据选择。 [IPv6 QAD](../../vendor/iroh/src/net_report/report.rs#L103) · [当前增强取样](../../vendor/iroh/src/socket/stun.rs#L183) · [NPTv6](https://www.rfc-editor.org/rfc/rfc6296.html#section-1.2)
 
-地址观测配置的后续设计可以允许 STUN 和 QAD 分别填写可选拨号 IP。填了就拨指定 IP，留空就使用系统 DNS。对 QAD，原观察站域名继续用于 SNI 和证书验证。大陆家宽测试中，同一 UDP socket 分别向 Cloudflare `[2606:4700:49::]:3478` 和 Mullvad `[2a03:1b20:bef1::1]:3478` 完成三轮 Binding，两站每轮回显同一个外部地址和端口。该线路的系统 DNS 把 Mullvad 解析成 `2001::1`，向这个地址发请求未收到回包。Mullvad 作为第二个测试观察点。 [现行 QAD 证书校验](../adr/0019-miopunch-application-on-p2panda-and-iroh.md#L56)
+地址观测配置的后续设计可以允许 STUN 和 QAD 分别填写可选拨号 IP。填了就拨指定 IP，留空就使用系统 DNS。对 QAD，原观察站域名继续用于 SNI 和证书验证。大陆家宽测试中，同一 UDP socket 分别向 Cloudflare `[2606:4700:49::]:3478` 和 Mullvad `[2a03:1b20:bef1::1]:3478` 完成三轮 Binding，两站每轮回显同一个外部地址和端口。该线路的系统 DNS 把 Mullvad 解析成 `2001::1`，向这个地址发请求未收到回包。Mullvad 作为第二个测试观察点。 [地址取样与验证](../specs/network/paths.md#原生探测与接口变化)
 
 ## 后续验证场景
 

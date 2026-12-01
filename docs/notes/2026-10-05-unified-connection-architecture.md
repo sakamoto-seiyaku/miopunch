@@ -1,5 +1,7 @@
 # 统一连接：共同协调与载体适配的实施设计
 
+本篇保留 10 月设计及其验证输入。现行[应用与依赖分工](../specs/architecture/dependencies.md)由融合端点独占原生建路；浏览器与原生的共同接线见[共享成员会话](../specs/network/session.md)。
+
 2026-10-05。依据 [ADR 0009](../adr/0009-unified-session-and-capability-based-paths.md)。本文交付具体实施设计，不记录任务进度；工作状态和依赖以 Plane 为准。ADR 的行为约束已接受；以下内部类型名、模块接缝及 wire 编码是拟议实施方案，可在首个运行切片中调整并记录，毋须重新审批已确认的方向。
 
 实施入口：[MIOPUNCH-69：统一连接流程、能力驱动建路与真实公网资格](http://192.168.4.22:2080/work/projects/aa58cd82-2afc-404b-a097-58ef553c7ca4/issues/96cc41d4-9049-4722-b728-656ae014d6c1)。具体切片及原生阻塞关系见该总票的子票。

@@ -6,7 +6,7 @@ terminal interface or additional permission model is introduced.
 
 The dedicated connection per attachment below describes the October implementation.
 In the target architecture a member terminal attachment uses its own stream on the
-[shared member business connection](../adr/0020-shared-member-business-connection.md).
+[shared member business connection](../specs/network/session.md).
 
 The provider uses tmux's real pane PTY and control-mode attachment. A retained
 workspace is a named tmux session. An attachment is a separate control-mode

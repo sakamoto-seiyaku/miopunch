@@ -4,9 +4,9 @@
 The [qualification report](../evidence/file-transfer-2026-10-23/README.md)
 identifies the actual platforms, source graphs, immutable artifacts and limits.
 
-The dedicated file connection below describes the October implementation.
+The connection, retry window and runtime-only task state below describe the October implementation. For current pause, restart and save semantics see [file tasks](../specs/services/files.md).
 The target for member file transfers is a stream on the
-[shared member business connection](../adr/0020-shared-member-business-connection.md).
+[shared member business connection](../specs/network/session.md).
 
 The file module uses the existing durable node identity, member admission gate
 and configured connection coordinator. Its `miopunch/file/1` application

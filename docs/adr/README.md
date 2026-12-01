@@ -1,26 +1,38 @@
-# Architecture Decision Records
+# 架构决策记录
 
-This directory is for accepted decisions in the new miopunch design.
-See [network identity and genesis credentials](0001-network-identity-genesis-credential.md).
-See also [the single redemption node for every precode](0002-precode-single-redemption-node.md).
-See also [authorization-state correction after synchronization](0003-authorization-state-correction.md).
-See also [network admission using a shared secret](0004-network-admission-secret.md).
-See also [secure control bootstrap over interchangeable side channels](0005-side-channel-control-bootstrap.md).
-See also [preparing a destination network before switching](0006-prepare-network-migration-before-switch.md).
-See also [signed management authority mapping](0007-signed-management-authority-mapping.md).
-See also [unified sessions and capability-based data paths](0009-unified-session-and-capability-based-paths.md).
-See also [preserving upstream early-data interfaces with a separate restricted mode](0010-preserve-upstream-early-data-interface.md).
-See also [preserving library contracts and defaults with explicit new policies](0012-preserve-library-contracts-and-defaults.md).
-See also [genesis recovery cards without a mandatory extra password](0013-genesis-recovery-card-without-mandatory-password.md).
-See also [browser and PWA role parity with contextual reminders](0014-browser-role-parity-with-contextual-reminders.md).
-See also [confirming each genesis operation](0015-confirm-each-genesis-operation.md).
-See also [preserving node identity when replacing a device](0016-preserve-node-identity-on-device-replacement.md).
-See also [three node roles and scoped guest invitations](0017-guest-access-with-scoped-invitations.md).
-See also [the original Vue/Tauri UI decision, superseded for the UI stack](0018-shared-vue-ui-with-tauri-shells.md).
-See also [miopunch as an application on modified p2panda and iroh](0019-miopunch-application-on-p2panda-and-iroh.md).
-See also [shared QUIC connection for member business streams](0020-shared-member-business-connection.md).
-See also [continuity of established business channels](0021-business-channel-continuity.md).
-See also [NSH as the product UI framework](0022-native-shell-ux.md).
-See also [member data relay by default](0023-default-member-data-relay.md).
-Working hypotheses and research remain in
-`docs/notes/`; unresolved decisions belong in Plane.
+查当前规则请从[模块规范](../specs/README.md)进入。下列记录解释为何做出取舍，编号和历史引用保持稳定。
+
+## 身份、成员与权限
+
+- [0001 · 网络身份绑定创世凭证](0001-network-identity-genesis-credential.md)
+- [0008 · 创世恢复凭证同时固定根私钥与 canonical Create](0008-genesis-recovery-credential-pins-create.md)
+- [0013 · 创世恢复卡不强制额外密码，加密文件作为可选导出](0013-genesis-recovery-card-without-mandatory-password.md)
+- [0015 · 创世高权限操作逐项确认](0015-confirm-each-genesis-operation.md)
+- [0002 · 所有 precode 绑定唯一核销节点](0002-precode-single-redemption-node.md)
+- [0004 · 用共同准入秘密限制恢复引导](0004-network-admission-secret.md)
+- [0003 · 接受授权状态补齐后的修正](0003-authorization-state-correction.md)
+- [0007 · 将创世权限映射为独立签名作者，并在因果前态校验管理动作](0007-signed-management-authority-mapping.md)
+- [0017 · 三种节点身份与专用来宾邀请](0017-guest-access-with-scoped-invitations.md)
+- [0006 · 先验证新网，再切换并退出旧网](0006-prepare-network-migration-before-switch.md)
+- [0016 · 换机迁移同一节点身份](0016-preserve-node-identity-on-device-replacement.md)
+
+## 网络与依赖
+
+- [0005 · 经可替换旁信道复用端点安全握手](0005-side-channel-control-bootstrap.md)
+- [0009 · 统一会话与能力驱动的数据建路](0009-unified-session-and-capability-based-paths.md)
+- [0010 · 受限端点在准入前不得交付 early-data 业务句柄](0010-preserve-upstream-early-data-interface.md)
+- [0011 · 原生本地 socket 身份与真实地址分离](0011-native-local-socket-identity.md)
+- [0012 · 原库契约与 MioCube 成员联网的兼容范围](0012-preserve-library-contracts-and-defaults.md)
+- [0019 · MioCube 直接使用 p2panda 和 iroh 修改版](0019-miopunch-application-on-p2panda-and-iroh.md)
+- [0020 · 同一对成员设备的业务共用 QUIC 连接](0020-shared-member-business-connection.md)
+- [0021 · 已建立的业务通道可以跨底层连接继续收发](0021-business-channel-continuity.md)
+- [0023 · 成员数据中继默认开启](0023-default-member-data-relay.md)
+
+## 客户端与宿主
+
+- [0014 · 浏览器与 PWA 的管理权限平等，平台差异通过提醒表达](0014-browser-role-parity-with-contextual-reminders.md)
+- [0022 · 采用 NSH 作为产品界面框架](0022-native-shell-ux.md)
+
+## 已取代的选型
+
+- [0018 · 共享 Vue 界面，Tauri 安装版外壳与 Rust 节点](0018-shared-vue-ui-with-tauri-shells.md)

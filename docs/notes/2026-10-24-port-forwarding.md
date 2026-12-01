@@ -4,6 +4,8 @@ MIOPUNCH-118 implements the non-UI port-forwarding operations of MIOPUNCH-107.
 These are engineering choices within its existing node → service authorization
 model. Platform qualification remains separate from source delivery.
 
+For current member forwarding, see [port forwarding](../specs/services/forwarding.md) and [shared member sessions](../specs/network/session.md).
+
 The non-UI Windows/Linux and browser acceptance completed on 2026-10-29.
 The [current qualification](../evidence/port-forwarding-2026-10-29/current-platform-qualification.json)
 maps all ticket criteria to preserved runtime evidence. It includes both native
@@ -34,7 +36,7 @@ transport observations and bounded failure counters. The JSON-lines host offers
 `forward_enable`, `forward_disable`, `forward_start`, `forward_stop`,
 `forward_cancel` and `forward_status` for the same module.
 
-Each TCP application connection gets its own admitted SDK connection and framed
+In this October implementation, each TCP application connection used its own admitted SDK connection and framed
 duplex byte stream. Clean FIN propagates a half-close; a truncated record or
 reset is still an error. A provider that has finished both TCP directions keeps
 its transport owner until the consumer has read the final response/FIN and

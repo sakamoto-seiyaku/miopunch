@@ -34,7 +34,7 @@ TCP 用 curl 强制 HTTP/1.1。UDP 用临时 Chromium 配置发起请求，从�
 
 ## 在原生取样和浏览器 ICE 中的用途
 
-- **原生 iroh** 控制实际打洞的 UDP socket。同一 socket 发出 HTTP/3 请求后，回显可以作为这个 socket 发往该观察点的一笔公网地址样本。现有增强 IPv4 打洞按实际目的 `IP:端口` 去重，收齐两个独立样本才推进。两个域名如果最终拨到同一目的 `IP:端口`，只算一笔。现有 HTTPS 观察地址会交给 QAD 客户端，接入 HTTP/3 探测需要独立入口。 [取样规则](../adr/0019-miopunch-application-on-p2panda-and-iroh.md#L28) · [观察资源配置](../../src/native_network.rs#L1046)
+- **原生 iroh** 控制实际打洞的 UDP socket。同一 socket 发出 HTTP/3 请求后，回显可以作为这个 socket 发往该观察点的一笔公网地址样本。现有增强 IPv4 打洞按实际目的 `IP:端口` 去重，收齐两个独立样本才推进。两个域名如果最终拨到同一目的 `IP:端口`，只算一笔。现有 HTTPS 观察地址会交给 QAD 客户端，接入 HTTP/3 探测需要独立入口。 [地址取样与验证](../specs/network/paths.md#原生探测与接口变化) · [观察资源配置](../../src/native_network.rs#L1046)
 - **浏览器 WebRTC** 自己管理 ICE socket。网页访问多个 HTTP/3 回显站，测到的是 HTTP 连接的映射，无法提供 ICE socket 的映射。给 `iceServers` 配置自建 `stun:` 服务时，ICE 会从自己的 socket 发起查询，也可以配置多个。MioCube 当前的显式 ICE 配置最多接受两个数字 IPv4 的 STUN 地址，也允许留空。已有可互通的本地候选时可以省掉外部观察服务器，ICE 的对端连通性检查仍使用 STUN 报文。 [MioCube ICE 配置](../../src/rtc_ice_profile.rs#L51) · [浏览器 ICE 入口](../../browser-probe/src/rtc.rs#L71) · [WebRTC ICE URL](https://www.w3.org/TR/webrtc/#rtciceserver-dictionary) · [ICE 连通性检查](https://www.rfc-editor.org/rfc/rfc8445.html#section-2.2)
 
 原生接替现有观察服务的验收需要从实际打洞的 socket 取样，让异网成员使用候选完成经验证的直连和真实业务往返。完全接替 QAD 时，还需要覆盖换网后刷新地址的流程。 [QAD 地址更新机制](https://www.iroh.computer/blog/qad)

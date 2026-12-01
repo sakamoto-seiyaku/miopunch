@@ -2,7 +2,7 @@
 
 This Tauri host exercises the installed desktop lifecycle for the existing Rust
 node. Its bundled page is a technical verification surface. The product UI
-follows [ADR 0022](../../docs/adr/0022-native-shell-ux.md).
+follows the [client and host specification](../../docs/specs/client/hosts.md).
 
 The process owns `ClientHost`, independently of its WebView. Closing the last
 window keeps the node running. Launching the application again asks the existing

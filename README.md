@@ -3,41 +3,21 @@
 MioCube is an experimental identity-based private network for personal and
 small-group use. The `miopunch` repository contains Rust native and browser/WASM
 node implementations, dependency forks, runnable probes and validation evidence.
-The [initial application scope](docs/notes/2026-10-03-shared-web-client-ui-direction.md#首版功能范围五个独立业务模块)
-now comprises Windows text clipboard relay, file transfer, TCP/UDP port
-forwarding, browser access to internal web services, and remote shell with
-concurrent sessions retained through tmux.
-Planned first-release platforms are Windows, Linux (including headless nodes),
-Android, and browser/PWA clients, with services matched to platform capabilities.
-These application modules now have a scoped [Linux/browser demo](demo/README.md);
-product-wide platform, lifecycle and integration acceptance remain incomplete.
+The client covers file transfer, clipboard relay, port forwarding, internal web
+access and remote terminals. Desktop input sharing connects clipboard and file
+operations across devices: authorized participants fetch the current clipboard
+entry on demand, while a directed file share goes only to the selected device.
 
-The [product UI decision](docs/adr/0022-native-shell-ux.md) adopts Longbridge
-Native Shell (NSH). Windows, Linux desktop, and Android use NSH's Rust entry
-point and native backends. The browser/PWA uses the NSH Web backend with its own
-Rust/WASM node. Rust application code owns node and business logic, with
-platform adapters for system integration.
+Start with the [MioCube module specifications](docs/specs/README.md) for current behavior,
+the [glossary](CONTEXT.md) for terms and the [ADR index](docs/adr/README.md) for the decisions behind them.
+The [tracker guide](docs/agents/issue-tracker.md) links the end-to-end user stories and acceptance work.
 
-The existing demo exercises client operations. Minimal
-[Tauri desktop hosts](platform/desktop/README.md), a
-[Linux headless host](platform/linux/README.md), and a
-[self-hosted browser entry](platform/browser/README.md) now have bounded
-[platform qualification and fixed-artifact records](docs/evidence/platform-host-2026-10-29/linux-login-qualification.json).
-Linux login autostart is qualified in an isolated LightDM/PAM/LXSession session.
-Windows login autostart, Android foreground/reboot, clipboard and WSL acceptance
-remain incomplete. Product integration with NSH remains pending.
-The browser client will have a default access URL and support self-hosting.
-
-The accepted client behavior, platform requirements and validation scope are
-consolidated in [MIOPUNCH-107: first-release client PRD](http://192.168.4.22:2080/work/projects/aa58cd82-2afc-404b-a097-58ef553c7ca4/issues/6159ec62-a03e-4eb7-9b95-4ddc19ce7a02).
-
-Start with [CONTEXT.md](CONTEXT.md), the [product direction draft](docs/notes/2026-09-27-product-mainline-draft.md), and the [scenario walkthrough](docs/notes/2026-09-28-network-scenario-walkthrough.md). These documents distinguish confirmed behavior from open design questions. Research reports in `docs/notes/` are evidence, not approved implementation plans.
-
-The [network foundation specification](http://192.168.4.22:2080/work/projects/aa58cd82-2afc-404b-a097-58ef553c7ca4/issues/4700bf29-2a4e-40bc-93fe-7f5148207189)
-collects the accepted decisions, module responsibilities, behavioral acceptance
-criteria, and technical prerequisites still requiring validation. Use it with
-the current source and scoped evidence; the September design documents retain
-some historical implementation-stage descriptions.
+The [Linux/browser demo](demo/README.md) and earlier [desktop](platform/desktop/README.md),
+[headless](platform/linux/README.md) and [browser](platform/browser/README.md) hosts
+provide scoped validation. See the [NSH onboarding entry](platform/nsh-onboarding/README.md)
+and [Windows two-device evidence](docs/evidence/mio207-windows-status-2026-11-30.md)
+for later native-client work. Use the actual platform and operation recorded
+in each result; a prototype is not a release qualification.
 
 ## Current engineering map
 

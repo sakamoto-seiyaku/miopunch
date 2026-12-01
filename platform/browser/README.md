@@ -1,7 +1,7 @@
 # Self-hosted browser entry
 
 This static delivery loads the project's real Rust/WASM node in the browser.
-The small page is a technical host, not the deferred product UI. It needs no
+The small page is a technical host, not the [NSH Web product interface](../../docs/specs/client/hosts.md). It needs no
 native node, server-side identity, API backend or JavaScript dependency install.
 
 Extract the generated archive into a dedicated HTTPS origin. Serve `.wasm` as

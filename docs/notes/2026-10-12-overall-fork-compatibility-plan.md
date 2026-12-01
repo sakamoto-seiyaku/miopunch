@@ -1,5 +1,7 @@
 # iroh／Noq 与 p2panda：整体兼容性整理候选
 
+10 月兼容方案是历史资料。现在改 iroh／Noq 或 p2panda，请分别按[依赖契约](../specs/architecture/dependencies.md#兼容面)判断验收对象。
+
 2026-10-12，当前源码 HEAD `c08e9b4b32350f0588b533d6617b31fe9c724b62`。用户要求先全盘讨论，再逐项实施；socket 切片已经完成。本轮使用 research 与 codebase-design 技能静态复核，未修改运行代码、默认配置或依赖，未编译、运行网络测试、创建任务或提交。本文提出剩余工作的分组，**不是新的架构决定或兼容认证**。
 
 原始来源与固定版本见[上游差异清单](../evidence/fork-change-audit-2026-10-12/README.md)。该清单和先前两份[iroh 评估](2026-10-12-iroh-upstream-interface-compatibility-feasibility.md)、[p2panda 评估](2026-10-12-p2panda-and-demo-compatibility-feasibility.md)是 socket 实施前的快照，旧 token 问题已经由 [ADR 0011](../adr/0011-native-local-socket-identity.md)及[实施与 demo 回执](2026-10-12-native-socket-api-and-demo.md)取代；不把它重新列为待实施。
