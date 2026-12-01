@@ -16,11 +16,14 @@ const require = createRequire(workspace + '/browser-probe/harness/package.json')
 const {chromium} = require('playwright-core');
 const [clientBinary, relayBinary, browserPkg, output] = process.argv.slice(2);
 assert(clientBinary && relayBinary && browserPkg && output, 'usage: node scripts/check_member_relay_performance.mjs CLIENT_PIN RELAY_PIN BROWSER_PKG OUTPUT');
-for(const name of ['miopunch_browser_probe.js','miopunch_browser_probe_bg.wasm'])assert(existsSync(join(browserPkg,name)),'browser package is missing '+name);
 mkdirSync(output, {recursive:true});
 const delayMs = Number(process.env.MIO_PERF_DELAY_MS ?? 0);
 const fileBytes = Number(process.env.MIO_PERF_FILE_BYTES ?? 16777216);
 const cases = process.env.MIO_PERF_CASES?.split(',');
+const nativeOnly = cases?.every(label=>['outer-d-c','outer-e-c','outer-c-d','outer-c-e','mid1-native-native','iroh-native-native'].includes(label));
+if(!nativeOnly)for(const name of ['miopunch_browser_probe.js','miopunch_browser_probe_bg.wasm'])
+  assert(existsSync(join(browserPkg,name)),'browser package is missing '+name);
+const fileChannelEvidence=process.env.MIO_PERF_FILE_CHANNEL_EVIDENCE==='1';
 const reference = process.env.MIO_PERF_ROUTE === 'iroh';
 const diagnosticMode=process.env.MIO_PERF_DIAGNOSTIC??null;
 const caseWatchdogs=JSON.parse(process.env.MIO_PERF_CASE_WATCHDOGS??'{}');
@@ -277,7 +280,7 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
   const started=performance.now();
   const watchdog=Number(caseWatchdogs[label]??process.env.MIO_PERF_FILE_TIMEOUT_MS??300000);
   const cdpBudget=()=>Math.min(25000,Math.max(0,started+watchdog-performance.now()));
-  let id,previous=-1,lastProgress=started,final,fileCompletedMs=null,fileVerified=false,diagnosticStart=null,diagnosticBytes=0;
+  let id,previous=-1,lastProgress=started,final,fileCompletedMs=null,matchedReceiptMs=null,fileVerified=false,diagnosticStart=null,diagnosticBytes=0;
   let paused=false,slowOccurred=false,pauseOccurred=false,resumeOccurred=false,debuggerActive=false,resumeAt=0,cdp,running=true;
   let after,receivedAfter,outerAfter;
   let healthyTransfer,healthyProgress=false,pausedAt,resumedAt,healthyResult;
@@ -343,7 +346,13 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
       if(healthyBulk&&!healthyTransfer&&task?.bytes>0) {
         healthyTransfer=transfer('mid1-same-source-healthy',sender,healthyBulk.receiver,healthyBulk.file,nodes,{onFirstProgress:()=>{healthyProgress=true;}});
       }
-      const sample={elapsed_ms:performance.now()-started,bytes:previous,quiet_ms:performance.now()-lastProgress,
+      const channelSample=fileChannelEvidence && samples.length%4===0
+        ? (await sender.status()).tasks.find(task=>task.id===id)?.transport : undefined;
+      const sample={file_channel:channelSample&&{
+        stream:channelSample.stream,control_stream:channelSample.control_stream,
+        unconfirmed_bytes:channelSample.channel_unconfirmed_bytes,
+        selected_quic_in_flight_bytes:channelSample.paths?.find(path=>path.selected)?.in_flight_bytes,
+      },elapsed_ms:performance.now()-started,bytes:previous,quiet_ms:performance.now()-lastProgress,
         state:task?.state,resources:samples.length%10===0?resources(nodes):undefined,reader_paused:paused};
       samples.push(sample);
       if(diagnosticMode&&task?.bytes>0) {
@@ -396,6 +405,22 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
     }
     if(!final)throw Error('file completion watchdog expired');
     await receiver.verify(final,file);fileVerified=true;
+    if(fileChannelEvidence) {
+      while(performance.now()-started<watchdog) {
+        const send=(await sender.status()).tasks.find(task=>task.id===id);
+        if(send?.state==='complete') {
+          assert.deepEqual(send.receipt,final.receipt,'sender must receive the saved receipt for the original task');
+          matchedReceiptMs=performance.now()-started;
+          break;
+        }
+        assert(!['not_sent','result_unconfirmed','paused','failed','cancelled'].includes(send?.state),JSON.stringify(send));
+        await sleep(50);
+      }
+      assert(matchedReceiptMs!==null,'sender did not receive the matching saved receipt');
+      assert(final.transport?.control_stream!==undefined,'receiver must be using the paired file channel');
+      assert(samples.some(s=>s.file_channel?.unconfirmed_bytes>0),'sample actual file channel tail');
+      assert(samples.some(s=>s.file_channel?.selected_quic_in_flight_bytes>0),'sample actual selected QUIC path in-flight bytes');
+    }
     if(pause&&(!pauseOccurred||!resumeOccurred))collectionErrors.push('slow reader pause/resume was not exercised');
     if(healthyBulk) {
       assert(healthyTransfer&&healthyProgress,'healthy bulk must receive valid bytes before the other receiver is paused');
@@ -443,7 +468,7 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
     terminal_echoes:terminals.filter(t=>t.echo).length,terminal_errors:terminals.filter(t=>!t.echo).length};
   const interactionFailures=interactionSummary.ping_errors+interactionSummary.terminal_errors+(terminal.setup_error?1:0);
   const complete=fileVerified&&collectionErrors.length===0;
-  emit({event:'transfer',label,delay_ms_per_tcp_leg:delayMs,observation_watchdog_ms:watchdog,bytes:final?.bytes??previous,file_completed_ms:fileCompletedMs,
+  emit({event:'transfer',label,delay_ms_per_tcp_leg:delayMs,observation_watchdog_ms:watchdog,bytes:final?.bytes??previous,file_completed_ms:fileCompletedMs,matched_sender_receipt_ms:matchedReceiptMs,
     mib_per_second:fileCompletedMs===null?null:(final.bytes/1048576/(fileCompletedMs/1000)),file_verified:fileVerified,
     collection_complete:complete,collection_errors:collectionErrors,cleanup_errors:cleanupErrors,thresholds_evaluated:false,
     interaction_summary:interactionSummary,slow_reader:pause?{slow_occurred:slowOccurred,pause_occurred:pauseOccurred,resume_occurred:resumeOccurred}:undefined,
@@ -484,13 +509,17 @@ try {
   const primary=contact.addrs.find(containsRelay)?.Relay;
   assert(primary && urls.includes(primary),JSON.stringify(contact));
   const routes=Object.fromEntries(['A','B','D','E'].map((name,i)=>[name,reference?primary:urls[i]]));
-  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  browser=await chromium.launch({executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE??chromium.executablePath(),headless:true,args:['--no-sandbox']});
-  emit({event:'browser_version',version:browser.version()});
   async function invite(name) {
     const path=join(temp,name+'.inv');await cCli.run('issue_precode',{path,seconds:600,max_uses:1});
     return {path,text:'miopunch://invite/'+readFileSync(path).toString('base64url')};
   }
+  let a,b;
+  const c=native('C',cCli,cr.address.id);
+  const nodes={C:c};
+  if(!nativeOnly) {
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  browser=await chromium.launch({executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE??chromium.executablePath(),headless:true,args:['--no-sandbox']});
+  emit({event:'browser_version',version:browser.version()});
   const users={};
   for(const name of ['A','B']) {
     const user=await sdk(browser);const invitation=await invite(name);
@@ -505,13 +534,14 @@ try {
     if(reference)await user.tab.evaluate(()=>window.network.set_member_data_relay_enabled(false));
     await user.tab.evaluate(async cfg=>{await window.network.close();window.network.free();window.network=await window.BrowserNetwork.start(cfg);},browserConfig(routes[name]));
   }
-  const c=native('C',cCli,cr.address.id), a=web('A',users.A),b=web('B',users.B);
-  const nodes={C:c,A:a,B:b};
+  [a,b]=[web('A',users.A),web('B',users.B)];
+  Object.assign(nodes,{A:a,B:b});
   const browserCdp=await browser.newBrowserCDPSession();
   for(const process of (await browserCdp.send('SystemInfo.getProcessInfo')).processInfo) {
     nodes['chromium-'+process.type+'-'+process.id]={proc:{pid:process.id}};
   }
   await browserCdp.detach();
+  }
   for(const [name,url] of [['D',routes.D],['E',routes.E]]) {
     const inv=await invite(name),path=join(temp,name),cfg=join(temp,name+'.json');
     writeFileSync(cfg,JSON.stringify(localConfig([primary])));
@@ -526,12 +556,12 @@ try {
     await node.enable(join(temp,node.name+'-inbox'));
     if(node.cli)await node.cli.run('terminal_enable',{directory:join(temp,node.name+'-terminal')});
   }
-  for(const node of [a,b,nodes.D,nodes.E]) {
+  for(const node of [a,b,nodes.D,nodes.E].filter(Boolean)) {
     const route=routes[node.name];
     const pong=await cCli.run('ping',{address:relayAddress(node.id,route)});
     assert.equal(pong.reply,'PONG');await cCli.run('service_sync',{address:relayAddress(node.id,route)});
   }
-  for(const node of [a,b,nodes.D,nodes.E])await node.sync(c);
+  for(const node of [a,b,nodes.D,nodes.E].filter(Boolean))await node.sync(c);
   emit({event:'ready',identities:Object.fromEntries(Object.entries(nodes).filter(([,node])=>node.id).map(([name,node])=>[name,node.id])),primary,routes,reference});
   const file=fileFixture(fileBytes,17);
   const matrix=[['outer-d-c',nodes.D,c],['outer-e-c',nodes.E,c],['outer-a-c',a,c],['outer-b-c',b,c],

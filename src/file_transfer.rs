@@ -18,6 +18,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::data_stream::{CHUNK_BYTES, DataStream};
 
+#[path = "file_transfer/channel.rs"]
+pub(crate) mod channel;
+
 pub const FILE_ALPN: &[u8] = b"miopunch/file/1";
 pub const ACTIVE_TASKS: usize = 4;
 pub const TASK_HISTORY: usize = 64;
@@ -87,6 +90,8 @@ pub enum FileError {
     IntegrityMismatch,
     #[error("interrupted")]
     Interrupted,
+    #[error("paused")]
+    Paused,
     #[error("not_sent")]
     NotSent,
     #[error("result_unconfirmed")]
@@ -115,10 +120,8 @@ impl FileOffer {
     pub fn validate(&self) -> Result<(), FileError> {
         if self.id.len() != 32
             || hex::decode(&self.id).is_err()
-            || !match self.tree_entries {
-                Some(_) => self.sha256.is_empty(),
-                None => self.sha256.len() == 64 && hex::decode(&self.sha256).is_ok(),
-            }
+            || !(self.tree_entries.is_some() && self.sha256.is_empty()
+                || self.sha256.len() == 64 && hex::decode(&self.sha256).is_ok())
             || !is_basename(&self.name)
             || self.name.encode_utf16().count() > MAX_BASENAME
         {
@@ -277,6 +280,8 @@ pub(crate) enum ReceiveResult {
 enum ReceiveMode {
     Offer,
     Retained,
+    /// Programmatic reservations retain the public SDK's idempotent semantics.
+    Direct,
 }
 
 pub(crate) struct ReceiveOffer {
@@ -330,6 +335,29 @@ pub trait FileSource {
     fn read_at(&mut self, offset: u64, length: usize) -> FileFuture<'_, Vec<u8>>;
 }
 
+impl<T: FileSource + ?Sized> FileSource for Box<T> {
+    fn read_at(&mut self, offset: u64, length: usize) -> FileFuture<'_, Vec<u8>> {
+        (**self).read_at(offset, length)
+    }
+}
+
+pub(crate) async fn source_digest(source: &mut impl FileSource, size: u64) -> Result<String, FileError> {
+    let mut hash = Sha256::new();
+    let mut offset = 0;
+    loop {
+        let length = (size - offset).min(CHUNK_BYTES as u64) as usize;
+        let bytes = source.read_at(offset, length).await?;
+        if bytes.len() != length {
+            return Err(FileError::SourceFailed);
+        }
+        hash.update(&bytes);
+        offset += length as u64;
+        if offset == size {
+            return Ok(hex::encode(hash.finalize()));
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeEntry {
     pub id: u64,
@@ -345,6 +373,12 @@ pub enum TreeKind {
     File { size: u64, sha256: String },
 }
 
+pub(crate) fn update_tree_digest(hash: &mut Sha256, entry: &TreeEntry) {
+    let record = serde_json::to_vec(entry).expect("serializable tree entry");
+    hash.update((record.len() as u32).to_be_bytes());
+    hash.update(record);
+}
+
 pub trait FileSink {
     fn begin_entry(&mut self, _entry: &TreeEntry) -> Result<(), FileError> {
         Err(FileError::UnsupportedDirectory)
@@ -353,6 +387,12 @@ pub trait FileSink {
         Box::pin(async { Err(FileError::UnsupportedDirectory) })
     }
     fn write(&mut self, offset: u64, bytes: Vec<u8>) -> FileFuture<'_, ()>;
+    fn checkpoint(&mut self, _offset: u64) -> FileFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn resume<'a>(&'a mut self, _offset: u64, _prefix: &'a str) -> FileFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
     fn save(&mut self) -> FileFuture<'_, String>;
     fn local_path(&self) -> Option<&Path> {
         None
@@ -366,6 +406,7 @@ pub struct PartialFile<S> {
     pub offset: u64,
     pub sink: S,
     pub hash: Sha256,
+    tree_digest: Sha256,
     next_entry: u64,
     current_entry: Option<(TreeEntry, u64)>,
     pub receipt: Option<FileReceipt>,
@@ -379,11 +420,21 @@ impl<S> PartialFile<S> {
             offset: 0,
             sink,
             hash: Sha256::new(),
+            tree_digest: Sha256::new(),
             next_entry: 1,
             current_entry: None,
             receipt: None,
         }
     }
+
+    fn sink_offset(&self) -> u64 {
+        if self.offer.tree_entries.is_some() {
+            self.current_entry.as_ref().map_or(0, |(_, offset)| *offset)
+        } else {
+            self.offset
+        }
+    }
+
 }
 
 pub(crate) fn wire(error: std::io::Error) -> FileError {
@@ -396,7 +447,11 @@ pub(crate) fn wire(error: std::io::Error) -> FileError {
     {
         return reason;
     }
-    FileError::Interrupted
+    if error.kind() == std::io::ErrorKind::InvalidData {
+        FileError::InvalidFile
+    } else {
+        FileError::Interrupted
+    }
 }
 
 pub(crate) enum SendError {
@@ -504,14 +559,13 @@ pub(crate) trait FileUpload {
     ) -> FileFuture<'a, FileReceipt, SendError>;
 }
 
-/// The first offer is sent exactly once. If its result is uncertain, contact
-/// the same peer only to read the outcome for this exact task. An existing
-/// transfer that acknowledged Ready may still use the current bounded
-/// transient-recovery path, but only when the receiver proves it is retained.
+/// One application request per send action. A member channel handles its own
+/// carrier losses; this layer never sends another Offer or Resume on a timer.
 pub(crate) async fn run_send<T, Open>(
     tasks: &FileTasks,
     offer: &FileOffer,
     budget: Duration,
+    resume: bool,
     mut open: impl FnMut(Instant) -> Open,
     upload: &mut impl FileUpload,
 ) -> Result<FileReceipt, FileError>
@@ -519,104 +573,76 @@ where
     T: FileTransport,
     Open: Future<Output = Result<(SendStream<T>, DataStream), FileError>>,
 {
-    const TRANSFER_ATTEMPTS: usize = 3;
-
     offer.validate()?;
-    let initial_deadline = Instant::now() + budget;
-    let mut recovery_deadline = None;
-    let mut progress = SendProgress {
-        tasks,
-        id: &offer.id,
-        accepted: false,
-        commit_possible: false,
-    };
-    for attempt in 0..TRANSFER_ATTEMPTS {
-        let deadline = recovery_deadline.unwrap_or(initial_deadline);
-        let opened = timeout(
-            deadline.saturating_duration_since(Instant::now()),
-            open(deadline),
-        )
-        .await;
-        let result = if let Ok(Ok((owner, mut stream))) = opened {
-            tasks.transport(&offer.id, Some(&owner.connection));
-            let started = if attempt == 0 {
-                stream.write_control(offer).await
-            } else {
-                stream
-                    .write_control(&FileFollowUp::Resume {
-                        offer: offer.clone(),
-                    })
-                    .await
-            };
-            let result = match started {
-                Ok(()) => upload.transfer(stream, offer, &mut progress).await,
-                Err(error) => Err(SendError::wire(error)),
-            };
-            let result = match result {
-                Err(SendError::Unconfirmed(FileError::Interrupted)) => Err(SendError::Unconfirmed(
-                    owner
-                        .connection
-                        .peer_error()
-                        .unwrap_or(FileError::Interrupted),
-                )),
-                result => result,
-            };
-            tasks.clear_transport(&offer.id);
-            result
-        } else if attempt == 0 {
-            // No offer write was attempted, even if opening the service stream
-            // reached the other node. There is nothing to send later.
-            if let Ok(Err(
-                reason @ (FileError::Rejected
-                | FileError::AccessRevoked
-                | FileError::ServiceDisabled),
-            )) = opened
+    let (owner, mut stream) = match timeout(budget, open(Instant::now() + budget)).await {
+        Ok(Ok(opened)) => opened,
+        opened => {
+            if let Ok(Err(reason)) = opened
+                && (resume || matches!(reason, FileError::Rejected | FileError::AccessRevoked | FileError::ServiceDisabled | FileError::Busy))
             {
                 tasks.update(&offer.id, |status| status.error = Some(reason));
             }
-            return Err(FileError::NotSent);
-        } else {
-            Err(SendError::Unconfirmed(FileError::Interrupted))
-        };
-        let stopped_before_commit = match result {
-            Ok(receipt) => return Ok(receipt),
-            // A reservation can disappear between a lookup and reopening it.
-            // Those refusals cannot supersede the original task's result.
-            Err(SendError::Failed(
-                FileError::Busy
-                | FileError::UnknownTask
-                | FileError::AccessRevoked
-                | FileError::ServiceDisabled
-                | FileError::Rejected,
-            )) if attempt > 0 => None,
-            Err(SendError::Failed(reason)) => return Err(reason),
-            Err(SendError::Unconfirmed(cause)) => progress.failure_before_commit(cause),
-        };
-        let deadline = *recovery_deadline.get_or_insert_with(|| Instant::now() + budget);
-        tasks.update(&offer.id, |status| status.state = FileState::CheckingResult);
-        match lookup_result(&mut open, offer, deadline).await {
-            ReceiveResult::Saved { receipt } => {
-                return checked_receipt(offer, receipt).map_err(|_| FileError::ResultUnconfirmed);
-            }
-            ReceiveResult::Failed { reason } => {
-                return Err(match SendError::reply(reason) {
-                    SendError::Failed(reason) => reason,
-                    SendError::Unconfirmed(_) => FileError::ResultUnconfirmed,
-                });
-            }
-            ReceiveResult::Resumable
-                if stopped_before_commit.is_none()
-                    && progress.accepted
-                    && attempt + 1 < TRANSFER_ATTEMPTS =>
-            {
-                tasks.update(&offer.id, |status| status.state = FileState::Interrupted);
-            }
-            ReceiveResult::Unknown | ReceiveResult::Pending | ReceiveResult::Resumable => {
-                return Err(stopped_before_commit.unwrap_or(FileError::ResultUnconfirmed));
-            }
+            // No offer or resume record was written. Preserve an already
+            // paused task instead of treating it as an unsent first action.
+            return Err(if resume { FileError::Paused } else { FileError::NotSent });
         }
+    };
+    tasks.transport(&offer.id, Some(&owner.connection));
+    let mut progress = SendProgress { tasks, id: &offer.id, accepted: false, commit_possible: false };
+    let started = if resume {
+        stream.write_control(&FileFollowUp::Resume { offer: offer.clone() }).await
+    } else {
+        stream.write_control(offer).await
+    };
+    let result = match started {
+        Ok(()) => upload.transfer(stream, offer, &mut progress).await,
+        Err(error) => {
+            drop(stream);
+            Err(SendError::wire(error))
+        }
+    };
+    let result = match result {
+        Ok(receipt) => { tasks.clear_transport(&offer.id); return Ok(receipt); }
+        Err(SendError::Failed(reason)) => {
+            tasks.clear_transport(&offer.id);
+            if resume && matches!(reason, FileError::UnknownTask | FileError::Busy | FileError::Rejected | FileError::AccessRevoked | FileError::ServiceDisabled) {
+                tasks.update(&offer.id, |status| status.error = Some(reason));
+                return Err(FileError::Paused);
+            }
+            return Err(reason);
+        }
+        Err(SendError::Unconfirmed(cause)) => cause,
+    };
+    let cause = if result == FileError::Interrupted {
+        if owner.connection.member_file() {
+            owner.connection.closed().await;
+        }
+        owner.connection.peer_error().unwrap_or(result)
+    } else {
+        result
+    };
+    let stopped_before_commit = progress.failure_before_commit(cause);
+    let interrupted = cause == FileError::Interrupted
+        && (!owner.connection.member_file() || owner.connection.finally_interrupted());
+    tasks.clear_transport(&offer.id);
+    drop(owner);
+    if interrupted && !progress.commit_possible && (progress.accepted || resume) {
+        return Err(FileError::Paused);
     }
-    Err(FileError::ResultUnconfirmed)
+    tasks.update(&offer.id, |status| status.state = FileState::CheckingResult);
+    match lookup_result(&mut open, offer, Instant::now() + budget).await {
+        ReceiveResult::Saved { receipt } => checked_receipt(offer, receipt).map_err(|_| FileError::ResultUnconfirmed),
+        ReceiveResult::Failed { reason } => Err(match SendError::reply(reason) {
+            SendError::Failed(reason) => reason,
+            SendError::Unconfirmed(_) => FileError::ResultUnconfirmed,
+        }),
+        ReceiveResult::Resumable if stopped_before_commit.is_none() && (progress.accepted || resume) =>
+            Err(FileError::Paused),
+        ReceiveResult::Unknown | ReceiveResult::Pending | ReceiveResult::Resumable
+            if resume && !progress.commit_possible && stopped_before_commit.is_none() => Err(FileError::Paused),
+        ReceiveResult::Unknown | ReceiveResult::Pending | ReceiveResult::Resumable =>
+            Err(stopped_before_commit.unwrap_or(FileError::ResultUnconfirmed)),
+    }
 }
 
 async fn lookup_result<T, Open>(
@@ -748,6 +774,7 @@ pub(crate) async fn run_receive<S: FileSink>(
     partial: &mut PartialFile<S>,
     tasks: &FileTasks,
     connection: &impl FileTransport,
+    resume: bool,
 ) -> Result<FileReceipt, FileError> {
     let id = partial.offer.id.clone();
     #[cfg(not(target_arch = "wasm32"))]
@@ -763,24 +790,32 @@ pub(crate) async fn run_receive<S: FileSink>(
     }
     let cancel = tasks.token(&id).ok_or(FileError::UnknownTask)?;
     tasks.transport(&id, Some(connection));
-    tasks.update(&id, |status| {
-        status.state = FileState::Transferring;
-        if partial.receipt.is_none() {
-            status.resumed_bytes = status.resumed_bytes.max(partial.offset);
-        }
-    });
     let result = {
-        let work = save_file(stream, partial, |bytes, saving| {
+        let work = async {
+            if resume && partial.receipt.is_none() {
+                let offset = partial.sink_offset();
+                let prefix = hex::encode(partial.hash.clone().finalize());
+                partial.sink.resume(offset, &prefix).await?;
+            }
             tasks.update(&id, |status| {
-                status.bytes = bytes;
-                status.state = if saving {
-                    FileState::Saving
-                } else {
-                    FileState::Transferring
-                };
+                status.state = FileState::Transferring;
+                status.resumed_bytes = status.resumed_bytes.max(partial.offset);
             });
-        })
-        .fuse();
+            save_file(stream, partial, |bytes, saving| {
+                tasks.update(&id, |status| {
+                    status.bytes = bytes;
+                    status.state = if saving {
+                        FileState::Saving
+                    } else {
+                        FileState::Transferring
+                    };
+                });
+                #[cfg(all(feature = "nat-lab-test-hooks", not(target_arch = "wasm32")))]
+                if !saving && let Some(permanent) = tasks.take_transfer_cut(&id, bytes) {
+                    connection.cut_carrier(permanent);
+                }
+            }).await
+        }.fuse();
         let cancelled = cancel.cancelled().fuse();
         let peer_stopped = async {
             connection.closed().await;
@@ -804,8 +839,12 @@ pub(crate) async fn run_receive<S: FileSink>(
     };
     tasks.clear_transport(&id);
     if result == Err(FileError::Interrupted) && !cancel.is_cancelled() {
-        tasks.update(&id, |status| status.state = FileState::Interrupted);
-        return result;
+        let offset = partial.sink_offset();
+        if partial.sink.checkpoint(offset).await.is_ok() {
+            tasks.update(&id, |status| status.state = FileState::Paused);
+            return Err(FileError::Paused);
+        }
+        result = Err(FileError::SaveFailed);
     }
     if let Err(reason) = result {
         if reason == FileError::Cancelled {
@@ -1036,6 +1075,7 @@ async fn receive_tree<S: FileSink>(
                     return Err(FileError::InvalidFile);
                 }
                 partial.sink.begin_entry(&entry)?;
+                update_tree_digest(&mut partial.tree_digest, &entry);
                 partial.current_entry = Some((entry.clone(), 0));
                 partial.hash = Sha256::new();
                 0
@@ -1070,6 +1110,11 @@ async fn receive_tree<S: FileSink>(
     {
         return Err(FileError::InvalidFile);
     }
+    if !partial.offer.sha256.is_empty()
+        && hex::encode(partial.tree_digest.clone().finalize()) != partial.offer.sha256
+    {
+        return Err(FileError::IntegrityMismatch);
+    }
     Ok(())
 }
 
@@ -1080,6 +1125,7 @@ pub enum FileState {
     Preparing,
     Transferring,
     Interrupted,
+    Paused,
     Saving,
     CheckingResult,
     Cancelling,
@@ -1090,6 +1136,10 @@ pub enum FileState {
     Cancelled,
 }
 impl FileState {
+    pub fn active(self) -> bool {
+        self != Self::Paused && !self.terminal()
+    }
+
     pub fn terminal(self) -> bool {
         matches!(
             self,
@@ -1163,6 +1213,12 @@ pub(crate) trait FileTransport: Clone + Send + Sync + 'static {
     fn status(&self) -> serde_json::Value;
     fn abort(&self, code: u32, reason: &[u8]);
     fn peer_error(&self) -> Option<FileError>;
+    fn peer_stop(&self) -> Option<u64> { None }
+    fn finally_interrupted(&self) -> bool { false }
+    fn member_file(&self) -> bool { false }
+    fn cut_carrier(&self, _permanent: bool) {
+        self.abort(2, b"file connection interrupted");
+    }
     fn closed(&self) -> impl std::future::Future<Output = ()> + Send;
 }
 
@@ -1173,12 +1229,16 @@ impl FileTransport for Connection {
     async fn closed(&self) { self.closed().await; }
 }
 
-type InterruptTransport = Box<dyn Fn(u32, &[u8]) + Send + Sync>;
+struct FileActivity {
+    abort: Box<dyn Fn(u32, &[u8]) + Send + Sync>,
+    status: Box<dyn Fn() -> serde_json::Value + Send + Sync>,
+    cut: Box<dyn Fn(bool) + Send + Sync>,
+}
 
 struct Entry {
     status: FileTaskStatus,
     cancel: CancellationToken,
-    connection: Option<InterruptTransport>,
+    connection: Option<FileActivity>,
     touched: n0_future::time::Instant,
     approval: Option<Arc<Approval>>,
     offer: Option<FileOffer>,
@@ -1204,7 +1264,16 @@ pub struct FileTasks(
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg(feature = "nat-lab-test-hooks")]
     Mutex<Option<(String, TestReply)>>,
+    #[cfg(all(feature = "nat-lab-test-hooks", not(target_arch = "wasm32")))]
+    Mutex<Option<TransferCut>>,
 );
+
+#[cfg(all(feature = "nat-lab-test-hooks", not(target_arch = "wasm32")))]
+struct TransferCut {
+    name: String,
+    after: u64,
+    permanent: bool,
+}
 
 /// One connection owns a receive from its approval reservation until platform
 /// preparation and I/O have returned. A duplicate never acquires task mutation
@@ -1215,7 +1284,7 @@ pub struct ReceiveReservation<'a> {
     cancel: CancellationToken,
     approval: Option<Arc<Approval>>,
     preparation_started: bool,
-    retained: bool,
+    retained: Option<FileState>,
 }
 impl ReceiveReservation<'_> {
     pub(crate) fn token(&self) -> CancellationToken {
@@ -1270,9 +1339,11 @@ impl Drop for ReceiveReservation<'_> {
         entry.receive_owner = false;
         // These states have not handed a retained partial to the resume path.
         // Platform preparation errors call fail only after storage cleanup.
-        if !self.preparation_started && self.retained && !entry.status.state.terminal() {
+        if !self.preparation_started && !entry.status.state.terminal()
+            && let Some(retained) = self.retained
+        {
             if !entry.cancel.is_cancelled() {
-                entry.status.state = FileState::Interrupted;
+                entry.status.state = retained;
             }
         } else if !self.preparation_started && !entry.status.state.terminal() {
             let reason = if entry.cancel.is_cancelled() {
@@ -1313,9 +1384,41 @@ impl FileTasks {
         }
     }
 
+    #[cfg(all(feature = "nat-lab-test-hooks", not(target_arch = "wasm32")))]
+    pub(crate) fn test_cut_after(&self, name: String, after: u64, permanent: bool) {
+        *self.2.lock().unwrap() = Some(TransferCut { name, after, permanent });
+    }
+
+    #[cfg(all(feature = "nat-lab-test-hooks", not(target_arch = "wasm32")))]
+    fn take_transfer_cut(&self, id: &str, bytes: u64) -> Option<bool> {
+        let mut cut = self.2.lock().unwrap();
+        if cut.as_ref().is_some_and(|c| bytes >= c.after && self.status_for(id).is_some_and(|s| s.name == c.name)) {
+            cut.take().map(|c| c.permanent)
+        } else {
+            None
+        }
+    }
+
     pub fn begin(&self, status: FileTaskStatus) -> Result<CancellationToken, FileError> {
         let mut entries = self.0.lock().unwrap();
         Self::insert(&mut entries, status, None, None, false)
+    }
+
+    pub(crate) fn begin_resume(&self, id: &str) -> Result<CancellationToken, FileError> {
+        let mut entries = self.0.lock().unwrap();
+        if entries.iter().filter(|entry| entry.status.state.active()).count() >= ACTIVE_TASKS {
+            return Err(FileError::Busy);
+        }
+        let entry = entries.iter_mut().find(|entry| entry.status.id == id && entry.status.direction == "send")
+            .ok_or(FileError::UnknownTask)?;
+        if entry.status.state != FileState::Paused {
+            return Err(FileError::Busy);
+        }
+        entry.cancel = CancellationToken::new();
+        entry.status.state = FileState::Preparing;
+        entry.status.error = None;
+        entry.touched = Instant::now();
+        Ok(entry.cancel.clone())
     }
 
     fn insert(
@@ -1328,7 +1431,7 @@ impl FileTasks {
         if entries.iter().any(|entry| entry.status.id == status.id)
             || entries
                 .iter()
-                .filter(|entry| !entry.status.state.terminal())
+                .filter(|entry| entry.status.state.active())
                 .count()
                 >= ACTIVE_TASKS
         {
@@ -1361,7 +1464,7 @@ impl FileTasks {
         offer: &FileOffer,
         peer: &str,
     ) -> Result<ReceiveReservation<'_>, FileError> {
-        self.reserve_receive(offer, peer, true, ReceiveMode::Offer)
+        self.reserve_receive(offer, peer, true, ReceiveMode::Direct)
     }
 
     fn reserve_receive(
@@ -1400,26 +1503,38 @@ impl FileTasks {
             Self::insert(&mut entries, status, Some(offer.clone()), approval, true)?;
         }
         {
+            let at_capacity = !fresh
+                && entries.iter().filter(|entry| entry.status.state.active()).count() >= ACTIVE_TASKS;
             let entry = entries
                 .iter_mut()
                 .find(|e| e.status.id == offer.id)
                 .ok_or(FileError::UnknownTask)?;
-            if !fresh
-                && (entry.receive_owner
-                    || entry.cancel.is_cancelled()
-                    || entry.status.peer != peer
-                    || entry.status.direction != "receive"
-                    || (!matches!(
-                        entry.status.state,
-                        FileState::Interrupted | FileState::Complete
-                    ) || entry.offer.as_ref() != Some(offer)))
-            {
-                return Err(FileError::Busy);
+            let previous = entry.status.state;
+            if !fresh {
+                if entry.status.peer != peer || entry.status.direction != "receive"
+                    || entry.offer.as_ref() != Some(offer)
+                {
+                    return Err(if mode == ReceiveMode::Direct { FileError::Busy } else { FileError::Rejected });
+                }
+                if mode == ReceiveMode::Offer || entry.receive_owner {
+                    return Err(FileError::Busy);
+                }
+                if entry.cancel.is_cancelled()
+                    || !matches!(entry.status.state, FileState::Interrupted | FileState::Paused | FileState::Complete)
+                {
+                    return Err(if mode == ReceiveMode::Direct { FileError::Busy } else { FileError::UnknownTask });
+                }
+                if entry.status.state == FileState::Paused {
+                    if at_capacity {
+                        return Err(FileError::Busy);
+                    }
+                    entry.status.state = FileState::Preparing;
+                }
             }
             entry.offer = Some(offer.clone());
             entry.receive_owner = true;
             entry.touched = n0_future::time::Instant::now();
-            if require_approval && entry.approval.is_none() {
+            if require_approval && (entry.approval.is_none() || !fresh && mode == ReceiveMode::Retained) {
                 entry.approval = Some(Arc::new(Approval {
                     decision: Mutex::new(None),
                     ready: CancellationToken::new(),
@@ -1438,7 +1553,7 @@ impl FileTasks {
                 cancel: entry.cancel.clone(),
                 approval: entry.approval.clone(),
                 preparation_started: false,
-                retained: !fresh,
+                retained: (!fresh).then_some(previous),
             })
         }
     }
@@ -1465,7 +1580,7 @@ impl FileTasks {
         offer: &FileOffer,
         peer: &str,
     ) -> Result<ReceiveReservation<'_>, FileError> {
-        self.reserve_receive(offer, peer, false, ReceiveMode::Offer)
+        self.reserve_receive(offer, peer, false, ReceiveMode::Direct)
     }
 
     /// This is a read-only, scoped lookup: a missing, evicted or different
@@ -1492,7 +1607,7 @@ impl FileTasks {
                 ..
             } => ReceiveResult::Failed { reason: *reason },
             FileTaskStatus {
-                state: FileState::Interrupted,
+                state: FileState::Interrupted | FileState::Paused,
                 ..
             } if !entry.receive_owner => ReceiveResult::Resumable,
             _ => ReceiveResult::Pending,
@@ -1528,9 +1643,17 @@ impl FileTasks {
             .iter_mut()
             .find(|entry| entry.status.id == id)
         {
+            if connection.is_none() && let Some(previous) = &entry.connection {
+                entry.status.transport = Some((previous.status)());
+            }
             entry.connection = connection.cloned().map(|transport| {
-                let abort: InterruptTransport = Box::new(move |code, reason| transport.abort(code, reason));
-                abort
+                let observed = transport.clone();
+                let fault = transport.clone();
+                FileActivity {
+                    abort: Box::new(move |code, reason| transport.abort(code, reason)),
+                    status: Box::new(move || observed.status()),
+                    cut: Box::new(move |permanent| fault.cut_carrier(permanent)),
+                }
             });
             if let Some(connection) = connection {
                 entry.status.attempts += 1;
@@ -1539,12 +1662,20 @@ impl FileTasks {
         }
     }
 
+    fn snapshot(entry: &Entry) -> FileTaskStatus {
+        let mut status = entry.status.clone();
+        if let Some(activity) = &entry.connection {
+            status.transport = Some((activity.status)());
+        }
+        status
+    }
+
     pub fn status(&self) -> Vec<FileTaskStatus> {
         self.0
             .lock()
             .unwrap()
             .iter()
-            .map(|entry| entry.status.clone())
+            .map(Self::snapshot)
             .collect()
     }
 
@@ -1554,7 +1685,7 @@ impl FileTasks {
             .unwrap()
             .iter()
             .find(|entry| entry.status.id == id)
-            .map(|entry| entry.status.clone())
+            .map(Self::snapshot)
     }
 
     pub fn token(&self, id: &str) -> Option<CancellationToken> {
@@ -1596,9 +1727,10 @@ impl FileTasks {
                     FileError::Cancelled => FileState::Cancelled,
                     FileError::NotSent => FileState::NotSent,
                     FileError::ResultUnconfirmed => FileState::ResultUnconfirmed,
+                    FileError::Paused => FileState::Paused,
                     _ => FileState::Failed,
                 };
-                if *error != FileError::NotSent || status.error.is_none() {
+                if *error != FileError::Paused && (*error != FileError::NotSent || status.error.is_none()) {
                     status.error = Some(*error);
                 }
             }
@@ -1665,11 +1797,11 @@ impl FileTasks {
             .iter_mut()
             .find(|entry| entry.status.id == id)
             .ok_or(FileError::UnknownTask)?;
-        if !entry.status.state.terminal() && !entry.cancel.is_cancelled() {
+        if entry.status.state.active() && !entry.cancel.is_cancelled() {
             entry.status.error = Some(reason);
             entry.cancel.cancel();
             if let Some(connection) = &entry.connection {
-                connection(stop_code(reason), b"file task stopped");
+                (connection.abort)(stop_code(reason), b"file task stopped");
             }
             // Cancellation is a request. The platform owner publishes the
             // terminal state only after its I/O and partial cleanup finish.
@@ -1682,13 +1814,17 @@ impl FileTasks {
     /// Technical host control: interrupt only this task's current transport.
     /// The sender may resume on another stream.
     pub fn disconnect(&self, id: &str) -> Result<(), FileError> {
+        self.cut_carrier(id, false)
+    }
+
+    pub(crate) fn cut_carrier(&self, id: &str, permanent: bool) -> Result<(), FileError> {
         let entries = self.0.lock().unwrap();
         let entry = entries
             .iter()
             .find(|entry| entry.status.id == id)
             .ok_or(FileError::UnknownTask)?;
         let connection = entry.connection.as_ref().ok_or(FileError::Interrupted)?;
-        connection(2, b"file connection interrupted");
+        (connection.cut)(permanent);
         Ok(())
     }
 
@@ -1757,7 +1893,7 @@ pub fn path_status(connection: &Connection) -> serde_json::Value {
             "rx_bytes":path.stats().udp_rx.bytes,
             "tx_datagrams":path.stats().udp_tx.datagrams,
             "rx_datagrams":path.stats().udp_rx.datagrams,
-            "cwnd_bytes":path.stats().cwnd,"pto_count":path.stats().pto_count,
+            "cwnd_bytes":path.stats().cwnd,"in_flight_bytes":path.stats().bytes_in_flight,"pto_count":path.stats().pto_count,
             "probe_timeout_us":path.stats().probe_timeout.as_micros(),
             "lost_packets":path.stats().lost_packets,"congestion_events":path.stats().congestion_events,
             "tx_data_blocked":path.stats().frame_tx.data_blocked,
@@ -2105,6 +2241,7 @@ mod storage_tests {
             !reject_owned_partial(&mut partial, &tasks, &changed, "peer", FileError::Rejected)
                 .await
         );
+        discard_partial(&mut partial, &tasks, FileError::Cancelled).await;
         let status = tasks.status_for(&offer.id).unwrap();
         assert_eq!(status.state, FileState::Failed);
         assert_eq!(status.error, Some(FileError::Rejected));

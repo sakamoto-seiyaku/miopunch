@@ -1320,11 +1320,14 @@ impl BrowserNetwork {
         }
         let incoming = incoming::IncomingDispatcher::start(endpoint.clone());
         gate.install_active_responder(&endpoint, &incoming);
+        let channel_budget = crate::business_channel::ChannelBudget::new(Default::default())
+            .expect("default channel limits");
         let files = files::BrowserFiles::start(
             endpoint.clone(),
             gate.clone(),
             incoming.clone(),
             caller_budget,
+            channel_budget.clone(),
         );
         let file_owner = files::FileOwner(files.clone());
         let admission = admission::AdmissionService::start(&incoming, &gate, &files, caller_budget);
@@ -1357,7 +1360,7 @@ impl BrowserNetwork {
             files,
             _file_owner: file_owner,
             clipboard,
-            channel_budget: crate::business_channel::ChannelBudget::new(Default::default()).expect("default channel limits"),
+            channel_budget,
             forwarding: Default::default(),
             _web_owner: web_host::WebOwner(web.clone()),
             web,

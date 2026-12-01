@@ -56,6 +56,25 @@ export async function sink_write(sink, offset, bytes) {
     await sink.writer.write({type: 'write', position: offset, data: bytes});
 }
 
+export async function sink_checkpoint(sink, offset) {
+    await sink.writer.close();
+    sink.writer = null;
+    if ((await sink.file.getFile()).size !== offset) throw new Error('incomplete file checkpoint');
+}
+
+export async function sink_resume(sink, offset) {
+    let file;
+    try { file = await sink.partialDir.getFileHandle(sink.temporary); }
+    catch (error) {
+        if (error?.name === 'NotFoundError') return null;
+        throw error;
+    }
+    const saved = await file.getFile();
+    if (!(await file.isSameEntry(sink.file)) || saved.size !== offset) return null;
+    sink.writer = await file.createWritable({keepExistingData: true});
+    return saved;
+}
+
 function cancellation(sink) {
     return sink.cancellationError ??= new DOMException('file cancelled', 'AbortError');
 }
@@ -140,8 +159,12 @@ export async function sink_abort(sink) {
             } else failures.push(error);
         }
     }
-    try { await sink.partialDir.removeEntry(sink.temporary); }
-    catch (error) { if (error?.name !== 'NotFoundError') failures.push(error); }
+    try {
+        const temporary = await sink.partialDir.getFileHandle(sink.temporary);
+        if (await temporary.isSameEntry(sink.file)) await sink.partialDir.removeEntry(sink.temporary);
+    } catch (error) {
+        if (error?.name !== 'NotFoundError') failures.push(error);
+    }
     release(sink);
     if (failures.length) throw failures[0];
 }

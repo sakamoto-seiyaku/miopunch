@@ -12,7 +12,7 @@ from pathlib import Path
 import time
 
 from check_browser_onboarding import BrowserControl, CONFIGURATION
-from check_file_transfer import FileRunner, TERMINAL
+from check_file_transfer import FileRunner, TERMINAL, transparently_recovered
 from check_native_client import Host
 
 
@@ -279,7 +279,7 @@ class BrowserFilesRunner(FileRunner):
             self.remove(destination, False)
             assert not self.listing(directory, False)
         if interrupt:
-            assert sending["attempts"] >= 2 and sending["resumed_bytes"] > 0, sending
+            transparently_recovered(sending, receiving)
         assert any(path["selected"] for path in sending["transport"]["paths"])
         self.qualifications.append(dict(source=source if isinstance(source, str) else source.label,
             receiver=target if isinstance(target, str) else target.label, **expected,

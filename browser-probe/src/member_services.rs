@@ -1,7 +1,7 @@
 //! Business streams owned separately from the browser's selected member session.
 use super::*;
 use crate::{
-    channel_stream::{ChannelStream, MemberPair, open_scoped_terminal},
+    channel_stream::{ChannelStream, MemberPair, Pairings, open_scoped_terminal},
     data_stream::DataStream,
     forwarding::ChannelRequest,
 };
@@ -62,7 +62,8 @@ impl ServiceScope {
         if network_changed || !BrowserGate::permits(saved, flow.member.remote_id(), &self.alpn) {
             flow.abort(
                 if self.alpn == crate::file_transfer::FILE_ALPN {
-                    crate::file_transfer::stop_code(crate::file_transfer::FileError::AccessRevoked)
+                    let code = crate::file_transfer::stop_code(crate::file_transfer::FileError::AccessRevoked);
+                    if flow.paired.is_some() { crate::file_transfer::channel::member_stop_code(code) } else { code }
                 } else {
                     1u32
                 }
@@ -114,7 +115,7 @@ impl ServiceConnection {
         matches!(self, Self::Member(flow) if flow.member.was_superseded())
     }
 
-    fn track(&self, gate: &BrowserGate, alpn: &[u8]) -> Result<(), JsValue> {
+    pub(super) fn track(&self, gate: &BrowserGate, alpn: &[u8]) -> Result<(), JsValue> {
         let Self::Member(flow) = self else {
             return Ok(());
         };
@@ -212,6 +213,10 @@ impl crate::file_transfer::FileTransport for ServiceConnection {
     }
     fn peer_error(&self) -> Option<crate::file_transfer::FileError> {
         self.peer_error()
+    }
+    fn peer_stop(&self) -> Option<u64> {
+        let Self::Member(flow) = self else { return None };
+        flow.control.stop_code().or_else(|| flow.paired.as_ref()?.0.stop_code()).map(iroh::endpoint::VarInt::into_inner)
     }
     async fn closed(&self) {
         self.closed().await;
@@ -404,6 +409,55 @@ impl ServiceDialer {
         transport.track(&self.gate, service.legacy_alpn())
             .map_err(|_| Failure::Terminal(ConnectError::IdentityOrAdmissionRejected))?;
         Ok((transport, stream, request))
+    }
+
+    pub(super) async fn file_channel(
+        &self,
+        address: EndpointAddr,
+        deadline: n0_future::time::Instant,
+        cancel: tokio_util::sync::CancellationToken,
+        previous: Option<&ChannelRequest>,
+    ) -> Result<(ServiceConnection, Option<(ChannelStream, ChannelRequest)>), crate::connection_coordinator::ContactDialFailure> {
+        use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
+        self.open_with(address, crate::file_transfer::FILE_ALPN, deadline, cancel, async |contact| {
+            match contact {
+                ServiceContact::Legacy(connection) if previous.is_none() => Ok((connection.into(), None)),
+                ServiceContact::Legacy(_) => Err(Failure::Terminal(ConnectError::IdentityOrAdmissionRejected)),
+                ServiceContact::Member(member) => {
+                    let (transport, stream, request) = self.pair(member, MemberService::FileChannel, previous).await?;
+                    Ok((transport, Some((stream, request))))
+                }
+            }
+        }).await
+    }
+
+    pub(super) async fn reconnect_file(
+        &self,
+        address: &EndpointAddr,
+        at: n0_future::time::Instant,
+        cancel: &tokio_util::sync::CancellationToken,
+        previous: &ChannelRequest,
+    ) -> Result<crate::file_transfer::channel::Carrier<ServiceConnection>, crate::business_channel::ChannelFailure> {
+        use crate::connection_coordinator::{ConnectError, ContactDialFailure};
+        let mut previous = previous.clone();
+        loop {
+            match self.file_channel(address.clone(), at, cancel.clone(), Some(&previous)).await {
+                Ok((next, Some((pair, sent)))) => return Ok((next, pair, sent)),
+                Ok((_, None)) => unreachable!("a member channel cannot resume on a guest connection"),
+                Err(ContactDialFailure::Terminal(ConnectError::IdentityOrAdmissionRejected)) =>
+                    return Err(crate::file_transfer::FileError::AccessRevoked.into()),
+                Err(ContactDialFailure::Terminal(cause)) => return Err(cause.into()),
+                Err(ContactDialFailure::Unavailable(ConnectError::DeadlineExceeded)) =>
+                    return Err(crate::business_channel::RecoveryExpired.into()),
+                Err(ContactDialFailure::Unavailable(_)) => {
+                    previous = previous.next_attempt()?;
+                    let saved = self.gate.service_snapshot().map_err(|_| "file policy unavailable")?;
+                    let retry = saved.resources.as_ref().map(|r| r.maintenance.path_retry_base_ms)
+                        .unwrap_or_else(|| BrowserMaintenancePolicy::default().path_retry_base_ms);
+                    n0_future::time::sleep(Duration::from_millis(retry)).await;
+                }
+            }
+        }
     }
 
     pub(super) async fn terminal_channel(
@@ -621,6 +675,7 @@ pub(super) fn receive_members(
                 });
                 let business = async {
                 let mut handlers = FuturesUnordered::new();
+                let pairs = Arc::new(Pairings::default());
                 loop {
                     let incoming = tokio::select! {
                         _ = connection.closed() => break,
@@ -635,6 +690,7 @@ pub(super) fn receive_members(
                     let relay = relay.clone();
                     let files = files.clone();
                     let clipboard = clipboard.clone();
+                    let pairs = pairs.clone();
                     handlers.push(async move {
                         let opening = n0_future::time::Instant::now();
                         let Ok(Ok(mut stream)) = n0_future::time::timeout(budget, incoming.accept()).await else { return };
@@ -664,15 +720,15 @@ pub(super) fn receive_members(
                                     return false;
                                 };
                                 match service {
-                                    MemberService::Ping => access.member(peer),
-                                    MemberService::Files => access.can_receive(peer),
+                                    MemberService::Ping | MemberService::FileChannel => access.member(peer),
                                     MemberService::Clipboard => crate::clipboard::permitted(&access, peer),
                                     _ => false,
                                 }
                             });
                         if !allowed {
-                            let code = if service == MemberService::Files {
-                                crate::file_transfer::stop_code(crate::file_transfer::FileError::Rejected)
+                            let code = if service == MemberService::FileChannel {
+                                use crate::file_transfer::{self, FileError};
+                                file_transfer::channel::member_stop_code(file_transfer::stop_code(FileError::Rejected))
                             } else {
                                 1
                             };
@@ -683,14 +739,19 @@ pub(super) fn receive_members(
                             let _ = crate::member_service::serve_ping(stream, Duration::from_secs(5)).await;
                             return;
                         }
-                        let transport = ServiceConnection::member(connection, stream);
-                        if transport.track(&gate, service.legacy_alpn()).is_err() {
-                            return;
-                        }
-                        if service == MemberService::Files {
-                            files.receive(transport).await;
+                        if service == MemberService::FileChannel {
+                            let Ok(Ok(Some(mut pair))) = n0_future::time::timeout(
+                                budget.saturating_sub(opening.elapsed()), pairs.match_stream(service, stream)
+                            ).await else { return };
+                            let data_id = pair.data.streams().0.id().into();
+                            let Ok(origin) = MemberPair::origin(&connection, service, data_id) else { return };
+                            let (transport, stream) = ServiceConnection::paired(connection, pair);
+                            files.receive_member(transport, stream, origin);
                         } else {
-                            let _ = clipboard.run(transport).await;
+                            let transport = ServiceConnection::member(connection, stream);
+                            if transport.track(&gate, service.legacy_alpn()).is_ok() {
+                                let _ = clipboard.run(transport).await;
+                            }
                         }
                     });
                 }

@@ -2,12 +2,10 @@
 use std::io;
 
 use iroh::endpoint::{Connection, MemberConnection, MemberStream, RecvStream, SendStream};
-#[cfg(not(target_arch = "wasm32"))]
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
-#[cfg(not(target_arch = "wasm32"))]
 use tokio::sync::oneshot;
 
 use crate::{
@@ -70,7 +68,6 @@ impl ChannelStream {
         Self { fence, data, control, attempt }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn finish_open(
         mut self,
         ready: crate::forwarding::ChannelReady,
@@ -121,6 +118,14 @@ impl ChannelStream {
         deadline: Option<n0_future::time::Instant>,
     ) -> Result<Self, crate::business_channel::ChannelFailure> {
         self.open(request, deadline, "original terminal attachment ended", "terminal attachment rejected").await
+    }
+
+    pub(crate) async fn open_file(
+        self,
+        request: &ChannelRequest,
+        deadline: Option<n0_future::time::Instant>,
+    ) -> Result<Self, crate::business_channel::ChannelFailure> {
+        self.open(request, deadline, "original file channel ended", "file channel rejected").await
     }
 
     async fn open(
@@ -296,6 +301,7 @@ impl MemberPair {
         let label: &[u8] = match service {
             MemberService::TerminalChannel => b"miopunch-terminal-open",
             MemberService::TcpChannel => b"miopunch-forward-open",
+            MemberService::FileChannel => b"miopunch-file-open",
             _ => return Err(io::ErrorKind::InvalidInput.into()),
         };
         let mut origin = [0; 32];
@@ -363,28 +369,25 @@ pub(crate) use pairing_fault::PairingFault;
 
 /// First halves are tied to the incoming handler's deadline. A registry is
 /// scoped to one authenticated member connection, not to the node or peer.
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct Pairings(Mutex<BTreeMap<(u8, Attempt), Waiting>>);
-#[cfg(not(target_arch = "wasm32"))]
 struct Waiting {
     control: bool,
     token: Arc<()>,
     stream: oneshot::Sender<MemberStream>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Pairings {
     pub(crate) async fn match_stream(
         &self,
         service: MemberService,
         mut stream: MemberStream,
-        #[cfg(feature = "nat-lab-test-hooks")] fault: &PairingFault,
+        #[cfg(all(not(target_arch = "wasm32"), feature = "nat-lab-test-hooks"))] fault: &PairingFault,
     ) -> io::Result<Option<MemberPair>> {
         let attempt = Attempt::read(stream.streams().1).await?;
         let key = (service as u8, attempt);
         let control = stream.is_business_control();
-        #[cfg(feature = "nat-lab-test-hooks")]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "nat-lab-test-hooks"))]
         if service == MemberService::TerminalChannel {
             fault.arrive(attempt, control, &stream).await;
         }
@@ -424,7 +427,7 @@ impl Pairings {
             token,
         };
         let carrier = stream.control();
-        #[cfg(feature = "nat-lab-test-hooks")]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "nat-lab-test-hooks"))]
         if service == MemberService::TerminalChannel && !control {
             fault.waiting_for_partner(attempt);
         }
@@ -456,13 +459,11 @@ impl Pairings {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 struct Pending<'a> {
     owner: &'a Pairings,
     key: (u8, Attempt),
     token: Arc<()>,
 }
-#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
         let mut waiting = self.owner.0.lock().unwrap();

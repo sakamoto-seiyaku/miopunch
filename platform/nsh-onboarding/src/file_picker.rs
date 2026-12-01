@@ -6,13 +6,15 @@ pub(super) fn button(
     label: &'static str,
     dialog: OpenDialog,
     app_owner: Owner,
-    selected: impl Fn(Vec<PathBuf>) + Copy + 'static,
-    failed: impl Fn(String) + Copy + 'static,
+    selected: impl Fn(Vec<PathBuf>) + Clone + 'static,
+    failed: impl Fn(String) + Clone + 'static,
 ) -> AnyElement {
     crate::control(label, move || {
         // A snapshot update can replace the button while its dialog is open.
         app_owner.run(|| {
             let dialog = dialog.clone();
+            let selected = selected.clone();
+            let failed = failed.clone();
             spawn(async move {
                 match element::pick_paths(dialog).await {
                     Ok(Some(paths)) if !paths.is_empty() => selected(paths),

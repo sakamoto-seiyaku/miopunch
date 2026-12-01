@@ -241,6 +241,8 @@ pub struct PathStats {
     pub frame_rx: FrameStats,
     /// Current congestion window of the connection.
     pub cwnd: u64,
+    /// Ack-eliciting bytes currently counted in flight on this path.
+    pub bytes_in_flight: u64,
     /// Congestion events on the connection.
     pub congestion_events: u64,
     /// Spurious congestion events on the connection.

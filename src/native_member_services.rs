@@ -12,7 +12,7 @@ use iroh::{
     EndpointAddr, EndpointId,
     endpoint::{
         Connection, ConnectionError, MemberConnection, MemberStream, MemberStreamLease, RecvStream,
-        SendStream, StreamControl,
+        SendStream, StreamControl, VarInt,
     },
 };
 use serde_json::{Value, json};
@@ -167,7 +167,7 @@ impl ResourceEndpoint {
                 // Browser nodes still advertise the dedicated application ALPNs.
                 Err(error)
                     if error.kind() == io::ErrorKind::Unsupported
-                        && matches!(service, MemberService::Files | MemberService::Clipboard) =>
+                        && service == MemberService::Clipboard =>
                 {
                     Ok(ServiceContact::Legacy(self.connect(target, alpn).await?))
                 }
@@ -525,6 +525,10 @@ impl crate::file_transfer::FileTransport for ServiceTransport {
     fn peer_error(&self) -> Option<crate::file_transfer::FileError> {
         self.peer_error()
     }
+    fn peer_stop(&self) -> Option<u64> {
+        let Self::Member(flow) = self else { return None };
+        flow.control.stop_code().or_else(|| flow.paired.as_ref()?.control.stop_code()).map(VarInt::into_inner)
+    }
     async fn closed(&self) {
         ServiceTransport::closed(self).await;
     }
@@ -616,7 +620,8 @@ pub(crate) async fn receive(
                             ServiceTransport::member(&connection, stream)
                         };
                         match service {
-                            MemberService::Files => services.files.receive(stream),
+                            MemberService::FileChannel => services.files.receive(stream),
+                            MemberService::Files => {}, // Members must use paired file streams.
                             MemberService::Terminal | MemberService::TerminalChannel => { let _ = services.terminal.receive(stream).await; }
                             MemberService::TcpForward | MemberService::TcpChannel => { let _ = services.forwarding.receive(stream, crate::forwarding::Protocol::Tcp).await; }
                             MemberService::UdpForward => { let _ = services.forwarding.receive(stream, crate::forwarding::Protocol::Udp).await; }
@@ -647,7 +652,7 @@ pub(crate) fn path_status(connection: &MemberConnection) -> Value {
             "local":format!("{:?}",path.local_addr()),
             "selected":path.is_selected(),"tx_bytes":stats.udp_tx.bytes,"rx_bytes":stats.udp_rx.bytes,
             "tx_datagrams":stats.udp_tx.datagrams,"rx_datagrams":stats.udp_rx.datagrams,
-            "cwnd_bytes":stats.cwnd,"pto_count":stats.pto_count,
+            "cwnd_bytes":stats.cwnd,"in_flight_bytes":stats.bytes_in_flight,"pto_count":stats.pto_count,
             "probe_timeout_us":stats.probe_timeout.as_micros(),"lost_packets":stats.lost_packets,
             "congestion_events":stats.congestion_events,
             "tx_data_blocked":stats.frame_tx.data_blocked,"rx_data_blocked":stats.frame_rx.data_blocked,

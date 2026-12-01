@@ -28,6 +28,10 @@ pub(crate) type ChannelFailure = Box<dyn std::error::Error + Send + Sync>;
 /// Carrier lifetime and recoverable termination are supplied by each host adapter.
 pub(crate) trait ChannelTransport {
     fn network_interrupted(&self) -> bool;
+
+    fn application_stop(&self, _code: u64) -> bool {
+        false
+    }
 }
 
 const TERMINAL_RESERVE_BYTES: usize = 4 * 1024;
@@ -35,6 +39,7 @@ const TERMINAL_RESERVE_BYTES: usize = 4 * 1024;
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum ChannelClass {
     Forwarding,
+    File,
     Terminal,
 }
 impl ChannelClass {
@@ -42,12 +47,16 @@ impl ChannelClass {
         if self == Self::Terminal { count } else { 0 }
     }
 
+    fn file_bytes(self, count: usize) -> usize {
+        if self == Self::File { count } else { 0 }
+    }
+
     fn available(self, total: usize, terminal: usize, base_limit: usize) -> usize {
         let combined = base_limit
             .saturating_add(TERMINAL_RESERVE_BYTES)
             .saturating_sub(total);
         match self {
-            Self::Forwarding => base_limit.saturating_sub(total - terminal).min(combined),
+            Self::Forwarding | Self::File => base_limit.saturating_sub(total - terminal).min(combined),
             Self::Terminal => combined,
         }
     }
@@ -58,11 +67,15 @@ struct Usage {
     send: usize,
     receive: usize,
     terminal_send: usize,
+    file_send: usize,
     terminal_receive: usize,
+    file_receive: usize,
     receive_promised: usize,
     terminal_receive_promised: usize,
+    file_receive_promised: usize,
     receive_quic: usize,
-    forwarding_receive_waiters: usize,
+    base_receive_waiters: usize,
+    file_receive_waiters: usize,
     terminal_receive_waiters: usize,
     terminal_receivers: TerminalReceivers,
     peak_send: usize,
@@ -91,6 +104,7 @@ impl ChannelBudget {
         let usage = self.usage.lock().unwrap();
         let reserved = usage.receive + usage.receive_promised;
         let terminal_reserved = usage.terminal_receive + usage.terminal_receive_promised;
+        let file_reserved = usage.file_receive + usage.file_receive_promised;
         serde_json::json!({
             "send_bytes": usage.send,
             "receive_bytes": usage.receive,
@@ -103,13 +117,16 @@ impl ChannelBudget {
             "terminal_receive_bytes": usage.terminal_receive,
             "terminal_receive_reserved_bytes": terminal_reserved,
             "terminal_quic_arrived_offset": usage.terminal_receivers.arrived(),
-            "forwarding_receive_waiters": usage.forwarding_receive_waiters,
+            "forwarding_receive_waiters": usage.base_receive_waiters - usage.file_receive_waiters,
+            "file_receive_waiters": usage.file_receive_waiters,
             "terminal_receive_waiters": usage.terminal_receive_waiters,
             "terminal_settled_epochs": usage.terminal_receivers.settled_epochs(),
             "terminal_receive_need_frames": usage.terminal_receivers.need_frames(),
             "terminal_send_grant_frames": usage.terminal_receivers.grant_frames(),
-            "forwarding_send_bytes": usage.send - usage.terminal_send,
-            "forwarding_receive_reserved_bytes": reserved - terminal_reserved,
+            "forwarding_send_bytes": usage.send - usage.terminal_send - usage.file_send,
+            "forwarding_receive_reserved_bytes": reserved - terminal_reserved - file_reserved,
+            "file_send_bytes": usage.file_send,
+            "file_receive_reserved_bytes": file_reserved,
             "peak_receive_reserved_bytes": usage.peak_receive_reserved,
             "peak_send_bytes": usage.peak_send,
             "peak_receive_bytes": usage.peak_receive,
@@ -121,6 +138,7 @@ impl ChannelBudget {
 /// Cancellation fences the old carrier before these promises become reusable.
 struct ReceiveLease<'a> {
     budget: &'a ChannelBudget,
+    class: ChannelClass,
     granted: u64,
     taken: u64,
     queued: usize,
@@ -128,9 +146,10 @@ struct ReceiveLease<'a> {
 }
 
 impl<'a> ReceiveLease<'a> {
-    fn new(budget: &'a ChannelBudget, prefix: u64) -> Self {
+    fn new(budget: &'a ChannelBudget, prefix: u64, class: ChannelClass) -> Self {
         Self {
             budget,
+            class,
             granted: prefix,
             taken: prefix,
             queued: 0,
@@ -147,9 +166,11 @@ impl<'a> ReceiveLease<'a> {
             return false;
         }
         if waiting {
-            usage.forwarding_receive_waiters += 1;
+            usage.base_receive_waiters += 1;
+            usage.file_receive_waiters += self.class.file_bytes(1);
         } else {
-            usage.forwarding_receive_waiters -= 1;
+            usage.base_receive_waiters -= 1;
+            usage.file_receive_waiters -= self.class.file_bytes(1);
         }
         self.waiting = waiting;
         true
@@ -162,6 +183,7 @@ impl<'a> ReceiveLease<'a> {
 
     fn release(&self, usage: &mut Usage, count: usize) {
         usage.receive_promised -= count;
+        usage.file_receive_promised -= self.class.file_bytes(count);
     }
 
     fn accept(&mut self, count: usize, usage: &mut Usage) {
@@ -203,7 +225,7 @@ impl<'a> ReceiveLease<'a> {
             .channel_bytes
             .saturating_sub(state.received.len() + self.unaccepted());
         let pool_room = ChannelClass::Forwarding.available(total, terminal, base);
-        let other_waiters = usage.forwarding_receive_waiters > usize::from(self.waiting) || usage.terminal_receive_waiters != 0;
+        let other_waiters = usage.base_receive_waiters > usize::from(self.waiting) || usage.terminal_receive_waiters != 0;
         let grant = if remote.recalling {
             0
         } else if requested > 0 {
@@ -222,6 +244,7 @@ impl<'a> ReceiveLease<'a> {
         if grant != 0 {
             self.granted += grant as u64;
             usage.receive_promised += grant;
+            usage.file_receive_promised += self.class.file_bytes(grant);
             usage.peak_receive_reserved = usage.peak_receive_reserved.max(total + grant);
             control.grant_member_receive(self.granted);
         }
@@ -353,7 +376,7 @@ impl ChannelError {
     }
 }
 
-fn peer_stop(error: &io::Error) -> Option<iroh::endpoint::VarInt> {
+pub(crate) fn peer_stop(error: &io::Error) -> Option<iroh::endpoint::VarInt> {
     use iroh::endpoint::{ReadError, WriteError};
 
     let cause = error.get_ref()?;
@@ -373,6 +396,7 @@ pub(crate) fn carrier_error(transport: &impl ChannelTransport, error: io::Error)
         return match u32::try_from(code.into_inner()) {
             Ok(END_CHANNEL) => ChannelError::Business(error),
             Ok(RECOVERY_EXPIRED) => ChannelError::RecoveryExpired,
+            Ok(code) if transport.application_stop(u64::from(code)) => ChannelError::Business(error),
             _ => ChannelError::NetworkInterrupted,
         };
     }
@@ -497,8 +521,10 @@ impl Drop for BusinessChannel {
         let mut usage = self.budget.usage.lock().unwrap();
         usage.send -= state.pending.len();
         usage.terminal_send -= self.class.terminal_bytes(state.pending.len());
+        usage.file_send -= self.class.file_bytes(state.pending.len());
         usage.receive -= state.received.len();
         usage.terminal_receive -= self.class.terminal_bytes(state.received.len());
+        usage.file_receive -= self.class.file_bytes(state.received.len());
         drop(usage);
         self.budget.notify();
     }
@@ -718,6 +744,7 @@ impl BusinessChannel {
                             state.pending.extend(buffer.filled());
                             usage.send += count;
                             usage.terminal_send += self.class.terminal_bytes(count);
+                            usage.file_send += self.class.file_bytes(count);
                             usage.peak_send = usage.peak_send.max(usage.send);
                             if count == 0 { state.local_fin = true; }
                             Poll::Ready(Ok(count))
@@ -731,6 +758,10 @@ impl BusinessChannel {
                 return Ok(());
             }
         }
+    }
+
+    pub(crate) fn unconfirmed_bytes(&self) -> usize {
+        self.state.lock().unwrap().pending.len()
     }
 
     pub(crate) fn recovery_deadline(&self) -> Option<n0_future::time::Instant> {
@@ -858,7 +889,6 @@ impl BusinessChannel {
         Ok(Some((transport, stream)))
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn accept_carrier(
         &self,
         mut stream: ChannelStream,
@@ -871,7 +901,7 @@ impl BusinessChannel {
                 .await.map_err(|error| carrier_error(transport, error))
         };
         let result = match self.recovery_deadline() {
-            Some(deadline) => tokio::time::timeout_at(deadline, ready).await
+            Some(deadline) => n0_future::time::timeout(deadline.saturating_duration_since(n0_future::time::Instant::now()), ready).await
                 .unwrap_or(Err(ChannelError::RecoveryExpired)),
             None => ready.await,
         };
@@ -900,7 +930,7 @@ impl BusinessChannel {
         });
         let mut receive_lease = data
             .member_receive_credit()
-            .map(|_| ReceiveLease::new(&self.budget, data_recv.bytes_read().unwrap_or_default()));
+            .map(|_| ReceiveLease::new(&self.budget, data_recv.bytes_read().unwrap_or_default(), self.class));
         // Drop the fence before refunding promises on task cancellation.
         let mut fence = stream.fence;
         let result = async {
@@ -985,6 +1015,7 @@ impl BusinessChannel {
         let mut usage = self.budget.usage.lock().unwrap();
         usage.send -= count;
         usage.terminal_send -= self.class.terminal_bytes(count);
+        usage.file_send -= self.class.file_bytes(count);
         drop(usage);
         drop(state);
         self.budget.notify();
@@ -1103,6 +1134,7 @@ impl BusinessChannel {
                             state.progress.fin = count == 0;
                             usage.receive += count;
                             usage.terminal_receive += self.class.terminal_bytes(count);
+                            usage.file_receive += self.class.file_bytes(count);
                             usage.peak_receive = usage.peak_receive.max(usage.receive);
                             usage.peak_receive_reserved = usage.peak_receive_reserved.max(
                                 usage.receive + usage.receive_promised
@@ -1254,6 +1286,7 @@ impl BusinessChannel {
                     let mut usage = self.budget.usage.lock().unwrap();
                     usage.receive -= count;
                     usage.terminal_receive -= self.class.terminal_bytes(count);
+                    usage.file_receive -= self.class.file_bytes(count);
                 }
                 state.progress.delivered += count as u64;
                 Poll::Ready(Ok((count, false, false)))

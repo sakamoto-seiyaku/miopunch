@@ -21,6 +21,14 @@ from check_native_client import Host, Runner, quote
 TERMINAL = {"complete", "failed", "cancelled", "not_sent", "result_unconfirmed"}
 
 
+def transparently_recovered(sender, receiver):
+    assert sender["attempts"] == receiver["attempts"] == 1, (sender, receiver)
+    assert sender["resumed_bytes"] == receiver["resumed_bytes"] == 0, (sender, receiver)
+    left, right = sender["transport"], receiver["transport"]
+    assert left["channel_id"] == right["channel_id"]
+    assert left["channel_carrier_replacements"] >= 1 and right["channel_carrier_replacements"] >= 1
+
+
 class FileRunner(Runner):
     def __init__(self, args):
         super().__init__(args)
@@ -184,7 +192,7 @@ class FileRunner(Runner):
         assert self.hash_file(destination, receiver.remote) == expected
         assert any(path["selected"] for path in result["transport"]["paths"])
         if interrupt:
-            assert result["attempts"] >= 2 and result["resumed_bytes"] > 0, result
+            transparently_recovered(result, received)
         assert not any(name.endswith(".partial") for name in self.listing(directory, receiver.remote))
         self.qualifications.append(dict(source=sender.label, receiver=receiver.label, **expected,
                                         resumed=interrupt, receipt=receipt, attempts=result["attempts"],
@@ -271,7 +279,7 @@ class FileRunner(Runner):
                  for item, contents, name in zip(items, expected, saved_names, strict=True)]
         assert len({task["id"] for task in tasks}) == len(files)
         assert tasks[4]["id"] == continued["id"]
-        assert tasks[4]["attempts"] >= 2 and tasks[4]["resumed_bytes"] > 0, tasks[4]
+        transparently_recovered(tasks[4], self.task(receiver, continued["id"]))
         assert set(self.listing(directory, receiver.remote)) == set(saved_names)
         assert third.call("files_status")["tasks"] == []
         assert not self.listing(third_directory, third.remote)
@@ -435,7 +443,8 @@ class FileRunner(Runner):
             assert received["receipt"] == status["receipt"]
             assert Path(received["local_path"]) == destination / path.name
         resumed = items[3]["outcome"]["status"]
-        assert resumed["id"] == interrupted and resumed["attempts"] >= 2 and resumed["resumed_bytes"] > 0
+        assert resumed["id"] == interrupted
+        transparently_recovered(resumed, self.task(receiver, interrupted))
         assert set(destination.iterdir()) == {destination / path.name for path in roots}
         for path in source.rglob("*"):
             saved = destination / path.relative_to(source)

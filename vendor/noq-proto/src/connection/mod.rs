@@ -3086,6 +3086,7 @@ impl Connection {
             stats.ack_pending_since = path.data.ack_pending_since;
         }
         stats.cwnd = path.data.congestion.window();
+        stats.bytes_in_flight = path.data.in_flight.bytes;
         stats.current_mtu = path.data.mtud.current_mtu();
         Some(stats)
     }

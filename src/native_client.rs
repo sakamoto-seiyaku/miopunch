@@ -366,8 +366,13 @@ impl NativeClientRuntime {
             crate::invitation_pairing::PAIRING_ALPN,
             ProtocolScope::AdmissionRequest,
         );
+        let resources_config = node.resource_configuration()?;
+        resources_config.validate_contact_facilities()?;
+        ResourceEndpoint::validate_contact_timeout(Duration::from_millis(resources_config.maintenance.contact_timeout_ms))?;
+        let forwarding = crate::native_forwarding::NativeForwarding::new(node.admission_gate().clone(), resources_config.business_channel, service_handles.clone())?;
         let files = Arc::new(crate::native_file_transfer::NativeFiles::new(
             node.admission_gate().clone(),
+            forwarding.channel_budget.clone(),
         ));
         crate::native_custody::validate(&node)?;
         let mut services = crate::native_services::NativeServices::load(&node).await?;
@@ -399,10 +404,6 @@ impl NativeClientRuntime {
         let access = services.access(&node).await?;
         let clipboard =
             crate::native_clipboard::NativeClipboard::new(node.admission_gate().clone(), node.node_key.verifying_key());
-        let resources_config = node.resource_configuration()?;
-        resources_config.validate_contact_facilities()?;
-        ResourceEndpoint::validate_contact_timeout(Duration::from_millis(resources_config.maintenance.contact_timeout_ms))?;
-        let forwarding = crate::native_forwarding::NativeForwarding::new(node.admission_gate().clone(), resources_config.business_channel, service_handles.clone())?;
         let web = crate::native_web::NativeWeb::new(node.admission_gate().clone(), service_handles.clone());
         let terminal = crate::native_terminal::NativeTerminal::new(
             node.admission_gate().clone(),
@@ -1151,6 +1152,18 @@ impl NativeClient {
     pub fn file_tasks(&self) -> Vec<FileTaskStatus> {
         self.runtime().files.tasks.status()
     }
+    /// Continue the paused task with its still-selected source and original peer.
+    pub async fn continue_file(&self, id: &str) -> Result<(), ClientError> {
+        let runtime = self.ready_file_sender().await?;
+        Ok(runtime.files.continue_send(runtime.resources.clone(), id, None)?)
+    }
+
+    /// Use a newly selected source only if it matches the paused task's content.
+    pub async fn continue_file_from_path(&self, id: &str, path: PathBuf) -> Result<(), ClientError> {
+        let runtime = self.ready_file_sender().await?;
+        Ok(runtime.files.continue_send(runtime.resources.clone(), id, Some(path))?)
+    }
+
     /// Look up the file or directory that was published by a completed receive.
     pub async fn saved_file_path(&self, id: &str) -> Result<PathBuf, ClientError> {
         let task = self
@@ -1175,8 +1188,22 @@ impl NativeClient {
         Ok(client_runtime.files.tasks.disconnect(id)?)
     }
     #[cfg(feature = "nat-lab-test-hooks")]
+    pub async fn test_file_records(&self, address: EndpointAddr) -> Result<crate::data_stream::DataStream, ClientError> {
+        let runtime = self.ready_file_sender().await?;
+        Ok(runtime.files.test_file_records(runtime.resources.clone(), address).await?)
+    }
+
+    #[cfg(feature = "nat-lab-test-hooks")]
     pub fn test_drop_file_reply(&self, name: String, reply: crate::file_transfer::TestReply) {
         self.runtime().files.tasks.drop_next_reply(name, reply);
+    }
+    #[cfg(feature = "nat-lab-test-hooks")]
+    pub fn test_cut_file(&self, id: &str) -> Result<(), ClientError> {
+        Ok(self.runtime().files.tasks.cut_carrier(id, true)?)
+    }
+    #[cfg(feature = "nat-lab-test-hooks")]
+    pub fn test_cut_file_after(&self, name: String, after: u64, permanent: bool) {
+        self.runtime().files.tasks.test_cut_after(name, after, permanent);
     }
     pub fn approve_file(&self, id: &str) -> Result<bool, ClientError> {
         let client_runtime = self.runtime();

@@ -179,7 +179,7 @@ class ResultRunner(BrowserFilesRunner):
                 assert all("error" not in entry for entry in self.cleanup())
 
 
-def main():
+def main(runner=ResultRunner, focus="file-results"):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--linux", type=Path, required=True)
     parser.add_argument("--linux-sha", required=True)
@@ -189,7 +189,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--chromium", type=Path, default=Path.home() / ".cache/ms-playwright/chromium-1243/chrome-linux64/chrome")
     args = parser.parse_args()
-    args.focus = "file-results"
+    args.focus = focus
     args.windows = args.windows_sha = None
     args.local_only, args.failure_only = True, False
     if args.package:
@@ -206,7 +206,7 @@ def main():
         try:
             ready = relay.stdout.readline().strip().split()
             assert len(ready) == 2 and ready[0] == "RELAY", ready
-            ResultRunner(args, f"http://{ready[1]}/").run()
+            runner(args, f"http://{ready[1]}/").run()
         finally:
             relay.terminate()
             relay.wait(timeout=10)

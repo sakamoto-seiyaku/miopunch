@@ -366,7 +366,9 @@ async fn native_rejected_policy_cannot_block_a_live_strong_remove() {
     run_native(true).await;
 }
 
+#[cfg(feature = "nat-lab-test-hooks")]
 struct SmallSource(Vec<u8>);
+#[cfg(feature = "nat-lab-test-hooks")]
 impl miopunch_native_probe::file_transfer::FileSource for SmallSource {
     fn read_at(
         &mut self,
@@ -377,8 +379,9 @@ impl miopunch_native_probe::file_transfer::FileSource for SmallSource {
     }
 }
 
+#[cfg(feature = "nat-lab-test-hooks")]
 async fn metadata_case(hosts: &mut Hosts, directory: &Path) -> Result<Value> {
-    use miopunch_native_probe::file_transfer::{FILE_ALPN, FileError, FileOffer, send_file};
+    use miopunch_native_probe::file_transfer::{FileError, FileOffer, send_file};
     let received = directory.join("received");
     let peer_received = directory.join("peer-received");
     let peer_path = directory.join("peer");
@@ -397,17 +400,8 @@ async fn metadata_case(hosts: &mut Hosts, directory: &Path) -> Result<Value> {
         .enable_files(&peer_received)
         .await?;
     hosts.provider = Some(joined(receiver, &requester_path, Default::default()).await?);
-    hosts.provider.take().unwrap().close().await?;
-    hosts.carrier_network = Some(NativeNetwork::open(&requester_path).await?);
-    let network = hosts.carrier_network.as_ref().unwrap();
-    network
-        .admission_gate()
-        .register_protocol(FILE_ALPN, ProtocolScope::Member);
-    hosts.carrier_resources = Some(
-        network
-            .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
-            .await?,
-    );
+    let requester = hosts.provider.as_ref().unwrap();
+    requester.sync_services(receiver.address()).await?;
     let source = directory.join("source-small.bin");
     fs::write(&source, b"actual save")?;
     let original_id = hosts
@@ -440,13 +434,7 @@ async fn metadata_case(hosts: &mut Hosts, directory: &Path) -> Result<Value> {
     // Establish the independent authorized requester before the eviction.
     // Opening another identity after eviction can let ordinary maintenance
     // remove the completed cache before this negative-case prerequisite.
-    let connection = hosts
-        .carrier_resources
-        .as_ref()
-        .unwrap()
-        .connect(receiver.address(), FILE_ALPN)
-        .await?;
-    let mut stream = DataStream::open(&connection).await?;
+    let mut stream = requester.test_file_records(receiver.address()).await?;
     let last_delivery = receiver
         .send_file(hosts.carrier.as_ref().unwrap().address(), &source)
         .await?;
@@ -472,7 +460,7 @@ async fn metadata_case(hosts: &mut Hosts, directory: &Path) -> Result<Value> {
         |_, _| {},
     )
     .await;
-    connection.close(0u32.into(), b"metadata case ended");
+    drop(stream);
     let sent = task(receiver, &last_delivery, false).await?;
     let delivered = task(hosts.carrier.as_ref().unwrap(), &last_delivery, false).await?;
     ensure(
@@ -555,6 +543,7 @@ async fn metadata_case(hosts: &mut Hosts, directory: &Path) -> Result<Value> {
 }
 
 #[tokio::test]
+#[cfg(feature = "nat-lab-test-hooks")]
 async fn completed_cache_retirement_preserves_current_task_and_saved_files() {
     let directory = Directory::new();
     let mut hosts = Hosts::default();

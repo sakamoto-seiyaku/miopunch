@@ -126,6 +126,18 @@ struct FileShare {
 #[derive(Default)]
 pub(super) struct FileShares(Mutex<VecDeque<Arc<FileShare>>>);
 
+impl FileShares {
+    pub(super) fn update_task(&self, status: FileTaskStatus) {
+        for group in self.0.lock().unwrap().iter() {
+            let mut items = group.items.lock().unwrap();
+            if let Some(item) = items.iter_mut().find(|item| item.task_id == status.id) {
+                item.outcome = FileShareItemOutcome::Task { status: Box::new(status) };
+                return;
+            }
+        }
+    }
+}
+
 impl NativeFiles {
     pub fn submit_share(
         self: &Arc<Self>,

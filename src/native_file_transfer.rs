@@ -10,18 +10,20 @@ use std::{
 };
 
 use iroh::EndpointAddr;
-use sha2::{Digest, Sha256};
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
 };
 
 use crate::{
+    business_channel::ChannelBudget,
+    channel_stream::MemberPair,
     data_stream::{CHUNK_BYTES, DataStream},
     file_transfer::{
         self, ACTIVE_TASKS, FileError, FileFuture, FileOffer, FileReceipt, FileRequest, FileSink,
         FileSource, FileTaskStatus, FileTasks, FileUpload, NameUnits, PartialFile, Reply,
         SendError, SendProgress, SendStream,
+        channel::{self, FileChannels, FileFlow},
     },
     native_member_services::{MemberService, PeerDials, ServiceTransport},
     resources::ResourceEndpoint,
@@ -30,7 +32,7 @@ use crate::{
 mod share;
 mod tree;
 mod tree_fs;
-use tree::{Outgoing, TreeSink};
+use tree::{Outgoing, Root, TreeSink};
 pub use share::{FileShareItem, FileShareItemOutcome, FileShareStatus, OwnedFileSelection};
 
 pub struct FileSelection {
@@ -113,8 +115,62 @@ impl FileSource for NativeSource {
     }
 }
 
+// A resumable receive owns the temporary file object, not just its pathname.
+// Publication and cleanup must not act on a replacement at that name.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct FileIdentity(u64, u64);
+
+#[cfg(unix)]
+fn file_identity(file: &impl std::os::fd::AsFd) -> io::Result<FileIdentity> {
+    let stat = rustix::fs::fstat(file)?;
+    Ok(FileIdentity(stat.st_dev as u64, stat.st_ino as u64))
+}
+
+#[cfg(windows)]
+fn file_identity(file: &impl std::os::windows::io::AsRawHandle) -> io::Result<FileIdentity> {
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
+    Ok(FileIdentity(u64::from(info.dwVolumeSerialNumber), index))
+}
+
+fn path_identity(path: &Path) -> io::Result<Option<FileIdentity>> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(Some(FileIdentity(metadata.dev(), metadata.ino())))
+    }
+    #[cfg(windows)]
+    {
+        let _ = metadata;
+        file_identity(&std::fs::File::open(path)?).map(Some)
+    }
+}
+
+async fn verify_prefix(file: File, offset: u64, prefix: &str) -> Result<(), FileError> {
+    if file.metadata().await.map_err(|_| FileError::SaveFailed)?.len() != offset {
+        return Err(FileError::UnknownTask);
+    }
+    let digest = file_transfer::source_digest(&mut NativeSource { file, size: offset }, offset)
+        .await.map_err(|_| FileError::SaveFailed)?;
+    if digest != prefix {
+        return Err(FileError::UnknownTask);
+    }
+    Ok(())
+}
+
 struct NativeSink {
     file: Option<File>,
+    identity: FileIdentity,
     directory: PathBuf,
     temporary: Option<PathBuf>,
     basename: String,
@@ -136,9 +192,18 @@ impl NativeSink {
             .open(&temporary)
             .await
             .map_err(|_| FileError::SaveFailed)?;
+        let identity = match file_identity(&file) {
+            Ok(identity) => identity,
+            Err(_) => {
+                drop(file.into_std().await);
+                let _ = std::fs::remove_file(&temporary);
+                return Err(FileError::SaveFailed);
+            }
+        };
         let max_name = native_name_limit(&file);
         let mut sink = Self {
             file: Some(file),
+            identity,
             directory: directory.to_owned(),
             temporary: Some(temporary),
             basename: offer.name.clone(),
@@ -157,6 +222,10 @@ impl NativeSink {
 
     fn remove_partial(&mut self) -> io::Result<()> {
         if let Some(path) = &self.temporary {
+            if path_identity(path)? != Some(self.identity) {
+                self.temporary = None;
+                return Ok(());
+            }
             match std::fs::remove_file(path) {
                 Ok(()) => (),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => (),
@@ -178,6 +247,9 @@ impl NativeSink {
 
     fn publish(&mut self) -> Result<String, FileError> {
         let temporary = self.temporary.as_ref().ok_or(FileError::SaveFailed)?;
+        if path_identity(temporary).map_err(|_| FileError::SaveFailed)? != Some(self.identity) {
+            return Err(FileError::SaveFailed);
+        }
         let mut published = None;
         for name in file_transfer::saved_names(&self.basename, self.max_name, NATIVE_NAME_UNITS) {
             let destination = self.directory.join(&name);
@@ -191,6 +263,9 @@ impl NativeSink {
             }
         }
         let (name, destination) = published.ok_or(FileError::SaveFailed)?;
+        if path_identity(&destination).map_err(|_| FileError::SaveFailed)? != Some(self.identity) {
+            return Err(FileError::SaveFailed);
+        }
         // Windows and Android moved the owned path; Linux retained its link.
         #[cfg(any(windows, target_os = "android"))]
         {
@@ -299,6 +374,32 @@ impl FileSink for NativeSink {
                 .map_err(|_| FileError::SaveFailed)
         })
     }
+    fn checkpoint(&mut self, offset: u64) -> FileFuture<'_, ()> {
+        Box::pin(async move {
+            let file = self.file.as_mut().ok_or(FileError::SaveFailed)?;
+            file.flush().await.map_err(|_| FileError::SaveFailed)?;
+            let path = self.temporary.as_ref().ok_or(FileError::UnknownTask)?;
+            if path_identity(path).map_err(|_| FileError::SaveFailed)? != Some(self.identity)
+                || file.metadata().await.map_err(|_| FileError::SaveFailed)?.len() != offset
+            {
+                return Err(FileError::UnknownTask);
+            }
+            Ok(())
+        })
+    }
+    fn resume<'a>(&'a mut self, offset: u64, prefix: &'a str) -> FileFuture<'a, ()> {
+        Box::pin(async move {
+            let path = self.temporary.as_ref().ok_or(FileError::UnknownTask)?;
+            if path_identity(path).map_err(|_| FileError::SaveFailed)? != Some(self.identity) {
+                return Err(FileError::UnknownTask);
+            }
+            let file = File::open(path).await.map_err(|_| FileError::SaveFailed)?;
+            if file_identity(&file).map_err(|_| FileError::SaveFailed)? != self.identity {
+                return Err(FileError::UnknownTask);
+            }
+            verify_prefix(file, offset, prefix).await
+        })
+    }
     fn save(&mut self) -> FileFuture<'_, String> {
         Box::pin(async move {
             // Keep the handle owned by the sink through every cancellable I/O
@@ -345,6 +446,12 @@ impl FileSink for ReceiveSink {
     }
     fn write(&mut self, offset: u64, bytes: Vec<u8>) -> FileFuture<'_, ()> {
         self.sink().write(offset, bytes)
+    }
+    fn checkpoint(&mut self, offset: u64) -> FileFuture<'_, ()> {
+        self.sink().checkpoint(offset)
+    }
+    fn resume<'a>(&'a mut self, offset: u64, prefix: &'a str) -> FileFuture<'a, ()> {
+        self.sink().resume(offset, prefix)
     }
     fn save(&mut self) -> FileFuture<'_, String> {
         self.sink().save()
@@ -471,6 +578,21 @@ impl<S: FileSource + Send> FileUpload for Outgoing<S> {
     }
 }
 
+type OwnedSource = Outgoing<Box<dyn FileSource + Send>>;
+
+struct RetainedSend {
+    address: EndpointAddr,
+    offer: FileOffer,
+    source: OwnedSource,
+}
+
+fn owned_source(source: Outgoing<impl FileSource + Send + 'static>) -> OwnedSource {
+    match source {
+        Outgoing::File(source) => Outgoing::File(Box::new(source)),
+        Outgoing::Directory(tree) => Outgoing::Directory(tree),
+    }
+}
+
 pub(crate) struct NativeFiles {
     gate: crate::admission_gate::AdmissionGate,
     access: Mutex<Option<crate::service_policy::ServiceAccess>>,
@@ -482,6 +604,9 @@ pub(crate) struct NativeFiles {
     jobs: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     generation: AtomicU64,
     dials: PeerDials,
+    channel_budget: Arc<ChannelBudget>,
+    paused_sends: Mutex<BTreeMap<String, RetainedSend>>,
+    channels: Arc<FileChannels<ServiceTransport>>,
     receivers: Mutex<BTreeMap<(usize, Option<u64>), ServiceTransport>>,
     stopped: AtomicBool,
 }
@@ -512,7 +637,7 @@ impl Drop for ReceiveOwner {
 }
 
 impl NativeFiles {
-    pub fn new(gate: crate::admission_gate::AdmissionGate) -> Self {
+    pub fn new(gate: crate::admission_gate::AdmissionGate, channel_budget: Arc<ChannelBudget>) -> Self {
         Self {
             gate,
             access: Mutex::new(None),
@@ -524,6 +649,9 @@ impl NativeFiles {
             jobs: Default::default(),
             generation: Default::default(),
             dials: Default::default(),
+            channel_budget,
+            paused_sends: Default::default(),
+            channels: Default::default(),
             receivers: Default::default(),
             stopped: Default::default(),
         }
@@ -569,13 +697,14 @@ impl NativeFiles {
             .map(|id| *id.as_bytes())
             .collect();
         self.gate.update_file_policy(access.guest_pairs(), denied);
+        self.channels.stop_receivers(FileError::AccessRevoked, |peer| !self.permits(&peer.to_string(), true));
         for connection in self.receivers.lock().unwrap().values() {
             if !self.permits(&connection.remote_id().to_string(), true) {
-                connection.abort(file_transfer::stop_code(FileError::AccessRevoked), b"file access revoked");
+                Self::abort_receiver(connection, FileError::AccessRevoked);
             }
         }
         for task in self.tasks.status() {
-            if !task.state.terminal() && !self.permits(&task.peer, task.direction == "receive") {
+            if task.state.active() && !self.permits(&task.peer, task.direction == "receive") {
                 let _ = self.stop_task(&task.id, FileError::AccessRevoked);
             }
         }
@@ -628,12 +757,19 @@ impl NativeFiles {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
+    fn abort_receiver(connection: &ServiceTransport, reason: FileError) {
+        let code = file_transfer::stop_code(reason);
+        let code = if connection.is_member() { channel::member_stop_code(code) } else { code };
+        connection.abort(code, b"file receive stopped");
+    }
+
     fn close_receivers(&self) {
+        self.channels.stop_receivers(FileError::ServiceDisabled, |_| true);
         // This also wakes network setup before a task/partial exists. Its
         // storage future remains owned and is joined; closing the transport
         // never aborts an in-flight filesystem operation.
         for connection in self.receivers.lock().unwrap().values() {
-            connection.abort(file_transfer::stop_code(FileError::ServiceDisabled), b"file service disabled");
+            Self::abort_receiver(connection, FileError::ServiceDisabled);
         }
     }
 
@@ -649,6 +785,11 @@ impl NativeFiles {
             .map(|(id, partial)| (id.clone(), partial.clone()))
             .collect();
         for (id, partial) in partials {
+            if !self.stopped.load(Ordering::Acquire)
+                && self.tasks.status_for(&id).is_some_and(|task| task.state == file_transfer::FileState::Paused)
+            {
+                continue;
+            }
             // Join any current write before returning the disabled state.
             // Dropping the last sink removes only this service's partial file.
             file_transfer::discard_partial(
@@ -841,83 +982,189 @@ impl NativeFiles {
         resources: Arc<ResourceEndpoint>,
         address: EndpointAddr,
         task: &FileTaskStatus,
-        source: Outgoing<impl FileSource + Send>,
+        source: Outgoing<impl FileSource + Send + 'static>,
         cancel: tokio_util::sync::CancellationToken,
         selected_destination: bool,
     ) -> Result<FileReceipt, FileError> {
-        let work = self.send_inner(resources, address, source, task, selected_destination);
+        let mut source = owned_source(source);
+        let work = async {
+            let offer = self.prepare_offer(task, &mut source, selected_destination).await?;
+            Ok(RetainedSend { address, offer, source })
+        };
         tokio::select! { biased;
             _ = cancel.cancelled() => Err(self.tasks.stop_reason(&task.id)),
-            result = work => result,
+            result = work => self.send_prepared(resources, result?, cancel, false).await,
         }
     }
 
-    async fn send_inner(
+    async fn prepare_offer(
+        &self,
+        task: &FileTaskStatus,
+        source: &mut OwnedSource,
+        selected_destination: bool,
+    ) -> Result<FileOffer, FileError> {
+        let (tree_entries, sha256) = match source {
+            Outgoing::File(file) => (None, file_transfer::source_digest(file, task.size).await?),
+            Outgoing::Directory(tree) => {
+                if !self.member_pair(&task.peer) {
+                    return Err(FileError::Rejected);
+                }
+                (Some(tree.count()), tree.prepare().await?)
+            }
+        };
+        Ok(FileOffer {
+            selected_destination,
+            tree_entries,
+            id: task.id.clone(),
+            name: task.name.clone(),
+            size: task.size,
+            sha256,
+        })
+    }
+
+    async fn send_prepared(
+        self: &Arc<Self>,
+        resources: Arc<ResourceEndpoint>,
+        mut retained: RetainedSend,
+        cancel: tokio_util::sync::CancellationToken,
+        resume: bool,
+    ) -> Result<FileReceipt, FileError> {
+        let id = retained.offer.id.clone();
+        let result = {
+            let work = file_transfer::run_send(
+                &self.tasks,
+                &retained.offer,
+                crate::connection_budget::DEFAULT,
+                resume,
+                |deadline| {
+                    let service = self.clone();
+                    let resources = resources.clone();
+                    let address = retained.address.clone();
+                    async move { service.open_file(resources, address, deadline).await }
+                },
+                &mut retained.source,
+            );
+            tokio::select! { biased;
+                _ = cancel.cancelled() => Err(self.tasks.stop_reason(&id)),
+                result = work => result,
+            }
+        };
+        if result == Err(FileError::Paused) {
+            self.paused_sends.lock().unwrap().insert(id, retained);
+        }
+        result
+    }
+
+    pub fn continue_send(
+        self: &Arc<Self>,
+        resources: Arc<ResourceEndpoint>,
+        id: &str,
+        replacement: Option<PathBuf>,
+    ) -> Result<(), FileError> {
+        let status = self.tasks.status_for(id).ok_or(FileError::UnknownTask)?;
+        self.check_send(&status.peer)?;
+        let (mut retained, cancel) = {
+            let mut paused = self.paused_sends.lock().unwrap();
+            if !paused.contains_key(id) {
+                return Err(FileError::UnknownTask);
+            }
+            let cancel = self.tasks.begin_resume(id)?;
+            let task = paused.remove(id).expect("owned paused file source");
+            (task, cancel)
+        };
+        let service = self.clone();
+        self.track_job(tokio::spawn(async move {
+            let id = status.id.clone();
+            let checked = async {
+                let mut candidate = if let Some(path) = replacement {
+                    let root = tokio::task::spawn_blocking(move || Root::select(path)).await
+                        .map_err(|_| FileError::SourceFailed)?.map_err(|_| FileError::SourceFailed)?;
+                    if root.size != status.size {
+                        return Err(FileError::IntegrityMismatch);
+                    }
+                    Some(owned_source(root.source.map_err(|_| FileError::SourceFailed)?))
+                } else {
+                    None
+                };
+                let offer = service.prepare_offer(&status, candidate.as_mut().unwrap_or(&mut retained.source), retained.offer.selected_destination).await?;
+                if offer != retained.offer {
+                    return Err(FileError::IntegrityMismatch);
+                }
+                if let Some(candidate) = candidate {
+                    retained.source = candidate;
+                }
+                Ok(())
+            };
+            let checked = tokio::select! { biased;
+                _ = cancel.cancelled() => Err(service.tasks.stop_reason(&id)),
+                result = checked => result,
+            };
+            let result = match checked {
+                Ok(()) => service.send_prepared(resources, retained, cancel, true).await,
+                Err(reason) if !cancel.is_cancelled() => {
+                    service.paused_sends.lock().unwrap().insert(id.clone(), retained);
+                    service.tasks.update(&id, |task| task.error = Some(reason));
+                    Err(FileError::Paused)
+                }
+                Err(reason) => Err(reason),
+            };
+            if let Some(status) = service.tasks.finish_with(&id, &result, FileTaskStatus::clone) {
+                service.shares.update_task(status);
+            }
+        }));
+        Ok(())
+    }
+
+    #[cfg(feature = "nat-lab-test-hooks")]
+    pub(crate) async fn test_file_records(
         self: &Arc<Self>,
         resources: Arc<ResourceEndpoint>,
         address: EndpointAddr,
-        mut source: Outgoing<impl FileSource + Send>,
-        task: &FileTaskStatus,
-        selected_destination: bool,
-    ) -> Result<FileReceipt, FileError> {
-        let id = task.id.clone();
-        let size = task.size;
-        let (tree_entries, sha256) = match &mut source {
-            Outgoing::File(file) => (None, source_digest(file, size).await?),
-            Outgoing::Directory(tree) => {
-                let permitted = self.member_pair(&address.id.to_string());
-                if !permitted {
-                    return Err(FileError::Rejected);
-                }
-                tree.prepare().await?;
-                (Some(tree.count()), String::new())
-            }
-        };
-        let offer = FileOffer {
-            selected_destination,
-            tree_entries,
-            id: id.clone(),
-            name: task.name.clone(),
-            size,
-            sha256,
-        };
-        file_transfer::run_send(
-            &self.tasks,
-            &offer,
-            crate::connection_budget::DEFAULT,
-            |_deadline| {
-                let service = self.clone();
+    ) -> Result<DataStream, FileError> {
+        if !self.member_pair(&address.id.to_string()) {
+            return Err(FileError::Rejected);
+        }
+        let (_, stream) = self.open_file(resources, address,
+            n0_future::time::Instant::now() + crate::connection_budget::DEFAULT).await?;
+        Ok(stream)
+    }
+
+    async fn open_file(
+        self: &Arc<Self>,
+        resources: Arc<ResourceEndpoint>,
+        address: EndpointAddr,
+        deadline: n0_future::time::Instant,
+    ) -> Result<(SendStream<FileFlow<ServiceTransport>>, DataStream), FileError> {
+        let peer = address.id.to_string();
+        self.check_send(&peer)?;
+        let (flow, stream) = if self.member_pair(&peer) {
+            let contact = resources.dial_service(address.clone(), MemberService::FileChannel)
+                .await.map_err(file_contact_error)?;
+            let initial = contact.channel(MemberService::FileChannel, None).await.map_err(file_contact_error)?;
+            let owner = self.clone();
+            channel::open(initial, self.channel_budget.clone(), deadline, move |at, previous| {
                 let resources = resources.clone();
                 let address = address.clone();
+                let owner = owner.clone();
+                let peer = peer.clone();
                 async move {
-                    let connection = service
-                        .dials
-                        .connect(&resources, address, MemberService::Files)
-                        .await
-                        .map_err(|error| {
-                            if error.downcast_ref::<io::Error>().is_some_and(|cause| {
-                                cause.kind() == io::ErrorKind::PermissionDenied
-                            }) {
-                                FileError::Rejected
-                            } else {
-                                FileError::Interrupted
-                            }
-                        })?;
-                    let owner = SendStream::new(connection, |connection| {
-                        connection.end(b"file send ended")
-                    });
-                    let stream = owner.connection.stream(true).await.map_err(|error| {
-                        owner
-                            .connection
-                            .peer_error()
-                            .unwrap_or_else(|| file_transfer::wire(error))
-                    })?;
-                    Ok((owner, stream))
+                    owner.check_send(&peer).map_err(|_| FileError::AccessRevoked)?;
+                    resources.reconnect_channel(address, MemberService::FileChannel, at, &previous).await
                 }
-            },
-            &mut source,
-        )
-        .await
+            }).await?
+        } else {
+            let connection = self.dials.connect(&resources, address, MemberService::Files)
+                .await.map_err(file_contact_error)?;
+            let stream = connection.stream(true).await.map_err(|error| {
+                connection.peer_error().unwrap_or_else(|| file_transfer::wire(error))
+            })?;
+            (FileFlow::Scoped(connection), stream)
+        };
+        Ok((SendStream::new(flow, |flow| {
+            if let FileFlow::Scoped(connection) = flow {
+                connection.end(b"file send ended");
+            }
+        }), stream))
     }
 
     async fn prepare(
@@ -972,18 +1219,6 @@ impl NativeFiles {
             } else {
                 return Err(FileError::Busy);
             }
-        }
-        if partials
-            .values()
-            .filter(|partial| {
-                partial
-                    .try_lock()
-                    .map_or(true, |file| file.receipt.is_none())
-            })
-            .count()
-            >= ACTIVE_TASKS
-        {
-            return Err(FileError::Busy);
         }
         let dir = if offer.selected_destination {
             let destinations = self.destinations.lock().unwrap();
@@ -1058,11 +1293,11 @@ impl NativeFiles {
         {
             let mut receivers = self.receivers.lock().unwrap();
             if self.stopped.load(Ordering::Acquire) {
-                connection.abort(file_transfer::stop_code(FileError::ServiceDisabled), b"file host closed");
+                Self::abort_receiver(&connection, FileError::ServiceDisabled);
                 return;
             }
             if receivers.len() >= 16 {
-                connection.abort(file_transfer::stop_code(FileError::Busy), b"file receiver busy");
+                Self::abort_receiver(&connection, FileError::Busy);
                 return;
             }
             receivers.insert(connection.flow_id(), connection.clone());
@@ -1078,15 +1313,36 @@ impl NativeFiles {
     }
 
     async fn receive_inner(self: &Arc<Self>, connection: ServiceTransport) {
-        let mut stream = match connection.stream(false).await {
-            Ok(stream) => stream,
-            Err(_) => return,
-        };
+        let remote = connection.remote_id();
+        if let Some(member) = connection.member_connection() {
+            let Ok(Some(pair)) = connection.take_channel() else { return };
+            let data_id = connection.flow_id().1.expect("paired data stream");
+            let Ok(origin) = MemberPair::origin(&member, MemberService::FileChannel, data_id) else { return };
+            let enabled = self.enabled();
+            if !enabled || !self.permits(&remote.to_string(), true) {
+                let reason = if enabled { FileError::Rejected } else { FileError::ServiceDisabled };
+                Self::abort_receiver(&connection, reason);
+                return;
+            }
+            self.channels.serve(remote, origin, connection, pair, self.channel_budget.clone(),
+                |flow, stream| self.receive_operation(remote.to_string(), flow, stream)).await;
+        } else if self.member_pair(&remote.to_string()) {
+            connection.abort(file_transfer::stop_code(FileError::Rejected), b"member files require a paired channel");
+        } else if let Ok(stream) = connection.stream(false).await {
+            self.receive_operation(remote.to_string(), FileFlow::Scoped(connection), stream).await;
+        }
+    }
+
+    async fn receive_operation(
+        self: &Arc<Self>,
+        peer: String,
+        connection: FileFlow<ServiceTransport>,
+        mut stream: DataStream,
+    ) {
         let request = match stream.read_control::<FileRequest>().await {
             Ok(request) => request,
             Err(_) => return,
         };
-        let peer = connection.remote_id().to_string();
         let enabled = self.enabled();
         let permitted = enabled && self.permits(&peer, true);
         let Some(request) = request
@@ -1116,7 +1372,7 @@ impl NativeFiles {
                     .as_ref()
                     .is_some_and(|access| !access.member(peer) && access.can_receive(peer))
             });
-        if offer.tree_entries.is_some() && !self.member_pair(&peer) {
+        if offer.tree_entries.is_some() && (!self.member_pair(&peer) || offer.sha256.is_empty()) {
             let _ = stream
                 .write_control(&Reply::Failed {
                     reason: FileError::Rejected,
@@ -1163,7 +1419,7 @@ impl NativeFiles {
             }
         };
         let mut partial = partial.lock().await;
-        if partial.offer != *offer || partial.peer != connection.remote_id().to_string() {
+        if partial.offer != *offer || partial.peer != peer {
             let remove = file_transfer::reject_owned_partial(
                 &mut partial,
                 &self.tasks,
@@ -1187,8 +1443,8 @@ impl NativeFiles {
         }
         let id = offer.id.clone();
         let result =
-            file_transfer::run_receive(&mut stream, &mut partial, &self.tasks, &connection).await;
-        if result.is_err() && result != Err(FileError::Interrupted) {
+            file_transfer::run_receive(&mut stream, &mut partial, &self.tasks, &connection, request.retained_only()).await;
+        if result.is_err() && !matches!(result, Err(FileError::Interrupted | FileError::Paused)) {
             self.partials.lock().await.remove(&id);
         }
         drop(partial);
@@ -1209,25 +1465,62 @@ impl NativeFiles {
     }
 }
 
-async fn wait_for_sender(connection: &ServiceTransport) {
-    let _ = tokio::time::timeout(Duration::from_secs(5), connection.wait_for_drain()).await;
-    connection.end(b"file receive ended");
+async fn wait_for_sender(connection: &FileFlow<ServiceTransport>) {
+    if let FileFlow::Scoped(connection) = connection {
+        let _ = tokio::time::timeout(Duration::from_secs(5), connection.wait_for_drain()).await;
+        connection.end(b"file receive ended");
+    }
 }
 
-async fn source_digest(source: &mut impl FileSource, size: u64) -> Result<String, FileError> {
-    let mut hash = Sha256::new();
-    let mut offset = 0;
-    loop {
-        let length = (size - offset).min(CHUNK_BYTES as u64) as usize;
-        let bytes = source.read_at(offset, length).await?;
-        if bytes.len() != length {
-            return Err(FileError::SourceFailed);
-        }
-        hash.update(&bytes);
-        offset += length as u64;
-        if offset == size {
-            break;
+fn file_contact_error(error: crate::native_client::ClientError) -> FileError {
+    if error.downcast_ref::<io::Error>().is_some_and(|cause| cause.kind() == io::ErrorKind::PermissionDenied) {
+        FileError::Rejected
+    } else {
+        FileError::Interrupted
+    }
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn manual_continue_checks_the_original_saved_object_and_prefix() {
+        use sha2::{Digest, Sha256};
+
+        let original = b"original bytes";
+        let unrelated = b"unrelated txt!";
+        assert_eq!(original.len(), unrelated.len());
+        let prefix = hex::encode(Sha256::digest(original));
+        for replace_object in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let offer = FileOffer {
+                selected_destination: false,
+                tree_entries: None,
+                id: "00000000000000000000000000000000".into(),
+                name: "received.txt".into(),
+                size: original.len() as u64,
+                sha256: prefix.clone(),
+            };
+            let mut sink = NativeSink::new(root.path(), &offer).await.unwrap();
+            sink.write(0, original.to_vec()).await.unwrap();
+            sink.checkpoint(offer.size).await.unwrap();
+            let partial = sink.temporary.clone().unwrap();
+            let detached = root.path().join("detached.partial");
+            if replace_object {
+                std::fs::rename(&partial, &detached).unwrap();
+            }
+            std::fs::write(&partial, unrelated).unwrap();
+            assert_eq!(sink.resume(offer.size, &prefix).await, Err(FileError::UnknownTask));
+            if replace_object {
+                assert_eq!(sink.save().await, Err(FileError::SaveFailed));
+            }
+            sink.discard().await.unwrap();
+            assert!(!root.path().join(&offer.name).exists());
+            if replace_object {
+                assert_eq!(std::fs::read(&partial).unwrap(), unrelated);
+                assert_eq!(std::fs::read(&detached).unwrap(), original);
+            }
         }
     }
-    Ok(hex::encode(hash.finalize()))
 }

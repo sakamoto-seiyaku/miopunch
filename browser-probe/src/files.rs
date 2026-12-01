@@ -1,16 +1,19 @@
 //! Real Blob/OPFS file operations for the independently identified WASM node.
 use super::*;
-use super::member_services::ServiceConnection as Connection;
+use super::member_services::{ServiceConnection as Connection, ServiceDialer};
 use crate::{
+    business_channel::ChannelBudget,
+    channel_stream::ChannelStream,
+    forwarding::ChannelOrigin,
     data_stream::{CHUNK_BYTES, DataStream},
     file_transfer::{
         self, ACTIVE_TASKS, FileError, FileFuture, FileOffer, FileReceipt, FileRequest, FileSink,
         FileSource, FileTaskStatus, FileTasks, FileUpload, MAX_BASENAME, NameUnits, PartialFile,
         Reply, SendError, SendProgress, SendStream,
+        channel::{self, FileChannels, FileFlow},
     },
 };
 use futures_util::FutureExt;
-use sha2::{Digest, Sha256};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -36,6 +39,10 @@ extern "C" {
         offset: f64,
         bytes: &js_sys::Uint8Array,
     ) -> Result<(), JsValue>;
+    #[wasm_bindgen(catch)]
+    async fn sink_checkpoint(sink: &JsValue, offset: f64) -> Result<(), JsValue>;
+    #[wasm_bindgen(catch)]
+    async fn sink_resume(sink: &JsValue, offset: f64) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch)]
     async fn sink_save(sink: &JsValue, basename: &str) -> Result<bool, JsValue>;
     fn sink_acknowledge(sink: &JsValue);
@@ -108,6 +115,24 @@ impl FileSink for BrowserSink {
             .map_err(|_| FileError::SaveFailed)
         })
     }
+    fn checkpoint(&mut self, offset: u64) -> FileFuture<'_, ()> {
+        Box::pin(async move {
+            sink_checkpoint(self.handle.as_ref().ok_or(FileError::SaveFailed)?, offset as f64)
+                .await.map_err(|_| FileError::SaveFailed)
+        })
+    }
+    fn resume<'a>(&'a mut self, offset: u64, prefix: &'a str) -> FileFuture<'a, ()> {
+        Box::pin(async move {
+            let saved = sink_resume(self.handle.as_ref().ok_or(FileError::UnknownTask)?, offset as f64)
+                .await.map_err(|_| FileError::SaveFailed)?;
+            if saved.is_null() || file_transfer::source_digest(&mut BrowserSource(saved), offset)
+                .await.map_err(|_| FileError::SaveFailed)? != prefix
+            {
+                return Err(FileError::UnknownTask);
+            }
+            Ok(())
+        })
+    }
     fn save(&mut self) -> FileFuture<'_, String> {
         Box::pin(async move {
             let sink = self.handle.as_ref().ok_or(FileError::SaveFailed)?;
@@ -135,11 +160,20 @@ impl FileSink for BrowserSink {
 
 type Partial = Rc<tokio::sync::Mutex<PartialFile<BrowserSink>>>;
 
+struct RetainedSend {
+    address: EndpointAddr,
+    offer: FileOffer,
+    source: BrowserSource,
+}
+
 pub(super) struct BrowserFiles {
     pub(super) enabled: Cell<bool>,
     gate: BrowserGate,
     namespace: String,
     partials: RefCell<BTreeMap<String, Partial>>,
+    paused_sends: RefCell<BTreeMap<String, RetainedSend>>,
+    channel_budget: Arc<ChannelBudget>,
+    channels: Arc<FileChannels<Connection>>,
     pub(super) tasks: FileTasks,
     cancel: tokio_util::sync::CancellationToken,
     running: Cell<usize>,
@@ -153,8 +187,9 @@ impl Drop for FileOwner {
     fn drop(&mut self) {
         self.0.cancel.cancel();
         self.0.tasks.stop_all(false, FileError::ServiceDisabled);
+        self.0.channels.stop_receivers(FileError::ServiceDisabled, |_| true);
         for connection in self.0.connections.borrow().iter() {
-            connection.close(file_transfer::stop_code(FileError::ServiceDisabled).into(), b"browser file host dropped");
+            stop_receive_transport(connection, FileError::ServiceDisabled);
         }
     }
 }
@@ -179,12 +214,16 @@ impl BrowserFiles {
         gate: BrowserGate,
         incoming: Rc<incoming::IncomingDispatcher>,
         budget: Duration,
+        channel_budget: Arc<ChannelBudget>,
     ) -> Rc<Self> {
         let service = Rc::new(Self {
             enabled: Cell::new(false),
             gate: gate.clone(),
             namespace: endpoint.id().to_string(),
             partials: RefCell::new(BTreeMap::new()),
+            paused_sends: Default::default(),
+            channel_budget,
+            channels: Default::default(),
             tasks: FileTasks::default(),
             cancel: tokio_util::sync::CancellationToken::new(),
             running: Cell::new(0),
@@ -435,26 +474,55 @@ impl BrowserFiles {
     }
 
     pub(super) async fn receive(self: &Rc<Self>, connection: Connection) {
+        let peer = connection.remote_id();
+        let guest = self.gate.service_snapshot().is_ok_and(|saved| {
+            saved.guest.is_some() || saved.guest_pair(peer, file_transfer::FILE_ALPN)
+        });
+        if !guest {
+            connection.close(file_transfer::stop_code(FileError::Rejected).into(), b"member files require a paired channel");
+            return;
+        }
         let _owner = Running::new(self);
-        let mut stream = match connection.stream(false).await {
-            Ok(stream) => stream,
-            Err(_) => return,
-        };
+        if let Ok(stream) = connection.stream(false).await {
+            self.receive_operation(peer.to_string(), FileFlow::Scoped(connection), stream).await;
+        }
+    }
+
+    pub(super) fn receive_member(self: &Rc<Self>, connection: Connection, stream: ChannelStream, origin: ChannelOrigin) {
+        if self.connections.borrow().len() >= 16 {
+            stop_receive_transport(&connection, FileError::Busy);
+            return;
+        }
+        self.connections.borrow_mut().push(connection.clone());
+        let owner = Running::new(self);
+        wasm_bindgen_futures::spawn_local(async move {
+            let service = &owner.0;
+            let peer = connection.remote_id();
+            if !service.enabled.get() || !service.permits(peer, true) {
+                let reason = if service.enabled.get() { FileError::Rejected } else { FileError::ServiceDisabled };
+                stop_receive_transport(&connection, reason);
+            } else if connection.track(&service.gate, file_transfer::FILE_ALPN).is_ok() {
+                service.channels.serve(peer, origin, connection.clone(), stream, service.channel_budget.clone(),
+                    |flow, records| service.receive_operation(peer.to_string(), flow, records)).await;
+            }
+            service.connections.borrow_mut().retain(|flow| !flow.same_flow(&connection));
+        });
+    }
+
+    fn permits(&self, peer: iroh::EndpointId, receive: bool) -> bool {
+        self.gate.service_snapshot().and_then(|saved| saved.service_access()).ok().is_some_and(|access| {
+            VerifyingKey::from_bytes(peer.as_bytes()).ok().is_some_and(|peer| {
+                if receive { access.can_receive(peer) } else { access.can_send(peer) }
+            })
+        })
+    }
+
+    async fn receive_operation(self: &Rc<Self>, peer: String, connection: FileFlow<Connection>, mut stream: DataStream) {
         let request = match stream.read_control::<FileRequest>().await {
             Ok(request) => request,
             Err(_) => return,
         };
-        let peer = connection.remote_id().to_string();
-        let allowed = self
-            .gate
-            .service_snapshot()
-            .and_then(|saved| saved.service_access())
-            .ok()
-            .is_some_and(|access| {
-                peer.parse()
-                    .ok()
-                    .is_some_and(|peer| access.can_receive(peer))
-            });
+        let allowed = peer.parse().ok().is_some_and(|peer| self.permits(peer, true));
         let Some(request) = request
             .transfer_or_answer(
                 &mut stream,
@@ -513,7 +581,7 @@ impl BrowserFiles {
                 return;
             }
         };
-        if let Err(reason) = reservation.wait_for_approval(&connection).await {
+        if let Err(reason) = reservation.await_approval(&connection).await {
             self.reject_receive(offer, &peer, reason).await;
             let _ = stream.write_control(&Reply::Failed { reason }).await;
             let _ = stream.finish();
@@ -541,7 +609,7 @@ impl BrowserFiles {
             }
         };
         let mut partial = partial.lock().await;
-        if partial.offer != *offer || partial.peer != connection.remote_id().to_string() {
+        if partial.offer != *offer || partial.peer != peer {
             let remove = file_transfer::reject_owned_partial(
                 &mut partial,
                 &self.tasks,
@@ -565,8 +633,8 @@ impl BrowserFiles {
         }
         let id = offer.id.clone();
         let result =
-            file_transfer::run_receive(&mut stream, &mut partial, &self.tasks, &connection).await;
-        if result.is_err() && result != Err(FileError::Interrupted) {
+            file_transfer::run_receive(&mut stream, &mut partial, &self.tasks, &connection, request.retained_only()).await;
+        if result.is_err() && !matches!(result, Err(FileError::Interrupted | FileError::Paused)) {
             self.partials.borrow_mut().remove(&id);
         }
         drop(partial);
@@ -577,8 +645,9 @@ impl BrowserFiles {
         self.enabled.set(false);
         self.generation.set(self.generation.get().wrapping_add(1));
         self.tasks.stop_all(true, FileError::ServiceDisabled);
+        self.channels.stop_receivers(FileError::ServiceDisabled, |_| true);
         for connection in self.connections.borrow().iter() {
-            connection.close(file_transfer::stop_code(FileError::ServiceDisabled).into(), b"browser file service disabled");
+            stop_receive_transport(connection, FileError::ServiceDisabled);
         }
         let partials: Vec<_> = self
             .partials
@@ -587,6 +656,11 @@ impl BrowserFiles {
             .map(|(id, partial)| (id.clone(), partial.clone()))
             .collect();
         for (id, partial) in partials {
+            if !self.cancel.is_cancelled()
+                && self.tasks.status_for(&id).is_some_and(|task| task.state == file_transfer::FileState::Paused)
+            {
+                continue;
+            }
             file_transfer::discard_partial(
                 &mut *partial.lock().await,
                 &self.tasks,
@@ -598,11 +672,13 @@ impl BrowserFiles {
     }
 
     pub(super) fn reset_for_network(self: &Rc<Self>) {
+        self.paused_sends.borrow_mut().clear();
         self.enabled.set(false);
         self.generation.set(self.generation.get().wrapping_add(1));
         self.tasks.stop_all(false, FileError::AccessRevoked);
+        self.channels.stop_receivers(FileError::AccessRevoked, |_| true);
         for connection in self.connections.borrow().iter() {
-            connection.close(file_transfer::stop_code(FileError::AccessRevoked).into(), b"browser active network changed");
+            stop_receive_transport(connection, FileError::AccessRevoked);
         }
         let partials = std::mem::take(&mut *self.partials.borrow_mut());
         let files = self.clone();
@@ -616,8 +692,9 @@ impl BrowserFiles {
     pub async fn close(&self) {
         self.cancel.cancel();
         self.tasks.stop_all(false, FileError::ServiceDisabled);
+        self.channels.stop_receivers(FileError::ServiceDisabled, |_| true);
         for connection in self.connections.borrow().iter() {
-            connection.close(file_transfer::stop_code(FileError::ServiceDisabled).into(), b"browser file host closed");
+            stop_receive_transport(connection, FileError::ServiceDisabled);
         }
         loop {
             let joined = self.joined.notified();
@@ -636,16 +713,17 @@ impl BrowserFiles {
         else {
             return;
         };
+        self.channels.stop_receivers(FileError::AccessRevoked, |peer| !self.permits(peer, true));
         for connection in self.connections.borrow().iter() {
             if !VerifyingKey::from_bytes(connection.remote_id().as_bytes())
                 .ok()
                 .is_some_and(|peer| access.can_receive(peer))
             {
-                connection.close(file_transfer::stop_code(FileError::AccessRevoked).into(), b"file access revoked");
+                stop_receive_transport(connection, FileError::AccessRevoked);
             }
         }
         for task in self.tasks.status() {
-            if !task.state.terminal()
+            if task.state.active()
                 && !task.peer.parse().ok().is_some_and(|peer| {
                     if task.direction == "receive" {
                         access.can_receive(peer)
@@ -660,9 +738,17 @@ impl BrowserFiles {
     }
 }
 
-async fn wait_for_sender(connection: &Connection) {
-    let _ = n0_future::time::timeout(Duration::from_secs(5), connection.closed()).await;
-    connection.close(0u32.into(), b"browser file receive ended");
+fn stop_receive_transport(connection: &Connection, reason: FileError) {
+    let code = file_transfer::stop_code(reason);
+    let code = if connection.is_member() { channel::member_stop_code(code) } else { code };
+    connection.close(code.into(), b"file receive stopped");
+}
+
+async fn wait_for_sender(connection: &FileFlow<Connection>) {
+    if let FileFlow::Scoped(connection) = connection {
+        let _ = n0_future::time::timeout(Duration::from_secs(5), connection.closed()).await;
+        connection.close(0u32.into(), b"browser file receive ended");
+    }
 }
 
 #[wasm_bindgen]
@@ -731,118 +817,177 @@ impl BrowserNetwork {
     }
 
     pub async fn send_file(&self, target: String, file: JsValue) -> Result<String, JsValue> {
-        #[derive(Deserialize)]
-        struct Metadata {
-            name: String,
-            size: u64,
-        }
         self.check_store().await?;
         let target: iroh_base::EndpointId = target.parse().map_err(error)?;
         let saved = self.gate.service_snapshot()?;
-        if !matches!(saved.stage(), "Complete" | "GuestActive") {
+        if !matches!(saved.stage(), "Complete" | "GuestActive") || !self.files.permits(target, false) {
             return Err(rejected());
         }
-        if !saved
-            .service_access()?
-            .can_send(VerifyingKey::from_bytes(target.as_bytes()).map_err(error)?)
-        {
-            return Err(rejected());
-        }
-        // The connection layer can reuse a member session or discover a route
-        // even when the allowed static hints contain only the node identity.
         let address = saved.service_address_for(target)?;
-        let dialer = self.service_dialer();
         let metadata: Metadata = serde_json::from_str(&file_metadata(&file)?).map_err(error)?;
         let id = hex::encode(rand::random::<[u8; 16]>());
-        let cancel = self
-            .files
-            .tasks
-            .begin(FileTaskStatus::new(
-                id.clone(),
-                "send",
-                target.to_string(),
-                metadata.name.clone(),
-                metadata.size,
-            ))
-            .map_err(error)?;
-        let service = self.files.clone();
-        let owner = Running::new(&service);
-        let gate = self.gate.clone();
+        let cancel = self.files.tasks.begin(FileTaskStatus::new(
+            id.clone(), "send", target.to_string(), metadata.name.clone(), metadata.size,
+        )).map_err(error)?;
+        let dialer = self.service_dialer();
+        let owner = Running::new(&self.files);
         let budget = self.caller_budget;
-        let task_id = id.clone();
+        let task = id.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            let _owner = owner;
+            let service = &owner.0;
             let work = async {
                 let mut source = BrowserSource(file);
-                let mut hash = Sha256::new();
-                let mut offset = 0;
-                while offset < metadata.size {
-                    let length = (metadata.size - offset).min(CHUNK_BYTES as u64) as usize;
-                    let bytes = source.read_at(offset, length).await?;
-                    if bytes.len() != length {
-                        return Err(FileError::SourceFailed);
-                    }
-                    hash.update(&bytes);
-                    offset += length as u64;
-                }
                 let offer = FileOffer {
                     selected_destination: false,
                     tree_entries: None,
-                    id: task_id.clone(),
+                    id: task.clone(),
                     name: metadata.name,
                     size: metadata.size,
-                    sha256: hex::encode(hash.finalize()),
+                    sha256: file_transfer::source_digest(&mut source, metadata.size).await?,
                 };
-                file_transfer::run_send(
-                    &service.tasks,
-                    &offer,
-                    budget,
-                    |deadline| {
-                        let address = address.clone();
-                        let cancel = cancel.clone();
-                        let dialer = dialer.clone();
-                        let gate = gate.clone();
-                        async move {
-                            use crate::connection_coordinator::{ConnectError, ContactDialFailure};
-                            let connection = dialer
-                                .connect_classified(
-                                    address,
-                                    file_transfer::FILE_ALPN,
-                                    deadline,
-                                    cancel,
-                                )
-                                .await
-                                .map_err(|failure| match failure {
-                                    ContactDialFailure::Terminal(
-                                        ConnectError::IdentityOrAdmissionRejected,
-                                    ) => FileError::Rejected,
-                                    _ => FileError::Interrupted,
-                                })?;
-                            let owner = SendStream::new(connection, |connection| {
-                                connection.close(0u32.into(), b"browser file send ended");
-                            });
-                            gate.qualified_snapshot(&owner.connection)
-                                .await
-                                .map_err(|_| FileError::Rejected)?;
-                            let stream = owner.connection.stream(true).await.map_err(|error| {
-                                owner
-                                    .connection
-                                    .peer_error()
-                                    .unwrap_or_else(|| file_transfer::wire(error))
-                            })?;
-                            Ok((owner, stream))
-                        }
-                    },
-                    &mut source,
-                )
-                .await
-            }
-            .fuse();
-            let cancelled = cancel.cancelled().fuse();
-            futures_util::pin_mut!(work, cancelled);
-            let result = futures_util::select_biased! { _ = cancelled => Err(service.tasks.stop_reason(&task_id)), result = work => result };
-            service.tasks.finish(&task_id, &result);
+                Ok::<_, FileError>(RetainedSend { address, offer, source })
+            };
+            let prepared = tokio::select! { biased;
+                _ = cancel.cancelled() => Err(service.tasks.stop_reason(&task)),
+                prepared = work => prepared,
+            };
+            let result = match prepared {
+                Ok(prepared) => service.send_prepared(prepared, dialer, budget, cancel, false).await,
+                Err(reason) => Err(reason),
+            };
+            service.tasks.finish(&task, &result);
         });
         Ok(id)
+    }
+
+    /// Continue the same file task. A replacement Blob is accepted only when
+    /// its content matches the original selection.
+    pub async fn continue_file(&self, task: String, replacement: Option<JsValue>) -> Result<(), JsValue> {
+        self.check_store().await?;
+        let status = self.files.tasks.status_for(&task).ok_or_else(|| error(FileError::UnknownTask))?;
+        let target: iroh::EndpointId = status.peer.parse().map_err(error)?;
+        if !self.files.permits(target, false) {
+            return Err(error(FileError::AccessRevoked));
+        }
+        let (mut retained, cancel) = {
+            let mut paused = self.files.paused_sends.borrow_mut();
+            if !paused.contains_key(&task) {
+                return Err(error(FileError::UnknownTask));
+            }
+            let cancel = self.files.tasks.begin_resume(&task).map_err(error)?;
+            (paused.remove(&task).expect("owned paused Blob"), cancel)
+        };
+        let dialer = self.service_dialer();
+        let owner = Running::new(&self.files);
+        let budget = self.caller_budget;
+        wasm_bindgen_futures::spawn_local(async move {
+            let service = &owner.0;
+            let checked = async {
+                let mut source = if let Some(file) = replacement {
+                    let metadata: Metadata = serde_json::from_str(&file_metadata(&file).map_err(|_| FileError::SourceFailed)?)
+                        .map_err(|_| FileError::SourceFailed)?;
+                    if metadata.size != status.size {
+                        return Err(FileError::IntegrityMismatch);
+                    }
+                    Some(BrowserSource(file))
+                } else {
+                    None
+                };
+                let digest = file_transfer::source_digest(source.as_mut().unwrap_or(&mut retained.source), status.size).await?;
+                if retained.offer.sha256 != digest {
+                    return Err(FileError::IntegrityMismatch);
+                }
+                if let Some(source) = source {
+                    retained.source = source;
+                }
+                Ok(())
+            };
+            let checked = tokio::select! { biased;
+                _ = cancel.cancelled() => Err(service.tasks.stop_reason(&task)),
+                result = checked => result,
+            };
+            let result = match checked {
+                Ok(()) => service.send_prepared(retained, dialer, budget, cancel, true).await,
+                Err(reason) if !cancel.is_cancelled() => {
+                    service.paused_sends.borrow_mut().insert(task.clone(), retained);
+                    service.tasks.update(&task, |status| status.error = Some(reason));
+                    Err(FileError::Paused)
+                }
+                Err(reason) => Err(reason),
+            };
+            service.tasks.finish(&task, &result);
+        });
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct Metadata {
+    name: String,
+    size: u64,
+}
+
+impl BrowserFiles {
+    async fn send_prepared(
+        self: &Rc<Self>,
+        mut retained: RetainedSend,
+        dialer: ServiceDialer,
+        budget: Duration,
+        cancel: tokio_util::sync::CancellationToken,
+        resume: bool,
+    ) -> Result<FileReceipt, FileError> {
+        let id = retained.offer.id.clone();
+        let result = {
+            let work = file_transfer::run_send(
+                &self.tasks, &retained.offer, budget, resume,
+                |deadline| self.open_file(dialer.clone(), retained.address.clone(), deadline, cancel.clone()),
+                &mut retained.source,
+            );
+            tokio::select! { biased;
+                _ = cancel.cancelled() => Err(self.tasks.stop_reason(&id)),
+                result = work => result,
+            }
+        };
+        if result == Err(FileError::Paused) {
+            self.paused_sends.borrow_mut().insert(id, retained);
+        }
+        result
+    }
+
+    async fn open_file(
+        &self,
+        dialer: ServiceDialer,
+        address: EndpointAddr,
+        deadline: n0_future::time::Instant,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<(SendStream<FileFlow<Connection>>, DataStream), FileError> {
+        use crate::connection_coordinator::{ConnectError, ContactDialFailure};
+        if !self.permits(address.id, false) {
+            return Err(FileError::AccessRevoked);
+        }
+        let (connection, pair) = dialer.file_channel(address.clone(), deadline, cancel.clone(), None)
+            .await.map_err(|failure| match failure {
+                ContactDialFailure::Terminal(ConnectError::IdentityOrAdmissionRejected) => FileError::Rejected,
+                _ => FileError::Interrupted,
+            })?;
+        self.gate.qualified_snapshot(&connection).await.map_err(|_| FileError::Rejected)?;
+        let (flow, stream) = if let Some((stream, request)) = pair {
+            channel::open((connection, stream, request), self.channel_budget.clone(), deadline, move |at, previous| {
+                let address = address.clone();
+                let cancel = cancel.clone();
+                let dialer = dialer.clone();
+                async move { dialer.reconnect_file(&address, at, &cancel, &previous).await }
+            }).await?
+        } else {
+            let stream = connection.stream(true).await.map_err(|error| {
+                connection.peer_error().unwrap_or_else(|| file_transfer::wire(error))
+            })?;
+            (FileFlow::Scoped(connection), stream)
+        };
+        Ok((SendStream::new(flow, |flow| {
+            if let FileFlow::Scoped(connection) = flow {
+                connection.close(0u32.into(), b"browser file send ended");
+            }
+        }), stream))
     }
 }

@@ -7,8 +7,8 @@ use std::{future::pending, io, time::Duration};
 
 pub(crate) const MEMBER_MESSAGE: &[u8] = b"miopunch/client-message/1";
 
-/// MioCube member wire. Version 7 adds paired terminal and TCP streams.
-pub const FUSED_MEMBER_ALPN: &[u8] = b"miopunch/session/member-fusion/7";
+/// MioCube member wire. Version 8 requires paired member file streams.
+pub const FUSED_MEMBER_ALPN: &[u8] = b"miopunch/session/member-fusion/8";
 
 /// Exchange runtime during restricted bootstrap. Native-only peers keep their
 /// physical traversal; a Browser peer uses the existing common path preparation.
@@ -44,6 +44,7 @@ pub(crate) enum MemberService {
     DesktopInput = 7,
     TerminalChannel = 8,
     TcpChannel = 9,
+    FileChannel = 10,
 }
 
 impl MemberService {
@@ -89,6 +90,7 @@ impl MemberService {
         match tag {
             8 => Some(Self::TerminalChannel),
             9 => Some(Self::TcpChannel),
+            10 => Some(Self::FileChannel),
             _ => Self::ALL.into_iter().find(|service| *service as u8 == tag),
         }
     }
@@ -104,13 +106,13 @@ impl MemberService {
     }
 
     pub(crate) fn paired(self) -> bool {
-        matches!(self, Self::TerminalChannel | Self::TcpChannel)
+        matches!(self, Self::TerminalChannel | Self::TcpChannel | Self::FileChannel)
     }
 
     pub(crate) fn send_priority(self) -> i32 {
         match self {
             Self::Ping | Self::Terminal | Self::DesktopInput | Self::TerminalChannel => 1,
-            Self::Files | Self::Clipboard | Self::TcpForward | Self::UdpForward | Self::Web | Self::TcpChannel => 0,
+            Self::Files | Self::Clipboard | Self::TcpForward | Self::UdpForward | Self::Web | Self::TcpChannel | Self::FileChannel => 0,
         }
     }
 
@@ -128,7 +130,7 @@ impl MemberService {
     pub(crate) fn legacy_alpn(self) -> &'static [u8] {
         match self {
             Self::Ping => MEMBER_MESSAGE,
-            Self::Files => crate::file_transfer::FILE_ALPN,
+            Self::Files | Self::FileChannel => crate::file_transfer::FILE_ALPN,
             Self::Terminal | Self::TerminalChannel => crate::terminal::TERMINAL_ALPN,
             Self::Clipboard => crate::clipboard::CLIPBOARD_ALPN,
             Self::TcpForward | Self::TcpChannel => crate::forwarding::TCP_ALPN,

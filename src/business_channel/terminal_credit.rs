@@ -172,7 +172,7 @@ fn refresh(
 
     let requested = remote.requested.saturating_sub(remote.granted) as usize;
     let terminal_reserved = usage.terminal_receive + usage.terminal_receive_promised;
-    let forwarding_waits = usage.forwarding_receive_waiters != 0;
+    let forwarding_waits = usage.base_receive_waiters != 0;
     // A forwarding waiter can reclaim borrowed base capacity, but it cannot
     // use any of the first 4 KiB reserved for terminals.
     let others_wait = usage.terminal_receive_waiters > usize::from(lease.waiting)

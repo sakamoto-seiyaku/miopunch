@@ -347,6 +347,20 @@ pub enum Command {
         address: iroh::EndpointAddr,
         path: String,
     },
+    FileContinue {
+        task: String,
+        path: Option<std::path::PathBuf>,
+    },
+    #[cfg(feature = "nat-lab-test-hooks")]
+    FileCut {
+        task: String,
+    },
+    #[cfg(feature = "nat-lab-test-hooks")]
+    FileCutAfter {
+        name: String,
+        after: u64,
+        permanent: bool,
+    },
     FileShareSend {
         peer: iroh::EndpointId,
         paths: Vec<std::path::PathBuf>,
@@ -1016,6 +1030,23 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
         Command::FileReject { task } => Ok(json!({"rejected":client.reject_file(&task)?})),
         Command::FileSend { address, path } => {
             Ok(json!({"task":client.send_file(address,path).await?}))
+        }
+        Command::FileContinue { task, path } => {
+            match path {
+                Some(path) => client.continue_file_from_path(&task, path).await?,
+                None => client.continue_file(&task).await?,
+            }
+            Ok(json!({"task": task}))
+        }
+        #[cfg(feature = "nat-lab-test-hooks")]
+        Command::FileCut { task } => {
+            client.test_cut_file(&task)?;
+            Ok(json!({"cut":true}))
+        }
+        #[cfg(feature = "nat-lab-test-hooks")]
+        Command::FileCutAfter { name, after, permanent } => {
+            client.test_cut_file_after(name, after, permanent);
+            Ok(json!({"armed":true}))
         }
         Command::FileShareSend { peer, paths } => {
             let selection = crate::native_client::OwnedFileSelection::open(paths).await?;

@@ -293,6 +293,37 @@ async function dispatch(command) {
   if (op === 'file_send_source') {
     return actor.page.evaluate(([target, name]) => window.node.send_file(target, window.sourceFiles.get(name)), args);
   }
+  if (op === 'file_continue_source') {
+    return actor.page.evaluate(([task, name]) => window.node.continue_file(task,
+      name === undefined ? undefined : window.sourceFiles.get(name)), args);
+  }
+  if (op === 'file_hold_resume') {
+    return actor.page.evaluate(() => {
+      const proto = FileSystemFileHandle.prototype;
+      const create = proto.createWritable;
+      let release;
+      window.resumeOpening = {pending: false, release: () => release()};
+      const held = new Promise(onRelease => { release = onRelease; });
+      proto.createWritable = async function(options) {
+        if (options?.keepExistingData) {
+          window.resumeOpening.pending = true;
+          proto.createWritable = create;
+          await held;
+        }
+        return create.call(this, options);
+      };
+    });
+  }
+  if (op === 'file_resume_pending') return actor.page.evaluate(() => window.resumeOpening?.pending);
+  if (op === 'file_release_resume') return actor.page.evaluate(() => window.resumeOpening.release());
+  if (op === 'file_partial_size') {
+    return actor.page.evaluate(async task => {
+      const root = await navigator.storage.getDirectory();
+      const partials = await root.getDirectoryHandle('miopunch-file-partials-' + window.node.id());
+      const entry = await partials.getFileHandle('.partial-' + task);
+      return (await entry.getFile()).size;
+    }, args[0]);
+  }
   if (op === 'file_hash') {
     const size = await actor.page.evaluate(async ([name, source]) => {
       window.checksumFile = source ? window.sourceFiles.get(name) : await window.node.received_file(name);

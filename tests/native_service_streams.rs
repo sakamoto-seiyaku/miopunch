@@ -24,7 +24,7 @@ use miopunch_native_probe::{
     admission_gate::ProtocolScope,
     data_stream::DataStream,
     device_operation::{DeviceAction, DeviceOperation},
-    file_transfer::{FILE_ALPN, FileOffer, FileReceipt, FileTaskStatus},
+    file_transfer::{FILE_ALPN, FileTaskStatus},
     forwarding::Protocol,
     manual_admission::AdmissionStage,
     native_client::NativeClient,
@@ -823,31 +823,27 @@ async fn public_native_file_and_ping_share_the_admitted_member_connection() {
 }
 
 #[tokio::test]
-async fn retry_after_lost_file_reply_reuses_actual_collision_name() {
-    use miopunch_native_probe::file_transfer::FileState;
+#[cfg(feature = "nat-lab-test-hooks")]
+async fn lookup_after_lost_file_reply_reuses_actual_collision_name() {
+    use miopunch_native_probe::file_transfer::{FileOffer, FileReceipt, FileState};
     use sha2::{Digest, Sha256};
 
+    async fn lookup(consumer: &NativeClient, target: iroh::EndpointAddr, offer: &FileOffer) -> FileReceipt {
+        let mut stream = consumer.test_file_records(target).await.unwrap();
+        let request = serde_json::json!({"type":"check_result", "offer":offer});
+        stream.write_chunk(&serde_json::to_vec(&request).unwrap()).await.unwrap();
+        stream.finish().unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&stream.read_chunk().await.unwrap()).unwrap();
+        assert_eq!(reply["type"], "saved");
+        serde_json::from_value(reply["receipt"].clone()).unwrap()
+    }
+
     let relay = relay().await;
-    let Pair {
-        root,
-        provider,
-        consumer,
-        target,
-    } = Pair::admit(relay.http_url().unwrap()).await;
+    let Pair { root, provider, consumer, target } = Pair::admit(relay.http_url().unwrap()).await;
     let inbox = root.path().join("inbox");
     provider.enable_files(&inbox).await.unwrap();
+    consumer.sync_services(target.clone()).await.unwrap();
     std::fs::write(inbox.join("报价单.pdf"), b"original").unwrap();
-    consumer.close().await.unwrap();
-    let requester = NativeNetwork::open(root.path().join("consumer"))
-        .await
-        .unwrap();
-    requester
-        .admission_gate()
-        .register_protocol(FILE_ALPN, ProtocolScope::Member);
-    let endpoint = requester
-        .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
-        .await
-        .unwrap();
 
     let bytes = b"second copy";
     let offer = FileOffer {
@@ -858,59 +854,34 @@ async fn retry_after_lost_file_reply_reuses_actual_collision_name() {
         size: bytes.len() as u64,
         sha256: hex::encode(Sha256::digest(bytes)),
     };
-    let payload = serde_json::to_vec(&offer).unwrap();
     timeout(Duration::from_secs(30), async {
-        let first = endpoint.connect(target.clone(), FILE_ALPN).await.unwrap();
-        let mut stream = DataStream::open(&first).await.unwrap();
-        stream.write_chunk(&payload).await.unwrap();
-        assert_eq!(
-            stream.read_chunk().await.unwrap(),
-            br#"{"type":"ready","offset":0}"#
-        );
+        let mut stream = consumer.test_file_records(target.clone()).await.unwrap();
+        stream.write_chunk(&serde_json::to_vec(&offer).unwrap()).await.unwrap();
+        assert_eq!(stream.read_chunk().await.unwrap(), br#"{"type":"ready","offset":0}"#);
         stream.write_chunk(bytes).await.unwrap();
         stream.write_chunk(&[]).await.unwrap();
         stream.finish().unwrap();
-        wait_until(|| {
-            received_file_status(&provider, &offer.id)
-                .is_some_and(|status| status.state == FileState::Complete)
-        })
-        .await;
-        // Leave the final reply unread, then reconnect and retry only the offer.
-        first.close(0u32.into(), b"sender lost the save reply");
-        let retry = endpoint.connect(target.clone(), FILE_ALPN).await.unwrap();
-        let mut stream = DataStream::open(&retry).await.unwrap();
-        stream.write_chunk(&payload).await.unwrap();
-        let reply: serde_json::Value =
-            serde_json::from_slice(&stream.read_chunk().await.unwrap()).unwrap();
-        assert_eq!(reply["type"], "saved");
-        let receipt: FileReceipt = serde_json::from_value(reply["receipt"].clone()).unwrap();
+        wait_until(|| received_file_status(&provider, &offer.id)
+            .is_some_and(|s| s.state == FileState::Complete)).await;
+        drop(stream); // Discard the first application's receipt; do not make a new offer.
+        let receipt = lookup(&consumer, target.clone(), &offer).await;
+        let saved = received_file_status(&provider, &offer.id).unwrap();
         assert_eq!(receipt.saved_name, "报价单 (2).pdf");
-        assert_eq!(
-            received_file_status(&provider, &offer.id).unwrap().receipt,
-            Some(receipt)
-        );
-        retry.close(0u32.into(), b"receipt replay complete");
+        assert_eq!(saved.attempts, 1);
+        assert_eq!(saved.receipt, Some(receipt));
 
-        // A selected-destination offer without a matching local drop must not
-        // write into the default inbox, even from an admitted file sender.
         let unbound = FileOffer {
             selected_destination: true,
             id: "94".repeat(16),
             name: "unclaimed-drop.txt".into(),
             ..offer.clone()
         };
-        let connection = endpoint.connect(target.clone(), FILE_ALPN).await.unwrap();
-        let mut stream = DataStream::open(&connection).await.unwrap();
-        stream
-            .write_chunk(&serde_json::to_vec(&unbound).unwrap())
-            .await
-            .unwrap();
-        let rejection: serde_json::Value =
-            serde_json::from_slice(&stream.read_chunk().await.unwrap()).unwrap();
-        assert_eq!(rejection["type"], "failed");
-        assert_eq!(rejection["reason"], "rejected");
+        let mut stream = consumer.test_file_records(target.clone()).await.unwrap();
+        stream.write_chunk(&serde_json::to_vec(&unbound).unwrap()).await.unwrap();
+        stream.finish().unwrap();
+        let rejection: serde_json::Value = serde_json::from_slice(&stream.read_chunk().await.unwrap()).unwrap();
+        assert_eq!(rejection, serde_json::json!({"type":"failed", "reason":"rejected"}));
         assert!(!inbox.join("unclaimed-drop.txt").exists());
-        connection.close(0u32.into(), b"unbound destination rejected");
 
         let directory = FileOffer {
             selected_destination: false,
@@ -918,39 +889,29 @@ async fn retry_after_lost_file_reply_reuses_actual_collision_name() {
             id: "93".repeat(16),
             name: "空根".into(),
             size: 0,
-            sha256: String::new(),
+            sha256: hex::encode(Sha256::digest([])),
         };
-        let header = serde_json::to_vec(&directory).unwrap();
-        let first = endpoint.connect(target.clone(), FILE_ALPN).await.unwrap();
-        let mut stream = DataStream::open(&first).await.unwrap();
-        stream.write_chunk(&header).await.unwrap();
+        let mut stream = consumer.test_file_records(target.clone()).await.unwrap();
+        stream.write_chunk(&serde_json::to_vec(&directory).unwrap()).await.unwrap();
         let ready: serde_json::Value = serde_json::from_slice(&stream.read_chunk().await.unwrap()).unwrap();
         assert_eq!(ready, serde_json::json!({"type":"tree_ready","next":1,"offset":0,"received":0}));
         stream.write_chunk(&[]).await.unwrap();
         stream.finish().unwrap();
         wait_until(|| received_file_status(&provider, &directory.id)
             .is_some_and(|s| s.state == FileState::Complete)).await;
-        first.close(0u32.into(), b"sender lost the directory reply");
-        let retry = endpoint.connect(target, FILE_ALPN).await.unwrap();
-        let mut stream = DataStream::open(&retry).await.unwrap();
-        stream.write_chunk(&header).await.unwrap();
-        let saved: serde_json::Value = serde_json::from_slice(&stream.read_chunk().await.unwrap()).unwrap();
-        assert_eq!(saved["type"], "saved");
-        assert_eq!(saved["receipt"]["id"], directory.id);
-        assert_eq!(saved["receipt"]["saved_name"], directory.name);
+        drop(stream);
+        let receipt = lookup(&consumer, target, &directory).await;
+        let saved = received_file_status(&provider, &directory.id).unwrap();
+        assert_eq!(receipt.id, directory.id);
+        assert_eq!(receipt.saved_name, directory.name);
+        assert_eq!(saved.attempts, 1);
+        assert_eq!(saved.receipt, Some(receipt));
         assert!(inbox.join(directory.name).is_dir());
-        retry.close(0u32.into(), b"directory receipt replay complete");
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        std::fs::read(inbox.join("报价单.pdf")).unwrap(),
-        b"original"
-    );
+    }).await.unwrap();
+    assert_eq!(std::fs::read(inbox.join("报价单.pdf")).unwrap(), b"original");
     assert_eq!(std::fs::read(inbox.join("报价单 (2).pdf")).unwrap(), bytes);
     assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 3);
-    endpoint.close().await;
-    requester.close().await;
+    consumer.close().await.unwrap();
     provider.close().await.unwrap();
     relay.shutdown().await.unwrap();
 }
@@ -1417,7 +1378,8 @@ async fn file_resume_keeps_its_bound_directory_after_the_default_changes() {
     })
     .await
     .unwrap();
-    assert!(sent.attempts >= 2 && sent.resumed_bytes > 0, "{sent:?}");
+    assert_eq!(sent.attempts, 1, "{sent:?}");
+    assert_eq!(sent.resumed_bytes, 0, "no new file request");
     let received = pair
         .provider
         .file_tasks()
@@ -1429,8 +1391,12 @@ async fn file_resume_keeps_its_bound_directory_after_the_default_changes() {
         .as_ref()
         .expect("file service returns its saved receipt");
     assert_eq!(Some(receipt), received.receipt.as_ref());
-    assert_eq!(received.resumed_bytes, sent.resumed_bytes);
-    assert_eq!(received.resumed_bytes, bytes.len() as u64 / 2);
+    assert_eq!(received.attempts, 1);
+    assert_eq!(received.resumed_bytes, 0);
+    let (a, b) = (sent.transport.as_ref().unwrap(), received.transport.as_ref().unwrap());
+    assert_eq!(a["channel_id"], b["channel_id"]);
+    assert!(a["channel_carrier_replacements"].as_u64().unwrap() >= 1);
+    assert!(b["channel_carrier_replacements"].as_u64().unwrap() >= 1);
     let saved = pair.provider.saved_file_path(&id).await.unwrap();
     assert_eq!(saved, inbox.canonicalize().unwrap().join(&receipt.saved_name));
     assert!(pair.consumer.saved_file_path(&id).await.is_err());
@@ -1439,8 +1405,8 @@ async fn file_resume_keeps_its_bound_directory_after_the_default_changes() {
         bytes
     );
     eprintln!(
-        "MIO171 file partial={} resumed={} attempts={} matching_saved_receipt=true",
-        partial.bytes, sent.resumed_bytes, sent.attempts
+        "file partial={} channel_carrier_replacements={} attempts={} matching_saved_receipt=true",
+        partial.bytes, a["channel_carrier_replacements"], sent.attempts
     );
 
     let next_file = pair.root.path().join("next-file.txt");
@@ -3625,72 +3591,44 @@ async fn verify_no_forward_release(
 }
 
 #[tokio::test]
-async fn file_provider_with_only_the_dedicated_service_protocol_still_interoperates() {
+async fn member_file_does_not_fall_back_to_the_dedicated_service_protocol() {
+    use miopunch_native_probe::file_transfer::FileState;
+
     let relay = relay().await;
-    let Pair {
-        root,
-        provider,
-        consumer,
-        target,
-    } = Pair::admit(relay.http_url().unwrap()).await;
-    provider
-        .enable_files(root.path().join("receive"))
-        .await
-        .unwrap();
+    let Pair { root, provider, consumer, target } = Pair::admit(relay.http_url().unwrap()).await;
+    provider.enable_files(root.path().join("receive")).await.unwrap();
     consumer.sync_services(target.clone()).await.unwrap();
     provider.close().await.unwrap();
-    let node = NativeNetwork::open(root.path().join("provider"))
-        .await
-        .unwrap();
-    node.admission_gate()
-        .register_protocol(FILE_ALPN, ProtocolScope::Member);
-    let endpoint = node
-        .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
-        .await
-        .unwrap();
+    let node = NativeNetwork::open(root.path().join("provider")).await.unwrap();
+    node.admission_gate().register_protocol(FILE_ALPN, ProtocolScope::Member);
+    let endpoint = node.bind_configured_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
     endpoint.endpoint().set_alpns(vec![FILE_ALPN.to_vec()]);
-    let path = root.path().join("compatible.bin");
-    let bytes = b"regular file bytes on a dedicated ALPN";
-    std::fs::write(&path, bytes).unwrap();
+    let path = root.path().join("not-sent.bin");
+    std::fs::write(&path, b"members require a paired file channel").unwrap();
     let task = consumer.send_file(target, path).await.unwrap();
-    timeout(Duration::from_secs(15), async {
-        let connection = loop {
-            if let Ok(connection) = endpoint.endpoint().accept().await.unwrap().await {
-                break connection;
+    timeout(Duration::from_secs(70), async {
+        let old_protocol = async {
+            while let Some(incoming) = endpoint.endpoint().accept().await {
+                if let Ok(connection) = incoming.await {
+                    panic!("member fell back to dedicated ALPN {:?}", connection.alpn());
+                }
             }
         };
-        assert_eq!(connection.alpn(), FILE_ALPN);
-        assert_eq!(connection.remote_id(), consumer.address().id);
-        let mut stream = DataStream::accept(&connection).await.unwrap();
-        let offer: FileOffer = serde_json::from_slice(&stream.read_chunk().await.unwrap()).unwrap();
-        assert_eq!(offer.size, bytes.len() as u64);
-        stream
-            .write_chunk(br#"{"type":"ready","offset":0}"#)
-            .await
-            .unwrap();
-        assert_eq!(stream.read_chunk().await.unwrap(), bytes);
-        assert!(stream.read_chunk().await.unwrap().is_empty());
-        let receipt = FileReceipt {
-            saved_name: offer.name.clone(),
-            id: offer.id,
-            size: offer.size,
-            sha256: offer.sha256,
+        let task_outcome = async {
+            loop {
+                if let Some(status) = consumer.file_tasks().into_iter().find(|s| s.id == task)
+                    && status.state.terminal()
+                {
+                    assert_eq!(status.state, FileState::NotSent);
+                    assert_eq!(status.attempts, 0);
+                    assert!(status.receipt.is_none());
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
         };
-        let saved =
-            serde_json::to_vec(&serde_json::json!({"type": "saved", "receipt": receipt})).unwrap();
-        stream.write_chunk(&saved).await.unwrap();
-        stream.finish().unwrap();
-        connection.closed().await;
-        wait_until(|| {
-            consumer
-                .file_tasks()
-                .iter()
-                .any(|status| status.id == task && status.receipt.as_ref() == Some(&receipt))
-        })
-        .await;
-    })
-    .await
-    .unwrap();
+        tokio::select! { biased; _ = old_protocol => panic!("test endpoint closed"), _ = task_outcome => {} }
+    }).await.unwrap();
     consumer.close().await.unwrap();
     endpoint.close().await;
     node.close().await;
