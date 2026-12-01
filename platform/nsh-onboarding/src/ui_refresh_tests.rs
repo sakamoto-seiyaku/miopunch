@@ -14,12 +14,27 @@ use super::*;
 fn ReadyDuringRefresh() -> impl IntoElement {
     let stage = Snapshot {
         stage: Stage::Ready,
-        devices: vec![node::Device {
-            id: "local-device".into(),
-            display_name: Some("Local device".into()),
-            own: true,
-            administrator: false,
+        devices: vec![
+            node::Device {
+                id: "local-device".into(),
+                display_name: Some("Local device".into()),
+                own: true,
+                administrator: true,
+            },
+            node::Device {
+                id: "remote-device".into(),
+                display_name: Some("Original peer".into()),
+                own: false,
+                administrator: false,
+            },
+        ],
+        requests: vec![node::PendingRequest {
+            applicant: "pending-device".into(),
+            id: "pending-request".into(),
+            display_name: None,
         }],
+        administrator: true,
+        holds_genesis: true,
         message: "Initial status".into(),
         ..Default::default()
     };
@@ -46,8 +61,19 @@ fn ReadyDuringRefresh() -> impl IntoElement {
         recovery_exported: signal(false),
     };
     element::set_interval(Duration::from_secs(2), move || {
-        ui.state
-            .update(|snapshot| snapshot.message = "Updated status".into());
+        ui.state.update(|snapshot| {
+            if snapshot.message == "Initial status" {
+                snapshot.message = "Updated status".into();
+            } else {
+                snapshot.devices[1].display_name = Some("Renamed peer".into());
+                snapshot.devices.push(node::Device {
+                    id: "another-device".into(),
+                    display_name: Some("New peer".into()),
+                    own: false,
+                    administrator: false,
+                });
+            }
+        });
     });
     view()
         .child(ui.screen_region())
@@ -55,7 +81,7 @@ fn ReadyDuringRefresh() -> impl IntoElement {
 }
 
 #[test]
-fn ready_navigation_survives_status_refresh() {
+fn ready_screen_keeps_unchanged_controls_during_refresh() {
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
     let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(480.0)));
@@ -69,21 +95,20 @@ fn ready_navigation_survives_status_refresh() {
             _ => None,
         })
         .collect();
-    let label = initial
-        .items
-        .iter()
-        .find_map(|item| match item {
-            MountItem::Text { id, text, .. } if text.text == "剪贴板" => Some(*id),
+    let press_node = |label| {
+        let label_node = initial.items.iter().find_map(|item| match item {
+            MountItem::Text { id, text, .. } if text.text == label => Some(*id),
             _ => None,
-        })
-        .expect("real clipboard navigation label");
-    let control = std::iter::successors(Some(label), |node| parents.get(node).copied())
-        .find(|node| {
-            initial.items.iter().any(|item| {
-                matches!(item, MountItem::Events { id, events } if id == node && events.contains(EventKind::Press))
+        });
+        std::iter::successors(label_node, |node| parents.get(node).copied())
+            .find(|node| {
+                initial.items.iter().any(|item| {
+                    matches!(item, MountItem::Events { id, events } if id == node && events.contains(EventKind::Press))
+                })
             })
-        })
-        .expect("press node for the original navigation control");
+            .unwrap_or_else(|| panic!("original press node for {label}"))
+    };
+    let controls = ["剪贴板", "保存别名", "移除设备", "允许加入"].map(press_node);
 
     core.run_component_tasks();
     clock.advance_to(clock.now() + Duration::from_secs(2));
@@ -96,10 +121,33 @@ fn ready_navigation_survives_status_refresh() {
         !refreshed
             .items
             .iter()
-            .any(|item| { matches!(item, MountItem::Delete { id } if *id == control) }),
-        "status refresh deleted the unchanged navigation press node {control}"
+            .any(|item| { matches!(item, MountItem::Delete { id } if controls.contains(id)) }),
+        "status refresh deleted unchanged controls"
     );
-    assert!(core.component_event(control, EventKind::Press, &EventPayload::None));
+
+    clock.advance_to(clock.now() + Duration::from_secs(2));
+    core.run_component_tasks();
+    let refreshed = core.commit().expect("device refresh applied");
+    for label in ["Renamed peer", "New peer"] {
+        assert!(refreshed.items.iter().any(|item| {
+            matches!(item, MountItem::Text { text, .. } if text.text.contains(label))
+        }));
+    }
+    for (label, node) in ["剪贴板", "保存别名", "移除设备", "允许加入"]
+        .into_iter()
+        .zip(controls)
+    {
+        assert!(
+            !refreshed
+                .items
+                .iter()
+                .any(|item| { matches!(item, MountItem::Delete { id } if *id == node) }),
+            "unrelated device refresh deleted the original {label} press node {node}"
+        );
+    }
+    let [navigation, save_alias, ..] = controls;
+    assert!(core.component_event(save_alias, EventKind::Press, &EventPayload::None));
+    assert!(core.component_event(navigation, EventKind::Press, &EventPayload::None));
     let navigated = core.commit().expect("original control navigated");
     assert!(navigated.items.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text == "剪贴板状态暂不可用。")

@@ -17,7 +17,7 @@ use miopunch_native_probe::device_operation::DeviceAction;
 use node::{Action, Snapshot, Stage, Worker, worker};
 use nsh_base::{button, input, theme};
 use nsh_core::{
-    element::{self, AnyElement, ImageSrc, dynamic, next_url_scheme_open, pick_paths, when},
+    element::{self, AnyElement, ImageSrc, dynamic, each, next_url_scheme_open, pick_paths, when},
     file_dialog::{FileFilter, OpenDialog},
     prelude::*,
 };
@@ -98,15 +98,6 @@ enum Tab {
     Links,
 }
 
-#[derive(Clone, PartialEq)]
-struct DevicePage {
-    requests: Vec<node::PendingRequest>,
-    devices: Vec<node::Device>,
-    has_device_alias: bool,
-    administrator: bool,
-    holds_genesis: bool,
-}
-
 impl Ui {
     fn send(&self, action: Action) {
         self.message.set(String::new());
@@ -125,8 +116,8 @@ impl Ui {
         })
     }
 
-    fn edit_alias(self, has_device_alias: bool) -> AnyElement {
-        let mut editor = view()
+    fn edit_alias(self) -> AnyElement {
+        view()
             .gap_2()
             .child(
                 input()
@@ -136,14 +127,17 @@ impl Ui {
             )
             .child(control("保存别名", move || {
                 self.send(Action::SaveAlias(self.current_alias_input()))
-            }));
-        if has_device_alias {
-            editor = editor.child(control("使用机器名", move || {
-                self.alias_edit.set(None);
-                self.send(Action::UseSystemName);
-            }));
-        }
-        editor.into_element()
+            }))
+            .child(when(
+                move || self.state.with(|state| state.has_device_alias),
+                move || {
+                    control("使用机器名", move || {
+                        self.alias_edit.set(None);
+                        self.send(Action::UseSystemName);
+                    })
+                },
+            ))
+            .into_element()
     }
 
     fn load_link(&self, link: String) {
@@ -333,18 +327,7 @@ impl Ui {
 
     fn ready_page(self, tab: Tab) -> AnyElement {
         match tab {
-            Tab::Devices => {
-                let page = computed(move || {
-                    self.state.with(|state| DevicePage {
-                        requests: state.requests.clone(),
-                        devices: state.devices.clone(),
-                        has_device_alias: state.has_device_alias,
-                        administrator: state.administrator,
-                        holds_genesis: state.holds_genesis,
-                    })
-                });
-                dynamic(move || self.devices(page.get()))
-            }
+            Tab::Devices => self.devices(),
             Tab::Add => {
                 let code = computed(move || self.state.with(|state| state.code.clone()));
                 view()
@@ -400,93 +383,39 @@ impl Ui {
         }
     }
 
-    fn devices(self, state: DevicePage) -> AnyElement {
-        let mut pane = view().gap_3();
-        for pending in state.requests {
-            let label = name_and_short_id(&pending.applicant, pending.display_name.as_deref());
-            let id = pending.applicant;
-            let request = pending.id;
-            let reject_id = id.clone();
-            let reject_request = request.clone();
-            pane = pane.child(
-                view()
-                    .p_3()
-                    .gap_2()
-                    .rounded(px(8.0))
-                    .bg(move || theme().muted)
-                    .child(text(format!("设备 {label} 请求加入")))
-                    .child(
-                        view()
-                            .flex_row()
-                            .gap_2()
-                            .child(control("允许加入", move || {
-                                self.send(Action::Decide(id.clone(), request.clone(), true))
-                            }))
-                            .child(control("拒绝", move || {
-                                self.send(Action::Decide(
-                                    reject_id.clone(),
-                                    reject_request.clone(),
-                                    false,
-                                ))
-                            })),
-                    ),
-            );
-        }
-        for device in &state.devices {
-            let role = if device.administrator {
-                "管理员"
-            } else {
-                "成员"
-            };
-            let name = if device.own {
-                "本机"
-            } else {
-                "已加入设备"
-            };
-            let label = name_and_short_id(&device.id, device.display_name.as_deref());
-            let mut row = view()
-                .p_3()
-                .gap_2()
-                .rounded(px(8.0))
-                .bg(move || theme().muted)
-                .child(text(format!("{name} {label} · {role}")));
-            if device.own {
-                row = row.child(self.edit_alias(state.has_device_alias));
-            } else if state.administrator {
-                if state.holds_genesis {
-                    let action = if device.administrator {
-                        DeviceAction::DemoteAdministrator
-                    } else {
-                        DeviceAction::AppointAdministrator
-                    };
-                    let target = device.id.clone();
-                    row = row.child(control(action_label(action), move || {
-                        self.confirmation.set(Some((target.clone(), action)))
-                    }));
-                }
-                if !device.administrator || state.holds_genesis {
-                    let target = device.id.clone();
-                    row = row.child(control("移除设备", move || {
-                        self.confirmation
-                            .set(Some((target.clone(), DeviceAction::RemoveMember)))
-                    }));
-                }
-            }
-            pane = pane.child(row);
-        }
-        if let Some((device, action)) = self.confirmation.get() {
-            let display_name = state.devices.iter()
-                .find(|entry| entry.id == device)
-                .and_then(|entry| entry.display_name.as_deref());
-            pane = pane.child(
-                view()
-                    .gap_2()
-                    .child(text(format!(
-                        "确认{} {}？",
-                        action_label(action),
-                        name_and_short_id(&device, display_name)
-                    )))
-                    .child(
+    fn devices(self) -> AnyElement {
+        let requests = computed(move || self.state.with(|state| state.requests.clone()));
+        let devices = computed(move || self.state.with(|state| state.devices.clone()));
+        view()
+            .gap_3()
+            .child(each(
+                requests,
+                |pending| (pending.applicant.clone(), pending.id.clone()),
+                move |pending, _| self.pending_request(pending),
+            ))
+            .child(each(
+                devices,
+                |device| device.id.clone(),
+                move |device, _| self.device_row(device),
+            ))
+            .child(dynamic(move || {
+                let (device, action) = self.confirmation.get()?;
+                let named_device = device.clone();
+                let description = move || {
+                    devices.with(|devices| {
+                        let display_name = devices
+                            .iter()
+                            .find(|entry| entry.id == named_device)
+                            .and_then(|entry| entry.display_name.as_deref());
+                        format!(
+                            "确认{} {}？",
+                            action_label(action),
+                            name_and_short_id(&named_device, display_name)
+                        )
+                    })
+                };
+                Some(
+                    view().gap_2().child(text(description)).child(
                         view()
                             .flex_row()
                             .gap_2()
@@ -496,9 +425,99 @@ impl Ui {
                             }))
                             .child(control("取消", move || self.confirmation.set(None))),
                     ),
-            );
-        }
-        pane.into_element()
+                )
+            }))
+            .into_element()
+    }
+
+    fn pending_request(self, pending: ReadSignal<node::PendingRequest>) -> AnyElement {
+        // `each` keys this row by applicant and request ID, which stay fixed for these actions.
+        let decision = move |allow| {
+            pending.with_untracked(|request| {
+                self.send(Action::Decide(
+                    request.applicant.clone(),
+                    request.id.clone(),
+                    allow,
+                ));
+            });
+        };
+        view()
+            .p_3()
+            .gap_2()
+            .rounded(px(8.0))
+            .bg(move || theme().muted)
+            .child(text(move || {
+                pending.with(|pending| {
+                    let label =
+                        name_and_short_id(&pending.applicant, pending.display_name.as_deref());
+                    format!("设备 {label} 请求加入")
+                })
+            }))
+            .child(
+                view()
+                    .flex_row()
+                    .gap_2()
+                    .child(control("允许加入", move || decision(true)))
+                    .child(control("拒绝", move || decision(false))),
+            )
+            .into_element()
+    }
+
+    fn device_row(self, device: ReadSignal<node::Device>) -> AnyElement {
+        let manage = move |action| {
+            let id = device.with_untracked(|device| device.id.clone());
+            control(action_label(action), move || {
+                self.confirmation.set(Some((id.clone(), action)));
+            })
+        };
+        let remote = move || device.with(|device| !device.own);
+        let administrator = move || device.with(|device| device.administrator);
+        view()
+            .p_3()
+            .gap_2()
+            .rounded(px(8.0))
+            .bg(move || theme().muted)
+            .child(text(move || {
+                device.with(|device| {
+                    let role = if device.administrator {
+                        "管理员"
+                    } else {
+                        "成员"
+                    };
+                    let name = if device.own {
+                        "本机"
+                    } else {
+                        "已加入设备"
+                    };
+                    let label = name_and_short_id(&device.id, device.display_name.as_deref());
+                    format!("{name} {label} · {role}")
+                })
+            }))
+            .child(when(move || !remote(), move || self.edit_alias()))
+            .child(when(
+                move || {
+                    remote()
+                        && self
+                            .state
+                            .with(|state| state.administrator && state.holds_genesis)
+                },
+                move || {
+                    when(administrator, move || {
+                        manage(DeviceAction::DemoteAdministrator)
+                    })
+                    .otherwise(move || manage(DeviceAction::AppointAdministrator))
+                },
+            ))
+            .child(when(
+                move || {
+                    remote()
+                        && self.state.with(|state| {
+                            state.administrator && (state.holds_genesis || !administrator())
+                        })
+                },
+                move || manage(DeviceAction::RemoveMember),
+            ))
+            .into_element()
     }
 
     fn screen(self, stage: Stage) -> AnyElement {
@@ -535,18 +554,15 @@ impl Ui {
                     }))
                     .into_element()
             }
-            Stage::Joining | Stage::Saving => {
-                let has_alias = computed(move || self.state.with(|state| state.has_device_alias));
-                view()
-                    .gap_3()
-                    .child(text(if stage == Stage::Joining {
-                        "正在联系邀请设备，等待管理员批准。"
-                    } else {
-                        "已批准，正在保存入网资料。"
-                    }))
-                    .child(dynamic(move || self.edit_alias(has_alias.get())))
-                    .into_element()
-            }
+            Stage::Joining | Stage::Saving => view()
+                .gap_3()
+                .child(text(if stage == Stage::Joining {
+                    "正在联系邀请设备，等待管理员批准。"
+                } else {
+                    "已批准，正在保存入网资料。"
+                }))
+                .child(self.edit_alias())
+                .into_element(),
             Stage::Rejected => view()
                 .gap_3()
                 .child(text("这次加入申请已被拒绝。"))
