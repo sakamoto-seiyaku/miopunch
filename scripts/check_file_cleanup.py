@@ -316,6 +316,7 @@ class CleanupRunner(PersistenceRunner):
         browser = self.browser_member(native, "cleanup-browser")
         folder = Path(self.enable(native, "cleanup-browser-native"))
         self.browser.call(browser, "enable_files")
+        self.wait_browser_relay_home(browser)
         native.call("service_sync", address=dict(id=self.browser_nodes[browser], addrs=[{"Relay": self.relay_url}]))
         original, expected = self.generate(native, "saved-in-opfs.bin", 85079)
         complete = self.send(native, browser, original)
@@ -327,7 +328,7 @@ class CleanupRunner(PersistenceRunner):
         task = self.send(native, browser, source)
         self.wait_live(native, browser, task)
         native.call("file_cut", task=task)
-        _, prefix = self.pause(native, browser, task, size)
+        paused, prefix = self.pause(native, browser, task, size)
         with Path(source).open("rb") as original_file:
             assert self.browser.call(browser, "file_partial_hash", task, prefix["bytes"]) == {
                 "size": prefix["bytes"], "sha256": hashlib.sha256(original_file.read(prefix["bytes"])).hexdigest(),
@@ -338,21 +339,28 @@ class CleanupRunner(PersistenceRunner):
         self.wait_removed(browser, task, lambda: ".partial-" + task in self.browser.call(browser, "file_list"))
         self.browser.call(browser, "file_task_view_gone", task)
         self.browser.call(browser, "enable_files")
-        # A still knows the connection terminated by the previous Chromium
-        # process. Reopen A's own profile as well so the acceptance checks a
-        # newly qualified member session and both sides' durable task state.
-        native.stop()
-        self.hosts.remove(native)
-        native = self.reopen_native(native, "after-opfs-clear")
+        # Keep the original Native owner and exercise its very first business
+        # request against the reopened profile, without a Browser warm-up Ping.
         address = dict(id=self.browser_nodes[browser], addrs=[{"Relay": self.relay_url}])
         native.call("service_sync", address=address)
-        assert json.loads(self.browser.call(browser, "ping", native.node))["reply"] == "PONG"
-        assert native.call("ping", address=address)["reply"] == "PONG"
+        ping = native.call("ping", address=address)
+        assert ping["reply"] == "PONG", ping
+        connection = ping["transport"]["connection"]
+        original = paused["transport"]["connection"]
+        assert connection != original, ping
+        assert self.task(native, task)["state"] == "paused"
         native.call("file_continue", task=task)
         restart = self.wait_restart_required(native, task)
         assert self.browser.call(browser, "file_list") == ["saved-in-opfs.bin"]
         assert self.browser.call(browser, "file_hash", "saved-in-opfs.bin", False) == expected
-        self.record(browser, "cleared_owned_opfs_after_chromium_restart", {"task": task, "bytes": prefix["bytes"], "sender": restart})
+        # A plain redial after the original timed out is not this regression.
+        replacements = [json.loads(line) for line in (self.output / (native.label + ".stderr")).read_text().splitlines()
+                        if '"result":"original-replaced"' in line]
+        assert any(row["stableId"] == connection and row["detail"]["previousStableId"] == original
+                   for row in replacements), (original, connection, replacements)
+        self.record(browser, "cleared_owned_opfs_after_chromium_restart", {
+            "task": task, "bytes": prefix["bytes"], "sender": restart, "ping": ping, "originalConnection": original,
+        })
 
     def browser_abandon(self):
         native = self.native_creator("browser-abandon-provider")

@@ -88,6 +88,53 @@ async fn application_standby_tcp_retry_is_independent_of_sync() {
 }
 
 #[tokio::test]
+async fn same_identity_candidate_cannot_replace_a_responsive_member_session() {
+    use iroh::{Endpoint, endpoint::presets};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut left = NativeNetwork::create(directory.path().join("left")).await.unwrap();
+    let right = join(&mut left, &directory.path().join("right")).await;
+    for node in [&left, &right] {
+        let mut config = node.resource_configuration().unwrap();
+        config.replacement = Some(vec![]);
+        node.save_resource_configuration(&config).unwrap();
+    }
+    let builder = || Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))
+        .unwrap();
+    let deadline = Duration::from_secs(5);
+    let a = left.bind_member_fusion_endpoint_with(builder(), deadline).await.unwrap();
+    let b = right.bind_member_fusion_endpoint_with(builder(), deadline).await.unwrap();
+    let (a_session, b_session) = tokio::join!(a.connect(b.addr()), b.accept());
+    let a_session = a_session.unwrap();
+    let b_session = b_session.unwrap().unwrap();
+    let mut outbound = a_session.open_bi().await.unwrap();
+    outbound.streams().0.write_all(b"before").await.unwrap();
+    let mut inbound = b_session.accept_bi().await.unwrap();
+    let mut before = [0; 6];
+    inbound.streams().1.read_exact(&mut before).await.unwrap();
+    assert_eq!(&before, b"before");
+
+    // Both authenticated chooser roles see an admissible fresh endpoint with
+    // the original identity but no established session of its own.
+    for (node, survivor, incumbent) in [(&left, &b, &b_session), (&right, &a, &a_session)] {
+        let duplicate = node.bind_member_fusion_endpoint_with(builder(), deadline).await.unwrap();
+        let error = duplicate.connect(survivor.addr()).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists, "{error}");
+        assert_eq!(survivor.selected_connection(duplicate.id()).unwrap().stable_id(), incumbent.stable_id());
+        assert!(incumbent.close_reason().is_none());
+        duplicate.close().await;
+    }
+
+    inbound.streams().0.write_all(b"after").await.unwrap();
+    let mut after = [0; 5];
+    outbound.streams().1.read_exact(&mut after).await.unwrap();
+    assert_eq!(&after, b"after");
+    tokio::join!(a.close(), b.close());
+}
+
+#[tokio::test]
 async fn live_member_repairs_over_its_original_control_and_keeps_the_stream() {
     use iroh::endpoint::{BeforeConnectOutcome, EndpointHooks};
     use iroh::{EndpointAddr, TransportAddr};

@@ -1535,8 +1535,12 @@ async fn describe_display(
             return Err(DesktopInputIssue::PermissionDenied.into());
         }
         let connection = owner
-            .selected_connection(address.id)
+            .reuse_until(address.id, tokio::time::Instant::now() + FOCUS_TIMEOUT)
+            .await?
             .ok_or("member offline")?;
+        if !gate.member_contact_allowed(address.id) {
+            return Err(DesktopInputIssue::PermissionDenied.into());
+        }
         ServiceContact::Member(connection)
             .open(MemberService::DesktopInput)
             .await?

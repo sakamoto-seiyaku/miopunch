@@ -47,6 +47,9 @@ class PersistenceRunner(ResumeRunner):
 
     def reopen_browser(self, browser, task, restart_process):
         assert self.browser.call(browser, "reopen_file_task_view", task, restart_process) == self.browser_nodes[browser]
+        self.wait_browser_relay_home(browser)
+
+    def wait_browser_relay_home(self, browser):
         # A previously admitted browser can show the durable task while still
         # offline. Do not spend the original service deadline before its own
         # permitted relay carrier reports that it is connected and published.

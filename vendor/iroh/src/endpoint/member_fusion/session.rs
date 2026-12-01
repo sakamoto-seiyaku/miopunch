@@ -1,4 +1,6 @@
 //! Shared member selection and simultaneous-dial arbitration.
+use std::sync::atomic::Ordering;
+
 use super::*;
 
 /// Admission-stage messages on one TLS-authenticated candidate.
@@ -20,6 +22,11 @@ pub enum MemberFusionEvent {
     CommitReceived,
     /// The candidate was superseded by the selected connection.
     Superseded,
+    /// A fully released candidate replaced a still-open original.
+    OriginalReplaced {
+        /// The local stable ID of the retired connection.
+        previous: usize,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -28,23 +35,106 @@ pub(super) struct Peer {
     pub(super) changed: watch::Sender<()>,
 }
 
+pub(super) enum AvailableSession {
+    Ready(MemberConnection),
+    CheckingOriginal,
+    StalledWithCandidate,
+    Absent,
+}
+
+impl AvailableSession {
+    pub(super) fn checking_original(&self) -> bool {
+        matches!(self, Self::CheckingOriginal | Self::StalledWithCandidate)
+    }
+
+    pub(super) async fn changed(self, watch: &mut watch::Receiver<()>) {
+        if matches!(self, Self::StalledWithCandidate) {
+            tokio::select! {
+                _ = watch.changed() => {},
+                // The original can get an ACK before admission advances.
+                _ = time::sleep(Duration::from_millis(20)) => {},
+            }
+        } else {
+            let _ = watch.changed().await;
+        }
+    }
+}
+
+pub(super) enum Acquisition<D> {
+    Reused(MemberConnection),
+    Dial(D),
+}
+
+impl Peer {
+    pub(super) async fn reuse_or_dial<D>(
+        &self,
+        start: impl FnOnce(&mut PeerState) -> D,
+    ) -> Acquisition<D> {
+        let mut changed = self.changed.subscribe();
+        loop {
+            let availability = {
+                let mut state = self.state.lock().expect("member peer lock");
+                match state.availability() {
+                    AvailableSession::Ready(connection) => return Acquisition::Reused(connection),
+                    AvailableSession::Absent => return Acquisition::Dial(start(&mut state)),
+                    pending => pending,
+                }
+            };
+            availability.changed(&mut changed).await;
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct PeerState {
     pub(super) dial: Option<Arc<Dial>>,
     pub(super) incoming: usize,
+    pub(super) candidates: usize,
     #[cfg(not(wasm_browser))]
     pub(super) incoming_attempt_id: Option<usize>,
     pub(super) preferred: Vec<Qualification>,
     pub(super) selection: Option<usize>,
     pub(super) live: Option<MemberConnection>,
+    replacement_checks: Vec<usize>,
 }
 
 impl PeerState {
-    pub(super) fn connection(&self) -> Option<MemberConnection> {
+    pub(super) fn availability(&self) -> AvailableSession {
+        let incumbent = self.incumbent();
+        if let Some(original) = incumbent {
+            if self.replacement_checks.contains(&original.stable_id()) {
+                AvailableSession::CheckingOriginal
+            } else if self.candidates != 0 && original.has_stalled_ack() {
+                AvailableSession::StalledWithCandidate
+            } else {
+                AvailableSession::Ready(original)
+            }
+        } else if self.replacement_checks.is_empty() {
+            AvailableSession::Absent
+        } else {
+            AvailableSession::CheckingOriginal
+        }
+    }
+
+    pub(super) fn incumbent(&self) -> Option<MemberConnection> {
         self.live
             .as_ref()
             .filter(|live| live.close_reason().is_none())
             .cloned()
+    }
+
+    fn can_select(&self, original: Option<usize>) -> bool {
+        self.incumbent()
+            .is_none_or(|current| Some(current.stable_id()) == original)
+    }
+
+    fn end_replacement_check(&mut self, original: usize) {
+        let position = self
+            .replacement_checks
+            .iter()
+            .position(|id| *id == original)
+            .expect("an owned replacement check is registered");
+        self.replacement_checks.swap_remove(position);
     }
 
     pub(super) fn preferred_binding(&self) -> Option<CandidateBinding> {
@@ -120,6 +210,7 @@ pub(in crate::endpoint) struct Candidate {
     #[cfg(not(wasm_browser))]
     pub(in crate::endpoint) incoming_attempt_id: Option<usize>,
     pub(super) qualified: Option<CandidateBinding>,
+    pub(super) checked_original: Option<usize>,
     pub(super) shutdown: CancellationToken,
     pub(super) retention: MemberRetention,
     pub(super) handoff_timeout: Duration,
@@ -129,32 +220,41 @@ pub(in crate::endpoint) struct Candidate {
 
 impl Drop for Candidate {
     fn drop(&mut self) {
-        if self.incoming || self.qualified.is_some() {
-            let mut state = self.peer.state.lock().expect("member peer lock");
-            if self.incoming {
-                state.incoming -= 1;
-                #[cfg(not(wasm_browser))]
-                if state.incoming == 0 {
-                    state.incoming_attempt_id = None;
-                }
+        let mut state = self.peer.state.lock().expect("member peer lock");
+        state.candidates -= 1;
+        if let Some(original) = self.checked_original {
+            state.end_replacement_check(original);
+        }
+        if self.incoming {
+            state.incoming -= 1;
+            #[cfg(not(wasm_browser))]
+            if state.incoming == 0 {
+                state.incoming_attempt_id = None;
             }
+        }
+        if let Some(binding) = self.qualified {
             state
                 .preferred
-                .retain(|preferred| Some(preferred.binding) != self.qualified);
-            self.peer.changed.send_modify(|_| {});
+                .retain(|preferred| preferred.binding != binding);
         }
+        self.peer.changed.send_modify(|_| {});
     }
 }
 
 pub(super) const BINDING_SIZE: usize = 16;
 pub(super) type CandidateBinding = [u8; BINDING_SIZE];
 pub(super) const STAGE: ControlMessageFormat = ControlMessageFormat::LengthPrefixed16 {
-    maximum: BINDING_SIZE,
+    maximum: BINDING_SIZE + 1,
 };
 pub(super) const QUALIFIED: &[u8] = b"\x01";
 pub(super) const UNAVAILABLE: &[u8] = b"\x00";
 pub(super) const COMMIT: &[u8] = b"\x02";
 pub(super) const SUPERSEDED: &[u8] = b"\x03";
+const REPLACE: &[u8] = b"\x04";
+const REPLACE_READY: &[u8] = b"\x05";
+const REPLACE_COMMITTED: &[u8] = b"\x06";
+const READY_WITH_ORIGINAL: u8 = 1;
+const REVERSE_READY_WITH_ORIGINAL_SIZE: usize = BINDING_SIZE + 1;
 pub(in crate::endpoint) const SUPERSEDED_REASON: &[u8] = b"member connection superseded";
 pub(in crate::endpoint) const MEMBER_ADMISSION_DENIED: &[u8] = b"member fusion admission denied";
 
@@ -258,6 +358,13 @@ impl Candidate {
         }
 
         let event = |event| policy.fusion_event(control, event);
+        let original = self
+            .peer
+            .state
+            .lock()
+            .expect("member peer lock")
+            .incumbent();
+        let original_id = original.as_ref().map(MemberConnection::stable_id);
         if local_is_larger {
             let exchange = control.open_control_exchange().await?;
             // A reverse READY may name the exact other connection that is
@@ -268,10 +375,13 @@ impl Candidate {
             } else {
                 self.preferred_binding()
             };
-            let ready = alternate
+            let mut ready = alternate
                 .as_ref()
-                .map_or(&[][..], |binding| binding.as_slice());
-            exchange.send_message(STAGE, ready).await?;
+                .map_or_else(Vec::new, |binding| binding.to_vec());
+            if original.is_some() {
+                ready.push(READY_WITH_ORIGINAL);
+            }
+            exchange.send_message(STAGE, &ready).await?;
             event(MemberFusionEvent::ReadySent);
             #[cfg(feature = "miopunch-test-hooks")]
             if let Some((gate, _)) = stale
@@ -280,12 +390,21 @@ impl Candidate {
                 gate.reverse_ready.notify_one();
             }
             return self
-                .finish_larger(control.stable_id(), &exchange, &event, preferred)
+                .finish_larger(
+                    control, policy, permit, &exchange, &event, preferred, original,
+                )
                 .await;
         }
 
         let exchange = control.accept_control_exchange().await?;
-        let ready = exchange.recv_message(STAGE).await?;
+        let mut ready = exchange.recv_message(STAGE).await?;
+        let peer_has_original = match ready.len() {
+            0 | BINDING_SIZE => false,
+            1 | REVERSE_READY_WITH_ORIGINAL_SIZE if ready.pop() == Some(READY_WITH_ORIGINAL) => {
+                true
+            }
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
         let alternate = match ready.as_slice() {
             [] => None,
             binding if self.incoming => {
@@ -301,51 +420,86 @@ impl Candidate {
         {
             gate.reverse_ready.notify_one();
         }
+        // An ordinary duplicate cannot replace a carrier held on both ends.
+        // If only one owner holds it, that owner must find no return path on
+        // the original before either end can commit this qualified candidate.
+        if original.is_some() && peer_has_original {
+            return reject_candidate(&exchange, &event).await;
+        }
+        let mut proof = if let Some(original) = &original {
+            let Some(proof) = self.probe_original(original).await else {
+                return reject_candidate(&exchange, &event).await;
+            };
+            Some(proof)
+        } else {
+            None
+        };
         let selection = if self.incoming {
-            self.choose_reverse(control, &exchange, &event, alternate)
+            self.choose_reverse(control, &exchange, &event, alternate, original_id)
                 .await?
         } else {
-            self.reserve(control.stable_id()).await
+            self.reserve(control.stable_id(), original_id).await
         };
         if let Some(selection) = selection {
-            permit.check(control).await?;
-            if !policy.is_current(control) {
-                return Err(if control.close_reason().is_some() {
-                    io::ErrorKind::ConnectionAborted
-                } else {
-                    io::ErrorKind::PermissionDenied
+            if original.is_some() || peer_has_original {
+                exchange.send_message(STAGE, REPLACE).await?;
+                match exchange.recv_message(STAGE).await?.as_slice() {
+                    REPLACE_READY => {}
+                    SUPERSEDED => {
+                        event(MemberFusionEvent::Superseded);
+                        return Err(superseded());
+                    }
+                    _ => return Err(io::ErrorKind::InvalidData.into()),
                 }
-                .into());
+            }
+            check_candidate(control, policy, permit).await?;
+            if let Some(proof) = &mut proof
+                && proof.confirm_unresponsive().await == OriginalReachability::Responsive
+            {
+                self.clear_original_check();
+                return reject_candidate(&exchange, &event).await;
             }
             exchange.send_message(STAGE, COMMIT).await?;
-            exchange.finish_send().await?;
             event(MemberFusionEvent::Committed);
+            if peer_has_original {
+                match exchange.recv_message(STAGE).await?.as_slice() {
+                    REPLACE_COMMITTED => {}
+                    SUPERSEDED => {
+                        event(MemberFusionEvent::Superseded);
+                        return Err(superseded());
+                    }
+                    _ => return Err(io::ErrorKind::InvalidData.into()),
+                }
+            }
+            exchange.finish_send().await?;
             #[cfg(feature = "miopunch-test-hooks")]
             if self.incoming {
                 self.signal_reverse_response();
             }
             return Ok(selection);
         }
-        exchange.send_message(STAGE, SUPERSEDED).await?;
-        event(MemberFusionEvent::Superseded);
-        let _ = exchange.finish_send_confirmed().await;
-        Err(superseded())
+        reject_candidate(&exchange, &event).await
     }
 
     pub(super) async fn finish_larger(
-        &self,
-        id: usize,
+        &mut self,
+        control: &ControlConnection,
+        policy: &dyn DynEndpointAdmission,
+        permit: &DataPathPermit,
         exchange: &ControlExchange,
         event: &(impl Fn(MemberFusionEvent) + Sync),
         preferred: bool,
+        original: Option<MemberConnection>,
     ) -> io::Result<Selection> {
+        let id = control.stable_id();
+        let original_id = original.as_ref().map(MemberConnection::stable_id);
         let mut message = exchange.recv_message(STAGE).await?;
         let mut reserved = None;
         if !preferred && let Ok(binding) = CandidateBinding::try_from(message.as_slice()) {
             // The answer and reservation share the same lock as preferred
             // qualification. A later candidate cannot make a negative answer stale.
             reserved = self
-                .when_unselected(|state| {
+                .when_selectable(original_id, |state| {
                     state
                         .preferred_at(binding)
                         .is_none()
@@ -362,22 +516,80 @@ impl Candidate {
             event(observed);
             message = exchange.recv_message(STAGE).await?;
         }
+        let replaces = message.as_slice() == REPLACE;
+        let mut proof = None;
+        if replaces {
+            if let Some(original) = &original {
+                proof = self.probe_original(original).await;
+                if proof.is_none() {
+                    return reject_candidate(exchange, event).await;
+                }
+            }
+            if reserved.is_none() {
+                reserved = self.reserve(id, original_id).await;
+            }
+            if reserved.is_none() {
+                return reject_candidate(exchange, event).await;
+            }
+            check_candidate(control, policy, permit).await?;
+            exchange.send_message(STAGE, REPLACE_READY).await?;
+            message = exchange.recv_message(STAGE).await?;
+        }
         match message.as_slice() {
-            COMMIT => {
+            COMMIT if original.is_none() || replaces => {
+                if let Some(proof) = &mut proof {
+                    check_candidate(control, policy, permit).await?;
+                    if proof.confirm_unresponsive().await == OriginalReachability::Responsive {
+                        self.clear_original_check();
+                        return reject_candidate(exchange, event).await;
+                    }
+                    // The holder has the final veto. The chooser must not
+                    // publish while that veto is still in flight.
+                    exchange.send_message(STAGE, REPLACE_COMMITTED).await?;
+                }
                 exchange.finish_send().await?;
                 event(MemberFusionEvent::CommitReceived);
                 if let Some(reserved) = reserved {
                     Ok(reserved)
                 } else {
-                    self.reserve(id).await.ok_or_else(superseded)
+                    self.reserve(id, None).await.ok_or_else(superseded)
                 }
             }
-            SUPERSEDED => {
+            COMMIT | SUPERSEDED => {
                 event(MemberFusionEvent::Superseded);
                 Err(superseded())
             }
             _ => Err(io::ErrorKind::InvalidData.into()),
         }
+    }
+
+    async fn probe_original(&mut self, original: &MemberConnection) -> Option<OriginalProbe> {
+        let id = original.stable_id();
+        {
+            let mut state = self.peer.state.lock().expect("member peer lock");
+            state.replacement_checks.push(id);
+            self.checked_original = Some(id);
+            self.peer.changed.send_modify(|_| {});
+        }
+        // Existing streams keep their carrier. New callers wait for this
+        // admitted candidate or for the original to prove it is still usable.
+        let mut probe = OriginalProbe::new(original.clone());
+        if probe.confirm_unresponsive().await == OriginalReachability::Responsive {
+            self.clear_original_check();
+            None
+        } else {
+            Some(probe)
+        }
+    }
+
+    fn clear_original_check(&mut self) {
+        let id = self
+            .checked_original
+            .take()
+            .expect("replacement probe registered");
+        let mut state = self.peer.state.lock().expect("member peer lock");
+        state.end_replacement_check(id);
+        self.peer.changed.send_modify(|_| {});
     }
 
     pub(super) async fn choose_reverse(
@@ -386,12 +598,13 @@ impl Candidate {
         exchange: &ControlExchange,
         event: &(impl Fn(MemberFusionEvent) + Sync),
         advertised: Option<CandidateBinding>,
+        original: Option<usize>,
     ) -> io::Result<Option<Selection>> {
         let id = control.stable_id();
         // The local qualifier and the fallback's choice share the same decision
         // point. Without a qualified local alternate, READY leads straight to COMMIT.
         let choice = self
-            .when_unselected(|state| {
+            .when_selectable(original, |state| {
                 if let Some(binding) =
                     advertised.filter(|binding| state.preferred_at(*binding).is_some())
                 {
@@ -426,8 +639,8 @@ impl Candidate {
                 binding
             }
         };
-        self.wait_for_preferred_candidate(binding).await;
-        Ok(self.reserve(id).await)
+        self.wait_for_preferred_candidate(binding, original).await;
+        Ok(self.reserve(id, original).await)
     }
 
     #[cfg(feature = "miopunch-test-hooks")]
@@ -472,7 +685,11 @@ impl Candidate {
             .preferred_binding()
     }
 
-    pub(super) async fn wait_for_preferred_candidate(&self, binding: CandidateBinding) {
+    pub(super) async fn wait_for_preferred_candidate(
+        &self,
+        binding: CandidateBinding,
+        original: Option<usize>,
+    ) {
         // The surrounding admission bounds the reverse candidate's wait. It
         // can resume if the exact preferred qualification ceases to be current.
         let mut changed = self.peer.changed.subscribe();
@@ -481,7 +698,7 @@ impl Candidate {
                 let state = self.peer.state.lock().expect("member peer lock");
                 let peer_choice = state.preferred_at(binding);
                 let Some(candidate) = peer_choice else { return };
-                if state.connection().is_some() {
+                if !state.can_select(original) {
                     return;
                 }
                 candidate.deadline
@@ -500,15 +717,16 @@ impl Candidate {
 
     // Wait for an in-flight selection to publish or abandon its reservation.
     // The surrounding admission future bounds this by the original deadline.
-    pub(super) async fn when_unselected<T>(
+    pub(super) async fn when_selectable<T>(
         &self,
+        original: Option<usize>,
         choose: impl FnOnce(&mut PeerState) -> T,
     ) -> Option<T> {
         let mut changed = self.peer.changed.subscribe();
         loop {
             {
                 let mut state = self.peer.state.lock().expect("member peer lock");
-                if state.connection().is_some() {
+                if !state.can_select(original) {
                     return None;
                 }
                 if state.selection.is_none() {
@@ -519,8 +737,8 @@ impl Candidate {
         }
     }
 
-    pub(super) async fn reserve(&self, id: usize) -> Option<Selection> {
-        self.when_unselected(|state| self.reserve_in(state, id))
+    pub(super) async fn reserve(&self, id: usize, original: Option<usize>) -> Option<Selection> {
+        self.when_selectable(original, |state| self.reserve_in(state, id))
             .await
     }
 
@@ -533,6 +751,124 @@ impl Candidate {
             handoff_timeout: self.handoff_timeout,
             shutdown: self.shutdown.clone(),
         }
+    }
+}
+
+async fn reject_candidate(
+    exchange: &ControlExchange,
+    event: &(impl Fn(MemberFusionEvent) + Sync),
+) -> io::Result<Selection> {
+    exchange.send_message(STAGE, SUPERSEDED).await?;
+    event(MemberFusionEvent::Superseded);
+    let _ = exchange.finish_send_confirmed().await;
+    Err(superseded())
+}
+
+async fn check_candidate(
+    control: &ControlConnection,
+    policy: &dyn DynEndpointAdmission,
+    permit: &DataPathPermit,
+) -> io::Result<()> {
+    permit.check(control).await?;
+    if !policy.is_current(control) {
+        return Err(if control.close_reason().is_some() {
+            io::ErrorKind::ConnectionAborted
+        } else {
+            io::ErrorKind::PermissionDenied
+        }
+        .into());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OriginalReachability {
+    Responsive,
+    Unresponsive,
+}
+
+struct OriginalProbe {
+    original: MemberConnection,
+    probes: Vec<(PathId, noq::PathProbe)>,
+    valid_after: Instant,
+}
+
+impl OriginalProbe {
+    fn new(original: MemberConnection) -> Self {
+        Self {
+            original,
+            probes: Vec::new(),
+            valid_after: Instant::now(),
+        }
+    }
+
+    async fn confirm_unresponsive(&mut self) -> OriginalReachability {
+        // The enclosing admission attempt owns the absolute deadline. An
+        // invalidated watermark or new binding needs a fresh, real probe.
+        loop {
+            if self.original.close_reason().is_some() {
+                return OriginalReachability::Unresponsive;
+            }
+            let paths = self.original.0.connection.paths();
+            self.probes
+                .retain(|(id, probe)| paths.get(*id).is_some() && probe.is_acknowledged().is_ok());
+            for path in paths.iter() {
+                if !self.probes.iter().any(|(id, _)| *id == path.id())
+                    && let Ok(probe) = path.start_fresh_probe()
+                {
+                    self.valid_after = self
+                        .valid_after
+                        .max(Instant::now() + ack_wait(path.stats()));
+                    self.probes.push((path.id(), probe));
+                }
+            }
+            let mut every_path_checked = self.probes.len() == paths.iter().len();
+            for (_, probe) in &self.probes {
+                match probe.is_acknowledged() {
+                    Ok(true) => return OriginalReachability::Responsive,
+                    Ok(false) => {}
+                    Err(_) => every_path_checked = false,
+                }
+            }
+            if every_path_checked && Instant::now() >= self.valid_after {
+                return OriginalReachability::Unresponsive;
+            }
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+fn ack_wait(stats: noq::PathStats) -> Duration {
+    Duration::from_secs(1).max(2 * stats.probe_timeout)
+}
+
+impl MemberConnection {
+    fn has_stalled_ack(&self) -> bool {
+        self.0.connection.paths().iter().any(|path| {
+            if !path.is_selected() {
+                return false;
+            }
+            let stats = path.stats();
+            stats
+                .ack_pending_since
+                .is_some_and(|pending| pending.elapsed() >= ack_wait(stats))
+        })
+    }
+
+    /// Whether this carrier was superseded by bilateral member selection.
+    pub fn was_superseded(&self) -> bool {
+        self.0.superseded.load(Ordering::Acquire)
+            || matches!(self.close_reason(), Some(ConnectionError::ApplicationClosed(closed))
+                if closed.error_code == 0u32.into() && closed.reason.as_ref() == SUPERSEDED_REASON)
+    }
+
+    fn retire_superseded(&self) -> Option<usize> {
+        if self.close_reason().is_some() {
+            return None;
+        }
+        self.0.superseded.store(true, Ordering::Release);
+        self.0.connection.close(0u32.into(), SUPERSEDED_REASON);
+        Some(self.stable_id())
     }
 }
 
@@ -559,6 +895,25 @@ pub(in crate::endpoint) struct Selection {
     pub(super) retention: MemberRetention,
     pub(super) handoff_timeout: Duration,
     pub(super) shutdown: CancellationToken,
+}
+
+impl Selection {
+    pub(super) fn install(&self, live: &MemberConnection) -> Option<usize> {
+        let previous = {
+            let mut state = self.peer.state.lock().expect("member peer lock");
+            let previous = state.live.replace(live.clone());
+            if live.side().is_server()
+                && let Some(dial) = &state.dial
+                && dial.race_routes
+            {
+                // Stop losing outbound route lanes after inbound selection.
+                dial.cancel.cancel();
+            }
+            previous
+        };
+        // Only the new selection is visible before closing the original.
+        previous.and_then(|original| original.retire_superseded())
+    }
 }
 
 impl Drop for Selection {

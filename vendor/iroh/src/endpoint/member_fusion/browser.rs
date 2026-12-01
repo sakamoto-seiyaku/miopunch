@@ -211,56 +211,58 @@ impl MemberFusionEndpoint {
     ) -> io::Result<MemberConnection> {
         let peer = self.0.fusion.peer(target.id);
         let mut changed = peer.changed.subscribe();
-        let dial = {
-            let mut state = peer.state.lock().expect("member peer lock");
-            if let Some(connection) = state.connection() {
-                return Ok(connection);
-            }
-            match state.dial.as_ref().and_then(|dial| dial.join()) {
-                Some(waiter) => waiter,
-                None => {
-                    let dial = Arc::new(Dial::new(self.0.fusion.shutdown.child_token(), false));
-                    let waiter = dial.join().expect("new dial");
-                    state.dial = Some(dial.clone());
-                    let endpoint = self.clone();
-                    let peer = peer.clone();
-                    n0_future::task::spawn(async move {
-                        let result = tokio::select! {
-                            _ = dial.cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),
-                            result = endpoint.dial_routes(target, candidates) => result,
-                        };
-                        let mut state = peer.state.lock().expect("member peer lock");
-                        dial.state.lock().expect("member dial lock").result =
-                            Some(result.map_err(Arc::new));
-                        if state
-                            .dial
-                            .as_ref()
-                            .is_some_and(|current| Arc::ptr_eq(current, &dial))
-                        {
-                            state.dial = None;
-                        }
-                        peer.changed.send_modify(|_| {});
-                    });
-                    waiter
-                }
-            }
-        };
         time::timeout(self.0.setup, async {
+            let acquisition = peer.reuse_or_dial(|state| {
+                match state.dial.as_ref().and_then(|dial| dial.join()) {
+                    Some(waiter) => waiter,
+                    None => {
+                        let dial = Arc::new(Dial::new(self.0.fusion.shutdown.child_token(), false));
+                        let waiter = dial.join().expect("new dial");
+                        state.dial = Some(dial.clone());
+                        let endpoint = self.clone();
+                        let peer = peer.clone();
+                        n0_future::task::spawn(async move {
+                            let result = tokio::select! {
+                                _ = dial.cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),
+                                result = endpoint.dial_routes(target, candidates) => result,
+                            };
+                            let mut state = peer.state.lock().expect("member peer lock");
+                            dial.state.lock().expect("member dial lock").result =
+                                Some(result.map_err(Arc::new));
+                            if state
+                                .dial
+                                .as_ref()
+                                .is_some_and(|current| Arc::ptr_eq(current, &dial))
+                            {
+                                state.dial = None;
+                            }
+                            peer.changed.send_modify(|_| {});
+                        });
+                        waiter
+                    }
+                }
+            }).await;
+            let dial = match acquisition {
+                Acquisition::Reused(connection) => return Ok(connection),
+                Acquisition::Dial(waiter) => waiter,
+            };
             loop {
-                {
+                let availability = {
                     let state = peer.state.lock().expect("member peer lock");
-                    if let Some(connection) = state.connection() {
+                    let availability = state.availability();
+                    if let AvailableSession::Ready(connection) = availability {
                         dial.0.satisfy();
                         return Ok(connection);
                     }
-                    if state.incoming == 0 {
+                    if state.incoming == 0 && !availability.checking_original() {
                         let result = dial.0.state.lock().expect("member dial lock");
                         if let Some(Err(error)) = &result.result {
                             return Err(io::Error::new(error.kind(), error.clone()));
                         }
                     }
-                }
-                changed.changed().await.map_err(io::Error::other)?;
+                    availability
+                };
+                availability.changed(&mut changed).await;
             }
         })
         .await
@@ -316,7 +318,9 @@ impl MemberFusionEndpoint {
             };
             match result {
                 Ok(connection) => {
-                    if let Some(connection) = connection.upgrade() {
+                    if let Some(connection) = connection.upgrade()
+                        && connection.connection.close_reason().is_none()
+                    {
                         return Some(Ok(MemberConnection(connection)));
                     }
                 }
@@ -353,13 +357,17 @@ impl Fusion {
     pub(super) fn candidate(&self, connection: &Connection) -> Candidate {
         let peer = self.peer(connection.remote_id());
         let incoming = connection.side().is_server();
-        if incoming {
-            peer.state.lock().expect("member peer lock").incoming += 1;
+        {
+            let mut state = peer.state.lock().expect("member peer lock");
+            state.candidates += 1;
+            state.incoming += usize::from(incoming);
         }
+        peer.changed.send_modify(|_| {});
         Candidate {
             peer,
             incoming,
             qualified: None,
+            checked_original: None,
             shutdown: self.shutdown.clone(),
             retention: self.retention,
             handoff_timeout: self.timeout,
@@ -401,9 +409,12 @@ impl Fusion {
         let live = MemberConnection(Arc::new(Live {
             connection: connection.clone(),
             activity,
+            superseded: Default::default(),
         }));
         live.0.activity.offer_standby();
-        selection.peer.state.lock().expect("member peer lock").live = Some(live.clone());
+        if let Some(previous) = selection.install(&live) {
+            policy.fusion_event(control, MemberFusionEvent::OriginalReplaced { previous });
+        }
         let _ = self.selected.send(Ok(Arc::downgrade(&live.0)));
         selection.peer.changed.send_modify(|_| {});
         let peer = selection.peer.clone();
@@ -437,6 +448,7 @@ async fn connection_closed(connection: MemberConnection) {
 struct Live {
     connection: Connection,
     activity: Arc<Activity>,
+    superseded: std::sync::atomic::AtomicBool,
 }
 #[derive(Clone, Debug)]
 /// An admitted browser member session with independently owned business streams.
@@ -461,10 +473,6 @@ impl MemberConnection {
     /// Return the transport termination reason, when closed.
     pub fn close_reason(&self) -> Option<ConnectionError> {
         self.0.connection.close_reason()
-    }
-    /// Whether deterministic member selection replaced this transport.
-    pub fn was_superseded(&self) -> bool {
-        matches!(self.close_reason(), Some(ConnectionError::ApplicationClosed(ref close)) if close.error_code == 0u32.into() && close.reason.as_ref() == SUPERSEDED_REASON)
     }
     /// Wait for the original transport to terminate.
     pub async fn closed(&self) -> ConnectionError {

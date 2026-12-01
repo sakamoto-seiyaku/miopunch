@@ -434,6 +434,7 @@ impl MemberFusionAdmission for Authorization {
     }
 
     fn selection_event(&self, connection: &ControlConnection, event: MemberFusionEvent) {
+        let mut detail = serde_json::Value::Null;
         let result = match event {
             MemberFusionEvent::ReadySent => "ready-sent",
             MemberFusionEvent::ReadyReceived => "ready-received",
@@ -443,12 +444,12 @@ impl MemberFusionAdmission for Authorization {
             MemberFusionEvent::Committed => "commit-sent",
             MemberFusionEvent::CommitReceived => "commit-received",
             MemberFusionEvent::Superseded => "superseded",
+            MemberFusionEvent::OriginalReplaced { previous } => {
+                detail = json!({"previousStableId": previous});
+                "original-replaced"
+            }
         };
-        attempt_log(connection).event(
-            "member-fusion-admission-stage",
-            result,
-            serde_json::Value::Null,
-        );
+        attempt_log(connection).event("member-fusion-admission-stage", result, detail);
     }
 }
 

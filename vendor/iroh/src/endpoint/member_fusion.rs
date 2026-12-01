@@ -988,7 +988,9 @@ impl MemberFusionEndpoint {
         self.reuse_inner(id, deadline, Some(observe)).await
     }
 
-    /// Read the current selection without starting or joining a dial.
+    /// Observe the current selection for diagnostics or path maintenance.
+    /// A pending replacement does not hide the original here; new business
+    /// should acquire a connection through [`Self::reuse_until`] or connect.
     pub fn selected_connection(&self, id: EndpointId) -> Option<MemberConnection> {
         self.inner.fusion.selected(id)
     }
@@ -1031,15 +1033,7 @@ impl MemberFusionEndpoint {
     ) -> io::Result<MemberConnection> {
         let owner = &self.inner;
         let peer = owner.fusion.peer(target.id);
-        let (waiter, acquisition) = {
-            let mut state = peer.state.lock().expect("member peer lock");
-            if let Some(connection) = state.connection() {
-                drop(state);
-                if let Some(observe) = observe {
-                    observe(MemberAcquisition::Reused);
-                }
-                return Ok(connection);
-            }
+        let acquisition = peer.reuse_or_dial(|state| {
             if let Some(waiter) = state.dial.as_ref().and_then(Dial::join) {
                 let acquisition = MemberAcquisition::Joined {
                     local_attempt_id: waiter.0.local_attempt_id,
@@ -1091,6 +1085,15 @@ impl MemberFusionEndpoint {
                 });
                 (waiter, acquisition)
             }
+        }).await;
+        let (waiter, acquisition) = match acquisition {
+            Acquisition::Reused(connection) => {
+                if let Some(observe) = observe {
+                    observe(MemberAcquisition::Reused);
+                }
+                return Ok(connection);
+            }
+            Acquisition::Dial(dial) => dial,
         };
         if let Some(observe) = observe {
             observe(acquisition);
@@ -1137,36 +1140,38 @@ async fn await_selected(
     let mut changed = peer.changed.subscribe();
     let mut observed = None;
     loop {
-        let (result, acquisition) = {
+        let (result, acquisition, availability) = {
             let state = peer.state.lock().expect("member peer lock");
-            if let Some(connection) = state.connection() {
+            let availability = state.availability();
+            if let AvailableSession::Ready(connection) = availability {
                 if let Some(waiter) = &waiter {
                     waiter.0.satisfy();
                 }
-                (Some(Ok(Some(connection))), Some(MemberAcquisition::Reused))
+                (Some(Ok(Some(connection))), Some(MemberAcquisition::Reused), AvailableSession::Absent)
             } else {
                 let dial = waiter
                     .as_ref()
                     .map(|waiter| waiter.0.state.lock().expect("member dial lock"));
+                let pending = state.incoming != 0 || availability.checking_original();
                 let result = match dial.as_ref().and_then(|dial| dial.result.as_ref()) {
                     Some(Err(error))
-                        if state.incoming == 0 || error.kind() == io::ErrorKind::PermissionDenied =>
+                        if !pending || error.kind() == io::ErrorKind::PermissionDenied =>
                     {
                         Some(Err(io::Error::new(error.kind(), error.clone())))
                     }
-                    Some(Ok(())) if state.incoming == 0 => {
+                    Some(Ok(())) if !pending => {
                         Some(Err(io::ErrorKind::NotConnected.into()))
                     }
-                    None if state.incoming == 0 && waiter.is_none() => Some(Ok(None)),
+                    None if !pending && waiter.is_none() => Some(Ok(None)),
                     _ => None,
                 };
-                let acquisition = (state.incoming != 0 || waiter.is_some()).then(|| {
+                let acquisition = (pending || waiter.is_some()).then(|| {
                     MemberAcquisition::Joined {
                         local_attempt_id: waiter.as_ref().and_then(|waiter| waiter.0.local_attempt_id),
                         incoming_attempt_id: state.incoming_attempt_id,
                     }
                 });
-                (result, acquisition)
+                (result, acquisition, availability)
             }
         };
         if let Some(observe) = observe.as_mut()
@@ -1180,7 +1185,7 @@ async fn await_selected(
         if let Some(result) = result {
             return result;
         }
-        let _ = changed.changed().await;
+        availability.changed(&mut changed).await;
     }
 }
 
@@ -1206,7 +1211,7 @@ async fn accept_connections(
                         Ok(connection) => {
                             let peer = fusion.peer(connection.remote_id());
                             let state = peer.state.lock().expect("member peer lock");
-                            if let Some(selected) = state.connection()
+                            if let Some(selected) = state.incumbent()
                                 && selected.stable_id() == connection.stable_id()
                             {
                                 let _ = accepted.send(Ok(Arc::downgrade(&selected.0)));
@@ -1246,7 +1251,7 @@ impl Fusion {
             .expect("member peers lock")
             .get(&id)?
             .upgrade()?;
-        let connection = peer.state.lock().expect("member peer lock").connection();
+        let connection = peer.state.lock().expect("member peer lock").incumbent();
         connection
     }
 
@@ -1371,7 +1376,7 @@ impl Fusion {
                 *self.handoff_timeout.get().expect("member timeout"),
             )
         });
-        let live = selection.publish(
+        let (live, previous) = selection.publish(
             connection.clone(),
             permit.remote,
             activity,
@@ -1381,6 +1386,9 @@ impl Fusion {
             incoming,
             repair_exchange,
         );
+        if let Some(previous) = previous {
+            policy.fusion_event(control, MemberFusionEvent::OriginalReplaced { previous });
+        }
         if let Some(selected) = &self.selected {
             let _ = selected.send(Ok(live));
         }
@@ -1423,18 +1431,23 @@ impl Fusion {
     pub(super) fn candidate(&self, connection: &Connection) -> Candidate {
         let peer = self.peer(connection.remote_id());
         let incoming = connection.side().is_server();
-        let incoming_attempt_id = incoming.then(|| {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let incoming_attempt_id = {
             let mut state = peer.state.lock().expect("member peer lock");
-            state.incoming += 1;
-            *state.incoming_attempt_id.get_or_insert_with(|| NEXT.fetch_add(1, Ordering::Relaxed))
-        });
+            state.candidates += 1;
+            incoming.then(|| {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                static NEXT: AtomicUsize = AtomicUsize::new(1);
+                state.incoming += 1;
+                *state.incoming_attempt_id.get_or_insert_with(|| NEXT.fetch_add(1, Ordering::Relaxed))
+            })
+        };
+        peer.changed.send_modify(|_| {});
         Candidate {
             peer,
             incoming,
             incoming_attempt_id,
             qualified: None,
+            checked_original: None,
             shutdown: self.shutdown.clone(),
             retention: *self.retention.get().expect("bound retention policy"),
             handoff_timeout: *self.handoff_timeout.get().expect("bound setup timeout"),
@@ -1621,7 +1634,7 @@ impl Selection {
         udp: Option<Arc<udp::Planning>>,
         incoming: Option<mpsc::Receiver<IncomingMemberStream>>,
         repair_exchange: Option<RepairExchange>,
-    ) -> Weak<Live> {
+    ) -> (Weak<Live>, Option<usize>) {
         let live = MemberConnection(Arc::new(Live {
             connection,
             data_path,
@@ -1631,19 +1644,9 @@ impl Selection {
             repair_exchange,
             udp,
             incoming: incoming.map(tokio::sync::Mutex::new),
+            superseded: Default::default(),
         }));
-        {
-            let mut state = self.peer.state.lock().expect("member peer lock");
-            state.live = Some(live.clone());
-            if live.side().is_server()
-                && let Some(dial) = &state.dial
-                && dial.race_routes
-            {
-                // Stop unstaged routes and stagger timers. The single mapped
-                // dial already retires through the bilateral selection stage.
-                dial.cancel.cancel();
-            }
-        }
+        let replaced = self.install(&live);
         let selected = Arc::downgrade(&live.0);
         let peer = self.peer.clone();
         let retention = self.retention;
@@ -1673,7 +1676,7 @@ impl Selection {
                 state.live = None;
             }
         });
-        selected
+        (selected, replaced)
     }
 }
 
@@ -1979,13 +1982,6 @@ impl MemberConnection {
         self.0.connection.close_reason()
     }
 
-    /// Whether bilateral member arbitration replaced this carrier. Application
-    /// channel owners may attach their retained state to the selected member.
-    pub fn was_superseded(&self) -> bool {
-        matches!(self.close_reason(), Some(ConnectionError::ApplicationClosed(closed))
-            if closed.error_code == 0u32.into() && closed.reason.as_ref() == SUPERSEDED_REASON)
-    }
-
     /// Close this exact original in transportation and ownership fixtures.
     #[cfg(feature = "miopunch-test-hooks")]
     #[doc(hidden)]
@@ -2183,4 +2179,5 @@ struct Live {
     repair_exchange: Option<RepairExchange>,
     udp: Option<Arc<udp::Planning>>,
     incoming: Option<tokio::sync::Mutex<mpsc::Receiver<IncomingMemberStream>>>,
+    superseded: std::sync::atomic::AtomicBool,
 }
