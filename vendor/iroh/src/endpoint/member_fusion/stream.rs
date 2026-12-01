@@ -17,6 +17,13 @@ pub(super) enum StreamKind {
 }
 
 impl StreamKind {
+    pub(super) async fn write_prefix(self, send: &mut SendStream, priority: i32) -> io::Result<()> {
+        if priority != 0 {
+            send.set_priority(priority).map_err(io::Error::other)?;
+        }
+        send.write_all(&[self as u8]).await.map_err(io::Error::other)
+    }
+
     pub(super) fn automatically_improves_path(self) -> bool {
         matches!(self, Self::UdpImprovement | Self::UdpMaintenance)
     }

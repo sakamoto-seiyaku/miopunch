@@ -244,7 +244,7 @@ function fileFixture(size,seed) {
   return {size,seed,bytes};
 }
 let serial=0;
-async function transfer(label,sender,receiver,file,nodes,{pause=false,other,healthyBulk,onFirstProgress}={}) {
+async function transfer(label,sender,receiver,file,nodes,{pause=false,other,healthyBulk,onFirstProgress,interact=true,observeTerminal=false}={}) {
   const name='perf-'+(++serial)+'.bin';
   const before=await sender.ping(receiver),receivedBefore=await receiver.ping(sender);
   for(const [status,peer] of [[before,receiver],[receivedBefore,sender]]) {
@@ -263,11 +263,15 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
   const outerBefore=await outerSnapshot();
   if(healthyBulk)await sender.ping(healthyBulk.receiver);
   const collectionErrors=[],cleanupErrors=[],samples=[],pings=[],terminals=[];
-  const terminal={requested:!!receiver.cli,workspace:null,attachment:null,setup_error:null};
+  const terminal={requested:interact&&!!receiver.cli,workspace:null,attachment:null,setup_error:null};
   if(terminal.requested) {
     try {
       terminal.workspace=(await sender.terminal('create',receiver)).workspace;
       terminal.attachment=(await sender.terminal('attach',receiver,{workspace:terminal.workspace})).id;
+      if(observeTerminal) {
+        const status=await sender.cli.run('terminal_status');
+        terminal.before=status.operations.find(operation=>operation.id===terminal.attachment)?.transport;
+      }
     }catch(error){terminal.setup_error=String(error);}
   }
   const started=performance.now();
@@ -289,7 +293,7 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
       emit({event:'reader_slowed',label,cpu_throttling_rate:4});
     }
     id=await sender.send(receiver,name,file);
-    if(diagnosticMode!=='solo')interactions.push((async()=>{
+    if(interact&&diagnosticMode!=='solo')interactions.push((async()=>{
       while(running) {
         if(!paused||other) {
           const observation=observe();
@@ -411,6 +415,12 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
     if(debuggerActive){try{await deadline(cdp.send('Debugger.disable'),'release reader debugger');}catch(error){cleanupErrors.push('reader resume: '+error);}}
     if(healthyTransfer&&!healthyResult)try{healthyResult=await healthyTransfer;}catch(error){cleanupErrors.push('healthy bulk: '+error);}
     await Promise.all(interactions);
+    if(observeTerminal&&terminal.attachment) {
+      try {
+        const status=await sender.cli.run('terminal_status');
+        terminal.after=status.operations.find(operation=>operation.id===terminal.attachment)?.transport;
+      }catch(error){collectionErrors.push('final terminal transport: '+error);}
+    }
     if(cdp){
       try{await deadline(cdp.send('Emulation.setCPUThrottlingRate',{rate:1}),'restore reader CPU rate');}catch(error){cleanupErrors.push(String(error));}
       try{await deadline(cdp.detach(),'detach reader debugger');}catch(error){cleanupErrors.push(String(error));}
@@ -438,7 +448,9 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
     collection_complete:complete,collection_errors:collectionErrors,cleanup_errors:cleanupErrors,thresholds_evaluated:false,
     interaction_summary:interactionSummary,slow_reader:pause?{slow_occurred:slowOccurred,pause_occurred:pauseOccurred,resume_occurred:resumeOccurred}:undefined,
     sender:sender.name,receiver:receiver.name,started_at_ms:started,before,after,receivedBefore,receivedAfter,outerBefore,outerAfter,
-    receiver_transport:final?.transport,host_callback:hostCallback,samples,pings,terminals});
+    receiver_transport:final?.transport,terminal_transport:observeTerminal?{before:terminal.before,after:terminal.after}:undefined,
+    host_callback:hostCallback,samples,pings,terminals});
+
   return {collectionFailures:complete?0:1,interactionFailures,cleanupFailures:cleanupErrors.length,startedAtMs:started,samples};
 }
 try {
@@ -450,9 +462,15 @@ try {
   for(const r of relays) {const line=await r.line(line=>line.startsWith('RELAY '),'address');targets.push(line.slice(6));}
   let urls;
   if(process.env.MIO_PERF_RUST_DELAY_FIXTURE) {
+    const fixtureEnvironment={MIO_PERF_RELAY_TARGETS:JSON.stringify(targets),MIO_PERF_DELAY_MS:String(delayMs)};
+    if(cases?.includes('relay-local-shared-exit')) {
+      // The relay must outlive both file watchdogs plus setup and cleanup.
+      const watchdogs=['outer-relay-local-file','mid1-relay-local-forwarded-file']
+        .map(label=>Number(caseWatchdogs[label]??process.env.MIO_PERF_FILE_TIMEOUT_MS??300000));
+      fixtureEnvironment.MIO_PERF_RELAY_LIFETIME_MS=String(180000+watchdogs[0]+watchdogs[1]);
+    }
     const fixture=start(process.env.MIO_PERF_RUST_DELAY_FIXTURE,
-      ['serve_rust_delayed_relays','--exact','--ignored','--nocapture'],'Rust delay fixture',
-      {MIO_PERF_RELAY_TARGETS:JSON.stringify(targets),MIO_PERF_DELAY_MS:String(delayMs)});
+      ['serve_rust_delayed_relays','--exact','--ignored','--nocapture'],'Rust delay fixture',fixtureEnvironment);
     const line=await fixture.line(line=>line.includes('RUST_DELAY_RELAYS '),'existing delay fixture');
     urls=JSON.parse(line.slice(line.indexOf('RUST_DELAY_RELAYS ')+'RUST_DELAY_RELAYS '.length));
   }else{
@@ -520,8 +538,8 @@ try {
     ['outer-c-d',c,nodes.D],['outer-c-e',c,nodes.E],['outer-c-a',c,a],['outer-c-b',c,b],
     [reference?'iroh-native-native':'mid1-native-native',nodes.D,nodes.E],[reference?'iroh-native-browser':'mid1-native-browser',nodes.D,b],[reference?'iroh-browser-native':'mid1-browser-native',b,nodes.D],[reference?'iroh-browser-browser':'mid1-browser-browser',a,b],[reference?'iroh-browser-browser-reverse':'mid1-browser-browser-reverse',b,a]];
   let failures=0,interactionFailures=0,cleanupFailures=0;
-  const runCase=async(label,sender,receiver,options)=>{
-    try {const result=await transfer(label,sender,receiver,file,nodes,options);failures+=result.collectionFailures;interactionFailures+=result.interactionFailures;cleanupFailures+=result.cleanupFailures;}
+  const runCase=async(label,sender,receiver,options,caseFile=file)=>{
+    try {const result=await transfer(label,sender,receiver,caseFile,nodes,options);failures+=result.collectionFailures;interactionFailures+=result.interactionFailures;cleanupFailures+=result.cleanupFailures;}
     catch(error){failures++;emit({event:'case_failure',label,error:String(error)});}
   };
   for(const [label,sender,receiver] of matrix) {
@@ -536,6 +554,23 @@ try {
     runCase('mid1-shared-exit-browser-native',a,nodes.D),
     runCase('mid1-shared-exit-native-native',nodes.E,nodes.D),
   ]);
+  if(cases?.includes('relay-local-shared-exit')) {
+    assert(!reference&&!diagnosticMode,'shared member exit requires normal MID1 operation');
+    const d=nodes.D;
+    emit({event:'relay_local_idle',time_origin_ms:performance.timeOrigin,pong:await c.ping(d)});
+    await b.ping(d);
+    let firstForwardedByte;
+    const warm=new Promise(resolve=>{firstForwardedByte=resolve;});
+    const forwarding=runCase('mid1-relay-local-forwarded-file',b,d,{
+      interact:false,onFirstProgress:firstForwardedByte,
+    },fileFixture(fileBytes,43));
+    assert(await Promise.race([warm.then(()=>true),forwarding.then(()=>false)]),
+      'forwarded file must begin before starting the relay node’s local load');
+    await Promise.all([
+      runCase('outer-relay-local-file',c,d,{observeTerminal:true}),
+      forwarding,
+    ]);
+  }
   if(cases?.includes('ping-authorization')) {
     const stranger=start(clientBinary,['create',join(temp,'stranger'),config],'unrelated network');
     const strangerReady=await stranger.ready();

@@ -64,9 +64,14 @@ impl MemberService {
         if !stream.is_business() {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        let (send, recv) = stream.streams();
         let mut tag = [0];
-        stream.streams().1.read_exact(&mut tag).await.map_err(io::Error::other)?;
+        recv.read_exact(&mut tag).await.map_err(io::Error::other)?;
         let service = Self::from_tag(tag[0]).ok_or(io::ErrorKind::InvalidData)?;
+        let priority = service.send_priority();
+        if priority != 0 {
+            send.set_priority(priority).map_err(io::Error::other)?;
+        }
         Ok((service, stream))
     }
 
@@ -79,7 +84,7 @@ impl MemberService {
         Self::ALL.into_iter().find(|service| *service as u8 == tag)
     }
     pub(crate) async fn open(self, connection: &MemberConnection) -> io::Result<MemberStream> {
-        let mut stream = connection.open_bi().await?;
+        let mut stream = connection.open_bi_with_priority(self.send_priority()).await?;
         stream
             .streams()
             .0
@@ -87,6 +92,13 @@ impl MemberService {
             .await
             .map_err(io::Error::other)?;
         Ok(stream)
+    }
+
+    fn send_priority(self) -> i32 {
+        match self {
+            Self::Ping | Self::Terminal | Self::DesktopInput => 1,
+            Self::Files | Self::Clipboard | Self::TcpForward | Self::UdpForward | Self::Web => 0,
+        }
     }
 
     pub(crate) const ALL: [Self; 8] = [
@@ -229,6 +241,34 @@ mod tests {
             outgoing.unwrap(),
             incoming.unwrap().unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn both_senders_prioritize_interaction_over_file_and_member_relay() {
+        let (client_endpoint, server_endpoint, client, server) = pair().await;
+        let mut relay = client.open_relay_bi().await.unwrap();
+        let mut remote_relay = server.accept_bi().await.unwrap();
+        assert!(remote_relay.is_relay());
+
+        let mut file = MemberService::Files.open(&client).await.unwrap();
+        let (_, mut remote_file) = MemberService::accept(server.incoming_bi().await.unwrap(), IO)
+            .await
+            .unwrap();
+        let bulk = relay.streams().0.priority().unwrap();
+        assert_eq!(remote_relay.streams().0.priority().unwrap(), bulk);
+        assert_eq!(file.streams().0.priority().unwrap(), bulk);
+        assert_eq!(remote_file.streams().0.priority().unwrap(), bulk);
+
+        for service in [MemberService::Ping, MemberService::Terminal] {
+            let mut interactive = service.open(&client).await.unwrap();
+            let (_, mut remote_interactive) =
+                MemberService::accept(server.incoming_bi().await.unwrap(), IO)
+                    .await
+                    .unwrap();
+            assert!(interactive.streams().0.priority().unwrap() > bulk);
+            assert!(remote_interactive.streams().0.priority().unwrap() > bulk);
+        }
+        tokio::join!(client_endpoint.close(), server_endpoint.close());
     }
 
     #[tokio::test]

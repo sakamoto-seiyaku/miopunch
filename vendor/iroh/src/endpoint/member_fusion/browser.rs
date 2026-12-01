@@ -486,16 +486,23 @@ impl MemberConnection {
     }
     /// Open an independent ordinary business stream.
     pub async fn open_bi(&self) -> io::Result<MemberStream> {
-        self.open(StreamKind::Business).await
+        self.open_bi_with_priority(0).await
+    }
+
+    /// Open a business stream with a local send priority. Higher values send
+    /// first when ready on the same path. The priority applies before the
+    /// activity prefix is queued and is never sent to the peer.
+    pub async fn open_bi_with_priority(&self, priority: i32) -> io::Result<MemberStream> {
+        self.open(StreamKind::Business, priority).await
     }
 
     /// Open a relay stream on this connection without claiming a business or
     /// maintenance activity lease.
     pub async fn open_relay_bi(&self) -> io::Result<MemberStream> {
-        self.open(StreamKind::Relay).await
+        self.open(StreamKind::Relay, 0).await
     }
 
-    async fn open(&self, kind: StreamKind) -> io::Result<MemberStream> {
+    async fn open(&self, kind: StreamKind, priority: i32) -> io::Result<MemberStream> {
         let mut lease = self.0.activity.lease(kind)?;
         let (mut send, recv) = self
             .0
@@ -506,9 +513,7 @@ impl MemberConnection {
         if let Some(lease) = &mut lease {
             lease.claim_path(&send)?;
         }
-        send.write_all(&[kind as u8])
-            .await
-            .map_err(io::Error::other)?;
+        kind.write_prefix(&mut send, priority).await?;
         Ok(MemberStream {
             send,
             recv,

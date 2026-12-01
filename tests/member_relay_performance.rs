@@ -310,9 +310,12 @@ async fn serve_rust_delayed_relays() {
         serde_json::to_string(&urls).unwrap()
     );
     std::io::Write::flush(&mut std::io::stdout()).unwrap();
+    let lifetime_ms = std::env::var("MIO_PERF_RELAY_LIFETIME_MS")
+        .map(|value| value.parse::<u64>().expect("finite relay lifetime in milliseconds"))
+        .unwrap_or(180_000);
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {},
-        _ = sleep(Duration::from_secs(180)) => {},
+        _ = sleep(Duration::from_millis(lifetime_ms)) => {},
     }
     for stop in stops {
         stop.cancel();

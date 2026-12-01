@@ -7,10 +7,6 @@ use std::{io, ops::Deref};
 pub(super) use crate::member_service::FUSED_MEMBER_ALPN;
 use crate::member_service::MemberService;
 
-pub(super) fn service_tag(alpn: &[u8]) -> Option<u8> {
-    MemberService::from_alpn(alpn).map(|service| service as u8)
-}
-
 #[derive(Clone, Debug)]
 pub(super) enum ServiceConnection {
     Legacy(Connection),
@@ -288,18 +284,12 @@ impl ServiceDialer {
                 .await
                 .map(ServiceConnection::Legacy);
         }
-        let service =
-            service_tag(alpn).ok_or(Failure::Terminal(ConnectError::ProtocolUnsupported))?;
+        let service = MemberService::from_alpn(alpn)
+            .ok_or(Failure::Terminal(ConnectError::ProtocolUnsupported))?;
         let work = async {
             let member = self.acquire_member(address, alpn).await?;
-            let mut stream = member
-                .open_bi()
-                .await
-                .map_err(|_| Failure::Unavailable(ConnectError::DataPathUnavailable))?;
-            stream
-                .streams()
-                .0
-                .write_all(&[service])
+            let stream = service
+                .open(&member)
                 .await
                 .map_err(|_| Failure::Unavailable(ConnectError::DataPathUnavailable))?;
             let transport = ServiceConnection::member(member, stream);
@@ -398,9 +388,7 @@ impl BrowserNetwork {
                 | crate::connection_coordinator::ContactDialFailure::Terminal(cause) => error(cause),
             })?;
         let (contact, sent, received) = n0_future::time::timeout(Duration::from_secs(5), async {
-            let mut stream = member.open_bi().await.map_err(error)?;
-            stream.streams().0.write_all(&[MemberService::Ping as u8])
-                .await.map_err(error)?;
+            let stream = MemberService::Ping.open(&member).await.map_err(error)?;
             let contact = ServiceConnection::member(member, stream);
             contact.track(&self.gate, alpn)?;
             let ServiceConnection::Member(flow) = &contact else {
