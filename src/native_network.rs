@@ -1091,7 +1091,7 @@ impl NativeNetwork {
         bind_ip: Ipv4Addr,
     ) -> Result<crate::resources::ResourceEndpoint, NodeError> {
         self.bind_configured_endpoint_with_options(
-            Endpoint::builder(presets::Minimal)
+            crate::endpoint_crypto::prefer_chacha20(Endpoint::builder(presets::Minimal))
                 .bind_addr(SocketAddr::from((bind_ip, 0)))
                 .map_err(|_| NodeError::InvalidData)?,
             #[cfg(feature = "rtc-probe")]

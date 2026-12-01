@@ -74,6 +74,8 @@ mod migration_progress;
 mod member_data;
 #[path = "../../src/member_data_wire.rs"]
 mod member_data_wire;
+#[path = "../../src/endpoint_crypto.rs"]
+mod endpoint_crypto;
 #[path = "../../src/shared_member_relay.rs"]
 mod shared_member_relay;
 #[path = "../../src/member_path_protocol.rs"]

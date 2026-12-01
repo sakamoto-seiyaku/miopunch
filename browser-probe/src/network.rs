@@ -1167,7 +1167,7 @@ impl BrowserNetwork {
         let rtc_effective = rtc_capability.effective;
         let data_policy = member_data_transport.clone();
         let relay_policy = member_relay.clone();
-        let mut builder = Endpoint::builder(presets::Minimal)
+        let mut builder = crate::endpoint_crypto::prefer_chacha20(Endpoint::builder(presets::Minimal))
             .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .transport_config(
                 if irc.is_empty() || !mqtt.is_empty() || !relays.is_empty()
