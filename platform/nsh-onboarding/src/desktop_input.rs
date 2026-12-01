@@ -143,10 +143,9 @@ impl Panel {
         }
     }
 
-    pub(crate) fn render(self, ui: Ui, snapshot: &node::Snapshot) -> AnyElement {
-        let state = &snapshot.desktop_input;
+    pub(crate) fn render(self, ui: Ui, state: &ViewState, devices: &[node::Device]) -> AnyElement {
         let status = &state.input;
-        let label = |id: &str| peer_label(&snapshot.devices, id);
+        let label = |id: &str| peer_label(devices, id);
         let mut pane = view().gap_3();
         if let Some(error) = &state.error {
             return pane.child(text(error.clone())).into_element();
@@ -186,7 +185,7 @@ impl Panel {
             pane = pane.child(text(format!("正由 {} 控制", label(&peer.to_string()))));
         }
 
-        let Some(local) = snapshot.devices.iter().find(|device| device.own) else {
+        let Some(local) = devices.iter().find(|device| device.own) else {
             return pane.into_element();
         };
         let selected = self.selected.get();
@@ -197,11 +196,7 @@ impl Panel {
                 .find(|placement| placement.node.to_string() != local.id)
                 .map(|placement| placement.node.to_string())
         });
-        let peers: Vec<_> = snapshot
-            .devices
-            .iter()
-            .filter(|device| !device.own)
-            .collect();
+        let peers: Vec<_> = devices.iter().filter(|device| !device.own).collect();
         let active = selected
             .as_ref()
             .and_then(|id| peers.iter().find(|peer| peer.id == *id).copied())
@@ -289,7 +284,7 @@ impl Panel {
 
         if let Some(draft) = self.draft.get() {
             return pane
-                .child(self.layout_editor(ui, snapshot, draft))
+                .child(self.layout_editor(ui, status, devices, draft))
                 .into_element();
         }
         let initial = status.arrangement.as_ref().map_or_else(
@@ -374,8 +369,13 @@ impl Panel {
             .into_element()
     }
 
-    fn layout_editor(self, ui: Ui, snapshot: &node::Snapshot, draft: LayoutDraft) -> AnyElement {
-        let status = &snapshot.desktop_input.input;
+    fn layout_editor(
+        self,
+        ui: Ui,
+        status: &DesktopInputStatus,
+        devices: &[node::Device],
+        draft: LayoutDraft,
+    ) -> AnyElement {
         let mut panel = view().gap_2();
         let tiles: Vec<_> = draft.placements.iter().filter_map(placement_rect).collect();
         let Some(bounds) = Rect::bounds(&tiles) else {
@@ -408,7 +408,7 @@ impl Panel {
             let Some(desktop) = Rect::bounds(&placement.monitors) else {
                 continue;
             };
-            let name = peer_label(&snapshot.devices, &placement.node.to_string());
+            let name = peer_label(devices, &placement.node.to_string());
             let x = left + (tile.left - bounds.left) as f32 * scale;
             let y = top + (tile.top - bounds.top) as f32 * scale;
             let mut tile = view()
@@ -513,7 +513,7 @@ impl Panel {
             }
         }
         panel = panel.child(canvas);
-        for device in snapshot.devices.iter().filter(|device| !device.own) {
+        for device in devices.iter().filter(|device| !device.own) {
             let Ok(key) = device.id.parse() else { continue };
             if draft
                 .placements
@@ -523,7 +523,7 @@ impl Panel {
                 continue;
             }
             let id = device.id.clone();
-            let label = peer_label(&snapshot.devices, &id);
+            let label = peer_label(devices, &id);
             if let Some(monitors) = status.display_sizes.get(&key).cloned()
                 && let Some(screen) = Rect::bounds(&monitors)
             {

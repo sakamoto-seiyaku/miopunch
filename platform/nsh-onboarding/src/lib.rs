@@ -8,6 +8,8 @@ mod links;
 mod node;
 #[cfg(windows)]
 mod shares;
+#[cfg(test)]
+mod ui_refresh_tests;
 #[cfg(windows)]
 pub mod windows_share;
 
@@ -15,7 +17,7 @@ use miopunch_native_probe::device_operation::DeviceAction;
 use node::{Action, Snapshot, Stage, Worker, worker};
 use nsh_base::{button, input, theme};
 use nsh_core::{
-    element::{self, AnyElement, ImageSrc, dynamic, next_url_scheme_open, pick_paths},
+    element::{self, AnyElement, ImageSrc, dynamic, next_url_scheme_open, pick_paths, when},
     file_dialog::{FileFilter, OpenDialog},
     prelude::*,
 };
@@ -24,8 +26,7 @@ use std::{path::PathBuf, time::Duration};
 
 pub const APP_ID: &str = "org.miocube.onboarding";
 
-fn control(label: impl Into<String>, action: impl Fn() + 'static) -> AnyElement {
-    let label = label.into();
+fn control(label: impl IntoReactive<SharedString>, action: impl Fn() + 'static) -> AnyElement {
     button()
         .px_4()
         .py_3()
@@ -95,6 +96,15 @@ enum Tab {
     Clipboard,
     #[cfg(windows)]
     Links,
+}
+
+#[derive(Clone, PartialEq)]
+struct DevicePage {
+    requests: Vec<node::PendingRequest>,
+    devices: Vec<node::Device>,
+    has_device_alias: bool,
+    administrator: bool,
+    holds_genesis: bool,
 }
 
 impl Ui {
@@ -284,16 +294,15 @@ impl Ui {
             .into_element()
     }
 
-    fn ready(self, state: Snapshot) -> AnyElement {
+    fn ready(self) -> AnyElement {
         let tabs = view()
             .flex_row()
             .gap_2()
-            .child(control("设备", move || self.tab.set(Tab::Devices)));
-        let tabs = if state.administrator {
-            tabs.child(control("添加设备", move || self.tab.set(Tab::Add)))
-        } else {
-            tabs
-        };
+            .child(control("设备", move || self.tab.set(Tab::Devices)))
+            .child(when(
+                move || self.state.with(|state| state.administrator),
+                move || control("添加设备", move || self.tab.set(Tab::Add)),
+            ));
         #[cfg(windows)]
         let tabs = tabs.child(control("分享文件", move || self.tab.set(Tab::Share)));
         #[cfg(windows)]
@@ -304,43 +313,95 @@ impl Ui {
         }));
         let tabs = tabs.child(control("剪贴板", move || self.tab.set(Tab::Clipboard)));
         #[cfg(windows)]
-        let tabs = tabs.flex_wrap().child(control("链路信息", move || self.tab.set(Tab::Links)));
-        let mut pane = view().gap_3().child(tabs);
-        #[cfg(windows)]
-        if self.tab.get() == Tab::DesktopInput {
-            return pane.child(self.desktop_input.render(self, &state)).into_element();
-        }
-        #[cfg(windows)]
-        if self.tab.get() == Tab::Share {
-            return pane
-                .child(shares::panel(self, state.files, &state.devices))
-                .into_element();
-        }
-        #[cfg(windows)]
-        if self.tab.get() == Tab::Links {
-            return pane
-                .child(self.links.render(self, &state.links, &state.devices))
-                .into_element();
-        }
-        if self.tab.get() == Tab::Clipboard {
-            let panel = state.clipboard.map_or_else(
-                || text("剪贴板状态暂不可用。").into_element(),
-                |panel| panel.view(self, &state.devices),
-            );
-            return pane.child(panel).into_element();
-        }
-        if self.tab.get() == Tab::Add && state.administrator {
-            pane = pane.child(control("显示邀请二维码", move || {
-                self.send(Action::Invite)
-            }));
-            if !state.code.is_empty() {
-                pane = pane.child(self.show_code(&state.code, "让新设备扫此码，或复制完整邀请。"));
+        let tabs = tabs
+            .flex_wrap()
+            .child(control("链路信息", move || self.tab.set(Tab::Links)));
+        let active_tab = computed(move || {
+            let tab = self.tab.get();
+            if tab == Tab::Add && !self.state.with(|state| state.administrator) {
+                Tab::Devices
+            } else {
+                tab
             }
-            return pane
-                .child(text("也可以扫描新设备出示的配对码。"))
-                .child(self.edit_code(true))
-                .into_element();
+        });
+        view()
+            .gap_3()
+            .child(tabs)
+            .child(dynamic(move || self.ready_page(active_tab.get())))
+            .into_element()
+    }
+
+    fn ready_page(self, tab: Tab) -> AnyElement {
+        match tab {
+            Tab::Devices => {
+                let page = computed(move || {
+                    self.state.with(|state| DevicePage {
+                        requests: state.requests.clone(),
+                        devices: state.devices.clone(),
+                        has_device_alias: state.has_device_alias,
+                        administrator: state.administrator,
+                        holds_genesis: state.holds_genesis,
+                    })
+                });
+                dynamic(move || self.devices(page.get()))
+            }
+            Tab::Add => {
+                let code = computed(move || self.state.with(|state| state.code.clone()));
+                view()
+                    .gap_3()
+                    .child(control("显示邀请二维码", move || {
+                        self.send(Action::Invite)
+                    }))
+                    .child(dynamic(move || {
+                        code.with(|code| {
+                            (!code.is_empty())
+                                .then(|| self.show_code(code, "让新设备扫此码，或复制完整邀请。"))
+                        })
+                    }))
+                    .child(text("也可以扫描新设备出示的配对码。"))
+                    .child(self.edit_code(true))
+                    .into_element()
+            }
+            #[cfg(windows)]
+            Tab::Share => shares::panel(self),
+            #[cfg(windows)]
+            Tab::DesktopInput => {
+                let data = computed(move || {
+                    self.state
+                        .with(|state| (state.desktop_input.clone(), state.devices.clone()))
+                });
+                dynamic(move || {
+                    data.with(|(input, devices)| self.desktop_input.render(self, input, devices))
+                })
+            }
+            Tab::Clipboard => {
+                let data = computed(move || {
+                    self.state
+                        .with(|state| (state.clipboard.clone(), state.devices.clone()))
+                });
+                dynamic(move || {
+                    let (panel, devices) = data.get();
+                    panel.map_or_else(
+                        || text("剪贴板状态暂不可用。").into_element(),
+                        |panel| panel.view(self, &devices),
+                    )
+                })
+            }
+            #[cfg(windows)]
+            Tab::Links => {
+                let data = computed(move || {
+                    self.state
+                        .with(|state| (state.links.clone(), state.devices.clone()))
+                });
+                dynamic(move || {
+                    data.with(|(links, devices)| self.links.render(self, links, devices))
+                })
+            }
         }
+    }
+
+    fn devices(self, state: DevicePage) -> AnyElement {
+        let mut pane = view().gap_3();
         for pending in state.requests {
             let label = name_and_short_id(&pending.applicant, pending.display_name.as_deref());
             let id = pending.applicant;
@@ -440,9 +501,8 @@ impl Ui {
         pane.into_element()
     }
 
-    fn screen(self) -> AnyElement {
-        let state = self.state.get();
-        match state.stage {
+    fn screen(self, stage: Stage) -> AnyElement {
+        match stage {
             Stage::Starting => text("正在打开节点…").into_element(),
             Stage::Unavailable => text("无法打开节点。").into_element(),
             Stage::New => view()
@@ -463,30 +523,43 @@ impl Ui {
                 }))
                 .into_element(),
             Stage::Recovery => self.recovery(),
-            Stage::Pairing => view()
-                .gap_3()
-                .child(self.show_code(&state.code, "请管理员设备扫这个二维码。"))
-                .child(control("取消配对", move || {
-                    self.send(Action::CancelPair)
-                }))
-                .into_element(),
-            Stage::Joining | Stage::Saving => view()
-                .gap_3()
-                .child(text(if state.stage == Stage::Joining {
-                    "正在联系邀请设备，等待管理员批准。"
-                } else {
-                    "已批准，正在保存入网资料。"
-                }))
-                .child(self.edit_alias(state.has_device_alias))
-                .into_element(),
+            Stage::Pairing => {
+                let code = computed(move || self.state.with(|state| state.code.clone()));
+                view()
+                    .gap_3()
+                    .child(dynamic(move || {
+                        code.with(|code| self.show_code(code, "请管理员设备扫这个二维码。"))
+                    }))
+                    .child(control("取消配对", move || {
+                        self.send(Action::CancelPair)
+                    }))
+                    .into_element()
+            }
+            Stage::Joining | Stage::Saving => {
+                let has_alias = computed(move || self.state.with(|state| state.has_device_alias));
+                view()
+                    .gap_3()
+                    .child(text(if stage == Stage::Joining {
+                        "正在联系邀请设备，等待管理员批准。"
+                    } else {
+                        "已批准，正在保存入网资料。"
+                    }))
+                    .child(dynamic(move || self.edit_alias(has_alias.get())))
+                    .into_element()
+            }
             Stage::Rejected => view()
                 .gap_3()
                 .child(text("这次加入申请已被拒绝。"))
                 .child(control("重新申请", move || self.send(Action::Retry)))
                 .into_element(),
-            Stage::Ready => self.ready(state),
+            Stage::Ready => self.ready(),
             Stage::Removed => text("本机已被移出网络。").into_element(),
         }
+    }
+
+    fn screen_region(self) -> AnyElement {
+        let stage = computed(move || self.state.with(|state| state.stage.clone()));
+        dynamic(move || self.screen(stage.get()))
     }
 }
 
@@ -619,7 +692,7 @@ pub fn App() -> impl IntoElement {
                 .p_5()
                 .gap_4()
                 .child(text("MioCube").text_size(px(32.0)))
-                .child(dynamic(move || ui.screen()))
+                .child(ui.screen_region())
                 .child(
                     text(move || {
                         let message = ui.message.get();
