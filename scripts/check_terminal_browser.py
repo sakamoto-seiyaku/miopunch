@@ -585,9 +585,10 @@ class BrowserRunner(TerminalRunner):
         status = browser.call("start", "join", self.configuration, invitation.read_text())
         assert status["id"] != provider.identity
         assert browser.call("request_join", False) == "Complete"
-        browser.call("sync_services", provider.identity)
+        if self.case != "entry":
+            browser.call("sync_services", provider.identity)
         consumer = BrowserTerminalNode(browser, status["id"])
-        self.record("controller", "independent_terminal_wasm_admission", {"distinct_identity":True,"real_admission":True,"service_sync":True})
+        self.record("controller", "independent_terminal_wasm_admission", {"distinct_identity":True,"real_admission":True,"service_sync":self.case != "entry"})
         if self.case == "output-pressure":
             self.output_pressure(provider, consumer, directory)
             return

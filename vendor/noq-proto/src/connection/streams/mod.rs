@@ -250,7 +250,7 @@ impl RecvStream<'_> {
         let member_control = stream.member_control;
         let reset = stream.reset_code().is_some();
         let terminal_discard = self.state.credit.get(&self.id)
-            .filter(|credit| credit.terminal && !reset)
+            .filter(|credit| credit.terminal && !reset && !stream.final_offset_unknown())
             .map_or(0, |credit| stream.end.saturating_sub(stream.assembler.bytes_read().max(credit.receive_prefix)));
         let (read_credits, stop_sending) = stream.stop()?;
         if stop_sending.should_transmit() {
@@ -435,7 +435,7 @@ impl<'a> SendStream<'a> {
                 let cap = credit.terminal_send_limit(offset);
                 if limit > prefix && cap > prefix && stream.max_data > offset + prefix {
                     let wanted = wanted.saturating_sub(prefix).min(cap - prefix);
-                    cap.min(prefix + self.state.terminal_credit.write_limit(self.pending, wanted))
+                    cap.min(prefix + self.state.terminal_credit.write_limit(self.pending, self.id, wanted))
                 } else {
                     cap.min(prefix)
                 }
@@ -462,7 +462,7 @@ impl<'a> SendStream<'a> {
 
         let written = stream.write(source, limit)?;
         if let Some(prefix) = terminal_prefix {
-            self.state.terminal_credit.sent += (written.bytes as u64).saturating_sub(prefix);
+            self.state.terminal_credit.submitted(self.id, (written.bytes as u64).saturating_sub(prefix));
         }
         self.state.data_sent += written.bytes as u64;
         self.state.unacked_data += written.bytes as u64;
@@ -490,6 +490,7 @@ impl<'a> SendStream<'a> {
     ///
     /// [`StreamEvent::Finished`]: crate::StreamEvent::Finished
     pub fn finish(&mut self) -> Result<(), FinishError> {
+        self.state.terminal_credit.cancel_write(self.id, self.pending);
         let max_send_data = self.state.max_send_data(self.id);
         let stream = self
             .state
@@ -509,6 +510,7 @@ impl<'a> SendStream<'a> {
     /// # Panics
     /// - when applied to a receive stream
     pub fn reset(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
+        self.state.terminal_credit.cancel_write(self.id, self.pending);
         let max_send_data = self.state.max_send_data(self.id);
         let stream = self
             .state

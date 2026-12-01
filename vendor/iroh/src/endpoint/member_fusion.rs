@@ -24,7 +24,7 @@ use super::{
 
 mod stream;
 pub use stream::{MemberStream, MemberStreamLease};
-use stream::{StreamKind, read_stream_kind};
+use stream::{OpeningFence, StreamKind, read_stream_kind};
 mod session;
 use session::*;
 pub(super) use session::{MEMBER_ADMISSION_DENIED, SUPERSEDED_REASON};
@@ -2042,8 +2042,10 @@ impl MemberConnection {
             .open_member_bi()
             .await
             .map_err(io::Error::other)?;
-        let mut stream = MemberStream::new(send, recv, kind, &self.0.activity, defer_business)?;
+        let opening = OpeningFence::new(&send);
+        let mut stream = MemberStream::new(opening, send, recv, kind, &self.0.activity, defer_business)?;
         kind.write_prefix(stream.streams().0, priority).await?;
+        stream.finish_opening();
         Ok(stream)
     }
 
@@ -2069,6 +2071,7 @@ impl MemberConnection {
             .await
             .map_err(io::Error::other)?;
         Ok(IncomingMemberStream {
+            opening: OpeningFence::new(&send),
             send,
             recv,
             activity: IncomingActivity::Unread(self.0.activity.clone()),
@@ -2079,6 +2082,7 @@ impl MemberConnection {
 /// One incoming stream waiting to declare its activity scope.
 #[derive(Debug)]
 pub struct IncomingMemberStream {
+    opening: OpeningFence,
     send: SendStream,
     recv: RecvStream,
     activity: IncomingActivity,
@@ -2110,7 +2114,11 @@ impl IncomingMemberStream {
                 (kind, activity)
             }
         };
-        MemberStream::new(self.send, self.recv, kind, &activity, defer_business)
+        let mut stream = MemberStream::new(self.opening, self.send, self.recv, kind, &activity, defer_business)?;
+        if !defer_business || !matches!(kind, StreamKind::Business | StreamKind::BusinessControl) {
+            stream.finish_opening();
+        }
+        Ok(stream)
     }
 }
 
@@ -2131,35 +2139,51 @@ fn watch_streams(
                 _ = connection.closed() => break,
                 _ = pending.next(), if !pending.is_empty() => {},
                 streams = connection.accept_bi(), if pending.len() < MAX_PENDING => {
-                    let Ok((send, mut recv)) = streams else { break; };
+                    let Ok((send, recv)) = streams else { break; };
                     let outgoing = outgoing.clone();
                     let activity = activity.clone();
                     let udp = udp.clone();
                     let paths = paths.clone();
                     let original = Some(connection.clone());
                     let repair = repair.clone();
+                    let incoming = IncomingMemberStream {
+                        opening: OpeningFence::new(&send),
+                        send, recv, activity: IncomingActivity::Unread(activity.clone()),
+                    };
                     pending.push(async move {
-                        let Ok(kind) = read_stream_kind(&mut recv).await else { return; };
+                        let mut incoming = incoming;
+                        let Ok(kind) = read_stream_kind(&mut incoming.recv).await else { return; };
+                        if let Ok(known) = StreamKind::dispatched_kind(kind) {
+                            if !matches!(known, StreamKind::Business | StreamKind::BusinessControl) {
+                                incoming.opening.disarm();
+                            }
+                            incoming.activity = IncomingActivity::Ready(Ok(known), activity);
+                            let _ = outgoing.send(incoming).await;
+                            return;
+                        }
                         if kind == StreamKind::PathRepair as u8 {
+                            incoming.opening.disarm();
                             if let Some((repair, original)) = repair.zip(original) {
                                 let end = Instant::now() + repair_budget;
-                                let work = (repair.run)(original.clone(), ControlExchange::from_streams(send, recv), false, end, CancellationToken::new());
+                                let work = (repair.run)(original.clone(), ControlExchange::from_streams(incoming.send, incoming.recv), false, end, CancellationToken::new());
                                 tokio::select! {
                                     _ = original.closed() => {},
                                     _ = time::timeout_at(end, work) => {},
                                 }
                             }
                         } else if kind == StreamKind::DirectTraversal as u8 || kind == StreamKind::DirectTraversalIpv6 as u8 {
+                            incoming.opening.disarm();
                             if let Some((paths, original)) = paths.zip(original) {
-                                paths.respond(&original, ControlExchange::from_streams(send, recv), kind == StreamKind::DirectTraversalIpv6 as u8).await;
+                                paths.respond(&original, ControlExchange::from_streams(incoming.send, incoming.recv), kind == StreamKind::DirectTraversalIpv6 as u8).await;
                             }
                         } else if let Some(kind) = StreamKind::udp_kind(kind) {
+                            incoming.opening.disarm();
                             if let Some(udp) = udp {
-                                udp.respond(ControlExchange::from_streams(send, recv), &activity, kind).await;
+                                udp.respond(ControlExchange::from_streams(incoming.send, incoming.recv), &activity, kind).await;
                             }
                         } else {
-                            let kind = StreamKind::dispatched_kind(kind);
-                            let _ = outgoing.send(IncomingMemberStream { send, recv, activity: IncomingActivity::Ready(kind, activity) }).await;
+                            incoming.activity = IncomingActivity::Ready(Err(io::ErrorKind::InvalidData.into()), activity);
+                            let _ = outgoing.send(incoming).await;
                         }
                     });
                 }

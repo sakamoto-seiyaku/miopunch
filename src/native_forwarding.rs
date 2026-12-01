@@ -3,7 +3,7 @@ use crate::{
     business_channel::{BusinessChannel, ChannelBudget, ChannelClass, ChannelError, OpenBusy, OpenOutcomeUnknown, RecoveryExpired},
     channel_stream::{ChannelStream, MemberPair, unavailable_replacement},
     data_stream::DataStream,
-    forwarding::{self, ChannelOrigin, ChannelReady, ChannelRequest, Protocol},
+    forwarding::{self, ChannelOrigin, ChannelReady, ChannelRequest, MemberTcpOpen, Protocol, TcpMode},
     native_client::{ClientError, NativeClient, allocate_service_handle},
     native_member_services::{MemberService, ServiceTransport},
     service_policy::ServiceAccess,
@@ -76,6 +76,7 @@ struct ChannelAttachment {
     origin: ChannelOrigin,
     peer: VerifyingKey,
     target: SocketAddr,
+    mode: TcpMode,
     incoming: tokio::sync::mpsc::Sender<(ServiceTransport, ChannelStream)>,
     connected: tokio::sync::watch::Receiver<bool>,
     generation: u64,
@@ -107,6 +108,8 @@ pub(crate) struct NativeForwarding {
     channel_hooks: Arc<crate::business_channel::TestHooks>,
     #[cfg(feature = "nat-lab-test-hooks")]
     ready_hook: ReadyHook,
+    #[cfg(feature = "nat-lab-test-hooks")]
+    target_send_buffer: std::sync::atomic::AtomicUsize,
     state: Mutex<State>,
     pub(crate) channel_budget: Arc<ChannelBudget>,
     setup: tokio::sync::Mutex<()>,
@@ -182,6 +185,8 @@ impl NativeForwarding {
             channel_hooks: Default::default(),
             #[cfg(feature = "nat-lab-test-hooks")]
             ready_hook: Default::default(),
+            #[cfg(feature = "nat-lab-test-hooks")]
+            target_send_buffer: Default::default(),
             state: Mutex::new(State::default()),
             setup: tokio::sync::Mutex::new(()),
             gate,
@@ -437,13 +442,12 @@ impl NativeForwarding {
         let peer = VerifyingKey::from_bytes(connection.remote_id().as_bytes())?;
         let result = async {
             if let Some(mut stream) = connection.take_channel()? {
-                let open: forwarding::Open = tokio::time::timeout(Duration::from_secs(10), stream.control.read_control()).await??;
-                let channel = open.channel.ok_or("business channel request missing")?;
-                stream.attempt.matches(&channel)?;
+                let open: MemberTcpOpen = tokio::time::timeout(Duration::from_secs(10), stream.control.read_control()).await??;
+                stream.attempt.matches(&open.channel)?;
                 if let Some(current) = self.state.lock().unwrap().receivers.get_mut(&receiver.id) {
                     current.target = Some(open.target);
                 }
-                return self.serve_channel(stream, connection.clone(), receiver, peer, open.target, channel).await;
+                return self.serve_channel(stream, connection.clone(), receiver, peer, open).await;
             }
             if protocol == Protocol::Tcp && connection.is_member() {
                 return Err("member TCP requires a paired carrier".into());
@@ -486,10 +490,11 @@ impl NativeForwarding {
         self: &Arc<Self>,
         receiver: &ReceiverOwner,
         peer: VerifyingKey,
-        target: SocketAddr,
-        request: &ChannelRequest,
+        open: &MemberTcpOpen,
         transport: &ServiceTransport,
     ) -> Result<ChannelOpen, ClientError> {
+        let target = open.target;
+        let request = &open.channel;
         // Serialize only the reservation. The target connect happens after it,
         // so concurrent copies of one Open can never create another socket.
         let _setup = self.setup.lock().await;
@@ -502,7 +507,7 @@ impl NativeForwarding {
                 return Ok(ChannelOpen::Decline(ChannelReady::Rejected));
             }
             if let Some(retained) = state.channels.get_mut(&request.id) {
-                if retained.peer != peer || retained.target != target || retained.origin != request.origin {
+                if retained.peer != peer || retained.target != target || retained.mode != open.mode || retained.origin != request.origin {
                     return Err("business channel identity mismatch".into());
                 }
                 if request.generation <= retained.generation {
@@ -528,7 +533,7 @@ impl NativeForwarding {
         let mut state = self.state.lock().unwrap();
         state.flows.get_mut(&owner.id).unwrap().channel = Some(request.id.clone());
         state.channels.insert(request.id.clone(), ChannelAttachment {
-            origin: request.origin.clone(), peer, target, incoming, connected: outcome, generation: request.generation,
+            origin: request.origin.clone(), peer, target, mode: open.mode, incoming, connected: outcome, generation: request.generation,
         });
         Ok(ChannelOpen::New { owner, replacements, connected })
     }
@@ -539,10 +544,10 @@ impl NativeForwarding {
         mut transport: ServiceTransport,
         receiver: &ReceiverOwner,
         peer: VerifyingKey,
-        target: SocketAddr,
-        request: ChannelRequest,
+        open: MemberTcpOpen,
     ) -> Result<(), ClientError> {
-        let reservation = self.reserve_channel(receiver, peer, target, &request, &transport).await;
+        let reservation = self.reserve_channel(receiver, peer, &open, &transport).await;
+        let target = open.target;
         let (owner, mut replacements, connected) = match reservation {
             Err(error) => {
                 let ready = if error.is::<OpenBusy>() { ChannelReady::Busy } else { ChannelReady::Rejected };
@@ -594,9 +599,14 @@ impl NativeForwarding {
                         return Ok(());
                     }
                 };
+                #[cfg(feature = "nat-lab-test-hooks")]
+                {
+                    let size = self.target_send_buffer.load(std::sync::atomic::Ordering::Relaxed);
+                    if size > 0 { socket2::SockRef::from(&socket).set_send_buffer_size(size)?; }
+                }
                 connected.send_replace(true);
                 let (read, write) = socket.into_split();
-                let mut channel = BusinessChannel::new(self.channel_budget.clone(), ChannelClass::Forwarding);
+                let mut channel = BusinessChannel::tcp_responder(self.channel_budget.clone(), open.mode);
                 #[cfg(feature = "nat-lab-test-hooks")]
                 channel.set_test_hooks(self.channel_hooks.clone());
                 let network = async {
@@ -651,9 +661,10 @@ impl NativeForwarding {
         address: EndpointAddr,
         target: SocketAddr,
         (transport, stream, request): (ServiceTransport, ChannelStream, ChannelRequest),
+        mode: TcpMode,
         owner: &FlowOwner,
     ) -> Result<(), ClientError> {
-        channel.carry_tcp(target, transport, stream, request, |at, previous| {
+        channel.carry_tcp(target, mode, transport, stream, request, |at, previous| {
             let address = address.clone();
             async move {
                 let (next, stream, request) = resources.reconnect_channel(
@@ -784,6 +795,19 @@ async fn udp_consumer(
 }
 
 impl NativeClient {
+    /// Constrain the real provider socket in a bounded-exchange backpressure fixture.
+    #[cfg(feature = "nat-lab-test-hooks")]
+    #[doc(hidden)]
+    pub fn test_forwarding_target_send_buffer(&self, bytes: usize) {
+        self.runtime().forwarding.target_send_buffer.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "nat-lab-test-hooks")]
+    #[doc(hidden)]
+    pub fn test_forwarding_target_write_waits(&self) -> u64 {
+        self.runtime().forwarding.channel_hooks.write_waits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     #[cfg(feature = "nat-lab-test-hooks")]
     pub fn test_pause_forward_ready(&self, paused: bool) {
         let client_runtime = self.runtime();
@@ -879,7 +903,7 @@ impl NativeClient {
                     let carrier = contact.channel(MemberService::TcpChannel, None).await?;
                     forwarding.attach(&owner, carrier.0.clone())?;
                     let channel = forwarding.outgoing_channel(&owner, &carrier.2)?;
-                    let network = forwarding.carry_outgoing(&channel, resources, address, target, carrier, &owner);
+                    let network = forwarding.carry_outgoing(&channel, resources, address, target, carrier, TcpMode::Exchange, &owner);
                     return channel.exchange_tcp(payload, response_bytes, network).await;
                 }
                 let connection = contact.open(protocol.into()).await?;
@@ -1084,7 +1108,7 @@ impl NativeClient {
                                             original = carrier.0.member_connection();
                                             runtime.attach(&owner, carrier.0.clone())?;
                                             let channel = runtime.outgoing_channel(&owner, &carrier.2)?;
-                                            let network = runtime.carry_outgoing(&channel, &resources, address, target, carrier, &owner);
+                                            let network = runtime.carry_outgoing(&channel, &resources, address, target, carrier, TcpMode::Stream, &owner);
                                             let (read, write) = socket.into_split();
                                             return channel.run(read, write, network).await;
                                         }

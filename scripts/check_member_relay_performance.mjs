@@ -200,6 +200,7 @@ function native(name, cli, id) {
     enable:directory=>cli.run('files_enable',{directory}),
     sync:peer=>cli.run('service_sync',{address:{id:peer.id,addrs:[]}}),
     status:()=>cli.run('files_status'),
+    buffers:async()=>(await cli.run('forward_status')).channel_buffers,
     send:async(peer,name,file)=>{
       const path=join(temp,name); writeFileSync(path,file.bytes);
       return (await cli.run('file_send',{address:{id:peer.id,addrs:[]},path})).task;
@@ -224,6 +225,7 @@ function web(name,user) {
       if(op==='cancel')return call('cancel_terminal',params.attachment);
     },
     enable:()=>call('enable_files'), sync:peer=>call('sync_services',peer.id),
+    buffers:async()=>(await call('forwarding_status')).channel_buffers,
     status:()=>call('file_status'), approve:task=>call('approve_file',task), cancel:task=>call('cancel_file',task),
     send:async(peer,name,{size,seed})=>user.tab.evaluate(async({peer,name,size,seed})=>{
       const bytes=new Uint8Array(size);for(let i=0;i<size;i++)bytes[i]=window.fixtureByte(i,seed);
@@ -282,7 +284,7 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
   const cdpBudget=()=>Math.min(25000,Math.max(0,started+watchdog-performance.now()));
   let id,previous=-1,lastProgress=started,final,fileCompletedMs=null,matchedReceiptMs=null,fileVerified=false,diagnosticStart=null,diagnosticBytes=0;
   let paused=false,slowOccurred=false,pauseOccurred=false,resumeOccurred=false,debuggerActive=false,resumeAt=0,cdp,running=true;
-  let after,receivedAfter,outerAfter;
+  let after,receivedAfter,outerAfter,senderTransport,channelBudgets;
   let healthyTransfer,healthyProgress=false,pausedAt,resumedAt,healthyResult;
   let hostCallback;
   const observeHostCallback=label==='mid1-browser-native'&&delayMs>0&&!diagnosticMode;
@@ -350,6 +352,7 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
         ? (await sender.status()).tasks.find(task=>task.id===id)?.transport : undefined;
       const sample={file_channel:channelSample&&{
         stream:channelSample.stream,control_stream:channelSample.control_stream,
+        limit_bytes_per_direction:channelSample.channel_limit_bytes_per_direction,
         unconfirmed_bytes:channelSample.channel_unconfirmed_bytes,
         selected_quic_in_flight_bytes:channelSample.paths?.find(path=>path.selected)?.in_flight_bytes,
       },elapsed_ms:performance.now()-started,bytes:previous,quiet_ms:performance.now()-lastProgress,
@@ -455,6 +458,20 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
   }
   if(fileVerified) {
     try {
+      if(label==='outer-relay-local-file')senderTransport=(await sender.status()).tasks.find(task=>task.id===id)?.transport;
+      if(fileChannelEvidence) {
+        const [source,destination]=await Promise.all([sender.buffers(),receiver.buffers()]);
+        channelBudgets={sender:source,receiver:destination};
+        assert.equal(final.transport.channel_limit_bytes_per_direction,destination.file_channel_bytes_per_direction);
+        for(const sample of samples)if(sample.file_channel) {
+          assert.equal(sample.file_channel.limit_bytes_per_direction,source.file_channel_bytes_per_direction);
+          assert(sample.file_channel.unconfirmed_bytes<=source.file_channel_bytes_per_direction);
+        }
+        for(const budget of [source,destination]) {
+          assert(budget.peak_send_bytes<=budget.total_limit_bytes_per_direction);
+          assert(budget.peak_receive_reserved_bytes<=budget.total_limit_bytes_per_direction);
+        }
+      }
       after=await sender.ping(receiver);receivedAfter=await receiver.ping(sender);outerAfter=await outerSnapshot();
       assert.equal(final.transport.connection,receivedBefore.transport.connection,'file uses the original receiver shared session');
       assert.equal(final.transport.peer,sender.id,'file peer is the admitted sender');
@@ -473,7 +490,7 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
     collection_complete:complete,collection_errors:collectionErrors,cleanup_errors:cleanupErrors,thresholds_evaluated:false,
     interaction_summary:interactionSummary,slow_reader:pause?{slow_occurred:slowOccurred,pause_occurred:pauseOccurred,resume_occurred:resumeOccurred}:undefined,
     sender:sender.name,receiver:receiver.name,started_at_ms:started,before,after,receivedBefore,receivedAfter,outerBefore,outerAfter,
-    receiver_transport:final?.transport,terminal_transport:observeTerminal?{before:terminal.before,after:terminal.after}:undefined,
+    channel_budgets:channelBudgets,sender_transport:senderTransport,receiver_transport:final?.transport,terminal_transport:observeTerminal?{before:terminal.before,after:terminal.after}:undefined,
     host_callback:hostCallback,samples,pings,terminals});
 
   return {collectionFailures:complete?0:1,interactionFailures,cleanupFailures:cleanupErrors.length,startedAtMs:started,samples};
@@ -508,7 +525,15 @@ try {
   const contact=(await cCli.run('address')).address;
   const primary=contact.addrs.find(containsRelay)?.Relay;
   assert(primary && urls.includes(primary),JSON.stringify(contact));
-  const routes=Object.fromEntries(['A','B','D','E'].map((name,i)=>[name,reference?primary:urls[i]]));
+  const homes=[...urls];
+  const nativeFileComparison=fileChannelEvidence&&cases?.[0]==='mid1-native-native'&&delayMs===50&&fileBytes===64*1024*1024;
+  if(cases?.length===1&&(cases[0]==='relay-local-shared-exit'||nativeFileComparison)) {
+    // Both frozen workloads used B's relay as C's initial home.
+    // C may choose any of the four fresh relays at startup.
+    const home=homes.indexOf(primary);
+    [homes[1],homes[home]]=[homes[home],homes[1]];
+  }
+  const routes=Object.fromEntries(['A','B','D','E'].map((name,i)=>[name,reference?primary:homes[i]]));
   async function invite(name) {
     const path=join(temp,name+'.inv');await cCli.run('issue_precode',{path,seconds:600,max_uses:1});
     return {path,text:'miopunch://invite/'+readFileSync(path).toString('base64url')};

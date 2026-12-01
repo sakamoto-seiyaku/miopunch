@@ -3770,6 +3770,30 @@ async fn small_reply_meets_its_original_deadline_during_large_relay_stream_progr
 
 #[tokio::test]
 #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
+#[ignore = "requires a disposable network namespace and real tmux"]
+async fn expired_first_ready_is_unknown_for_the_tcp_listener_and_terminal_attach() {
+    let policy = miopunch_native_probe::forwarding::ChannelPolicy {
+        recovery_ms: 1500, ..Default::default()
+    };
+    let cut = NativeStreamCut::new_policy(true, policy).await;
+    let (_, workspace) = terminal_workspace(&cut).await;
+    cut.pair.provider.test_pause_terminal_ready(true);
+    let opening = cut.pair.consumer.attach_terminal(cut.pair.provider.address(), workspace, 80, 24);
+    let interrupt = async {
+        wait_until(|| cut.pair.provider.terminal_status()["attachment_process_owners"] == 1).await;
+        cut.hold_interruption().await
+    };
+    let (result, faults) = tokio::join!(opening, interrupt);
+    assert_eq!(result.unwrap_err().to_string(), "open_outcome_unknown");
+    wait_until(|| cut.listener_stats()["failed"] == 1).await;
+    assert_eq!(cut.listener_stats()["last_error"], "open_outcome_unknown");
+    assert!(timeout(Duration::from_millis(100), cut.target.accept()).await.is_err());
+    drop(faults);
+    cut.close().await;
+}
+
+#[tokio::test]
+#[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
 #[ignore = "requires a disposable network namespace"]
 async fn lost_initial_ready_rejoins_the_once_accepted_tcp_target() {
     let mut cut = NativeStreamCut::new_open(true).await;
@@ -4846,6 +4870,45 @@ async fn terminal_uses_its_shared_reserve_while_eight_forwarding_channels_hold_t
 }
 
 #[tokio::test]
+#[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
+async fn bounded_exchange_fin_reaches_a_blocked_target_after_its_early_reply() {
+    let relay = relay().await;
+    let pair = Pair::admit(relay.http_url().unwrap()).await;
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    socket2::SockRef::from(&target).set_recv_buffer_size(2048).unwrap();
+    pair.provider.test_forwarding_target_send_buffer(2048);
+    let destination = target.local_addr().unwrap();
+    pair.provider.enable_forwarding(Protocol::Tcp, vec![destination]).await.unwrap();
+    let payload: Vec<_> = (0..60 * 1024).map(|offset| (offset % 251) as u8).collect();
+    let run = pair.consumer.forward_exchange(pair.target.clone(), Protocol::Tcp, destination, &payload, 5);
+    let target_io = async {
+        let (mut socket, _) = timeout(IO, target.accept()).await.unwrap().unwrap();
+        socket.write_all(b"early").await.unwrap();
+        wait_until(|| pair.provider.test_forwarding_target_write_waits() > 0).await;
+        // A succeeding exchange before the target resumes would cancel bytes.
+        sleep(Duration::from_millis(150)).await;
+        let mut observed = vec![0; payload.len()];
+        timeout(IO, socket.read_exact(&mut observed)).await.unwrap().unwrap();
+        assert_eq!(observed, payload);
+        assert_eq!(timeout(IO, socket.read(&mut [0])).await.unwrap().unwrap(), 0);
+        socket
+    };
+    {
+        tokio::pin!(run, target_io);
+        let socket = tokio::select! {
+            biased;
+            socket = &mut target_io => socket,
+            result = &mut run => panic!("exchange finished before delivering the request tail and EOF: {result:?}"),
+        };
+        // Do not close the target's response half to complete a bounded exchange.
+        assert_eq!(timeout(IO, run).await.unwrap().unwrap(), b"early");
+        drop(socket);
+    }
+    pair.close().await;
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 #[cfg(feature = "nat-lab-test-hooks")]
 async fn full_receive_quota_does_not_block_the_reading_reverse_direction() {
     let policy = miopunch_native_probe::forwarding::ChannelPolicy {
@@ -5031,6 +5094,15 @@ async fn two_member_connections_share_and_reassign_actual_receive_credit() {
             && quota["receive_promised_not_arrived_bytes"] == unspent
             && quota["receive_reserved_bytes"] == unspent
     }).await;
+    // A drained, active QUIC stream should have room for the next burst
+    // before its sender writes again. No additional application data is
+    // offered until we see that credit on the receiver's real stream.
+    wait_until(|| {
+        let windows = pair.provider.test_forwarding_receive_windows();
+        let stream = &windows[&second_channel];
+        stream.granted - stream.arrived >= WINDOW as u64 / 2
+    }).await;
+    sequence_reply(&mut second, &mut second_target, 243).await;
     eprintln!("MIO244 distinct_connections=true idle_forward_credit=65535 peer_readback=65536 peak_node_commitment=65536");
     sequence_reply(&mut first, &mut first_target, 244).await;
     let after = pair.provider.forwarding_status();
@@ -5209,6 +5281,18 @@ async fn tcp_ready_waits_for_matching_halves_in_either_order() {
         stale.resume = true;
         stale.generation = 1;
         write_tcp_half(&mut stale_data, &stale).await;
+        let mut duplicate_half = connection.open_bi().await.unwrap();
+        write_tcp_half(&mut duplicate_half, &stale).await;
+        let mut a = [0];
+        let mut b = [0];
+        let rejected = timeout(IO, async {
+            tokio::select! {
+                result = stale_data.streams().1.read(&mut a) => result,
+                result = duplicate_half.streams().1.read(&mut b) => result,
+            }
+        }).await.unwrap();
+        assert!(matches!(rejected, Err(iroh::endpoint::ReadError::Reset(_))),
+            "an abandoned opening half must reset, not report a normal FIN: {rejected:?}");
 
         let mut byte = [0];
         let quiet = Duration::from_millis(120);

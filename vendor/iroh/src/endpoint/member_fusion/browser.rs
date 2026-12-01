@@ -24,7 +24,7 @@ pub(super) use session::{MEMBER_ADMISSION_DENIED, SUPERSEDED_REASON};
 #[path = "stream.rs"]
 mod stream;
 pub use stream::{MemberStream, MemberStreamLease};
-use stream::{StreamKind, read_stream_kind};
+use stream::{OpeningFence, StreamKind, read_stream_kind};
 
 #[path = "activity.rs"]
 mod activity;
@@ -533,8 +533,10 @@ impl MemberConnection {
             .open_member_bi()
             .await
             .map_err(io::Error::other)?;
-        let mut stream = MemberStream::new(send, recv, kind, &self.0.activity, defer_business)?;
+        let opening = OpeningFence::new(&send);
+        let mut stream = MemberStream::new(opening, send, recv, kind, &self.0.activity, defer_business)?;
         kind.write_prefix(stream.streams().0, priority).await?;
+        stream.finish_opening();
         Ok(stream)
     }
     /// Accept a stream before consuming its activity tag.
@@ -546,6 +548,7 @@ impl MemberConnection {
             .await
             .map_err(io::Error::other)?;
         Ok(IncomingMemberStream {
+            opening: OpeningFence::new(&send),
             send,
             recv,
             connection: self.clone(),
@@ -555,6 +558,7 @@ impl MemberConnection {
 #[derive(Debug)]
 /// An incoming stream whose activity tag has not yet been consumed.
 pub struct IncomingMemberStream {
+    opening: OpeningFence,
     send: SendStream,
     recv: RecvStream,
     connection: MemberConnection,
@@ -573,6 +577,10 @@ impl IncomingMemberStream {
 
     async fn accept_with_activity(mut self, defer_business: bool) -> io::Result<MemberStream> {
         let kind = StreamKind::dispatched_kind(read_stream_kind(&mut self.recv).await?)?;
-        MemberStream::new(self.send, self.recv, kind, &self.connection.0.activity, defer_business)
+        let mut stream = MemberStream::new(self.opening, self.send, self.recv, kind, &self.connection.0.activity, defer_business)?;
+        if !defer_business || !matches!(kind, StreamKind::Business | StreamKind::BusinessControl) {
+            stream.finish_opening();
+        }
+        Ok(stream)
     }
 }

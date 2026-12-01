@@ -60,9 +60,33 @@ pub(super) async fn read_stream_kind(recv: &mut RecvStream) -> io::Result<u8> {
     Ok(header[0])
 }
 
+/// An unfinished header or pair is reset, never implicitly FINished by SendStream::drop.
+#[derive(Debug)]
+pub(super) struct OpeningFence {
+    control: Option<noq::StreamControl>,
+    code: noq::VarInt,
+}
+
+impl OpeningFence {
+    pub(super) fn new(send: &SendStream) -> Self {
+        Self { control: Some(send.control()), code: 0u32.into() }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.control = None;
+    }
+}
+
+impl Drop for OpeningFence {
+    fn drop(&mut self) {
+        if let Some(control) = &self.control { control.abort(self.code); }
+    }
+}
+
 /// The two halves of one member stream and its local activity lease, if any.
 #[derive(Debug)]
 pub struct MemberStream {
+    opening: OpeningFence,
     send: SendStream,
     pub(super) recv: RecvStream,
     kind: StreamKind,
@@ -72,30 +96,45 @@ pub struct MemberStream {
 
 impl MemberStream {
     pub(super) fn new(
+        opening: OpeningFence,
         send: SendStream,
         recv: RecvStream,
         kind: StreamKind,
         activity: &Arc<Activity>,
         defer_business: bool,
     ) -> io::Result<Self> {
-        let deferred_business = (kind == StreamKind::Business && defer_business).then(|| activity.clone());
-        let lease = match kind {
-            StreamKind::Business if !defer_business => Some(activity.lease_business(&send, None)?),
-            StreamKind::Maintenance => activity.lease_maintenance(&send)?,
+        let mut stream = Self {
+            opening,
+            send,
+            recv,
+            kind,
+            _lease: None,
+            deferred_business: (kind == StreamKind::Business && defer_business).then(|| activity.clone()),
+        };
+        stream._lease = match kind {
+            StreamKind::Business if !defer_business => Some(activity.lease_business(&stream.send, None)?),
+            StreamKind::Maintenance => activity.lease_maintenance(&stream.send)?,
             StreamKind::BusinessControl => {
-                send.mark_member_control().map_err(io::Error::other)?;
-                send.set_priority(2).map_err(io::Error::other)?;
+                stream.send.mark_member_control().map_err(io::Error::other)?;
+                stream.send.set_priority(2).map_err(io::Error::other)?;
                 None
             }
             _ => None,
         };
-        Ok(Self {
-            send,
-            recv,
-            kind,
-            _lease: lease,
-            deferred_business,
-        })
+        Ok(stream)
+    }
+
+    /// Keep a not-yet-open application stream fenced across handoffs and cancellation.
+    #[doc(hidden)]
+    pub fn fence_opening(&mut self, code: noq::VarInt) {
+        self.opening.control = Some(self.send.control());
+        self.opening.code = code;
+    }
+
+    /// Transfer responsibility from the opening handshake to the live service.
+    #[doc(hidden)]
+    pub fn finish_opening(&mut self) {
+        self.opening.disarm();
     }
 
     /// Register the default one-stream business after classifying its service.
@@ -141,7 +180,8 @@ impl MemberStream {
     }
 
     /// Separate transport halves while retaining a stream activity owner.
-    pub fn into_parts(self) -> (SendStream, RecvStream, MemberStreamLease) {
+    pub fn into_parts(mut self) -> (SendStream, RecvStream, MemberStreamLease) {
+        self.finish_opening();
         (
             self.send,
             self.recv,

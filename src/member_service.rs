@@ -63,6 +63,7 @@ impl MemberService {
     }
 
     pub(crate) async fn classify(mut stream: MemberStream) -> io::Result<(Self, MemberStream)> {
+        stream.fence_opening(crate::channel_stream::REPLACE_CARRIER.into());
         let control = stream.is_business_control();
         if !control && !stream.is_business() {
             return Err(io::ErrorKind::InvalidData.into());
@@ -81,6 +82,7 @@ impl MemberService {
             }
             if !service.paired() {
                 stream.claim_business()?;
+                stream.finish_opening();
             }
         }
         Ok((service, stream))
@@ -184,7 +186,7 @@ impl From<crate::forwarding::Protocol> for MemberService {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use iroh::endpoint::{
         ControlConfirmation, MemberFusionAdmission, MemberFusionEndpoint, presets,
@@ -221,7 +223,7 @@ mod tests {
         }
     }
 
-    async fn pair_with_receive_window(receive_window: Option<u32>) -> (
+    pub(crate) async fn pair_with_receive_window(receive_window: Option<u32>) -> (
         MemberFusionEndpoint,
         MemberFusionEndpoint,
         MemberConnection,

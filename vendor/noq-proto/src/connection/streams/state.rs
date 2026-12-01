@@ -334,7 +334,7 @@ impl StreamsState {
         }
         let frame_end = frame.offset + frame.data.len() as u64;
         let terminal = if let Some(credit) = self.credit.get(&id) {
-            if (credit.terminal || !rs.stopped) && frame_end > credit.receive_limit() {
+            if frame_end > credit.receive_limit() {
                 return Err(TransportError::FLOW_CONTROL_ERROR("member stream exceeded granted credit"));
             }
             if credit.terminal {
@@ -367,7 +367,17 @@ impl StreamsState {
             return Ok(ShouldTransmit(false));
         }
 
-        // Stopped streams become closed instantly on FIN, so check whether we need to clean up
+        if !closed && new_bytes != 0 && self.credit.get(&id).is_some_and(|credit| !credit.terminal) {
+            self.events.push_back(StreamEvent::Readable { id });
+        }
+        // A stopped stream's high-water mark may include gaps. Its terminal
+        // class keeps every unaccepted offset charged until FIN or RESET.
+        let terminal_discarded = if closed {
+            self.credit.get(&id).filter(|credit| credit.terminal).map_or(0, |credit|
+                rs.end.saturating_sub(rs.assembler.bytes_read().max(credit.receive_prefix)))
+        } else {
+            0
+        };
         if closed {
             let rs = self.recv.remove(&id).flatten().unwrap();
             self.stream_recv_freed(id, rs);
@@ -375,7 +385,7 @@ impl StreamsState {
 
         // We don't buffer data on stopped streams, so issue flow control credit immediately.
         let control_update = control && self.consume_member_control(new_bytes);
-        self.account_terminal_receive(terminal, terminal);
+        self.account_terminal_receive(terminal, terminal_discarded);
         Ok(ShouldTransmit(self.add_read_credits(new_bytes).0 || control_update))
     }
 
@@ -413,12 +423,12 @@ impl StreamsState {
         if control && self.control_arrived - self.control_consumed + new_offset > MEMBER_CONTROL_BYTES {
             return Err(TransportError::FLOW_CONTROL_ERROR("member control reset exceeded dedicated pool"));
         }
-        let terminal_prefix = self.credit.get(&id).filter(|credit| credit.terminal).map(|credit| {
+        let terminal_prefix = if let Some(credit) = self.credit.get(&id) {
             if final_offset.into_inner() > credit.receive_limit() {
-                return Err(TransportError::FLOW_CONTROL_ERROR("terminal stream reset exceeded granted credit"));
+                return Err(TransportError::FLOW_CONTROL_ERROR("member stream reset exceeded granted credit"));
             }
-            Ok(credit.receive_prefix)
-        }).transpose()?;
+            credit.terminal.then_some(credit.receive_prefix)
+        } else { None };
         let terminal = terminal_prefix.map_or(0, |prefix| {
             final_offset.into_inner().saturating_sub(prefix).saturating_sub(rs.end.saturating_sub(prefix))
         });
@@ -455,8 +465,7 @@ impl StreamsState {
             self.consume_member_control(consumed);
         }
         let terminal_discarded = terminal_prefix.map_or(0, |prefix| {
-            final_offset.into_inner().saturating_sub(prefix)
-                .saturating_sub((if stopped { end } else { bytes_read }).max(prefix))
+            final_offset.into_inner().saturating_sub(bytes_read.max(prefix))
         });
         self.account_terminal_receive(terminal, terminal_discarded);
 
@@ -1292,6 +1301,9 @@ impl StreamsState {
     }
 
     pub(super) fn stream_recv_freed(&mut self, id: StreamId, recv: StreamRecv) {
+        if self.credit.get(&id).is_some_and(|credit| !credit.terminal) {
+            self.events.push_back(StreamEvent::Readable { id });
+        }
         self.free_recv.push(recv.free(self.stream_receive_window));
         self.stream_freed(id, StreamHalf::Recv);
     }
@@ -2188,6 +2200,89 @@ mod tests {
             // written out
             vec![id_a, id_a, id_a, id_c, id_c, id_c, id_b, id_b, id_b]
         );
+    }
+
+    #[test]
+    fn stopped_member_grant_keeps_unseen_holes_until_the_final_offset() {
+        let mut state = make(Side::Client);
+        state.bi_control_reserve = true;
+        let id = StreamId::new(Side::Server, Dir::Bi, 0);
+        let mut pending = Retransmits::default();
+        let _ = state.received(frame::Stream {
+            id, offset: 0, fin: false, data: Bytes::from_static(b"p"),
+        }, 1).unwrap();
+        state.credit.insert(id, super::super::credit::Credit::new(0, 1, false));
+        let mut stream = RecvStream { id, state: &mut state, pending: &mut pending };
+        let mut prefix = stream.read(true).unwrap();
+        assert_eq!(prefix.next(1).unwrap().unwrap().bytes.as_ref(), b"p");
+        let _ = prefix.finalize();
+        stream.grant_member_receive(4097);
+        // Only the last byte reached QUIC. The preceding 4095 bytes can
+        // still be in flight, although the high-water mark equals the grant.
+        let _ = state.received(frame::Stream {
+            id, offset: 4096, fin: false, data: Bytes::from_static(b"z"),
+        }, 1).unwrap();
+        let mut stream = RecvStream { id, state: &mut state, pending: &mut pending };
+        let mut chunks = stream.read(true).unwrap();
+        assert!(matches!(chunks.next(4096), Err(crate::ReadError::Blocked)));
+        let _ = chunks.finalize();
+        stream.stop(2u32.into()).unwrap();
+        stream.recall_member_receive();
+        let credit = stream.member_receive_credit().unwrap();
+        assert!(credit.recalling);
+        assert_eq!(credit.arrived, credit.granted);
+        assert_eq!(credit.unaccepted_at_retirement(1), 4096);
+        state.received_member_credit(frame::MemberCredit {
+            id, operation: frame::MemberCredit::SETTLED.try_into().unwrap(),
+            epoch: 0u32.into(), offset: 4097u32.into(),
+        }, &mut pending).unwrap();
+        let stream = RecvStream { id, state: &mut state, pending: &mut pending };
+        let settled = stream.member_receive_credit().unwrap();
+        assert!(!settled.recalling);
+        assert_eq!(settled.unaccepted_at_retirement(1), 4096);
+        let _ = state.received_reset(frame::ResetStream {
+            id, final_offset: 4097u32.into(), error_code: 2u32.into(),
+        }).unwrap();
+        let stream = RecvStream { id, state: &mut state, pending: &mut pending };
+        assert!(stream.member_receive_credit().is_none());
+    }
+
+    #[test]
+    fn stopped_terminal_only_discards_sparse_offsets_at_fin_or_reset() {
+        for reset in [false, true] {
+            let mut state = make(Side::Client);
+            state.bi_control_reserve = true;
+            let id = StreamId::new(Side::Server, Dir::Bi, 0);
+            let mut pending = Retransmits::default();
+            let _ = state.received(frame::Stream {
+                id, offset: 0, fin: false, data: Bytes::from_static(b"p"),
+            }, 1).unwrap();
+            state.credit.insert(id, super::super::credit::Credit::new(0, 1, true));
+            let mut stream = RecvStream { id, state: &mut state, pending: &mut pending };
+            stream.grant_member_receive(4097);
+            stream.grant_member_terminal_receive(4096);
+            let _ = state.received(frame::Stream {
+                id, offset: 4095, fin: false, data: Bytes::from_static(b"y"),
+            }, 1).unwrap();
+            let mut stream = RecvStream { id, state: &mut state, pending: &mut pending };
+            stream.stop(2u32.into()).unwrap();
+            assert_eq!(stream.member_terminal_credit().discarded, 0);
+            let _ = state.received(frame::Stream {
+                id, offset: 4096, fin: false, data: Bytes::from_static(b"z"),
+            }, 1).unwrap();
+            assert_eq!(state.terminal_credit.receive.arrived, 4096);
+            assert_eq!(state.terminal_credit.receive.discarded, 0);
+            if reset {
+                let _ = state.received_reset(frame::ResetStream {
+                    id, final_offset: 4097u32.into(), error_code: 2u32.into(),
+                }).unwrap();
+            } else {
+                let _ = state.received(frame::Stream {
+                    id, offset: 4097, fin: true, data: Bytes::new(),
+                }, 0).unwrap();
+            }
+            assert_eq!(state.terminal_credit.receive.discarded, 4096);
+        }
     }
 
     #[test]

@@ -42,7 +42,7 @@ impl ExchangeOwner {
         use crate::business_channel::{BusinessChannel, ChannelClass};
         let channel = BusinessChannel::new(host.channel_budget.clone(), ChannelClass::Forwarding);
         let address = &address;
-        let network = channel.carry_tcp(target, connection, stream, request, |at, previous| async move {
+        let network = channel.carry_tcp(target, forwarding::TcpMode::Exchange, connection, stream, request, |at, previous| async move {
             let (next, stream, request) = dialer.reconnect_tcp(address, at, &self.cancel, &previous).await?;
             self.attach(&next);
             Ok((next, stream, request))

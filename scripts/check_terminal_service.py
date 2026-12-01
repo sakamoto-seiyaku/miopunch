@@ -353,10 +353,11 @@ class TerminalRunner(WebRunner):
         configure_local_resources(self, self.args, owner_factory=register_process)
         PrivateTmux(self)
         provider = OwnedNode(self, "provider")
-        consumer = self.member(provider, "consumer")
+        invitation = self.private / "consumer-invitation"
+        provider.call("issue_precode", path=str(invitation), seconds=600, max_uses=1)
+        consumer = OwnedNode(self, "consumer", "join", invitation)
+        assert consumer.call("request", path=str(invitation))["stage"] == "Complete"
         assert provider.identity != consumer.identity
-        assert consumer.call("ping", address=provider.address)["reply"] == "PONG"
-        self.record("controller", "public_member_precondition", {"distinct_identities": True, "actual_reply": True})
         directory = self.private / "terminal-provider"
         enabled = provider.call("terminal_enable", directory=str(directory))
         assert enabled["capable"] and enabled["enabled"] and enabled["active_operations"] == 0
@@ -364,6 +365,7 @@ class TerminalRunner(WebRunner):
             self.workspaces(provider, consumer, directory)
         elif self.case == "input-bound":
             self.input_boundary(provider, consumer, directory)
+        assert consumer.call("ping", address=provider.address)["reply"] == "PONG"
 
 
 if __name__ == "__main__":

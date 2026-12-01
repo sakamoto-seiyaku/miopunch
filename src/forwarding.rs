@@ -18,6 +18,7 @@ pub const MAX_EXCHANGE: usize = 60 * 1024;
 #[serde(default, deny_unknown_fields)]
 pub struct ChannelPolicy {
     pub recovery_ms: u64,
+    /// Per-direction limit for one TCP or terminal channel.
     pub channel_bytes: usize,
     pub node_bytes_per_direction: usize,
 }
@@ -108,6 +109,25 @@ pub struct Open {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<ChannelRequest>,
 }
+/// Only an exchange can finish its response after the caller's request EOF:
+/// the caller keeps its write half open until it has read the required reply.
+#[derive(Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TcpMode {
+    #[default]
+    Stream,
+    Exchange,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MemberTcpOpen {
+    pub target: SocketAddr,
+    pub channel: ChannelRequest,
+    #[serde(default)]
+    pub mode: TcpMode,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ready {

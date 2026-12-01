@@ -898,10 +898,10 @@ impl NativeClient {
                     Ok(stream) => Ok::<_,ClientError>((connection, stream, channel)),
                     Err(error) if error.is::<OpenReceiptLost>() => {
                         let at = business.begin_recovery();
-                        let (connection, stream, ()) = client_runtime.terminal.reopen(&owner,&client_runtime.resources,&address,&workspace,columns,rows,&mut channel,at).await?;
+                        let (connection, stream, ()) = client_runtime.terminal.reopen(&owner,&client_runtime.resources,&address,&workspace,columns,rows,&mut channel,at).await.map_err(crate::business_channel::first_open_failure)?;
                         Ok((connection, stream, channel))
                     }
-                    Err(error) => Err(error),
+                    Err(error) => Err(crate::business_channel::first_open_failure(error)),
                 }
             } => result?,
         };

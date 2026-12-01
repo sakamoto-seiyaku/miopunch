@@ -35,6 +35,7 @@ fn encode_frame<B: BufMut>(frame: &Frame, buf: &mut B) {
         Frame::Stream(s) => encode_stream(s, buf),
         Frame::MaxData(md) => md.encode(buf),
         Frame::MaxStreamData(msd) => msd.encode(buf),
+        Frame::MemberCredit(credit) => credit.encode(buf),
         Frame::MaxStreams(ms) => ms.encode(buf),
         Frame::DataBlocked(db) => db.encode(buf),
         Frame::StreamDataBlocked(sdb) => sdb.encode(buf),

@@ -23,10 +23,14 @@ pub(crate) const RECOVERY_EXPIRED: u32 = 3;
 pub(crate) struct CarrierFence {
     pub(crate) data: iroh::endpoint::StreamControl,
     pub(crate) control: iroh::endpoint::StreamControl,
-    armed: bool,
+    drop_code: Option<u32>,
 }
 
 impl CarrierFence {
+    pub(crate) fn new(data: iroh::endpoint::StreamControl, control: iroh::endpoint::StreamControl, code: u32) -> Self {
+        Self { data, control, drop_code: Some(code) }
+    }
+
     pub(crate) fn abort(&mut self, code: u32) {
         self.data.abort(code.into());
         self.control.abort(code.into());
@@ -34,14 +38,14 @@ impl CarrierFence {
     }
 
     pub(crate) fn disarm(&mut self) {
-        self.armed = false;
+        self.drop_code = None;
     }
 }
 
 impl Drop for CarrierFence {
     fn drop(&mut self) {
-        if self.armed {
-            self.abort(END_CHANNEL);
+        if let Some(code) = self.drop_code {
+            self.abort(code);
         }
     }
 }
@@ -60,11 +64,7 @@ impl ChannelStream {
         control: DataStream,
         attempt: Attempt,
     ) -> Self {
-        let fence = CarrierFence {
-            data: data.0.control(),
-            control: control.quic_control(),
-            armed: true,
-        };
+        let fence = CarrierFence::new(data.0.control(), control.quic_control(), END_CHANNEL);
         Self { fence, data, control, attempt }
     }
 
@@ -101,11 +101,12 @@ impl ChannelStream {
     pub(crate) async fn open_tcp(
         self,
         target: std::net::SocketAddr,
+        mode: crate::forwarding::TcpMode,
         request: &ChannelRequest,
         deadline: Option<n0_future::time::Instant>,
     ) -> Result<Self, crate::business_channel::ChannelFailure> {
         self.open(
-            &crate::forwarding::Open { target, channel: Some(request.clone()) },
+            &crate::forwarding::MemberTcpOpen { target, channel: request.clone(), mode },
             deadline,
             "original business channel ended",
             "forward opening rejected",
@@ -322,6 +323,7 @@ impl MemberPair {
         let mut data = connection
             .open_paired_data(service.send_priority())
             .await?;
+        data.fence_opening(REPLACE_CARRIER.into());
         let (send, _) = data.streams();
         send.control().configure_member_credit(
             MemberPair::DATA_PREFIX,
@@ -344,6 +346,7 @@ impl MemberPair {
             },
             async {
                 let mut control = connection.open_business_control().await?;
+                control.fence_opening(REPLACE_CARRIER.into());
                 let send = control.streams().0;
                 send.write_all(&[service as u8])
                     .await

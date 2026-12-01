@@ -56,7 +56,26 @@ function readyWitness(trace, {connection, path, peer, idle, local, overlap, ping
   const [relay] = relayIds;
   const file = nativeStreamId(local.receiver_transport.stream);
   const terminal = nativeStreamId(local.terminal_transport.before.stream);
-  assert.equal(services.get(file), 1, 'match the destination file stream to the C send stream');
+  const sent = local.sender_transport;
+  const received = local.receiver_transport;
+  if (sent || received.control_stream != null) {
+    // Stream IDs identify one carrier attempt within the shared connection.
+    // The SERVICE witness for a paired open records its data half only.
+    assert.equal(sent?.connection, connection, 'file uses the original C connection');
+    assert.equal(sent.peer, peer);
+    assert.match(sent.channel_id, /^[0-9a-f]{32}$/);
+    assert.equal(sent.channel_id, received.channel_id);
+    assert.equal(sent.channel_carrier_replacements, 0);
+    assert.equal(received.channel_carrier_replacements, 0);
+    assert.equal(nativeStreamId(sent.stream), file);
+    assert.match(sent.control_stream, /^\d+$/);
+    assert.equal(sent.control_stream, received.control_stream);
+    assert.notEqual(Number(sent.control_stream), file);
+    assert.equal(services.get(file), 10, 'match the FileChannel data stream to the C send stream');
+  } else {
+    // Historical measurements before FileChannel used the ordinary Files service.
+    assert.equal(services.get(file), 1, 'match the destination Files stream to the C send stream');
+  }
   const paired = local.terminal_transport.before.control_stream != null;
   assert.equal(services.get(terminal), paired ? 8 : 2, 'match the retained terminal data stream to the C send stream');
   const witness = {ping: [], terminal: []};

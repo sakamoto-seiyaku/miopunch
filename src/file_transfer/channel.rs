@@ -185,6 +185,7 @@ impl<T: FileTransport> FileTransport for FileFlow<T> {
                 status["channel_id"] = active.id.clone().into();
                 status["channel_carrier_replacements"] =
                     active.replacements.load(Ordering::Relaxed).into();
+                status["channel_limit_bytes_per_direction"] = active.channel.channel_bytes().into();
                 status["channel_unconfirmed_bytes"] = active.channel.unconfirmed_bytes().into();
                 status
             }

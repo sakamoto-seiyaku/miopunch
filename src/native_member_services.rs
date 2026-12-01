@@ -244,16 +244,18 @@ pub(crate) enum PeerStreamEnd {
 }
 
 pub(crate) struct ServiceStream {
+    // Release the unopened fence before either raw QUIC half.
+    paired: Option<PairedControl>,
     connection: MemberConnection,
     stream: String,
     halves: Mutex<Option<(SendStream, RecvStream)>>,
     control: StreamControl,
     id: (usize, Option<u64>),
     _lease: MemberStreamLease,
-    paired: Option<PairedControl>,
 }
 
 struct PairedControl {
+    opening: Mutex<Option<crate::channel_stream::CarrierFence>>,
     halves: Mutex<Option<(SendStream, RecvStream)>>,
     control: StreamControl,
     attempt: Attempt,
@@ -273,9 +275,10 @@ impl ServiceTransport {
 
     fn paired(connection: &MemberConnection, pair: MemberPair) -> Self {
         let control = pair.control.control();
+        let opening = crate::channel_stream::CarrierFence::new(pair.data.control(), control.clone(), crate::channel_stream::REPLACE_CARRIER);
         let (send, recv, _) = pair.control.into_parts();
         let id = send.id().into();
-        let paired = PairedControl { halves: Mutex::new(Some((send, recv))), control, attempt: pair.attempt, id };
+        let paired = PairedControl { opening: Mutex::new(Some(opening)), halves: Mutex::new(Some((send, recv))), control, attempt: pair.attempt, id };
         Self::member_stream(connection, pair.data, Some(paired))
     }
 
@@ -300,7 +303,9 @@ impl ServiceTransport {
         let data = stream.halves.lock().unwrap().take()
             .ok_or_else(|| io::Error::other("service channel already opened"))?;
         let (send, recv) = paired.halves.lock().unwrap().take().expect("paired control");
-        Ok(Some(ChannelStream::new(data, DataStream::from_parts(send, recv), paired.attempt)))
+        let carrier = ChannelStream::new(data, DataStream::from_parts(send, recv), paired.attempt);
+        paired.opening.lock().unwrap().take().expect("paired opening").disarm();
+        Ok(Some(carrier))
     }
 
     pub(crate) fn is_member(&self) -> bool {

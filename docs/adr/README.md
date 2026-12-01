@@ -27,6 +27,7 @@
 - [0020 · 同一对成员设备的业务共用 QUIC 连接](0020-shared-member-business-connection.md)
 - [0021 · 已建立的业务通道可以跨底层连接继续收发](0021-business-channel-continuity.md)
 - [0023 · 成员数据中继默认开启](0023-default-member-data-relay.md)
+- [0024 · 成员文件通道在节点共享池内保留更大的未确认尾部](0024-file-channel-window.md)
 
 ## 客户端与宿主
 

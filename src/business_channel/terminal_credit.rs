@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use iroh::endpoint::{MemberTerminalCredit, StreamControl};
 
-use super::{CHUNK_BYTES, ChannelBudget, State, TERMINAL_RESERVE_BYTES, Usage};
+use super::{CHUNK_BYTES, ChannelBudget, ChannelClass, State, TERMINAL_RESERVE_BYTES, Usage};
 
 #[derive(Default)]
 pub(super) struct TerminalReceivers(BTreeMap<usize, ClassLease>);
@@ -105,14 +105,14 @@ impl<'a> TerminalReceive<'a> {
                 .0
                 .get_mut(&self.connection)
                 .unwrap();
-            lease.window = TERMINAL_RESERVE_BYTES.min(self.budget.policy.channel_bytes);
+            lease.window = TERMINAL_RESERVE_BYTES.min(self.budget.channel_bytes(ChannelClass::Terminal));
             refresh(self.budget, &self.control, &mut usage, self.connection);
         }
     }
 
     pub(super) fn extend_stream_limit(&self, state: &State) {
         let received_on_carrier = state.progress.accepted - self.accepted_at_start;
-        let room = self.budget.policy.channel_bytes - state.received.len();
+        let room = self.budget.channel_bytes(ChannelClass::Terminal) - state.received.len();
         self.control
             .grant_member_receive(self.prefix + received_on_carrier + room as u64);
     }
@@ -184,12 +184,14 @@ fn refresh(
         room = room.min(TERMINAL_RESERVE_BYTES.saturating_sub(terminal_reserved));
     }
     let remaining = (remote.granted - remote.arrived) as usize;
-    let demanded_window = requested.min(CHUNK_BYTES).min(budget.policy.channel_bytes);
-    if lease.carriers > 0 && requested > 0 {
+    let demanded_window = requested.min(CHUNK_BYTES).min(budget.channel_bytes(ChannelClass::Terminal));
+    if remote.recalling {
+        lease.window = 0;
+    } else if lease.carriers > 0 && requested > 0 {
         lease.window = lease.window.max(
             demanded_window
                 .max(TERMINAL_RESERVE_BYTES)
-                .min(budget.policy.channel_bytes),
+                .min(budget.channel_bytes(ChannelClass::Terminal)),
         );
     }
     let mut granted = 0;

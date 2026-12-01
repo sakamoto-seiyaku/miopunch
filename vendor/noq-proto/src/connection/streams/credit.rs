@@ -4,7 +4,7 @@ use crate::{StreamId, TransportError, VarInt, frame::MemberCredit};
 use super::{Retransmits, StreamEvent, StreamsState};
 
 /// Receive offsets for one opted-in stream, including its non-business prefix.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemberReceiveCredit {
     /// Largest byte position requested by the sending half.
     pub requested: u64,
@@ -14,6 +14,15 @@ pub struct MemberReceiveCredit {
     pub arrived: u64,
     /// Whether unused credit is currently being recalled.
     pub recalling: bool,
+}
+
+impl MemberReceiveCredit {
+    /// Bytes still charged to a stopped receiver. Only the application's
+    /// accepted contiguous prefix or a settled lower grant can reduce this
+    /// count: the receive high-water mark can cover holes still in flight.
+    pub fn unaccepted_at_retirement(self, accepted: u64) -> u64 {
+        self.granted - accepted
+    }
 }
 
 /// Aggregate offsets and actual received credit frames for terminal carriers.
@@ -49,12 +58,14 @@ pub(super) struct TerminalCredit {
     send_request: u64,
     send_recalled: Option<(u64, u64)>,
     pub(super) sent: u64,
+    blocked_writes: std::collections::BTreeMap<StreamId, u64>,
 }
 
 impl TerminalCredit {
-    pub(super) fn write_limit(&mut self, pending: &mut Retransmits, wanted: u64) -> u64 {
+    pub(super) fn write_limit(&mut self, pending: &mut Retransmits, id: StreamId, wanted: u64) -> u64 {
         let remaining = self.send_limit - self.sent;
         if remaining == 0 && wanted > 0 {
+            self.blocked_writes.insert(id, wanted);
             let target = self
                 .sent
                 .saturating_add(wanted)
@@ -71,6 +82,25 @@ impl TerminalCredit {
             }
         }
         remaining
+    }
+
+    pub(super) fn submitted(&mut self, id: StreamId, count: u64) {
+        self.sent += count;
+        if let Some(wanted) = self.blocked_writes.get_mut(&id) {
+            *wanted = wanted.saturating_sub(count);
+            if *wanted == 0 { self.blocked_writes.remove(&id); }
+        }
+    }
+
+    pub(super) fn cancel_write(&mut self, id: StreamId, pending: &mut Retransmits) {
+        if self.blocked_writes.remove(&id).is_some() {
+            let live = self.blocked_writes.values().copied().max().unwrap_or(0);
+            if self.sent.saturating_add(live) < self.send_request {
+                // The old NEED can already be in flight. Settle that epoch;
+                // surviving writers will request only their remaining bytes.
+                queue(pending, TERMINAL_CLASS_ID, MemberCredit::TERMINAL_WITHDRAW, self.send_epoch, self.sent);
+            }
+        }
     }
 
     pub(super) fn grant(&mut self, pending: &mut Retransmits, offset: u64) {
@@ -126,6 +156,10 @@ impl TerminalCredit {
                     false
                 }
             }
+            MemberCredit::TERMINAL_WITHDRAW => {
+                if epoch == self.receive.settled_epochs { self.recall(pending); }
+                false
+            }
             MemberCredit::TERMINAL_RECALL => {
                 if let Some((previous, settled)) = self.send_recalled
                     && epoch == previous
@@ -142,6 +176,7 @@ impl TerminalCredit {
                     self.send_limit = self.sent;
                     self.send_epoch += 1;
                     self.send_request = self.sent;
+                    self.blocked_writes.clear();
                     self.send_recalled = Some((epoch, self.sent));
                     queue(
                         pending,
@@ -191,6 +226,7 @@ pub(super) struct Credit {
     receive_limit: u64,
     receive_epoch: u64,
     receive_request: u64,
+    next_request: u64,
     receive_recalling: bool,
 }
 
@@ -207,6 +243,7 @@ impl Credit {
             receive_limit: receive_prefix,
             receive_epoch: 0,
             receive_request: 0,
+            next_request: 0,
             receive_recalling: false,
         }
     }
@@ -291,7 +328,7 @@ impl StreamsState {
             ));
         }
         let operation = frame.operation.into_inner();
-        if (MemberCredit::TERMINAL_NEED..=MemberCredit::TERMINAL_SETTLED).contains(&operation) {
+        if (MemberCredit::TERMINAL_NEED..=MemberCredit::TERMINAL_WITHDRAW).contains(&operation) {
             if frame.id != TERMINAL_CLASS_ID {
                 return Err(TransportError::PROTOCOL_VIOLATION(
                     "invalid terminal class credit scope",
@@ -326,22 +363,16 @@ impl StreamsState {
         let offset = frame.offset.into_inner();
         match operation {
             MemberCredit::NEED => {
-                if epoch <= credit.receive_epoch && offset > credit.receive_request {
+                if epoch == credit.receive_epoch && offset > credit.receive_request {
                     credit.receive_request = offset;
                     self.events.push_back(StreamEvent::Readable { id });
+                } else if credit.receive_recalling && epoch == credit.receive_epoch + 1 {
+                    credit.next_request = credit.next_request.max(offset);
                 }
             }
             MemberCredit::GRANT => {
-                let retired = credit
-                    .send_recalled
-                    .is_some_and(|(previous, _)| epoch <= previous);
-                if !retired && epoch >= credit.send_epoch {
-                    if epoch == credit.send_epoch {
-                        credit.send_limit = credit.send_limit.max(offset);
-                    } else {
-                        credit.send_limit = offset;
-                        credit.send_epoch = epoch;
-                    }
+                if epoch == credit.send_epoch && offset > credit.send_limit {
+                    credit.send_limit = offset;
                     self.events.push_back(StreamEvent::Writable { id });
                 }
             }
@@ -350,14 +381,16 @@ impl StreamsState {
                     && epoch == previous
                 {
                     queue(pending, id, MemberCredit::SETTLED, epoch, settled);
-                } else if epoch >= credit.send_epoch {
+                } else if epoch == credit.send_epoch {
                     let Some(send) = self.send.get(&id) else {
                         return Ok(());
                     };
                     let spent = send.as_ref().map_or(0, |stream| stream.offset());
                     credit.send_limit = spent;
-                    credit.send_epoch = epoch;
+                    credit.send_epoch += 1;
+                    credit.send_request = spent;
                     credit.send_recalled = Some((epoch, spent));
+                    self.events.push_back(StreamEvent::Writable { id });
                     queue(pending, id, MemberCredit::SETTLED, epoch, spent);
                 }
             }
@@ -376,6 +409,7 @@ impl StreamsState {
                     }
                     credit.receive_limit = offset;
                     credit.receive_epoch += 1;
+                    credit.receive_request = std::mem::take(&mut credit.next_request);
                     credit.receive_recalling = false;
                     self.events.push_back(StreamEvent::Readable { id });
                 }

@@ -333,6 +333,21 @@ impl StreamControl {
             .inner.recv_stream(self.stream).member_receive_credit()
     }
 
+    /// Track a stopped member receiver until its peer's final offset or connection loss.
+    #[doc(hidden)]
+    pub async fn retired_member_receive_changed(&self, previous: proto::MemberReceiveCredit) -> Option<proto::MemberReceiveCredit> {
+        poll_fn(|cx| {
+            let mut conn = self.conn.lock_without_waking("retired_member_receive_changed");
+            let current = conn.inner.recv_stream(self.stream).member_receive_credit();
+            if conn.error.is_some() { Poll::Ready(None) }
+            else if current != Some(previous) { Poll::Ready(current) }
+            else {
+                conn.retiring_member_readers.insert(self.stream, cx.waker().clone());
+                Poll::Pending
+            }
+        }).await
+    }
+
     /// Connection identity for the node-wide terminal budget.
     #[doc(hidden)]
     pub fn connection_stable_id(&self) -> usize {

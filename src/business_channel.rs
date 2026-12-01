@@ -16,7 +16,7 @@ use tokio::{
 use crate::{
     channel_stream::{ChannelStream, END_CHANNEL, RECOVERY_EXPIRED, REPLACE_CARRIER},
     data_stream::CHUNK_BYTES,
-    forwarding::ChannelRequest,
+    forwarding::{ChannelRequest, TcpMode},
 };
 
 #[path = "business_channel/terminal_credit.rs"]
@@ -35,6 +35,7 @@ pub(crate) trait ChannelTransport {
 }
 
 const TERMINAL_RESERVE_BYTES: usize = 4 * 1024;
+const FILE_CHANNEL_BYTES: usize = 1280 * 1024;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum ChannelClass {
@@ -49,6 +50,11 @@ impl ChannelClass {
 
     fn file_bytes(self, count: usize) -> usize {
         if self == Self::File { count } else { 0 }
+    }
+
+    fn release_receive_promise(self, usage: &mut Usage, count: usize) {
+        usage.receive_promised -= count;
+        usage.file_receive_promised -= self.file_bytes(count);
     }
 
     fn available(self, total: usize, terminal: usize, base_limit: usize) -> usize {
@@ -97,6 +103,13 @@ impl ChannelBudget {
             changed,
         }))
     }
+    fn channel_bytes(&self, class: ChannelClass) -> usize {
+        match class {
+            ChannelClass::File => FILE_CHANNEL_BYTES.min(self.policy.node_bytes_per_direction),
+            ChannelClass::Terminal | ChannelClass::Forwarding => self.policy.channel_bytes,
+        }
+    }
+
     pub(crate) fn notify(&self) {
         self.changed.send_modify(|v| *v = v.wrapping_add(1));
     }
@@ -105,12 +118,16 @@ impl ChannelBudget {
         let reserved = usage.receive + usage.receive_promised;
         let terminal_reserved = usage.terminal_receive + usage.terminal_receive_promised;
         let file_reserved = usage.file_receive + usage.file_receive_promised;
+        // QUIC accounts up to the highest observed offsets, including holes.
+        // Its complement is not a count of unique missing wire bytes. The cap
+        // uses the full reservation, independent of this diagnostic split.
         serde_json::json!({
             "send_bytes": usage.send,
             "receive_bytes": usage.receive,
             "receive_reserved_bytes": reserved,
             "receive_promised_not_arrived_bytes": usage.receive_promised - usage.receive_quic,
             "receive_quic_accounted_bytes": usage.receive_quic,
+            "file_channel_bytes_per_direction": self.channel_bytes(ChannelClass::File),
             "terminal_reserve_bytes_per_direction": TERMINAL_RESERVE_BYTES,
             "total_limit_bytes_per_direction": self.policy.node_bytes_per_direction.saturating_add(TERMINAL_RESERVE_BYTES),
             "terminal_send_bytes": usage.terminal_send,
@@ -137,23 +154,27 @@ impl ChannelBudget {
 /// A receive lease transfers quota into the retained channel on acceptance.
 /// Cancellation fences the old carrier before these promises become reusable.
 struct ReceiveLease<'a> {
-    budget: &'a ChannelBudget,
+    budget: &'a Arc<ChannelBudget>,
+    control: iroh::endpoint::StreamControl,
     class: ChannelClass,
     granted: u64,
     taken: u64,
     queued: usize,
     waiting: bool,
+    window: usize,
 }
 
 impl<'a> ReceiveLease<'a> {
-    fn new(budget: &'a ChannelBudget, prefix: u64, class: ChannelClass) -> Self {
+    fn new(budget: &'a Arc<ChannelBudget>, control: iroh::endpoint::StreamControl, prefix: u64, class: ChannelClass) -> Self {
         Self {
             budget,
+            control,
             class,
             granted: prefix,
             taken: prefix,
             queued: 0,
             waiting: false,
+            window: 0,
         }
     }
 
@@ -181,35 +202,26 @@ impl<'a> ReceiveLease<'a> {
         self.queued = queued;
     }
 
-    fn release(&self, usage: &mut Usage, count: usize) {
-        usage.receive_promised -= count;
-        usage.file_receive_promised -= self.class.file_bytes(count);
-    }
 
     fn accept(&mut self, count: usize, usage: &mut Usage) {
         assert!(
             count <= self.unaccepted(),
             "QUIC accepted beyond the node receive lease"
         );
-        self.release(usage, count);
+        self.class.release_receive_promise(usage, count);
         self.taken += count as u64;
         self.replace_queued(usage, self.queued.saturating_sub(count));
     }
 
-    fn refresh(
-        &mut self,
-        control: &iroh::endpoint::StreamControl,
-        state: &State,
-        usage: &mut Usage,
-    ) {
-        let Some(remote) = control.member_receive_credit() else {
+    fn refresh(&mut self, state: &State, usage: &mut Usage) {
+        let Some(remote) = self.control.member_receive_credit() else {
             return;
         };
         // A returned epoch preserves its actually spent prefix, including
         // still in-flight offsets. Only unspent credit is reusable.
         let mut notify = false;
         if remote.granted < self.granted {
-            self.release(usage, (self.granted - remote.granted) as usize);
+            self.class.release_receive_promise(usage, (self.granted - remote.granted) as usize);
             self.granted = remote.granted;
             notify = true;
         }
@@ -219,34 +231,47 @@ impl<'a> ReceiveLease<'a> {
         let total = usage.receive + usage.receive_promised;
         let terminal = usage.terminal_receive + usage.terminal_receive_promised;
         let base = self.budget.policy.node_bytes_per_direction;
-        let room = self
-            .budget
-            .policy
-            .channel_bytes
-            .saturating_sub(state.received.len() + self.unaccepted());
+        let limit = self.budget.channel_bytes(self.class);
+        let room = limit.saturating_sub(state.received.len() + self.unaccepted());
         let pool_room = ChannelClass::Forwarding.available(total, terminal, base);
         let other_waiters = usage.base_receive_waiters > usize::from(self.waiting) || usage.terminal_receive_waiters != 0;
+        let available = pool_room.min(room);
         let grant = if remote.recalling {
+            self.window = 0;
             0
-        } else if requested > 0 {
-            let warm = if !other_waiters {
-                CHUNK_BYTES.saturating_sub(self.unaccepted())
+        } else if other_waiters {
+            // Competing streams can reclaim idle credit only after the sender
+            // settles it. Do not warm this stream again without new demand.
+            self.window = 0;
+            if requested == 0 && self.granted > remote.arrived {
+                self.control.recall_member_receive();
+            }
+            requested.min(available)
+        } else {
+            let remaining = self.unaccepted();
+            let next_window = if self.window == 0 && requested > 0 {
+                CHUNK_BYTES.min(limit)
+            } else if self.window > 0 && remaining <= self.window / 2 {
+                self.window.saturating_mul(2).min(limit)
             } else {
                 0
             };
-            requested.max(warm).min(pool_room).min(room)
-        } else {
-            if other_waiters && self.granted > remote.arrived {
-                control.recall_member_receive();
+            // Refill an active stream while it can still send. Batch freed
+            // space rather than emitting a grant for every consumed packet.
+            let refill = next_window.saturating_sub(remaining).min(available);
+            if refill != 0 && (requested > 0 || refill >= next_window.div_ceil(2)) {
+                self.window = next_window;
+                requested.min(available).max(refill)
+            } else {
+                requested.min(available)
             }
-            0
         };
         if grant != 0 {
             self.granted += grant as u64;
             usage.receive_promised += grant;
             usage.file_receive_promised += self.class.file_bytes(grant);
             usage.peak_receive_reserved = usage.peak_receive_reserved.max(total + grant);
-            control.grant_member_receive(self.granted);
+            self.control.grant_member_receive(self.granted);
         }
         notify |= self.change_waiting(usage, requested > grant && room > grant && pool_room <= grant);
         if notify {
@@ -257,12 +282,37 @@ impl<'a> ReceiveLease<'a> {
 
 impl Drop for ReceiveLease<'_> {
     fn drop(&mut self) {
+        // STOP is only a local fence. The peer may still legally submit offsets
+        // up to its grant until it settles the epoch, sends FIN/RESET, or disconnects.
+        let current = self.control.member_receive_credit();
+        let accepted = self.taken;
+        let held = current.map_or(0, |c| c.unaccepted_at_retirement(accepted) as usize);
         let mut usage = self.budget.usage.lock().unwrap();
-        self.release(&mut usage, self.unaccepted());
+        self.class.release_receive_promise(&mut usage, self.unaccepted() - held);
         self.replace_queued(&mut usage, 0);
         self.change_waiting(&mut usage, false);
         drop(usage);
         self.budget.notify();
+        if let Some(mut previous) = current.filter(|_| held != 0) {
+            let budget = self.budget.clone();
+            let control = self.control.clone();
+            let class = self.class;
+            control.recall_member_receive();
+            n0_future::task::spawn(async move {
+                let mut held = held;
+                loop {
+                    let next = control.retired_member_receive_changed(previous).await;
+                    let remaining = next.map_or(0, |c| c.unaccepted_at_retirement(accepted) as usize);
+                    if remaining < held {
+                        class.release_receive_promise(&mut budget.usage.lock().unwrap(), held - remaining);
+                        budget.notify();
+                    }
+                    if remaining == 0 { break; }
+                    previous = next.expect("unsettled receive grant");
+                    held = remaining;
+                }
+            });
+        }
     }
 }
 
@@ -281,6 +331,7 @@ pub(crate) struct TestHooks {
     pub paused: std::sync::atomic::AtomicBool,
     pub suppressed: std::sync::atomic::AtomicU64,
     pub delivery_limit: std::sync::atomic::AtomicU64,
+    pub write_waits: std::sync::atomic::AtomicU64,
     pub reconciliation_paused: std::sync::atomic::AtomicBool,
     pub reconciliation_snapshots: std::sync::atomic::AtomicU64,
     pub recovery_windows: std::sync::atomic::AtomicU64,
@@ -312,6 +363,10 @@ impl std::fmt::Display for OpenOutcomeUnknown {
     }
 }
 impl std::error::Error for OpenOutcomeUnknown {}
+
+pub(crate) fn first_open_failure(error: ChannelFailure) -> ChannelFailure {
+    if error.is::<RecoveryExpired>() { OpenOutcomeUnknown.into() } else { error }
+}
 
 #[derive(Debug)]
 pub(crate) struct OpenBusy;
@@ -512,6 +567,7 @@ pub(crate) struct BusinessChannel {
     state: Mutex<State>,
     budget: Arc<ChannelBudget>,
     class: ChannelClass,
+    response_mode: TcpMode,
     #[cfg(feature = "nat-lab-test-hooks")]
     hooks: Arc<TestHooks>,
 }
@@ -533,6 +589,126 @@ impl Drop for BusinessChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn credit_carrier(
+        client: &iroh::endpoint::MemberConnection,
+        server: &iroh::endpoint::MemberConnection,
+        terminal: bool,
+    ) -> (iroh::endpoint::MemberStream, iroh::endpoint::MemberStream) {
+        let local = client.open_bi().await.unwrap();
+        let remote = server.accept_bi().await.unwrap();
+        local.control().configure_member_credit(1, 0, terminal).unwrap();
+        remote.control().configure_member_credit(0, 1, terminal).unwrap();
+        (local, remote)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn retired_quic_credit_stays_charged_until_its_peer_is_fenced() {
+        use crate::member_service::tests::pair_with_receive_window;
+        use n0_future::time::{Duration, timeout};
+        const WINDOW: usize = 4096;
+        let (a, b, client, server) = pair_with_receive_window(None).await;
+        let (c, d, next_client, next_server) = pair_with_receive_window(None).await;
+        let (mut old, incoming) = credit_carrier(&client, &server, false).await;
+        let (mut next, mut next_incoming) = credit_carrier(&next_client, &next_server, false).await;
+        let budget = ChannelBudget::new(crate::forwarding::ChannelPolicy {
+            channel_bytes: WINDOW, node_bytes_per_direction: WINDOW, ..Default::default()
+        }).unwrap();
+        let mut old_lease = ReceiveLease::new(&budget, incoming.control(), 1, ChannelClass::File);
+        let mut next_lease = ReceiveLease::new(&budget, next_incoming.control(), 1, ChannelClass::Forwarding);
+        let state = State::default();
+        for stream in [&mut old, &mut next] {
+            assert!(futures_util::poll!(std::pin::pin!(stream.streams().0.write(b"x"))).is_pending());
+        }
+        let deadline = Duration::from_secs(3);
+        timeout(deadline, async {
+            while [incoming.control(), next_incoming.control()].iter().any(|ctl|
+                ctl.member_receive_credit().unwrap().requested < 2) {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        old_lease.refresh(&state, &mut budget.usage.lock().unwrap());
+        assert_eq!(budget.status()["file_receive_reserved_bytes"], WINDOW);
+        // No driver can run between STOP and the second connection's attempt.
+        // The authorized peer might still use its grant during precisely this gap.
+        incoming.control().abort(crate::channel_stream::REPLACE_CARRIER.into());
+        drop(old_lease);
+        next_lease.refresh(&state, &mut budget.usage.lock().unwrap());
+        assert_eq!(budget.status()["file_receive_reserved_bytes"], WINDOW);
+        assert_eq!(budget.status()["forwarding_receive_reserved_bytes"], 0);
+        timeout(deadline, async {
+            let _ = old.streams().0.stopped().await;
+            old.control().abort(crate::channel_stream::REPLACE_CARRIER.into());
+            while budget.status()["file_receive_reserved_bytes"] != 0 { tokio::task::yield_now().await; }
+            next_lease.refresh(&state, &mut budget.usage.lock().unwrap());
+            next.streams().0.write_all(b"x").await.unwrap();
+            let mut observed = [0];
+            next_incoming.streams().1.read_exact(&mut observed).await.unwrap();
+            assert_eq!(observed, *b"x");
+        }).await.unwrap();
+        assert_eq!(budget.status()["peak_receive_reserved_bytes"], WINDOW);
+        drop(next_lease);
+        tokio::join!(a.close(), b.close(), c.close(), d.close());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn cancelled_terminal_demand_returns_class_credit_while_its_sibling_stays_open() {
+        use crate::member_service::tests::pair_with_receive_window;
+        use n0_future::time::{Duration, timeout};
+        let (a, b, client, server) = pair_with_receive_window(None).await;
+        let (c, d, next_client, next_server) = pair_with_receive_window(None).await;
+        let (mut large, remote_large) = credit_carrier(&client, &server, true).await;
+        let (mut idle, mut remote_idle) = credit_carrier(&client, &server, true).await;
+        let (mut next, mut remote_next) = credit_carrier(&next_client, &next_server, true).await;
+        let budget = ChannelBudget::new(crate::forwarding::ChannelPolicy {
+            channel_bytes: 8192, node_bytes_per_direction: 8192, ..Default::default()
+        }).unwrap();
+        // A real ordinary stream already owns the entire base pool. Do not
+        // poll its sender after its request until both terminal checks finish.
+        let (mut ordinary, remote_ordinary) = credit_carrier(&client, &server, false).await;
+        let mut held = ReceiveLease::new(&budget, remote_ordinary.control(), 1, ChannelClass::Forwarding);
+        let deadline = Duration::from_secs(3);
+        assert!(futures_util::poll!(std::pin::pin!(ordinary.streams().0.write(&[0x52; 8192]))).is_pending());
+        timeout(deadline, async {
+            while remote_ordinary.control().member_receive_credit().unwrap().requested != 8193 {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        held.refresh(&State::default(), &mut budget.usage.lock().unwrap());
+        assert_eq!(budget.status()["forwarding_receive_reserved_bytes"], 8192);
+        let regs: Vec<_> = [&remote_large, &remote_idle, &remote_next].into_iter()
+            .map(|s| TerminalReceive::register(&budget, s.control(), 1, 0)).collect();
+        for lease in &regs { lease.extend_stream_limit(&State::default()); }
+        let pending = [0x33; 8192];
+        let ctl = remote_large.control();
+        timeout(deadline, async {
+            loop {
+                // Leave the actual QUIC writer parked at its first class grant.
+                assert!(futures_util::poll!(std::pin::pin!(large.streams().0.write(&pending))).is_pending());
+                tokio::task::yield_now().await;
+                if ctl.member_terminal_credit().requested == 8192 { break; }
+            }
+            while ctl.member_terminal_credit().granted != 4096 { tokio::task::yield_now().await; }
+            assert_eq!(ctl.member_terminal_credit().arrived, 0);
+            large.control().abort(crate::channel_stream::END_CHANNEL.into());
+            while ctl.member_terminal_credit().settled_epochs == 0 { tokio::task::yield_now().await; }
+            assert_eq!(ctl.member_terminal_credit().requested, 0);
+            assert_eq!(ctl.member_terminal_credit().granted, 0);
+            next.streams().0.write_all(b"new").await.unwrap();
+            let mut observed = [0; 3];
+            remote_next.streams().1.read_exact(&mut observed).await.unwrap();
+            assert_eq!(observed, *b"new");
+            idle.streams().0.write_all(b"old").await.unwrap();
+            remote_idle.streams().1.read_exact(&mut observed).await.unwrap();
+            assert_eq!(observed, *b"old");
+        }).await.unwrap();
+        assert!(budget.status()["peak_receive_reserved_bytes"].as_u64().unwrap() <= 8192 + 4096);
+        drop(regs);
+        tokio::join!(a.close(), b.close(), c.close(), d.close());
+    }
 
     #[tokio::test]
     async fn short_writes_borrow_receive_storage_and_commit_each_prefix() {
@@ -621,6 +797,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unconfirmed_file_tails_share_the_base_pool_without_using_the_terminal_reserve() {
+        let budget = ChannelBudget::new(Default::default()).unwrap();
+        let first = BusinessChannel::new(budget.clone(), ChannelClass::File);
+        let second = BusinessChannel::new(budget.clone(), ChannelClass::File);
+        let terminal = BusinessChannel::new(budget.clone(), ChannelClass::Terminal);
+        let payload = vec![0x42; 1280 * 1024 + 1];
+        for (channel, expected) in [(&first, 1280 * 1024), (&second, 768 * 1024), (&terminal, 4096)] {
+            let mut input = payload.as_slice();
+            let read = std::pin::pin!(channel.read_local(&mut input));
+            assert!(futures_util::poll!(read).is_pending());
+            assert_eq!(channel.unconfirmed_bytes(), expected);
+        }
+        assert_eq!(budget.status()["file_send_bytes"], 2 * 1024 * 1024);
+        assert_eq!(budget.status()["terminal_send_bytes"], 4096);
+
+        let small = ChannelBudget::new(crate::forwarding::ChannelPolicy {
+            channel_bytes: 64 * 1024,
+            node_bytes_per_direction: 96 * 1024,
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(small.status()["file_channel_bytes_per_direction"], 96 * 1024);
+        assert_eq!(small.channel_bytes(ChannelClass::Forwarding), 64 * 1024);
+    }
+
+    #[tokio::test]
     async fn terminal_reserve_is_shared_and_borrows_released_base_send_capacity() {
         let budget = ChannelBudget::new(crate::forwarding::ChannelPolicy {
             channel_bytes: 4096,
@@ -680,10 +881,17 @@ impl BusinessChannel {
             state: Mutex::new(State::default()),
             budget,
             class,
+            response_mode: TcpMode::Stream,
             #[cfg(feature = "nat-lab-test-hooks")]
             hooks: Default::default(),
         }
     }
+    pub(crate) fn tcp_responder(budget: Arc<ChannelBudget>, mode: TcpMode) -> Self {
+        let mut channel = Self::new(budget, ChannelClass::Forwarding);
+        channel.response_mode = mode;
+        channel
+    }
+
     #[cfg(feature = "nat-lab-test-hooks")]
     pub(crate) fn set_test_hooks(&mut self, hooks: Arc<TestHooks>) {
         self.hooks = hooks;
@@ -732,7 +940,11 @@ impl BusinessChannel {
                 result = poll_fn(|cx| {
                     let mut state = self.state.lock().unwrap();
                     let mut usage = self.budget.usage.lock().unwrap();
-                    let available = self.budget.policy.channel_bytes.saturating_sub((state.end() - state.remote_delivered) as usize)
+                    if self.response_mode == TcpMode::Exchange && state.delivered_fin {
+                        state.local_fin = true;
+                        return Poll::Ready(Ok(0));
+                    }
+                    let available = self.channel_bytes().saturating_sub((state.end() - state.remote_delivered) as usize)
                         .min(self.class.available(usage.send, usage.terminal_send, self.budget.policy.node_bytes_per_direction)).min(bytes.len());
                     if available == 0 { return Poll::Pending; }
                     let mut buffer = ReadBuf::new(&mut bytes[..available]);
@@ -758,6 +970,10 @@ impl BusinessChannel {
                 return Ok(());
             }
         }
+    }
+
+    pub(crate) fn channel_bytes(&self) -> usize {
+        self.budget.channel_bytes(self.class)
     }
 
     pub(crate) fn unconfirmed_bytes(&self) -> usize {
@@ -788,6 +1004,7 @@ impl BusinessChannel {
     pub(crate) async fn carry_tcp<T: ChannelTransport, F>(
         &self,
         target: std::net::SocketAddr,
+        mode: TcpMode,
         mut transport: T,
         mut stream: ChannelStream,
         mut request: ChannelRequest,
@@ -798,7 +1015,7 @@ impl BusinessChannel {
     {
         let mut opening = true;
         loop {
-            let result = stream.open_tcp(target, &request, self.recovery_deadline()).await;
+            let result = stream.open_tcp(target, mode, &request, self.recovery_deadline()).await;
             match result {
                 Ok(pair) => {
                     opening = false;
@@ -820,7 +1037,7 @@ impl BusinessChannel {
                 at.saturating_duration_since(n0_future::time::Instant::now()),
                 reconnect(at, request),
             ).await.unwrap_or_else(|_| Err(RecoveryExpired.into()))
-                .map_err(|error| if opening && error.is::<RecoveryExpired>() { OpenOutcomeUnknown.into() } else { error })?;
+                .map_err(|error| if opening { first_open_failure(error) } else { error })?;
         }
     }
 
@@ -842,29 +1059,22 @@ impl BusinessChannel {
             let mut bytes = [0; 8192];
             loop {
                 let count = n0_future::time::timeout(std::time::Duration::from_secs(60), application.read(&mut bytes))
-                    .await.map_err(|_| io::ErrorKind::TimedOut)??;
-                if count == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
+                    .await.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+                if count == 0 { return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()); }
                 if response.len() + count > crate::forwarding::MAX_EXCHANGE {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "response too large"));
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "response too large").into());
                 }
                 response.extend_from_slice(&bytes[..count]);
                 if response.len() >= expected { break; }
             }
             application.shutdown().await?;
-            let mut updates = self.budget.changed.subscribe();
-            loop {
-                updates.borrow_and_update();
-                if self.state.lock().unwrap().fin_acknowledged { break; }
-                let _ = updates.changed().await;
-            }
-            Ok::<_, io::Error>(response)
+            // Bytes already sent beyond the requested reply must not stall the
+            // peer's FIN. The provider sends it after delivering our request EOF.
+            tokio::io::copy(&mut application, &mut tokio::io::sink()).await?;
+            Ok::<_, ChannelFailure>(response)
         };
-        tokio::pin!(run, exchange);
-        tokio::select! {
-            biased;
-            result = &mut exchange => Ok(result?),
-            result = &mut run => { result?; Ok(exchange.await?) }
-        }
+        let ((), response) = tokio::try_join!(run, exchange)?;
+        Ok(response)
     }
 
     /// Run an established carrier to completion, or recover its original
@@ -930,7 +1140,7 @@ impl BusinessChannel {
         });
         let mut receive_lease = data
             .member_receive_credit()
-            .map(|_| ReceiveLease::new(&self.budget, data_recv.bytes_read().unwrap_or_default(), self.class));
+            .map(|_| ReceiveLease::new(&self.budget, data.clone(), data_recv.bytes_read().unwrap_or_default(), self.class));
         // Drop the fence before refunding promises on task cancellation.
         let mut fence = stream.fence;
         let result = async {
@@ -986,7 +1196,7 @@ impl BusinessChannel {
                 result = async {
                     tokio::try_join!(
                         self.upload(&mut data_send, terminal_receive.as_ref(), transport),
-                        self.download(&mut data_recv, &fence.data, &mut receive_lease, terminal_receive.as_ref(), transport),
+                        self.download(&mut data_recv, &mut receive_lease, terminal_receive.as_ref(), transport),
                         self.report_progress(&mut control_send, transport, last_sent),
                         self.receive_progress(&mut control_recv, transport),
                     )?;
@@ -1077,7 +1287,6 @@ impl BusinessChannel {
     async fn download(
         &self,
         recv: &mut iroh::endpoint::RecvStream,
-        control: &iroh::endpoint::StreamControl,
         lease: &mut Option<ReceiveLease<'_>>,
         terminal: Option<&TerminalReceive<'_>>,
         transport: &impl ChannelTransport,
@@ -1095,14 +1304,14 @@ impl BusinessChannel {
                         terminal.extend_stream_limit(&state);
                         // The class and stream ceilings already gate data at
                         // ingress; one byte also lets a full stream see FIN.
-                        (self.budget.policy.channel_bytes - state.received.len()).max(1)
+                        (self.channel_bytes() - state.received.len()).max(1)
                     } else if let Some(lease) = lease.as_mut() {
-                        lease.refresh(control, &state, &mut usage);
+                        lease.refresh(&state, &mut usage);
                         // With no granted payload, a one-byte poll can only
                         // observe FIN/reset or Pending; it cannot ingest data.
                         lease.unaccepted().max(1)
                     } else {
-                        (self.budget.policy.channel_bytes - state.received.len()).min(
+                        (self.channel_bytes() - state.received.len()).min(
                             self.class.available(
                                 usage.receive + usage.receive_promised,
                                 usage.terminal_receive + usage.terminal_receive_promised,
@@ -1276,7 +1485,11 @@ impl BusinessChannel {
                 // Borrow the deque only during one synchronous write poll. Publish
                 // successful partial writes before yielding or replacing a carrier.
                 let count = match Pin::new(&mut *write).poll_write(cx, bytes) {
-                    Poll::Pending => return Poll::Pending,
+                    Poll::Pending => {
+                        #[cfg(feature = "nat-lab-test-hooks")]
+                        self.hooks.write_waits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return Poll::Pending;
+                    }
                     Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                     Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
                     Poll::Ready(Ok(count)) => count,

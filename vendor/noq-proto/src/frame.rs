@@ -736,6 +736,7 @@ impl Encodable for MaxStreamData {
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, derive_more::Display)]
+#[cfg_attr(test, derive(Arbitrary))]
 #[display("{id} op {operation}, epoch {epoch}, offset {offset}")]
 pub(crate) struct MemberCredit {
     pub id: StreamId,
@@ -756,6 +757,7 @@ impl MemberCredit {
     pub const TERMINAL_GRANT: u64 = 6;
     pub const TERMINAL_RECALL: u64 = 7;
     pub const TERMINAL_SETTLED: u64 = 8;
+    pub const TERMINAL_WITHDRAW: u64 = 9;
 }
 
 impl FrameStruct for MemberCredit {

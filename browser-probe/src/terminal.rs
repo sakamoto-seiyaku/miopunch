@@ -351,10 +351,10 @@ impl BrowserNetwork {
                         let (_, stream, ()) = self.terminal.reopen(
                             &mut owner, &self.gate, &dialer, &address, &workspace,
                             columns, rows, &mut channel, at,
-                        ).await.map_err(error)?;
+                        ).await.map_err(crate::business_channel::first_open_failure).map_err(error)?;
                         Ok((stream, channel))
                     }
-                    Err(failure) => Err(error(failure)),
+                    Err(failure) => Err(error(crate::business_channel::first_open_failure(failure))),
                 }
             }
             .fuse();
