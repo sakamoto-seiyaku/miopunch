@@ -1,10 +1,11 @@
 //! Real native sockets behind the existing identity, admission and service ACL.
 use crate::{
-    business_channel::{BusinessChannel, ChannelBudget, ChannelClass, ChannelError, RecoveryExpired},
+    business_channel::{BusinessChannel, ChannelBudget, ChannelClass, ChannelError, OpenBusy, OpenOutcomeUnknown, RecoveryExpired},
+    channel_stream::{ChannelStream, MemberPair},
     data_stream::DataStream,
     forwarding::{self, ChannelOrigin, ChannelReady, ChannelRequest, Protocol},
     native_client::{ClientError, NativeClient, allocate_service_handle},
-    native_member_services::ServiceTransport,
+    native_member_services::{MemberService, ServiceTransport},
     service_policy::ServiceAccess,
 };
 use iroh::EndpointAddr;
@@ -75,29 +76,20 @@ struct ChannelAttachment {
     origin: ChannelOrigin,
     peer: VerifyingKey,
     target: SocketAddr,
-    incoming: tokio::sync::mpsc::Sender<(ServiceTransport, DataStream)>,
+    incoming: tokio::sync::mpsc::Sender<(ServiceTransport, ChannelStream)>,
     connected: tokio::sync::watch::Receiver<bool>,
     generation: u64,
 }
 enum ChannelOpen {
     New {
         owner: FlowOwner,
-        replacements: tokio::sync::mpsc::Receiver<(ServiceTransport, DataStream)>,
+        replacements: tokio::sync::mpsc::Receiver<(ServiceTransport, ChannelStream)>,
         connected: tokio::sync::watch::Sender<bool>,
     },
-    Replace(tokio::sync::mpsc::OwnedPermit<(ServiceTransport, DataStream)>),
+    Replace(tokio::sync::mpsc::OwnedPermit<(ServiceTransport, ChannelStream)>),
     Duplicate(tokio::sync::watch::Receiver<bool>),
     Unknown,
 }
-
-#[derive(Debug)]
-struct OpenOutcomeUnknown;
-impl std::fmt::Display for OpenOutcomeUnknown {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("open_outcome_unknown")
-    }
-}
-impl std::error::Error for OpenOutcomeUnknown {}
 
 #[derive(Default)]
 struct State {
@@ -268,31 +260,44 @@ impl NativeForwarding {
         while tasks.try_join_next().is_some() {}
         let owner = {
             let mut state = self.state.lock().unwrap();
-            if state.receivers.len() >= MAX_FLOWS + state.channels.len()
-                || !state
-                    .access
-                    .as_ref()
-                    .is_some_and(|access| Self::provides(&state, access, peer, protocol))
+            if !state
+                .access
+                .as_ref()
+                .is_some_and(|access| Self::provides(&state, access, peer, protocol))
             {
-                connection.abort(1, b"forward receiver unavailable");
-                return Err("forward receiver unavailable".into());
+                Err(ChannelReady::Rejected)
+            } else if state.receivers.len() >= MAX_FLOWS + state.channels.len() {
+                Err(ChannelReady::Busy)
+            } else {
+                let id = allocate_service_handle(&self.handles)?;
+                let cancel = CancellationToken::new();
+                state.receivers.insert(
+                    id,
+                    Receiver {
+                        peer,
+                        protocol,
+                        target: None,
+                        cancel: cancel.clone(),
+                        connection: connection.clone(),
+                    },
+                );
+                Ok(ReceiverOwner {
+                    runtime: self.clone(),
+                    id,
+                    cancel,
+                })
             }
-            let id = allocate_service_handle(&self.handles)?;
-            let cancel = CancellationToken::new();
-            state.receivers.insert(
-                id,
-                Receiver {
-                    peer,
-                    protocol,
-                    target: None,
-                    cancel: cancel.clone(),
-                    connection: connection.clone(),
-                },
-            );
-            ReceiverOwner {
-                runtime: self.clone(),
-                id,
-                cancel,
+        };
+        let owner = match owner {
+            Ok(owner) => owner,
+            Err(ready) => {
+                drop(tasks);
+                if let Some(stream) = connection.take_channel()? {
+                    stream.finish_open(ready).await?;
+                } else {
+                    connection.abort(1, b"forward receiver unavailable");
+                }
+                return Err("forward receiver unavailable".into());
             }
         };
         let runtime = self.clone();
@@ -323,13 +328,15 @@ impl NativeForwarding {
         };
         if state.closed
             || cancel.is_cancelled()
-            || state.flows.len() >= MAX_FLOWS
             || !state
                 .access
                 .as_ref()
                 .is_some_and(|access| Self::permitted(&state, access, &flow))
         {
             return Err("forward unavailable or denied".into());
+        }
+        if state.flows.len() >= MAX_FLOWS {
+            return Err(if provider { OpenBusy.into() } else { "local forward capacity reached".into() });
         }
         let id = allocate_service_handle(&self.handles)?;
         state.flows.insert(id, flow);
@@ -429,15 +436,24 @@ impl NativeForwarding {
         // The guard closes rejected transports as well as accepted flows.
         let peer = VerifyingKey::from_bytes(connection.remote_id().as_bytes())?;
         let result = async {
+            if let Some(mut stream) = connection.take_channel()? {
+                let open: forwarding::Open = tokio::time::timeout(Duration::from_secs(10), stream.control.read_control()).await??;
+                let channel = open.channel.ok_or("business channel request missing")?;
+                stream.attempt.matches(&channel)?;
+                if let Some(current) = self.state.lock().unwrap().receivers.get_mut(&receiver.id) {
+                    current.target = Some(open.target);
+                }
+                return self.serve_channel(stream, connection.clone(), receiver, peer, open.target, channel).await;
+            }
+            if protocol == Protocol::Tcp && connection.is_member() {
+                return Err("member TCP requires a paired carrier".into());
+            }
             let mut stream = tokio::time::timeout(Duration::from_secs(10), connection.stream(false)).await??;
             let open: forwarding::Open = tokio::time::timeout(Duration::from_secs(10), stream.read_control()).await??;
-            if let Some(current) = self.state.lock().unwrap().receivers.get_mut(&receiver.id) { current.target = Some(open.target); }
-            if let Some(channel) = &open.channel {
-                if protocol != Protocol::Tcp || !connection.is_member() || channel.id.len() != 32 {
-                    return Err("unsupported business channel".into());
-                }
-                return self.serve_channel(stream, connection.clone(), receiver, peer, open.target, channel.clone()).await;
+            if open.channel.is_some() {
+                return Err("business channel requires a paired carrier".into());
             }
+            if let Some(current) = self.state.lock().unwrap().receivers.get_mut(&receiver.id) { current.target = Some(open.target); }
             let owner = self.claim(peer, protocol, open.target, true, receiver.cancel.child_token())?;
             self.attach(&owner, connection.clone())?;
             tokio::select! {
@@ -491,7 +507,9 @@ impl NativeForwarding {
                 return Ok(ChannelOpen::Replace(slot));
             }
         }
-        if request.resume || request.origin != channel_origin(transport)? {
+        let member = transport.member_connection().ok_or("member channel required")?;
+        let data_stream = transport.flow_id().1.ok_or("member stream required")?;
+        if request.resume || request.origin != MemberPair::origin(&member, MemberService::TcpChannel, data_stream)? {
             return Ok(ChannelOpen::Unknown);
         }
         let owner = self.claim(peer, Protocol::Tcp, target, true, receiver.cancel.child_token())?;
@@ -507,17 +525,21 @@ impl NativeForwarding {
 
     async fn serve_channel(
         self: &Arc<Self>,
-        mut stream: DataStream,
+        mut stream: ChannelStream,
         mut transport: ServiceTransport,
         receiver: &ReceiverOwner,
         peer: VerifyingKey,
         target: SocketAddr,
         request: ChannelRequest,
     ) -> Result<(), ClientError> {
-        let (owner, mut replacements, connected) = match self
-            .reserve_channel(receiver, peer, target, &request, &transport)
-            .await?
-        {
+        let reservation = self.reserve_channel(receiver, peer, target, &request, &transport).await;
+        let (owner, mut replacements, connected) = match reservation {
+            Err(error) => {
+                let ready = if error.is::<OpenBusy>() { ChannelReady::Busy } else { ChannelReady::Rejected };
+                stream.finish_open(ready).await?;
+                return Err(error);
+            }
+            Ok(reserv) => match reserv {
             ChannelOpen::New {
                 owner,
                 replacements,
@@ -537,30 +559,31 @@ impl NativeForwarding {
                     true
                 })
                 .await?;
-                stream
-                    .write_control(&if available {
-                        ChannelReady::Connected { attached: false }
-                    } else {
-                        ChannelReady::Ended
-                    })
-                    .await?;
-                stream.finish()?;
+                stream.finish_open(if available {
+                    ChannelReady::Connected { attached: false }
+                } else {
+                    ChannelReady::Ended
+                }).await?;
                 return Ok(());
             }
             ChannelOpen::Unknown => {
-                stream
-                    .write_control(&ChannelReady::OpenOutcomeUnknown)
-                    .await?;
-                stream.finish()?;
+                stream.finish_open(ChannelReady::OpenOutcomeUnknown).await?;
                 return Ok(());
             }
+            },
         };
         self.attach(&owner, transport.clone())?;
         tokio::select! {
             biased;
             _ = owner.cancel.cancelled() => Err("forward stopped".into()),
             result = async {
-                let socket = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(target)).await??;
+                let socket = match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(target)).await {
+                    Ok(Ok(socket)) => socket,
+                    _ => {
+                        stream.finish_open(ChannelReady::Rejected).await?;
+                        return Ok(());
+                    }
+                };
                 connected.send_replace(true);
                 let (read, write) = socket.into_split();
                 let mut channel = BusinessChannel::new(self.channel_budget.clone(), ChannelClass::Forwarding);
@@ -573,11 +596,17 @@ impl NativeForwarding {
                         while self.ready_hook.paused.load(std::sync::atomic::Ordering::SeqCst) {
                             tokio::select! {
                                 _ = self.ready_hook.changed.notified() => {},
-                                _ = transport.closed() => return Err(ChannelError::NetworkInterrupted),
+                                error = transport.carrier_ended() => return Err(error),
                             }
                         }
-                        within_recovery(channel.recovery_deadline(), async { stream.write_control(&ChannelReady::Connected { attached: true }).await.map_err(Into::into) }).await.map_err(|error| {
-                            if error.is::<RecoveryExpired>() { ChannelError::RecoveryExpired } else if transport.network_interrupted() { ChannelError::NetworkInterrupted } else { ChannelError::Business(std::io::Error::other(error.to_string())) }
+                        within_recovery(channel.recovery_deadline(), async { stream.control.write_control(&ChannelReady::Connected { attached: true }).await.map_err(Into::into) }).await.map_err(|error| {
+                            if error.is::<RecoveryExpired>() {
+                                ChannelError::RecoveryExpired
+                            } else if let Ok(error) = error.downcast::<std::io::Error>() {
+                                crate::business_channel::carrier_error(&transport, *error)
+                            } else {
+                                unreachable!("Ready can fail only for IO or the recovery deadline")
+                            }
                         })?;
                         channel.carry(stream, &transport).await
                     }.await;
@@ -605,64 +634,34 @@ impl NativeForwarding {
         }
     }
 
-    async fn consume_channel(
-        &self,
-        resources: &crate::resources::ResourceEndpoint,
-        address: EndpointAddr,
-        target: SocketAddr,
-        socket: TcpStream,
-        mut transport: ServiceTransport,
-        owner: &FlowOwner,
-    ) -> Result<(), ClientError> {
-        let mut request = ChannelRequest::new(channel_origin(&transport)?);
-        self.state
-            .lock()
-            .unwrap()
-            .flows
-            .get_mut(&owner.id)
-            .ok_or("forward ended")?
+    fn outgoing_channel(&self, owner: &FlowOwner, request: &ChannelRequest) -> Result<BusinessChannel, ClientError> {
+        self.state.lock().unwrap().flows.get_mut(&owner.id).ok_or("forward ended")?
             .channel = Some(request.id.clone());
-        let (read, write) = socket.into_split();
         let mut channel = BusinessChannel::new(self.channel_budget.clone(), ChannelClass::Forwarding);
         #[cfg(feature = "nat-lab-test-hooks")]
         channel.set_test_hooks(self.channel_hooks.clone());
-        let network = async {
-            let mut opening = true;
-            loop {
-                match within_recovery(channel.recovery_deadline(), open_channel(&transport, target, &request)).await {
-                    Ok(stream) => {
-                        opening = false;
-                        match channel.carry(stream, &transport).await {
-                            Ok(()) => return Ok(()),
-                            Err(ChannelError::Business(error)) => {
-                                transport.abort(1, b"original business ended");
-                                return Err(error.into());
-                            }
-                            Err(ChannelError::RecoveryExpired) => {
-                                return Err(RecoveryExpired.into());
-                            }
-                            Err(ChannelError::NetworkInterrupted) => {}
-                        }
-                    }
-                    Err(error) if !transport.network_interrupted() => {
-                        if !opening && error.is::<OpenOutcomeUnknown>() {
-                            return Err("original business channel ended".into());
-                        }
-                        return Err(error);
-                    }
-                    Err(_) => {}
-                }
-                let at = channel.begin_recovery();
-                request.resume = true;
-                request.generation = request
-                    .generation
-                    .checked_add(1)
-                    .ok_or("channel generation exhausted")?;
-                transport = resources.reconnect_service(address.clone(), Protocol::Tcp.into(), at).await?;
-                self.attach(owner, transport.clone())?;
+        Ok(channel)
+    }
+
+    async fn carry_outgoing(
+        &self,
+        channel: &BusinessChannel,
+        resources: &crate::resources::ResourceEndpoint,
+        address: EndpointAddr,
+        target: SocketAddr,
+        (transport, stream, request): (ServiceTransport, ChannelStream, ChannelRequest),
+        owner: &FlowOwner,
+    ) -> Result<(), ClientError> {
+        channel.carry_tcp(target, transport, stream, request, |at, previous| {
+            let address = address.clone();
+            async move {
+                let (next, stream, request) = resources.reconnect_channel(
+                    address, MemberService::TcpChannel, at, &previous,
+                ).await?;
+                self.attach(owner, next.clone())?;
+                Ok((next, stream, request))
             }
-        };
-        channel.run(read, write, network).await
+        }).await
     }
 
 }
@@ -677,37 +676,6 @@ async fn within_recovery<T>(
             .map_err(|_| RecoveryExpired)?,
         None => future.await,
     }
-}
-
-fn channel_origin(transport: &ServiceTransport) -> Result<ChannelOrigin, ClientError> {
-    let connection = transport.member_connection().ok_or("member channel required")?;
-    let mut origin = [0; 32];
-    connection.export_keying_material(&mut origin, b"miopunch-forward-open", &[]).map_err(|_| "business channel origin unavailable")?;
-    Ok(ChannelOrigin {
-        connection: origin,
-        stream: transport.flow_id().1.ok_or("member stream required")?,
-    })
-}
-
-async fn open_channel(
-    transport: &ServiceTransport,
-    target: SocketAddr,
-    request: &ChannelRequest,
-) -> Result<DataStream, ClientError> {
-    let mut stream = transport.stream(true).await?;
-    stream
-        .write_control(&forwarding::Open {
-            target,
-            channel: Some(request.clone()),
-        })
-        .await?;
-    match stream.read_control::<ChannelReady>().await? {
-        ChannelReady::Connected { attached: true } => {},
-        ChannelReady::Connected { attached: false } => return Err("business channel already attached".into()),
-        ChannelReady::Ended => return Err("original business channel ended".into()),
-        ChannelReady::OpenOutcomeUnknown => return Err(OpenOutcomeUnknown.into()),
-    }
-    Ok(stream)
 }
 
 fn wildcard(target: SocketAddr) -> SocketAddr {
@@ -834,6 +802,19 @@ impl NativeClient {
         client_runtime.forwarding.ready_hook.changed.notify_waiters();
     }
     #[cfg(feature = "nat-lab-test-hooks")]
+    pub fn test_channel_buffers(&self) -> Value {
+        self.runtime().forwarding.channel_budget.status()
+    }
+
+    #[cfg(feature = "nat-lab-test-hooks")]
+    pub fn test_forwarding_receive_windows(&self) -> BTreeMap<String, noq_proto::MemberReceiveCredit> {
+        self.runtime().forwarding.state.lock().unwrap().flows.values().filter_map(|flow| {
+            let channel = flow.channel.as_ref()?;
+            Some((channel.clone(), flow.connection.as_ref()?.test_receive_credit()?))
+        }).collect()
+    }
+
+    #[cfg(feature = "nat-lab-test-hooks")]
     pub fn test_pause_channel_progress(&self, paused: bool) -> u64 {
         let client_runtime = self.runtime();
         use std::sync::atomic::Ordering;
@@ -877,7 +858,17 @@ impl NativeClient {
             biased;
             _ = owner.cancel.cancelled() => Err("forward stopped".into()),
             result = async {
-                let connection = client_runtime.resources.connect_service(address, protocol.into()).await?;
+                let resources = &client_runtime.resources;
+                let forwarding = &client_runtime.forwarding;
+                let contact = resources.dial_service(address.clone(), protocol.into()).await?;
+                if protocol == Protocol::Tcp && matches!(contact, crate::native_member_services::ServiceContact::Member(_)) {
+                    let carrier = contact.channel(MemberService::TcpChannel, None).await?;
+                    forwarding.attach(&owner, carrier.0.clone())?;
+                    let channel = forwarding.outgoing_channel(&owner, &carrier.2)?;
+                    let network = forwarding.carry_outgoing(&channel, resources, address, target, carrier, &owner);
+                    return channel.exchange_tcp(payload, response_bytes, network).await;
+                }
+                let connection = contact.open(protocol.into()).await?;
                 client_runtime.forwarding.attach(&owner, connection.clone())?;
                 let stream = forwarding::open_on_stream(connection.stream(true).await?, target).await?;
                 Ok(forwarding::exchange(stream, protocol, payload, response_bytes).await?)
@@ -1072,13 +1063,21 @@ impl NativeClient {
                                     biased;
                                     _ = cancel.cancelled() => Err("forward stopped".into()),
                                     result = async {
-                                        let connection = resources.connect_service(address.clone(), protocol.into()).await?;
+                                        let contact = resources.dial_service(address.clone(), protocol.into()).await?;
+                                        if protocol == Protocol::Tcp && matches!(contact, crate::native_member_services::ServiceContact::Member(_)) {
+                                            let Input::Tcp(socket) = input else { unreachable!("TCP listener input") };
+                                            let carrier = contact.channel(MemberService::TcpChannel, None).await?;
+                                            original = carrier.0.member_connection();
+                                            runtime.attach(&owner, carrier.0.clone())?;
+                                            let channel = runtime.outgoing_channel(&owner, &carrier.2)?;
+                                            let network = runtime.carry_outgoing(&channel, &resources, address, target, carrier, &owner);
+                                            let (read, write) = socket.into_split();
+                                            return channel.run(read, write, network).await;
+                                        }
+                                        let connection = contact.open(protocol.into()).await?;
                                         original = connection.member_connection();
                                         runtime.attach(&owner, connection.clone())?;
                                         match input {
-                                            Input::Tcp(socket) if connection.is_member() => {
-                                                runtime.consume_channel(&resources, address, target, socket, connection, &owner).await
-                                            }
                                             Input::Tcp(socket) => {
                                                 let stream = forwarding::open_on_stream(connection.stream(true).await?, target).await?;
                                                 tcp_bridge(socket, stream).await
@@ -1098,6 +1097,8 @@ impl NativeClient {
                                 counters.last_error = Some(
                                     if result.as_ref().is_err_and(|error| error.is::<OpenOutcomeUnknown>()) {
                                         "open_outcome_unknown"
+                                    } else if result.as_ref().is_err_and(|error| error.is::<OpenBusy>()) {
+                                        "peer_busy_not_opened"
                                     } else if result.as_ref().err().is_some_and(|error| error.is::<RecoveryExpired>()) {
                                         "business_channel_recovery_expired"
                                     } else if original.is_some_and(|connection| connection.close_reason().is_some()) {

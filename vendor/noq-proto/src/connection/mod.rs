@@ -96,6 +96,7 @@ mod stats;
 pub use stats::{ConnectionStats, FrameStats, PathAcknowledgment, PathStats, UdpStats};
 
 mod streams;
+pub use streams::{MemberReceiveCredit, MemberTerminalCredit};
 #[cfg(fuzzing)]
 pub use streams::StreamsState;
 #[cfg(not(fuzzing))]
@@ -5789,6 +5790,7 @@ impl Connection {
                     if self.streams.received(frame, payload_len)?.should_transmit() {
                         self.spaces[SpaceId::Data].pending.max_data = true;
                     }
+                    self.streams.queue_member_control_consumed(&mut self.spaces[SpaceId::Data].pending);
                 }
                 Frame::Ack(ack) => {
                     self.inner_on_ack_received(
@@ -5880,6 +5882,10 @@ impl Connection {
                 Frame::MaxStreamData(frame::MaxStreamData { id, offset }) => {
                     self.streams.received_max_stream_data(id, offset)?;
                 }
+                Frame::MemberCredit(frame) => {
+                    let pending = &mut self.spaces[SpaceId::Data].pending;
+                    self.streams.received_member_credit(frame, pending)?;
+                }
                 Frame::MaxStreams(frame::MaxStreams { dir, count }) => {
                     self.streams.received_max_streams(dir, count)?;
                 }
@@ -5887,6 +5893,7 @@ impl Connection {
                     if self.streams.received_reset(frame)?.should_transmit() {
                         self.spaces[SpaceId::Data].pending.max_data = true;
                     }
+                    self.streams.queue_member_control_consumed(&mut self.spaces[SpaceId::Data].pending);
                 }
                 Frame::DataBlocked(DataBlocked(offset)) => {
                     debug!(offset, "peer claims to be blocked at connection level");
@@ -8869,6 +8876,9 @@ impl SentFrames {
             MaxData(_) => self.retransmits_mut().max_data = true,
             MaxStreamData(max) => {
                 self.retransmits_mut().max_stream_data.insert(max.id);
+            }
+            MemberCredit(credit) => {
+                self.retransmits_mut().member_credit.insert(credit);
             }
             MaxStreams(max_streams) => {
                 self.retransmits_mut().max_stream_id[max_streams.dir as usize] = true

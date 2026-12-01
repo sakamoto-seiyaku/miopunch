@@ -558,3 +558,5 @@ impl From<SocketAddr> for FourTuple {
         Self::from_remote(value)
     }
 }
+
+pub use connection::{MemberReceiveCredit, MemberTerminalCredit};

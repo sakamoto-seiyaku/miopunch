@@ -23,6 +23,34 @@ struct ExchangeOwner {
     id: u64,
     cancel: CancellationToken,
 }
+impl ExchangeOwner {
+    fn attach(&self, connection: &Connection) {
+        self.runtime.active.borrow_mut().get_mut(&self.id)
+            .expect("live exchange owner").1 = Some(connection.clone());
+    }
+
+    async fn member_tcp(
+        &self,
+        host: &BrowserNetwork,
+        dialer: &super::member_services::ServiceDialer,
+        address: EndpointAddr,
+        target: std::net::SocketAddr,
+        (connection, stream, request): (Connection, crate::channel_stream::ChannelStream, forwarding::ChannelRequest),
+        payload: &[u8],
+        expected: usize,
+    ) -> Result<Vec<u8>, crate::business_channel::ChannelFailure> {
+        use crate::business_channel::{BusinessChannel, ChannelClass};
+        let channel = BusinessChannel::new(host.channel_budget.clone(), ChannelClass::Forwarding);
+        let address = &address;
+        let network = channel.carry_tcp(target, connection, stream, request, |at, previous| async move {
+            let (next, stream, request) = dialer.reconnect_tcp(address, at, &self.cancel, &previous).await?;
+            self.attach(&next);
+            Ok((next, stream, request))
+        });
+        channel.exchange_tcp(payload, expected, network).await
+    }
+}
+
 impl Drop for ExchangeOwner {
     fn drop(&mut self) {
         if let Some((_, Some(connection))) = self.runtime.active.borrow_mut().remove(&self.id) {
@@ -83,6 +111,7 @@ impl Drop for BrowserForwarding {
 impl BrowserNetwork {
     pub fn forwarding_status(&self) -> String {
         serde_json::json!({"native_listener":false,"provider":false,"bounded_exchange":true,
+            "channel_buffers":self.channel_budget.status(),
             "max_exchange_bytes":forwarding::MAX_EXCHANGE,"max_exchanges":4,"active_exchanges":self.forwarding.active.borrow().len(),
             "available":!self.forwarding.closed.get()}).to_string()
     }
@@ -112,17 +141,29 @@ impl BrowserNetwork {
         let peer = peer.parse().map_err(error)?;
         let owner = self.forwarding.claim()?;
         let work = async {
-            let connection = self.connect_service(peer, protocol.alpn()).await?;
-            if owner.cancel.is_cancelled() {
-                connection.close(0u32.into(), b"browser forward stopped");
-                return Err(error("forward stopped"));
-            }
-            self.forwarding
-                .active
-                .borrow_mut()
-                .get_mut(&owner.id)
-                .ok_or_else(rejected)?
-                .1 = Some(connection.clone());
+            let connection = if protocol == Protocol::Tcp {
+                let address = self.service_target_address(peer)?;
+                let dialer = self.service_dialer();
+                let (connection, pair) = dialer.tcp_channel(
+                    address.clone(), n0_future::time::Instant::now() + self.caller_budget,
+                    owner.cancel.clone(), None,
+                ).await.map_err(|failure| match failure {
+                    crate::connection_coordinator::ContactDialFailure::Unavailable(cause)
+                    | crate::connection_coordinator::ContactDialFailure::Terminal(cause) => error(cause),
+                })?;
+                owner.attach(&connection);
+                if let Some((stream, request)) = pair {
+                    return owner.member_tcp(
+                        self, &dialer, address, target, (connection, stream, request), &payload,
+                        response_bytes as usize,
+                    ).await.map_err(error);
+                }
+                connection
+            } else {
+                let connection = self.connect_service(peer, protocol.alpn()).await?;
+                owner.attach(&connection);
+                connection
+            };
             let stream = forwarding::open_on_stream(connection.stream(true).await.map_err(error)?, target).await.map_err(error)?;
             forwarding::exchange(stream, protocol, &payload, response_bytes as usize)
                 .await

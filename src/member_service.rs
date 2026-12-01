@@ -7,9 +7,8 @@ use std::{future::pending, io, time::Duration};
 
 pub(crate) const MEMBER_MESSAGE: &[u8] = b"miopunch/client-message/1";
 
-/// MioCube member wire. Version 6 negotiates the runtime only when the initial
-/// path is a permitted restricted contact carrier.
-pub const FUSED_MEMBER_ALPN: &[u8] = b"miopunch/session/member-fusion/6";
+/// MioCube member wire. Version 7 adds paired terminal and TCP streams.
+pub const FUSED_MEMBER_ALPN: &[u8] = b"miopunch/session/member-fusion/7";
 
 /// Exchange runtime during restricted bootstrap. Native-only peers keep their
 /// physical traversal; a Browser peer uses the existing common path preparation.
@@ -43,6 +42,8 @@ pub(crate) enum MemberService {
     UdpForward = 5,
     Web = 6,
     DesktopInput = 7,
+    TerminalChannel = 8,
+    TcpChannel = 9,
 }
 
 impl MemberService {
@@ -61,15 +62,19 @@ impl MemberService {
     }
 
     pub(crate) async fn classify(mut stream: MemberStream) -> io::Result<(Self, MemberStream)> {
-        if !stream.is_business() {
+        let control = stream.is_business_control();
+        if !control && !stream.is_business() {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let (send, recv) = stream.streams();
         let mut tag = [0];
         recv.read_exact(&mut tag).await.map_err(io::Error::other)?;
         let service = Self::from_tag(tag[0]).ok_or(io::ErrorKind::InvalidData)?;
+        if control && !service.paired() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let priority = service.send_priority();
-        if priority != 0 {
+        if !control && priority != 0 {
             send.set_priority(priority).map_err(io::Error::other)?;
         }
         Ok((service, stream))
@@ -81,7 +86,11 @@ impl MemberService {
             .find(|service| service.legacy_alpn() == alpn)
     }
     pub(crate) fn from_tag(tag: u8) -> Option<Self> {
-        Self::ALL.into_iter().find(|service| *service as u8 == tag)
+        match tag {
+            8 => Some(Self::TerminalChannel),
+            9 => Some(Self::TcpChannel),
+            _ => Self::ALL.into_iter().find(|service| *service as u8 == tag),
+        }
     }
     pub(crate) async fn open(self, connection: &MemberConnection) -> io::Result<MemberStream> {
         let mut stream = connection.open_bi_with_priority(self.send_priority()).await?;
@@ -94,10 +103,14 @@ impl MemberService {
         Ok(stream)
     }
 
-    fn send_priority(self) -> i32 {
+    pub(crate) fn paired(self) -> bool {
+        matches!(self, Self::TerminalChannel | Self::TcpChannel)
+    }
+
+    pub(crate) fn send_priority(self) -> i32 {
         match self {
-            Self::Ping | Self::Terminal | Self::DesktopInput => 1,
-            Self::Files | Self::Clipboard | Self::TcpForward | Self::UdpForward | Self::Web => 0,
+            Self::Ping | Self::Terminal | Self::DesktopInput | Self::TerminalChannel => 1,
+            Self::Files | Self::Clipboard | Self::TcpForward | Self::UdpForward | Self::Web | Self::TcpChannel => 0,
         }
     }
 
@@ -116,9 +129,9 @@ impl MemberService {
         match self {
             Self::Ping => MEMBER_MESSAGE,
             Self::Files => crate::file_transfer::FILE_ALPN,
-            Self::Terminal => crate::terminal::TERMINAL_ALPN,
+            Self::Terminal | Self::TerminalChannel => crate::terminal::TERMINAL_ALPN,
             Self::Clipboard => crate::clipboard::CLIPBOARD_ALPN,
-            Self::TcpForward => crate::forwarding::TCP_ALPN,
+            Self::TcpForward | Self::TcpChannel => crate::forwarding::TCP_ALPN,
             Self::UdpForward => crate::forwarding::UDP_ALPN,
             Self::Web => crate::web::WEB_ALPN,
             Self::DesktopInput => b"miopunch/desktop-input/1",
@@ -201,7 +214,7 @@ mod tests {
         }
     }
 
-    async fn pair() -> (
+    async fn pair_with_receive_window(receive_window: Option<u32>) -> (
         MemberFusionEndpoint,
         MemberFusionEndpoint,
         MemberConnection,
@@ -210,8 +223,16 @@ mod tests {
         let keys = [SecretKey::generate(), SecretKey::generate()];
         let mut endpoints = Vec::new();
         for side in 0..2 {
+            let mut builder = Endpoint::builder(presets::Minimal);
+            if let Some(bytes) = receive_window {
+                builder = builder.transport_config(iroh::endpoint::QuicTransportConfig::builder()
+                    .receive_window(bytes.into())
+                    .stream_receive_window(bytes.into())
+                    .send_window(256 * 1024)
+                    .build());
+            }
             endpoints.push(
-                Endpoint::builder(presets::Minimal)
+                builder
                     .clear_ip_transports()
                     .bind_addr((Ipv4Addr::LOCALHOST, 0))
                     .unwrap()
@@ -244,8 +265,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admitted_control_uses_real_credit_while_an_ordinary_receiver_is_parked() {
+        let (client_endpoint, server_endpoint, client, server) =
+            pair_with_receive_window(Some(96 * 1024)).await;
+        let mut ordinary = client.open_bi().await.unwrap();
+        let mut remote_ordinary = timeout(IO, server.accept_bi()).await.unwrap().unwrap();
+        let bulk = vec![0x5d; 96 * 1024];
+        let ordinary_write = ordinary.streams().0.write_all(&bulk);
+        tokio::pin!(ordinary_write);
+        assert!(timeout(OPEN, &mut ordinary_write).await.is_err(), "ordinary write must leave the connection control reserve");
+
+        let mut control = timeout(IO, client.open_business_control()).await.unwrap().unwrap();
+        let mut remote_control = timeout(IO, server.accept_bi()).await.unwrap().unwrap();
+        assert!(remote_control.is_business_control());
+        let bytes = vec![0x3c; 64 * 1024];
+        let moved = control.streams().0.write_all(&bytes);
+        tokio::pin!(moved);
+        assert!(timeout(OPEN, &mut moved).await.is_err(), "unconsumed control bytes have their own bounded pool");
+
+        let mut observed = vec![0; bytes.len()];
+        timeout(IO, async {
+            tokio::join!(&mut moved, remote_control.streams().1.read_exact(&mut observed))
+        }).await.map(|(sent, received)| { sent.unwrap(); received.unwrap(); }).unwrap();
+        assert_eq!(observed, bytes);
+        assert!(timeout(OPEN, &mut ordinary_write).await.is_err());
+
+        // Restore only the ordinary reader; control did not take, or depend
+        // on consuming, the other class's ciphertext window.
+        let mut observed = vec![0; bulk.len()];
+        timeout(IO, async {
+            tokio::join!(&mut ordinary_write, remote_ordinary.streams().1.read_exact(&mut observed))
+        }).await.map(|(sent, received)| { sent.unwrap(); received.unwrap(); }).unwrap();
+        assert_eq!(observed, bulk);
+        tokio::join!(client_endpoint.close(), server_endpoint.close());
+    }
+
+    #[tokio::test]
+    async fn continuous_control_updates_leave_room_for_ordinary_data() {
+        let (client_endpoint, server_endpoint, client, server) =
+            pair_with_receive_window(Some(96 * 1024)).await;
+        let mut control = client.open_business_control().await.unwrap();
+        let mut control_peer = server.accept_bi().await.unwrap();
+        let mut ordinary = client.open_bi().await.unwrap();
+        let mut ordinary_peer = server.accept_bi().await.unwrap();
+        let (progress, mut observed) = tokio::sync::watch::channel(0usize);
+        let updates = async {
+            let send = async {
+                let updates = [0x35; 17 * 256];
+                loop { control.streams().0.write_all(&updates).await.unwrap(); }
+            };
+            let receive = async {
+                let mut bytes = [0; 8192];
+                loop {
+                    let count = control_peer.streams().1.read(&mut bytes).await.unwrap().unwrap();
+                    assert!(bytes[..count].iter().all(|&b| b == 0x35));
+                    progress.send_modify(|total| *total += count);
+                }
+            };
+            tokio::join!(send, receive)
+        };
+        let bulk = async {
+            let start = *observed.wait_for(|count| *count >= 64 * 1024).await.unwrap();
+            let bytes: Vec<_> = (0..512 * 1024).map(|i| (i % 251) as u8).collect();
+            let mut read = vec![0; bytes.len()];
+            let (sent, received) = tokio::join!(
+                ordinary.streams().0.write_all(&bytes),
+                ordinary_peer.streams().1.read_exact(&mut read),
+            );
+            sent.unwrap();
+            received.unwrap();
+            assert_eq!(read, bytes);
+            assert!(*observed.borrow() > start, "control and ordinary both advance");
+        };
+        tokio::select! {
+            _ = updates => unreachable!(),
+            result = timeout(IO, bulk) => result.expect("ordinary data progresses during a sustained control flood"),
+        }
+        tokio::join!(client_endpoint.close(), server_endpoint.close());
+    }
+
+    #[tokio::test]
     async fn both_senders_prioritize_interaction_over_file_and_member_relay() {
-        let (client_endpoint, server_endpoint, client, server) = pair().await;
+        let (client_endpoint, server_endpoint, client, server) = pair_with_receive_window(None).await;
         let mut relay = client.open_relay_bi().await.unwrap();
         let mut remote_relay = server.accept_bi().await.unwrap();
         assert!(remote_relay.is_relay());
@@ -273,7 +374,7 @@ mod tests {
 
     #[tokio::test]
     async fn finished_send_keeps_reverse_open_until_stop_or_connection_loss() {
-        let (client_endpoint, server_endpoint, client, server) = pair().await;
+        let (client_endpoint, server_endpoint, client, server) = pair_with_receive_window(None).await;
         let mut outgoing = MemberService::Files.open(&client).await.unwrap();
         let control = outgoing.control();
         let (_, mut incoming) = MemberService::accept(server.incoming_bi().await.unwrap(), IO)
@@ -325,7 +426,7 @@ mod tests {
 
     #[tokio::test]
     async fn incomplete_service_and_ping_expire_without_ending_live_business() {
-        let (client_endpoint, server_endpoint, client, server) = pair().await;
+        let (client_endpoint, server_endpoint, client, server) = pair_with_receive_window(None).await;
         let stable = client.stable_id();
         let mut live = MemberService::Files.open(&client).await.unwrap();
         let (_, mut live_incoming) = MemberService::accept(server.incoming_bi().await.unwrap(), IO)

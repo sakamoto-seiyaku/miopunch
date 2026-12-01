@@ -97,6 +97,15 @@ class ScopeRunner(BrowserRunner, MatrixRunner):
                 browser.call("begin_forward_exchange", index, provider.identity, protocol, pending_target.address, 37, index)
                 self.until(lambda: len(pending_target.received) == index + 1, "actual pending request reached owned target", timeout=75)
             assert browser.call("forwarding_status")["active_exchanges"] == count
+            if protocol == "tcp":
+                flow, = provider.call("forward_status")["flows"]
+                transport = flow["transport"]
+                assert flow["channel"] and transport["control_stream"] is not None, flow
+                assert browser.call("forwarding_status")["channel_buffers"]["peak_send_bytes"] >= 37
+                self.record("controller", "browser_member_tcp_pair", {
+                    "connection": transport["connection"], "data": transport["stream"],
+                    "control": transport["control_stream"], "target_bytes": len(pending_target.received[0]),
+                })
             if count == 4:
                 before = len(pending_target.received)
                 browser.call("forward_exchange", provider.identity, protocol, pending_target.address, 41, 1, ok=False)

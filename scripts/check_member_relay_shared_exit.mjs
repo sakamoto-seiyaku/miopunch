@@ -57,7 +57,8 @@ function readyWitness(trace, {connection, path, peer, idle, local, overlap, ping
   const file = nativeStreamId(local.receiver_transport.stream);
   const terminal = nativeStreamId(local.terminal_transport.before.stream);
   assert.equal(services.get(file), 1, 'match the destination file stream to the C send stream');
-  assert.equal(services.get(terminal), 2, 'match the retained terminal to the C send stream');
+  const paired = local.terminal_transport.before.control_stream != null;
+  assert.equal(services.get(terminal), paired ? 8 : 2, 'match the retained terminal data stream to the C send stream');
   const witness = {ping: [], terminal: []};
   const duringRequest = (samples, ms) => samples.some(sample => local.started_at_ms + sample.start_ms <= ms
     && local.started_at_ms + sample.finish_ms >= ms);

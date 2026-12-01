@@ -9,6 +9,7 @@ use crate::{
 
 #[derive(Debug)]
 pub(super) struct Send {
+    pub(super) member_control: bool,
     pub(super) max_data: u64,
     pub(super) state: SendState,
     pub(super) pending: SendBuffer,
@@ -29,6 +30,7 @@ pub(super) struct Send {
 impl Send {
     pub(super) fn new(max_data: VarInt) -> Box<Self> {
         Box::new(Self {
+            member_control: false,
             max_data: max_data.into(),
             state: SendState::Ready,
             pending: SendBuffer::new(),
@@ -175,6 +177,9 @@ impl<'a> BytesArray<'a> {
 }
 
 impl<'a> BytesSource<'a> for BytesArray<'a> {
+    fn wanted(&self) -> u64 {
+        self.chunks[self.consumed..].iter().map(|chunk| chunk.len() as u64).sum()
+    }
     fn pop_chunk<'b>(&'b mut self, limit: usize) -> (impl BytesOrSlice<'b>, usize)
     where
         'a: 'b,
@@ -223,6 +228,9 @@ impl<'a> ByteSlice<'a> {
 }
 
 impl<'a> BytesSource<'a> for ByteSlice<'a> {
+    fn wanted(&self) -> u64 {
+        self.data.len() as u64
+    }
     fn pop_chunk<'b>(&'b mut self, limit: usize) -> (impl BytesOrSlice<'b>, usize)
     where
         'a: 'b,
@@ -245,6 +253,8 @@ impl<'a> BytesSource<'a> for ByteSlice<'a> {
 /// The purpose of this data type is to defer conversion as long as possible,
 /// so that no heap allocation is required in case no data is writable.
 pub(super) trait BytesSource<'a> {
+    fn wanted(&self) -> u64;
+
     /// Returns the next chunk from the source of owned chunks.
     ///
     /// This method will consume parts of the source.

@@ -1,8 +1,9 @@
 //! Terminal service ownership, using the existing admitted connection and ACL.
 use crate::{
-    business_channel::{BusinessChannel, ChannelBudget, ChannelClass, ChannelError, RecoveryExpired},
+    business_channel::{BusinessChannel, ChannelBudget, ChannelClass, ChannelError, OpenBusy, OpenReceiptLost, RecoveryExpired},
+    channel_stream::{ChannelStream, accept_scoped_terminal},
     data_stream::DataStream,
-    forwarding::{ChannelOrigin, ChannelRequest},
+    forwarding::{ChannelOrigin, ChannelReady, ChannelRequest},
     native_client::{ClientError, NativeClient, NativeClientRuntime, allocate_service_handle},
     native_member_services::{MemberService, ServiceTransport},
     service_policy::{Service, ServiceAccess},
@@ -45,7 +46,7 @@ struct RetainedTerminal {
     workspace: String,
     origin: ChannelOrigin,
     generation: u64,
-    incoming: mpsc::Sender<(ServiceTransport, DataStream)>,
+    incoming: mpsc::Sender<(ServiceTransport, ChannelStream)>,
 }
 #[derive(Default)]
 struct State {
@@ -186,14 +187,15 @@ impl NativeTerminal {
             header: provider,
         };
         if state.closed
-            || state.active.len()
-                >= MAX_OPERATIONS + if provider { state.channels.len() } else { 0 }
             || !state
                 .access
                 .as_ref()
                 .is_some_and(|access| Self::permitted(&state, access, &flow))
         {
-            return Err("Terminal unavailable, unauthorized or busy".into());
+            return Err("terminal unavailable or unauthorized".into());
+        }
+        if state.active.len() >= MAX_OPERATIONS + if provider { state.channels.len() } else { 0 } {
+            return Err(if provider { OpenBusy.into() } else { "local terminal capacity reached".into() });
         }
         let id = allocate_service_handle(&self.handles)?;
         let cancel = flow.cancel.clone();
@@ -334,7 +336,13 @@ impl NativeTerminal {
         let owner = match self.claim(peer, true) {
             Ok(owner) => owner,
             Err(error) => {
-                connection.abort(1, b"Terminal unavailable");
+                drop(tasks);
+                if let Some(channel) = connection.take_channel()? {
+                    let ready = if error.is::<OpenBusy>() { ChannelReady::Busy } else { ChannelReady::Rejected };
+                    channel.finish_open(ready).await?;
+                } else {
+                    connection.abort(1, b"Terminal unavailable");
+                }
                 return Err(error);
             }
         };
@@ -347,6 +355,19 @@ impl NativeTerminal {
     }
     async fn serve(self: Arc<Self>, mut owner: Operation, connection: ServiceTransport) {
         let result = async {
+            if let Some(mut channel) = connection.take_channel()? {
+                let request = tokio::select! { biased;
+                    _ = owner.cancel.cancelled() => return Err("terminal operation cancelled".into()),
+                    _ = connection.closed() => return Err("terminal peer closed".into()),
+                    result = channel.control.read_control::<TerminalRequest>() => result?,
+                };
+                request.validate()?;
+                let TerminalRequest::AttachChannel { workspace, columns, rows, channel: request } = request else {
+                    channel.finish_open(ChannelReady::Rejected).await?;
+                    return Err("invalid terminal channel request".into());
+                };
+                return self.serve_retained(&owner, connection.clone(), channel, workspace, columns, rows, request).await;
+            }
             let (mut stream, request) = tokio::select! { biased;
                 _ = owner.cancel.cancelled() => return Err("terminal operation cancelled".into()),
                 _ = connection.closed() => return Err("terminal peer closed".into()),
@@ -367,9 +388,19 @@ impl NativeTerminal {
                     json!({"ok":true,"workspace":workspace,"ended":true})
                 }
                 TerminalRequest::AttachChannel { workspace, columns, rows, channel } => {
+                    let ServiceTransport::Legacy(legacy) = &connection else {
+                        return Err("terminal attachment requires a paired member stream".into());
+                    };
+                    let stream = tokio::select! { biased;
+                        _ = owner.cancel.cancelled() => return Err("terminal operation cancelled".into()),
+                        result = accept_scoped_terminal(legacy, stream, &channel) => result?,
+                    };
                     return self.serve_retained(&owner, connection.clone(), stream, workspace, columns, rows, channel).await;
                 }
                 TerminalRequest::Attach { workspace, columns, rows } => {
+                    if connection.is_member() {
+                        return Err("member terminal attachment requires a paired carrier".into());
+                    }
                     let mut client = backend.attach(&workspace, columns, rows, &owner.cancel).await?;
                     let response = json!({"ok":true,"workspace":workspace,"attached":true,
                         "max_chunk_bytes":terminal::MAX_BYTES,"queue_capacity":terminal::QUEUE_CAPACITY});
@@ -506,14 +537,22 @@ impl NativeTerminal {
         &self,
         owner: &Operation,
         mut transport: ServiceTransport,
-        mut stream: DataStream,
+        mut stream: ChannelStream,
         workspace: String,
         columns: u16,
         rows: u16,
         request: ChannelRequest,
     ) -> Result<(), ClientError> {
+        stream.attempt.matches(&request)?;
+        let backend = match self.authorize(owner) {
+            Ok(backend) => backend,
+            Err(error) => {
+                stream.finish_open(ChannelReady::Rejected).await?;
+                return Err(error);
+            }
+        };
         let (sender, mut replacements) = mpsc::channel(1);
-        {
+        let reservation = {
             let mut state = self.state.lock().unwrap();
             let peer = state.active.get(&owner.id).ok_or("terminal ended")?.peer;
             if let Some(retained) = state.channels.get_mut(&request.id) {
@@ -521,49 +560,59 @@ impl NativeTerminal {
                     || retained.workspace != workspace
                     || retained.origin != request.origin
                 {
-                    return Err("terminal channel identity mismatch".into());
+                    Err(ChannelReady::Rejected)
+                } else if request.generation <= retained.generation {
+                    Err(ChannelReady::Connected { attached: false })
+                } else {
+                    match retained.incoming.clone().try_reserve_owned() {
+                        Ok(slot) => {
+                            retained.generation = request.generation;
+                            state.active.get_mut(&owner.id).unwrap().connection = None;
+                            Ok(Some(slot))
+                        }
+                        Err(_) => Err(ChannelReady::Connected { attached: false }),
+                    }
                 }
-                if request.generation <= retained.generation {
-                    return Err("terminal carrier already attached".into());
-                }
-                retained
-                    .incoming
-                    .try_send((transport, stream))
-                    .map_err(|_| "terminal replacement busy")?;
-                retained.generation = request.generation;
-                state.active.get_mut(&owner.id).unwrap().connection = None;
+            } else if request.resume
+                || request.origin != terminal_origin(&transport, stream.data.0.id().into())?
+            {
+                Err(ChannelReady::OpenOutcomeUnknown)
+            } else if state.active.values().filter(|f| !f.header).count() >= MAX_OPERATIONS {
+                Err(ChannelReady::Busy)
+            } else {
+                state.active.get_mut(&owner.id).unwrap().header = false;
+                state.active.get_mut(&owner.id).unwrap().channel = Some(request.id.clone());
+                state.channels.insert(
+                    request.id.clone(),
+                    RetainedTerminal {
+                        peer,
+                        workspace: workspace.clone(),
+                        origin: request.origin,
+                        generation: request.generation,
+                        incoming: sender,
+                    },
+                );
+                Ok(None)
+            }
+        };
+        match reservation {
+            Ok(Some(slot)) => {
+                slot.send((transport, stream));
                 return Ok(());
             }
-            if request.resume
-                || request.origin
-                    != terminal_origin(
-                        &transport,
-                        stream.stream_id().ok_or("terminal stream missing")?,
-                    )?
-            {
-                return Err("original terminal opening unavailable".into());
+            Err(ready) => {
+                stream.finish_open(ready).await?;
+                return Ok(());
             }
-            if state.active.values().filter(|f| !f.header).count() >= MAX_OPERATIONS {
-                return Err("terminal capacity reached".into());
-            }
-            state.active.get_mut(&owner.id).unwrap().header = false;
-            state.active.get_mut(&owner.id).unwrap().channel = Some(request.id.clone());
-            state.channels.insert(
-                request.id.clone(),
-                RetainedTerminal {
-                    peer,
-                    workspace: workspace.clone(),
-                    origin: request.origin,
-                    generation: request.generation,
-                    incoming: sender,
-                },
-            );
+            Ok(None) => {}
         }
-        let backend = self.authorize(owner)?;
-        let mut client = backend
-            .attach(&workspace, columns, rows, &owner.cancel)
-            .await?;
-        let response = json!({"ok":true,"workspace":workspace,"attached":true,"channel":request.id,"max_chunk_bytes":terminal::MAX_BYTES,"queue_capacity":terminal::QUEUE_CAPACITY});
+        let mut client = match backend.attach(&workspace, columns, rows, &owner.cancel).await {
+            Ok(client) => client,
+            Err(error) => {
+                stream.finish_open(ChannelReady::Rejected).await?;
+                return Err(error.into());
+            }
+        };
         let (logical, read, write) = DataStream::local(terminal::MAX_BYTES);
         let channel = BusinessChannel::new(self.budget.clone(), ChannelClass::Terminal);
         let network = async {
@@ -571,9 +620,13 @@ impl NativeTerminal {
                 let ready = async {
                     #[cfg(feature = "nat-lab-test-hooks")]
                     while self.ready_paused.load(Ordering::SeqCst) {
-                        tokio::select! { _=self.ready_changed.notified()=>{}, _=transport.closed()=>return Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted,"terminal carrier closed")) }
+                        tokio::select! {
+                            _ = self.ready_changed.notified() => {},
+                            error = transport.carrier_ended() => return Err(error),
+                        }
                     }
-                    stream.write_control(&response).await
+                    stream.control.write_control(&ChannelReady::Connected { attached: true }).await
+                        .map_err(|error| crate::business_channel::carrier_error(&transport, error))
                 };
                 let ready = match channel.recovery_deadline() {
                     Some(at) => tokio::time::timeout_at(at, ready)
@@ -583,10 +636,7 @@ impl NativeTerminal {
                 };
                 let outcome = match ready {
                     Ok(()) => channel.carry(stream, &transport).await,
-                    Err(_) if transport.network_interrupted() => {
-                        Err(ChannelError::NetworkInterrupted)
-                    }
-                    Err(error) => Err(ChannelError::Business(error)),
+                    Err(error) => Err(error),
                 };
                 match outcome {
                     Ok(()) => return Ok(()),
@@ -634,34 +684,25 @@ impl NativeTerminal {
         rows: u16,
         request: &mut ChannelRequest,
         at: tokio::time::Instant,
-    ) -> Result<(ServiceTransport, DataStream, Value), ClientError> {
+    ) -> Result<(ServiceTransport, ChannelStream, ()), ClientError> {
         loop {
-            let next = resources
-                .reconnect_service(address.clone(), MemberService::Terminal, at)
+            let (next, stream, attempt) = resources
+                .reconnect_channel(address.clone(), MemberService::TerminalChannel, at, request)
                 .await?;
+            *request = attempt;
             self.attach_connection(owner, next.clone())?;
-            request.resume = true;
-            request.generation = request
-                .generation
-                .checked_add(1)
-                .ok_or("terminal generation exhausted")?;
             let wire = TerminalRequest::AttachChannel {
                 workspace: workspace.into(),
                 columns,
                 rows,
                 channel: request.clone(),
             };
-            let opened = async {
-                terminal::open_on_stream(next.stream(true).await?, &wire)
-                    .await
-                    .map_err(Into::into)
-            };
-            match tokio::time::timeout_at(at, opened)
+            match tokio::time::timeout_at(at, stream.open_terminal(&wire))
                 .await
                 .map_err(|_| RecoveryExpired)?
             {
-                Ok((stream, ready)) => return Ok((next, stream, ready)),
-                Err(_) if next.network_interrupted() => continue,
+                Ok(stream) => return Ok((next, stream, ())),
+                Err(error) if error.is::<OpenReceiptLost>() => continue,
                 Err(error) => return Err(error),
             }
         }
@@ -821,23 +862,24 @@ impl NativeClient {
         }
         let owner = Self::terminal_operation(&client_runtime, address.clone()).await?;
         let business = BusinessChannel::new(client_runtime.terminal.budget.clone(), ChannelClass::Terminal);
-        let (connection, stream, ready, channel_request) = tokio::select! { biased;
+        let (connection, stream, channel_request) = tokio::select! { biased;
             _ = owner.cancel.cancelled() => return Err("terminal attach cancelled".into()),
             result = async {
-                let connection = { let _contact = owner.contact.as_ref().expect("terminal contact owner").lock().await; client_runtime.resources.connect_service(address.clone(), MemberService::Terminal).await? };
+                let (connection, stream, mut channel) = {
+                    let _contact = owner.contact.as_ref().expect("terminal contact owner").lock().await;
+                    let contact = client_runtime.resources.dial_service(address.clone(), MemberService::TerminalChannel).await?;
+                    contact.channel(MemberService::TerminalChannel, None).await?
+                };
                 client_runtime.terminal.attach_connection(&owner, connection.clone())?;
-                let stream = connection.stream(true).await?;
-                let origin = terminal_origin(&connection, stream.stream_id().ok_or("terminal stream missing")?)?;
-                let mut channel = ChannelRequest::new(origin);
                 let wire = TerminalRequest::AttachChannel { workspace:workspace.clone(), columns, rows, channel:channel.clone() };
-                match terminal::open_on_stream(stream, &wire).await {
-                    Ok((stream,ready))=>Ok::<_,ClientError>((connection,stream,ready,channel)),
-                    Err(_) if connection.network_interrupted()=> {
+                match stream.open_terminal(&wire).await {
+                    Ok(stream) => Ok::<_,ClientError>((connection, stream, channel)),
+                    Err(error) if error.is::<OpenReceiptLost>() => {
                         let at = business.begin_recovery();
-                        let (connection,stream,ready)=client_runtime.terminal.reopen(&owner,&client_runtime.resources,&address,&workspace,columns,rows,&mut channel,at).await?;
-                        Ok((connection,stream,ready,channel))
+                        let (connection, stream, ()) = client_runtime.terminal.reopen(&owner,&client_runtime.resources,&address,&workspace,columns,rows,&mut channel,at).await?;
+                        Ok((connection, stream, channel))
                     }
-                    Err(error)=>Err(error.into()),
+                    Err(error) => Err(error),
                 }
             } => result?,
         };
@@ -873,6 +915,7 @@ impl NativeClient {
             state.attachments.insert(id, slot);
         }
         let runtime = client_runtime.terminal.clone();
+        let ready_workspace = workspace.clone();
         let resources = client_runtime.resources.clone();
         tasks.spawn(async move {
             let (logical, read, write) = DataStream::local(terminal::MAX_BYTES);
@@ -909,7 +952,7 @@ impl NativeClient {
             owner.completed = completed;
         });
         Ok(
-            json!({"id":id.to_string(),"workspace":ready["workspace"],"attached":true,"max_chunk_bytes":terminal::MAX_BYTES}),
+            json!({"id":id.to_string(),"workspace":ready_workspace,"attached":true,"max_chunk_bytes":terminal::MAX_BYTES}),
         )
     }
     pub async fn send_terminal(&self, id: &str, message: TerminalInput) -> Result<(), ClientError> {

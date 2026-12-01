@@ -14,6 +14,7 @@ pub(super) enum StreamKind {
     DirectTraversalIpv6,
     PathRepair,
     Relay,
+    BusinessControl,
 }
 
 impl StreamKind {
@@ -44,6 +45,7 @@ impl StreamKind {
             0 => Ok(Self::Business),
             1 => Ok(Self::Maintenance),
             tag if tag == Self::Relay as u8 => Ok(Self::Relay),
+            tag if tag == Self::BusinessControl as u8 => Ok(Self::BusinessControl),
             _ => Err(io::ErrorKind::InvalidData.into()),
         }
     }

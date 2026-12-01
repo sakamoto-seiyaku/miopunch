@@ -51,6 +51,8 @@ pub struct FrameStats {
     pub immediate_ack: u64,
     pub max_data: u64,
     pub max_stream_data: u64,
+    /// MioCube admitted member flow-credit frames.
+    pub member_credit: u64,
     pub max_streams_bidi: u64,
     pub max_streams_uni: u64,
     pub new_connection_id: u64,
@@ -98,6 +100,7 @@ impl FrameStats {
             NewToken => inc!(new_token),
             MaxData => inc!(max_data),
             MaxStreamData => inc!(max_stream_data),
+            MemberCredit => inc!(member_credit),
             MaxStreamsBidi => inc!(max_streams_bidi),
             MaxStreamsUni => inc!(max_streams_uni),
             DataBlocked => inc!(data_blocked),
@@ -143,6 +146,7 @@ impl std::fmt::Debug for FrameStats {
             immediate_ack,
             max_data,
             max_stream_data,
+            member_credit,
             max_streams_bidi,
             max_streams_uni,
             new_connection_id,
@@ -182,6 +186,7 @@ impl std::fmt::Debug for FrameStats {
             .field("MAX_DATA", max_data)
             .field("MAX_PATH_ID", max_path_id)
             .field("MAX_STREAM_DATA", max_stream_data)
+            .field("MEMBER_CREDIT", member_credit)
             .field("MAX_STREAMS_BIDI", max_streams_bidi)
             .field("MAX_STREAMS_UNI", max_streams_uni)
             .field("NEW_CONNECTION_ID", new_connection_id)

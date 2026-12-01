@@ -2002,6 +2002,11 @@ impl MemberConnection {
         self.open(StreamKind::Business, priority).await
     }
 
+    /// Open an auxiliary control stream without occupying a business path slot.
+    pub async fn open_business_control(&self) -> io::Result<MemberStream> {
+        self.open(StreamKind::BusinessControl, 2).await
+    }
+
     /// Open a periodic maintenance stream on this already selected connection.
     /// Neither side counts it as business activity or extends its idle lifetime.
     pub async fn open_maintenance_bi(&self) -> io::Result<MemberStream> {
@@ -2030,6 +2035,9 @@ impl MemberConnection {
             .map_err(io::Error::other)?;
         if let Some(lease) = &mut lease {
             lease.claim_path(&send)?;
+        }
+        if kind == StreamKind::BusinessControl {
+            send.mark_member_control().map_err(io::Error::other)?;
         }
         kind.write_prefix(&mut send, priority).await?;
         if let Some(lease) = &mut lease {
@@ -2099,6 +2107,10 @@ impl IncomingMemberStream {
         if let Some(lease) = &mut lease {
             lease.claim_path(&self.send)?;
             lease.track_maintenance(&self.send);
+        }
+        if kind == StreamKind::BusinessControl {
+            self.send.mark_member_control().map_err(io::Error::other)?;
+            self.send.set_priority(2).map_err(io::Error::other)?;
         }
         Ok(MemberStream {
             send: self.send,
@@ -2178,6 +2190,11 @@ impl MemberStream {
     /// Whether the stream belongs to the member relay transport.
     pub fn is_relay(&self) -> bool {
         self.kind == StreamKind::Relay
+    }
+
+    /// Whether this is the auxiliary control half of an application channel.
+    pub fn is_business_control(&self) -> bool {
+        self.kind == StreamKind::BusinessControl
     }
 
     /// Whether this stream carries a local business-activity lease.

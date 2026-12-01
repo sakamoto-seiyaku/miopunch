@@ -461,6 +461,10 @@ impl MemberConnection {
     pub fn close_reason(&self) -> Option<ConnectionError> {
         self.0.connection.close_reason()
     }
+    /// Whether deterministic member selection replaced this transport.
+    pub fn was_superseded(&self) -> bool {
+        matches!(self.close_reason(), Some(ConnectionError::ApplicationClosed(ref close)) if close.error_code == 0u32.into() && close.reason.as_ref() == SUPERSEDED_REASON)
+    }
     /// Wait for the original transport to terminate.
     pub async fn closed(&self) -> ConnectionError {
         self.0.connection.closed().await
@@ -496,6 +500,11 @@ impl MemberConnection {
         self.open(StreamKind::Business, priority).await
     }
 
+    /// Open an auxiliary control stream without occupying a business path slot.
+    pub async fn open_business_control(&self) -> io::Result<MemberStream> {
+        self.open(StreamKind::BusinessControl, 2).await
+    }
+
     /// Open a relay stream on this connection without claiming a business or
     /// maintenance activity lease.
     pub async fn open_relay_bi(&self) -> io::Result<MemberStream> {
@@ -512,6 +521,9 @@ impl MemberConnection {
             .map_err(io::Error::other)?;
         if let Some(lease) = &mut lease {
             lease.claim_path(&send)?;
+        }
+        if kind == StreamKind::BusinessControl {
+            send.mark_member_control().map_err(io::Error::other)?;
         }
         kind.write_prefix(&mut send, priority).await?;
         Ok(MemberStream {
@@ -552,6 +564,10 @@ impl IncomingMemberStream {
             lease.claim_path(&self.send)?;
             lease.track_maintenance(&self.send);
         }
+        if kind == StreamKind::BusinessControl {
+            self.send.mark_member_control().map_err(io::Error::other)?;
+            self.send.set_priority(2).map_err(io::Error::other)?;
+        }
         Ok(MemberStream {
             send: self.send,
             recv: self.recv,
@@ -577,6 +593,10 @@ impl MemberStream {
     /// Whether this stream carries a local business-activity lease.
     pub fn is_business(&self) -> bool {
         self.lease.0.as_ref().is_some_and(ActivityLease::is_business)
+    }
+    /// Whether this stream carries the auxiliary member channel control.
+    pub fn is_business_control(&self) -> bool {
+        self.kind == StreamKind::BusinessControl
     }
     /// Observe or cancel this stream independently from the connection.
     pub fn control(&self) -> super::StreamControl {

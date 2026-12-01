@@ -131,7 +131,7 @@ impl Activity {
     }
 
     pub(super) fn lease(self: &Arc<Self>, kind: StreamKind) -> io::Result<Option<ActivityLease>> {
-        if kind == StreamKind::Relay {
+        if matches!(kind, StreamKind::Relay | StreamKind::BusinessControl) {
             return Ok(None);
         }
         let business = kind == StreamKind::Business;

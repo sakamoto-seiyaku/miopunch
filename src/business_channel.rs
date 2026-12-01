@@ -13,17 +13,17 @@ use tokio::{
     sync::watch,
 };
 
-use crate::{
-    data_stream::{CHUNK_BYTES, DataReader, DataStream, DataWriter},
-    forwarding::ChannelRequest,
-};
+use crate::{channel_stream::ChannelStream, data_stream::CHUNK_BYTES, forwarding::ChannelRequest};
+
+#[path = "business_channel/terminal_credit.rs"]
+mod terminal_credit;
+use terminal_credit::{TerminalReceive, TerminalReceivers};
 
 pub(crate) type ChannelFailure = Box<dyn std::error::Error + Send + Sync>;
 
 /// Carrier lifetime and recoverable termination are supplied by each host adapter.
 pub(crate) trait ChannelTransport {
     fn network_interrupted(&self) -> bool;
-    fn closed(&self) -> impl Future<Output = ()> + Send;
 }
 
 const TERMINAL_RESERVE_BYTES: usize = 4 * 1024;
@@ -53,10 +53,14 @@ impl ChannelClass {
 struct Usage {
     send: usize,
     receive: usize,
-    receive_reserved: usize,
     terminal_send: usize,
     terminal_receive: usize,
-    terminal_receive_reserved: usize,
+    receive_promised: usize,
+    terminal_receive_promised: usize,
+    receive_quic: usize,
+    forwarding_receive_waiters: usize,
+    terminal_receive_waiters: usize,
+    terminal_receivers: TerminalReceivers,
     peak_send: usize,
     peak_receive: usize,
     peak_receive_reserved: usize,
@@ -81,18 +85,182 @@ impl ChannelBudget {
     }
     pub(crate) fn status(&self) -> serde_json::Value {
         let usage = self.usage.lock().unwrap();
-        serde_json::json!({"send_bytes":usage.send,"receive_bytes":usage.receive,
-            "receive_reserved_bytes":usage.receive_reserved,
-            "terminal_reserve_bytes_per_direction":TERMINAL_RESERVE_BYTES,
-            "total_limit_bytes_per_direction":self.policy.node_bytes_per_direction.saturating_add(TERMINAL_RESERVE_BYTES),
-            "terminal_send_bytes":usage.terminal_send,"terminal_receive_bytes":usage.terminal_receive,
-            "terminal_receive_reserved_bytes":usage.terminal_receive_reserved,
-            "forwarding_send_bytes":usage.send - usage.terminal_send,
-            "forwarding_receive_reserved_bytes":usage.receive_reserved - usage.terminal_receive_reserved,
-            "peak_receive_reserved_bytes":usage.peak_receive_reserved,
-            "peak_send_bytes":usage.peak_send,"peak_receive_bytes":usage.peak_receive,"policy":self.policy})
+        let reserved = usage.receive + usage.receive_promised;
+        let terminal_reserved = usage.terminal_receive + usage.terminal_receive_promised;
+        serde_json::json!({
+            "send_bytes": usage.send,
+            "receive_bytes": usage.receive,
+            "receive_reserved_bytes": reserved,
+            "receive_promised_not_arrived_bytes": usage.receive_promised - usage.receive_quic,
+            "receive_quic_accounted_bytes": usage.receive_quic,
+            "terminal_reserve_bytes_per_direction": TERMINAL_RESERVE_BYTES,
+            "total_limit_bytes_per_direction": self.policy.node_bytes_per_direction.saturating_add(TERMINAL_RESERVE_BYTES),
+            "terminal_send_bytes": usage.terminal_send,
+            "terminal_receive_bytes": usage.terminal_receive,
+            "terminal_receive_reserved_bytes": terminal_reserved,
+            "terminal_quic_arrived_offset": usage.terminal_receivers.arrived(),
+            "forwarding_receive_waiters": usage.forwarding_receive_waiters,
+            "terminal_receive_waiters": usage.terminal_receive_waiters,
+            "terminal_settled_epochs": usage.terminal_receivers.settled_epochs(),
+            "terminal_receive_need_frames": usage.terminal_receivers.need_frames(),
+            "terminal_send_grant_frames": usage.terminal_receivers.grant_frames(),
+            "forwarding_send_bytes": usage.send - usage.terminal_send,
+            "forwarding_receive_reserved_bytes": reserved - terminal_reserved,
+            "peak_receive_reserved_bytes": usage.peak_receive_reserved,
+            "peak_send_bytes": usage.peak_send,
+            "peak_receive_bytes": usage.peak_receive,
+            "policy": self.policy
+        })
     }
 }
+struct CarrierFence {
+    data: iroh::endpoint::StreamControl,
+    control: iroh::endpoint::StreamControl,
+    armed: bool,
+}
+
+impl CarrierFence {
+    fn abort(&mut self, code: u32) {
+        self.data.abort(code.into());
+        self.control.abort(code.into());
+        self.armed = false;
+    }
+}
+
+impl Drop for CarrierFence {
+    fn drop(&mut self) {
+        if self.armed {
+            self.abort(1);
+        }
+    }
+}
+
+/// A receive lease transfers quota into the retained channel on acceptance.
+/// Cancellation fences the old carrier before these promises become reusable.
+struct ReceiveLease<'a> {
+    budget: &'a ChannelBudget,
+    granted: u64,
+    taken: u64,
+    queued: usize,
+    waiting: bool,
+}
+
+impl<'a> ReceiveLease<'a> {
+    fn new(budget: &'a ChannelBudget, prefix: u64) -> Self {
+        Self {
+            budget,
+            granted: prefix,
+            taken: prefix,
+            queued: 0,
+            waiting: false,
+        }
+    }
+
+    fn unaccepted(&self) -> usize {
+        (self.granted - self.taken) as usize
+    }
+
+    fn change_waiting(&mut self, usage: &mut Usage, waiting: bool) -> bool {
+        if self.waiting == waiting {
+            return false;
+        }
+        if waiting {
+            usage.forwarding_receive_waiters += 1;
+        } else {
+            usage.forwarding_receive_waiters -= 1;
+        }
+        self.waiting = waiting;
+        true
+    }
+
+    fn replace_queued(&mut self, usage: &mut Usage, queued: usize) {
+        usage.receive_quic = usage.receive_quic - self.queued + queued;
+        self.queued = queued;
+    }
+
+    fn release(&self, usage: &mut Usage, count: usize) {
+        usage.receive_promised -= count;
+    }
+
+    fn accept(&mut self, count: usize, usage: &mut Usage) {
+        assert!(
+            count <= self.unaccepted(),
+            "QUIC accepted beyond the node receive lease"
+        );
+        self.release(usage, count);
+        self.taken += count as u64;
+        self.replace_queued(usage, self.queued.saturating_sub(count));
+    }
+
+    fn refresh(
+        &mut self,
+        control: &iroh::endpoint::StreamControl,
+        state: &State,
+        usage: &mut Usage,
+    ) {
+        let Some(remote) = control.member_receive_credit() else {
+            return;
+        };
+        // A returned epoch preserves its actually spent prefix, including
+        // still in-flight offsets. Only unspent credit is reusable.
+        let mut notify = false;
+        if remote.granted < self.granted {
+            self.release(usage, (self.granted - remote.granted) as usize);
+            self.granted = remote.granted;
+            notify = true;
+        }
+        let queued = remote.arrived.saturating_sub(self.taken) as usize;
+        self.replace_queued(usage, queued);
+        let requested = remote.requested.saturating_sub(self.granted) as usize;
+        let total = usage.receive + usage.receive_promised;
+        let terminal = usage.terminal_receive + usage.terminal_receive_promised;
+        let base = self.budget.policy.node_bytes_per_direction;
+        let room = self
+            .budget
+            .policy
+            .channel_bytes
+            .saturating_sub(state.received.len() + self.unaccepted());
+        let pool_room = ChannelClass::Forwarding.available(total, terminal, base);
+        let other_waiters = usage.forwarding_receive_waiters > usize::from(self.waiting) || usage.terminal_receive_waiters != 0;
+        let grant = if remote.recalling {
+            0
+        } else if requested > 0 {
+            let warm = if !other_waiters {
+                CHUNK_BYTES.saturating_sub(self.unaccepted())
+            } else {
+                0
+            };
+            requested.max(warm).min(pool_room).min(room)
+        } else {
+            if other_waiters && self.granted > remote.arrived {
+                control.recall_member_receive();
+            }
+            0
+        };
+        if grant != 0 {
+            self.granted += grant as u64;
+            usage.receive_promised += grant;
+            usage.peak_receive_reserved = usage.peak_receive_reserved.max(total + grant);
+            control.grant_member_receive(self.granted);
+        }
+        notify |= self.change_waiting(usage, requested > grant && room > grant && pool_room <= grant);
+        if notify {
+            self.budget.notify();
+        }
+    }
+}
+
+impl Drop for ReceiveLease<'_> {
+    fn drop(&mut self) {
+        let mut usage = self.budget.usage.lock().unwrap();
+        self.release(&mut usage, self.unaccepted());
+        self.replace_queued(&mut usage, 0);
+        self.change_waiting(&mut usage, false);
+        drop(usage);
+        self.budget.notify();
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct RecoveryExpired;
 impl std::fmt::Display for RecoveryExpired {
@@ -109,13 +277,6 @@ pub(crate) struct TestHooks {
     pub suppressed: std::sync::atomic::AtomicU64,
     pub delivery_limit: std::sync::atomic::AtomicU64,
 }
-const DATA: u8 = 0;
-const PROGRESS: u8 = 1;
-const FIN: u8 = 2;
-// Negotiated by a zero window in both initial PROGRESS records. Legacy peers
-// always advertise their nonzero channel limit in that exchange.
-const DEMAND: u8 = 3;
-
 impl ChannelRequest {
     pub(crate) fn new(origin: crate::forwarding::ChannelOrigin) -> Self {
         Self {
@@ -124,6 +285,54 @@ impl ChannelRequest {
             resume: false,
             generation: 0,
         }
+    }
+
+    pub(crate) fn next_attempt(&self) -> io::Result<Self> {
+        Ok(Self {
+            resume: true,
+            generation: self.generation.checked_add(1).ok_or_else(invalid)?,
+            ..self.clone()
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct OpenOutcomeUnknown;
+impl std::fmt::Display for OpenOutcomeUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("open_outcome_unknown")
+    }
+}
+impl std::error::Error for OpenOutcomeUnknown {}
+
+#[derive(Debug)]
+pub(crate) struct OpenBusy;
+impl std::fmt::Display for OpenBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("peer_busy_not_opened")
+    }
+}
+impl std::error::Error for OpenBusy {}
+
+#[derive(Debug)]
+pub(crate) struct OpenReceiptLost(pub io::Error);
+impl std::fmt::Display for OpenReceiptLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "business channel ready receipt lost: {}", self.0)
+    }
+}
+impl std::error::Error for OpenReceiptLost {}
+
+pub(crate) fn opening_io(error: io::Error) -> ChannelFailure {
+    if peer_stop(&error).is_some_and(|code| code.into_inner() == 1)
+        || matches!(
+            error.kind(),
+            io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
+        )
+    {
+        error.into()
+    } else {
+        OpenReceiptLost(error).into()
     }
 }
 
@@ -146,11 +355,47 @@ pub(crate) enum ChannelError {
     Business(io::Error),
 }
 
-fn carrier_error(transport: &impl ChannelTransport, error: io::Error) -> ChannelError {
-    if transport.network_interrupted() {
-        ChannelError::NetworkInterrupted
-    } else {
-        ChannelError::Business(error)
+fn peer_stop(error: &io::Error) -> Option<iroh::endpoint::VarInt> {
+    use iroh::endpoint::{ReadError, WriteError};
+
+    let cause = error.get_ref()?;
+    if let Some(ReadError::Reset(code)) = cause.downcast_ref::<ReadError>() {
+        return Some(*code);
+    }
+    if let Some(WriteError::Stopped(code)) = cause.downcast_ref::<WriteError>() {
+        return Some(*code);
+    }
+    None
+}
+
+pub(crate) fn carrier_error(transport: &impl ChannelTransport, error: io::Error) -> ChannelError {
+    match peer_stop(&error).map(iroh::endpoint::VarInt::into_inner) {
+        Some(1) => ChannelError::Business(error),
+        Some(_) => ChannelError::NetworkInterrupted,
+        None if transport.network_interrupted() => ChannelError::NetworkInterrupted,
+        None => ChannelError::Business(error),
+    }
+}
+
+async fn stopped(
+    stream: &iroh::endpoint::StreamControl,
+    transport: &impl ChannelTransport,
+) -> ChannelError {
+    use iroh::endpoint::WriteError;
+
+    match stream.stopped().await {
+        Ok(Some(code)) => carrier_error(transport, WriteError::Stopped(code).into()),
+        Ok(None) => std::future::pending().await,
+        Err(error) => carrier_error(transport, WriteError::from(error).into()),
+    }
+}
+
+fn read_exact_error(error: iroh::endpoint::ReadExactError) -> io::Error {
+    use iroh::endpoint::ReadExactError;
+
+    match error {
+        ReadExactError::ReadError(error) => error.into(),
+        ReadExactError::FinishedEarly(_) => io::Error::new(io::ErrorKind::UnexpectedEof, error),
     }
 }
 fn invalid() -> io::Error {
@@ -165,45 +410,40 @@ struct Progress {
     accepted: u64,
     delivered: u64,
     fin: bool,
-    window: u64,
 }
+
 impl Progress {
-    fn record(self) -> Vec<u8> {
-        let mut record = vec![PROGRESS];
-        record.extend_from_slice(&self.accepted.to_be_bytes());
-        record.extend_from_slice(&self.delivered.to_be_bytes());
-        record.push(u8::from(self.fin));
-        record.extend_from_slice(&self.window.to_be_bytes());
-        record
+    const LEN: usize = 17;
+
+    fn encode(self) -> [u8; Self::LEN] {
+        let mut bytes = [0; Self::LEN];
+        bytes[..8].copy_from_slice(&self.accepted.to_be_bytes());
+        bytes[8..16].copy_from_slice(&self.delivered.to_be_bytes());
+        bytes[16] = u8::from(self.fin);
+        bytes
     }
-    fn parse(record: &[u8]) -> io::Result<Self> {
-        if record.len() != 26 || record[0] != PROGRESS || record[17] > 1 {
+
+    fn decode(bytes: [u8; Self::LEN]) -> io::Result<Self> {
+        if bytes[16] > 1 {
             return Err(invalid());
         }
         Ok(Self {
-            accepted: u64::from_be_bytes(record[1..9].try_into().unwrap()),
-            delivered: u64::from_be_bytes(record[9..17].try_into().unwrap()),
-            fin: record[17] == 1,
-            window: u64::from_be_bytes(record[18..26].try_into().unwrap()),
+            accepted: u64::from_be_bytes(bytes[..8].try_into().unwrap()),
+            delivered: u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
+            fin: bytes[16] == 1,
         })
     }
 }
+
 #[derive(Default)]
 struct State {
     // Bytes stay here until the peer has accepted them into its channel buffer.
     pending: VecDeque<u8>,
     acknowledged: u64,
     remote_delivered: u64,
-    remote_window: u64,
     local_fin: bool,
     fin_acknowledged: bool,
     received: VecDeque<u8>,
-    // Absolute receive frontier already promised on the current carrier.
-    receive_limit: u64,
-    receive_demand: u64,
-    // Accepted, undelivered bytes plus promises for bytes not yet received.
-    receive_reserved: usize,
-    credit_mode: bool,
     progress: Progress,
     delivered_fin: bool,
     recovery_deadline: Option<n0_future::time::Instant>,
@@ -225,43 +465,7 @@ impl State {
             .drain(..(progress.accepted - self.acknowledged) as usize);
         self.acknowledged = progress.accepted;
         self.remote_delivered = progress.delivered;
-        self.remote_window = progress.window;
         self.fin_acknowledged |= progress.fin;
-        Ok(())
-    }
-    fn new_bytes<'a>(&self, record: &'a [u8]) -> io::Result<&'a [u8]> {
-        if record.len() < 9 {
-            return Err(invalid());
-        }
-        let offset = u64::from_be_bytes(record[1..9].try_into().unwrap());
-        if offset > self.progress.accepted {
-            return Err(invalid());
-        }
-        let skipped = (self.progress.accepted - offset).min((record.len() - 9) as u64) as usize;
-        Ok(&record[9 + skipped..])
-    }
-    fn accept(&mut self, record: &[u8], window: usize) -> io::Result<()> {
-        if record.len() < 9 {
-            return Err(invalid());
-        }
-        let offset = u64::from_be_bytes(record[1..9].try_into().unwrap());
-        if offset > self.progress.accepted {
-            return Err(invalid());
-        }
-        match record[0] {
-            DATA if !self.progress.fin => {
-                let bytes = self.new_bytes(record)?;
-                if self.received.len() + bytes.len() > window {
-                    return Err(invalid());
-                }
-                self.received.extend(bytes);
-                self.progress.accepted += bytes.len() as u64;
-            }
-            FIN if record.len() == 9 && offset == self.progress.accepted => {
-                self.progress.fin = true
-            }
-            _ => return Err(invalid()),
-        }
         Ok(())
     }
 }
@@ -283,30 +487,14 @@ impl Drop for BusinessChannel {
         usage.terminal_send -= self.class.terminal_bytes(state.pending.len());
         usage.receive -= state.received.len();
         usage.terminal_receive -= self.class.terminal_bytes(state.received.len());
-        usage.receive_reserved -= state.receive_reserved;
-        usage.terminal_receive_reserved -= self.class.terminal_bytes(state.receive_reserved);
         drop(usage);
         self.budget.notify();
     }
 }
 
-// A retired or cancelled carrier cannot deliver bytes against its old credit.
-// Keep accepted bytes charged, and release promises for bytes not yet received.
-struct CarrierCredit<'a>(&'a BusinessChannel);
-impl Drop for CarrierCredit<'_> {
-    fn drop(&mut self) { self.0.release_receive_credit(); }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct Connected;
-
-    impl ChannelTransport for Connected {
-        fn network_interrupted(&self) -> bool { false }
-        async fn closed(&self) { std::future::pending().await }
-    }
 
     #[tokio::test]
     async fn short_writes_borrow_receive_storage_and_commit_each_prefix() {
@@ -358,7 +546,6 @@ mod tests {
             state.received.rotate_left(123);
             state.progress.accepted = payload.len() as u64;
             state.progress.fin = true;
-            state.receive_reserved = payload.len();
             let (front, back) = state.received.as_slices();
             assert!(!back.is_empty(), "exercise both deque segments");
             back.as_ptr() as usize..front.as_ptr() as usize + front.len()
@@ -367,7 +554,6 @@ mod tests {
         {
             let mut usage = channel.budget.usage.lock().unwrap();
             usage.receive = payload.len();
-            usage.receive_reserved = payload.len();
         }
         let mut write = ShortWriter {
             observed: Vec::new(),
@@ -394,77 +580,6 @@ mod tests {
             write.polls,
             start.elapsed().as_micros()
         );
-    }
-
-    #[tokio::test]
-    async fn nonzero_window_peer_keeps_the_original_records_and_delivers_both_directions() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let channel = BusinessChannel::new(ChannelBudget::new(Default::default()).unwrap(), ChannelClass::Forwarding);
-        let (stream, mut outbound, mut inbound) = DataStream::local(1024);
-        let (mut application, mut writer) = tokio::io::duplex(1024);
-        let input = b"legacy outgoing bytes";
-        let reply = b"legacy reply";
-        let peer = async {
-            assert_eq!(outbound.read_u32().await.unwrap(), 26);
-            let mut initial = [0; 26];
-            outbound.read_exact(&mut initial).await.unwrap();
-            assert_eq!(Progress::parse(&initial).unwrap().window, 0);
-            let legacy = Progress {
-                window: 256 * 1024,
-                ..Default::default()
-            };
-            inbound.write_u32(26).await.unwrap();
-            inbound.write_all(&legacy.record()).await.unwrap();
-            let mut observed = Vec::new();
-            while observed.len() < input.len() {
-                let len = outbound.read_u32().await.unwrap() as usize;
-                let mut record = vec![0; len];
-                outbound.read_exact(&mut record).await.unwrap();
-                match record[0] {
-                    PROGRESS => assert_eq!(Progress::parse(&record).unwrap().window, 256 * 1024),
-                    DATA => {
-                        assert_eq!(
-                            u64::from_be_bytes(record[1..9].try_into().unwrap()),
-                            observed.len() as u64
-                        );
-                        observed.extend_from_slice(&record[9..]);
-                    }
-                    _ => panic!("unexpected record sent to the original-window peer"),
-                }
-            }
-            assert_eq!(observed, input);
-            let data = [vec![DATA], 0u64.to_be_bytes().to_vec(), reply.to_vec()].concat();
-            inbound.write_u32(data.len() as u32).await.unwrap();
-            inbound.write_all(&data).await.unwrap();
-            let progress = Progress {
-                accepted: input.len() as u64,
-                delivered: input.len() as u64,
-                ..legacy
-            };
-            inbound.write_u32(26).await.unwrap();
-            inbound.write_all(&progress.record()).await.unwrap();
-        };
-        let mut local_read = input.as_slice();
-        let local = async {
-            tokio::join!(
-                channel.read_local(&mut local_read),
-                channel.deliver(&mut writer, false),
-                channel.carry(stream, &Connected)
-            )
-        };
-        let mut actual = vec![0; reply.len()];
-        tokio::select! {
-            _ = local => panic!("carrier ended before legacy delivery"),
-            result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                tokio::join!(peer, application.read_exact(&mut actual)).1.unwrap();
-                while channel.budget.usage.lock().unwrap().send != 0 {
-                    tokio::task::yield_now().await;
-                }
-            }) => result.expect("original-window peer stalled"),
-        }
-        assert_eq!(actual, reply);
-        assert_eq!(channel.budget.status()["send_bytes"], 0);
-        assert_eq!(channel.budget.status()["receive_bytes"], 0);
     }
 
     #[tokio::test]
@@ -519,134 +634,12 @@ mod tests {
         drop(second);
         assert_eq!(budget.status()["send_bytes"], 0);
     }
-
-    #[test]
-    fn terminal_receive_reservations_share_one_extra_pool_and_release_on_reconnect() {
-        let budget = ChannelBudget::new(crate::forwarding::ChannelPolicy {
-            channel_bytes: 4096,
-            node_bytes_per_direction: 8192,
-            ..Default::default()
-        })
-        .unwrap();
-        let forwarding: Vec<_> = (0..2)
-            .map(|_| BusinessChannel::new(budget.clone(), ChannelClass::Forwarding))
-            .collect();
-        let terminals: Vec<_> = (0..2)
-            .map(|_| BusinessChannel::new(budget.clone(), ChannelClass::Terminal))
-            .collect();
-        for channel in forwarding.iter().chain(terminals.iter()) {
-            channel.state.lock().unwrap().receive_demand = 4096;
-            channel.grant_receive_credit();
-        }
-        assert_eq!(budget.status()["receive_reserved_bytes"], 12288);
-        assert_eq!(terminals[0].state.lock().unwrap().receive_reserved, 4096);
-        assert_eq!(terminals[1].state.lock().unwrap().receive_reserved, 0);
-        terminals[0].release_receive_credit();
-        terminals[1].grant_receive_credit();
-        assert_eq!(terminals[1].state.lock().unwrap().receive_reserved, 4096);
-        assert_eq!(budget.status()["terminal_receive_reserved_bytes"], 4096);
-        drop(forwarding);
-        terminals[0].state.lock().unwrap().receive_demand = 4096;
-        terminals[0].grant_receive_credit();
-        assert_eq!(budget.status()["terminal_receive_reserved_bytes"], 8192);
-        drop(terminals);
-        assert_eq!(budget.status()["receive_reserved_bytes"], 0);
-        assert_eq!(budget.status()["terminal_receive_reserved_bytes"], 0);
-    }
-
-    #[tokio::test]
-    async fn resumed_carrier_advertises_window_freed_during_handshake() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let budget = ChannelBudget::new(crate::forwarding::ChannelPolicy {
-            channel_bytes: 1,
-            ..Default::default()
-        }).unwrap();
-        let channel = BusinessChannel::new(budget, ChannelClass::Forwarding);
-        {
-            let mut state = channel.state.lock().unwrap();
-            state.received.push_back(42);
-            state.progress.accepted = 1;
-            state.receive_reserved = 1;
-            let mut usage = channel.budget.usage.lock().unwrap();
-            usage.receive = 1;
-            usage.receive_reserved = 1;
-        }
-        channel.begin_recovery();
-        let (stream, mut outbound, mut inbound) = DataStream::local(128);
-        let (mut application, mut writer) = tokio::io::duplex(1);
-        let peer = async {
-            let mut frame = [0; 26];
-            assert_eq!(outbound.read_u32().await.unwrap(), 26);
-            outbound.read_exact(&mut frame).await.unwrap();
-            assert_eq!(Progress::parse(&frame).unwrap().delivered, 0);
-            let drain = channel.deliver(&mut writer, false);
-            tokio::pin!(drain);
-            tokio::select! {
-                biased;
-                _ = &mut drain => panic!("channel closed before delivering progress"),
-                byte = application.read_u8() => assert_eq!(byte.unwrap(), 42),
-            }
-            inbound.write_u32(26).await.unwrap();
-            inbound.write_all(&Progress::default().record()).await.unwrap();
-            assert_eq!(outbound.read_u32().await.unwrap(), 26);
-            outbound.read_exact(&mut frame).await.unwrap();
-            assert_eq!(Progress::parse(&frame).unwrap().delivered, 1);
-        };
-        tokio::select! {
-            _ = channel.carry(stream, &Connected) => panic!("carrier ended"),
-            result = tokio::time::timeout(std::time::Duration::from_secs(2), peer) => {
-                result.expect("peer still sees a full receive window");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn reserved_receive_pool_does_not_stop_reverse_progress() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let policy = crate::forwarding::ChannelPolicy {
-            channel_bytes: 65536, node_bytes_per_direction: 98304, ..Default::default()
-        };
-        let a = BusinessChannel::new(ChannelBudget::new(policy.clone()).unwrap(), ChannelClass::Forwarding);
-        let b = BusinessChannel::new(ChannelBudget::new(policy).unwrap(), ChannelClass::Forwarding);
-        // Other channels own all of A's receive promises.
-        a.budget.usage.lock().unwrap().receive_reserved = 98304;
-        b.state.lock().unwrap().pending.extend(b"blocked download");
-        b.budget.usage.lock().unwrap().send = 16;
-        let (stream_a, mut out_a, mut in_a) = DataStream::local(CHUNK_BYTES);
-        let (stream_b, mut out_b, mut in_b) = DataStream::local(CHUNK_BYTES);
-        let (mut app_upload, mut local_read) = tokio::io::duplex(CHUNK_BYTES);
-        let (mut app_download, mut local_write) = tokio::io::duplex(CHUNK_BYTES);
-        let count = 3 * 65536;
-        let payload: Vec<_> = (0..count).map(|n| (n % 251) as u8).collect();
-        let mut observed = vec![0; count];
-        let channels = async {
-            let _ = tokio::join!(
-                a.carry(stream_a, &Connected), b.carry(stream_b, &Connected),
-                a.read_local(&mut local_read), b.deliver(&mut local_write, false),
-                tokio::io::copy(&mut out_a, &mut in_b), tokio::io::copy(&mut out_b, &mut in_a)
-            );
-        };
-        tokio::select! {
-            _ = channels => panic!("carriers ended before reverse delivery"),
-            result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                tokio::try_join!(app_upload.write_all(&payload), app_download.read_exact(&mut observed)).unwrap();
-            }) => result.expect("reverse transfer blocked on receive reservations"),
-        }
-        assert_eq!(observed, payload);
-        assert_eq!(a.budget.usage.lock().unwrap().receive_reserved, 98304);
-    }
-
 }
+
 impl BusinessChannel {
     pub(crate) fn new(budget: Arc<ChannelBudget>, class: ChannelClass) -> Self {
         Self {
-            state: Mutex::new(State {
-                progress: Progress {
-                    window: budget.policy.channel_bytes as u64,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
+            state: Mutex::new(State::default()),
             budget,
             class,
             #[cfg(feature = "nat-lab-test-hooks")]
@@ -734,23 +727,118 @@ impl BusinessChannel {
 
     /// All retries after the same interruption share the original window.
     pub(crate) fn begin_recovery(&self) -> n0_future::time::Instant {
-        *self.state.lock().unwrap().recovery_deadline.get_or_insert_with(|| {
-            n0_future::time::Instant::now()
-                + std::time::Duration::from_millis(self.budget.policy.recovery_ms)
-        })
+        *self
+            .state
+            .lock()
+            .unwrap()
+            .recovery_deadline
+            .get_or_insert_with(|| {
+                n0_future::time::Instant::now()
+                    + std::time::Duration::from_millis(self.budget.policy.recovery_ms)
+            })
+    }
+
+    /// Reopen only this TCP channel, retaining the original target and caller
+    /// on either host. A lost first receipt must never create a second target.
+    pub(crate) async fn carry_tcp<T: ChannelTransport, F>(
+        &self,
+        target: std::net::SocketAddr,
+        mut transport: T,
+        mut stream: ChannelStream,
+        mut request: ChannelRequest,
+        mut reconnect: impl FnMut(n0_future::time::Instant, ChannelRequest) -> F,
+    ) -> Result<(), ChannelFailure>
+    where
+        F: Future<Output = Result<(T, ChannelStream, ChannelRequest), ChannelFailure>>,
+    {
+        let mut opening = true;
+        loop {
+            let open = stream.open_tcp(target, &request);
+            let result = match self.recovery_deadline() {
+                Some(at) => n0_future::time::timeout(
+                    at.saturating_duration_since(n0_future::time::Instant::now()), open,
+                ).await.unwrap_or_else(|_| Err(RecoveryExpired.into())),
+                None => open.await,
+            };
+            match result {
+                Ok(pair) => {
+                    opening = false;
+                    match self.carry(pair, &transport).await {
+                        Ok(()) => return Ok(()),
+                        Err(ChannelError::Business(error)) => return Err(error.into()),
+                        Err(ChannelError::RecoveryExpired) => return Err(RecoveryExpired.into()),
+                        Err(ChannelError::NetworkInterrupted) => {}
+                    }
+                }
+                Err(error) if error.is::<OpenReceiptLost>() => {}
+                Err(error) if opening && error.is::<RecoveryExpired>() => return Err(OpenOutcomeUnknown.into()),
+                Err(error) if !opening && error.is::<OpenOutcomeUnknown>() =>
+                    return Err("original business channel ended".into()),
+                Err(error) => return Err(error),
+            }
+            let at = self.begin_recovery();
+            (transport, stream, request) = n0_future::time::timeout(
+                at.saturating_duration_since(n0_future::time::Instant::now()),
+                reconnect(at, request),
+            ).await.unwrap_or_else(|_| Err(RecoveryExpired.into()))
+                .map_err(|error| if opening && error.is::<RecoveryExpired>() { OpenOutcomeUnknown.into() } else { error })?;
+        }
+    }
+
+    /// One public bounded request/response. Keep the write half open while
+    /// waiting for the response; another operation may cancel this one then.
+    pub(crate) async fn exchange_tcp(
+        &self,
+        payload: &[u8],
+        expected: usize,
+        network: impl Future<Output = Result<(), ChannelFailure>>,
+    ) -> Result<Vec<u8>, ChannelFailure> {
+        use tokio::io::AsyncReadExt;
+        let (mut application, socket) = tokio::io::duplex(CHUNK_BYTES);
+        let (read, write) = tokio::io::split(socket);
+        let run = self.run(read, write, network);
+        let exchange = async {
+            application.write_all(payload).await?;
+            let mut response = Vec::new();
+            let mut bytes = [0; 8192];
+            loop {
+                let count = n0_future::time::timeout(std::time::Duration::from_secs(60), application.read(&mut bytes))
+                    .await.map_err(|_| io::ErrorKind::TimedOut)??;
+                if count == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
+                if response.len() + count > crate::forwarding::MAX_EXCHANGE {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "response too large"));
+                }
+                response.extend_from_slice(&bytes[..count]);
+                if response.len() >= expected { break; }
+            }
+            application.shutdown().await?;
+            let mut updates = self.budget.changed.subscribe();
+            loop {
+                updates.borrow_and_update();
+                if self.state.lock().unwrap().fin_acknowledged { break; }
+                let _ = updates.changed().await;
+            }
+            Ok::<_, io::Error>(response)
+        };
+        tokio::pin!(run, exchange);
+        tokio::select! {
+            biased;
+            result = &mut exchange => Ok(result?),
+            result = &mut run => { result?; Ok(exchange.await?) }
+        }
     }
 
     /// Run an established carrier to completion, or recover its original
     /// attachment within the channel's remaining window after a network cut.
     pub(crate) async fn carry_or_reopen<T, Ready, F>(
         &self,
-        stream: DataStream,
+        stream: ChannelStream,
         transport: &T,
         reopen: impl FnOnce(n0_future::time::Instant) -> F,
-    ) -> Result<Option<(T, DataStream)>, ChannelFailure>
+    ) -> Result<Option<(T, ChannelStream)>, ChannelFailure>
     where
         T: ChannelTransport,
-        F: Future<Output = Result<(T, DataStream, Ready), ChannelFailure>>,
+        F: Future<Output = Result<(T, ChannelStream, Ready), ChannelFailure>>,
     {
         match self.carry(stream, transport).await {
             Ok(()) => return Ok(None),
@@ -762,57 +850,93 @@ impl BusinessChannel {
         let (transport, stream, _) = n0_future::time::timeout(
             deadline.saturating_duration_since(n0_future::time::Instant::now()),
             reopen(deadline),
-        ).await.map_err(|_| RecoveryExpired)??;
+        )
+        .await
+        .map_err(|_| RecoveryExpired)??;
         Ok(Some((transport, stream)))
     }
 
     pub(crate) async fn carry(
         &self,
-        mut stream: DataStream,
+        stream: ChannelStream,
         transport: &impl ChannelTransport,
     ) -> Result<(), ChannelError> {
-        self.release_receive_credit();
-        let _credit = CarrierCredit(self);
-        // The first window is capability negotiation, not new receive credit.
-        // accepted/delivered still carry the original channel's exact progress.
-        let mut advertised = self.state.lock().unwrap().progress;
-        advertised.window = 0;
-        let handshake = async {
-            stream
-                .write_channel_record(&advertised.record())
-                .await
-                .map_err(|e| carrier_error(transport, e))?;
-            let peer = stream
-                .read_channel_record()
-                .await
-                .map_err(|e| carrier_error(transport, e))?;
-            let peer = Progress::parse(&peer).map_err(ChannelError::Business)?;
-            self.acknowledge(peer)?;
-            Ok::<_, ChannelError>(peer.window == 0)
-        };
-        let credit_mode = if let Some(at) = self.recovery_deadline() {
-            n0_future::time::timeout(
-                at.saturating_duration_since(n0_future::time::Instant::now()),
-                handshake,
+        let (mut data_send, mut data_recv) = stream.data;
+        let (mut control_send, mut control_recv) = stream.control.into_quic_parts();
+        let data = data_send.control();
+        let terminal_receive = data.is_member_terminal().then(|| {
+            TerminalReceive::register(
+                &self.budget,
+                data.clone(),
+                data_recv.bytes_read().unwrap_or_default(),
+                self.state.lock().unwrap().progress.accepted,
             )
-            .await
-            .map_err(|_| ChannelError::RecoveryExpired)??
-        } else {
-            handshake.await?
+        });
+        let mut receive_lease = data
+            .member_receive_credit()
+            .map(|_| ReceiveLease::new(&self.budget, data_recv.bytes_read().unwrap_or_default()));
+        // Drop the fence before refunding promises on task cancellation.
+        let mut fence = CarrierFence {
+            data,
+            control: control_send.control(),
+            armed: true,
         };
-        {
-            let mut state = self.state.lock().unwrap();
-            state.recovery_deadline = None;
-            state.credit_mode = credit_mode;
-            if !credit_mode { state.progress.window = self.budget.policy.channel_bytes as u64; }
+        let result = async {
+            let mut last_sent = Progress::default();
+            if stream.attempt.resume {
+                // QUIC creates a new byte sequence when the carrier changes.
+                // Exchange its two starting offsets only on reattachment.
+                let reconcile = async {
+                    last_sent = self.state.lock().unwrap().progress;
+                    control_send
+                        .write_all(&last_sent.encode())
+                        .await
+                        .map_err(|error| carrier_error(transport, error.into()))?;
+                    let mut record = [0; Progress::LEN];
+                    control_recv
+                        .read_exact(&mut record)
+                        .await
+                        .map_err(|error| carrier_error(transport, read_exact_error(error)))?;
+                    self.acknowledge(Progress::decode(record).map_err(ChannelError::Business)?)
+                };
+                n0_future::time::timeout(
+                    self.begin_recovery()
+                        .saturating_duration_since(n0_future::time::Instant::now()),
+                    reconcile,
+                )
+                .await
+                .map_err(|_| ChannelError::RecoveryExpired)??;
+                self.state.lock().unwrap().recovery_deadline = None;
+            }
+
+            tokio::select! {
+                result = async {
+                    tokio::try_join!(
+                        self.upload(&mut data_send, terminal_receive.as_ref(), transport),
+                        self.download(&mut data_recv, &fence.data, &mut receive_lease, terminal_receive.as_ref(), transport),
+                        self.report_progress(&mut control_send, transport, last_sent),
+                        self.receive_progress(&mut control_recv, transport),
+                    )?;
+                    Ok(())
+                } => result,
+                error = stopped(&fence.data, transport) => Err(error),
+                error = stopped(&fence.control, transport) => Err(error),
+            }
         }
-        let (send, recv) = stream.split();
-        self.budget.notify();
-        tokio::select! {
-            result = async { tokio::try_join!(self.upload(send, transport, advertised, credit_mode), self.download(recv, transport, credit_mode))?; Ok(()) } => result,
-            _ = transport.closed() => Err(carrier_error(transport, io::Error::new(io::ErrorKind::ConnectionAborted, "business carrier ended"))),
+        .await;
+        if let Err(error) = &result {
+            let code = if matches!(error, ChannelError::NetworkInterrupted) {
+                2u32
+            } else {
+                1
+            };
+            fence.abort(code);
+        } else {
+            fence.armed = false;
         }
+        result
     }
+
     fn acknowledge(&self, progress: Progress) -> Result<(), ChannelError> {
         let mut state = self.state.lock().unwrap();
         let before = state.pending.len();
@@ -828,261 +952,209 @@ impl BusinessChannel {
         self.budget.notify();
         Ok(())
     }
+
     async fn upload(
         &self,
-        mut send: DataWriter,
+        send: &mut iroh::endpoint::SendStream,
+        terminal_receive: Option<&TerminalReceive<'_>>,
         transport: &impl ChannelTransport,
-        mut last_progress: Progress,
-        credit_mode: bool,
     ) -> Result<(), ChannelError> {
         let mut updates = self.budget.changed.subscribe();
-        let state = &self.state;
-        let mut cursor = state.lock().unwrap().acknowledged;
-        let mut requested = cursor;
-        let mut fin_sent = false;
-        #[cfg(feature = "nat-lab-test-hooks")]
-        let mut sent_progress = last_progress;
+        let mut cursor = self.state.lock().unwrap().acknowledged;
+        let mut bytes = Vec::new();
         loop {
             updates.borrow_and_update();
-            let (record, complete) = {
-                let state = state.lock().unwrap();
-                let record = if state.progress != last_progress {
-                    last_progress = state.progress;
-                    Some(last_progress.record())
-                } else if credit_mode && state.end() > requested {
-                    requested = state.end();
-                    let mut record = vec![DEMAND];
-                    record.extend_from_slice(&requested.to_be_bytes());
-                    Some(record)
-                } else if cursor
-                    < state
-                        .end()
-                        .min(state.remote_delivered.saturating_add(state.remote_window))
-                {
-                    let count = (state
-                        .end()
-                        .min(state.remote_delivered.saturating_add(state.remote_window))
-                        - cursor)
-                        .min((CHUNK_BYTES - 9) as u64) as usize;
-                    let mut record = vec![DATA];
-                    record.extend_from_slice(&cursor.to_be_bytes());
-                    record.extend(
-                        state
-                            .pending
-                            .iter()
-                            .skip((cursor - state.acknowledged) as usize)
-                            .take(count),
-                    );
-                    cursor += count as u64;
-                    Some(record)
-                } else if state.local_fin && cursor == state.end() && !fin_sent {
-                    fin_sent = true;
-                    let mut record = vec![FIN];
-                    record.extend_from_slice(&state.end().to_be_bytes());
-                    Some(record)
-                } else {
-                    None
-                };
-                (
-                    record,
-                    state.fin_acknowledged
-                        && state.delivered_fin
-                        && state.progress == last_progress,
-                )
+            let finish = {
+                let state = self.state.lock().unwrap();
+                let count = (state.end() - cursor).min(CHUNK_BYTES as u64) as usize;
+                bytes.clear();
+                bytes.extend(
+                    state
+                        .pending
+                        .iter()
+                        .skip((cursor - state.acknowledged) as usize)
+                        .take(count),
+                );
+                state.local_fin && count == 0
             };
-            if let Some(record) = record {
-                #[cfg(feature = "nat-lab-test-hooks")]
-                let record = if record[0] == PROGRESS {
-                    let mut progress = last_progress;
-                    if self.hooks.paused.load(std::sync::atomic::Ordering::SeqCst) {
-                        // Lose acceptance/delivery ACKs while still granting
-                        // credit, so the DATA whose ACK is lost can arrive.
-                        if progress.accepted != sent_progress.accepted
-                            || progress.delivered != sent_progress.delivered
-                            || progress.fin != sent_progress.fin
-                        {
-                            self.hooks.suppressed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        }
-                        progress.window = progress.delivered.saturating_add(progress.window)
-                            .saturating_sub(sent_progress.delivered);
-                        progress.accepted = sent_progress.accepted;
-                        progress.delivered = sent_progress.delivered;
-                        progress.fin = sent_progress.fin;
-                        if progress == sent_progress { continue; }
-                    }
-                    sent_progress = progress;
-                    progress.record()
-                } else { record };
-                send.write_chunk_without_timeout(&record)
+            if !bytes.is_empty() {
+                if let Some(terminal) = terminal_receive {
+                    terminal.expect_reply();
+                }
+                let count = send
+                    .write(&bytes)
                     .await
-                    .map_err(|e| carrier_error(transport, e))?;
-                continue;
-            }
-            if complete {
-                send.finish().map_err(|e| carrier_error(transport, e))?;
+                    .map_err(|error| carrier_error(transport, error.into()))?;
+                cursor += count as u64;
+            } else if finish {
+                send.finish()
+                    .map_err(|error| carrier_error(transport, error.into()))?;
                 return Ok(());
+            } else {
+                let _ = updates.changed().await;
             }
-            let _ = updates.changed().await;
         }
-    }
-    fn release_receive_credit(&self) {
-        let mut state = self.state.lock().unwrap();
-        let mut usage = self.budget.usage.lock().unwrap();
-        usage.receive_reserved -= state.receive_reserved - state.received.len();
-        usage.terminal_receive_reserved -= self.class.terminal_bytes(state.receive_reserved - state.received.len());
-        state.receive_reserved = state.received.len();
-        state.receive_limit = state.progress.accepted;
-        state.receive_demand = state.progress.accepted;
-        state.credit_mode = true;
-        state.progress.window = state.receive_limit - state.progress.delivered;
-        drop(usage);
-        drop(state);
-        self.budget.notify();
-    }
-
-    fn grant_receive_credit(&self) {
-        let mut state = self.state.lock().unwrap();
-        let mut usage = self.budget.usage.lock().unwrap();
-        let target = state.receive_demand.min(state.progress.delivered
-            .saturating_add(self.budget.policy.channel_bytes as u64));
-        let grant = target.saturating_sub(state.receive_limit)
-            .min((self.class.available(usage.receive_reserved, usage.terminal_receive_reserved, self.budget.policy.node_bytes_per_direction)) as u64) as usize;
-        if grant == 0 { return; }
-        state.receive_limit += grant as u64;
-        state.receive_reserved += grant;
-        state.progress.window = state.receive_limit - state.progress.delivered;
-        usage.receive_reserved += grant;
-        usage.terminal_receive_reserved += self.class.terminal_bytes(grant);
-        usage.peak_receive_reserved = usage.peak_receive_reserved.max(usage.receive_reserved);
-        drop(usage);
-        drop(state);
-        self.budget.notify();
     }
 
     async fn download(
         &self,
-        mut recv: DataReader,
+        recv: &mut iroh::endpoint::RecvStream,
+        control: &iroh::endpoint::StreamControl,
+        lease: &mut Option<ReceiveLease<'_>>,
+        terminal: Option<&TerminalReceive<'_>>,
         transport: &impl ChannelTransport,
-        credit_mode: bool,
     ) -> Result<(), ChannelError> {
-        if !credit_mode { return self.download_legacy(recv, transport).await; }
         let mut updates = self.budget.changed.subscribe();
+        let mut bytes = vec![0; CHUNK_BYTES];
         loop {
-            // Preserve partial framing while other channels release credit.
-            let read = recv.read_chunk_without_timeout();
-            tokio::pin!(read);
-            let record = loop {
-                updates.borrow_and_update();
-                self.grant_receive_credit();
-                tokio::select! {
-                    result = &mut read => break result.map_err(|e| carrier_error(transport, e))?,
-                    _ = updates.changed() => {},
-                }
-            };
-            let Some(record) = record else {
-                return if self.state.lock().unwrap().progress.fin { Ok(()) }
-                    else { Err(ChannelError::Business(invalid())) };
-            };
-            match record.first() {
-                Some(&PROGRESS) => self.acknowledge(
-                    Progress::parse(&record).map_err(ChannelError::Business)?)?,
-                Some(&DEMAND) if record.len() == 9 => {
-                    let end = u64::from_be_bytes(record[1..9].try_into().unwrap());
+            updates.borrow_and_update();
+            let count = tokio::select! {
+                result = poll_fn(|cx| {
                     let mut state = self.state.lock().unwrap();
-                    state.receive_demand = state.receive_demand.max(end);
-                }
-                Some(&DATA) => {
-                    let mut state = self.state.lock().unwrap();
-                    let count = state.new_bytes(&record).map_err(ChannelError::Business)?.len();
-                    if count as u64 > state.receive_limit - state.progress.accepted {
-                        return Err(ChannelError::Business(invalid()));
-                    }
-                    state.accept(&record, self.budget.policy.channel_bytes)
-                        .map_err(ChannelError::Business)?;
+                    if state.progress.fin { return Poll::Ready(Ok(0)); }
                     let mut usage = self.budget.usage.lock().unwrap();
-                    usage.receive += count;
+                    let available = if let Some(terminal) = terminal {
+                        terminal.extend_stream_limit(&state);
+                        // The class and stream ceilings already gate data at
+                        // ingress; one byte also lets a full stream see FIN.
+                        (self.budget.policy.channel_bytes - state.received.len()).max(1)
+                    } else if let Some(lease) = lease.as_mut() {
+                        lease.refresh(control, &state, &mut usage);
+                        // With no granted payload, a one-byte poll can only
+                        // observe FIN/reset or Pending; it cannot ingest data.
+                        lease.unaccepted().max(1)
+                    } else {
+                        (self.budget.policy.channel_bytes - state.received.len()).min(
+                            self.class.available(
+                                usage.receive + usage.receive_promised,
+                                usage.terminal_receive + usage.terminal_receive_promised,
+                                self.budget.policy.node_bytes_per_direction,
+                            ),
+                        )
+                    }.min(bytes.len());
+                    if available == 0 {
+                        use iroh::endpoint::ReadError;
+                        return match std::pin::pin!(recv.received_reset()).poll(cx) {
+                            Poll::Ready(Ok(Some(code))) => Poll::Ready(Err(ReadError::Reset(code).into())),
+                            Poll::Ready(Err(error)) => Poll::Ready(Err(ReadError::from(error).into())),
+                            _ => Poll::Pending,
+                        };
+                    }
+                    let mut buffer = ReadBuf::new(&mut bytes[..available]);
+                    match Pin::new(&mut *recv).poll_read(cx, &mut buffer) {
+                        Poll::Pending => Poll::Pending,
+                        Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                        Poll::Ready(Ok(())) => {
+                            let count = buffer.filled().len();
+                            if let Some(terminal) = terminal {
+                                terminal.accept(count, &mut usage);
+                            } else if let Some(lease) = lease.as_mut() {
+                                lease.accept(count, &mut usage);
+                            }
+                            state.received.extend(buffer.filled());
+                            state.progress.accepted += count as u64;
+                            state.progress.fin = count == 0;
+                            usage.receive += count;
                             usage.terminal_receive += self.class.terminal_bytes(count);
-                    usage.peak_receive = usage.peak_receive.max(usage.receive);
-                    drop(usage);
-                    drop(state);
-                    self.budget.notify();
-                }
-                Some(&FIN) => {
-                    self.state.lock().unwrap().accept(&record, self.budget.policy.channel_bytes)
-                        .map_err(ChannelError::Business)?;
-                    self.budget.notify();
-                }
-                _ => return Err(ChannelError::Business(invalid())),
+                            usage.peak_receive = usage.peak_receive.max(usage.receive);
+                            usage.peak_receive_reserved = usage.peak_receive_reserved.max(
+                                usage.receive + usage.receive_promised
+                            );
+                            Poll::Ready(Ok(count))
+                        }
+                    }
+                }) => result.map_err(|error| carrier_error(transport, error))?,
+                _ = updates.changed() => continue,
+            };
+            self.budget.notify();
+            if count == 0 {
+                lease.take();
+                return Ok(());
             }
         }
     }
 
-    async fn download_legacy(
+    async fn report_progress(
         &self,
-        mut recv: DataReader,
+        send: &mut iroh::endpoint::SendStream,
         transport: &impl ChannelTransport,
+        mut sent: Progress,
     ) -> Result<(), ChannelError> {
         let mut updates = self.budget.changed.subscribe();
         loop {
-            let record = recv
-                .read_chunk_without_timeout()
-                .await
-                .map_err(|e| carrier_error(transport, e))?;
-            let Some(record) = record else {
-                return if self.state.lock().unwrap().progress.fin {
-                    Ok(())
-                } else {
-                    Err(ChannelError::Business(invalid()))
-                };
+            updates.borrow_and_update();
+            let (current, complete) = {
+                let state = self.state.lock().unwrap();
+                (
+                    state.progress,
+                    state.fin_acknowledged && state.delivered_fin,
+                )
             };
-            if record.first() == Some(&PROGRESS) {
-                self.acknowledge(Progress::parse(&record).map_err(ChannelError::Business)?)?;
-            } else {
-                loop {
-                    updates.borrow_and_update();
-                    let (accepted, changed) = {
-                        let mut state = self.state.lock().unwrap();
-                        let mut usage = self.budget.usage.lock().unwrap();
-                        if record.first() == Some(&DATA) {
-                            let bytes = state.new_bytes(&record).map_err(ChannelError::Business)?;
-                            let count = bytes
-                                .len()
-                                .min(self.class.available(usage.receive_reserved, usage.terminal_receive_reserved, self.budget.policy.node_bytes_per_direction))
-                                .min(self.budget.policy.channel_bytes - state.received.len());
-                            let complete = count == bytes.len();
-                            let mut part = vec![DATA];
-                            part.extend_from_slice(&state.progress.accepted.to_be_bytes());
-                            part.extend_from_slice(&bytes[..count]);
-                            state
-                                .accept(&part, self.budget.policy.channel_bytes)
-                                .map_err(ChannelError::Business)?;
-                            usage.receive += count;
-                            usage.terminal_receive += self.class.terminal_bytes(count);
-                            usage.receive_reserved += count;
-                            usage.terminal_receive_reserved += self.class.terminal_bytes(count);
-                            state.receive_reserved += count;
-                            usage.peak_receive = usage.peak_receive.max(usage.receive);
-                            usage.peak_receive_reserved = usage.peak_receive_reserved.max(usage.receive_reserved);
-                            (complete, count > 0)
-                        } else {
-                            state
-                                .accept(&record, self.budget.policy.channel_bytes)
-                                .map_err(ChannelError::Business)?;
-                            (true, true)
-                        }
-                    };
-                    if changed {
-                        self.budget.notify();
-                    }
-                    if accepted {
-                        break;
-                    }
+            if current != sent {
+                #[cfg(feature = "nat-lab-test-hooks")]
+                if self.hooks.paused.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.hooks
+                        .suppressed
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let _ = updates.changed().await;
+                    continue;
                 }
-                self.budget.notify();
+                let mut record = current;
+                let mut offset = 0;
+                poll_fn(|cx| {
+                    while offset < Progress::LEN {
+                        if offset == 0 {
+                            // A write that has not entered QUIC can still
+                            // collapse into the latest cumulative progress.
+                            record = self.state.lock().unwrap().progress;
+                        }
+                        let remaining = &record.encode()[offset..];
+                        match Pin::new(&mut *send).poll_write(cx, remaining) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                            Poll::Ready(Ok(count)) => offset += count,
+                        }
+                    }
+                    Poll::Ready(Ok(()))
+                })
+                .await
+                .map_err(|error| carrier_error(transport, error.into()))?;
+                sent = record;
+            } else if complete {
+                send.finish()
+                    .map_err(|error| carrier_error(transport, error.into()))?;
+                return Ok(());
+            } else {
+                let _ = updates.changed().await;
             }
         }
     }
+
+    async fn receive_progress(
+        &self,
+        recv: &mut iroh::endpoint::RecvStream,
+        transport: &impl ChannelTransport,
+    ) -> Result<(), ChannelError> {
+        loop {
+            let mut record = [0; Progress::LEN];
+            let Some(first) = recv
+                .read(&mut record)
+                .await
+                .map_err(|error| carrier_error(transport, error.into()))?
+            else {
+                return if self.state.lock().unwrap().fin_acknowledged {
+                    Ok(())
+                } else {
+                    Err(ChannelError::NetworkInterrupted)
+                };
+            };
+            recv.read_exact(&mut record[first..])
+                .await
+                .map_err(|error| carrier_error(transport, read_exact_error(error)))?;
+            self.acknowledge(Progress::decode(record).map_err(ChannelError::Business)?)?;
+        }
+    }
+
     async fn deliver<W: AsyncWrite + Unpin>(
         &self,
         write: &mut W,
@@ -1132,14 +1204,8 @@ impl BusinessChannel {
                     let mut usage = self.budget.usage.lock().unwrap();
                     usage.receive -= count;
                     usage.terminal_receive -= self.class.terminal_bytes(count);
-                    usage.receive_reserved -= count;
-                    usage.terminal_receive_reserved -= self.class.terminal_bytes(count);
                 }
-                state.receive_reserved -= count;
                 state.progress.delivered += count as u64;
-                if state.credit_mode {
-                    state.progress.window = state.receive_limit - state.progress.delivered;
-                }
                 Poll::Ready(Ok((count, false, false)))
             })
             .await?;

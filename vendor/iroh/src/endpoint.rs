@@ -145,6 +145,8 @@ pub async fn test_relay_send_isolation(
 
 pub use noq::PathProbe;
 pub use noq::StreamControl;
+#[doc(hidden)]
+pub use noq::MemberTerminalCredit;
 pub use restricted::{
     AdmissionOutcome, ControlAccepting, ControlConfirmation, ControlConnecting, ControlConnection,
     ControlExchange, ControlHandle, ControlMessageFormat, DataCandidatePath, DataPathPermit,

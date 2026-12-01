@@ -18,6 +18,7 @@ pub(super) struct Recv {
     sent_max_stream_data: u64,
     pub(super) end: u64,
     pub(super) stopped: bool,
+    pub(super) member_control: bool,
 }
 
 impl Recv {
@@ -28,6 +29,7 @@ impl Recv {
             sent_max_stream_data: initial_max_data,
             end: 0,
             stopped: false,
+            member_control: false,
         })
     }
 
@@ -38,6 +40,7 @@ impl Recv {
         self.sent_max_stream_data = initial_max_data;
         self.end = 0;
         self.stopped = false;
+        self.member_control = false;
     }
 
     /// Process a STREAM frame
@@ -250,6 +253,7 @@ pub struct Chunks<'a> {
     pending: &'a mut Retransmits,
     state: ChunksState,
     read: u64,
+    member_control: bool,
 }
 
 impl<'a> Chunks<'a> {
@@ -277,6 +281,7 @@ impl<'a> Chunks<'a> {
             };
 
         recv.assembler.ensure_ordering(ordered)?;
+        let member_control = recv.member_control;
         Ok(Self {
             id,
             ordered,
@@ -284,6 +289,7 @@ impl<'a> Chunks<'a> {
             pending,
             state: ChunksState::Readable(recv),
             read: 0,
+            member_control,
         })
     }
 
@@ -383,6 +389,10 @@ impl<'a> Chunks<'a> {
         let max_data = self.streams.add_read_credits(self.read);
         self.pending.max_data |= max_data.0;
         should_transmit |= max_data.0;
+        if self.member_control {
+            should_transmit |= self.streams.consume_member_control(self.read);
+            self.streams.queue_member_control_consumed(self.pending);
+        }
         ShouldTransmit(should_transmit)
     }
 }

@@ -475,8 +475,10 @@ async fn link_information_reports_member_ping_and_its_connection_timeline() {
         && row["phase"] == "connect" && row["reason"] == failed.failure.as_ref().unwrap().reason));
 }
 
-#[tokio::test]
-async fn first_product_ping_joins_crossed_background_dials() {
+async fn held_first_contact() -> (
+    tempfile::TempDir, iroh_relay::server::Server, NativeClient, NativeClient,
+    tokio::sync::watch::Sender<bool>, tokio::task::JoinHandle<()>,
+) {
     let relay = relay().await;
     let root = tempfile::tempdir().unwrap();
     let (provider, consumer) = admitted(root.path(), &resources(&relay.http_url().unwrap())).await;
@@ -532,6 +534,14 @@ async fn first_product_ping_joins_crossed_background_dials() {
     })
     .await
     .expect("both normal hosts started their background dial before the product request");
+    (root, relay, provider, consumer, release, proxy)
+}
+
+#[tokio::test]
+async fn first_product_ping_joins_crossed_background_dials() {
+    let (_root, relay, provider, consumer, release, proxy) = held_first_contact().await;
+    let provider_id = provider.address().id;
+    let consumer_id = consumer.address().id;
     let reply = {
         let ping = consumer.ping(iroh::EndpointAddr::new(provider_id));
         tokio::pin!(ping);
@@ -556,6 +566,56 @@ async fn first_product_ping_joins_crossed_background_dials() {
         member_fusion_attempt_id(&b).unwrap()
     );
     assert_eq!(reply["transport"]["connection"], b.stable_id());
+    consumer.close().await.unwrap();
+    provider.close().await.unwrap();
+    proxy.abort();
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn first_tcp_exchange_joins_standby_and_next_exchange_reuses_the_session() {
+    use miopunch_native_probe::forwarding::Protocol;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (_root, relay, provider, consumer, release, proxy) = held_first_contact().await;
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target = listener.local_addr().unwrap();
+    provider.enable_forwarding(Protocol::Tcp, vec![target]).await.unwrap();
+    let address = iroh::EndpointAddr::new(provider.address().id);
+    let mut previous = None;
+    for sequence in [0u8, 1] {
+        let request = [sequence; 4096];
+        let response = [sequence + 1; 19];
+        let exchange = consumer.forward_exchange(address.clone(), Protocol::Tcp, target, &request, response.len());
+        tokio::pin!(exchange);
+        if sequence == 0 {
+            assert!(timeout(Duration::from_millis(50), &mut exchange).await.is_err());
+            release.send_replace(true);
+        }
+        let target_io = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut observed = vec![0; request.len()];
+            socket.read_exact(&mut observed).await.unwrap();
+            assert_eq!(observed, request);
+            let flow = &provider.forwarding_status()["flows"][0];
+            assert!(flow["channel"].is_string() && flow["transport"]["control_stream"].is_string(), "{flow}");
+            let transport = flow["transport"].clone();
+            socket.write_all(&response).await.unwrap();
+            assert_eq!(socket.read(&mut [0]).await.unwrap(), 0, "bounded exchange delivers a clean write end");
+            transport
+        };
+        let (reply, transport) = timeout(Duration::from_secs(6), async {
+            tokio::join!(&mut exchange, target_io)
+        }).await.unwrap();
+        assert_eq!(reply.unwrap(), response);
+        let standby = standby(&provider, consumer.address().id).await;
+        assert_eq!(transport["connection"], standby.stable_id());
+        if let Some(first) = previous.take() {
+            let first: serde_json::Value = first;
+            assert_eq!(transport["connection"], first["connection"]);
+            assert_ne!(transport["stream"], first["stream"]);
+        }
+        previous = Some(transport);
+    }
     consumer.close().await.unwrap();
     provider.close().await.unwrap();
     proxy.abort();

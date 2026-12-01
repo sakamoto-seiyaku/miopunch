@@ -2,11 +2,10 @@
 use super::*;
 use super::member_services::ServiceConnection as Connection;
 use crate::business_channel::{
-    BusinessChannel, ChannelBudget, ChannelClass, ChannelTransport,
+    BusinessChannel, ChannelClass, OpenReceiptLost,
 };
-use crate::forwarding::{ChannelOrigin, ChannelRequest};
+use crate::{channel_stream::ChannelStream, forwarding::ChannelRequest};
 use crate::connection_coordinator::{AttemptContext, ConnectError, ContactDialFailure};
-use std::sync::Arc;
 
 fn recovery_error(error: ConnectError) -> crate::business_channel::ChannelFailure {
     match error {
@@ -14,20 +13,6 @@ fn recovery_error(error: ConnectError) -> crate::business_channel::ChannelFailur
         error => error.into(),
     }
 }
-impl ChannelTransport for Connection {
-    fn network_interrupted(&self) -> bool {
-        matches!(
-            self.close_reason(),
-            Some(
-                iroh::endpoint::ConnectionError::TimedOut | iroh::endpoint::ConnectionError::Reset
-            )
-        )
-    }
-    async fn closed(&self) {
-        Connection::closed(self).await;
-    }
-}
-
 use crate::terminal::{self, TerminalInput, TerminalOutput, TerminalRequest};
 use futures_util::FutureExt;
 use std::{
@@ -39,6 +24,7 @@ use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 const MAX_OPERATIONS: usize = 8;
+#[derive(Default)]
 pub(super) struct BrowserTerminal {
     next: Cell<u64>,
     closed: Cell<bool>,
@@ -48,20 +34,6 @@ pub(super) struct BrowserTerminal {
     contacts: RefCell<BTreeMap<iroh_base::EndpointId, Rc<Mutex<()>>>>,
     attachments: RefCell<BTreeMap<u64, Rc<Attachment>>>,
     joined: Notify,
-    budget: Arc<ChannelBudget>,
-}
-impl Default for BrowserTerminal {
-    fn default() -> Self {
-        Self {
-            next: Default::default(),
-            closed: Default::default(),
-            active: Default::default(),
-            contacts: Default::default(),
-            attachments: Default::default(),
-            joined: Default::default(),
-            budget: ChannelBudget::new(Default::default()).expect("default channel limits"),
-        }
-    }
 }
 pub(super) struct TerminalOwner(pub Rc<BrowserTerminal>);
 impl Drop for TerminalOwner {
@@ -157,8 +129,8 @@ impl BrowserTerminal {
     ) -> Result<
         (
             Connection,
-            crate::data_stream::DataStream,
-            serde_json::Value,
+            ChannelStream,
+            (),
         ),
         crate::business_channel::ChannelFailure,
     > {
@@ -176,9 +148,10 @@ impl BrowserTerminal {
             ) {
                 return Err("terminal authorization ended".into());
             }
-            let next = match dialer.connect_classified(address.clone(), terminal::TERMINAL_ALPN, at, owner.cancel.clone()).await {
-                Ok(connection) => connection,
+            let (next, stream, sent) = match dialer.terminal_channel(address.clone(), at, owner.cancel.clone(), Some(request)).await {
+                Ok(next) => next,
                 Err(ContactDialFailure::Unavailable(_)) => {
+                    *request = request.next_attempt()?;
                     let delay = Duration::from_millis(saved.resources.as_ref()
                         .map(|resources| resources.maintenance.path_retry_base_ms)
                         .unwrap_or_else(|| BrowserMaintenancePolicy::default().path_retry_base_ms));
@@ -190,21 +163,17 @@ impl BrowserTerminal {
             };
             self.attach(owner, next.clone())
                 .map_err(|_| "terminal owner ended")?;
-            request.resume = true;
-            request.generation = request
-                .generation
-                .checked_add(1)
-                .ok_or("terminal generation exhausted")?;
+            *request = sent;
             let wire = TerminalRequest::AttachChannel {
                 workspace: workspace.into(),
                 columns,
                 rows,
                 channel: request.clone(),
             };
-            match terminal::open_on_stream(next.stream(true).await?, &wire).await {
-                Ok((stream, ready)) => return Ok((next, stream, ready)),
-                Err(_) if next.network_interrupted() => continue,
-                Err(error) => return Err(error.into()),
+            match stream.open_terminal(&wire).await {
+                Ok(stream) => return Ok((next, stream, ())),
+                Err(error) if error.is::<OpenReceiptLost>() => continue,
+                Err(error) => return Err(error),
             }
         }
     }
@@ -347,38 +316,35 @@ impl BrowserNetwork {
         let peer = target;
         let mut owner = self.terminal.claim(target)?;
         let cancel = owner.cancel.clone();
-        let business = BusinessChannel::new(self.terminal.budget.clone(), ChannelClass::Terminal);
-        let (stream, ready, channel_request) = {
+        let business = BusinessChannel::new(self.channel_budget.clone(), ChannelClass::Terminal);
+        let dialer = self.service_dialer();
+        self.check_store().await?;
+        let address = self.service_target_address(target)?;
+        let (stream, channel_request) = {
             let work = async {
-                let connection = {
+                let (connection, stream, mut channel) = {
                     let _contact = owner.contact.lock().await;
-                    self.connect_service(target, terminal::TERMINAL_ALPN).await?
+                    dialer.terminal_channel(
+                        address.clone(),
+                        n0_future::time::Instant::now() + self.caller_budget,
+                        owner.cancel.clone(),
+                        None,
+                    ).await.map_err(|failure| match failure {
+                        ContactDialFailure::Unavailable(cause) | ContactDialFailure::Terminal(cause) => error(cause),
+                    })?
                 };
-                self.terminal.attach(&mut owner, connection.clone())?;
-                let stream = connection.stream(true)
-                    .await
-                    .map_err(error)?;
-                let mut origin = [0; 32];
-                connection
-                    .export_keying_material(&mut origin, b"miopunch-terminal-open", &[])
-                    .map_err(|_| error("terminal origin unavailable"))?;
-                let mut channel = ChannelRequest::new(ChannelOrigin {
-                    connection: origin,
-                    stream: stream.stream_id().ok_or_else(rejected)?,
-                });
+                self.terminal.attach(&mut owner, connection)?;
                 let request = TerminalRequest::AttachChannel {
                     workspace: workspace.clone(),
                     columns,
                     rows,
                     channel: channel.clone(),
                 };
-                match terminal::open_on_stream(stream, &request).await {
-                    Ok((stream, ready)) => Ok::<_, JsValue>((stream, ready, channel)),
-                    Err(_) if connection.network_interrupted() => {
+                match stream.open_terminal(&request).await {
+                    Ok(stream) => Ok::<_, JsValue>((stream, channel)),
+                    Err(failure) if failure.is::<OpenReceiptLost>() => {
                         let at = business.begin_recovery();
-                        let dialer = self.service_dialer();
-                        let address = self.service_target_address(target)?;
-                        let (_, stream, ready) = n0_future::time::timeout(
+                        let (_, stream, ()) = n0_future::time::timeout(
                             at.saturating_duration_since(n0_future::time::Instant::now()),
                             self.terminal.reopen(
                                 &mut owner,
@@ -395,7 +361,7 @@ impl BrowserNetwork {
                         .await
                         .map_err(error)?
                         .map_err(error)?;
-                        Ok((stream, ready, channel))
+                        Ok((stream, channel))
                     }
                     Err(failure) => Err(error(failure)),
                 }
@@ -428,8 +394,7 @@ impl BrowserNetwork {
         );
         let runtime = self.terminal.clone();
         let gate = self.gate.clone();
-        let dialer = self.service_dialer();
-        let address = self.service_target_address(target)?;
+        let ready_workspace = workspace.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let (logical, read, write) = crate::data_stream::DataStream::local(terminal::MAX_BYTES);
             let channel = business;
@@ -473,7 +438,7 @@ impl BrowserNetwork {
             outcome.set(Some(completed));
             owner.completed = completed;
         });
-        Ok(serde_json::json!({"id":id.to_string(),"workspace":ready["workspace"],"attached":true,"max_chunk_bytes":terminal::MAX_BYTES}).to_string())
+        Ok(serde_json::json!({"id":id.to_string(),"workspace":ready_workspace,"attached":true,"max_chunk_bytes":terminal::MAX_BYTES}).to_string())
     }
     pub async fn send_terminal(&self, id: String, input: String) -> Result<(), JsValue> {
         if input.len() > terminal::MAX_BYTES * 6 + 1024 {

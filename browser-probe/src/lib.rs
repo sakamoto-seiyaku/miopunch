@@ -212,5 +212,7 @@ mod pending_management;
 
 #[path = "../../src/member_service.rs"]
 mod member_service;
+#[path = "../../src/channel_stream.rs"]
+mod channel_stream;
 #[path = "../../src/member_message.rs"]
 mod member_message;

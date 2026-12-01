@@ -13,7 +13,7 @@ pub const MAX_DATAGRAM: usize = 65507;
 pub const MAX_EXCHANGE: usize = 60 * 1024;
 
 /// Limits for retained reliable channels. Send and receive use separate node
-/// pools; negotiated receive windows reserve capacity before DATA is sent.
+/// pools; QUIC supplies the data carrier's transport window.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ChannelPolicy {
@@ -97,6 +97,8 @@ pub enum ChannelReady {
     Connected { attached: bool },
     Ended,
     OpenOutcomeUnknown,
+    Busy,
+    Rejected,
 }
 
 #[derive(Serialize, Deserialize)]

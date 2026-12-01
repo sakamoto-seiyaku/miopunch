@@ -718,6 +718,16 @@ impl ToQlog for frame::MaxStreamData {
 }
 
 #[cfg(feature = "qlog")]
+impl ToQlog for frame::MemberCredit {
+    fn to_qlog(&self) -> QuicFrame {
+        QuicFrame::Unknown {
+            frame_type_bytes: Some(frame::FrameType::MemberCredit.to_u64()),
+            raw: None,
+        }
+    }
+}
+
+#[cfg(feature = "qlog")]
 impl ToQlog for frame::MaxStreams {
     fn to_qlog(&self) -> QuicFrame {
         QuicFrame::MaxStreams {
@@ -1028,6 +1038,7 @@ impl Frame {
             },
             Self::MaxData(v) => v.to_qlog(),
             Self::MaxStreamData(f) => f.to_qlog(),
+            Self::MemberCredit(f) => f.to_qlog(),
             Self::MaxStreams(f) => f.to_qlog(),
             Self::DataBlocked(DataBlocked(offset)) => QuicFrame::DataBlocked {
                 limit: *offset,

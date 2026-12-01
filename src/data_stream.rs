@@ -46,6 +46,13 @@ impl DataStream {
         }
     }
 
+    pub(crate) fn into_quic_parts(self) -> (SendStream, RecvStream) {
+        match (self.send.0, self.recv.0) {
+            (Writer::Quic(send), Reader::Quic(recv)) => (send, recv),
+            _ => unreachable!("a carrier control stream is QUIC-backed"),
+        }
+    }
+
     /// The application-facing record stream on a retained byte channel.
     pub(crate) fn local(
         capacity: usize,
@@ -90,16 +97,6 @@ impl DataStream {
 
     pub async fn read_chunk(&mut self) -> io::Result<Vec<u8>> {
         self.recv.read_chunk().await
-    }
-
-    pub(crate) async fn write_channel_record(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.send.write_chunk_without_timeout(bytes).await
-    }
-    pub(crate) async fn read_channel_record(&mut self) -> io::Result<Vec<u8>> {
-        self.recv
-            .read_chunk_without_timeout()
-            .await?
-            .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
     }
 
     pub(crate) async fn read_chunk_or_end(&mut self) -> io::Result<Option<Vec<u8>>> {
@@ -161,8 +158,8 @@ impl DataWriter {
             let length = (bytes.len() as u32).to_be_bytes();
             match &mut self.0 {
                 Writer::Quic(stream) => {
-                    stream.write_all(&length).await.map_err(transport)?;
-                    stream.write_all(bytes).await.map_err(transport)
+                    stream.write_all(&length).await?;
+                    stream.write_all(bytes).await.map_err(Into::into)
                 }
                 Writer::Local(Some(stream)) => {
                     use tokio::io::AsyncWriteExt;
@@ -202,7 +199,7 @@ impl Reader {
                 .read(bytes)
                 .await
                 .map(|n| n.unwrap_or(0))
-                .map_err(io::Error::other),
+                .map_err(Into::into),
             Reader::Local(stream) => {
                 use tokio::io::AsyncReadExt;
                 stream.read(bytes).await

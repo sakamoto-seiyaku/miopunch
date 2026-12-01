@@ -18,6 +18,9 @@ use crate::{
     transport_parameters::TransportParameters,
 };
 
+pub(super) const MEMBER_CONTROL_BYTES: u64 = 64 * 1024;
+const MEMBER_CONTROL_STREAM_BYTES: u64 = 4 * 1024;
+
 /// Wrapper around `Recv` that facilitates reusing `Recv` instances
 #[derive(Debug)]
 pub(super) enum StreamRecv {
@@ -89,6 +92,9 @@ pub struct StreamsState {
     flow_control_adjusted: bool,
     /// Explicit shared-session policy: application streams leave control credit.
     pub(super) bi_control_reserve: bool,
+    pub(super) credit: FxHashMap<StreamId, super::credit::Credit>,
+    pub(super) terminal_credit: super::credit::TerminalCredit,
+    terminal_credit_changed: bool,
     /// Lowest remotely-initiated stream index that haven't actually been opened by the peer
     pub(super) next_remote: [u64; 2],
     /// Whether the remote opened streams which are not yet reported to the application.
@@ -111,7 +117,7 @@ pub struct StreamsState {
     business_paths: Vec<PathId>,
     preferred_path: Option<PathId>,
 
-    events: VecDeque<StreamEvent>,
+    pub(super) events: VecDeque<StreamEvent>,
     /// Streams blocked on connection-level flow control or stream window space
     ///
     /// Streams are only added to this list when a write fails.
@@ -131,6 +137,12 @@ pub struct StreamsState {
     data_recvd: u64,
     /// Total quantity of unacknowledged outgoing data
     pub(super) unacked_data: u64,
+    pub(super) unacked_member_control: u64,
+    pub(super) control_sent: u64,
+    pub(super) peer_control_consumed: u64,
+    pub(super) control_arrived: u64,
+    pub(super) control_consumed: u64,
+    control_credit_dirty: bool,
     /// Configured upper bound for `unacked_data`.
     ///
     /// Note this may be less than `unacked_data` if the user has set a new value.
@@ -172,6 +184,9 @@ impl StreamsState {
             max_concurrent_remote_count: [max_remote_bi.into(), max_remote_uni.into()],
             flow_control_adjusted: false,
             bi_control_reserve: false,
+            credit: FxHashMap::default(),
+            terminal_credit: super::credit::TerminalCredit::default(),
+            terminal_credit_changed: false,
             next_remote: [0, 0],
             opened: [false, false],
             next_reported_remote: [0, 0],
@@ -190,6 +205,12 @@ impl StreamsState {
             data_sent: 0,
             data_recvd: 0,
             unacked_data: 0,
+            unacked_member_control: 0,
+            control_sent: 0,
+            peer_control_consumed: 0,
+            control_arrived: 0,
+            control_consumed: 0,
+            control_credit_dirty: false,
             send_window,
             stream_receive_window: stream_receive_window.into(),
             initial_max_stream_data_uni: 0u32.into(),
@@ -197,6 +218,14 @@ impl StreamsState {
             initial_max_stream_data_bidi_remote: 0u32.into(),
             receive_window_shrink_debt: 0,
             streams_blocked: [false, false],
+        }
+    }
+
+    pub(in crate::connection) fn queue_member_control_consumed(&mut self, pending: &mut Retransmits) {
+        if self.control_credit_dirty {
+            self.control_credit_dirty = false;
+            super::credit::queue(pending, StreamId::new(Side::Client, Dir::Bi, 0),
+                frame::MemberCredit::CONTROL_CONSUMED, 0, self.control_consumed);
         }
     }
 
@@ -286,9 +315,35 @@ impl StreamsState {
             return Ok(ShouldTransmit(false));
         }
 
+        let control = rs.member_control;
+        let new_offset = (frame.offset + frame.data.len() as u64).saturating_sub(rs.end);
+        if control && self.control_arrived - self.control_consumed + new_offset > MEMBER_CONTROL_BYTES {
+            return Err(TransportError::FLOW_CONTROL_ERROR("member control exceeded dedicated pool"));
+        }
+        let frame_end = frame.offset + frame.data.len() as u64;
+        let terminal = if let Some(credit) = self.credit.get(&id) {
+            if (credit.terminal || !rs.stopped) && frame_end > credit.receive_limit() {
+                return Err(TransportError::FLOW_CONTROL_ERROR("member stream exceeded granted credit"));
+            }
+            if credit.terminal {
+                (frame_end.saturating_sub(credit.receive_prefix))
+                    .saturating_sub(rs.end.saturating_sub(credit.receive_prefix))
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if self.terminal_credit.receive.arrived + terminal > self.terminal_credit.receive.granted {
+            return Err(TransportError::FLOW_CONTROL_ERROR("terminal class exceeded granted credit"));
+        }
+
         let (new_bytes, closed) =
             rs.ingest(frame, payload_len, self.data_recvd, self.local_max_data)?;
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
+        if control {
+            self.control_arrived += new_bytes;
+        }
 
         if !rs.stopped {
             // Newly opened streams are inherently readable; the app discovers them via
@@ -296,6 +351,7 @@ impl StreamsState {
             if !newly_created {
                 self.events.push_back(StreamEvent::Readable { id });
             }
+            self.account_terminal_receive(terminal, 0);
             return Ok(ShouldTransmit(false));
         }
 
@@ -305,8 +361,10 @@ impl StreamsState {
             self.stream_recv_freed(id, rs);
         }
 
-        // We don't buffer data on stopped streams, so issue flow control credit immediately
-        Ok(self.add_read_credits(new_bytes))
+        // We don't buffer data on stopped streams, so issue flow control credit immediately.
+        let control_update = control && self.consume_member_control(new_bytes);
+        self.account_terminal_receive(terminal, terminal);
+        Ok(ShouldTransmit(self.add_read_credits(new_bytes).0 || control_update))
     }
 
     /// Process incoming RESET_STREAM frame
@@ -338,6 +396,23 @@ impl StreamsState {
             return Ok(ShouldTransmit(false));
         };
 
+        let control = rs.member_control;
+        let new_offset = final_offset.into_inner().saturating_sub(rs.end);
+        if control && self.control_arrived - self.control_consumed + new_offset > MEMBER_CONTROL_BYTES {
+            return Err(TransportError::FLOW_CONTROL_ERROR("member control reset exceeded dedicated pool"));
+        }
+        let terminal_prefix = self.credit.get(&id).filter(|credit| credit.terminal).map(|credit| {
+            if final_offset.into_inner() > credit.receive_limit() {
+                return Err(TransportError::FLOW_CONTROL_ERROR("terminal stream reset exceeded granted credit"));
+            }
+            Ok(credit.receive_prefix)
+        }).transpose()?;
+        let terminal = terminal_prefix.map_or(0, |prefix| {
+            final_offset.into_inner().saturating_sub(prefix).saturating_sub(rs.end.saturating_sub(prefix))
+        });
+        if self.terminal_credit.receive.arrived + terminal > self.terminal_credit.receive.granted {
+            return Err(TransportError::FLOW_CONTROL_ERROR("terminal class reset exceeded granted credit"));
+        }
         // State transition
         if !rs.reset(
             error_code,
@@ -360,6 +435,18 @@ impl StreamsState {
             // `StreamEvent::Opened` and a separate `Readable` would be redundant.
             self.events.push_back(StreamEvent::Readable { id });
         }
+
+        if control {
+            self.control_arrived += new_offset;
+            // stop() already returned the prefix retained before STOP.
+            let consumed = final_offset.into_inner() - if stopped { end } else { bytes_read };
+            self.consume_member_control(consumed);
+        }
+        let terminal_discarded = terminal_prefix.map_or(0, |prefix| {
+            final_offset.into_inner().saturating_sub(prefix)
+                .saturating_sub((if stopped { end } else { bytes_read }).max(prefix))
+        });
+        self.account_terminal_receive(terminal, terminal_discarded);
 
         // Update connection-level flow control
         Ok(if bytes_read != final_offset.into_inner() {
@@ -500,6 +587,14 @@ impl StreamsState {
             builder.write_frame(frame::MaxStreamData { id, offset: max }, stats);
         }
 
+        // A bounded quantum prevents a credit-heavy member from using the
+        // whole packet before the ordinary STREAM scheduler can run.
+        if builder.frame_space_remaining() > frame::MemberCredit::SIZE_BOUND
+            && let Some(credit) = pending.member_credit.pop_first()
+        {
+            builder.write_frame(credit, stats);
+        }
+
         // MAX_STREAMS
         for dir in Dir::iter() {
             if !pending.max_stream_id[dir as usize] || builder.frame_space_remaining() <= 9 {
@@ -532,7 +627,7 @@ impl StreamsState {
     pub(crate) fn set_business_paths(&mut self, preferred: Option<PathId>, paths: &[PathId]) {
         if self.preferred_path == preferred && self.business_paths == paths
             && (paths.len() <= 1
-                || self.business_streams.len() == self.business_occupancy.values().sum())
+                || self.business_streams.len() == self.business_occupancy.values().sum::<usize>())
         {
             return;
         }
@@ -623,8 +718,17 @@ impl StreamsState {
         path: PathId,
         allow_unassigned: bool,
     ) {
+        // Control gets the first small frame; remaining packet space goes
+        // through the existing data scheduler regardless of control load.
+        let mut allow_control = true;
         while builder.frame_space_remaining() > frame::Stream::SIZE_BOUND {
-            let Some(entry) = self.pending.pop(path, allow_unassigned) else {
+            // Reserve enough for the largest header and SendBuffer's minimum.
+            let control = (allow_control && builder.frame_space_remaining() > frame::Stream::SIZE_BOUND + 8)
+                .then(|| self.pending.pop_member_control(allow_unassigned))
+                .flatten();
+            allow_control = false;
+            let reserved = control.is_some();
+            let Some(entry) = control.or_else(|| self.pending.pop(path, allow_unassigned)) else {
                 break;
             };
             let id = entry.id;
@@ -637,8 +741,14 @@ impl StreamsState {
 
             // Now that we know the `StreamId`, we can better account for how many bytes
             // are required to encode it.
-            let max_buf_size = builder.frame_space_remaining() - 1 - VarInt::size(id.into());
+            let mut max_buf_size = builder.frame_space_remaining() - 1 - VarInt::size(id.into());
+            if reserved {
+                // Leave room for an explicit length even when the small
+                // control quantum would otherwise look like the packet end.
+                max_buf_size = (max_buf_size - 8).min(256);
+            }
             let (offsets, encode_length) = stream.pending.poll_transmit(max_buf_size);
+            let encode_length = encode_length || reserved;
             let fin = offsets.end == stream.pending.offset()
                 && matches!(stream.state, SendState::DataSent { .. });
             if fin {
@@ -651,7 +761,7 @@ impl StreamsState {
                 // implementing round-robin scheduling, so that the other streams
                 // will have a chance to write data before we touch this stream
                 // again.
-                self.pending.push(id, stream, !fair);
+                self.pending.push(id, stream, !fair && !reserved);
             }
 
             let range = offsets.clone();
@@ -711,7 +821,11 @@ impl StreamsState {
             return;
         }
         let id = frame.id;
-        self.unacked_data -= frame.offsets.end - frame.offsets.start;
+        let acked = frame.offsets.end - frame.offsets.start;
+        self.unacked_data -= acked;
+        if stream.member_control {
+            self.unacked_member_control -= acked;
+        }
         let was_pending = stream.is_pending();
         let finished = stream.ack(frame);
         if finished || (was_pending && !stream.is_pending()) {
@@ -802,7 +916,7 @@ impl StreamsState {
         // Create state for this stream if the remote peer created it.
         self.ensure_remote(id);
 
-        let write_limit = self.write_limit();
+        let (ordinary_limit, reserve) = self.write_limits();
         let max_send_data = self.max_send_data(id);
         if let Some(ss) = self
             .send
@@ -810,7 +924,7 @@ impl StreamsState {
             .map(get_or_insert_send(max_send_data))
         {
             if ss.increase_max_data(offset) {
-                if write_limit > 0 {
+                if Self::stream_write_limit(ss, ordinary_limit, reserve) > 0 {
                     self.events.push_back(StreamEvent::Writable { id });
                 } else if !ss.connection_blocked {
                     // The stream is still blocked on the connection flow control
@@ -830,11 +944,54 @@ impl StreamsState {
         Ok(())
     }
 
+    pub(super) fn consume_member_control(&mut self, count: u64) -> bool {
+        if count == 0 { return false; }
+        self.control_consumed += count;
+        self.control_credit_dirty = true;
+        true
+    }
+
+    pub(super) fn member_terminal_credit_changed(&mut self) {
+        self.terminal_credit_changed = true;
+    }
+
+    pub(super) fn account_terminal_receive(&mut self, arrived: u64, discarded: u64) {
+        if arrived != 0 || discarded != 0 {
+            self.terminal_credit.receive.arrived += arrived;
+            self.terminal_credit.receive.discarded += discarded;
+            self.member_terminal_credit_changed();
+        }
+    }
+
     /// Returns the maximum amount of data this is allowed to be written on the connection
-    pub(crate) fn write_limit(&self) -> u64 {
-        (self.max_data - self.data_sent)
-            // `send_window` can be set after construction to something *less* than `unacked_data`
-            .min(self.send_window.saturating_sub(self.unacked_data))
+    pub(super) fn write_limits(&self) -> (u64, u64) {
+        let credit = self.max_data - self.data_sent;
+        let ordinary = self.unacked_data - self.unacked_member_control;
+        let reserve = if self.bi_control_reserve {
+            MEMBER_CONTROL_BYTES.min(self.send_window / 4)
+        } else {
+            0
+        };
+        // The peer's connection credit and our actual retransmission window
+        // are independent constraints; ordinary streams must leave both.
+        (
+            credit.saturating_sub(reserve).min(self.send_window.saturating_sub(reserve + ordinary)),
+            credit.min(reserve.saturating_sub(self.unacked_member_control))
+                .min(MEMBER_CONTROL_BYTES.saturating_sub(self.control_sent - self.peer_control_consumed)),
+        )
+    }
+
+    pub(super) fn stream_write_limit(stream: &Send, ordinary: u64, control: u64) -> u64 {
+        if stream.member_control {
+            control.min(MEMBER_CONTROL_STREAM_BYTES.saturating_sub(stream.pending.unacked()))
+        } else {
+            ordinary
+        }
+    }
+
+    #[cfg(test)]
+    fn write_limit(&self) -> u64 {
+        self.write_limits().0
     }
 
     /// Yield stream events
@@ -844,23 +1001,28 @@ impl StreamsState {
             return Some(StreamEvent::Opened { dir });
         }
 
-        if self.write_limit() > 0 {
-            while let Some(id) = self.connection_blocked.pop() {
-                let Some(stream) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
+        let (ordinary, control) = self.write_limits();
+        if ordinary > 0 || control > 0 {
+            for index in (0..self.connection_blocked.len()).rev() {
+                let id = self.connection_blocked[index];
+                let Some(stream) = self.send.get_mut(&id).and_then(Option::as_mut) else {
+                    self.connection_blocked.swap_remove(index);
                     continue;
                 };
-
-                debug_assert!(stream.connection_blocked);
+                if Self::stream_write_limit(stream, ordinary, control) == 0 {
+                    continue;
+                }
+                self.connection_blocked.swap_remove(index);
                 stream.connection_blocked = false;
-
-                // If it's no longer sensible to write to a stream (even to detect an error) then
-                // don't report it.
                 if stream.is_writable() && stream.max_data > stream.offset() {
                     return Some(StreamEvent::Writable { id });
                 }
             }
         }
 
+        if mem::take(&mut self.terminal_credit_changed) {
+            return Some(StreamEvent::MemberTerminalCredit);
+        }
         self.events.pop_front()
     }
 
@@ -1047,6 +1209,9 @@ impl StreamsState {
                 self.allocated_remote_count[id.dir() as usize] -= 1;
                 self.ensure_remote_streams(id.dir());
             }
+        }
+        if !self.recv.contains_key(&id) && !self.send.contains_key(&id) {
+            self.credit.remove(&id);
         }
         if half == StreamHalf::Send {
             self.send_streams -= 1;

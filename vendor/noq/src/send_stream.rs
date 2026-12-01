@@ -159,7 +159,9 @@ impl SendStream {
             Ok(result) => result,
             Err(Blocked) => {
                 conn.blocked_writers.insert(self.stream, cx.waker().clone());
-                conn.skip_waking();
+                if !conn.inner.send_stream(self.stream).member_send_credit_pending() {
+                    conn.skip_waking();
+                }
                 return Poll::Pending;
             }
             Err(Stopped(error_code)) => {
@@ -239,6 +241,14 @@ impl SendStream {
         self.conn.lock_and_wake("mark_business").inner.send_stream(self.stream).mark_business()
     }
 
+    /// Use the shared member connection's reserved control write credit.
+    #[doc(hidden)]
+    pub fn mark_member_control(&self) -> Result<(), ClosedStream> {
+        let mut conn = self.conn.lock_and_wake("mark_member_control");
+        conn.inner.send_stream(self.stream).mark_member_control()?;
+        conn.inner.recv_stream(self.stream).mark_member_control()
+    }
+
     /// Get the priority of the send stream
     pub fn priority(&self) -> Result<i32, ClosedStream> {
         let mut conn = self.conn.lock_without_waking("SendStream::priority");
@@ -301,6 +311,84 @@ pub struct StreamControl {
 }
 
 impl StreamControl {
+    /// Enable admitted member payload flow control before sending its prefix.
+    #[doc(hidden)]
+    pub fn configure_member_credit(&self, send_prefix: u64, receive_prefix: u64, terminal: bool) -> io::Result<()> {
+        let mut conn = self.conn.lock_without_waking("configure_member_credit");
+        conn.inner.send_stream(self.stream).configure_member_credit(send_prefix, receive_prefix, terminal)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    /// The receiving half's effective transport credit, including in-flight offsets.
+    #[doc(hidden)]
+    pub fn member_receive_credit(&self) -> Option<proto::MemberReceiveCredit> {
+        self.conn.lock_without_waking("member_receive_credit")
+            .inner.recv_stream(self.stream).member_receive_credit()
+    }
+
+    /// Connection identity for the node-wide terminal budget.
+    #[doc(hidden)]
+    pub fn connection_stable_id(&self) -> usize {
+        self.conn.stable_id()
+    }
+
+    /// Connection-wide receive offsets and flow-credit observations.
+    #[doc(hidden)]
+    pub fn member_terminal_credit(&self) -> proto::MemberTerminalCredit {
+        self.conn.lock_without_waking("member_terminal_credit")
+            .inner.recv_stream(self.stream).member_terminal_credit()
+    }
+
+    /// Whether this stream draws payload from the connection's terminal class.
+    #[doc(hidden)]
+    pub fn is_member_terminal(&self) -> bool {
+        self.conn.lock_without_waking("is_member_terminal")
+            .inner.recv_stream(self.stream).is_member_terminal()
+    }
+
+    /// Wait for offsets or flow-credit frames to change on this connection.
+    #[doc(hidden)]
+    pub async fn member_terminal_credit_changed(&self, previous: proto::MemberTerminalCredit) {
+        poll_fn(|cx| {
+            let mut conn = self.conn.lock_without_waking("member_terminal_credit_changed");
+            let current = conn.inner.recv_stream(self.stream).member_terminal_credit();
+            if current != previous || conn.error.is_some() {
+                Poll::Ready(())
+            } else {
+                conn.terminal_credit_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }).await
+    }
+
+    /// Advertise a node-backed terminal class offset on this connection.
+    #[doc(hidden)]
+    pub fn grant_member_terminal_receive(&self, offset: u64) {
+        self.conn.lock_and_wake("grant_member_terminal_receive")
+            .inner.recv_stream(self.stream).grant_member_terminal_receive(offset);
+    }
+
+    /// Ask the peer to fence and return its unused terminal class credit.
+    #[doc(hidden)]
+    pub fn recall_member_terminal_receive(&self) {
+        self.conn.lock_and_wake("recall_member_terminal_receive")
+            .inner.recv_stream(self.stream).recall_member_terminal_receive();
+    }
+
+    /// Advertise a committed offset on the admitted member carrier.
+    #[doc(hidden)]
+    pub fn grant_member_receive(&self, offset: u64) {
+        self.conn.lock_and_wake("grant_member_receive")
+            .inner.recv_stream(self.stream).grant_member_receive(offset);
+    }
+
+    /// Return unused credit only after the sender has fenced the prior epoch.
+    #[doc(hidden)]
+    pub fn recall_member_receive(&self) {
+        self.conn.lock_and_wake("recall_member_receive")
+            .inner.recv_stream(self.stream).recall_member_receive();
+    }
+
     /// Release the ordinary business stream's allocation when its owner ends.
     pub fn release_business(&self) {
         let mut conn = self.conn.lock_without_waking("release_business");

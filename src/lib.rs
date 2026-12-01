@@ -151,6 +151,7 @@ pub mod rtc_wire;
 mod system_clipboard;
 
 mod member_service;
+mod channel_stream;
 
 #[cfg(test)]
 #[path = "../browser-probe/src/pending_management.rs"]

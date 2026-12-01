@@ -1,6 +1,10 @@
 //! Business streams owned separately from the browser's selected member session.
 use super::*;
-use crate::data_stream::DataStream;
+use crate::{
+    channel_stream::{ChannelStream, MemberPair, open_scoped_terminal},
+    data_stream::DataStream,
+    forwarding::ChannelRequest,
+};
 use iroh::endpoint::{MemberConnection, MemberStream, MemberStreamLease, StreamControl};
 use std::{io, ops::Deref};
 
@@ -18,9 +22,19 @@ pub(super) struct MemberFlow {
     raw: Connection,
     halves: Mutex<Option<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)>>,
     control: StreamControl,
+    paired: Option<(StreamControl, u64)>,
     stream: u64,
     _lease: MemberStreamLease,
 }
+impl MemberFlow {
+    fn abort(&self, code: iroh::endpoint::VarInt) {
+        if let Some((control, _)) = &self.paired {
+            control.abort(code);
+        }
+        self.control.abort(code);
+    }
+}
+
 impl From<Connection> for ServiceConnection {
     fn from(connection: Connection) -> Self {
         Self::Legacy(connection)
@@ -46,7 +60,7 @@ impl ServiceScope {
             return false;
         };
         if network_changed || !BrowserGate::permits(saved, flow.member.remote_id(), &self.alpn) {
-            flow.control.abort(
+            flow.abort(
                 if self.alpn == crate::file_transfer::FILE_ALPN {
                     crate::file_transfer::stop_code(crate::file_transfer::FileError::AccessRevoked)
                 } else {
@@ -70,9 +84,36 @@ impl ServiceConnection {
             stream: send.id().into(),
             halves: Mutex::new(Some((send, recv))),
             control,
+            paired: None,
             _lease: lease,
         }))
     }
+    fn paired(member: MemberConnection, pair: MemberPair) -> (Self, ChannelStream) {
+        let control = pair.data.control();
+        let data_stream = pair.data.into_parts();
+        let control_handle = pair.control.control();
+        let (control_send, control_recv, _) = pair.control.into_parts();
+        let connection = Self::Member(Arc::new(MemberFlow {
+            raw: member.connection().clone(),
+            member,
+            stream: data_stream.0.id().into(),
+            halves: Mutex::new(None),
+            control,
+            paired: Some((control_handle, control_send.id().into())),
+            _lease: data_stream.2,
+        }));
+        let stream = ChannelStream {
+            data: (data_stream.0, data_stream.1),
+            control: DataStream::from_parts(control_send, control_recv),
+            attempt: pair.attempt,
+        };
+        (connection, stream)
+    }
+
+    pub(super) fn member_superseded(&self) -> bool {
+        matches!(self, Self::Member(flow) if flow.member.was_superseded())
+    }
+
     fn track(&self, gate: &BrowserGate, alpn: &[u8]) -> Result<(), JsValue> {
         let Self::Member(flow) = self else {
             return Ok(());
@@ -121,7 +162,7 @@ impl ServiceConnection {
                 let (code, reason) = crate::file_transfer::legacy_stop(code.into_inner(), reason);
                 connection.close(code, reason);
             },
-            Self::Member(flow) if code != 0u32.into() => flow.control.abort(code),
+            Self::Member(flow) if code != 0u32.into() => flow.abort(code),
             Self::Member(_) => {}
         }
     }
@@ -144,10 +185,24 @@ impl ServiceConnection {
         let mut status = crate::file_transfer::path_status(self);
         if let Self::Member(flow) = self {
             status["stream"] = serde_json::json!(flow.stream);
+            if let Some((_, id)) = &flow.paired {
+                status["control_stream"] = serde_json::json!(id);
+            }
         }
         status
     }
 }
+impl crate::business_channel::ChannelTransport for ServiceConnection {
+    fn network_interrupted(&self) -> bool {
+        matches!(
+            self.close_reason(),
+            Some(
+                iroh::endpoint::ConnectionError::TimedOut | iroh::endpoint::ConnectionError::Reset
+            )
+        ) || self.member_superseded()
+    }
+}
+
 impl crate::file_transfer::FileTransport for ServiceConnection {
     fn status(&self) -> serde_json::Value {
         self.status()
@@ -214,6 +269,11 @@ impl AuthenticatedControl for ServiceConnection {
 
 
 
+enum ServiceContact {
+    Legacy(Connection),
+    Member(MemberConnection),
+}
+
 #[derive(Clone)]
 pub(super) struct ServiceDialer {
     member: iroh::endpoint::MemberFusionEndpoint,
@@ -257,13 +317,13 @@ impl ServiceDialer {
         Ok(member)
     }
 
-    pub(super) async fn connect_classified(
+    async fn contact(
         &self,
         address: EndpointAddr,
         alpn: &[u8],
         deadline: n0_future::time::Instant,
         cancel: tokio_util::sync::CancellationToken,
-    ) -> Result<ServiceConnection, crate::connection_coordinator::ContactDialFailure> {
+    ) -> Result<ServiceContact, crate::connection_coordinator::ContactDialFailure> {
         use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
         let saved = self
             .gate
@@ -282,26 +342,135 @@ impl ServiceDialer {
                     crate::connection_coordinator::AttemptContext::new(deadline, cancel),
                 )
                 .await
-                .map(ServiceConnection::Legacy);
+                .map(ServiceContact::Legacy);
         }
-        let service = MemberService::from_alpn(alpn)
-            .ok_or(Failure::Terminal(ConnectError::ProtocolUnsupported))?;
+        self.acquire_member(address, alpn).await.map(ServiceContact::Member)
+    }
+
+    async fn open_with<T>(
+        &self,
+        address: EndpointAddr,
+        alpn: &[u8],
+        deadline: n0_future::time::Instant,
+        cancel: tokio_util::sync::CancellationToken,
+        open: impl AsyncFnOnce(ServiceContact) -> Result<T, crate::connection_coordinator::ContactDialFailure>,
+    ) -> Result<T, crate::connection_coordinator::ContactDialFailure> {
+        use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
         let work = async {
-            let member = self.acquire_member(address, alpn).await?;
-            let stream = service
-                .open(&member)
-                .await
-                .map_err(|_| Failure::Unavailable(ConnectError::DataPathUnavailable))?;
-            let transport = ServiceConnection::member(member, stream);
-            transport
-                .track(&self.gate, alpn)
-                .map_err(|_| Failure::Terminal(ConnectError::IdentityOrAdmissionRejected))?;
-            Ok(transport)
+            let contact = self.contact(address, alpn, deadline, cancel.clone()).await?;
+            open(contact).await
         };
         tokio::select! {
             _ = cancel.cancelled() => Err(Failure::Terminal(ConnectError::Cancelled)),
             result = n0_future::time::timeout(deadline.saturating_duration_since(n0_future::time::Instant::now()), work)
                 => result.unwrap_or(Err(Failure::Unavailable(ConnectError::DeadlineExceeded))),
+        }
+    }
+
+    pub(super) async fn connect_classified(
+        &self,
+        address: EndpointAddr,
+        alpn: &[u8],
+        deadline: n0_future::time::Instant,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<ServiceConnection, crate::connection_coordinator::ContactDialFailure> {
+        use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
+        self.open_with(address, alpn, deadline, cancel, async |contact| {
+            let member = match contact {
+                ServiceContact::Legacy(connection) => return Ok(ServiceConnection::Legacy(connection)),
+                ServiceContact::Member(member) => member,
+            };
+            let service = MemberService::from_alpn(alpn)
+                .ok_or(Failure::Terminal(ConnectError::ProtocolUnsupported))?;
+            let stream = service.open(&member).await
+                .map_err(|_| Failure::Unavailable(ConnectError::DataPathUnavailable))?;
+            let transport = ServiceConnection::member(member, stream);
+            transport.track(&self.gate, alpn)
+                .map_err(|_| Failure::Terminal(ConnectError::IdentityOrAdmissionRejected))?;
+            Ok(transport)
+        }).await
+    }
+
+    async fn pair(
+        &self,
+        member: MemberConnection,
+        service: MemberService,
+        previous: Option<&ChannelRequest>,
+    ) -> Result<(ServiceConnection, ChannelStream, ChannelRequest), crate::connection_coordinator::ContactDialFailure> {
+        use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
+        let (pair, request) = MemberPair::open(&member, service, previous).await
+            .map_err(|_| Failure::Unavailable(ConnectError::DataPathUnavailable))?;
+        let (transport, stream) = ServiceConnection::paired(member, pair);
+        transport.track(&self.gate, service.legacy_alpn())
+            .map_err(|_| Failure::Terminal(ConnectError::IdentityOrAdmissionRejected))?;
+        Ok((transport, stream, request))
+    }
+
+    pub(super) async fn terminal_channel(
+        &self,
+        address: EndpointAddr,
+        deadline: n0_future::time::Instant,
+        cancel: tokio_util::sync::CancellationToken,
+        previous: Option<&ChannelRequest>,
+    ) -> Result<(ServiceConnection, ChannelStream, ChannelRequest), crate::connection_coordinator::ContactDialFailure> {
+        use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
+        self.open_with(address, crate::terminal::TERMINAL_ALPN, deadline, cancel, async |contact| {
+            match contact {
+                ServiceContact::Legacy(connection) => {
+                    let (stream, request) = open_scoped_terminal(&connection, previous).await
+                        .map_err(|_| Failure::Unavailable(ConnectError::DataPathUnavailable))?;
+                    Ok((ServiceConnection::Legacy(connection), stream, request))
+                }
+                ServiceContact::Member(member) => self.pair(member, MemberService::TerminalChannel, previous).await,
+            }
+        }).await
+    }
+
+    pub(super) async fn tcp_channel(
+        &self,
+        address: EndpointAddr,
+        deadline: n0_future::time::Instant,
+        cancel: tokio_util::sync::CancellationToken,
+        previous: Option<&ChannelRequest>,
+    ) -> Result<(ServiceConnection, Option<(ChannelStream, ChannelRequest)>), crate::connection_coordinator::ContactDialFailure> {
+        use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
+        self.open_with(address, crate::forwarding::TCP_ALPN, deadline, cancel, async |contact| {
+            match contact {
+                ServiceContact::Legacy(connection) if previous.is_none() =>
+                    Ok((ServiceConnection::Legacy(connection), None)),
+                ServiceContact::Legacy(_) => Err(Failure::Terminal(ConnectError::IdentityOrAdmissionRejected)),
+                ServiceContact::Member(member) => {
+                    let (transport, stream, request) = self.pair(member, MemberService::TcpChannel, previous).await?;
+                    Ok((transport, Some((stream, request))))
+                }
+            }
+        }).await
+    }
+
+    pub(super) async fn reconnect_tcp(
+        &self,
+        address: &EndpointAddr,
+        at: n0_future::time::Instant,
+        cancel: &tokio_util::sync::CancellationToken,
+        previous: &ChannelRequest,
+    ) -> Result<(ServiceConnection, ChannelStream, ChannelRequest), crate::business_channel::ChannelFailure> {
+        use crate::connection_coordinator::{ConnectError, ContactDialFailure};
+        let mut previous = previous.clone();
+        loop {
+            match self.tcp_channel(address.clone(), at, cancel.clone(), Some(&previous)).await {
+                Ok((next, Some((pair, sent)))) => return Ok((next, pair, sent)),
+                Ok((_, None)) => unreachable!("a member channel cannot resume on guest TCP"),
+                Err(ContactDialFailure::Terminal(cause)) => return Err(cause.into()),
+                Err(ContactDialFailure::Unavailable(ConnectError::DeadlineExceeded)) =>
+                    return Err(crate::business_channel::RecoveryExpired.into()),
+                Err(ContactDialFailure::Unavailable(_)) => {
+                    previous = previous.next_attempt()?;
+                    let saved = self.gate.service_snapshot().map_err(|_| "forward policy unavailable")?;
+                    let retry = saved.resources.as_ref().map(|r| r.maintenance.path_retry_base_ms)
+                        .unwrap_or_else(|| BrowserMaintenancePolicy::default().path_retry_base_ms);
+                    n0_future::time::sleep(Duration::from_millis(retry)).await;
+                }
+            }
         }
     }
 

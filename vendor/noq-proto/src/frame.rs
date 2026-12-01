@@ -133,6 +133,9 @@ pub enum FrameType {
     ReachOutAtIpv6,
     #[assoc(to_u64 = 0x3d7f94)]
     RemoveAddress,
+    // MioCube admitted member carrier credit. Never sent on ordinary QUIC sessions.
+    #[assoc(to_u64 = 0x3d7fa0)]
+    MemberCredit,
 }
 
 /// Encounter a frame ID that was not valid.
@@ -215,6 +218,7 @@ pub(super) enum EncodableFrame<'a> {
     StreamMeta(StreamMetaEncoder),
     MaxData(MaxData),
     MaxStreamData(MaxStreamData),
+    MemberCredit(MemberCredit),
     MaxStreams(MaxStreams),
     StreamsBlocked(StreamsBlocked),
 }
@@ -250,6 +254,7 @@ impl<'a> EncodableFrame<'a> {
             | EncodableFrame::StreamMeta(_)
             | EncodableFrame::MaxData(_)
             | EncodableFrame::MaxStreamData(_)
+            | EncodableFrame::MemberCredit(_)
             | EncodableFrame::MaxStreams(_)
             | EncodableFrame::StreamsBlocked(_) => true,
         }
@@ -438,6 +443,7 @@ pub(crate) enum Frame {
     Stream(Stream),
     MaxData(MaxData),
     MaxStreamData(MaxStreamData),
+    MemberCredit(MemberCredit),
     MaxStreams(MaxStreams),
     DataBlocked(DataBlocked),
     StreamDataBlocked(StreamDataBlocked),
@@ -475,6 +481,7 @@ impl Frame {
             Close(self::Close::Application(_)) => FrameType::ConnectionClose,
             MaxData(_) => FrameType::MaxData,
             MaxStreamData(_) => FrameType::MaxStreamData,
+            MemberCredit(_) => FrameType::MemberCredit,
             MaxStreams(max_streams) => max_streams.get_type(),
             Ping => FrameType::Ping,
             DataBlocked(_) => FrameType::DataBlocked,
@@ -725,6 +732,54 @@ impl Encodable for MaxStreamData {
         buf.write(FrameType::MaxStreamData);
         buf.write(self.id);
         buf.write_var(self.offset);
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, derive_more::Display)]
+#[display("{id} op {operation}, epoch {epoch}, offset {offset}")]
+pub(crate) struct MemberCredit {
+    pub id: StreamId,
+    pub operation: VarInt,
+    pub epoch: VarInt,
+    pub offset: VarInt,
+}
+
+impl MemberCredit {
+    const fn get_type(self) -> FrameType { FrameType::MemberCredit }
+
+    pub const NEED: u64 = 0;
+    pub const GRANT: u64 = 1;
+    pub const RECALL: u64 = 2;
+    pub const SETTLED: u64 = 3;
+    pub const CONTROL_CONSUMED: u64 = 4;
+    pub const TERMINAL_NEED: u64 = 5;
+    pub const TERMINAL_GRANT: u64 = 6;
+    pub const TERMINAL_RECALL: u64 = 7;
+    pub const TERMINAL_SETTLED: u64 = 8;
+}
+
+impl FrameStruct for MemberCredit {
+    const SIZE_BOUND: usize = 4 + 8 + 8 + 8 + 8;
+}
+
+impl Decodable for MemberCredit {
+    fn decode<B: Buf>(buf: &mut B) -> Result<Self, UnexpectedEnd> {
+        Ok(Self {
+            id: buf.get()?,
+            operation: buf.get()?,
+            epoch: buf.get()?,
+            offset: buf.get()?,
+        })
+    }
+}
+
+impl Encodable for MemberCredit {
+    fn encode<B: BufMut>(&self, buf: &mut B) {
+        buf.write(FrameType::MemberCredit);
+        buf.write(self.id);
+        buf.write(self.operation);
+        buf.write(self.epoch);
+        buf.write(self.offset);
     }
 }
 
@@ -1550,6 +1605,7 @@ impl Iter {
             })),
             FrameType::MaxData => Frame::MaxData(self.bytes.get()?),
             FrameType::MaxStreamData => Frame::MaxStreamData(self.bytes.get()?),
+            FrameType::MemberCredit => Frame::MemberCredit(self.bytes.get()?),
             FrameType::MaxStreamsBidi => Frame::MaxStreams(MaxStreams {
                 dir: Dir::Bi,
                 count: self.bytes.get_var()?,

@@ -549,6 +549,7 @@ pub struct Retransmits {
     pub(super) reset_stream: Vec<(StreamId, VarInt)>,
     pub(super) stop_sending: Vec<frame::StopSending>,
     pub(super) max_stream_data: FxHashSet<StreamId>,
+    pub(super) member_credit: BTreeSet<frame::MemberCredit>,
     pub(super) crypto: VecDeque<frame::Crypto>,
     pub(super) new_cids: PendingNewCids,
     pub(super) retire_cids: Vec<(PathId, u64)>,
@@ -611,6 +612,7 @@ impl Retransmits {
             reset_stream,
             stop_sending,
             max_stream_data,
+            member_credit,
             crypto,
             new_cids,
             retire_cids,
@@ -634,6 +636,7 @@ impl Retransmits {
             && max_stream_data
                 .iter()
                 .all(|&id| !streams.can_send_flow_control(id))
+            && member_credit.is_empty()
             && crypto.is_empty()
             && new_cids.is_empty()
             && retire_cids.is_empty()
@@ -660,6 +663,7 @@ impl ::std::ops::BitOrAssign for Retransmits {
             reset_stream,
             stop_sending,
             max_stream_data,
+            member_credit,
             crypto,
             new_cids,
             retire_cids,
@@ -686,6 +690,7 @@ impl ::std::ops::BitOrAssign for Retransmits {
         self.reset_stream.extend_from_slice(&reset_stream);
         self.stop_sending.extend_from_slice(&stop_sending);
         self.max_stream_data.extend(&max_stream_data);
+        self.member_credit.extend(member_credit);
         for crypto in crypto.into_iter().rev() {
             self.crypto.push_front(crypto);
         }
