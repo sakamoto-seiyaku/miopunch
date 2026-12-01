@@ -1,7 +1,7 @@
 use super::{tree_fs as fs, *};
 use crate::{
     data_stream::DataStream,
-    file_transfer::{TreeEntry, TreeKind, wire},
+    file_transfer::{TreeEntry, TreeKind, UploadProgress},
 };
 use std::{
     collections::VecDeque,
@@ -127,56 +127,64 @@ impl TreeSource {
         &mut self,
         mut stream: DataStream,
         offer: &FileOffer,
-        mut progress: impl FnMut(u64, u64),
-    ) -> Result<FileReceipt, FileError> {
-        stream.write_control(offer).await.map_err(wire)?;
-        let (next, mut offset, mut bytes) = match stream.read_control().await.map_err(wire)? {
-            Reply::TreeReady {
-                next,
-                offset,
-                received,
-            } if next >= 1 && next <= self.count() + 1 && received <= self.size => {
-                (next, offset, received)
-            }
-            Reply::Saved { receipt } => return file_transfer::checked_receipt(offer, receipt),
-            Reply::Failed { reason } => return Err(reason),
-            _ => return Err(FileError::InvalidFile),
-        };
+        mut progress: impl FnMut(UploadProgress),
+    ) -> Result<FileReceipt, file_transfer::SendError> {
+        use file_transfer::SendError;
+        let (next, mut offset, mut bytes) =
+            match stream.read_control().await.map_err(SendError::wire)? {
+                Reply::TreeReady {
+                    next,
+                    offset,
+                    received,
+                } if next >= 1 && next <= self.count() + 1 && received <= self.size => {
+                    (next, offset, received)
+                }
+                Reply::Saved { receipt } => return SendError::receipt(offer, receipt),
+                Reply::Failed { reason } => return Err(SendError::reply(reason)),
+                _ => return Err(SendError::Unconfirmed(FileError::InvalidFile)),
+            };
         let prefix: u64 = self.entries[..(next - 1) as usize]
             .iter()
             .filter_map(|(_, file)| file.as_ref().map(|f| f.size))
             .sum();
-        if prefix.checked_add(offset) != Some(bytes) {
-            return Err(FileError::InvalidFile);
+        let current_size = self
+            .entries
+            .get((next - 1) as usize)
+            .and_then(|(_, file)| file.as_ref())
+            .map_or(0, |file| file.size);
+        if prefix.checked_add(offset) != Some(bytes) || offset > current_size {
+            return Err(SendError::Unconfirmed(FileError::InvalidFile));
         }
         let resumed = bytes;
-        progress(bytes, resumed);
+        progress(UploadProgress::Bytes {
+            sent: bytes,
+            resumed,
+        });
         let (mut writer, mut reader) = stream.split();
         let send = async {
             for (entry, source) in &mut self.entries[(next - 1) as usize..] {
-                writer.write_control(entry).await.map_err(wire)?;
+                writer.write_control(entry).await.map_err(SendError::wire)?;
                 if let Some(source) = source {
-                    if offset > source.size {
-                        return Err(FileError::InvalidFile);
-                    }
                     while offset < source.size {
                         let length = (source.size - offset).min(CHUNK_BYTES as u64) as usize;
                         let block = source.read_at(offset, length).await?;
-                        writer.write_chunk(&block).await.map_err(wire)?;
+                        writer.write_chunk(&block).await.map_err(SendError::wire)?;
                         offset += length as u64;
                         bytes = bytes
                             .checked_add(length as u64)
                             .filter(|b| *b <= offer.size)
                             .ok_or(FileError::InvalidFile)?;
-                        progress(bytes, resumed);
+                        progress(UploadProgress::Bytes {
+                            sent: bytes,
+                            resumed,
+                        });
                     }
-                } else if offset != 0 {
-                    return Err(FileError::InvalidFile);
                 }
                 offset = 0;
             }
-            writer.write_chunk(&[]).await.map_err(wire)?;
-            writer.finish().map_err(wire)
+            progress(UploadProgress::Finishing);
+            writer.write_chunk(&[]).await.map_err(SendError::wire)?;
+            writer.finish().map_err(SendError::wire)
         };
         // Observe an early rejection while writing: a receiver that rejected a
         // component will no longer drain the rest of a large tree.
@@ -184,17 +192,17 @@ impl TreeSource {
             biased;
             result=send=>result?,
             reply=reader.read_chunk_without_timeout()=> {
-                let record=reply.map_err(wire)?.ok_or(FileError::Interrupted)?;
+                let record=reply.map_err(SendError::wire)?.ok_or(SendError::Unconfirmed(FileError::Interrupted))?;
                 return match crate::data_stream::decode_control::<Reply>(&record){
-                    Ok(Reply::Failed{reason})=>Err(reason),
-                    _=>Err(FileError::InvalidFile),
+                    Ok(Reply::Failed { reason }) => Err(SendError::reply(reason)),
+                    _ => Err(SendError::Unconfirmed(FileError::InvalidFile)),
                 }
             }
         }
-        match reader.read_control().await.map_err(wire)? {
-            Reply::Saved { receipt } => file_transfer::checked_receipt(offer, receipt),
-            Reply::Failed { reason } => Err(reason),
-            _ => Err(FileError::InvalidFile),
+        match reader.read_control().await.map_err(SendError::wire)? {
+            Reply::Saved { receipt } => SendError::receipt(offer, receipt),
+            Reply::Failed { reason } => Err(SendError::reply(reason)),
+            _ => Err(SendError::Unconfirmed(FileError::InvalidFile)),
         }
     }
 }

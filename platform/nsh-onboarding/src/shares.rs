@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use miopunch_native_probe::{
-    file_transfer::{FileState, FileTaskStatus},
+    file_transfer::{FileError, FileState, FileTaskStatus},
     native_client::{
         ClientError, FileReceiveFolder, FileSelection, FileShareItemOutcome, FileShareStatus, NativeClient,
         OwnedFileSelection,
@@ -324,8 +324,8 @@ pub(crate) fn panel(ui: Ui, snapshot: Snapshot, devices: &[Device]) -> AnyElemen
                 "{state} · {} / {} 字节",
                 task.bytes, task.size
             )));
-        if let Some(error) = task.error {
-            row = row.child(text(error.to_string()));
+        if let Some(error) = task_error(&task) {
+            row = row.child(text(error));
         }
         if task.resumed_bytes > 0 {
             row = row.child(text(format!("续传 · 已保留 {} 字节", task.resumed_bytes)));
@@ -391,7 +391,7 @@ fn share_group(
             }
             FileShareItemOutcome::NotStarted { .. } => ("已取消 · 未开始".into(), None),
             FileShareItemOutcome::FailedToStart { reason } => {
-                ("发送失败 · 未开始".into(), Some(*reason))
+                ("发送失败 · 未开始".into(), Some(reason.to_string()))
             }
             FileShareItemOutcome::Task { status } => {
                 if let Some(receipt) = &status.receipt {
@@ -408,7 +408,7 @@ fn share_group(
                         status.bytes,
                         status.size
                     ),
-                    status.error,
+                    task_error(status),
                 )
             }
         };
@@ -419,7 +419,7 @@ fn share_group(
             row = row.child(text(format!("续传 · 已保留 {} 字节", status.resumed_bytes)));
         }
         if let Some(error) = error {
-            row = row.child(text(error.to_string()));
+            row = row.child(text(error));
         }
         items = items.child(row);
     }
@@ -453,10 +453,24 @@ fn task_state(state: FileState) -> &'static str {
         FileState::Transferring => "传输中",
         FileState::Interrupted => "正在续传",
         FileState::Saving => "正在保存",
+        FileState::CheckingResult => "正在核对发送结果",
+        FileState::NotSent => "未发送",
+        FileState::ResultUnconfirmed => "发送结果未确认",
         FileState::Cancelling => "正在取消",
         FileState::Complete => "已保存",
         FileState::Failed => "失败",
         FileState::Cancelled => "已取消",
+    }
+}
+
+fn task_error(task: &FileTaskStatus) -> Option<String> {
+    match task.error? {
+        FileError::NotSent | FileError::ResultUnconfirmed => None,
+        FileError::SaveFailed => Some("保存失败".into()),
+        FileError::Rejected if task.state == FileState::NotSent => Some("没有发送权限".into()),
+        FileError::AccessRevoked => Some("文件访问权限已撤销".into()),
+        FileError::ServiceDisabled => Some("文件服务已关闭".into()),
+        error => Some(error.to_string()),
     }
 }
 

@@ -1174,6 +1174,10 @@ impl NativeClient {
         let client_runtime = self.runtime();
         Ok(client_runtime.files.tasks.disconnect(id)?)
     }
+    #[cfg(feature = "nat-lab-test-hooks")]
+    pub fn test_drop_file_reply(&self, name: String, reply: crate::file_transfer::TestReply) {
+        self.runtime().files.tasks.drop_next_reply(name, reply);
+    }
     pub fn approve_file(&self, id: &str) -> Result<bool, ClientError> {
         let client_runtime = self.runtime();
         Ok(client_runtime.files.tasks.decide_file(id, true)?)

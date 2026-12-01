@@ -4,8 +4,9 @@ use super::member_services::ServiceConnection as Connection;
 use crate::{
     data_stream::{CHUNK_BYTES, DataStream},
     file_transfer::{
-        self, ACTIVE_TASKS, FileError, FileFuture, FileOffer, FileReceipt, FileSink, FileSource,
-        FileState, FileTaskStatus, FileTasks, MAX_BASENAME, NameUnits, PartialFile, Reply,
+        self, ACTIVE_TASKS, FileError, FileFuture, FileOffer, FileReceipt, FileRequest, FileSink,
+        FileSource, FileTaskStatus, FileTasks, FileUpload, MAX_BASENAME, NameUnits, PartialFile,
+        Reply, SendError, SendProgress, SendStream,
     },
 };
 use futures_util::FutureExt;
@@ -55,6 +56,20 @@ impl FileSource for BrowserSource {
                 .await
                 .map_err(|_| FileError::SourceFailed)?;
             Ok(js_sys::Uint8Array::new(&bytes).to_vec())
+        })
+    }
+}
+
+impl FileUpload for BrowserSource {
+    fn transfer<'a>(
+        &'a mut self,
+        mut stream: DataStream,
+        offer: &'a FileOffer,
+        progress: &'a mut SendProgress<'_>,
+    ) -> FileFuture<'a, FileReceipt, SendError> {
+        Box::pin(async move {
+            file_transfer::transfer_file(&mut stream, offer, self, |event| progress.update(event))
+            .await
         })
     }
 }
@@ -303,6 +318,7 @@ impl BrowserFiles {
         offer: &FileOffer,
         peer: &str,
         cancel: &tokio_util::sync::CancellationToken,
+        retained_only: bool,
     ) -> Result<Partial, FileError> {
         offer.validate()?;
         let generation = self.generation.get();
@@ -336,6 +352,9 @@ impl BrowserFiles {
             } else {
                 Err(FileError::Rejected)
             };
+        }
+        if retained_only {
+            return Err(FileError::UnknownTask);
         }
         if self.partials.borrow().len() >= file_transfer::TASK_HISTORY {
             let completed = self.partials.borrow().iter().find_map(|(id, partial)| {
@@ -421,8 +440,8 @@ impl BrowserFiles {
             Ok(stream) => stream,
             Err(_) => return,
         };
-        let offer = match stream.read_control::<FileOffer>().await {
-            Ok(offer) => offer,
+        let request = match stream.read_control::<FileRequest>().await {
+            Ok(request) => request,
             Err(_) => return,
         };
         let peer = connection.remote_id().to_string();
@@ -436,6 +455,19 @@ impl BrowserFiles {
                     .ok()
                     .is_some_and(|peer| access.can_receive(peer))
             });
+        let Some(request) = request
+            .transfer_or_answer(
+                &mut stream,
+                &self.tasks,
+                &peer,
+                self.enabled.get() && allowed,
+            )
+            .await
+        else {
+            wait_for_sender(&connection).await;
+            return;
+        };
+        let offer = &request.offer;
         if !self.enabled.get() || !allowed {
             let reason = if self.enabled.get() {
                 FileError::Rejected
@@ -472,12 +504,7 @@ impl BrowserFiles {
                         .ok()
                         .is_some_and(|peer| !access.member(peer) && access.can_receive(peer))
                 });
-        let reservation = if needs_approval {
-            self.tasks.begin_guest_receive(&offer, &peer)
-        } else {
-            self.tasks.begin_receive(&offer, &peer)
-        };
-        let mut reservation = match reservation {
+        let mut reservation = match request.reserve(&self.tasks, &peer, needs_approval) {
             Ok(reservation) => reservation,
             Err(reason) => {
                 let _ = stream.write_control(&Reply::Failed { reason }).await;
@@ -487,7 +514,7 @@ impl BrowserFiles {
             }
         };
         if let Err(reason) = reservation.wait_for_approval(&connection).await {
-            self.reject_receive(&offer, &peer, reason).await;
+            self.reject_receive(offer, &peer, reason).await;
             let _ = stream.write_control(&Reply::Failed { reason }).await;
             let _ = stream.finish();
             wait_for_sender(&connection).await;
@@ -500,10 +527,13 @@ impl BrowserFiles {
             return;
         }
         reservation.preparing();
-        let partial = match self.prepare(&offer, &peer, &reservation.token()).await {
+        let partial = match self
+            .prepare(offer, &peer, &reservation.token(), request.retained_only())
+            .await
+        {
             Ok(partial) => partial,
             Err(reason) => {
-                self.reject_receive(&offer, &peer, reason).await;
+                self.reject_receive(offer, &peer, reason).await;
                 let _ = stream.write_control(&Reply::Failed { reason }).await;
                 let _ = stream.finish();
                 wait_for_sender(&connection).await;
@@ -511,11 +541,11 @@ impl BrowserFiles {
             }
         };
         let mut partial = partial.lock().await;
-        if partial.offer != offer || partial.peer != connection.remote_id().to_string() {
+        if partial.offer != *offer || partial.peer != connection.remote_id().to_string() {
             let remove = file_transfer::reject_owned_partial(
                 &mut partial,
                 &self.tasks,
-                &offer,
+                offer,
                 &peer,
                 FileError::Rejected,
             )
@@ -718,7 +748,9 @@ impl BrowserNetwork {
         {
             return Err(rejected());
         }
-        let address = self.service_target_address(target)?;
+        // The connection layer can reuse a member session or discover a route
+        // even when the allowed static hints contain only the node identity.
+        let address = saved.service_address_for(target)?;
         let dialer = self.service_dialer();
         let metadata: Metadata = serde_json::from_str(&file_metadata(&file)?).map_err(error)?;
         let id = hex::encode(rand::random::<[u8; 16]>());
@@ -761,52 +793,49 @@ impl BrowserNetwork {
                     size: metadata.size,
                     sha256: hex::encode(hash.finalize()),
                 };
-                offer.validate()?;
-                for attempt in 0..3 {
-                    let connection = dialer.connect(address.clone(), file_transfer::FILE_ALPN,
-                            n0_future::time::Instant::now() + budget, cancel.clone())
-                        .await
-                        .map_err(|_| FileError::Interrupted)?;
-                    let _connection = RequestConnection(Some(connection.clone()));
-                    gate.qualified_snapshot(&connection)
-                        .await
-                        .map_err(|_| FileError::Rejected)?;
-                    service.tasks.transport(&task_id, Some(&connection));
-                    let result = async {
-                        let mut stream = connection.stream(true)
-                            .await
-                            .map_err(|_| FileError::Interrupted)?;
-                        file_transfer::send_file(
-                            &mut stream,
-                            &offer,
-                            &mut source,
-                            |bytes, resumed| {
-                                service.tasks.update(&task_id, |status| {
-                                    status.state = FileState::Transferring;
-                                    status.bytes = bytes;
-                                    status.resumed_bytes = status.resumed_bytes.max(resumed);
-                                });
-                            },
-                        )
-                        .await
-                    }
-                    .await;
-                    let result = if let Some(reason) = connection.peer_error() {
-                        Err(reason)
-                    } else {
-                        result
-                    };
-                    connection.close(0u32.into(), b"browser file send ended");
-                    service.tasks.clear_transport(&task_id);
-                    if result != Err(FileError::Interrupted) || attempt == 2 {
-                        return result;
-                    }
-                    service
-                        .tasks
-                        .update(&task_id, |status| status.state = FileState::Interrupted);
-                    n0_future::time::sleep(Duration::from_millis(250)).await;
-                }
-                Err(FileError::Interrupted)
+                file_transfer::run_send(
+                    &service.tasks,
+                    &offer,
+                    budget,
+                    |deadline| {
+                        let address = address.clone();
+                        let cancel = cancel.clone();
+                        let dialer = dialer.clone();
+                        let gate = gate.clone();
+                        async move {
+                            use crate::connection_coordinator::{ConnectError, ContactDialFailure};
+                            let connection = dialer
+                                .connect_classified(
+                                    address,
+                                    file_transfer::FILE_ALPN,
+                                    deadline,
+                                    cancel,
+                                )
+                                .await
+                                .map_err(|failure| match failure {
+                                    ContactDialFailure::Terminal(
+                                        ConnectError::IdentityOrAdmissionRejected,
+                                    ) => FileError::Rejected,
+                                    _ => FileError::Interrupted,
+                                })?;
+                            let owner = SendStream::new(connection, |connection| {
+                                connection.close(0u32.into(), b"browser file send ended");
+                            });
+                            gate.qualified_snapshot(&owner.connection)
+                                .await
+                                .map_err(|_| FileError::Rejected)?;
+                            let stream = owner.connection.stream(true).await.map_err(|error| {
+                                owner
+                                    .connection
+                                    .peer_error()
+                                    .unwrap_or_else(|| file_transfer::wire(error))
+                            })?;
+                            Ok((owner, stream))
+                        }
+                    },
+                    &mut source,
+                )
+                .await
             }
             .fuse();
             let cancelled = cancel.cancelled().fuse();

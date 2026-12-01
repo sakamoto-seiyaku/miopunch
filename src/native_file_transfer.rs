@@ -17,12 +17,13 @@ use tokio::{
 };
 
 use crate::{
-    native_member_services::{MemberService, PeerDials, ServiceTransport},
-    data_stream::CHUNK_BYTES,
+    data_stream::{CHUNK_BYTES, DataStream},
     file_transfer::{
-        self, ACTIVE_TASKS, FileError, FileFuture, FileOffer, FileReceipt, FileSink, FileSource,
-        FileState, FileTaskStatus, FileTasks, NameUnits, PartialFile, Reply,
+        self, ACTIVE_TASKS, FileError, FileFuture, FileOffer, FileReceipt, FileRequest, FileSink,
+        FileSource, FileTaskStatus, FileTasks, FileUpload, NameUnits, PartialFile, Reply,
+        SendError, SendProgress, SendStream,
     },
+    native_member_services::{MemberService, PeerDials, ServiceTransport},
     resources::ResourceEndpoint,
 };
 
@@ -451,6 +452,25 @@ impl Drop for DestinationBinding {
     }
 }
 
+impl<S: FileSource + Send> FileUpload for Outgoing<S> {
+    fn transfer<'a>(
+        &'a mut self,
+        mut stream: DataStream,
+        offer: &'a FileOffer,
+        progress: &'a mut SendProgress<'_>,
+    ) -> FileFuture<'a, FileReceipt, SendError> {
+        Box::pin(async move {
+            let update = |event| progress.update(event);
+            match self {
+                Outgoing::File(file) => {
+                    file_transfer::transfer_file(&mut stream, offer, file, update).await
+                }
+                Outgoing::Directory(tree) => tree.send(stream, offer, update).await,
+            }
+        })
+    }
+}
+
 pub(crate) struct NativeFiles {
     gate: crate::admission_gate::AdmissionGate,
     access: Mutex<Option<crate::service_policy::ServiceAccess>>,
@@ -821,7 +841,7 @@ impl NativeFiles {
         resources: Arc<ResourceEndpoint>,
         address: EndpointAddr,
         task: &FileTaskStatus,
-        source: Outgoing<impl FileSource>,
+        source: Outgoing<impl FileSource + Send>,
         cancel: tokio_util::sync::CancellationToken,
         selected_destination: bool,
     ) -> Result<FileReceipt, FileError> {
@@ -836,7 +856,7 @@ impl NativeFiles {
         self: &Arc<Self>,
         resources: Arc<ResourceEndpoint>,
         address: EndpointAddr,
-        mut source: Outgoing<impl FileSource>,
+        mut source: Outgoing<impl FileSource + Send>,
         task: &FileTaskStatus,
         selected_destination: bool,
     ) -> Result<FileReceipt, FileError> {
@@ -861,45 +881,43 @@ impl NativeFiles {
             size,
             sha256,
         };
-        offer.validate()?;
-        for attempt in 0..3 {
-            let connection = self.dials.connect(&resources, address.clone(), MemberService::Files)
-                .await.map_err(|_| FileError::Interrupted)?;
-            self.tasks.transport(&id, Some(&connection));
-            let result = async {
-                let mut stream = connection.stream(true)
-                    .await
-                    .map_err(|_| FileError::Interrupted)?;
-                let progress = |bytes, resumed| {
-                    self.tasks.update(&id, |status| {
-                        status.state = FileState::Transferring;
-                        status.bytes = bytes;
-                        status.resumed_bytes = status.resumed_bytes.max(resumed);
+        file_transfer::run_send(
+            &self.tasks,
+            &offer,
+            crate::connection_budget::DEFAULT,
+            |_deadline| {
+                let service = self.clone();
+                let resources = resources.clone();
+                let address = address.clone();
+                async move {
+                    let connection = service
+                        .dials
+                        .connect(&resources, address, MemberService::Files)
+                        .await
+                        .map_err(|error| {
+                            if error.downcast_ref::<io::Error>().is_some_and(|cause| {
+                                cause.kind() == io::ErrorKind::PermissionDenied
+                            }) {
+                                FileError::Rejected
+                            } else {
+                                FileError::Interrupted
+                            }
+                        })?;
+                    let owner = SendStream::new(connection, |connection| {
+                        connection.end(b"file send ended")
                     });
-                };
-                match &mut source {
-                    Outgoing::File(file) => {
-                        file_transfer::send_file(&mut stream, &offer, file, progress).await
-                    }
-                    Outgoing::Directory(tree) => tree.send(stream, &offer, progress).await,
+                    let stream = owner.connection.stream(true).await.map_err(|error| {
+                        owner
+                            .connection
+                            .peer_error()
+                            .unwrap_or_else(|| file_transfer::wire(error))
+                    })?;
+                    Ok((owner, stream))
                 }
-            }
-            .await;
-            let result = if let Some(reason) = connection.peer_error() {
-                Err(reason)
-            } else {
-                result
-            };
-            connection.end(b"file send ended");
-            self.tasks.clear_transport(&id);
-            if result != Err(FileError::Interrupted) || attempt == 2 {
-                return result;
-            }
-            self.tasks
-                .update(&id, |status| status.state = FileState::Interrupted);
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        Err(FileError::Interrupted)
+            },
+            &mut source,
+        )
+        .await
     }
 
     async fn prepare(
@@ -907,6 +925,7 @@ impl NativeFiles {
         offer: &FileOffer,
         peer: &str,
         cancel: &tokio_util::sync::CancellationToken,
+        retained_only: bool,
     ) -> Result<Partial, FileError> {
         offer.validate()?;
         if !self.enabled() {
@@ -934,6 +953,9 @@ impl NativeFiles {
             } else {
                 Err(FileError::Rejected)
             };
+        }
+        if retained_only {
+            return Err(FileError::UnknownTask);
         }
         // Completed sinks are closed. Their cache bound is independent of
         // summary eviction/reuse by unrelated send or rejected receive tasks.
@@ -1060,13 +1082,23 @@ impl NativeFiles {
             Ok(stream) => stream,
             Err(_) => return,
         };
-        let offer = match stream.read_control::<FileOffer>().await {
-            Ok(offer) => offer,
+        let request = match stream.read_control::<FileRequest>().await {
+            Ok(request) => request,
             Err(_) => return,
         };
         let peer = connection.remote_id().to_string();
-        if !self.enabled() || !self.permits(&peer, true) {
-            let reason = if self.enabled() {
+        let enabled = self.enabled();
+        let permitted = enabled && self.permits(&peer, true);
+        let Some(request) = request
+            .transfer_or_answer(&mut stream, &self.tasks, &peer, permitted)
+            .await
+        else {
+            wait_for_sender(&connection).await;
+            return;
+        };
+        let offer = &request.offer;
+        if !permitted {
+            let reason = if enabled {
                 FileError::Rejected
             } else {
                 FileError::ServiceDisabled
@@ -1094,12 +1126,7 @@ impl NativeFiles {
             wait_for_sender(&connection).await;
             return;
         }
-        let reservation = if needs_approval {
-            self.tasks.begin_guest_receive(&offer, &peer)
-        } else {
-            self.tasks.begin_receive(&offer, &peer)
-        };
-        let mut reservation = match reservation {
+        let mut reservation = match request.reserve(&self.tasks, &peer, needs_approval) {
             Ok(reservation) => reservation,
             Err(reason) => {
                 let _ = stream.write_control(&Reply::Failed { reason }).await;
@@ -1109,7 +1136,7 @@ impl NativeFiles {
             }
         };
         if let Err(reason) = reservation.await_approval(&connection).await {
-            self.reject_receive(&offer, &peer, reason).await;
+            self.reject_receive(offer, &peer, reason).await;
             let _ = stream.write_control(&Reply::Failed { reason }).await;
             let _ = stream.finish();
             wait_for_sender(&connection).await;
@@ -1122,10 +1149,13 @@ impl NativeFiles {
             return;
         }
         reservation.preparing();
-        let partial = match self.prepare(&offer, &peer, &reservation.token()).await {
+        let partial = match self
+            .prepare(offer, &peer, &reservation.token(), request.retained_only())
+            .await
+        {
             Ok(partial) => partial,
             Err(reason) => {
-                self.reject_receive(&offer, &peer, reason).await;
+                self.reject_receive(offer, &peer, reason).await;
                 let _ = stream.write_control(&Reply::Failed { reason }).await;
                 let _ = stream.finish();
                 wait_for_sender(&connection).await;
@@ -1133,11 +1163,11 @@ impl NativeFiles {
             }
         };
         let mut partial = partial.lock().await;
-        if partial.offer != offer || partial.peer != connection.remote_id().to_string() {
+        if partial.offer != *offer || partial.peer != connection.remote_id().to_string() {
             let remove = file_transfer::reject_owned_partial(
                 &mut partial,
                 &self.tasks,
-                &offer,
+                offer,
                 &peer,
                 FileError::Rejected,
             )

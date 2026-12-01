@@ -18,7 +18,7 @@ import sys
 from check_native_client import Host, Runner, quote
 
 
-TERMINAL = {"complete", "failed", "cancelled"}
+TERMINAL = {"complete", "failed", "cancelled", "not_sent", "result_unconfirmed"}
 
 
 class FileRunner(Runner):

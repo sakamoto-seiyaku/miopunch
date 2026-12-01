@@ -361,6 +361,11 @@ pub enum Command {
     FileDisconnect {
         task: String,
     },
+    #[cfg(feature = "nat-lab-test-hooks")]
+    FileDropReply {
+        name: String,
+        reply: crate::file_transfer::TestReply,
+    },
     Stop,
 }
 pub fn read_invitation(path: &str) -> Result<ClientInvitation, ClientError> {
@@ -1024,6 +1029,11 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
         Command::FileDisconnect { task } => {
             client.disconnect_file(&task)?;
             Ok(json!({"disconnected":true}))
+        }
+        #[cfg(feature = "nat-lab-test-hooks")]
+        Command::FileDropReply { name, reply } => {
+            client.test_drop_file_reply(name, reply);
+            Ok(json!({"armed":true}))
         }
         Command::Stop => Err("stop must be completed by the node owner".into()),
     }

@@ -6,10 +6,12 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use futures_util::FutureExt;
 use iroh::endpoint::{Connection, ReadError};
+use n0_future::time::{Instant, sleep, timeout};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -21,9 +23,9 @@ pub const ACTIVE_TASKS: usize = 4;
 pub const TASK_HISTORY: usize = 64;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub type FileFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, FileError>> + Send + 'a>>;
+pub type FileFuture<'a, T, E = FileError> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 #[cfg(target_arch = "wasm32")]
-pub type FileFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, FileError>> + 'a>>;
+pub type FileFuture<'a, T, E = FileError> = Pin<Box<dyn Future<Output = Result<T, E>> + 'a>>;
 
 /// Per-file stop codes shared by member streams and dedicated connections.
 pub(crate) fn stop_code(reason: FileError) -> u32 {
@@ -85,6 +87,10 @@ pub enum FileError {
     IntegrityMismatch,
     #[error("interrupted")]
     Interrupted,
+    #[error("not_sent")]
+    NotSent,
+    #[error("result_unconfirmed")]
+    ResultUnconfirmed,
     #[error("rejected")]
     Rejected,
     #[error("unknown_task")]
@@ -241,6 +247,85 @@ pub(crate) enum Reply {
     },
 }
 
+/// A first offer retains its existing wire shape. Follow-up requests carry the
+/// exact original offer and are distinct from an offer that may create a task.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum FileRequest {
+    FollowUp(FileFollowUp),
+    Offer(FileOffer),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum FileFollowUp {
+    CheckResult { offer: FileOffer },
+    Resume { offer: FileOffer },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum ReceiveResult {
+    Saved { receipt: FileReceipt },
+    Failed { reason: FileError },
+    Pending,
+    Resumable,
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiveMode {
+    Offer,
+    Retained,
+}
+
+pub(crate) struct ReceiveOffer {
+    pub(crate) offer: FileOffer,
+    mode: ReceiveMode,
+}
+
+impl FileRequest {
+    /// Handle a lookup without entering the receive, approval or storage path.
+    pub(crate) async fn transfer_or_answer(
+        self,
+        stream: &mut DataStream,
+        tasks: &FileTasks,
+        peer: &str,
+        permitted: bool,
+    ) -> Option<ReceiveOffer> {
+        let (offer, mode) = match self {
+            Self::Offer(offer) => (offer, ReceiveMode::Offer),
+            Self::FollowUp(FileFollowUp::Resume { offer }) => (offer, ReceiveMode::Retained),
+            Self::FollowUp(FileFollowUp::CheckResult { offer }) => {
+                let outcome = if permitted {
+                    tasks.receive_result(&offer, peer)
+                } else {
+                    ReceiveResult::Unknown
+                };
+                let _ = stream.write_control(&outcome).await;
+                let _ = stream.finish();
+                return None;
+            }
+        };
+        Some(ReceiveOffer { offer, mode })
+    }
+}
+
+impl ReceiveOffer {
+    pub(crate) fn retained_only(&self) -> bool {
+        self.mode == ReceiveMode::Retained
+    }
+
+    pub(crate) fn reserve<'a>(
+        &self,
+        tasks: &'a FileTasks,
+        peer: &str,
+        require_approval: bool,
+    ) -> Result<ReceiveReservation<'a>, FileError> {
+        tasks.reserve_receive(&self.offer, peer, require_approval, self.mode)
+    }
+}
+
 pub trait FileSource {
     fn read_at(&mut self, offset: u64, length: usize) -> FileFuture<'_, Vec<u8>>;
 }
@@ -314,6 +399,266 @@ pub(crate) fn wire(error: std::io::Error) -> FileError {
     FileError::Interrupted
 }
 
+pub(crate) enum SendError {
+    Failed(FileError),
+    Unconfirmed(FileError),
+}
+
+impl From<FileError> for SendError {
+    fn from(error: FileError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl SendError {
+    pub(crate) fn wire(error: std::io::Error) -> Self {
+        // A transport stop explains why the reply is unavailable. The peer may
+        // have already committed the file by the time the transport is closed.
+        Self::Unconfirmed(wire(error))
+    }
+
+    pub(crate) fn reply(reason: FileError) -> Self {
+        match reason {
+            // Only our local sender can assert what was sent or confirmed.
+            FileError::NotSent | FileError::ResultUnconfirmed => {
+                Self::Unconfirmed(FileError::InvalidFile)
+            }
+            _ => Self::Failed(reason),
+        }
+    }
+
+    pub(crate) fn receipt(offer: &FileOffer, receipt: FileReceipt) -> Result<FileReceipt, Self> {
+        checked_receipt(offer, receipt).map_err(Self::Unconfirmed)
+    }
+}
+
+/// A scoped connection is ended on both normal return and local cancellation.
+/// Member flows keep their shared QUIC connection open.
+pub(crate) struct SendStream<T> {
+    pub(crate) connection: T,
+    end: fn(&T),
+}
+
+impl<T> SendStream<T> {
+    pub(crate) fn new(connection: T, end: fn(&T)) -> Self {
+        Self { connection, end }
+    }
+}
+impl<T> Drop for SendStream<T> {
+    fn drop(&mut self) {
+        (self.end)(&self.connection);
+    }
+}
+
+pub(crate) enum UploadProgress {
+    Bytes { sent: u64, resumed: u64 },
+    Finishing,
+}
+
+pub(crate) struct SendProgress<'a> {
+    tasks: &'a FileTasks,
+    id: &'a str,
+    accepted: bool,
+    commit_possible: bool,
+}
+
+impl SendProgress<'_> {
+    pub(crate) fn update(&mut self, progress: UploadProgress) {
+        match progress {
+            UploadProgress::Bytes { sent, resumed } => {
+                // A valid Ready enters this path even on an empty file.
+                self.accepted = true;
+                self.tasks.update(self.id, |status| {
+                    status.state = FileState::Transferring;
+                    status.bytes = sent;
+                    status.resumed_bytes = status.resumed_bytes.max(resumed);
+                });
+            }
+            UploadProgress::Finishing => self.commit_possible = true,
+        }
+    }
+
+    fn failure_before_commit(&self, cause: FileError) -> Option<FileError> {
+        // A named stop still cannot tell us whether the receiver saved after
+        // the end marker could have reached it. Before that boundary the
+        // protocol cannot commit, so retain explicit cancellation/policy causes.
+        (!self.commit_possible
+            && matches!(
+                cause,
+                FileError::Cancelled
+                    | FileError::AccessRevoked
+                    | FileError::ServiceDisabled
+                    | FileError::Busy
+                    | FileError::Rejected
+            ))
+        .then_some(cause)
+    }
+}
+
+pub(crate) trait FileUpload {
+    fn transfer<'a>(
+        &'a mut self,
+        stream: DataStream,
+        offer: &'a FileOffer,
+        progress: &'a mut SendProgress<'_>,
+    ) -> FileFuture<'a, FileReceipt, SendError>;
+}
+
+/// The first offer is sent exactly once. If its result is uncertain, contact
+/// the same peer only to read the outcome for this exact task. An existing
+/// transfer that acknowledged Ready may still use the current bounded
+/// transient-recovery path, but only when the receiver proves it is retained.
+pub(crate) async fn run_send<T, Open>(
+    tasks: &FileTasks,
+    offer: &FileOffer,
+    budget: Duration,
+    mut open: impl FnMut(Instant) -> Open,
+    upload: &mut impl FileUpload,
+) -> Result<FileReceipt, FileError>
+where
+    T: FileTransport,
+    Open: Future<Output = Result<(SendStream<T>, DataStream), FileError>>,
+{
+    const TRANSFER_ATTEMPTS: usize = 3;
+
+    offer.validate()?;
+    let initial_deadline = Instant::now() + budget;
+    let mut recovery_deadline = None;
+    let mut progress = SendProgress {
+        tasks,
+        id: &offer.id,
+        accepted: false,
+        commit_possible: false,
+    };
+    for attempt in 0..TRANSFER_ATTEMPTS {
+        let deadline = recovery_deadline.unwrap_or(initial_deadline);
+        let opened = timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            open(deadline),
+        )
+        .await;
+        let result = if let Ok(Ok((owner, mut stream))) = opened {
+            tasks.transport(&offer.id, Some(&owner.connection));
+            let started = if attempt == 0 {
+                stream.write_control(offer).await
+            } else {
+                stream
+                    .write_control(&FileFollowUp::Resume {
+                        offer: offer.clone(),
+                    })
+                    .await
+            };
+            let result = match started {
+                Ok(()) => upload.transfer(stream, offer, &mut progress).await,
+                Err(error) => Err(SendError::wire(error)),
+            };
+            let result = match result {
+                Err(SendError::Unconfirmed(FileError::Interrupted)) => Err(SendError::Unconfirmed(
+                    owner
+                        .connection
+                        .peer_error()
+                        .unwrap_or(FileError::Interrupted),
+                )),
+                result => result,
+            };
+            tasks.clear_transport(&offer.id);
+            result
+        } else if attempt == 0 {
+            // No offer write was attempted, even if opening the service stream
+            // reached the other node. There is nothing to send later.
+            if let Ok(Err(
+                reason @ (FileError::Rejected
+                | FileError::AccessRevoked
+                | FileError::ServiceDisabled),
+            )) = opened
+            {
+                tasks.update(&offer.id, |status| status.error = Some(reason));
+            }
+            return Err(FileError::NotSent);
+        } else {
+            Err(SendError::Unconfirmed(FileError::Interrupted))
+        };
+        let stopped_before_commit = match result {
+            Ok(receipt) => return Ok(receipt),
+            // A reservation can disappear between a lookup and reopening it.
+            // Those refusals cannot supersede the original task's result.
+            Err(SendError::Failed(
+                FileError::Busy
+                | FileError::UnknownTask
+                | FileError::AccessRevoked
+                | FileError::ServiceDisabled
+                | FileError::Rejected,
+            )) if attempt > 0 => None,
+            Err(SendError::Failed(reason)) => return Err(reason),
+            Err(SendError::Unconfirmed(cause)) => progress.failure_before_commit(cause),
+        };
+        let deadline = *recovery_deadline.get_or_insert_with(|| Instant::now() + budget);
+        tasks.update(&offer.id, |status| status.state = FileState::CheckingResult);
+        match lookup_result(&mut open, offer, deadline).await {
+            ReceiveResult::Saved { receipt } => {
+                return checked_receipt(offer, receipt).map_err(|_| FileError::ResultUnconfirmed);
+            }
+            ReceiveResult::Failed { reason } => {
+                return Err(match SendError::reply(reason) {
+                    SendError::Failed(reason) => reason,
+                    SendError::Unconfirmed(_) => FileError::ResultUnconfirmed,
+                });
+            }
+            ReceiveResult::Resumable
+                if stopped_before_commit.is_none()
+                    && progress.accepted
+                    && attempt + 1 < TRANSFER_ATTEMPTS =>
+            {
+                tasks.update(&offer.id, |status| status.state = FileState::Interrupted);
+            }
+            ReceiveResult::Unknown | ReceiveResult::Pending | ReceiveResult::Resumable => {
+                return Err(stopped_before_commit.unwrap_or(FileError::ResultUnconfirmed));
+            }
+        }
+    }
+    Err(FileError::ResultUnconfirmed)
+}
+
+async fn lookup_result<T, Open>(
+    open: &mut impl FnMut(Instant) -> Open,
+    offer: &FileOffer,
+    deadline: Instant,
+) -> ReceiveResult
+where
+    Open: Future<Output = Result<(SendStream<T>, DataStream), FileError>>,
+{
+    const LOOKUP_ATTEMPTS: usize = 3;
+    const RETRY_INTERVAL: Duration = Duration::from_millis(250);
+
+    for check in 0..LOOKUP_ATTEMPTS {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let lookup = timeout(remaining, async {
+            let (_owner, mut stream) = open(deadline).await?;
+            stream
+                .write_control(&FileFollowUp::CheckResult {
+                    offer: offer.clone(),
+                })
+                .await
+                .map_err(wire)?;
+            stream.finish().map_err(wire)?;
+            stream.read_control::<ReceiveResult>().await.map_err(wire)
+        })
+        .await;
+        match lookup {
+            Ok(Ok(ReceiveResult::Pending) | Err(_)) if check + 1 < LOOKUP_ATTEMPTS => {
+                let delay = RETRY_INTERVAL.min(deadline.saturating_duration_since(Instant::now()));
+                sleep(delay).await;
+            }
+            Ok(Ok(outcome)) => return outcome,
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+    ReceiveResult::Unknown
+}
+
 pub async fn send_file(
     stream: &mut DataStream,
     offer: &FileOffer,
@@ -322,30 +667,62 @@ pub async fn send_file(
 ) -> Result<FileReceipt, FileError> {
     offer.validate()?;
     stream.write_control(offer).await.map_err(wire)?;
-    let mut offset = match stream.read_control::<Reply>().await.map_err(wire)? {
+    transfer_file(stream, offer, source, |update| {
+        if let UploadProgress::Bytes { sent, resumed } = update {
+            progress(sent, resumed);
+        }
+    })
+        .await
+        .map_err(|error| match error {
+            SendError::Failed(reason) | SendError::Unconfirmed(reason) => reason,
+        })
+}
+
+pub(crate) async fn transfer_file(
+    stream: &mut DataStream,
+    offer: &FileOffer,
+    source: &mut impl FileSource,
+    mut progress: impl FnMut(UploadProgress),
+) -> Result<FileReceipt, SendError> {
+    let mut offset = match stream
+        .read_control::<Reply>()
+        .await
+        .map_err(SendError::wire)?
+    {
         Reply::Ready { offset } if offset <= offer.size => offset,
-        Reply::Failed { reason } => return Err(reason),
-        Reply::Saved { receipt } => return checked_receipt(offer, receipt),
-        _ => return Err(FileError::InvalidFile),
+        Reply::Failed { reason } => return Err(SendError::reply(reason)),
+        Reply::Saved { receipt } => return SendError::receipt(offer, receipt),
+        _ => return Err(SendError::Unconfirmed(FileError::InvalidFile)),
     };
     let resumed = offset;
-    progress(offset, resumed);
+    progress(UploadProgress::Bytes {
+        sent: offset,
+        resumed,
+    });
     while offset < offer.size {
         let wanted = (offer.size - offset).min(CHUNK_BYTES as u64) as usize;
         let bytes = source.read_at(offset, wanted).await?;
         if bytes.len() != wanted {
-            return Err(FileError::SourceFailed);
+            return Err(FileError::SourceFailed.into());
         }
-        stream.write_chunk(&bytes).await.map_err(wire)?;
+        stream.write_chunk(&bytes).await.map_err(SendError::wire)?;
         offset += bytes.len() as u64;
-        progress(offset, resumed);
+        progress(UploadProgress::Bytes {
+            sent: offset,
+            resumed,
+        });
     }
-    stream.write_chunk(&[]).await.map_err(wire)?;
-    stream.finish().map_err(wire)?;
-    match stream.read_control::<Reply>().await.map_err(wire)? {
-        Reply::Saved { receipt } => checked_receipt(offer, receipt),
-        Reply::Failed { reason } => Err(reason),
-        _ => Err(FileError::InvalidFile),
+    progress(UploadProgress::Finishing);
+    stream.write_chunk(&[]).await.map_err(SendError::wire)?;
+    stream.finish().map_err(SendError::wire)?;
+    match stream
+        .read_control::<Reply>()
+        .await
+        .map_err(SendError::wire)?
+    {
+        Reply::Saved { receipt } => SendError::receipt(offer, receipt),
+        Reply::Failed { reason } => Err(SendError::reply(reason)),
+        _ => Err(SendError::Unconfirmed(FileError::InvalidFile)),
     }
 }
 
@@ -373,6 +750,17 @@ pub(crate) async fn run_receive<S: FileSink>(
     connection: &impl FileTransport,
 ) -> Result<FileReceipt, FileError> {
     let id = partial.offer.id.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "nat-lab-test-hooks")]
+    if partial.receipt.is_none()
+        && tasks
+            .take_dropped_reply(&partial.offer, TestReply::Ready)
+            .is_some()
+    {
+        tasks.update(&id, |status| status.state = FileState::Interrupted);
+        connection.abort(2, b"file test: lost ready");
+        return Err(FileError::Interrupted);
+    }
     let cancel = tasks.token(&id).ok_or(FileError::UnknownTask)?;
     tasks.transport(&id, Some(connection));
     tasks.update(&id, |status| {
@@ -382,7 +770,7 @@ pub(crate) async fn run_receive<S: FileSink>(
         }
     });
     let result = {
-        let work = receive_file(stream, partial, |bytes, saving| {
+        let work = save_file(stream, partial, |bytes, saving| {
             tasks.update(&id, |status| {
                 status.bytes = bytes;
                 status.state = if saving {
@@ -426,19 +814,40 @@ pub(crate) async fn run_receive<S: FileSink>(
         if partial.sink.discard().await.is_err() {
             result = Err(FileError::SaveFailed);
         }
-        let _ = stream
-            .write_control(&Reply::Failed {
-                reason: result.as_ref().err().copied().unwrap_or(reason),
-            })
-            .await;
-        let _ = stream.finish();
     }
+    // Publish the receiver's truth independently of the original stream. A
+    // lost reply must not keep this receipt hidden from a follow-up lookup.
     tasks.finish_receive(
         &partial.offer,
         &partial.peer,
         partial.sink.local_path(),
         &result,
     );
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "nat-lab-test-hooks")]
+    if result.is_ok() {
+        match tasks.take_dropped_reply(&partial.offer, TestReply::Saved) {
+            Some(TestReply::Saved) => {
+                connection.abort(2, b"file test: lost saved receipt");
+                return result;
+            }
+            Some(TestReply::HoldSaved) => {
+                // A fixture can withdraw the actual file service after
+                // publication, without letting this reply out first.
+                let _ = timeout(Duration::from_secs(5), connection.closed()).await;
+                return result;
+            }
+            _ => {}
+        }
+    }
+    let reply = match &result {
+        Ok(receipt) => Reply::Saved {
+            receipt: receipt.clone(),
+        },
+        Err(reason) => Reply::Failed { reason: *reason },
+    };
+    let _ = stream.write_control(&reply).await;
+    let _ = stream.finish();
     result
 }
 
@@ -508,16 +917,25 @@ pub(crate) async fn reject_owned_partial<S: FileSink>(
 pub async fn receive_file<S: FileSink>(
     stream: &mut DataStream,
     partial: &mut PartialFile<S>,
+    progress: impl FnMut(u64, bool),
+) -> Result<FileReceipt, FileError> {
+    let receipt = save_file(stream, partial, progress).await?;
+    stream
+        .write_control(&Reply::Saved {
+            receipt: receipt.clone(),
+        })
+        .await
+        .map_err(wire)?;
+    stream.finish().map_err(wire)?;
+    Ok(receipt)
+}
+
+async fn save_file<S: FileSink>(
+    stream: &mut DataStream,
+    partial: &mut PartialFile<S>,
     mut progress: impl FnMut(u64, bool),
 ) -> Result<FileReceipt, FileError> {
     if let Some(receipt) = &partial.receipt {
-        stream
-            .write_control(&Reply::Saved {
-                receipt: receipt.clone(),
-            })
-            .await
-            .map_err(wire)?;
-        stream.finish().map_err(wire)?;
         return Ok(receipt.clone());
     }
     if let Some(count) = partial.offer.tree_entries {
@@ -533,16 +951,7 @@ pub async fn receive_file<S: FileSink>(
         sha256: partial.offer.sha256.clone(),
         saved_name,
     };
-    // Retain the completed receipt before ACK: a lost final reply can be
-    // retried without re-saving or replacing the delivered file.
     partial.receipt = Some(receipt.clone());
-    stream
-        .write_control(&Reply::Saved {
-            receipt: receipt.clone(),
-        })
-        .await
-        .map_err(wire)?;
-    stream.finish().map_err(wire)?;
     Ok(receipt)
 }
 
@@ -672,14 +1081,24 @@ pub enum FileState {
     Transferring,
     Interrupted,
     Saving,
+    CheckingResult,
     Cancelling,
     Complete,
+    NotSent,
+    ResultUnconfirmed,
     Failed,
     Cancelled,
 }
 impl FileState {
     pub fn terminal(self) -> bool {
-        matches!(self, Self::Complete | Self::Failed | Self::Cancelled)
+        matches!(
+            self,
+            Self::Complete
+                | Self::NotSent
+                | Self::ResultUnconfirmed
+                | Self::Failed
+                | Self::Cancelled
+        )
     }
 }
 
@@ -769,8 +1188,23 @@ struct Approval {
     decision: Mutex<Option<bool>>,
     ready: CancellationToken,
 }
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "nat-lab-test-hooks")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestReply {
+    Ready,
+    Saved,
+    HoldSaved,
+}
+
 #[derive(Default)]
-pub struct FileTasks(Mutex<VecDeque<Entry>>);
+pub struct FileTasks(
+    Mutex<VecDeque<Entry>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "nat-lab-test-hooks")]
+    Mutex<Option<(String, TestReply)>>,
+);
 
 /// One connection owns a receive from its approval reservation until platform
 /// preparation and I/O have returned. A duplicate never acquires task mutation
@@ -858,6 +1292,27 @@ impl Drop for ReceiveReservation<'_> {
 }
 
 impl FileTasks {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "nat-lab-test-hooks")]
+    pub(crate) fn drop_next_reply(&self, name: String, reply: TestReply) {
+        *self.1.lock().unwrap() = Some((name, reply));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "nat-lab-test-hooks")]
+    fn take_dropped_reply(&self, offer: &FileOffer, at: TestReply) -> Option<TestReply> {
+        let mut fault = self.1.lock().unwrap();
+        let applies = fault.as_ref().is_some_and(|(name, reply)| {
+            offer.name == *name
+                && (*reply == at || (*reply == TestReply::HoldSaved && at == TestReply::Saved))
+        });
+        if applies {
+            fault.take().map(|(_, reply)| reply)
+        } else {
+            None
+        }
+    }
+
     pub fn begin(&self, status: FileTaskStatus) -> Result<CancellationToken, FileError> {
         let mut entries = self.0.lock().unwrap();
         Self::insert(&mut entries, status, None, None, false)
@@ -906,7 +1361,7 @@ impl FileTasks {
         offer: &FileOffer,
         peer: &str,
     ) -> Result<ReceiveReservation<'_>, FileError> {
-        self.reserve_receive(offer, peer, true)
+        self.reserve_receive(offer, peer, true, ReceiveMode::Offer)
     }
 
     fn reserve_receive(
@@ -914,11 +1369,15 @@ impl FileTasks {
         offer: &FileOffer,
         peer: &str,
         require_approval: bool,
+        mode: ReceiveMode,
     ) -> Result<ReceiveReservation<'_>, FileError> {
         offer.validate()?;
         let mut entries = self.0.lock().unwrap();
         let fresh = !entries.iter().any(|entry| entry.status.id == offer.id);
         if fresh {
+            if mode == ReceiveMode::Retained {
+                return Err(FileError::UnknownTask);
+            }
             let mut status = FileTaskStatus::new(
                 offer.id.clone(),
                 "receive",
@@ -1006,7 +1465,38 @@ impl FileTasks {
         offer: &FileOffer,
         peer: &str,
     ) -> Result<ReceiveReservation<'_>, FileError> {
-        self.reserve_receive(offer, peer, false)
+        self.reserve_receive(offer, peer, false, ReceiveMode::Offer)
+    }
+
+    /// This is a read-only, scoped lookup: a missing, evicted or different
+    /// identity does not reserve a slot, prompt a guest, or open a sink.
+    pub(crate) fn receive_result(&self, offer: &FileOffer, peer: &str) -> ReceiveResult {
+        let entries = self.0.lock().unwrap();
+        let Some(entry) = entries
+            .iter()
+            .find(|entry| entry.status.peer == peer && entry.offer.as_ref() == Some(offer))
+        else {
+            return ReceiveResult::Unknown;
+        };
+        match &entry.status {
+            FileTaskStatus {
+                receipt: Some(receipt),
+                state: FileState::Complete,
+                ..
+            } => ReceiveResult::Saved {
+                receipt: receipt.clone(),
+            },
+            FileTaskStatus {
+                error: Some(reason),
+                state: FileState::Failed | FileState::Cancelled,
+                ..
+            } => ReceiveResult::Failed { reason: *reason },
+            FileTaskStatus {
+                state: FileState::Interrupted,
+                ..
+            } if !entry.receive_owner => ReceiveResult::Resumable,
+            _ => ReceiveResult::Pending,
+        }
     }
 
     pub fn update(&self, id: &str, update: impl FnOnce(&mut FileTaskStatus)) {
@@ -1102,12 +1592,15 @@ impl FileTasks {
                 status.error = None;
             }
             Err(error) => {
-                status.state = if *error == FileError::Cancelled {
-                    FileState::Cancelled
-                } else {
-                    FileState::Failed
+                status.state = match error {
+                    FileError::Cancelled => FileState::Cancelled,
+                    FileError::NotSent => FileState::NotSent,
+                    FileError::ResultUnconfirmed => FileState::ResultUnconfirmed,
+                    _ => FileState::Failed,
                 };
-                status.error = Some(*error);
+                if *error != FileError::NotSent || status.error.is_none() {
+                    status.error = Some(*error);
+                }
             }
         }
         entry.connection = None;
