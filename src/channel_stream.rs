@@ -122,7 +122,7 @@ impl ChannelStream {
 
     pub(crate) async fn open_file(
         self,
-        request: &ChannelRequest,
+        request: &crate::file_transfer::channel::Open,
         deadline: Option<n0_future::time::Instant>,
     ) -> Result<Self, crate::business_channel::ChannelFailure> {
         self.open(request, deadline, "original file channel ended", "file channel rejected").await

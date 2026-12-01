@@ -1008,6 +1008,7 @@ mod projection_tests {
             node.admission_gate().clone(),
             crate::business_channel::ChannelBudget::new(Default::default()).unwrap(),
             &node.directory,
+            None,
         ).unwrap());
         services
             .apply(
@@ -1094,6 +1095,7 @@ mod projection_tests {
             node.admission_gate().clone(),
             crate::business_channel::ChannelBudget::new(Default::default()).unwrap(),
             &node.directory,
+            None,
         ).unwrap());
         let warm = services.access_shared(&node).unwrap();
         assert!(warm.can_receive(peer));
@@ -1176,6 +1178,7 @@ mod projection_tests {
             node.admission_gate().clone(),
             crate::business_channel::ChannelBudget::new(Default::default()).unwrap(),
             &node.directory,
+            None,
         ).unwrap());
         let local = node.node_key.verifying_key();
         let guest = SigningKey::generate().verifying_key();

@@ -166,6 +166,11 @@ export async function readFileTasks(token, scope) {
   return Object.values(tasks ?? {}).sort((a, b) => Number(b.saved) - Number(a.saved) || a.updated - b.updated);
 }
 
+export async function readFileTask(token, scope, id) {
+  const tasks = await readNode(token, fileTasksKey(scope));
+  return tasks && Object.hasOwn(tasks, id) ? tasks[id] : null;
+}
+
 function updateFileTasks(token, scope, edit) {
   const key = fileTasksKey(scope);
   return trackSave(token, () => {
@@ -185,20 +190,23 @@ function updateFileTasks(token, scope, edit) {
   });
 }
 
-export function saveFileTask(token, scope, id, record, handle, saved, limit) {
+export function saveFileTask(token, scope, id, record, handle, saved, cleared, limit) {
   return updateFileTasks(token, scope, tasks => {
-    if (!(id in tasks) && Object.keys(tasks).length >= limit) {
-      const oldest = Object.keys(tasks).filter(key => tasks[key].saved)
+    const visible = Object.keys(tasks).filter(key => !tasks[key].cleared);
+    if (!(id in tasks) && !cleared && visible.length >= limit) {
+      const oldest = visible.filter(key => tasks[key].saved)
         .reduce((oldest, key) => !oldest || tasks[key].updated < tasks[oldest].updated ? key : oldest, null);
       if (!oldest) throw new Error('file task history full');
       delete tasks[oldest];
     }
-    tasks[id] = { record, handle, saved, updated: Date.now() };
+    tasks[id] = { record, handle, saved, cleared, updated: Date.now() };
   });
 }
 
-export function removeFileTask(token, scope, id) {
-  return updateFileTasks(token, scope, tasks => { delete tasks[id]; });
+export function removeFileTask(token, scope, id, onlyCleared) {
+  return updateFileTasks(token, scope, tasks => {
+    if (!onlyCleared || tasks[id]?.cleared) delete tasks[id];
+  });
 }
 
 function updateReceipts(store, update) {

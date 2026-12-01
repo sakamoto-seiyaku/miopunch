@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, path::PathBuf, sync::Arc, sync::Mutex, time::Duration};
+use std::{collections::{BTreeSet, VecDeque}, path::PathBuf, sync::{Arc, Mutex}, time::Duration};
 
 use serde::Serialize;
 
@@ -7,7 +7,7 @@ use super::{
     DragFile, DragSelection, EndpointAddr, FileError, FileReceipt, FileTaskStatus, NativeFiles,
     ResourceEndpoint,
 };
-use crate::{file_transfer::TASK_HISTORY, native_client::ClientError};
+use crate::{file_transfer::{FileState, TASK_HISTORY}, native_client::ClientError};
 
 /// The source objects behind one picker or drop result.
 pub struct OwnedFileSelection(Vec<Root>);
@@ -117,21 +117,55 @@ impl DropCompletion {
 }
 
 struct FileShare {
-    drop_completion: Option<DropCompletion>,
+    drop: Option<DropResult>,
     id: u64,
     peer: String,
     items: Mutex<Vec<FileShareItem>>,
+}
+
+struct DropResult {
+    original_id: String,
+    hidden: Mutex<BTreeSet<usize>>,
+    sender: tokio::sync::watch::Sender<Option<DropOutcome>>,
 }
 
 #[derive(Default)]
 pub(super) struct FileShares(Mutex<VecDeque<Arc<FileShare>>>);
 
 impl FileShares {
+    pub(super) fn remove_task(&self, id: &str) {
+        let mut groups = self.0.lock().unwrap();
+        if let Some(index) = groups.iter().position(|group| {
+            let mut items = group.items.lock().unwrap();
+            let Some(index) = items.iter().position(|item| item.task_id == id) else {
+                return false;
+            };
+            if let Some(result) = &group.drop {
+                let item = &mut items[index];
+                result.hidden.lock().unwrap().insert(item.entry_id);
+                // Removing a saved row does not change the result of the
+                // accepted drop. An abandoned, unfinished item cannot succeed.
+                if matches!(&item.outcome, FileShareItemOutcome::Task { status }
+                    if status.state == FileState::Paused && !status.can_check_saved)
+                {
+                    item.outcome = FileShareItemOutcome::NotStarted { reason: FileError::Cancelled };
+                }
+                group.publish_drop_result(&items);
+                return false;
+            }
+            items.remove(index);
+            items.is_empty()
+        }) {
+            groups.remove(index);
+        }
+    }
+
     pub(super) fn update_task(&self, status: FileTaskStatus) {
         for group in self.0.lock().unwrap().iter() {
             let mut items = group.items.lock().unwrap();
             if let Some(item) = items.iter_mut().find(|item| item.task_id == status.id) {
                 item.outcome = FileShareItemOutcome::Task { status: Box::new(status) };
+                group.publish_drop_result(&items);
                 return;
             }
         }
@@ -163,17 +197,10 @@ impl NativeFiles {
 
     pub(crate) fn drop_completion(&self, peer: &str, id: &str) -> Option<DropCompletion> {
         let groups = self.shares.0.lock().unwrap();
-        let group = groups.iter().find(|group| {
-            group.peer == peer
-                && group.drop_completion.is_some()
-                && group
-                    .items
-                    .lock()
-                    .unwrap()
-                    .first()
-                    .is_some_and(|item| item.task_id == id)
+        let result = groups.iter().find_map(|group| {
+            group.drop.as_ref().filter(|result| group.peer == peer && result.original_id == id)
         })?;
-        group.drop_completion.clone()
+        Some(DropCompletion(result.sender.subscribe()))
     }
 
     fn run_share(
@@ -188,9 +215,11 @@ impl NativeFiles {
         let peer = address.id.to_string();
         self.check_send(&peer)?;
         let group = Arc::new(FileShare {
-            drop_completion: drop_result
-                .as_ref()
-                .map(|result| DropCompletion(result.subscribe())),
+            drop: drop_result.map(|sender| DropResult {
+                original_id: selection.0.first().expect("nonempty selection").task_id.clone(),
+                hidden: Default::default(),
+                sender,
+            }),
             id,
             peer,
             items: Mutex::new(
@@ -231,24 +260,9 @@ impl NativeFiles {
         let service = self.clone();
         jobs.retain(|job| !job.is_finished());
         jobs.push(tokio::spawn(async move {
-            let mut result = None;
             for (entry_id, file) in selection.0.into_iter().enumerate() {
-                let item = group
-                    .send_item(
-                        &service,
-                        &resources,
-                        &address,
-                        entry_id,
-                        file,
-                        drop_result.is_some(),
-                    )
-                    .await;
-                if result.as_ref().is_none_or(Result::is_ok) {
-                    result = Some(item);
-                }
-            }
-            if let Some(done) = drop_result {
-                done.send_replace(result);
+                let _ = group.send_item(&service, &resources, &address, entry_id, file, group.drop.is_some()).await;
+                group.publish_drop_result(&group.items.lock().unwrap());
             }
         }));
         Ok(())
@@ -258,9 +272,14 @@ impl NativeFiles {
         let groups = self.shares.0.lock().unwrap();
         groups
             .iter()
-            .map(|group| {
+            .filter_map(|group| {
                 let state = group.items.lock().unwrap();
                 let mut items = state.clone();
+                if let Some(drop) = &group.drop {
+                    let hidden = drop.hidden.lock().unwrap();
+                    items.retain(|item| !hidden.contains(&item.entry_id));
+                }
+                if items.is_empty() { return None; }
                 for item in &mut items {
                     if let FileShareItemOutcome::Task { status } = &mut item.outcome
                         && !status.state.terminal()
@@ -269,11 +288,11 @@ impl NativeFiles {
                         **status = current;
                     }
                 }
-                FileShareStatus {
+                Some(FileShareStatus {
                     id: group.id,
                     peer: group.peer.clone(),
                     items,
-                }
+                })
             })
             .collect()
     }
@@ -304,6 +323,28 @@ impl NativeFiles {
 }
 
 impl FileShare {
+    fn publish_drop_result(&self, items: &[FileShareItem]) {
+        let Some(drop) = &self.drop else { return };
+        let mut outcome = None;
+        for item in items {
+            let item_result = match &item.outcome {
+                FileShareItemOutcome::Queued { .. } => { drop.sender.send_replace(None); return; }
+                FileShareItemOutcome::InvalidSource { .. } => Err(FileError::SourceFailed),
+                FileShareItemOutcome::FailedToStart { reason } | FileShareItemOutcome::NotStarted { reason } => Err(*reason),
+                FileShareItemOutcome::Task { status } => match status.state {
+                    FileState::Complete => Ok(status.receipt.clone().expect("complete task has receipt")),
+                    FileState::Paused => Err(FileError::Paused),
+                    state if state.active() => { drop.sender.send_replace(None); return; }
+                    _ => Err(status.error.unwrap_or(FileError::Interrupted)),
+                },
+            };
+            if outcome.as_ref().is_none_or(Result::is_ok) {
+                outcome = Some(item_result);
+            }
+        }
+        drop.sender.send_replace(outcome);
+    }
+
     async fn send_item(
         &self,
         service: &Arc<NativeFiles>,
@@ -317,20 +358,21 @@ impl FileShare {
             Ok(source) => source,
             Err(detail) => {
                 let mut items = self.items.lock().unwrap();
-                if matches!(items[entry_id].outcome, FileShareItemOutcome::Queued { .. }) {
-                    items[entry_id].outcome = FileShareItemOutcome::InvalidSource { detail };
+                let item = items.iter_mut().find(|item| item.entry_id == entry_id).expect("queued share entry");
+                if matches!(item.outcome, FileShareItemOutcome::Queued { .. }) {
+                    item.outcome = FileShareItemOutcome::InvalidSource { detail };
                 }
                 return Err(FileError::SourceFailed);
             }
         };
-        let task_id = self.items.lock().unwrap()[entry_id].task_id.clone();
+        let task_id = file.task_id;
         let mut task = FileTaskStatus::new(task_id, "send", self.peer.clone(), file.name, file.size);
         task.directory = matches!(source, Outgoing::Directory(_));
         let cancel = loop {
             {
                 // Starting and cancelling an item take the same group lock.
                 let mut items = self.items.lock().unwrap();
-                let outcome = &mut items[entry_id].outcome;
+                let outcome = &mut items.iter_mut().find(|item| item.entry_id == entry_id).expect("queued share entry").outcome;
                 let FileShareItemOutcome::Queued { waiting_for_slot } = outcome else {
                     return Err(FileError::Cancelled);
                 };
@@ -367,7 +409,7 @@ impl FileShare {
             .tasks
             .finish_with(&task.id, &result, FileTaskStatus::clone)
             .expect("a running send owns its task slot until it finishes");
-        items[entry_id].outcome = FileShareItemOutcome::Task {
+        items.iter_mut().find(|item| item.entry_id == entry_id).expect("running share entry").outcome = FileShareItemOutcome::Task {
             status: Box::new(status),
         };
         result

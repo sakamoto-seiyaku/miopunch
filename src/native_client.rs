@@ -370,13 +370,14 @@ impl NativeClientRuntime {
         resources_config.validate_contact_facilities()?;
         ResourceEndpoint::validate_contact_timeout(Duration::from_millis(resources_config.maintenance.contact_timeout_ms))?;
         let forwarding = crate::native_forwarding::NativeForwarding::new(node.admission_gate().clone(), resources_config.business_channel, service_handles.clone())?;
+        crate::native_custody::validate(&node)?;
+        let mut services = crate::native_services::NativeServices::load(&node).await?;
         let files = Arc::new(crate::native_file_transfer::NativeFiles::open(
             node.admission_gate().clone(),
             forwarding.channel_budget.clone(),
             &node.directory,
+            services.guest.as_ref().map(crate::service_policy::GuestInvitation::id),
         )?);
-        crate::native_custody::validate(&node)?;
-        let mut services = crate::native_services::NativeServices::load(&node).await?;
         let desktop_input = crate::native_desktop_input::NativeDesktopInput::open(node.directory.join("desktop-input.json"))?;
         services.declare_desktop_input(&node, &files, desktop_input.capability()).await?;
         services.declare_files(&node, &files, false).await?;
@@ -528,6 +529,18 @@ impl NativeClientRuntime {
                                 }
                             }
                             files.expire_partials().await;
+                        }
+                    });
+                }
+                {
+                    let files = files.clone();
+                    let resources = resources.clone();
+                    background.spawn(async move {
+                        let mut check = tokio::time::interval(Duration::from_secs(10));
+                        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            check.tick().await;
+                            files.reconcile_receives(&resources).await;
                         }
                     });
                 }
@@ -1157,13 +1170,19 @@ impl NativeClient {
     /// Continue the paused task with its still-selected source and original peer.
     pub async fn continue_file(&self, id: &str) -> Result<(), ClientError> {
         let runtime = self.ready_file_sender().await?;
-        Ok(runtime.files.continue_send(runtime.resources.clone(), id, None)?)
+        Ok(runtime.files.continue_send(runtime.resources.clone(), id, None, false)?)
     }
 
     /// Use a newly selected source only if it matches the paused task's content.
     pub async fn continue_file_from_path(&self, id: &str, path: PathBuf) -> Result<(), ClientError> {
         let runtime = self.ready_file_sender().await?;
-        Ok(runtime.files.continue_send(runtime.resources.clone(), id, Some(path))?)
+        Ok(runtime.files.continue_send(runtime.resources.clone(), id, Some(path), false)?)
+    }
+
+    /// Ask whether the receiving device saved the original task. This never uploads a file.
+    pub async fn check_file_result(&self, id: &str) -> Result<(), ClientError> {
+        let runtime = self.ready_file_sender().await?;
+        Ok(runtime.files.continue_send(runtime.resources.clone(), id, None, true)?)
     }
 
     /// Look up the file or directory that was published by a completed receive.
@@ -1181,6 +1200,16 @@ impl NativeClient {
         }
         Ok(path.to_owned())
     }
+    /// Forget a paused or completed outgoing task without contacting its recipient.
+    pub fn abandon_file(&self, id: &str) -> Result<(), ClientError> {
+        Ok(self.runtime().files.abandon(id)?)
+    }
+
+    /// Remove only the staging object owned by this paused incoming task.
+    pub async fn clear_file_partial(&self, id: &str) -> Result<(), ClientError> {
+        Ok(self.runtime().files.clear_receive(id, None).await?)
+    }
+
     pub fn cancel_file(&self, id: &str) -> Result<bool, ClientError> {
         let client_runtime = self.runtime();
         Ok(client_runtime.files.cancel(id)?)

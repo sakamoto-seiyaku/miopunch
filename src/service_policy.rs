@@ -447,6 +447,23 @@ impl ServiceAccess {
     pub fn guest_pairs(&self) -> Vec<([u8; 32], u64)> {
         self.guest_pairs_for(Service::Files)
     }
+    /// Bind a dedicated file receive to one signed grant so a later
+    /// invitation to the same identity cannot extend cleanup authorization.
+    pub(crate) fn permits_file_guest(&self, peer: VerifyingKey, grant: Hash) -> bool {
+        if self.member(self.local) && self.member(peer) {
+            return false;
+        }
+        self.ledger.guests.get(&grant).is_some_and(|entry| {
+            let guest = &entry.status;
+            let Some(node) = guest.guest else { return false };
+            guest.service == Service::Files
+                && (self.local == guest.provider && peer == node
+                    || self.local == node && peer == guest.provider)
+                && !self.ledger.rule(guest.provider, Service::Files).rule.denied.contains(&node)
+                && self.ledger.invitation_live(entry, &self.auth, now())
+        })
+    }
+
     pub fn guest_pairs_for(&self, service: Service) -> Vec<([u8; 32], u64)> {
         let current = now();
         let pairs = self

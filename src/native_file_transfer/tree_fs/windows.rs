@@ -184,6 +184,22 @@ pub(in super::super) fn remove(parent: &File, name: &str, is_dir: bool) -> io::R
         nt::FILE_NON_DIRECTORY_FILE
     };
     let file = child(parent, name, DELETE, nt::FILE_OPEN, kind)?;
+    mark_for_removal(&file)
+}
+pub(in super::super) fn remove_owned(
+    parent: &File,
+    name: &str,
+    is_dir: bool,
+    expected: super::super::FileIdentity,
+) -> io::Result<bool> {
+    let file = child(parent, name, GENERIC_READ | DELETE, nt::FILE_OPEN, 0)?;
+    if super::super::file_identity(&file)? != expected || file.metadata()?.is_dir() != is_dir {
+        return Ok(false);
+    }
+    mark_for_removal(&file)?;
+    Ok(true)
+}
+fn mark_for_removal(file: &File) -> io::Result<()> {
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
     if unsafe {
         SetFileInformationByHandle(

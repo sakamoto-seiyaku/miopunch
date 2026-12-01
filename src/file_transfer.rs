@@ -13,6 +13,7 @@ use futures_util::FutureExt;
 use iroh::endpoint::{Connection, ReadError};
 use n0_future::time::{Instant, sleep, timeout};
 use serde::{Deserialize, Serialize};
+use p2panda_core::Hash;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
@@ -102,6 +103,8 @@ pub enum FileError {
     ResultUnconfirmed,
     #[error("rejected")]
     Rejected,
+    #[error("restart_required")]
+    RestartRequired,
     #[error("unknown_task")]
     UnknownTask,
 }
@@ -267,6 +270,11 @@ pub(crate) enum FileRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum FileFollowUp {
     CheckResult { offer: FileOffer },
+    CheckSender {
+        task: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        guest_grant: Option<p2panda_core::Hash>,
+    },
     Resume { offer: FileOffer },
 }
 
@@ -278,6 +286,121 @@ pub(crate) enum ReceiveResult {
     Pending,
     Resumable,
     Unknown,
+    RestartRequired,
+}
+
+#[derive(Default)]
+pub(crate) enum ReceiveCleanup {
+    #[default]
+    Untracked,
+    Clearing,
+    Cleared,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum FileScope {
+    New,
+    Original(Option<Hash>),
+}
+
+impl FileScope {
+    pub(crate) fn require(self, grant: Option<Hash>) -> Result<(), FileError> {
+        match self {
+            Self::Original(original) if original != grant => Err(FileError::Rejected),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct GuestFileOpen {
+    invitation: Option<Hash>,
+}
+
+/// The guest has one selected invitation in its profile. The provider can
+/// verify that exact signed grant, but must never choose one for the guest.
+pub(crate) async fn open_guest_files(
+    stream: &mut DataStream,
+    local_invitation: Option<Hash>,
+    expected: FileScope,
+    permitted: impl FnOnce(Hash) -> bool,
+) -> Result<Hash, FileError> {
+    stream.write_control(&GuestFileOpen { invitation: local_invitation }).await.map_err(wire)?;
+    let reply: GuestFileOpen = stream.read_control().await.map_err(wire)?;
+    let grant = reply.invitation.ok_or(FileError::Rejected)?;
+    expected.require(Some(grant))?;
+    if local_invitation.is_some_and(|local| local != grant) || !permitted(grant) {
+        return Err(FileError::Rejected);
+    }
+    Ok(grant)
+}
+
+pub(crate) async fn accept_guest_files(
+    stream: &mut DataStream,
+    local_invitation: Option<Hash>,
+    permitted: impl FnOnce(Hash) -> bool,
+) -> Result<Hash, FileError> {
+    let request: GuestFileOpen = stream.read_control().await.map_err(wire)?;
+    let invitation = match (local_invitation, request.invitation) {
+        (Some(grant), None) | (None, Some(grant)) => Some(grant),
+        _ => None,
+    }.filter(|grant| permitted(*grant));
+    stream.write_control(&GuestFileOpen { invitation }).await.map_err(wire)?;
+    if invitation.is_none() {
+        let _ = stream.finish();
+    }
+    invitation.ok_or(FileError::Rejected)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SenderRetention {
+    Retained,
+    NotRetained,
+}
+
+pub(crate) async fn answer_sender(
+    mut stream: DataStream,
+    retains: impl FnOnce(&str, Option<p2panda_core::Hash>) -> Option<bool>,
+) {
+    let Ok(FileFollowUp::CheckSender { task, guest_grant }) = stream.read_control::<FileFollowUp>().await else { return };
+    write_sender_retention(&mut stream, task, guest_grant, retains).await;
+}
+
+async fn write_sender_retention(
+    stream: &mut DataStream,
+    task: String,
+    guest_grant: Option<p2panda_core::Hash>,
+    retains: impl FnOnce(&str, Option<p2panda_core::Hash>) -> Option<bool>,
+) {
+    if task.len() != 32 || !task.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+        return;
+    }
+    let Some(retained) = retains(&task, guest_grant) else { return };
+    let answer = if retained { SenderRetention::Retained } else { SenderRetention::NotRetained };
+    let _ = stream.write_control(&answer).await;
+    let _ = stream.finish();
+}
+
+/// Absence of a response is never evidence that the sender abandoned the task.
+pub(crate) async fn sender_released<T, Open>(
+    task: &TaskIdentity,
+    budget: Duration,
+    open: impl FnOnce(Instant) -> Open,
+) -> bool
+where
+    Open: Future<Output = Result<(SendStream<T>, DataStream), FileError>>,
+{
+    let probe = async {
+        let (_owner, mut stream) = open(Instant::now() + budget).await?;
+        stream.write_control(&FileFollowUp::CheckSender {
+            task: task.offer.id.clone(),
+            guest_grant: task.guest_grant,
+        }).await.map_err(wire)?;
+        stream.finish().map_err(wire)?;
+        stream.read_control::<SenderRetention>().await.map_err(wire)
+    };
+    matches!(timeout(budget, probe).await, Ok(Ok(SenderRetention::NotRetained)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -291,9 +414,34 @@ enum ReceiveMode {
 pub(crate) struct ReceiveOffer {
     pub(crate) offer: FileOffer,
     mode: ReceiveMode,
+    guest_grant: Option<Hash>,
 }
 
 impl FileRequest {
+    /// Dedicated guest streams carry file requests directly rather than in a
+    /// member pair. The existing scoped Files grant still gates this lookup.
+    pub(crate) async fn transfer_or_check_sender(
+        self,
+        stream: &mut DataStream,
+        retains: impl FnOnce(&str, Option<p2panda_core::Hash>) -> Option<bool>,
+    ) -> Option<Self> {
+        match self {
+            Self::FollowUp(FileFollowUp::CheckSender { task, guest_grant }) => {
+                write_sender_retention(stream, task, guest_grant, retains).await;
+                None
+            }
+            request => Some(request),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn follow_up_offer(&self) -> Option<&FileOffer> {
+        match self {
+            Self::FollowUp(FileFollowUp::CheckResult { offer } | FileFollowUp::Resume { offer }) => Some(offer),
+            Self::Offer(_) | Self::FollowUp(FileFollowUp::CheckSender { .. }) => None,
+        }
+    }
+
     /// Handle a lookup without entering the receive, approval or storage path.
     pub(crate) async fn transfer_or_answer(
         self,
@@ -301,13 +449,33 @@ impl FileRequest {
         tasks: &FileTasks,
         peer: &str,
         permitted: bool,
+        guest_grant: Option<Hash>,
+        cleanup: impl FnOnce(&FileOffer) -> ReceiveCleanup,
     ) -> Option<ReceiveOffer> {
         let (offer, mode) = match self {
             Self::Offer(offer) => (offer, ReceiveMode::Offer),
-            Self::FollowUp(FileFollowUp::Resume { offer }) => (offer, ReceiveMode::Retained),
+            Self::FollowUp(FileFollowUp::Resume { offer }) => {
+                if permitted {
+                    let reason = match cleanup(&offer) {
+                        ReceiveCleanup::Cleared => Some(FileError::RestartRequired),
+                        ReceiveCleanup::Clearing => Some(FileError::Busy),
+                        ReceiveCleanup::Untracked => None,
+                    };
+                    if let Some(reason) = reason {
+                        let _ = stream.write_control(&Reply::Failed { reason }).await;
+                        let _ = stream.finish();
+                        return None;
+                    }
+                }
+                (offer, ReceiveMode::Retained)
+            },
             Self::FollowUp(FileFollowUp::CheckResult { offer }) => {
                 let outcome = if permitted {
-                    tasks.receive_result(&offer, peer)
+                    match cleanup(&offer) {
+                        ReceiveCleanup::Cleared => ReceiveResult::RestartRequired,
+                        ReceiveCleanup::Clearing => ReceiveResult::Pending,
+                        ReceiveCleanup::Untracked => tasks.receive_result(&offer, peer, guest_grant),
+                    }
                 } else {
                     ReceiveResult::Unknown
                 };
@@ -315,8 +483,9 @@ impl FileRequest {
                 let _ = stream.finish();
                 return None;
             }
+            Self::FollowUp(FileFollowUp::CheckSender { .. }) => return None,
         };
-        Some(ReceiveOffer { offer, mode })
+        Some(ReceiveOffer { offer, mode, guest_grant })
     }
 }
 
@@ -331,7 +500,7 @@ impl ReceiveOffer {
         peer: &str,
         require_approval: bool,
     ) -> Result<ReceiveReservation<'a>, FileError> {
-        tasks.reserve_receive(&self.offer, peer, require_approval, self.mode)
+        tasks.reserve_receive(&self.offer, peer, require_approval, self.mode, self.guest_grant)
     }
 }
 
@@ -572,12 +741,13 @@ impl SendError {
 /// Member flows keep their shared QUIC connection open.
 pub(crate) struct SendStream<T> {
     pub(crate) connection: T,
+    guest_grant: Option<Hash>,
     end: fn(&T),
 }
 
 impl<T> SendStream<T> {
-    pub(crate) fn new(connection: T, end: fn(&T)) -> Self {
-        Self { connection, end }
+    pub(crate) fn new(connection: T, guest_grant: Option<Hash>, end: fn(&T)) -> Self {
+        Self { connection, guest_grant, end }
     }
 }
 impl<T> Drop for SendStream<T> {
@@ -707,6 +877,7 @@ where
             return Err(if resume { FileError::Paused } else { FileError::NotSent });
         }
     };
+    tasks.bind_send_scope(&offer.id, owner.guest_grant);
     tasks.transport(&offer.id, Some(&owner.connection));
     let mut progress = SendProgress { tasks, offer, journal, accepted: false, commit_possible: false };
     let started = if resume {
@@ -725,7 +896,7 @@ where
         Ok(receipt) => { tasks.clear_transport(&offer.id); return Ok(receipt); }
         Err(SendError::Failed(reason)) => {
             tasks.clear_transport(&offer.id);
-            if resume && matches!(reason, FileError::UnknownTask | FileError::Busy | FileError::Rejected | FileError::AccessRevoked | FileError::ServiceDisabled) {
+            if resume && matches!(reason, FileError::UnknownTask | FileError::RestartRequired | FileError::Busy | FileError::Rejected | FileError::AccessRevoked | FileError::ServiceDisabled) {
                 tasks.update(&offer.id, |status| status.error = Some(reason));
                 return Err(FileError::Paused);
             }
@@ -752,6 +923,11 @@ where
     tasks.update(&offer.id, |status| status.state = FileState::CheckingResult);
     match lookup_result(&mut open, offer, Instant::now() + budget).await {
         ReceiveResult::Saved { receipt } => checked_receipt(offer, receipt).map_err(|_| FileError::ResultUnconfirmed),
+        ReceiveResult::RestartRequired if resume => {
+            tasks.update(&offer.id, |status| status.error = Some(FileError::RestartRequired));
+            Err(FileError::Paused)
+        }
+        ReceiveResult::RestartRequired => Err(FileError::ResultUnconfirmed),
         ReceiveResult::Failed { reason } => Err(match SendError::reply(reason) {
             SendError::Failed(reason) => reason,
             SendError::Unconfirmed(_) => FileError::ResultUnconfirmed,
@@ -807,6 +983,7 @@ where
 
 pub(crate) enum ContinueFrom {
     Partial,
+    RestartRequired,
     Settled(Result<FileReceipt, FileError>),
     Unconfirmed,
 }
@@ -825,6 +1002,7 @@ where
             Err(_) => ContinueFrom::Unconfirmed,
         },
         ReceiveResult::Resumable => ContinueFrom::Partial,
+        ReceiveResult::RestartRequired => ContinueFrom::RestartRequired,
         ReceiveResult::Failed { reason } => ContinueFrom::Settled(Err(reason)),
         ReceiveResult::Unknown | ReceiveResult::Pending => ContinueFrom::Unconfirmed,
     }
@@ -1376,6 +1554,8 @@ pub struct FileTaskStatus {
     #[serde(serialize_with = "serialize_local_path")]
     pub local_path: Option<PathBuf>,
     pub error: Option<FileError>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_check_saved: bool,
     pub transport: Option<serde_json::Value>,
 }
 impl FileTaskStatus {
@@ -1394,6 +1574,7 @@ impl FileTaskStatus {
             receipt: None,
             local_path: None,
             error: None,
+            can_check_saved: false,
             transport: None,
         }
     }
@@ -1450,6 +1631,17 @@ struct Entry {
     approval: Option<Arc<Approval>>,
     offer: Option<FileOffer>,
     receive_owner: bool,
+    removing: bool,
+    retained_send: bool,
+    guest_grant: Option<p2panda_core::Hash>,
+}
+impl Entry {
+    fn identity(&self, offer: &FileOffer) -> TaskIdentity {
+        TaskIdentity {
+            guest_grant: self.guest_grant,
+            ..TaskIdentity::from_task(offer, &self.status)
+        }
+    }
 }
 struct Approval {
     decision: Mutex<Option<bool>>,
@@ -1569,11 +1761,81 @@ impl Drop for ReceiveReservation<'_> {
     }
 }
 
+pub(crate) struct TaskRemoval<'a> {
+    tasks: &'a FileTasks,
+    id: String,
+}
+
+impl TaskRemoval<'_> {
+    pub(crate) fn finish(self) {
+        self.tasks.0.lock().unwrap().retain(|entry| entry.status.id != self.id);
+    }
+}
+
+impl Drop for TaskRemoval<'_> {
+    fn drop(&mut self) {
+        if let Some(entry) = self.tasks.0.lock().unwrap().iter_mut().find(|entry| entry.status.id == self.id) {
+            entry.removing = false;
+        }
+    }
+}
+
 impl FileTasks {
+    pub(crate) fn begin_removal(&self, id: &str, peer: Option<&str>, receive: bool) -> Result<TaskRemoval<'_>, FileError> {
+        let mut entries = self.0.lock().unwrap();
+        let direction = if receive { "receive" } else { "send" };
+        let entry = entries.iter_mut().find(|entry| {
+            entry.status.id == id && entry.status.direction == direction
+                && peer.is_none_or(|peer| entry.status.peer == peer)
+        }).ok_or(FileError::UnknownTask)?;
+        let eligible = if receive { entry.status.state == FileState::Paused }
+            else { entry.status.state == FileState::Paused || entry.status.state.terminal() };
+        if !eligible || entry.receive_owner || entry.removing {
+            return Err(FileError::Busy);
+        }
+        entry.removing = true;
+        Ok(TaskRemoval { tasks: self, id: id.to_owned() })
+    }
+
+    pub(crate) fn paused_receives(&self) -> Vec<TaskIdentity> {
+        self.0.lock().unwrap().iter()
+            .filter(|entry| entry.status.direction == "receive" && entry.status.state == FileState::Paused
+                && !entry.receive_owner && !entry.removing)
+            .filter_map(|entry| entry.offer.as_ref().map(|offer| entry.identity(offer))).collect()
+    }
+
+    pub(crate) fn retains_send(&self, id: &str, peer: &str, guest_grant: Option<Hash>) -> Option<bool> {
+        let entries = self.0.lock().unwrap();
+        match entries.iter().find(|entry| {
+            entry.status.id == id && entry.status.peer == peer && entry.status.direction == "send"
+        }) {
+            Some(entry) if entry.guest_grant == guest_grant => Some(true),
+            // A different invitation proves neither absence nor authority.
+            Some(_) => None,
+            None => Some(false),
+        }
+    }
+
+    pub(crate) fn guest_grant(&self, id: &str) -> Option<Hash> {
+        self.0.lock().unwrap().iter().find(|entry| entry.status.id == id)?.guest_grant
+    }
+
+    pub(crate) fn send_scope(&self, id: &str) -> FileScope {
+        let entries = self.0.lock().unwrap();
+        entries.iter().find(|entry| entry.status.id == id && entry.status.attempts > 0)
+            .map_or(FileScope::New, |entry| FileScope::Original(entry.guest_grant))
+    }
+
+    fn bind_send_scope(&self, id: &str, grant: Option<Hash>) {
+        if let Some(entry) = self.0.lock().unwrap().iter_mut().find(|entry| entry.status.id == id) {
+            entry.guest_grant = grant;
+        }
+    }
+
     pub(crate) fn durable_identity(&self, offer: &FileOffer) -> Result<TaskIdentity, FileError> {
         self.0.lock().unwrap().iter()
             .find(|entry| entry.status.id == offer.id)
-            .map(|entry| TaskIdentity::from_task(offer, &entry.status))
+            .map(|entry| entry.identity(offer))
             .ok_or(FileError::UnknownTask)
     }
 
@@ -1581,7 +1843,7 @@ impl FileTasks {
         self.0.lock().unwrap().iter()
             .find(|entry| entry.status.id == offer.id)
             .map(|entry| SendCheckpoint {
-                identity: TaskIdentity::from_task(offer, &entry.status), bytes: entry.status.bytes,
+                identity: entry.identity(offer), bytes: entry.status.bytes,
                 resumed: entry.status.resumed_bytes, commit_possible,
             })
             .ok_or(FileError::UnknownTask)
@@ -1595,6 +1857,10 @@ impl FileTasks {
             *result = Err(FileError::Paused);
         }
         if *result == Err(FileError::Paused) || durable && commit_possible && *result == Err(FileError::ResultUnconfirmed) {
+            if let Some(entry) = self.0.lock().unwrap().iter_mut().find(|entry| entry.status.id == offer.id) {
+                entry.retained_send = true;
+                entry.status.can_check_saved = durable && commit_possible;
+            }
             let checkpoint = durable.then(|| self.send_checkpoint(offer, commit_possible)).transpose()?;
             return Ok(AfterSend::Keep(checkpoint));
         }
@@ -1622,6 +1888,7 @@ impl FileTasks {
             TaskRecord::Send { checkpoint, .. } => {
                 status.bytes = checkpoint.bytes;
                 status.resumed_bytes = checkpoint.resumed;
+                status.can_check_saved = checkpoint.commit_possible;
                 status.error = if checkpoint.commit_possible { Some(FileError::ResultUnconfirmed) }
                     else { source_required.then_some(FileError::SourceFailed) };
             }
@@ -1631,10 +1898,17 @@ impl FileTasks {
                 status.state = FileState::Complete;
                 status.receipt = Some(receipt.clone());
             }
-            TaskRecord::Publishing { .. } => return Err(FileError::SaveFailed),
+            TaskRecord::Cleared { staging: Some((checkpoint, _)), .. } => {
+                status.bytes = checkpoint.offset;
+                status.error = Some(FileError::SaveFailed);
+            }
+            TaskRecord::Publishing { .. } | TaskRecord::Cleared { staging: None, .. } => return Err(FileError::SaveFailed),
         }
         let mut entries = self.0.lock().unwrap();
         Self::insert(&mut entries, status, (!send).then(|| offer.clone()), None, false)?;
+        let entry = entries.back_mut().expect("restored task");
+        entry.retained_send = send;
+        entry.guest_grant = identity.guest_grant;
         Ok(())
     }
 
@@ -1686,8 +1960,11 @@ impl FileTasks {
         }
         let entry = entries.iter_mut().find(|entry| entry.status.id == id && entry.status.direction == "send")
             .ok_or(FileError::UnknownTask)?;
-        if entry.status.state != FileState::Paused {
+        if !matches!(entry.status.state, FileState::Paused | FileState::ResultUnconfirmed) || entry.removing {
             return Err(FileError::Busy);
+        }
+        if entry.status.error == Some(FileError::RestartRequired) {
+            return Err(FileError::RestartRequired);
         }
         entry.cancel = CancellationToken::new();
         entry.status.state = FileState::Preparing;
@@ -1715,7 +1992,7 @@ impl FileTasks {
         if entries.len() == TASK_HISTORY {
             let index = entries
                 .iter()
-                .position(|entry| entry.status.state.terminal() && !entry.receive_owner)
+                .position(|entry| entry.status.state.terminal() && !entry.receive_owner && !entry.removing && !entry.retained_send)
                 .ok_or(FileError::Busy)?;
             entries.remove(index);
         }
@@ -1728,6 +2005,9 @@ impl FileTasks {
             approval,
             offer,
             receive_owner,
+            removing: false,
+            retained_send: false,
+            guest_grant: None,
         });
         Ok(cancel)
     }
@@ -1739,7 +2019,7 @@ impl FileTasks {
         offer: &FileOffer,
         peer: &str,
     ) -> Result<ReceiveReservation<'_>, FileError> {
-        self.reserve_receive(offer, peer, true, ReceiveMode::Direct)
+        self.reserve_receive(offer, peer, true, ReceiveMode::Direct, None)
     }
 
     fn reserve_receive(
@@ -1748,6 +2028,7 @@ impl FileTasks {
         peer: &str,
         require_approval: bool,
         mode: ReceiveMode,
+        guest_grant: Option<Hash>,
     ) -> Result<ReceiveReservation<'_>, FileError> {
         offer.validate()?;
         let mut entries = self.0.lock().unwrap();
@@ -1776,6 +2057,7 @@ impl FileTasks {
             // Publish the bounded entry and its owner in the same critical
             // section; cancellation can never observe an unowned reservation.
             Self::insert(&mut entries, status, Some(offer.clone()), approval, true)?;
+            entries.back_mut().expect("inserted receive").guest_grant = guest_grant;
         }
         {
             let at_capacity = !fresh
@@ -1787,11 +2069,11 @@ impl FileTasks {
             let previous = entry.status.state;
             if !fresh {
                 if entry.status.peer != peer || entry.status.direction != "receive"
-                    || entry.offer.as_ref() != Some(offer)
+                    || entry.offer.as_ref() != Some(offer) || entry.guest_grant != guest_grant
                 {
                     return Err(if mode == ReceiveMode::Direct { FileError::Busy } else { FileError::Rejected });
                 }
-                if mode == ReceiveMode::Offer || entry.receive_owner {
+                if mode == ReceiveMode::Offer || entry.receive_owner || entry.removing {
                     return Err(FileError::Busy);
                 }
                 if entry.cancel.is_cancelled()
@@ -1855,19 +2137,23 @@ impl FileTasks {
         offer: &FileOffer,
         peer: &str,
     ) -> Result<ReceiveReservation<'_>, FileError> {
-        self.reserve_receive(offer, peer, false, ReceiveMode::Direct)
+        self.reserve_receive(offer, peer, false, ReceiveMode::Direct, None)
     }
 
     /// This is a read-only, scoped lookup: a missing, evicted or different
     /// identity does not reserve a slot, prompt a guest, or open a sink.
-    pub(crate) fn receive_result(&self, offer: &FileOffer, peer: &str) -> ReceiveResult {
+    pub(crate) fn receive_result(&self, offer: &FileOffer, peer: &str, guest_grant: Option<Hash>) -> ReceiveResult {
         let entries = self.0.lock().unwrap();
         let Some(entry) = entries
             .iter()
-            .find(|entry| entry.status.peer == peer && entry.offer.as_ref() == Some(offer))
+            .find(|entry| entry.status.direction == "receive" && entry.status.peer == peer
+                && entry.offer.as_ref() == Some(offer) && entry.guest_grant == guest_grant)
         else {
             return ReceiveResult::Unknown;
         };
+        if entry.removing {
+            return ReceiveResult::Pending;
+        }
         match &entry.status {
             FileTaskStatus {
                 receipt: Some(receipt),
@@ -1990,6 +2276,10 @@ impl FileTasks {
 
     fn finish_entry(entry: &mut Entry, result: &Result<FileReceipt, FileError>) {
         let status = &mut entry.status;
+        if !matches!(result, Err(FileError::Paused | FileError::ResultUnconfirmed)) {
+            entry.retained_send = false;
+            status.can_check_saved = false;
+        }
         match result {
             Ok(receipt) => {
                 status.state = FileState::Complete;

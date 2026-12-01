@@ -353,6 +353,78 @@ impl TreeSink {
         Ok((sink, hash, entries))
     }
 
+    pub fn clear_staging(
+        path: &Path, identity: FileIdentity, manifest: journal::TreeManifest, checkpoint: &ReceiveCheckpoint,
+    ) -> Result<(), FileError> {
+        let directory = path.parent().ok_or(FileError::SaveFailed)?;
+        let name = path.file_name().and_then(|name| name.to_str()).ok_or(FileError::SaveFailed)?;
+        let parent = fs::open_root(directory, true).map_err(storage_error)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if !metadata.is_dir() => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(storage_error(error)),
+            Ok(_) => (),
+        }
+        let root = match fs::open_staging(&parent, name) {
+            Ok(root) => root,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(storage_error(error)),
+        };
+        if file_identity(&root).map_err(storage_error)? != identity {
+            return Ok(()); // The former staging name is occupied by a different object.
+        }
+        let mut sink = Self {
+            staging: Some(Staging { parent, root, name: name.into() }),
+            destination: directory.join(&checkpoint.identity.offer.name),
+            entries: Vec::new(), current: None, saved: false, retained: true, manifest: None, pending: None,
+        };
+        // Include the entry recorded before a crash between creation and checkpoint.
+        // Only a positively identified manifest entry can be removed.
+        for index in 1..=checkpoint.next_entry {
+            let Some(record) = manifest.read(index)? else {
+                if index > checkpoint.entries() { break; }
+                return Err(FileError::SaveFailed);
+            };
+            let entry = record.entry;
+            if entry.id != index || entry.parent >= index {
+                return Err(FileError::SaveFailed);
+            }
+            let identity = match record.identity {
+                Some(identity) => identity,
+                None if index > checkpoint.entries() => {
+                    let parent = sink.directory(entry.parent)?;
+                    match fs::open_child(&parent, &entry.name) {
+                        // Size and filename do not prove which process created it.
+                        Ok(_) => return Err(FileError::SaveFailed),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                        Err(error) => return Err(storage_error(error)),
+                    }
+                }
+                None => return Err(FileError::SaveFailed),
+            };
+            sink.entries.push(CreatedEntry { parent: entry.parent, name: entry.name, kind: entry.kind, identity });
+        }
+        let stage = sink.staging.as_ref().expect("open staging directory");
+        stage.check_name(name)?;
+        // Crash recovery can see an already removed suffix. Walk backwards so
+        // parents are still available for the entries that have not been removed.
+        for entry in sink.entries.iter().rev() {
+            let parent = match sink.directory(entry.parent) {
+                Ok(parent) => parent,
+                Err(FileError::UnknownTask) => continue,
+                Err(reason) => return Err(reason),
+            };
+            match fs::remove_owned(&parent, &entry.name, entry.directory(), entry.identity) {
+                Ok(true) => (),
+                Ok(false) => return Err(FileError::SaveFailed),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(storage_error(error)),
+            }
+        }
+        fs::remove_owned(&stage.parent, name, true, identity)
+            .map(|_| ()).map_err(storage_error)
+    }
+
     pub async fn durable_checkpoint(&mut self, offset: u64) -> Result<journal::Location, FileError> {
         let stage = self.staging.as_ref().ok_or(FileError::UnknownTask)?;
         stage.check_name(&stage.name)?;

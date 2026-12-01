@@ -162,6 +162,7 @@ impl Journal {
                         && source.path.as_ref().is_none_or(|path| path.0.is_absolute())
                 }
                 Record::Receive { location, .. } => location.is_staging_path(),
+                Record::Cleared { staging, .. } => staging.as_ref().is_none_or(|(_, location)| location.is_staging_path()),
                 Record::Publishing {
                     location,
                     receipt,
@@ -227,6 +228,15 @@ impl Journal {
                     };
                 }
             }
+            if let Record::Cleared { identity, staging: Some((checkpoint, location)) } = &record {
+                let cleared = Record::Cleared { identity: identity.clone(), staging: None };
+                let saved = remove_staging(&directory, checkpoint, location).is_ok()
+                    && remove_manifest(&directory, &id).is_ok()
+                    && crate::native_files::write_private_atomic(&path, &serde_json::to_vec(&cleared)?).is_ok();
+                if saved {
+                    record = cleared;
+                }
+            }
             records.insert(id, (entry.metadata()?.modified()?, record));
         }
         Ok(Self(Arc::new(Store {
@@ -258,10 +268,52 @@ impl Journal {
         }
     }
 
+    pub fn cleanup(
+        &self, offer: &file_transfer::FileOffer, peer: &str, guest_grant: Option<p2panda_core::Hash>,
+    ) -> file_transfer::ReceiveCleanup {
+        use file_transfer::ReceiveCleanup;
+        match self.0.records.lock().unwrap().get(&offer.id) {
+            Some((_, Record::Cleared { identity, staging }))
+                if identity.offer == *offer && identity.peer == peer && identity.guest_grant == guest_grant => {
+                if staging.is_some() { ReceiveCleanup::Clearing } else { ReceiveCleanup::Cleared }
+            }
+            _ => ReceiveCleanup::Untracked,
+        }
+    }
+
+    pub fn cleared_tasks(&self) -> Vec<file_transfer::TaskIdentity> {
+        self.0.records.lock().unwrap().values().filter_map(|(_, record)| match record {
+            Record::Cleared { identity, staging: None } => Some(identity.clone()),
+            _ => None,
+        }).collect()
+    }
+
+    pub fn clear_partial(&self, id: &str) -> Result<(), FileError> {
+        let current = self.0.records.lock().unwrap().get(id).map(|(_, record)| record.clone());
+        let (checkpoint, location) = match current {
+            Some(Record::Receive { checkpoint, location }) => {
+                self.write(Record::Cleared {
+                    identity: checkpoint.identity.clone(), staging: Some((checkpoint.clone(), location.clone())),
+                })?;
+                (checkpoint, location)
+            }
+            Some(Record::Cleared { staging: Some(staging), .. }) => staging,
+            Some(Record::Cleared { staging: None, .. }) => return Ok(()),
+            _ => return Err(FileError::UnknownTask),
+        };
+        #[cfg(feature = "nat-lab-test-hooks")]
+        commit_fence("clear-intent", &checkpoint.identity.offer.name);
+        remove_staging(&self.0.directory, &checkpoint, &location)?;
+        remove_manifest(&self.0.directory, id).map_err(|_| FileError::SaveFailed)?;
+        self.write(Record::Cleared { identity: checkpoint.identity, staging: None })
+    }
+
     pub fn write(&self, record: Record) -> Result<(), FileError> {
         let mut records = self.0.records.lock().unwrap();
         let id = record.identity().offer.id.clone();
-        if !records.contains_key(&id) && records.len() >= file_transfer::TASK_HISTORY {
+        if !records.contains_key(&id)
+            && records.values().filter(|(_, record)| !matches!(record, Record::Cleared { staging: None, .. })).count() >= file_transfer::TASK_HISTORY
+        {
             let oldest = records
                 .iter()
                 .filter(|(_, (_, record))| matches!(record, Record::Saved { .. }))
@@ -274,10 +326,11 @@ impl Journal {
         let bytes = serde_json::to_vec(&record).map_err(|_| FileError::SaveFailed)?;
         crate::native_files::write_private_atomic(&self.path(&id), &bytes)
             .map_err(|_| FileError::SaveFailed)?;
-        if matches!(record, Record::Saved { .. }) {
+        let discard_manifest = matches!(record, Record::Saved { .. } | Record::Cleared { staging: None, .. });
+        records.insert(id.clone(), (SystemTime::now(), record));
+        if discard_manifest {
             remove_manifest(&self.0.directory, &id).map_err(|_| FileError::SaveFailed)?;
         }
-        records.insert(id, (SystemTime::now(), record));
         Ok(())
     }
 
@@ -288,6 +341,15 @@ impl Journal {
             records.remove(id);
         }
         remove_manifest(&self.0.directory, id).map_err(|_| FileError::SaveFailed)?;
+        Ok(())
+    }
+
+    pub fn forget_cleared(&self, id: &str) -> Result<(), FileError> {
+        let mut records = self.0.records.lock().unwrap();
+        if matches!(records.get(id), Some((_, Record::Cleared { staging: None, .. }))) {
+            self.remove_file(id)?;
+            records.remove(id);
+        }
         Ok(())
     }
 
@@ -325,6 +387,32 @@ impl Journal {
             destination: StoredPath(destination.to_owned()),
         })
     }
+}
+
+fn remove_staging(directory: &Path, checkpoint: &ReceiveCheckpoint, location: &Location) -> Result<(), FileError> {
+    let path = location.path();
+    let parent = path.parent().expect("validated staging parent");
+    match fs::symlink_metadata(parent) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(FileError::SaveFailed),
+        Ok(_) => (),
+    }
+    match location {
+        Location::File { identity, .. } => {
+            let directory = tree_fs::open_root(parent, true).map_err(|_| FileError::SaveFailed)?;
+            let name = path.file_name().and_then(|name| name.to_str()).expect("validated staging name");
+            match tree_fs::remove_owned(&directory, name, false, *identity) {
+                Ok(_) => (),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(_) => return Err(FileError::SaveFailed),
+            }
+        }
+        Location::Tree { identity, .. } => super::tree::TreeSink::clear_staging(
+            path, *identity, TreeManifest(directory.join(format!("{}.tree", checkpoint.identity.offer.id))), checkpoint,
+        )?,
+    }
+    crate::native_files::sync_directory(parent)
+        .map_err(|_| FileError::SaveFailed)
 }
 
 fn remove_manifest(directory: &Path, id: &str) -> io::Result<()> {

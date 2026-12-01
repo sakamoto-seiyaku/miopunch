@@ -176,6 +176,69 @@ async fn released_selection_saves_all_roots_only_in_the_chosen_folder() -> Resul
     );
     assert_eq!(fs::read_dir(&target)?.count(), 4);
     hold.finish()?;
+
+    #[cfg(feature = "nat-lab-test-hooks")]
+    {
+        use crate::file_transfer::{FileError, FileState};
+
+        let name = "paused-after-drop.bin";
+        let source = path.join(name);
+        let expected: Vec<u8> = (0..8 * 1024 * 1024).map(|offset| (offset % 251) as u8).collect();
+        fs::write(&source, &expected)?;
+        let selection = OwnedFileSelection::open(vec![source]).await?;
+        let offer = selection.drag_descriptor()?;
+        let task = offer.id().to_owned();
+        sender.runtime().desktop_input.state.lock().unwrap().released.insert(
+            task.clone(),
+            ReleasedSelection {
+                peer: to,
+                files: selection,
+                released_at: Instant::now(),
+                holder: Default::default(),
+            },
+        );
+        receiver.test_cut_file_after(name.to_owned(), 256 * 1024, true);
+        let outcome = input.receive_drop(from, offer, target.clone())?;
+        assert_eq!(tokio::time::timeout(Duration::from_secs(90), outcome).await??,
+            Err(FileError::Paused.to_string()));
+        let paused = receiver.file_tasks().into_iter().find(|row| row.id == task).unwrap();
+        assert_eq!(paused.state, FileState::Paused);
+        assert_eq!(paused.attempts, 1);
+        let stage = paused.local_path.unwrap();
+        assert_eq!(stage.parent(), Some(target.as_path()));
+        assert_eq!(fs::read(&stage)?, expected[..paused.bytes as usize]);
+        assert!(!target.join(name).exists());
+        let request = || Request::DroppedFileResult { id: task.clone() };
+        assert!(matches!(
+            drop_request(&receiver.runtime().resources, from, request()).await?,
+            Reply::DropFinished(Err(FileError::Paused)),
+        ));
+        let changed = path.join("changed-default");
+        fs::create_dir(&changed)?;
+        receiver.set_file_receive_folder(crate::native_client::FileReceiveFolder::ChosenDirectory(changed.clone())).await?;
+        assert_eq!(sender.file_tasks().into_iter().find(|row| row.id == task).unwrap().attempts, 1);
+        sender.continue_file(&task).await?;
+        let reply = tokio::time::timeout(
+            Duration::from_secs(45),
+            drop_request(&receiver.runtime().resources, from, request()),
+        ).await??;
+        let Reply::DropFinished(Ok(receipt)) = reply else { panic!("resumed drop did not report its saved receipt") };
+        let sent = sender.file_tasks().into_iter().find(|row| row.id == task).unwrap();
+        assert_eq!(sent.receipt.as_ref(), Some(&receipt));
+        assert_eq!(sent.attempts, 2);
+        assert_eq!(sent.resumed_bytes, paused.bytes);
+        assert_eq!(fs::read(target.join(name))?, expected);
+        assert!(!stage.exists());
+        assert_eq!(fs::read_dir(&changed)?.count(), 0);
+        sender.abandon_file(&task)?;
+        assert!(sender.file_tasks().into_iter().all(|row| row.id != task));
+        assert!(matches!(
+            drop_request(&receiver.runtime().resources, from, request()).await?,
+            Reply::DropFinished(Ok(saved)) if saved == receipt,
+        ));
+        assert_eq!(fs::read(target.join(name))?, expected);
+    }
+
     receiver.close().await?;
     sender.close().await?;
     Ok(())

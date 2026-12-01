@@ -133,7 +133,8 @@ async function dispatch(command) {
     await actor.page.goto(address + 'file-host/');
     await actor.page.evaluate(() => window.miopunch.ready);
     await actor.page.getByRole('button', {name: 'Start / reopen node'}).click();
-    await actor.page.locator(`[data-task="${args[0]}"]`).waitFor();
+    await actor.page.locator('#file-tasks').waitFor();
+    if (args[0]) await actor.page.locator(`[data-task="${args[0]}"]`).waitFor();
     return actor.page.evaluate(() => {
       window.node = window.miopunch.node;
       return window.miopunch.status().id;
@@ -146,6 +147,10 @@ async function dispatch(command) {
   }
   if (op === 'file_task_view_screenshot') {
     await actor.page.screenshot({path: args[0]});
+    return true;
+  }
+  if (op === 'file_task_view_gone') {
+    await actor.page.locator(`[data-task="${args[0]}"]`).waitFor({state: 'detached'});
     return true;
   }
   if (op === 'file_task_view_continue') {

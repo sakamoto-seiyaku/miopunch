@@ -43,6 +43,9 @@ pub(crate) enum Action {
         reply: oneshot::Sender<Result<PathBuf, ClientError>>,
     },
     Cancel(String),
+    Abandon(String),
+    ClearPartial(String),
+    CheckResult(String),
     Continue { task: String, source: Option<PathBuf> },
     Decide {
         task: String,
@@ -99,6 +102,9 @@ impl Controller {
             Action::Cancel(task) => {
                 client.cancel_file(&task)?;
             }
+            Action::Abandon(task) => client.abandon_file(&task)?,
+            Action::ClearPartial(task) => client.clear_file_partial(&task).await?,
+            Action::CheckResult(task) => client.check_file_result(&task).await?,
             Action::Continue { task, source } => {
                 match source {
                     Some(path) => client.continue_file_from_path(&task, path).await?,
@@ -340,7 +346,7 @@ pub(crate) fn panel(ui: Ui, snapshot: Snapshot, devices: &[Device]) -> AnyElemen
         if let Some(path) = task.saved_receive_path() {
             let location = shell_path(path).display().to_string();
             let label = if task.directory { "打开文件夹" } else { "打开文件" };
-            let id = task.id;
+            let id = task.id.clone();
             row = row
                 .child(text(location))
                 .child(control(label, move || {
@@ -348,7 +354,7 @@ pub(crate) fn panel(ui: Ui, snapshot: Snapshot, devices: &[Device]) -> AnyElemen
                 }));
         } else if task.state == FileState::AwaitingApproval && task.direction == "receive" {
             let approval = task.id.clone();
-            let rejection = task.id;
+            let rejection = task.id.clone();
             row = row
                 .child(control("接收文件", move || {
                     send(Action::Decide {
@@ -362,17 +368,13 @@ pub(crate) fn panel(ui: Ui, snapshot: Snapshot, devices: &[Device]) -> AnyElemen
                         approve: false,
                     })
                 }));
-        } else if task.state == FileState::Paused && task.direction == "send"
-            && task.error != Some(FileError::UnknownTask)
-        {
-            row = row.child(continue_file(ui, &task, send));
         } else if task.state.active() && task.state != FileState::Cancelling {
-            let id = task.id;
+            let id = task.id.clone();
             row = row.child(control("取消传输", move || {
                 send(Action::Cancel(id.clone()))
             }));
         }
-        section = section.child(row);
+        section = section.child(row.child(retained_task_actions(ui, &task, send)));
     }
     section.into_element()
 }
@@ -433,11 +435,8 @@ fn share_group(
         if let Some(error) = error {
             row = row.child(text(error));
         }
-        if let FileShareItemOutcome::Task { status } = &item.outcome
-            && status.state == FileState::Paused
-            && status.error != Some(FileError::UnknownTask)
-        {
-            row = row.child(continue_file(ui, status, send));
+        if let FileShareItemOutcome::Task { status } = &item.outcome {
+            row = row.child(retained_task_actions(ui, status, send));
         }
         items = items.child(row);
     }
@@ -490,13 +489,42 @@ fn task_error(task: &FileTaskStatus) -> Option<String> {
         FileError::SourceFailed if task.state == FileState::Paused => Some("无法读取原文件，请重新选择。".into()),
         FileError::IntegrityMismatch if task.state == FileState::Paused => Some("内容与原文件不一致，请重新选择。".into()),
         FileError::Interrupted if task.state == FileState::Paused => Some("暂时联系不到接收设备。".into()),
-        FileError::UnknownTask if task.state == FileState::Paused => Some("接收端已不再保留半文件。请从头发送。".into()),
+        FileError::RestartRequired => Some("接收端已清理半文件。请从头发送。".into()),
+        FileError::UnknownTask if task.state == FileState::Paused => Some("接收端无法核对原任务。".into()),
         FileError::Busy if task.state == FileState::Paused => Some("传输位置已满，请稍后继续。".into()),
         FileError::Rejected if task.state == FileState::NotSent => Some("没有发送权限".into()),
         FileError::AccessRevoked => Some("文件访问权限已撤销".into()),
         FileError::ServiceDisabled => Some("文件服务已关闭".into()),
         error => Some(error.to_string()),
     }
+}
+
+fn retained_task_actions(ui: Ui, task: &FileTaskStatus, send: impl Fn(Action) + Copy + 'static) -> AnyElement {
+    let id = task.id.clone();
+    let mut actions = view().gap_1();
+    if task.direction == "receive" && task.state == FileState::Paused {
+        actions = actions.child(control("清理半文件", move || send(Action::ClearPartial(id.clone()))));
+    } else if task.direction == "send" {
+        if task.can_check_saved && matches!(task.state, FileState::Paused | FileState::ResultUnconfirmed) {
+            let original = id.clone();
+            actions = actions.child(control("核查保存结果", move || send(Action::CheckResult(original.clone()))));
+        } else if task.state == FileState::Paused && task.error != Some(FileError::RestartRequired) {
+            actions = actions.child(continue_file(ui, task, send));
+            if matches!(task.error, Some(FileError::SourceFailed | FileError::IntegrityMismatch)) {
+                let original = id.clone();
+                actions = actions.child(control("核对原任务", move || send(Action::CheckResult(original.clone()))));
+            }
+        }
+        let label = match task.state {
+            FileState::Paused | FileState::ResultUnconfirmed => Some("放弃"),
+            FileState::Complete => Some("移除记录"),
+            _ => None,
+        };
+        if let Some(label) = label {
+            actions = actions.child(control(label, move || send(Action::Abandon(id.clone()))));
+        }
+    }
+    actions.into_element()
 }
 
 fn continue_file(ui: Ui, task: &FileTaskStatus, send: impl Fn(Action) + Copy + 'static) -> AnyElement {
@@ -515,8 +543,7 @@ fn continue_file(ui: Ui, task: &FileTaskStatus, send: impl Fn(Action) + Copy + '
             move |error| ui.message.set(format!("无法打开文件选择窗口：{error}")),
         );
     }
-    let label = if task.error == Some(FileError::ResultUnconfirmed) { "核查保存结果" } else { "继续" };
-    control(label, move || send(Action::Continue { task: id.clone(), source: None }))
+    control("继续", move || send(Action::Continue { task: id.clone(), source: None }))
 }
 
 fn open_saved_file(ui: Ui, task: String) {

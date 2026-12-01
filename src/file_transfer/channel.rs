@@ -12,6 +12,7 @@ use std::{
 };
 
 use iroh::EndpointId;
+use serde::{Deserialize, Serialize};
 use n0_future::time::{Instant, timeout};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -27,6 +28,29 @@ use crate::{
 };
 
 use super::{FileError, FileTransport, stop_error};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Purpose {
+    #[default]
+    Transfer,
+    CheckSender,
+}
+
+impl Purpose {
+    fn is_transfer(&self) -> bool {
+        *self == Self::Transfer
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Open {
+    #[serde(flatten)]
+    request: ChannelRequest,
+    #[serde(default, skip_serializing_if = "Purpose::is_transfer")]
+    purpose: Purpose,
+}
+
 
 // Keep file-specific terminal causes outside the carrier's 0..=3 codes.
 const FILE_STOP: u32 = 16;
@@ -237,6 +261,7 @@ pub(crate) async fn open<T, F, Reconnect>(
     (mut transport, mut stream, mut request): Carrier<T>,
     budget: Arc<ChannelBudget>,
     deadline: Instant,
+    purpose: Purpose,
     mut reconnect: Reconnect,
 ) -> Result<(FileFlow<T>, DataStream), FileError>
 where
@@ -245,7 +270,7 @@ where
     Reconnect: FnMut(Instant, ChannelRequest) -> F + Locality + 'static,
 {
     let pair = loop {
-        match stream.open_file(&request, Some(deadline)).await {
+        match stream.open_file(&Open { request: request.clone(), purpose }, Some(deadline)).await {
             Ok(pair) => break pair,
             Err(error) if error.is::<OpenReceiptLost>() && failure(&error).is_none() => {
                 (transport, stream, request) = reconnect(deadline, request)
@@ -288,7 +313,7 @@ where
                         Err(_) => return Err(RecoveryExpired.into()),
                     };
                     request = next_request;
-                    match incoming.open_file(&request, Some(at)).await {
+                    match incoming.open_file(&Open { request: request.clone(), purpose }, Some(at)).await {
                         Ok(incoming) => {
                             active.attach(next.clone())?;
                             (transport, pair) = (next, incoming);
@@ -345,6 +370,7 @@ impl<T> Default for FileChannels<T> {
 }
 
 struct Attachment<T> {
+    purpose: Purpose,
     origin: ChannelOrigin,
     generation: u64,
     replacements: mpsc::Sender<Incoming<T>>,
@@ -363,10 +389,10 @@ impl<T> Drop for Registration<T> {
 }
 
 impl<T: FileTransport + ChannelTransport> FileChannels<T> {
-    pub(crate) fn stop_receivers(&self, reason: FileError, denied: impl Fn(EndpointId) -> bool) {
+    pub(crate) fn stop_receivers(&self, reason: FileError, denied: impl Fn(EndpointId, Purpose) -> bool) {
         let receivers = self.0.lock().unwrap();
         for ((peer, _), attachment) in receivers.iter() {
-            if denied(*peer) {
+            if denied(*peer, attachment.purpose) {
                 FileFlow::Member(attachment.active.clone())
                     .abort(super::stop_code(reason), b"file receive stopped");
             }
@@ -380,17 +406,22 @@ impl<T: FileTransport + ChannelTransport> FileChannels<T> {
         transport: T,
         mut stream: ChannelStream,
         budget: Arc<ChannelBudget>,
-        application: impl AsyncFnOnce(FileFlow<T>, DataStream),
+        authorize: impl Fn(Purpose, bool) -> Result<(), FileError>,
+        application: impl AsyncFnOnce(Purpose, FileFlow<T>, DataStream),
     ) {
-        let Ok(request) = stream.control.read_control::<ChannelRequest>().await else {
+        let Ok(Open { request, purpose }) = stream.control.read_control::<Open>().await else {
             return;
         };
         if stream.attempt.matches(&request).is_err() {
             let _ = stream.finish_open(ChannelReady::Rejected).await;
             return;
         }
+        if let Err(reason) = authorize(purpose, request.resume) {
+            stream.fence.abort(member_stop_code(super::stop_code(reason)));
+            return;
+        }
         let key = (peer, request.id.clone());
-        match self.reserve(&key, origin, &request, &transport, budget) {
+        match self.reserve(&key, origin, &request, purpose, &transport, budget) {
             Ok(Accept::Replace(slot)) => {
                 slot.send((transport, stream));
             }
@@ -435,7 +466,7 @@ impl<T: FileTransport + ChannelTransport> FileChannels<T> {
                 };
                 // The application owns the sink until writes and final save have
                 // settled, even if the network ends during a storage operation.
-                let work = application(FileFlow::Member(active.clone()), records);
+                let work = application(purpose, FileFlow::Member(active.clone()), records);
                 let _ = tokio::join!(work, drive);
             }
             Err(ready) => {
@@ -449,12 +480,13 @@ impl<T: FileTransport + ChannelTransport> FileChannels<T> {
         key: &Key,
         actual: ChannelOrigin,
         request: &ChannelRequest,
+        purpose: Purpose,
         transport: &T,
         budget: Arc<ChannelBudget>,
     ) -> Result<Accept<T>, ChannelReady> {
         let mut channels = self.0.lock().unwrap();
         if let Some(attachment) = channels.get_mut(key) {
-            if attachment.origin != request.origin {
+            if attachment.origin != request.origin || attachment.purpose != purpose {
                 return Err(ChannelReady::Rejected);
             }
             if !request.resume
@@ -487,6 +519,7 @@ impl<T: FileTransport + ChannelTransport> FileChannels<T> {
         channels.insert(
             key.clone(),
             Attachment {
+                purpose,
                 origin: actual,
                 generation: request.generation,
                 replacements,

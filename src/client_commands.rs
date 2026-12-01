@@ -375,6 +375,9 @@ pub enum Command {
     FileShareCancel {
         group: u64,
     },
+    FileAbandon { task: String },
+    FileClearPartial { task: String },
+    FileCheckResult { task: String },
     FileCancel {
         task: String,
     },
@@ -1085,6 +1088,18 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
         Command::FileSharesStatus => Ok(json!({"groups":client.file_shares()})),
         Command::FileShareCancel { group } => {
             Ok(json!({"cancel_requested":client.cancel_file_share(group)?}))
+        }
+        Command::FileAbandon { task } => {
+            client.abandon_file(&task)?;
+            Ok(json!({"removed":true}))
+        }
+        Command::FileClearPartial { task } => {
+            client.clear_file_partial(&task).await?;
+            Ok(json!({"removed":true}))
+        }
+        Command::FileCheckResult { task } => {
+            client.check_file_result(&task).await?;
+            Ok(json!({"task":task}))
         }
         Command::FileCancel { task } => Ok(json!({"cancel_requested":client.cancel_file(&task)?})),
         Command::FileDisconnect { task } => {

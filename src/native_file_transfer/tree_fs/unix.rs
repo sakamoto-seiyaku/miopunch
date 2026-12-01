@@ -63,6 +63,19 @@ pub(in super::super) fn remove(dir: &File, name: &str, is_dir: bool) -> io::Resu
         },
     )?)
 }
+pub(in super::super) fn remove_owned(
+    dir: &File,
+    name: &str,
+    is_dir: bool,
+    expected: super::super::FileIdentity,
+) -> io::Result<bool> {
+    let stat = fs::statat(dir, component(name)?, AtFlags::SYMLINK_NOFOLLOW)?;
+    if super::super::FileIdentity(stat.st_dev as u64, stat.st_ino as u64) != expected {
+        return Ok(false);
+    }
+    remove(dir, name, is_dir)?;
+    Ok(true)
+}
 pub(in super::super) fn publish(
     parent: &File,
     _root: &File,

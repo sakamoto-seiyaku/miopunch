@@ -36,7 +36,9 @@ const stateLabels = {
 const taskErrors = {
   source_failed: 'The original file is no longer available to this page.',
   integrity_mismatch: 'The contents do not match the original file.',
-  unknown_task: 'The receiver no longer has the partial file.',
+  unknown_task: 'The receiver could not verify the original task.',
+  restart_required: 'The receiver cleared the partial file. Send it again from the beginning.',
+  save_failed: 'The storage operation failed.',
   service_disabled: 'File receiving is disabled on the other device.',
   access_revoked: 'File access is no longer allowed.',
   rejected: 'The other device did not allow this transfer.',
@@ -72,11 +74,13 @@ function displayFiles() {
     }
     if (task.error && taskErrors[task.error]) row.append(` — ${taskErrors[task.error]}`);
     if (task.receipt) row.append(` — Saved as ${task.receipt.saved_name}`);
-    if (task.direction === 'send' && task.state === 'paused' && task.error !== 'unknown_task') {
+    if (task.direction === 'send' && task.can_check_saved && ['paused', 'result_unconfirmed'].includes(task.state)) {
+      appendFileAction(row, 'Check saved result', () => fileAction(network => network.check_file_result(task.id)));
+    } else if (task.direction === 'send' && task.state === 'paused' && task.error !== 'restart_required') {
       const needsSource = ['source_failed', 'integrity_mismatch'].includes(task.error);
       const button = document.createElement('button');
       button.type = 'button';
-      button.textContent = needsSource ? 'Choose original file…' : task.error === 'result_unconfirmed' ? 'Check saved result' : 'Continue';
+      button.textContent = needsSource ? 'Choose original file…' : 'Continue';
       row.append(' ', button);
       if (needsSource) {
         const source = document.createElement('input');
@@ -85,12 +89,27 @@ function displayFiles() {
         row.append(source);
         button.onclick = () => source.click();
         source.onchange = () => { if (source.files[0]) continueFile(task.id, source.files[0]); };
+        appendFileAction(row, 'Check original task', () => fileAction(network => network.check_file_result(task.id)));
       } else {
         button.onclick = () => continueFile(task.id);
       }
     }
+    if (task.direction === 'receive' && task.state === 'paused') {
+      appendFileAction(row, 'Clear partial file', () => fileAction(network => network.clear_file_partial(task.id)));
+    } else if (task.direction === 'send' && ['paused', 'result_unconfirmed', 'complete'].includes(task.state)) {
+      appendFileAction(row, task.state === 'complete' ? 'Remove record' : 'Abandon',
+        () => fileAction(network => network.abandon_file(task.id)));
+    }
     fileList.append(row);
   }
+}
+
+function appendFileAction(row, label, action) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = label;
+  button.onclick = action;
+  row.append(' ', button);
 }
 
 function fileAction(action) {

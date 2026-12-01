@@ -1402,6 +1402,7 @@ impl BrowserNetwork {
             .admission
             .start_receipts(&network, network.lease.as_ref().unwrap().0);
         network.services.start_member_sync(&network);
+        network.files.start_reconciling(network.service_dialer(), caller_budget);
         network.rotation.start(&network);
         network.start_migration_worker();
         Ok(network)

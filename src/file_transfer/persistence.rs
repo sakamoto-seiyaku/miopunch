@@ -3,11 +3,13 @@
 use super::{FileError, FileOffer, FileReceipt, FileTaskStatus};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Identity {
     pub offer: FileOffer,
     pub peer: String,
     pub attempts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_grant: Option<p2panda_core::Hash>,
 }
 
 impl Identity {
@@ -16,6 +18,7 @@ impl Identity {
             offer: offer.clone(),
             peer: task.peer.clone(),
             attempts: task.attempts,
+            guest_grant: None,
         }
     }
 }
@@ -96,6 +99,12 @@ pub(crate) enum Record<Source, Partial, Saved> {
         receipt: FileReceipt,
         destination: Saved,
     },
+    Cleared {
+        identity: Identity,
+        // A persisted deletion intent is replayed only against its owned staging object.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        staging: Option<(ReceiveCheckpoint, Partial)>,
+    },
     Saved {
         identity: Identity,
         receipt: FileReceipt,
@@ -110,7 +119,7 @@ impl<S, P, F> Record<S, P, F> {
             Self::Receive { checkpoint, .. } | Self::Publishing { checkpoint, .. } => {
                 &checkpoint.identity
             }
-            Self::Saved { identity, .. } => identity,
+            Self::Saved { identity, .. } | Self::Cleared { identity, .. } => identity,
         }
     }
 
@@ -149,6 +158,12 @@ impl<S, P, F> Record<S, P, F> {
                 check_receipt(identity, receipt)
             }
             Self::Saved { receipt, .. } => check_receipt(identity, receipt),
+            Self::Cleared { staging: None, .. } => Ok(()),
+            Self::Cleared { staging: Some((checkpoint, _)), .. }
+                if checkpoint.identity == *identity =>
+            {
+                checkpoint.validate()
+            }
             _ => Err(FileError::SaveFailed),
         }
     }
