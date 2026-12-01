@@ -22,3 +22,7 @@ This repository includes code copied or derived from the following projects:
   - Source: iroh-relay 1.2.0 under `vendor/iroh-relay/` (see MIOPUNCH.md)
   - Package license: MIT OR Apache-2.0; retained Tailscale-derived code notice
     in `vendor/iroh-relay/LICENSE-BSD3`
+
+- js-sys by the wasm-bindgen developers
+  - Source: js-sys 0.3.106 under `vendor/js-sys/` (see UPSTREAM.md)
+  - License: MIT OR Apache-2.0 (see retained licenses in that directory)

@@ -277,6 +277,8 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
   let paused=false,slowOccurred=false,pauseOccurred=false,resumeOccurred=false,debuggerActive=false,resumeAt=0,cdp,running=true;
   let after,receivedAfter,outerAfter;
   let healthyTransfer,healthyProgress=false,pausedAt,resumedAt,healthyResult;
+  let hostCallback;
+  const observeHostCallback=label==='mid1-browser-native'&&delayMs>0&&!diagnosticMode;
   const interactions=[];
   const observe=()=>({start_ms:performance.now()-started,bytes_at_start:previous,
     started_during_transfer:previous>0&&previous<file.size&&fileCompletedMs===null});
@@ -368,6 +370,23 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
         previous=result.value;
         emit({event:'reader_paused',label,bytes:previous,elapsed_ms:pausedAt-started});
       }
+      if(observeHostCallback&&!hostCallback&&sample.elapsed_ms>=5000&&task?.state==='transferring'
+        &&task.bytes>=512*1024&&task.bytes<file.size) {
+        hostCallback=observe();
+        // Queue one real browser task without changing the existing Ping or progress cadence.
+        sender.tab.evaluate(()=>new Promise(resolve=>{
+          const channel=new MessageChannel(),queued=performance.now();
+          channel.port1.onmessage=()=>{
+            const elapsed=performance.now()-queued;
+            channel.port1.close();channel.port2.close();
+            resolve(elapsed);
+          };
+          channel.port2.postMessage(null);
+        })).then(waitMs=>{
+          hostCallback.finish_ms=performance.now()-started;
+          hostCallback.browser_wait_ms=waitMs;
+        },error=>{hostCallback.error=String(error);});
+      }
       if(samples.length%20===0)emit({event:'progress',label,...sample,last_ping_timing:pings.at(-1)?.pong?.timing,last_ping_paths:pings.at(-1)?.pong?.transport?.paths});
       await sleep(50);
     }
@@ -419,7 +438,7 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
     collection_complete:complete,collection_errors:collectionErrors,cleanup_errors:cleanupErrors,thresholds_evaluated:false,
     interaction_summary:interactionSummary,slow_reader:pause?{slow_occurred:slowOccurred,pause_occurred:pauseOccurred,resume_occurred:resumeOccurred}:undefined,
     sender:sender.name,receiver:receiver.name,started_at_ms:started,before,after,receivedBefore,receivedAfter,outerBefore,outerAfter,
-    receiver_transport:final?.transport,samples,pings,terminals});
+    receiver_transport:final?.transport,host_callback:hostCallback,samples,pings,terminals});
   return {collectionFailures:complete?0:1,interactionFailures,cleanupFailures:cleanupErrors.length,startedAtMs:started,samples};
 }
 try {

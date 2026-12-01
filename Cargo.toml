@@ -169,6 +169,7 @@ noq-proto = { path = "vendor/noq-proto" }
 p2panda-auth = { path = "vendor/p2panda-auth" }
 netwatch = { path = "vendor/netwatch" }
 portmapper = { path = "vendor/portmapper" }
+js-sys = { path = "vendor/js-sys" }
 
 [[bin]]
 name = "miopunch-native-probe"
