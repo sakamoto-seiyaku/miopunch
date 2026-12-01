@@ -17,7 +17,7 @@ Select the package with `-p`, the target with `--lib`, `--bin` or `--test`, and
 only the required features. Use the full workspace only for a cross-package
 change or explicit acceptance requirement.
 
-The root package contains the SDK and its test CLI. The 17 auxiliary programs
+The root package contains the SDK and its test CLI. The auxiliary programs
 are explicit targets of `miopunch-native-tools`, outside the default root test
 selection. Build them with `-p miopunch-native-tools --bin <name>`; the shared
 command helper also selects their package for existing build drivers. Workspace
@@ -48,7 +48,7 @@ rtk proxy python3 scripts/cargo_cache.py run --output /tmp/my-build-receipt -- \
   build --locked --offline --features rtc-probe --lib --jobs 2
 
 rtk proxy python3 scripts/cargo_cache.py run --output /tmp/my-test-build-receipt -- \
-  test --locked --offline --features rtc-probe --test my_test --no-run --jobs 2
+  test --locked --offline -p miopunch-native-probe --test admission_completion --no-run --jobs 2
 ```
 
 The entry point serializes compilation, checks free space and cache size, and

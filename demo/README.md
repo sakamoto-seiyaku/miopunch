@@ -1,29 +1,20 @@
 # Linux / browser 基础功能 demo
 
-这是用户在 2026-10-21 明确授权的可运行 demo，跟踪于
-[MIOPUNCH-109](http://192.168.4.22:2080/work/projects/aa58cd82-2afc-404b-a097-58ef553c7ca4/issues/d694bf68-f4da-427a-9158-aaed804d2184)。
-此 demo 以 Vue 3 / TypeScript / Vite 接入 Rust Native/WASM 节点，功能集中在一页。
-本次交付覆盖 Linux 无界面宿主和浏览器接入。产品界面遵循 [ADR 0022](../docs/adr/0022-native-shell-ux.md)。
-后续 WebRTC 接通与跨网络实测跟踪于
-[MIOPUNCH-110](http://192.168.4.22:2080/work/projects/aa58cd82-2afc-404b-a097-58ef553c7ca4/issues/3a9c20c1-8f4a-47d6-9d5f-e73d7f4a739e)。
-用户 Edge/VPN 环境的后续建路诊断及重复探测修复见
-[MIOPUNCH-111](http://192.168.4.22:2080/work/projects/aa58cd82-2afc-404b-a097-58ef553c7ca4/issues/3bfb70d1-8c0b-4c5b-9c9f-916c3a05bcdd)。
+通过 Vue 验证页面操作原生 Linux 与独立 Rust/WASM 节点。产品界面及宿主生命周期见[NSH 客户端规范](../docs/specs/client/hosts.md)。
 
 ## 打开和使用
 
-运行在 `r_proxy`，管理页面为 `http://192.168.4.14:18443`，隔离网页 origin
+在 `r_proxy` 部署中，管理页面为 `http://192.168.4.14:18443`，隔离网页 origin
 为 `http://192.168.4.14:18444`。使用交付的完整私密链接打开，点击“连接 Linux 节点”。
 访问端需要能到达这台主机的 LAN/VPN 地址。没有创建公网隧道。
 
-按用户要求另提供 `u22s` 入口：`http://172.16.3.11:18443`，隔离网页端口为
+`u22s` 转发入口：`http://172.16.3.11:18443`，隔离网页端口为
 `18444`。使用交付的私密链接。`u22s` 上的用户服务 `miopunch-demo-forward`
 经 SSH 隧道转发两个端口，同时适配配置和网页中的公开地址；WebSocket 也经此入口。
-原 `r_proxy` 部署及其节点身份保持不变。隧道由当前开发主机的用户服务
+转发不替换原节点身份。隧道由部署主机的用户服务
 `miopunch-demo-u22s-link` 保持运行，断线后自动重连；这两个用户服务本次使用临时
 systemd 单元，尚未配置为跨主机重启自动启动。
-映射后的浏览器完整检查同样 15 项通过，见
-[u22s 检查结果](../docs/evidence/client-demo-2026-10-21/u22s-forward-result.json)及
-[转发记录](../docs/evidence/client-demo-2026-10-21/u22s-forward.json)。
+部署记录：[u22s 入口检查](../docs/evidence/client-demo-2026-10-21/u22s-forward-result.json)与[端口转发](../docs/evidence/client-demo-2026-10-21/u22s-forward.json)。
 
 ```sh
 # 当前开发主机：停止或查看 SSH 映射

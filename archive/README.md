@@ -1,18 +1,21 @@
-# Archive Layout
+# MioCube archive
 
-## Purpose
+Use the [module specifications](../docs/specs/README.md) for current behavior and the [glossary](../GLOSSARY.md) for terms.
 
-`archive/` stores repository-local snapshots and retired implementation
-surfaces that should remain available for reference without staying mixed into
-the active design path.
+## Design history
 
-## Current Entries
+These dated records preserve the alternatives considered and the conditions observed at the time. To trace a particular decision, start with its [ADR](../docs/adr/README.md).
 
-- `archive/_legacy_poc_v0/`: an earlier retired POC implementation.
-- `archive/openspec-specs/`: an earlier OpenSpec snapshot.
-- `archive/legacy-go-openspec-2026-09-28/`: the final Go/Android prototype,
-  OpenSpec workspace, lab, build tooling, and local agent prompts retired
-  when the September 2026 redesign became the repository's new baseline.
+- **Product and identity:** [September product direction](design-history/2026-09-27-product-mainline-draft.md); [joining, recovery and migration scenarios](design-history/2026-09-28-network-scenario-walkthrough.md).
+- **Connections:** [unified connection proposal](../docs/notes/2026-10-05-unified-connection-architecture.md); [November connection experiments](design-history/2026-11-17-connection-flow-improvement-design.md).
+- **Forks:** [October fork audit](design-history/2026-10-12-iroh-p2panda-fork-change-audit.md); [October compatibility proposals](design-history/2026-10-12-overall-fork-compatibility-plan.md).
+- **Client:** [client interaction and shell choices](design-history/2026-10-03-shared-web-client-ui-direction.md); [cross-device collaboration](design-history/2026-11-25-cross-device-collaboration-discussion.md).
+- **Field observations:** [October architecture and measurements](design-history/2026-10-12-current-architecture-flow-and-performance-map.md); [November native demo deployment](design-history/2026-11-18-network-demo-deployment.md).
 
-Archived code and documents may describe obsolete paths and workflows. The
-current design entry points are in the root README and `CONTEXT.md`.
+The [design history directory](design-history/) also contains the supporting research and earlier drafts, under their original dates and names. Runtime qualification and reproduction records remain with their [implementation notes](../docs/notes/README.md) or under `docs/evidence/`.
+
+## Retired implementations
+
+- [Earlier POC](_legacy_poc_v0/README.md)
+- [Earlier OpenSpec snapshot](openspec-specs/)
+- [Go/Android prototype, OpenSpec workspace and lab](legacy-go-openspec-2026-09-28/README.md)

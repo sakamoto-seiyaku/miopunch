@@ -6,7 +6,7 @@
 
 用户明确要求「这些规律和细节保持旧版实现」「测试也参考旧版怎么验收测试」，并补充「如何选择这些 mode 也要保持旧版逻辑」。因此迁移须保留旧实际特征规则、完整候选 mode/index、顺序、评分、角色及执行参数，不能只保留 mode 名称和大致方向。困难 NAT 仍是概率尝试，允许正常未命中，不要求 100%、每种拨号角色出现命中，也不挑种子补成功。
 
-本裁决补充并覆盖 2026-09-29 [策略范围](2026-09-29-nat34-strategy-scope.md)和[自动选择记录](2026-09-29-nat-auto-selection-followup.md)中“旧常量不成为新预算”“另开随机 listener 禁止”“按单个预测端口替代旧范围”的较窄迁移假说。适配必须保留身份、网络准入秘密、成员用途及资源禁用契约，保持原认证 QUIC **Connection**。为了保留旧实际 256 个随机 listener，允许明确实施同一 Endpoint 内部的多 UDP socket 接入；不再要求所有 mode 永远只使用原来唯一的物理 IPv4 socket。新增 socket 只有成为原 Connection 的实际已验证数据路径才算成功；独立 Endpoint、另拨连接或简单转发到主 socket 不算等效。此范围补充记录到父规格评论和 61；没有在旧证据上改写“同 socket 成功”。
+本裁决补充并覆盖 2026-09-29 [策略范围](../../archive/design-history/2026-09-29-nat34-strategy-scope.md)和[自动选择记录](../../archive/design-history/2026-09-29-nat-auto-selection-followup.md)中“旧常量不成为新预算”“另开随机 listener 禁止”“按单个预测端口替代旧范围”的较窄迁移假说。适配必须保留身份、网络准入秘密、成员用途及资源禁用契约，保持原认证 QUIC **Connection**。为了保留旧实际 256 个随机 listener，允许明确实施同一 Endpoint 内部的多 UDP socket 接入；不再要求所有 mode 永远只使用原来唯一的物理 IPv4 socket。新增 socket 只有成为原 Connection 的实际已验证数据路径才算成功；独立 Endpoint、另拨连接或简单转发到主 socket 不算等效。此范围补充记录到父规格评论和 61；没有在旧证据上改写“同 socket 成功”。
 
 旧 Go/OpenSpec 仍不自动定义新基线全套工作流。本次只复用与 NAT 行为相关的事实和验收方法，不恢复 KCP、Brutal、旧全项目测试门槛或旧身份协议。ADR 0005 的控制/业务隔离与当前分阶段准入保持有效；ADR 0008 的创世恢复材料不属于本次讨论。
 

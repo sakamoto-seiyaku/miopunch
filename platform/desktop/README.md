@@ -51,7 +51,6 @@ shared Cargo lease. Build-generated schemas and command permissions are recorded
 separately. Do not run an ad-hoc Cargo build or copy `target/` for another case.
 
 Linux builds require [Tauri's WebKitGTK 4.1 prerequisites](https://v2.tauri.app/start/prerequisites/).
-The initial Linux graph uses the pinned Ubuntu 24.04 toolchain image; current
-runtime results and their precise host/session limits are recorded separately
-under `docs/evidence/platform-host-2026-10-29/`. A compiled shell or an autostart
-registration alone does not establish window or login-trigger qualification.
+The Linux graph uses the pinned Ubuntu 24.04 toolchain image. See the
+[October 29 platform qualification](../../docs/evidence/platform-host-2026-10-29/)
+for the desktop sessions and operations actually tested.

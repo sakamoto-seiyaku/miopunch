@@ -31,7 +31,7 @@
 
 现有默认 QAD 列表见 [iroh 配置](../../vendor/iroh/src/defaults.rs)，
 地址观察与数据中继的用途规则见
-[产品主线的资源描述](2026-09-27-product-mainline-draft.md#4-资源来源与统一描述)。
+[产品主线的资源描述](../../archive/design-history/2026-09-27-product-mainline-draft.md#4-资源来源与统一描述)。
 
 ## 正式接线与验证
 

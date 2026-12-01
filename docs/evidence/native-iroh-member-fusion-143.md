@@ -8,9 +8,9 @@ iroh 使用正常 connect、accept 和 QUIC 流。端点从实际路径中取获
 
 | 基线 | 旧触发及核心断言 | 融合验收入口 |
 | --- | --- | --- |
-| 125 | 实际首拨、单流失败及显式 repair 以阶段、关闭来源和本端 stable_id 对照。[旧拨号/关闭时间线](../notes/2026-11-17-connection-flow-improvement-design.md#5-miopunch-125时间线与关闭来源) | 首票沿正常 connect/accept 核对两端准入、relay 确认、首个回复及撤权拒绝。149 对照候选实际起拨和结算，154 对照原流恢复或连接终止。 |
+| 125 | 实际首拨、单流失败及显式 repair 以阶段、关闭来源和本端 stable_id 对照。[旧拨号/关闭时间线](../../archive/design-history/2026-11-17-connection-flow-improvement-design.md#5-miopunch-125时间线与关闭来源) | 首票沿正常 connect/accept 核对两端准入、relay 确认、首个回复及撤权拒绝。149 对照候选实际起拨和结算，154 对照原流恢复或连接终止。 |
 | 126 | 后台联系占用时启动前台拨号。同一连接的旧 repair 和 active 改善同时触发，仅一个拥有者能开路。[前后台测试](../../src/connection_coordinator_active_tests.rs#L876) · [旧受保护 repair](../../tests/path_maintenance.rs#L362) | 144 用融合 connect 验证并发首拨，151 用持续业务流触发双端改善并验证同一轮占用，154 用原流恢复核对失败后生存。 |
-| 127 | demo 令单流读写失败或请求超时，另一条流及后续请求继续。保持同一 IP 变更真实路由时只唤醒一次。[旧流处理](../notes/2026-11-17-connection-flow-improvement-design.md#7-miopunch-127demo-错误隔离与网络通知) · [同 IP 通知](../../src/bin/network_demo/network_notification_test.rs#L61) | 145 从实际服务流验证单流终止隔离，154 从携带数据的原流验证真实切网通知及结果。 |
+| 127 | demo 令单流读写失败或请求超时，另一条流及后续请求继续。保持同一 IP 变更真实路由时只唤醒一次。[旧流处理](../../archive/design-history/2026-11-17-connection-flow-improvement-design.md#7-miopunch-127demo-错误隔离与网络通知) · [同 IP 通知](../../src/bin/network_demo/network_notification_test.rs#L61) | 145 从实际服务流验证单流终止隔离，154 从携带数据的原流验证真实切网通知及结果。 |
 | 128 | 注入高 RTT 或停在 Hello/Result，沿原截止退出。错 nonce/类型保持协议错误，候选受阻让其他项继续。[公开 UDP 截止](../../tests/legacy_nat_runtime.rs#L130) · [错 Result](../../src/connection_coordinator_active_tests.rs#L1425) | 首票沿原截止完成准入及 relay 验证，明确拒绝结束本次业务拨号。147/148 在融合端点控制交换复用时间、候选及错误断言，149 在首拨入口复用取消和期限断言。 |
 | 129 | 持有真实业务租约和原流，已直连项跳过，合格 relay 会话取得改善机会。发现与同步按租约暂停及恢复。[原租约测试](../../tests/network_maintenance.rs#L784) | 145 使用独立业务流的持有期限，151 在双向实际业务与空闲维护条件下从融合端点验证公平改善。 |
 | 130 | 同代和换代分别检查增强名额、完整观察和发包上限，驱动 Hello 碰撞及已有分步公开入口。[轮次预算](../../tests/legacy_nat_runtime.rs#L511) · [实际 Hello 交接](../../src/connection_coordinator_active_tests.rs#L2094) | 156 复现原版争用及结算，151 走融合双端名额入口，157 验证实际观察，150 以胜出 socket、原连接的新鲜 ACK 和业务回复结算。 |

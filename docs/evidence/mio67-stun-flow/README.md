@@ -2,7 +2,7 @@
 
 Specification: [MIOPUNCH-67](http://192.168.4.22:2080/work/projects/aa58cd82-2afc-404b-a097-58ef553c7ca4/issues/058e5f38-8632-4dba-92af-f1f28bbae3d5), parent MIOPUNCH-14.
 Accepted policy and protocol sources: [address observation policy](../../notes/2026-10-03-address-observation-policy.md).
-The separately saved [fake TCP research](../../notes/2026-10-03-fake-tcp-principle-research.md) belongs to low-priority MIOPUNCH-66; no fake TCP work is included.
+The separately saved [fake TCP research](../../../archive/design-history/2026-10-03-fake-tcp-principle-research.md) belongs to low-priority MIOPUNCH-66; no fake TCP work is included.
 
 ## Real checks
 

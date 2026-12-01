@@ -27,7 +27,10 @@ When splitting work, give each ticket a real entry-point check and an early
 failure check. Read current states and native blockers in Plane before choosing
 work; a related validation ticket is not a prerequisite without a blocking edge.
 
-Use the [triage labels](triage-labels.md) when triaging incoming issues. To chart
-a decision map, find a claimable child or record a resolution, use the
+Use the [triage labels](triage-labels.md) when triaging incoming issues.
+
+## Wayfinding operations
+
+To chart a decision map, find a claimable child or record a resolution, use the
 [wayfinding guide](wayfinding.md). Keep open work in Plane, not in a second
 Markdown backlog.

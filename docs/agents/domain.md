@@ -14,9 +14,7 @@ defines each result. Keep the story intact; do not copy the whole contract into 
 Record a new ADR for a consequential architectural trade-off, not for each wording change.
 If no accepted decision resolves a contradiction, surface it rather than choosing the newest text.
 
-The [product direction draft](../notes/2026-09-27-product-mainline-draft.md)
-and [scenario walkthrough](../notes/2026-09-28-network-scenario-walkthrough.md)
-record the September starting point, including questions since resolved.
+For the history of a design, follow its ADR or the [archive](../../archive/README.md).
 Research suggestions and successful probes are not new product decisions.
 
 The Go/Android code, former decisions, OpenSpec files, and old agent prompts

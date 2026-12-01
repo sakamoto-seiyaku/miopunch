@@ -1,6 +1,6 @@
 # 浏览器 WebRTC 重新规划：先证明载体，再证明原会话换路
 
-日期：2026-10-03。**研究规划，未实现 RTC。** 本文修订此前[综合评估](2026-10-03-browser-webrtc-assessment.md)的推进顺序，不改变既有产品约束，也不表示正式采用 RTC、指定默认公共服务或领取实施票。UI 继续延后，IWA 排除，现有获准 relay 回退保留，TURN 不成为必需设施。
+日期：2026-10-03。**研究规划，未实现 RTC。** 本文修订此前[综合评估](../../archive/design-history/2026-10-03-browser-webrtc-assessment.md)的推进顺序，不改变既有产品约束，也不表示正式采用 RTC、指定默认公共服务或领取实施票。UI 继续延后，IWA 排除，现有获准 relay 回退保留，TURN 不成为必需设施。
 
 ## 推荐结论
 
@@ -11,7 +11,7 @@
 
 首轮只承诺双方互相认识、材料已保存、当前秘密世代一致且仍获准的成员。随后分别补首次入网、陌生/过期名单恢复、轮换、迁移和页面生命周期；一个已知成员 demo 不代表这些能力完成。上述顺序是研究建议；任务状态仍以 [MIOPUNCH-68](http://192.168.4.22:2080/work/projects/aa58cd82-2afc-404b-a097-58ef553c7ca4/issues/00215ab6-2318-48ef-8667-10f03c5957e5)为准。本轮 live 回读为 Low、Backlog、未分配、无依赖边；未修改 Plane。
 
-依据为 [CONTEXT](../../CONTEXT.md)、[产品方向](2026-09-27-product-mainline-draft.md)、[场景](2026-09-28-network-scenario-walkthrough.md)、[范围补充](2026-09-29-transport-and-ui-followup.md)、ADR [0004](../adr/0004-network-admission-secret.md)、[0005](../adr/0005-side-channel-control-bootstrap.md)、[0006](../adr/0006-prepare-network-migration-before-switch.md)，并 live 读取父规格 MIOPUNCH-14。旧 Go/OpenSpec 不作为本规划的实现门槛。
+依据为 [CONTEXT](../../CONTEXT.md)、[产品方向](../../archive/design-history/2026-09-27-product-mainline-draft.md)、[场景](../../archive/design-history/2026-09-28-network-scenario-walkthrough.md)、[范围补充](../../archive/design-history/2026-09-29-transport-and-ui-followup.md)、ADR [0004](../adr/0004-network-admission-secret.md)、[0005](../adr/0005-side-channel-control-bootstrap.md)、[0006](../adr/0006-prepare-network-migration-before-switch.md)，并 live 读取父规格 MIOPUNCH-14。旧 Go/OpenSpec 不作为本规划的实现门槛。
 
 ## 旧方案需要具体修改的地方
 

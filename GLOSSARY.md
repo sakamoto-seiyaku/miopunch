@@ -37,7 +37,8 @@
 - **Leaving a network** is the node’s voluntary end to its membership.
 - **Member removal** revokes membership.
 - **Rejoining** establishes fresh membership authorization after leaving or removal.
-- **Network migration** switches networks.
+- **Network migration** (私网迁移) moves a node from one MioCube private network to another; the destination grants its own membership.
+- **Access-network change** (接入网络变化) is a change in how a node reaches peers, such as switching from Wi-Fi to cellular. Its private-network membership does not change.
 - **Migration preparation** validates the destination network while the source is active.
 - **Single active network** describes where the node runs ordinary services.
 - **Node migration** moves the same logical node to replacement hardware; adding another concurrent device creates another node.

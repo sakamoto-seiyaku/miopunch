@@ -7,7 +7,7 @@ compatibility certification or implementation decision.
 [inventory.json](inventory.json) records each dependency's original version,
 archive SHA-256, VCS provenance when packaged, changed file hashes and line
 counts. [summary.tsv](summary.tsv) is the compact source summary. The explanatory
-report is [the fork change audit](../../notes/2026-10-12-iroh-p2panda-fork-change-audit.md).
+report is [the fork change audit](../../../archive/design-history/2026-10-12-iroh-p2panda-fork-change-audit.md).
 
 The baseline is the original crates.io package for iroh, iroh-relay, noq,
 noq-proto, netwatch, portmapper and p2panda-sync. For p2panda-auth and

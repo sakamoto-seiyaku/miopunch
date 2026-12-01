@@ -8,7 +8,7 @@
 - [成员、管理记录与状态复制](identity/authorization.md)
 - [加入网络与邀请码核销](identity/join.md)
 - [准入秘密的证明、交付与轮换](identity/secret.md)
-- [换网：先验证目的网，再退出来源网](identity/network-migration.md)
+- [私网迁移：先验证目的网，再退出来源网](identity/network-migration.md)
 - [换机：迁移同一节点](identity/replacement.md)
 - [服务访问、单一 ACL 与限时来宾](identity/access.md)
 

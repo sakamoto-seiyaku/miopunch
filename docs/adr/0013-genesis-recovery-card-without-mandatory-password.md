@@ -4,4 +4,4 @@
 
 现行规范：[网络身份、创世凭证与恢复卡](../specs/identity/genesis.md)。
 
-决策与实测来源：[MIOPUNCH-113](../evidence/client-onboarding-2026-10-23/README.md) · [公开入口的状态](../notes/2026-10-23-client-onboarding.md#create-and-save-the-original-credential) · [研究报告](../notes/2026-10-20-genesis-credential-backup-and-recovery-research.md)。
+决策与实测来源：[MIOPUNCH-113](../evidence/client-onboarding-2026-10-23/README.md) · [公开入口的状态](../notes/2026-10-23-client-onboarding.md#create-and-save-the-original-credential) · [研究报告](../../archive/design-history/2026-10-20-genesis-credential-backup-and-recovery-research.md)。

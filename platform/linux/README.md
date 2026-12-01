@@ -55,8 +55,6 @@ systemd owns runtime-directory cleanup. A manually launched crashed instance's
 stale socket requires checking that its owner has exited before removing it.
 Never delete the sibling `.host-lock` file to bypass an active owner.
 
-The current bounded qualification covers real SDK admission, 14 duplicate-owner
-rejections, controller EOF, an independently read 65,539-byte saved file, pending
-HTTP cancellation, same-identity reopen, graceful SIGTERM and a real transient
-user systemd unit. It does not establish an actual login trigger. See
-[the source/pin and evidence record](../../docs/evidence/platform-host-2026-10-29/headless-qualification.json).
+The [October 29 headless-host qualification](../../docs/evidence/platform-host-2026-10-29/headless-qualification.json)
+covers duplicate-owner rejection, persistence, shutdown and a transient user
+service. A real login trigger requires its own test.

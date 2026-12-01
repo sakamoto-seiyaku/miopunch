@@ -8,4 +8,4 @@
 
 见[现行条款](../specs/network/dial.md#原生首拨与备用联系)。
 
-决策与实测来源：[此前的兼容验收](../notes/2026-10-19-fork-compatibility-convergence.md) · [MIOPUNCH-205](../evidence/native-network-change-205.md) · [历史 ACK 契约](../notes/2026-10-19-backup-ack-contract.md) · [融合前对照](../notes/2026-11-19-native-iroh-fusion-baseline.md) · [切换验收](../evidence/native-iroh-cutover-155.md) · [融合前的 WebRTC 观察](../notes/2026-11-19-webrtc-after-iroh-fusion.md) · [MIOPUNCH-240](http://192.168.4.22:2080/work/projects/aa58cd82-2afc-404b-a097-58ef553c7ca4/issues/02a9d705-280c-4811-83d3-8b066578c512)。
+决策与实测来源：[此前的兼容验收](../notes/2026-10-19-fork-compatibility-convergence.md) · [MIOPUNCH-205](../evidence/native-network-change-205.md) · [历史 ACK 契约](../notes/2026-10-19-backup-ack-contract.md) · [融合前对照](../notes/2026-11-19-native-iroh-fusion-baseline.md) · [切换验收](../evidence/native-iroh-cutover-155.md) · [融合前的 WebRTC 观察](../../archive/design-history/2026-11-19-webrtc-after-iroh-fusion.md) · [MIOPUNCH-240](http://192.168.4.22:2080/work/projects/aa58cd82-2afc-404b-a097-58ef553c7ca4/issues/02a9d705-280c-4811-83d3-8b066578c512)。
