@@ -28,8 +28,8 @@ pub struct Resource {
     pub limitation: String,
 }
 
-/// Disabled preserves the current native assembly's absence of LAN publication.
-/// Passive listens only; Active explicitly publishes this node's identity/address.
+/// Disabled skips discovery. Passive listens only. Active also advertises this
+/// node's identity and addresses on the local network.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum LanDiscovery {
     #[default]
@@ -42,7 +42,7 @@ pub enum LanDiscovery {
 /// NAT-PMP is the protocol validated by the native mapping integration.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum PortMapping {
-    /// Preserve the existing absence of gateway probes unless explicitly enabled.
+    /// Preserve the absence of gateway probes when omitted from a saved profile.
     #[default]
     Disabled,
     NatPmp,
@@ -124,7 +124,7 @@ impl SignedResourceTable {
 
 impl Default for ResourceConfig {
     fn default() -> Self {
-        Self::with_defaults(ResourceTable {
+        let mut config = Self::with_defaults(ResourceTable {
             revision: 2,
             resources: iroh::defaults::prod::default_relay_map()
                 .urls::<Vec<_>>()
@@ -152,7 +152,10 @@ impl Default for ResourceConfig {
                     },
                 ])
                 .collect(),
-        })
+        });
+        config.lan_discovery = LanDiscovery::Active;
+        config.port_mapping = PortMapping::NatPmp;
+        config
     }
 }
 

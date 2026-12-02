@@ -1312,10 +1312,10 @@ async fn a_disabled_signaling_broker_cannot_be_opened_by_a_custom_carrier() {
 }
 
 #[tokio::test]
-async fn explicit_lan_disclosure_publishes_only_active_nodes_and_passive_discovers() {
+async fn default_lan_discovery_publishes_and_local_disclosure_choices_are_respected() {
     use futures_util::StreamExt;
     use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
-    use miopunch_native_probe::resources::LanDiscovery;
+    use miopunch_native_probe::resources::{LanDiscovery, PortMapping};
     let spy = MdnsAddressLookup::builder()
         .advertise(false)
         .service_name("miopunchv1")
@@ -1339,8 +1339,19 @@ async fn explicit_lan_disclosure_publishes_only_active_nodes_and_passive_discove
     });
     assert_eq!(config.lan_discovery, LanDiscovery::Disabled);
     disabled.save_resource_configuration(&config).unwrap();
-    config.lan_discovery = LanDiscovery::Active;
-    active.save_resource_configuration(&config).unwrap();
+    let mut bundled = active.resource_configuration().unwrap();
+    assert_eq!(bundled.lan_discovery, LanDiscovery::Active);
+    assert_eq!(bundled.port_mapping, PortMapping::NatPmp);
+    assert!(!bundled.udp_direct_disabled);
+    assert!(!bundled.tcp_direct_disabled);
+    assert!(!bundled.member_data_relay_disabled);
+    assert!(bundled.disabled_uses.is_empty());
+    assert_eq!(bundled.relay_map(ResourceUse::DataRelay).unwrap().len(), 4);
+    assert_eq!(bundled.udp_stun_resources().len(), 2);
+    assert_eq!(bundled.tcp_stun_resources().len(), 1);
+    bundled.replacement = Some(Vec::new());
+    bundled.port_mapping = PortMapping::Disabled;
+    active.save_resource_configuration(&bundled).unwrap();
     config.lan_discovery = LanDiscovery::Passive;
     passive.save_resource_configuration(&config).unwrap();
     let active_contact = active
@@ -1440,7 +1451,7 @@ async fn explicit_lan_disclosure_publishes_only_active_nodes_and_passive_discove
         }
     }
     eprintln!(
-        "MIO38_LAN active_wire_publication={} passive_published=false default_disabled_lookup_count={}",
+        "MIO38_LAN active_wire_publication={} passive_published=false disabled_lookup_count={}",
         published.is_ok(),
         disabled_contact.endpoint().address_lookup().unwrap().len()
     );
@@ -1453,7 +1464,7 @@ async fn explicit_lan_disclosure_publishes_only_active_nodes_and_passive_discove
     drop(spy);
     assert!(
         published.is_ok(),
-        "explicit Active must actually publish; Passive and Disabled must not publish"
+        "default Active must actually publish; Passive and Disabled must not publish"
     );
 }
 
