@@ -158,6 +158,7 @@ pub enum Service {
     Web,
     Terminal,
     DesktopInput,
+    DesktopStream,
 }
 impl Service {
     /// One supported invitation boundary shared by encoders and platform APIs.

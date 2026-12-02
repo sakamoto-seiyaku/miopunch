@@ -1,0 +1,221 @@
+use std::{
+    fs,
+    future::Future,
+    io,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+
+use miocube_windows_media::{
+    BackendPacket, CapturedFrame, DesktopCapture, EncoderConfig, EncoderParameters,
+    HardwareSessionInfo, map_encoded_video,
+};
+use serde_json::json;
+use tokio::sync::{mpsc, oneshot};
+
+use super::{
+    Codec, DESKTOP_SIZE, DesktopStreamHost, Frame, HostSession, WindowsInputSession,
+    windows_evidence::{
+        CapturePoint, QueuePoint, Timeline, attempt_directory, hardware_session, micros, write_json,
+    },
+};
+
+pub trait WindowsVideoEncoder {
+    fn hardware_session(&self) -> &HardwareSessionInfo;
+
+    /// Encode but do not retain the borrowed duplication texture. Backends
+    /// keeping a reference after return must first copy to their own surface.
+    fn encode(
+        &mut self,
+        frame: &CapturedFrame<'_>,
+        pts_ms: i64,
+        force_random_access: bool,
+    ) -> io::Result<Vec<BackendPacket>>;
+}
+
+/// Bind RustDesk-derived capture/parameters/packet mapping to the MioCube
+/// experiment. Every viewing attempt opens new hardware and codec state.
+pub struct WindowsCaptureHost<F> {
+    open_encoder: F,
+    evidence: Option<(PathBuf, AtomicU64)>,
+}
+
+impl<F> WindowsCaptureHost<F> {
+    pub fn new(open_encoder: F) -> Self {
+        Self {
+            open_encoder,
+            evidence: None,
+        }
+    }
+
+    /// Record capture, encode, and queue timings in a new directory. No
+    /// desktop pixels or packets are saved on the sender.
+    pub fn record_to(mut self, new_directory: &Path) -> io::Result<Self> {
+        fs::create_dir(new_directory)?;
+        self.evidence = Some((new_directory.to_owned(), AtomicU64::new(1)));
+        Ok(self)
+    }
+}
+
+impl<F, E> DesktopStreamHost for WindowsCaptureHost<F>
+where
+    F: Fn(&DesktopCapture, EncoderParameters) -> io::Result<E> + Clone + Send + Sync + 'static,
+    E: WindowsVideoEncoder + 'static,
+{
+    fn serve(
+        &self,
+        codec: Codec,
+        session: HostSession,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            let media_codec = codec.into();
+            let open = self.open_encoder.clone();
+            let evidence = self
+                .evidence
+                .as_ref()
+                .map(|(root, next)| attempt_directory(root, next.fetch_add(1, Ordering::Relaxed)))
+                .transpose()?;
+            let cancel = session.cancellation().child_token();
+            let _guard = cancel.clone().drop_guard();
+            let worker_cancel = cancel.clone();
+            let (opened, ready) = oneshot::channel();
+            let (frames, source) = mpsc::channel(1);
+            let worker = tokio::task::spawn_blocking(move || {
+                let mut desktop = DesktopCapture::primary()?;
+                // Encode at the same experimental output resolution regardless
+                // of the physical monitor's pixels. Pointer mapping uses the
+                // physical display rectangle, not the encoded image rectangle.
+                let (width, height) = DESKTOP_SIZE;
+                let settings = EncoderConfig::desktop(media_codec, width, height).parameters()?;
+                let period = Duration::from_secs_f64(1.0 / f64::from(settings.fps));
+                let mut encoder = open(&desktop, settings.clone())?;
+                let display = desktop.info();
+                if let Some(directory) = &evidence {
+                    write_json(
+                        &directory.join("capture-source.json"),
+                        &json!({
+                            "desktop_width": display.width,
+                            "desktop_height": display.height,
+                            "capture_adapter": {
+                                "name": display.adapter.name.as_str(), "luid": display.adapter.luid.to_string(),
+                                "vendor_id": display.adapter.vendor_id, "device_id": display.adapter.device_id
+                            },
+                            "output_width": width, "output_height": height,
+                            "target_fps": settings.fps, "target_bitrate_kbps": settings.bitrate_kbps,
+                            "gop": settings.gop, "codec": format!("{codec:?}"),
+                            "encoder": hardware_session(encoder.hardware_session()),
+                        }),
+                    )?;
+                }
+                if opened
+                    .send((display.origin, display.width, display.height))
+                    .is_err()
+                {
+                    return Ok(());
+                }
+                let clock = Instant::now();
+                let mut sequence = 0u64;
+                let mut next = clock;
+                let mut captures = evidence.as_ref().map(|_| Timeline::new());
+                let mut queue = evidence.as_ref().map(|_| Timeline::new());
+                let run = (|| {
+                    while !worker_cancel.is_cancelled() {
+                        if let Some(wait) = next.checked_duration_since(Instant::now()) {
+                            std::thread::sleep(wait);
+                        }
+                        let acquire_started = Instant::now();
+                        let Some(captured) = desktop.next_frame(period)? else {
+                            continue;
+                        };
+                        let acquire = acquire_started.elapsed();
+                        if worker_cancel.is_cancelled() {
+                            captured.finish()?;
+                            break;
+                        }
+                        // Keep the 60 FPS cadence anchored on the capture clock;
+                        // sleep overshoot must not accumulate against every frame.
+                        next += period;
+                        if next + period < captured.captured_at {
+                            next = captured.captured_at + period;
+                        }
+                        let pts_ms =
+                            i64::try_from(captured.captured_at.duration_since(clock).as_millis())
+                                .map_err(io::Error::other)?;
+                        let encode_started = Instant::now();
+                        let packets = encoder.encode(&captured, pts_ms, sequence == 0)?;
+                        if let Some(captures) = &mut captures {
+                            captures.record(CapturePoint {
+                                sender_capture_us: (pts_ms as u64).saturating_mul(1000),
+                                acquire_wait_us: micros(acquire),
+                                encode_call_us: micros(encode_started.elapsed()),
+                                output_packets: packets.len(),
+                            });
+                        }
+                        captured.finish()?;
+                        if packets.is_empty() {
+                            continue;
+                        }
+                        for unit in map_encoded_video(media_codec, packets)?.frames {
+                            let time = u64::try_from(unit.pts_ms).map_err(io::Error::other)?;
+                            let frame = Frame {
+                                sequence,
+                                capture_us: time.saturating_mul(1000),
+                                random_access: unit.random_access,
+                                data: unit.data,
+                            };
+                            if worker_cancel.is_cancelled() {
+                                return Ok(());
+                            }
+                            let queue_started = Instant::now();
+                            let occupied_slots_before = frames.max_capacity() - frames.capacity();
+                            let encoded_bytes = frame.data.len();
+                            let sender_capture_us = frame.capture_us;
+                            let enqueued = frames.blocking_send(frame).is_ok();
+                            if let Some(queue) = &mut queue {
+                                queue.record(QueuePoint {
+                                    video_sequence: sequence,
+                                    sender_capture_us,
+                                    encoded_bytes,
+                                    occupied_slots_before,
+                                    enqueue_wait_us: micros(queue_started.elapsed()),
+                                    enqueued,
+                                });
+                            }
+                            if !enqueued {
+                                return Ok(());
+                            }
+                            sequence = sequence.checked_add(1).ok_or_else(|| {
+                                io::Error::other("desktop frame sequence exhausted")
+                            })?;
+                        }
+                    }
+                    Ok::<_, io::Error>(())
+                })();
+                // Release the physical capture and encoder before evidence I/O,
+                // so a redial can acquire another fresh hardware session.
+                drop(encoder);
+                drop(desktop);
+                if let (Some(directory), Some(captures), Some(queue)) = (evidence, captures, queue)
+                {
+                    let capture_written = captures.write(&directory.join("captured.json"));
+                    let queue_written = queue.write(&directory.join("queued.json"));
+                    return run.and(capture_written).and(queue_written);
+                }
+                run
+            });
+            let Ok((origin, width, height)) = ready.await else {
+                return worker.await.map_err(io::Error::other)?;
+            };
+            let mut input = WindowsInputSession::new(origin, width, height)?;
+            let result = session
+                .serve_frames(source, |event| input.apply(event))
+                .await;
+            cancel.cancel();
+            let released = input.release();
+            let worker = worker.await.map_err(io::Error::other)?;
+            worker.and(result).and(released)
+        })
+    }
+}

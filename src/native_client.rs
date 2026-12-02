@@ -142,6 +142,7 @@ pub(crate) struct NativeClientRuntime {
     pub(crate) web: Arc<crate::native_web::NativeWeb>,
     pub(crate) terminal: Arc<crate::native_terminal::NativeTerminal>,
     pub(crate) desktop_input: Arc<crate::native_desktop_input::NativeDesktopInput>,
+    pub(crate) desktop_stream: Arc<crate::desktop_stream_experiment::Provider>,
     _desktop_input_owner: crate::native_desktop_input::DesktopInputOwner,
     _terminal_owner: crate::native_terminal::TerminalOwner,
     _web_owner: crate::native_web::WebOwner,
@@ -379,6 +380,8 @@ impl NativeClientRuntime {
             services.guest.as_ref().map(crate::service_policy::GuestInvitation::id),
         )?);
         let desktop_input = crate::native_desktop_input::NativeDesktopInput::open(node.directory.join("desktop-input.json"))?;
+        let desktop_stream = Arc::new(crate::desktop_stream_experiment::Provider::default());
+        services.clear_desktop_stream_declaration(&node, &files).await?;
         services.declare_desktop_input(&node, &files, desktop_input.capability()).await?;
         services.declare_files(&node, &files, false).await?;
         services
@@ -412,7 +415,7 @@ impl NativeClientRuntime {
             forwarding.channel_budget.clone(),
             service_handles.clone(),
         );
-        services.attach_runtimes(&files, &clipboard, &forwarding, &web, &terminal, &desktop_input, access);
+        services.attach_runtimes(&files, &clipboard, &forwarding, &web, &terminal, &desktop_input, &desktop_stream, access);
         let services = Arc::new(Mutex::new(services));
         before_bind.await?;
         // Keep the transport bind future out of the caller's startup stack.
@@ -473,6 +476,7 @@ impl NativeClientRuntime {
                 terminal: terminal.clone(), files: files.clone(), forwarding: forwarding.clone(),
                 web: web.clone(), clipboard: clipboard.clone(), node: node.clone(), policies: services.clone(),
                 desktop_input: desktop_input.clone(),
+                desktop_stream: desktop_stream.clone(),
                 member_contacts: member_contacts.clone(),
                 member_relay: resources.member_relay.as_ref().expect("native member relay").clone(),
                 relay_budget: Duration::from_millis(resources.maintenance_policy().contact_timeout_ms),
@@ -788,6 +792,7 @@ impl NativeClientRuntime {
             terminal,
             _desktop_input_owner: crate::native_desktop_input::DesktopInputOwner(desktop_input.clone()),
             desktop_input,
+            desktop_stream,
             cancel,
             _drop_cancel: drop_cancel,
             listener: Mutex::new(Some(listener)),

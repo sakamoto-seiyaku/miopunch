@@ -25,6 +25,9 @@ pub mod custody_protocol;
 pub mod daily_management;
 pub mod data_stream;
 pub mod desktop_input;
+mod desktop_stream_wire;
+#[doc(hidden)]
+pub mod desktop_stream_experiment;
 mod business_channel;
 pub mod device_operation;
 pub mod device_protocol;

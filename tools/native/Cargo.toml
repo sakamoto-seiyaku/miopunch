@@ -105,6 +105,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "miopunch-windows-stream"
+path = "../../src/bin/miopunch-windows-stream.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "miopunch-network-demo"
 path = "../../src/bin/miopunch-network-demo.rs"
 test = true

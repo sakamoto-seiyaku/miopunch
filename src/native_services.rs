@@ -25,6 +25,7 @@ pub(crate) struct NativeServices {
     web: Option<std::sync::Weak<crate::native_web::NativeWeb>>,
     terminal: Option<std::sync::Weak<crate::native_terminal::NativeTerminal>>,
     desktop_input: Option<std::sync::Weak<crate::native_desktop_input::NativeDesktopInput>>,
+    desktop_stream: Option<std::sync::Weak<crate::desktop_stream_experiment::Provider>>,
 }
 
 struct PublishedAccess {
@@ -48,6 +49,7 @@ impl NativeServices {
         web: &Arc<crate::native_web::NativeWeb>,
         terminal: &Arc<crate::native_terminal::NativeTerminal>,
         desktop_input: &Arc<crate::native_desktop_input::NativeDesktopInput>,
+        desktop_stream: &Arc<crate::desktop_stream_experiment::Provider>,
         access: ServiceAccess,
     ) {
         self.clipboard = Some(Arc::downgrade(clipboard));
@@ -55,6 +57,7 @@ impl NativeServices {
         self.web = Some(Arc::downgrade(web));
         self.terminal = Some(Arc::downgrade(terminal));
         self.desktop_input = Some(Arc::downgrade(desktop_input));
+        self.desktop_stream = Some(Arc::downgrade(desktop_stream));
         self.publish_access(files, access);
     }
 
@@ -106,6 +109,9 @@ impl NativeServices {
         if let Some(input) = self.desktop_input.as_ref().and_then(std::sync::Weak::upgrade) {
             input.enforce_access(&access);
         }
+        if let Some(stream) = self.desktop_stream.as_ref().and_then(std::sync::Weak::upgrade) {
+            stream.enforce_access(&access);
+        }
         files.update_access(access);
         self.published_access = Some(published);
     }
@@ -156,6 +162,21 @@ impl NativeServices {
         }
         Ok(())
     }
+
+    /// An opted-in experiment never silently resumes capture after a restart.
+    pub(crate) async fn clear_desktop_stream_declaration(
+        &mut self,
+        node: &NativeNetwork,
+        files: &Arc<NativeFiles>,
+    ) -> Result<(), ClientError> {
+        let access = self.access_shared(node)?;
+        if access.ledger.declaration(access.local, Service::DesktopStream).is_some()
+            && let Some(change) = access.declaration_change(Service::DesktopStream, false, false)
+        {
+            self.apply(node, files, change).await?;
+        }
+        Ok(())
+    }
     pub async fn load(node: &NativeNetwork) -> Result<Self, ClientError> {
         let path = node.directory.join("services.records");
         let records = match std::fs::read(&path) {
@@ -182,6 +203,7 @@ impl NativeServices {
             web: None,
             terminal: None,
             desktop_input: None,
+            desktop_stream: None,
         };
         state.access_shared(node)?;
         Ok(state)
@@ -247,6 +269,11 @@ impl NativeServices {
             if let Some(change) = access.refresh_declaration(service, capable, enabled) {
                 self.apply(node, files, change).await?;
             }
+        }
+        let enabled = self.desktop_stream.as_ref().and_then(Weak::upgrade)
+            .is_some_and(|stream| stream.enabled());
+        if let Some(change) = access.refresh_declaration(Service::DesktopStream, enabled, enabled) {
+            self.apply(node, files, change).await?;
         }
         Ok(())
     }

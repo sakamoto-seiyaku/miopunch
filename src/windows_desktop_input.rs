@@ -322,17 +322,7 @@ impl DesktopHost for WindowsInput {
         }
         let bounds = Rect::bounds(&self.monitor_snapshot())
             .ok_or_else(|| io::Error::other("no desktop monitor"))?;
-        let scale = |value: i32, start: i32, end: i32| {
-            let distance = i64::from(value.clamp(start, end - 1) - start);
-            ((distance * 65_536 + 32_768) / i64::from(end - start)) as i32
-        };
-        send_mouse(
-            self.hook.marker,
-            MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE,
-            0,
-            scale(point.x, bounds.left, bounds.right),
-            scale(point.y, bounds.top, bounds.bottom),
-        )
+        inject_desktop_point(self.hook.marker, point, bounds)
     }
 
     fn inject(&self, event: Input) -> io::Result<()> {
@@ -352,7 +342,21 @@ impl DesktopHost for WindowsInput {
     }
 }
 
-fn inject_event(marker: usize, event: Input) -> io::Result<()> {
+pub(crate) fn inject_desktop_point(marker: usize, point: Point, bounds: Rect) -> io::Result<()> {
+    let scale = |value: i32, start: i32, end: i32| {
+        let distance = i64::from(value.clamp(start, end - 1) - start);
+        ((distance * 65_536 + 32_768) / i64::from(end - start)) as i32
+    };
+    send_mouse(
+        marker,
+        MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE,
+        0,
+        scale(point.x, bounds.left, bounds.right),
+        scale(point.y, bounds.top, bounds.bottom),
+    )
+}
+
+pub(crate) fn inject_event(marker: usize, event: Input) -> io::Result<()> {
     match event {
         Input::Key { key, down } => send_key(marker, key, down),
         Input::Button { button, down } => {
@@ -972,7 +976,7 @@ fn mouse_buttons_down() -> bool {
         .any(|&key| unsafe { GetAsyncKeyState(i32::from(key)) } < 0)
 }
 
-fn monitor_rects() -> io::Result<Vec<Rect>> {
+pub(crate) fn monitor_rects() -> io::Result<Vec<Rect>> {
     let _dpi = PhysicalPixels::enter()?;
     let mut monitors = Vec::<Rect>::new();
     checked(
@@ -1002,7 +1006,7 @@ unsafe extern "system" fn collect_monitor(
     1
 }
 
-fn interactive() -> bool {
+pub(crate) fn interactive() -> bool {
     let mut needed = 0;
     let mut station: USEROBJECTFLAGS = unsafe { zeroed() };
     let visible = unsafe {
