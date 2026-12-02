@@ -1087,12 +1087,34 @@ async fn send_output_records(
     finish: &CancellationToken,
     mut authorize: impl FnMut() -> Result<(), ClientError>,
 ) -> Result<(), ClientError> {
+    let mut pending = None;
     loop {
-        let message = tokio::select! { biased;
+        let next = async {
+            match pending.take() {
+                Some(message) => Some(message),
+                None => incoming.recv().await,
+            }
+        };
+        let mut message = tokio::select! { biased;
             _ = finish.cancelled() => return Ok(()),
-            message = incoming.recv() => match message { Some(message) => message, None => return Ok(()) },
+            message = next => match message { Some(message) => message, None => return Ok(()) },
         };
         authorize()?;
+        if let TerminalOutput::Bytes { data } = &mut message {
+            // PTY records can be tiny. Combine only already available output,
+            // keeping interactive bytes immediate and the public record bound.
+            while data.len() < terminal::MAX_BYTES {
+                match incoming.try_recv() {
+                    Ok(TerminalOutput::Bytes { data: mut tail })
+                        if data.len() + tail.len() <= terminal::MAX_BYTES => data.append(&mut tail),
+                    Ok(next) => {
+                        pending = Some(next);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
         // A normal detach may discard queued output, but must finish the record
         // already being written before appending the Detached record.
         terminal::write_output(writer, &message).await?;

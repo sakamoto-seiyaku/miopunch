@@ -245,28 +245,83 @@ class BrowserRunner(TerminalRunner):
         identifier = consumer.call("terminal_attach", address=provider.address, workspace=workspace)["id"]
         self.send(consumer, identifier, "stty -echo; printf 'OUTPUT_'; printf 'READY\\n'\n")
         self.read_until(consumer, identifier, b"OUTPUT_READY")
+        sibling = consumer.call("terminal_create", address=provider.address)["workspace"]
+        sibling_id = consumer.call("terminal_attach", address=provider.address, workspace=sibling)["id"]
         failures = provider.call("terminal_status")["failed_operations"]
-        self.send(consumer, identifier, 'python3 -c \'import os; open("output-start","w").write("started"); [os.write(1,b"P"*16384) for _ in range(1024)]; open("output-done","w").write("completed")\'\n')
+        before = provider.call("terminal_status")["operations"]
+        producer = ('import os,sys,threading; '
+                    'reader=threading.Thread(target=lambda: open("reverse-effect","w").write(sys.stdin.readline())); '
+                    'reader.start(); open("output-start","w").write("started"); '
+                    'os.write(1,b"BEGIN_PAYLOAD"); '
+                    '[os.write(1,format(n,"08x").encode()+b"P"*16376) for n in range(1024)]; '
+                    'os.write(1,b"END_PAYLOAD"); reader.join(); open("output-done","w").write("completed")')
+        self.send(consumer, identifier, "python3 -c '" + producer + "'\n")
         self.until((directory/workspace/"output-start").exists, "real output producer did not start")
-        self.until(lambda: consumer.call("terminal_status")["active_operations"] == 0,
-                   "unread browser output retained an active owner", seconds=10)
+        self.until(lambda: provider.call("terminal_status")["channel_buffers"]["terminal_send_bytes"] > 0,
+                   "unread browser output did not backpressure the provider")
+        started = time.monotonic()
+        self.send(consumer, sibling_id, "stty -echo; printf executed > sibling-effect; printf 'SIBLING_'; printf 'READY\\n'\n")
+        self.read_until(consumer, sibling_id, b"SIBLING_READY")
+        echo_seconds = time.monotonic() - started
+        assert echo_seconds < 5
+        assert (directory/sibling/"sibling-effect").read_bytes() == b"executed"
+        self.send(consumer, sibling_id, "printf started > interrupt-started; sleep 30; printf forbidden > interrupt-finished\n")
+        self.until((directory/sibling/"interrupt-started").exists, "foreground command did not start")
+        self.send(consumer, sibling_id, "\x03")
+        self.send(consumer, sibling_id, "printf 'CTRL_'; printf 'C_DONE\\n'\n")
+        self.read_until(consumer, sibling_id, b"CTRL_C_DONE")
+        assert not (directory/sibling/"interrupt-finished").exists()
+        # A separate reader in the same PTY can consume input while its writer is blocked.
+        self.send(consumer, identifier, "reverse\n")
+        self.until(lambda: (directory/workspace/"reverse-effect").is_file()
+                   and (directory/workspace/"reverse-effect").read_bytes() == b"reverse\n",
+                   "stopped browser output blocked input to the original terminal program")
+        assert (directory/workspace/"reverse-effect").read_bytes() == b"reverse\n"
+        assert not (directory/workspace/"output-done").exists(), "finite output must still be blocked before reading resumes"
         status = provider.call("terminal_status")
-        assert status["enabled"] and status["failed_operations"] > failures
-        outcome = consumer.call("terminal_read", attachment=identifier, timeout_ms=100)
-        assert not outcome["attached"] and outcome.get("failed"), outcome
+        assert status["enabled"] and status["failed_operations"] == failures
+        assert consumer.call("terminal_status")["active_operations"] == 2
+        assert status["channel_buffers"]["terminal_send_bytes"] > 0, "the output reader is still stopped during interaction"
+        original = {(row["channel"], row["transport"]["connection"], row["transport"]["stream"])
+                    for row in before}
+        assert original == {(row["channel"], row["transport"]["connection"], row["transport"]["stream"])
+                            for row in status["operations"]}
+        output = consumer.browser.call("terminal_output_collect", identifier, actor=consumer.actor)
+        expected = b"".join(format(n, "08x").encode() + b"P" * 16376 for n in range(1024))
+        assert output["bytes"] == len(expected) and output["sha256"] == hashlib.sha256(expected).hexdigest(), \
+            "resumed output must be exact, ordered and nonduplicated"
+        self.until((directory/workspace/"output-done").exists, "finite producer did not finish after resume")
+        self.send(consumer, sibling_id, 'python3 -c \'import os; open("cancel-start","w").write("started"); [os.write(1,b"S"*16384) for _ in range(1024)]; open("cancel-done","w").write("completed")\'\n')
+        self.until((directory/sibling/"cancel-start").exists, "cancellation producer did not start")
+        self.until(lambda: provider.call("terminal_status")["channel_buffers"]["terminal_send_bytes"] > 0,
+                   "cancellation attachment did not reach actual output pressure")
+        started = time.monotonic()
+        consumer.call("terminal_cancel", attachment=sibling_id)
+        cancel_seconds = time.monotonic() - started
+        assert cancel_seconds < 6.25
+        self.until(lambda: provider.call("terminal_status")["attachment_process_owners"] == 1,
+                   "cancelled stopped-output attachment retained a provider process", seconds=7)
+        self.send(consumer, identifier, "printf survived > survived-cancel; printf 'ORIGINAL_'; printf 'SURVIVED\\n'\n")
+        self.read_until(consumer, identifier, b"ORIGINAL_SURVIVED")
+        assert (directory/workspace/"survived-cancel").read_bytes() == b"survived"
         started = time.monotonic()
         detached = consumer.call("terminal_detach", attachment=identifier)
         elapsed = time.monotonic() - started
-        assert elapsed < 6.25 and detached["failed"] and not detached["workspace_ended"]
+        assert elapsed < 6.25 and not detached["failed"] and not detached["workspace_ended"]
         self.until(lambda: provider.call("terminal_status")["attachment_process_owners"] == 0,
-                   "unread browser output retained a provider process", seconds=7)
-        self.until((directory/workspace/"output-done").exists, "finite output job did not finish after detach")
+                   "resumed browser output retained a provider process", seconds=7)
         assert (directory/workspace/"output-done").read_bytes() == b"completed"
+        self.until((directory/sibling/"cancel-done").exists, "cancel ended the retained finite job")
         assert workspace in consumer.call("terminal_list", address=provider.address)["workspaces"]
         consumer.call("terminal_end", address=provider.address, workspace=workspace)
+        consumer.call("terminal_end", address=provider.address, workspace=sibling)
         self.record("controller", "actual_browser_terminal_output_pressure", {"produced_bytes": 16777216,
-                    "reader_consumed": False, "failure_truthful": True, "detach_seconds": elapsed,
-                    "retained_job_completed": True, "workspace_publicly_ended": True})
+                    "reader_stopped_during_interaction": True, "sibling_echo_seconds": echo_seconds,
+                    "ctrl_c_as_business_input": True, "reverse_input_executed": True,
+                    "original_streams": True, "resumed_bytes_exact": True,
+                    "output_read": output,
+                    "detach_seconds": elapsed, "cancel_seconds": cancel_seconds, "original_survived_cancel": True,
+                    "retained_job_completed": True, "workspaces_publicly_ended": True})
 
     def contact_isolation(self):
         configure_local_resources(self, self.args, owner_factory=register_process)

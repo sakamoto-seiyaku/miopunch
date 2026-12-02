@@ -455,6 +455,44 @@ async function dispatch({ actor: name, op, args = [] }) {
     window.pendingForwards.delete(index);
     return result;
   }, args[0]);
+  if (op === 'terminal_output_collect') return actor.page.evaluate(async id => {
+    // Keep public per-record reads in the browser, rather than measuring one
+    // Python/Node/Playwright round trip for every small PTY output fragment.
+    const bytes = new Uint8Array(16777216 + 65536);
+    const begin = new TextEncoder().encode('BEGIN_PAYLOAD');
+    const finish = new TextEncoder().encode('END_PAYLOAD');
+    let used = 0, start = -1, end = -1, records = 0, readingMs = 0;
+    const find = (marker, from) => {
+      for (let offset = from; offset <= used - marker.length; offset++) {
+        if (marker.every((value, index) => bytes[offset + index] === value)) return offset;
+      }
+      return -1;
+    };
+    const started = performance.now();
+    while (end < 0 && performance.now() - started < 60000) {
+      const reading = performance.now();
+      const result = JSON.parse(await window.node.read_terminal(id, 100));
+      readingMs += performance.now() - reading;
+      if (!result.attached || result.failed) throw new Error('terminal ended before complete output');
+      if (result.message?.type === 'bytes') {
+        const previous = used;
+        used += result.message.data.length;
+        if (used > bytes.length) throw new Error('terminal output exceeded the finite producer');
+        bytes.set(result.message.data, previous);
+        if (start < 0) {
+          const found = find(begin, Math.max(0, previous - begin.length + 1));
+          if (found >= 0) start = found + begin.length;
+        }
+        end = find(finish, Math.max(0, previous - finish.length + 1));
+      }
+      if (++records % 32 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    if (start < 0 || end < start) throw new Error('complete terminal payload not observed within 60 seconds: '
+      + JSON.stringify({used, start, end, records, readingMs, buffers: JSON.parse(window.node.forwarding_status()).channel_buffers}));
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes.subarray(start, end)));
+    return {bytes: end - start, sha256: Array.from(digest, value => value.toString(16).padStart(2, '0')).join(''),
+      records, readingMs, seconds: (performance.now() - started) / 1000};
+  }, args[0]);
   if (op === 'terminal_input_pressure') return actor.page.evaluate(async ([id, mode]) => {
     const state = {accepted: 0, rejected: 0};
     const input = JSON.stringify({type: 'bytes', data: Array(16384).fill(81)});

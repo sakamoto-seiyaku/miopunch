@@ -4759,26 +4759,32 @@ async fn terminal_and_reverse_upload_proceed_while_eight_tcp_targets_stop_readin
     let id = id.as_str();
     let address: SocketAddr = serde_json::from_value(listener["listen"].clone()).unwrap();
     let mut peers = Vec::new();
+    let mut flows = std::collections::BTreeSet::new();
     for index in 0..8 {
         let mut sender = TcpStream::connect(address).await.unwrap();
         let (mut receiver, _) = timeout(IO, target.accept()).await.unwrap().unwrap();
         sequence_reply(&mut sender, &mut receiver, index).await;
-        peers.push((sender, receiver));
+        let current: std::collections::BTreeSet<_> = pair.consumer.forwarding_status()["flows"]
+            .as_array().unwrap().iter().map(|flow| flow["id"].as_str().unwrap().to_owned()).collect();
+        let added: Vec<_> = current.difference(&flows).cloned().collect();
+        assert_eq!(added.len(), 1);
+        peers.push((added[0].clone(), sender, receiver));
+        flows = current;
     }
     let payload = std::sync::Arc::new((0..32 * 1024 * 1024).map(|n| (n % 251) as u8).collect::<Vec<_>>());
     let mut stopped = Vec::new();
-    for (sender, receiver) in peers {
+    for (flow, sender, receiver) in peers {
         socket2::SockRef::from(&sender).set_send_buffer_size(8192).unwrap();
         let (read, mut write) = sender.into_split();
         let payload = payload.clone();
         let upload = tokio::spawn(async move {
-            write.write_all(&payload).await.unwrap();
-            write
+            write.write_all(&payload).await?;
+            Ok::<_, std::io::Error>(write)
         });
-        stopped.push((read, receiver, upload));
+        stopped.push((flow, read, receiver, upload));
     }
     sleep(Duration::from_millis(300)).await;
-    assert!(stopped.iter().all(|(_, _, upload)| !upload.is_finished()),
+    assert!(stopped.iter().all(|(_, _, _, upload)| !upload.is_finished()),
         "all eight real writers must remain blocked while their targets do not read");
     let effect = directory.join(workspace).join("stopped-reader-effect");
     let started = Instant::now();
@@ -4790,8 +4796,22 @@ async fn terminal_and_reverse_upload_proceed_while_eight_tcp_targets_stop_readin
         terminal_literal(&pair.consumer, id, b"STOPPED_EXECUTED").await;
     }).await.expect("the idle terminal's first command executes while all eight targets remain stopped");
     assert_eq!(std::fs::read(effect).unwrap(), b"released");
+    let echo_ms = started.elapsed().as_millis();
+    let interrupt_started = directory.join(workspace).join("interrupt-started");
+    pair.consumer.send_terminal(id, TerminalInput::Bytes {
+        data: b"printf started > interrupt-started; sleep 30; printf forbidden > interrupt-finished\n".to_vec(),
+    }).await.unwrap();
+    timeout(IO, async {
+        while !interrupt_started.exists() { sleep(Duration::from_millis(5)).await; }
+    }).await.unwrap();
+    pair.consumer.send_terminal(id, TerminalInput::Bytes { data: vec![3] }).await.unwrap();
+    pair.consumer.send_terminal(id, TerminalInput::Bytes {
+        data: b"printf 'CTRL_'; printf 'C_DONE\\n'\n".to_vec(),
+    }).await.unwrap();
+    terminal_literal(&pair.consumer, id, b"CTRL_C_DONE").await;
+    assert!(!directory.join(workspace).join("interrupt-finished").exists());
     let reverse: Vec<_> = (0..192 * 1024).map(|n| (n % 239) as u8).collect();
-    for (read, receiver, upload) in &mut stopped {
+    for (_, read, receiver, upload) in &mut stopped {
         let mut observed = vec![0; reverse.len()];
         timeout(IO, async {
             tokio::try_join!(receiver.write_all(&reverse), read.read_exact(&mut observed)).unwrap();
@@ -4799,13 +4819,30 @@ async fn terminal_and_reverse_upload_proceed_while_eight_tcp_targets_stop_readin
         assert_eq!(observed, reverse);
         assert!(!upload.is_finished(), "reverse data does not require the target to resume reading");
     }
-    eprintln!("MIO252 eight_stopped_targets=true idle_terminal_echo_ms={} reverse_bytes_per_flow={}",
-        started.elapsed().as_millis(), reverse.len());
-    for (read, mut receiver, upload) in stopped {
+    let (cancelled, mut read, mut receiver, upload) = stopped.remove(0);
+    let cancelling = Instant::now();
+    timeout(IO, pair.consumer.cancel_forwarding_flow(&cancelled)).await.unwrap().unwrap();
+    assert!(timeout(IO, upload).await.unwrap().unwrap().is_err(),
+        "cancelling the blocked channel releases its original application writer");
+    let ended = timeout(IO, read.read(&mut [0])).await.unwrap();
+    assert!(matches!(ended, Ok(0)) || ended.as_ref().is_err_and(|error|
+        error.kind() == std::io::ErrorKind::ConnectionReset));
+    let cancel_ms = cancelling.elapsed().as_millis();
+    assert!(stopped.iter().all(|(_, _, _, upload)| !upload.is_finished()),
+        "cancelling one blocked channel must leave the other seven backpressured and live");
+    let mut cancelled_tail = Vec::new();
+    let ended = timeout(IO, receiver.read_to_end(&mut cancelled_tail)).await.unwrap();
+    assert!(ended.is_ok() || ended.as_ref().is_err_and(|error|
+        error.kind() == std::io::ErrorKind::ConnectionReset));
+    assert!(cancelled_tail.len() < payload.len(), "cancellation does not wait for the full upload");
+    assert_eq!(cancelled_tail, payload[..cancelled_tail.len()]);
+    eprintln!("MIO253 eight_stopped_targets=true idle_terminal_echo_ms={echo_ms} reverse_bytes_per_flow={} cancelled_blocked_flow_ms={cancel_ms} surviving_original_flows={}",
+        reverse.len(), stopped.len());
+    for (_, read, mut receiver, upload) in stopped {
         let mut observed = vec![0; payload.len()];
         timeout(Duration::from_secs(30), receiver.read_exact(&mut observed)).await.unwrap().unwrap();
         assert_eq!(observed, *payload);
-        let write = timeout(IO, upload).await.unwrap().unwrap();
+        let write = timeout(IO, upload).await.unwrap().unwrap().unwrap();
         let mut sender = read.reunite(write).unwrap();
         sequence_reply(&mut sender, &mut receiver, 252).await;
     }
