@@ -11,7 +11,8 @@ Keep behavioral conditions and defaults in their owning module.
 When changing a rule, edit its owning module, remove superseded instructions and update the
 affected acceptance criteria in the same change. A cross-module flow links to the module that
 defines each result. Keep the story intact; do not copy the whole contract into each consumer.
-Record a new ADR for a consequential architectural trade-off, not for each wording change.
+When a decision changes, revise its existing ADR in place and keep its number and links stable.
+Record a new ADR only for a distinct consequential trade-off not covered by an existing record.
 If no accepted decision resolves a contradiction, surface it rather than choosing the newest text.
 
 For the history of a design, follow its ADR or the [archive](../../archive/README.md).

@@ -56,6 +56,7 @@
 - **Shared member QUIC session** is the admitted connection on which two members open service streams.
 - **Per-stream load balancing** assigns concurrent business streams to eligible direct paths.
 - **Business channel** is the authorized application’s ongoing read/write context, distinct from the transport streams that currently carry it. Acknowledging bytes on the channel does not confirm that a recipient has saved a file.
+- **Channel takeover position** (通道接管位置) marks how far the receiving business channel has accepted responsibility for delivering a continuous sequence of bytes, even if its current transport stream ends. The application may not have read those bytes yet.
 - **Application service** is a user-facing capability between nodes.
 - **Service capability declaration** advertises what a node can provide.
 - **Service-access policy** grants or limits actual access.

@@ -25,9 +25,9 @@
 - [0012 · 原库契约与 MioCube 成员联网的兼容范围](0012-preserve-library-contracts-and-defaults.md)
 - [0019 · MioCube 直接使用 p2panda 和 iroh 修改版](0019-miopunch-application-on-p2panda-and-iroh.md)
 - [0020 · 同一对成员设备的业务共用 QUIC 连接](0020-shared-member-business-connection.md)
-- [0021 · 已建立的业务通道可以跨底层连接继续收发](0021-business-channel-continuity.md)
+- [0021 · 可靠业务通道保留原业务对象，健康流由 QUIC 控制发送](0021-business-channel-continuity.md)
 - [0023 · 成员数据中继默认开启](0023-default-member-data-relay.md)
-- [0024 · 成员文件通道在节点共享池内保留更大的未确认尾部](0024-file-channel-window.md)
+- [0024 · 成员文件保留中继吞吐门槛，不设文件专用发送窗口](0024-file-channel-window.md)
 
 ## 客户端与宿主
 

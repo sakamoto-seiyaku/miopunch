@@ -1,0 +1,83 @@
+{
+  "scope": "MAIN Windows 192.168.4.5 ↔ r_proxy Debian 192.168.4.14 LAN throughput diagnosis",
+  "baseline_source": "00ab813b918cca6d60883e57753505d0d14240be",
+  "profile": "dev",
+  "measurement": {
+    "load_seconds": 16,
+    "receiver_window_seconds": [
+      3,
+      14
+    ],
+    "rate_unit": "Mb/s",
+    "receiver_window_end": "exclusive"
+  },
+  "deployment_archives": {
+    "windows": {
+      "path": ".artifacts/runs/miocube-lan-baseline-00ab813b/deployment-windows.zip",
+      "bytes": 24324374,
+      "sha256": "08a8a1297bfb6b817edecc79dfc9766ded5ad0faf0f9b4dd5b5426009227a2be",
+      "build_receipt_in_evidence": "build/windows/build.json",
+      "features": []
+    },
+    "linux": {
+      "path": ".artifacts/runs/miocube-lan-baseline-00ab813b/deployment-linux.tar.gz",
+      "bytes": 25485376,
+      "sha256": "3439904432060c625b704037de169351949b9352160578b7d26558a0529e8db5",
+      "build_receipt_in_evidence": "build/linux/receipt.json",
+      "source_head": "c762661fe687a07dcff0e6c781e114401e2fcdb8",
+      "features": [
+        "nat-lab-test-hooks"
+      ]
+    }
+  },
+  "linux_symbol_reference": ".artifacts/runs/miocube-239-once-turn-c762661f/miopunch-client",
+  "raw_evidence": {
+    "path": ".artifacts/runs/miocube-lan-baseline-00ab813b/evidence.tar.gz",
+    "bytes": 3433210,
+    "sha256": "da17985de0d4e484210122eb5f0dab5ca596dfe97acf68cc1f0a660d2495a63d"
+  },
+  "runs": [
+    {
+      "run": "miocube-goodput-main-rproxy-426f00f7be5e",
+      "scope": "default_routing",
+      "entry": "summary.json",
+      "files": 38
+    },
+    {
+      "run": "miocube-raw-tcp-febd3724d3aa",
+      "scope": "bare_tcp",
+      "entry": "summary.json",
+      "files": 26
+    },
+    {
+      "run": "miocube-raw-udp-59619d0c497c",
+      "scope": "bare_udp_main_to_r_proxy",
+      "entry": "result.json",
+      "files": 9
+    },
+    {
+      "run": "miocube-lan-transport-823587f79ba6",
+      "scope": "ipv4_gate_rejected_udp_link_local_warmup",
+      "entry": "udp-256k/control.jsonl",
+      "files": 16
+    },
+    {
+      "run": "miocube-lan-transport-faae189b8340",
+      "scope": "window_ab_and_udp_purity_failures",
+      "entry": "summary.json",
+      "files": 103
+    },
+    {
+      "run": "miocube-lan-transport-f3aa9e447cd5",
+      "scope": "instruction_pointer_sampling_and_udp_purity_failure",
+      "entry": "summary.json",
+      "files": 57
+    },
+    {
+      "run": "miocube-lan-transport-a587ec9f577f",
+      "scope": "tcp_congestion_controller_ab",
+      "entry": "summary.json",
+      "files": 51
+    }
+  ]
+}
