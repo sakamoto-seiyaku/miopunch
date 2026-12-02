@@ -1,0 +1,841 @@
+{
+  "candidate": "b684dc77954303a7d2556c63d0c6729beed787ba",
+  "baseline": "0aaf72886f97e4169031194a7f92a7b9394b4361",
+  "baselineFeatureComparison": "/tmp/miocube-256-baseline/feature-comparison.json",
+  "initialFocusedCases": 50,
+  "focusedPassed": 8,
+  "focusedFailed": 42,
+  "baselineFirstPassFailed": 41,
+  "baselineFirstPassPassed": 1,
+  "baselineFailureObservedIncludingFixedOrderFollowup": 42,
+  "cases": [
+    {
+      "name": "client_host--native_host_retains_identity_excludes_duplicate_and_closes_pending_work",
+      "candidate": {
+        "exit": -6,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/038-client_host--native_host_retains_identity_excludes_duplicate_and_closes_pending_work.log",
+        "failure": {
+          "message": "fatal runtime error: stack overflow, aborting"
+        }
+      },
+      "baseline": {
+        "exit": -6,
+        "log": "/tmp/miocube-256-baseline/runtime/000-client_host--native_host_retains_identity_excludes_duplicate_and_closes_pending_work.log",
+        "failure": {
+          "message": "fatal runtime error: stack overflow, aborting"
+        }
+      }
+    },
+    {
+      "name": "mqtt_bootstrap--canceling_the_formal_mqtt_data_stage_closes_the_original_attempt_and_allows_a_new_contact",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-remainder/000-mqtt_bootstrap--canceling_the_formal_mqtt_data_stage_closes_the_original_attempt_and_allows_a_new_contact.log",
+        "failure": {
+          "location": "tests/mqtt_bootstrap.rs:474:5",
+          "message": "assertion `left == right` failed: node subscription outlives one canceled contact"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/001-mqtt_bootstrap--canceling_the_formal_mqtt_data_stage_closes_the_original_attempt_and_allows_a_new_contact.log",
+        "failure": {
+          "location": "tests/mqtt_bootstrap.rs:474:5",
+          "message": "assertion `left == right` failed: node subscription outlives one canceled contact"
+        }
+      }
+    },
+    {
+      "name": "mqtt_bootstrap--each_saved_broker_resource_can_deliver_a_formal_original_data_connection",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-remainder/001-mqtt_bootstrap--each_saved_broker_resource_can_deliver_a_formal_original_data_connection.log",
+        "failure": {
+          "location": "tests/mqtt_bootstrap.rs:632:9",
+          "message": "assertion `left == right` failed"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/002-mqtt_bootstrap--each_saved_broker_resource_can_deliver_a_formal_original_data_connection.log",
+        "failure": {
+          "location": "tests/mqtt_bootstrap.rs:632:9",
+          "message": "assertion `left == right` failed"
+        }
+      }
+    },
+    {
+      "name": "mqtt_bootstrap--explicitly_selected_mqtt_contact_starts_with_another_saved_service_down",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-remainder/002-mqtt_bootstrap--explicitly_selected_mqtt_contact_starts_with_another_saved_service_down.log",
+        "failure": {
+          "location": "tests/mqtt_bootstrap.rs:292:6",
+          "message": "only the subscribed, available service may publish a route: Elapsed(())"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/003-mqtt_bootstrap--explicitly_selected_mqtt_contact_starts_with_another_saved_service_down.log",
+        "failure": {
+          "location": "tests/mqtt_bootstrap.rs:292:6",
+          "message": "only the subscribed, available service may publish a route: Elapsed(())"
+        }
+      }
+    },
+    {
+      "name": "mqtt_bootstrap--saved_udp_disable_applies_to_the_next_mqtt_endpoint_without_reopening_the_node",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-remainder/003-mqtt_bootstrap--saved_udp_disable_applies_to_the_next_mqtt_endpoint_without_reopening_the_node.log",
+        "failure": {
+          "location": "tests/mqtt_bootstrap.rs:318:5",
+          "message": "disabled UDP must reject before a traversal round or candidate wait"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/004-mqtt_bootstrap--saved_udp_disable_applies_to_the_next_mqtt_endpoint_without_reopening_the_node.log",
+        "failure": {
+          "location": "tests/mqtt_bootstrap.rs:318:5",
+          "message": "disabled UDP must reject before a traversal round or candidate wait"
+        }
+      }
+    },
+    {
+      "name": "mqtt_bootstrap--simultaneous_formal_mqtt_dials_return_bounded_independent_data_connections",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-remainder/004-mqtt_bootstrap--simultaneous_formal_mqtt_dials_return_bounded_independent_data_connections.log",
+        "failure": {
+          "location": "tests/mqtt_bootstrap.rs:352:45",
+          "message": "called `Result::unwrap()` on an `Err` value: TemporarilyUnreachable { retry_after: 1s, cause: Some(\"no currently permitted data path\") }"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/005-mqtt_bootstrap--simultaneous_formal_mqtt_dials_return_bounded_independent_data_connections.log",
+        "failure": {
+          "location": "tests/mqtt_bootstrap.rs:352:61",
+          "message": "called `Result::unwrap()` on an `Err` value: TemporarilyUnreachable { retry_after: 1s, cause: Some(\"no currently permitted data path\") }"
+        }
+      }
+    },
+    {
+      "name": "service_policy_runtime--native_rejected_policy_cannot_block_a_live_strong_remove",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/019-service_policy_runtime--native_rejected_policy_cannot_block_a_live_strong_remove.log",
+        "failure": {
+          "location": "tests/service_policy_runtime.rs:358:5",
+          "message": "real file task did not reach the required state"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/006-service_policy_runtime--native_rejected_policy_cannot_block_a_live_strong_remove.log",
+        "failure": {
+          "location": "tests/service_policy_runtime.rs:358:5",
+          "message": "real file task did not reach the required state"
+        }
+      }
+    },
+    {
+      "name": "service_policy_runtime--native_retained_declaration_cannot_block_a_live_strong_remove",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/020-service_policy_runtime--native_retained_declaration_cannot_block_a_live_strong_remove.log",
+        "failure": {
+          "location": "tests/service_policy_runtime.rs:358:5",
+          "message": "real file task did not reach the required state"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/007-service_policy_runtime--native_retained_declaration_cannot_block_a_live_strong_remove.log",
+        "failure": {
+          "location": "tests/service_policy_runtime.rs:358:5",
+          "message": "real file task did not reach the required state"
+        }
+      }
+    },
+    {
+      "name": "member_forward--duplicated_opaque_datagrams_cannot_reveal_private_control_or_release_extra_connections",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/023-member_forward--duplicated_opaque_datagrams_cannot_reveal_private_control_or_release_extra_connections.log",
+        "failure": {
+          "location": "tests/member_forward.rs:317:25",
+          "message": "called `Result::unwrap()` on an `Err` value: closed by peer: restricted control owner dropped (code 0)"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/008-member_forward--duplicated_opaque_datagrams_cannot_reveal_private_control_or_release_extra_connections.log",
+        "failure": {
+          "location": "tests/support/native_connections.rs:52:34",
+          "message": "called `Result::unwrap()` on an `Err` value: Explicit admission failed (data path is not established on this connection)"
+        }
+      }
+    },
+    {
+      "name": "member_forward--member_without_data_relay_forwards_protected_control_then_ac_uses_a_direct_path",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/024-member_forward--member_without_data_relay_forwards_protected_control_then_ac_uses_a_direct_path.log",
+        "failure": {
+          "location": "tests/support/native_connections.rs:52:34",
+          "message": "called `Result::unwrap()` on an `Err` value: Explicit admission failed (data path is not established on this connection)"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/009-member_forward--member_without_data_relay_forwards_protected_control_then_ac_uses_a_direct_path.log",
+        "failure": {
+          "location": "tests/member_forward.rs:381:29",
+          "message": "member-only signaling must release the ordinary connection: closed by peer: restricted control owner dropped (code 0)"
+        }
+      }
+    },
+    {
+      "name": "network_recovery--a_failed_entry_does_not_prevent_recovery",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/026-network_recovery--a_failed_entry_does_not_prevent_recovery.log",
+        "failure": {
+          "location": "tests/network_recovery.rs:530:78",
+          "message": "called `Result::unwrap()` on an `Err` value: Connection was rejected locally"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/010-network_recovery--a_failed_entry_does_not_prevent_recovery.log",
+        "failure": {
+          "location": "tests/network_recovery.rs:530:78",
+          "message": "called `Result::unwrap()` on an `Err` value: Connection was rejected locally"
+        }
+      }
+    },
+    {
+      "name": "network_recovery--a_false_candidate_without_the_network_secret_never_supplies_history",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/027-network_recovery--a_false_candidate_without_the_network_secret_never_supplies_history.log",
+        "failure": {
+          "location": "tests/network_recovery.rs:644:70",
+          "message": "called `Result::unwrap()` on an `Err` value: Connection was rejected locally"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/011-network_recovery--a_false_candidate_without_the_network_secret_never_supplies_history.log",
+        "failure": {
+          "location": "tests/network_recovery.rs:644:70",
+          "message": "called `Result::unwrap()` on an `Err` value: Connection was rejected locally"
+        }
+      }
+    },
+    {
+      "name": "network_recovery--duplicate_tagged_hints_do_not_prevent_recovery",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/028-network_recovery--duplicate_tagged_hints_do_not_prevent_recovery.log",
+        "failure": {
+          "location": "tests/network_recovery.rs:530:78",
+          "message": "called `Result::unwrap()` on an `Err` value: Connection was rejected locally"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/012-network_recovery--duplicate_tagged_hints_do_not_prevent_recovery.log",
+        "failure": {
+          "location": "tests/network_recovery.rs:530:78",
+          "message": "called `Result::unwrap()` on an `Err` value: Connection was rejected locally"
+        }
+      }
+    },
+    {
+      "name": "network_recovery--missing_causal_dependency_waits_then_recovers_from_the_saved_source",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/029-network_recovery--missing_causal_dependency_waits_then_recovers_from_the_saved_source.log",
+        "failure": {
+          "location": "tests/network_recovery.rs:384:76",
+          "message": "called `Result::unwrap()` on an `Err` value: Connection was rejected locally"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/013-network_recovery--missing_causal_dependency_waits_then_recovers_from_the_saved_source.log",
+        "failure": {
+          "location": "tests/network_recovery.rs:384:76",
+          "message": "called `Result::unwrap()` on an `Err` value: Connection was rejected locally"
+        }
+      }
+    },
+    {
+      "name": "network_recovery--no_online_candidate_waits_and_new_contact_recovers_on_the_same_endpoint",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/030-network_recovery--no_online_candidate_waits_and_new_contact_recovers_on_the_same_endpoint.log",
+        "failure": {
+          "location": "tests/network_recovery.rs:448:78",
+          "message": "called `Result::unwrap()` on an `Err` value: Connection was rejected locally"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/014-network_recovery--no_online_candidate_waits_and_new_contact_recovers_on_the_same_endpoint.log",
+        "failure": {
+          "location": "tests/network_recovery.rs:448:78",
+          "message": "called `Result::unwrap()` on an `Err` value: Connection was rejected locally"
+        }
+      }
+    },
+    {
+      "name": "network_recovery--old_member_recovers_from_the_only_online_unknown_member_at_startup",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/031-network_recovery--old_member_recovers_from_the_only_online_unknown_member_at_startup.log",
+        "failure": {
+          "location": "tests/network_recovery.rs:144:78",
+          "message": "called `Result::unwrap()` on an `Err` value: Connection was rejected locally"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/015-network_recovery--old_member_recovers_from_the_only_online_unknown_member_at_startup.log",
+        "failure": {
+          "location": "tests/network_recovery.rs:144:78",
+          "message": "called `Result::unwrap()` on an `Err` value: Connection was rejected locally"
+        }
+      }
+    },
+    {
+      "name": "network_recovery--old_secret_with_a_new_identity_keeps_only_bootstrap_scope",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/032-network_recovery--old_secret_with_a_new_identity_keeps_only_bootstrap_scope.log",
+        "failure": {
+          "location": "tests/network_recovery.rs:278:76",
+          "message": "called `Result::unwrap()` on an `Err` value: Connection was rejected locally"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/016-network_recovery--old_secret_with_a_new_identity_keeps_only_bootstrap_scope.log",
+        "failure": {
+          "location": "tests/network_recovery.rs:278:76",
+          "message": "called `Result::unwrap()` on an `Err` value: Connection was rejected locally"
+        }
+      }
+    },
+    {
+      "name": "admission_rotation--staged_proof_stays_restricted_and_switch_closes_old_member_sessions",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/018-admission_rotation--staged_proof_stays_restricted_and_switch_closes_old_member_sessions.log",
+        "failure": {
+          "location": "tests/admission_rotation.rs:1509:6",
+          "message": "called `Result::unwrap()` on an `Err` value: Elapsed(())"
+        }
+      },
+      "baseline": {
+        "exit": 0,
+        "log": "/tmp/miocube-256-baseline/runtime/017-admission_rotation--staged_proof_stays_restricted_and_switch_closes_old_member_sessions.log",
+        "failure": null
+      },
+      "fixedOrderFollowup": [
+        {
+          "label": "candidate",
+          "exit": 101,
+          "log": "/tmp/miocube-256-baseline/rotation-abba/0-candidate.log",
+          "failure": {
+            "location": "tests/admission_rotation.rs:1509:6",
+            "message": "called `Result::unwrap()` on an `Err` value: Elapsed(())"
+          }
+        },
+        {
+          "label": "baseline",
+          "exit": 0,
+          "log": "/tmp/miocube-256-baseline/rotation-abba/1-baseline.log",
+          "failure": null
+        },
+        {
+          "label": "baseline",
+          "exit": 101,
+          "log": "/tmp/miocube-256-baseline/rotation-abba/2-baseline.log",
+          "failure": {
+            "location": "tests/admission_rotation.rs:1509:6",
+            "message": "called `Result::unwrap()` on an `Err` value: Elapsed(())"
+          }
+        },
+        {
+          "label": "candidate",
+          "exit": 101,
+          "log": "/tmp/miocube-256-baseline/rotation-abba/3-candidate.log",
+          "failure": {
+            "location": "tests/admission_rotation.rs:1509:6",
+            "message": "called `Result::unwrap()` on an `Err` value: Elapsed(())"
+          }
+        }
+      ]
+    },
+    {
+      "name": "irc_bootstrap--a_missing_fragment_of_the_real_long_handshake_cannot_release_a_connection",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/007-irc_bootstrap--a_missing_fragment_of_the_real_long_handshake_cannot_release_a_connection.log",
+        "failure": {
+          "location": "tests/irc_bootstrap.rs:172:5",
+          "message": "actual QUIC handshake must require multiple IRC lines"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/018-irc_bootstrap--a_missing_fragment_of_the_real_long_handshake_cannot_release_a_connection.log",
+        "failure": {
+          "location": "tests/irc_bootstrap.rs:172:5",
+          "message": "actual QUIC handshake must require multiple IRC lines"
+        }
+      }
+    },
+    {
+      "name": "irc_bootstrap--actual_server_rate_limiting_returns_bounded_unavailability",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/008-irc_bootstrap--actual_server_rate_limiting_returns_bounded_unavailability.log",
+        "failure": {
+          "location": "tests/irc_bootstrap.rs:676:5",
+          "message": "assertion failed: tokio::time::timeout(Duration::from_millis(250),"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/019-irc_bootstrap--actual_server_rate_limiting_returns_bounded_unavailability.log",
+        "failure": {
+          "location": "tests/irc_bootstrap.rs:676:5",
+          "message": "assertion failed: tokio::time::timeout(Duration::from_millis(250),"
+        }
+      }
+    },
+    {
+      "name": "irc_bootstrap--an_irc_route_cannot_substitute_tls_identity_or_unapproved_membership",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/009-irc_bootstrap--an_irc_route_cannot_substitute_tls_identity_or_unapproved_membership.log",
+        "failure": {
+          "location": "tests/irc_bootstrap.rs:275:6",
+          "message": "called `Result::unwrap()` on an `Err` value: Elapsed(())"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/020-irc_bootstrap--an_irc_route_cannot_substitute_tls_identity_or_unapproved_membership.log",
+        "failure": {
+          "location": "tests/irc_bootstrap.rs:275:6",
+          "message": "called `Result::unwrap()` on an `Err` value: Elapsed(())"
+        }
+      }
+    },
+    {
+      "name": "irc_bootstrap--canceled_handshake_releases_the_attempt_and_a_later_contact_succeeds",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/010-irc_bootstrap--canceled_handshake_releases_the_attempt_and_a_later_contact_succeeds.log",
+        "failure": {
+          "location": "tests/irc_bootstrap.rs:581:92",
+          "message": "returned before cancellation stage: Err(TemporarilyUnreachable { retry_after: 1s, cause: Some(\"closed by peer: restricted control owner dropped (code 0)\") })"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/021-irc_bootstrap--canceled_handshake_releases_the_attempt_and_a_later_contact_succeeds.log",
+        "failure": {
+          "location": "tests/irc_bootstrap.rs:581:92",
+          "message": "returned before cancellation stage: Err(TemporarilyUnreachable { retry_after: 1s, cause: Some(\"closed by peer: restricted control owner dropped (code 0)\") })"
+        }
+      }
+    },
+    {
+      "name": "irc_bootstrap--disconnected_irc_withdraws_routes_and_fresh_binding_preserves_identity",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/011-irc_bootstrap--disconnected_irc_withdraws_routes_and_fresh_binding_preserves_identity.log",
+        "failure": {
+          "location": "tests/irc_bootstrap.rs:632:6",
+          "message": "called `Result::unwrap()` on an `Err` value: Elapsed(())"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/022-irc_bootstrap--disconnected_irc_withdraws_routes_and_fresh_binding_preserves_identity.log",
+        "failure": {
+          "location": "tests/irc_bootstrap.rs:632:6",
+          "message": "called `Result::unwrap()` on an `Err` value: Elapsed(())"
+        }
+      }
+    },
+    {
+      "name": "irc_bootstrap--duplicate_fragments_and_injected_ciphertext_do_not_impersonate_or_leak",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/012-irc_bootstrap--duplicate_fragments_and_injected_ciphertext_do_not_impersonate_or_leak.log",
+        "failure": {
+          "location": "tests/irc_bootstrap.rs:394:53",
+          "message": "range start index 16 out of range for slice of length 6"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/023-irc_bootstrap--duplicate_fragments_and_injected_ciphertext_do_not_impersonate_or_leak.log",
+        "failure": {
+          "location": "tests/irc_bootstrap.rs:394:53",
+          "message": "range start index 16 out of range for slice of length 6"
+        }
+      }
+    },
+    {
+      "name": "irc_bootstrap--incomplete_public_envelopes_have_bounded_reassembly_and_expire",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/013-irc_bootstrap--incomplete_public_envelopes_have_bounded_reassembly_and_expire.log",
+        "failure": {
+          "location": "tests/irc_bootstrap.rs:220:5",
+          "message": "assertion `left == right` failed"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/024-irc_bootstrap--incomplete_public_envelopes_have_bounded_reassembly_and_expire.log",
+        "failure": {
+          "location": "tests/irc_bootstrap.rs:220:5",
+          "message": "assertion `left == right` failed"
+        }
+      }
+    },
+    {
+      "name": "irc_bootstrap--real_irc_replaces_mqtt_at_the_same_native_connection_entry",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/014-irc_bootstrap--real_irc_replaces_mqtt_at_the_same_native_connection_entry.log",
+        "failure": {
+          "location": "tests/irc_bootstrap.rs:857:5",
+          "message": "assertion failed: client.paths().iter().all(|p| matches!(p.remote_addr(), TransportAddr::Ip(_)))"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/025-irc_bootstrap--real_irc_replaces_mqtt_at_the_same_native_connection_entry.log",
+        "failure": {
+          "location": "tests/irc_bootstrap.rs:857:5",
+          "message": "assertion failed: client.paths().iter().all(|p| matches!(p.remote_addr(), TransportAddr::Ip(_)))"
+        }
+      }
+    },
+    {
+      "name": "irc_bootstrap--saved_irc_disable_and_a_failed_service_preserve_other_resource_choices",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/015-irc_bootstrap--saved_irc_disable_and_a_failed_service_preserve_other_resource_choices.log",
+        "failure": {
+          "location": "tests/irc_bootstrap.rs:706:5",
+          "message": "assertion `left == right` failed"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/026-irc_bootstrap--saved_irc_disable_and_a_failed_service_preserve_other_resource_choices.log",
+        "failure": {
+          "location": "tests/irc_bootstrap.rs:706:5",
+          "message": "assertion `left == right` failed"
+        }
+      }
+    },
+    {
+      "name": "mqtt_probe--rebinding_the_adapter_gets_a_fresh_delivery_route",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/037-mqtt_probe--rebinding_the_adapter_gets_a_fresh_delivery_route.log",
+        "failure": {
+          "location": "tests/mqtt_probe.rs:144:31",
+          "message": "called `Result::unwrap()` on an `Err` value: Failed to bind sockets"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/027-mqtt_probe--rebinding_the_adapter_gets_a_fresh_delivery_route.log",
+        "failure": {
+          "location": "tests/mqtt_probe.rs:144:31",
+          "message": "called `Result::unwrap()` on an `Err` value: Failed to bind sockets"
+        }
+      }
+    },
+    {
+      "name": "unified_connection--cancel_and_deadline_close_only_the_pending_original_m_and_preserve_healthy_member_streams",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-remainder/005-unified_connection--cancel_and_deadline_close_only_the_pending_original_m_and_preserve_healthy_member_streams.log",
+        "failure": {
+          "location": "tests/unified_connection.rs:690:14",
+          "message": "called `Result::unwrap()` on an `Err` value: Elapsed(())"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/028-unified_connection--cancel_and_deadline_close_only_the_pending_original_m_and_preserve_healthy_member_streams.log",
+        "failure": {
+          "location": "tests/unified_connection.rs:690:14",
+          "message": "called `Result::unwrap()` on an `Err` value: Elapsed(())"
+        }
+      }
+    },
+    {
+      "name": "path_maintenance--tcp_blackhole_recovers_original_stream_under_continuous_writes",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/004-path_maintenance--tcp_blackhole_recovers_original_stream_under_continuous_writes.log",
+        "failure": {
+          "location": "tests/path_maintenance.rs:1862:16",
+          "message": "healthy relay must recover original bytes while the direct path remains blackholed by the fixed business deadline: Elapsed(())"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/029-path_maintenance--tcp_blackhole_recovers_original_stream_under_continuous_writes.log",
+        "failure": {
+          "location": "tests/path_maintenance.rs:1862:16",
+          "message": "healthy relay must recover original bytes while the direct path remains blackholed by the fixed business deadline: Elapsed(())"
+        }
+      }
+    },
+    {
+      "name": "native_service_streams--native_ping_reuses_a_verified_member_address_after_reopen",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-remainder/008-native_service_streams--native_ping_reuses_a_verified_member_address_after_reopen.log",
+        "failure": {
+          "location": "tests/native_service_streams.rs:198:5",
+          "message": "assertion `left == right` failed: the released connection was qualified on {\"Relay\":\"http://127.0.0.1:44817/\"}: {\"reply\":\"PONG\",\"timing\":{\"queue_ms\":1661.491458,\"response_ms\":1.23862},\"transport\":{\"connection\":136474803366240,\"initial_data_path\":{\"Ip\":\"[fe80::ac67:ed9e:b1a6:c8e8%2]:46031\"},\"paths\":[{\"congestion_events\":0,\"cwnd_bytes\":20557,\"id\":\"0\",\"in_flight_bytes\":35,\"last_ack_age_ms\":4,\"local\":"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/030-native_service_streams--native_ping_reuses_a_verified_member_address_after_reopen.log",
+        "failure": {
+          "location": "tests/native_service_streams.rs:165:5",
+          "message": "assertion `left == right` failed: the released connection was qualified on {\"Relay\":\"http://127.0.0.1:45839/\"}: {\"reply\":\"PONG\",\"timing\":{\"queue_ms\":1663.557521,\"response_ms\":12.340412},\"transport\":{\"connection\":126888032903008,\"initial_data_path\":{\"Ip\":\"[fe80::8f0a:e48e:5439:1899%3]:47894\"},\"paths\":[{\"congestion_events\":0,\"cwnd_bytes\":20557,\"id\":\"0\",\"in_flight_bytes\":35,\"last_ack_age_ms\":26,\"loca"
+        }
+      }
+    },
+    {
+      "name": "native_service_streams--restricted_contact_repairs_the_live_native_forwarding_stream",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-remainder/009-native_service_streams--restricted_contact_repairs_the_live_native_forwarding_stream.log",
+        "failure": {
+          "location": "tests/native_service_streams.rs:2977:5",
+          "message": "isolated restricted_contact_repairs_the_live_native_forwarding_stream failed"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/031-native_service_streams--restricted_contact_repairs_the_live_native_forwarding_stream.log",
+        "failure": {
+          "location": "tests/native_service_streams.rs:2933:5",
+          "message": "isolated restricted_contact_repairs_the_live_native_forwarding_stream failed"
+        }
+      }
+    },
+    {
+      "name": "network_maintenance--relay_member_improves_during_the_original_business_lease",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-remainder/010-network_maintenance--relay_member_improves_during_the_original_business_lease.log",
+        "failure": {
+          "location": "tests/network_maintenance.rs:1866:13",
+          "message": "assertion failed: connection.paths().iter().any(|path| path.is_relay())"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/032-network_maintenance--relay_member_improves_during_the_original_business_lease.log",
+        "failure": {
+          "location": "tests/network_maintenance.rs:1866:13",
+          "message": "assertion failed: connection.paths().iter().any(|path| path.is_relay())"
+        }
+      }
+    },
+    {
+      "name": "mqtt_datagram--retiring_a_binding_cannot_write_the_next_generations_diagnostics",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/036-mqtt_datagram--retiring_a_binding_cannot_write_the_next_generations_diagnostics.log",
+        "failure": {
+          "location": "tests/mqtt_datagram.rs:51:45",
+          "message": "called `Result::unwrap()` on an `Err` value: Custom { kind: WouldBlock, error: \"previous MQTT driver is still stopping\" }"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/033-mqtt_datagram--retiring_a_binding_cannot_write_the_next_generations_diagnostics.log",
+        "failure": {
+          "location": "tests/mqtt_datagram.rs:51:45",
+          "message": "called `Result::unwrap()` on an `Err` value: Custom { kind: WouldBlock, error: \"previous MQTT driver is still stopping\" }"
+        }
+      }
+    },
+    {
+      "name": "miopunch-network-demo--tests::repeated_demo_close_does_not_reattribute_existing_closure",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/035-miopunch-network-demo--tests::repeated_demo_close_does_not_reattribute_existing_closure.log",
+        "failure": {
+          "location": "tools/native/../../src/bin/miopunch-network-demo.rs:1691:10",
+          "message": "called `Result::unwrap()` on an `Err` value: Elapsed(())"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/034-miopunch-network-demo--tests::repeated_demo_close_does_not_reattribute_existing_closure.log",
+        "failure": {
+          "location": "tools/native/../../src/bin/miopunch-network-demo.rs:1691:10",
+          "message": "called `Result::unwrap()` on an `Err` value: Elapsed(())"
+        }
+      }
+    },
+    {
+      "name": "member_relay--fused_member_data::reaches_a_third_native_relay_after_member_relay_bootstrap",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-remainder/007-member_relay--fused_member_data::reaches_a_third_native_relay_after_member_relay_bootstrap.log",
+        "failure": {
+          "location": "tests/support/fused_member_data.rs:606:6",
+          "message": "only the third configured native relay can qualify and take the original stream: Elapsed(())"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/035-member_relay--fused_member_data::reaches_a_third_native_relay_after_member_relay_bootstrap.log",
+        "failure": {
+          "location": "tests/support/fused_member_data.rs:606:6",
+          "message": "only the third configured native relay can qualify and take the original stream: Elapsed(())"
+        }
+      }
+    },
+    {
+      "name": "resources--member_fusion::route_stagger_uses_remaining_time_and_releases_losing_relay_slots",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/016-resources--member_fusion::route_stagger_uses_remaining_time_and_releases_losing_relay_slots.log",
+        "failure": {
+          "location": "tests/support/member_fusion.rs:226:52",
+          "message": "unexpected failure from http://127.0.0.1:46077/: timed out"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/036-resources--member_fusion::route_stagger_uses_remaining_time_and_releases_losing_relay_slots.log",
+        "failure": {
+          "location": "tests/support/member_fusion.rs:226:52",
+          "message": "unexpected failure from http://127.0.0.1:45009/: timed out"
+        }
+      }
+    },
+    {
+      "name": "resources--member_fusion::udp::enhanced_udp_moves_the_original_business_stream",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/017-resources--member_fusion::udp::enhanced_udp_moves_the_original_business_stream.log",
+        "failure": {
+          "location": "tests/support/member_fusion_udp.rs:544:6",
+          "message": "the enhanced round should select the exact physical UDP path on the original: Elapsed(())"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/037-resources--member_fusion::udp::enhanced_udp_moves_the_original_business_stream.log",
+        "failure": {
+          "location": "tests/support/member_fusion_udp.rs:544:6",
+          "message": "the enhanced round should select the exact physical UDP path on the original: Elapsed(())"
+        }
+      }
+    },
+    {
+      "name": "miopunch_native_probe--connection_coordinator::active_commit_tests::first_contact_relay_survives_a_blackholed_active_ip",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/000-miopunch_native_probe--connection_coordinator::active_commit_tests::first_contact_relay_survives_a_blackholed_active_ip.log",
+        "failure": {
+          "location": "src/connection_coordinator_active_tests.rs:3147:9",
+          "message": "Ok(Connection { inner: Connection(ConnectionRef(ConnectionInner { state: Mutex { inner: Mutex { data: State { inner: Connection { handshake_cid: [219, 1, 203, 167, 62, 227, 182, 244] } }, poisoned: false, .. } }, shared: Shared { terminal: false, handshake_confirmed: Notify { state: 4, waiters: Mutex(PhantomData<std::sync::poison::mutex::Mutex<tokio::util::linked_list::LinkedList<tokio::sync::noti"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/038-miopunch_native_probe--connection_coordinator::active_commit_tests::first_contact_relay_survives_a_blackholed_active_ip.log",
+        "failure": {
+          "location": "src/connection_coordinator_active_tests.rs:3147:9",
+          "message": "Ok(Connection { inner: Connection(ConnectionRef(ConnectionInner { state: Mutex { inner: Mutex { data: State { inner: Connection { handshake_cid: [27, 190, 9, 26, 2, 0, 88, 74] } }, poisoned: false, .. } }, shared: Shared { terminal: false, handshake_confirmed: Notify { state: 4, waiters: Mutex(PhantomData<std::sync::poison::mutex::Mutex<tokio::util::linked_list::LinkedList<tokio::sync::notify::Wai"
+        }
+      }
+    },
+    {
+      "name": "miopunch_native_probe--member_contacts::tests::cached_member_lookup_preserves_public_deadline_and_cancellation",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/001-miopunch_native_probe--member_contacts::tests::cached_member_lookup_preserves_public_deadline_and_cancellation.log",
+        "failure": {
+          "location": "src/member_contacts.rs:597:9",
+          "message": "raw public contact waited for the filesystem writer: 825.123488ms"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/039-miopunch_native_probe--member_contacts::tests::cached_member_lookup_preserves_public_deadline_and_cancellation.log",
+        "failure": {
+          "location": "src/member_contacts.rs:597:9",
+          "message": "raw public contact waited for the filesystem writer: 831.526875ms"
+        }
+      }
+    },
+    {
+      "name": "miopunch_native_probe--member_contacts::tests::standby_lookup_obeys_its_deadline_and_membership_cancellation",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/002-miopunch_native_probe--member_contacts::tests::standby_lookup_obeys_its_deadline_and_membership_cancellation.log",
+        "failure": {
+          "location": "src/member_contacts.rs:536:9",
+          "message": "standby contact waited for the writer: 822.70332ms"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/040-miopunch_native_probe--member_contacts::tests::standby_lookup_obeys_its_deadline_and_membership_cancellation.log",
+        "failure": {
+          "location": "src/member_contacts.rs:536:9",
+          "message": "standby contact waited for the writer: 832.89816ms"
+        }
+      }
+    },
+    {
+      "name": "miopunch_native_probe--rtc_probe::stun_tests::silent_observer_deadline_and_retry_release_driver_sockets",
+      "candidate": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-full-suite/focused-failures/003-miopunch_native_probe--rtc_probe::stun_tests::silent_observer_deadline_and_retry_release_driver_sockets.log",
+        "failure": {
+          "location": "src/rtc_stun_tests.rs:314:9",
+          "message": "caller deadline must bound gathering"
+        }
+      },
+      "baseline": {
+        "exit": 101,
+        "log": "/tmp/miocube-256-baseline/runtime/041-miopunch_native_probe--rtc_probe::stun_tests::silent_observer_deadline_and_retry_release_driver_sockets.log",
+        "failure": {
+          "location": "src/rtc_stun_tests.rs:314:9",
+          "message": "caller deadline must bound gathering"
+        }
+      }
+    }
+  ]
+}
