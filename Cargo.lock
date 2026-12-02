@@ -2414,6 +2414,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "miocube-windows-media"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "miopunch-browser-probe"
 version = "0.1.0"
 dependencies = [
@@ -2463,6 +2470,7 @@ dependencies = [
  "iroh-mdns-address-lookup",
  "iroh-relay",
  "jni 0.21.1",
+ "miocube-windows-media",
  "n0-future",
  "n0-watcher",
  "netwatch",

@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: MIT
+// MioCube's public-FFmpeg bridge. No rustdesk-org/hwcodec implementation is used.
+#ifndef MIOCUBE_FFMPEG_BRIDGE_H
+#define MIOCUBE_FFMPEG_BRIDGE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef _WIN32
+#define MIO_EXPORT __declspec(dllexport)
+#else
+#define MIO_EXPORT
+#endif
+
+typedef struct MioSessionInfo {
+    int32_t codec;
+    int64_t adapter_luid;
+    uint32_t vendor_id;
+    uint32_t device_id;
+    uint32_t visible_width;
+    uint32_t visible_height;
+    uint32_t coded_width;
+    uint32_t coded_height;
+    char adapter_name[256];
+    char implementation[64];
+    char ffmpeg_version[128];
+    char hardware_format[32];
+    char alignment[32];
+} MioSessionInfo;
+
+typedef struct MioPacket {
+    uint8_t *data;
+    size_t size;
+    int64_t pts_ms;
+    int32_t key;
+} MioPacket;
+
+typedef struct MioFrameEvidence {
+    int64_t adapter_luid;
+    uint32_t texture_width;
+    uint32_t texture_height;
+    uint32_t visible_width;
+    uint32_t visible_height;
+    char format[32];
+} MioFrameEvidence;
+
+typedef struct MioDecodedFrame {
+    uint8_t *data;
+    size_t size;
+    uint64_t seq;
+    int64_t pts_ms;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    MioFrameEvidence hardware;
+} MioDecodedFrame;
+
+MIO_EXPORT uint32_t mio_ffmpeg_bridge_abi(void);
+MIO_EXPORT const char *mio_ffmpeg_configuration(void);
+MIO_EXPORT const char *mio_ffmpeg_license(void);
+MIO_EXPORT int mio_ffmpeg_validate(char *error, size_t error_size);
+MIO_EXPORT void mio_buffer_free(void *data);
+
+MIO_EXPORT void *mio_encoder_open(void *device, int codec,
+    uint32_t input_width, uint32_t input_height, uint32_t width, uint32_t height,
+    uint32_t fps, uint32_t bitrate_kbps, int32_t gop,
+    MioSessionInfo *info, char *error, size_t error_size);
+MIO_EXPORT int mio_encoder_send(void *encoder, void *texture, int64_t pts_ms,
+    int force_keyframe, char *error, size_t error_size);
+MIO_EXPORT int mio_encoder_receive(void *encoder, MioPacket *packet,
+    char *error, size_t error_size);
+MIO_EXPORT void mio_encoder_close(void *encoder);
+
+MIO_EXPORT void *mio_decoder_open(int codec, MioSessionInfo *info,
+    char *error, size_t error_size);
+MIO_EXPORT int mio_decoder_send(void *decoder, const uint8_t *data, size_t size,
+    uint64_t seq, int64_t pts_ms, char *error, size_t error_size);
+MIO_EXPORT int mio_decoder_receive(void *decoder, MioDecodedFrame *frame,
+    MioSessionInfo *info, char *error, size_t error_size);
+MIO_EXPORT void mio_decoder_close(void *decoder);
+
+#endif

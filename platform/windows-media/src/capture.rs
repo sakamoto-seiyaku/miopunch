@@ -1,0 +1,413 @@
+// SPDX-License-Identifier: MIT
+// Derived from RustDesk's MIT-declared scrap package, fixed at
+// e78e6ab0eeff817f3d429bb238ca72c8975c8210, libs/scrap/src/dxgi/mod.rs.
+// Original scrap author: Ram <quadrupleslap@gmail.com>; RustDesk contributors.
+// See ../UPSTREAM.md for the retained source and the adaptation boundary.
+
+use std::{
+    io,
+    marker::PhantomData,
+    rc::Rc,
+    slice,
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::{E_ACCESSDENIED, HMODULE},
+        Graphics::{
+            Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
+            Direct3D11::{
+                D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+                D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice,
+                ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+            },
+            Dxgi::{
+                Common::{
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
+                },
+                CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_ACCESS_LOST,
+                DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT,
+                DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutput6,
+                IDXGIOutputDuplication,
+            },
+        },
+    },
+    core::{Error, Interface},
+};
+
+#[derive(Clone, Debug)]
+pub struct AdapterInfo {
+    pub name: String,
+    pub luid: i64,
+    pub vendor_id: u32,
+    pub device_id: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct DisplayInfo {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub origin: (i32, i32),
+    pub color_space: i32,
+    pub bits_per_color: u32,
+    pub adapter: AdapterInfo,
+}
+
+/// Desktop Duplication on a physical D3D11 adapter. Create and use on one thread.
+///
+/// This extraction supports a single unrotated SDR display. Failures are returned
+/// to the session owner: there is no GDI, WARP, software, or HDR fallback.
+/// An access-loss error requires opening a fresh capture after the desktop returns.
+pub struct DesktopCapture {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    duplication: IDXGIOutputDuplication,
+    staging: Option<ID3D11Texture2D>,
+    info: DisplayInfo,
+    acquired: bool,
+    _thread: PhantomData<Rc<()>>,
+}
+
+impl DesktopCapture {
+    pub fn primary() -> io::Result<Self> {
+        // RustDesk Displays::new/read_and_invalidate enumerate adapters and
+        // outputs; selecting the output containing (0,0) preserves primary choice.
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(capture_error)?;
+            let mut adapter_index = 0;
+            loop {
+                let adapter = match factory.EnumAdapters1(adapter_index) {
+                    Ok(adapter) => adapter,
+                    Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(err) => return Err(capture_error(err)),
+                };
+                adapter_index += 1;
+                let adapter_desc = adapter.GetDesc1().map_err(capture_error)?;
+                if adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                    continue;
+                }
+                let mut output_index = 0;
+                loop {
+                    let output = match adapter.EnumOutputs(output_index) {
+                        Ok(output) => output,
+                        Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
+                        Err(err) => return Err(capture_error(err)),
+                    };
+                    output_index += 1;
+                    let desc = output.GetDesc().map_err(capture_error)?;
+                    let rect = desc.DesktopCoordinates;
+                    if !desc.AttachedToDesktop.as_bool() || rect.left != 0 || rect.top != 0 {
+                        continue;
+                    }
+                    if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY
+                        && desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "the media experiment requires an unrotated SDR primary display",
+                        ));
+                    }
+                    let color = output
+                        .cast::<IDXGIOutput6>()
+                        .map_err(capture_error)?
+                        .GetDesc1()
+                        .map_err(capture_error)?;
+                    if color.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!(
+                                "primary output must be SDR Rec.709; DXGI color space is {}",
+                                color.ColorSpace.0
+                            ),
+                        ));
+                    }
+                    let info = DisplayInfo {
+                        name: utf16_name(&desc.DeviceName),
+                        width: (rect.right - rect.left) as u32,
+                        height: (rect.bottom - rect.top) as u32,
+                        origin: (rect.left, rect.top),
+                        color_space: color.ColorSpace.0,
+                        bits_per_color: color.BitsPerColor,
+                        adapter: AdapterInfo {
+                            name: utf16_name(&adapter_desc.Description),
+                            luid: ((adapter_desc.AdapterLuid.HighPart as i64) << 32)
+                                | adapter_desc.AdapterLuid.LowPart as i64,
+                            vendor_id: adapter_desc.VendorId,
+                            device_id: adapter_desc.DeviceId,
+                        },
+                    };
+                    return Self::open(adapter, output.cast().map_err(capture_error)?, info);
+                }
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no hardware primary desktop output",
+        ))
+    }
+
+    fn open(
+        adapter: IDXGIAdapter1,
+        output: IDXGIOutput1,
+        mut info: DisplayInfo,
+    ) -> io::Result<Self> {
+        let mut device = None;
+        let mut context = None;
+        // RustDesk Capturer::new: use the output's adapter and UNKNOWN driver,
+        // never the software rasterizer. windows-rs owns the COM references.
+        unsafe {
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .map_err(capture_error)?;
+            let device = device.ok_or_else(|| io::Error::other("D3D11 returned no device"))?;
+            let context = context.ok_or_else(|| io::Error::other("D3D11 returned no context"))?;
+            let duplication = output.DuplicateOutput(&device).map_err(capture_error)?;
+            // DesktopCoordinates can be DPI-virtualized for a console caller.
+            // DuplicateOutput's mode describes the real texture pixel dimensions
+            // used by both frame validation and the hardware encoder's input.
+            let mode = duplication.GetDesc().ModeDesc;
+            if mode.Width == 0 || mode.Height == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "desktop duplication returned no valid pixel dimensions",
+                ));
+            }
+            info.width = mode.Width;
+            info.height = mode.Height;
+            Ok(Self {
+                device,
+                context,
+                duplication,
+                staging: None,
+                info,
+                acquired: false,
+                _thread: PhantomData,
+            })
+        }
+    }
+
+    pub fn info(&self) -> &DisplayInfo {
+        &self.info
+    }
+
+    pub fn device(&self) -> &ID3D11Device {
+        &self.device
+    }
+
+    /// Acquire the next changed desktop image; mouse-only updates and timeouts
+    /// return `None`. The borrowed frame must be dropped before acquiring again.
+    pub fn next_frame(&mut self, timeout: Duration) -> io::Result<Option<CapturedFrame<'_>>> {
+        self.release_frame()?;
+        let timeout_ms = u32::try_from(timeout.as_millis()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "capture timeout exceeds u32 milliseconds",
+            )
+        })?;
+        let mut metadata = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource = None;
+        // RustDesk Capturer::get_texture: acquisition is stateful, and a zero
+        // LastPresentTime means no desktop pixels changed (for example a pointer).
+        unsafe {
+            match self
+                .duplication
+                .AcquireNextFrame(timeout_ms, &mut metadata, &mut resource)
+            {
+                Ok(()) => self.acquired = true,
+                Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+                Err(err) => return Err(capture_error(err)),
+            }
+            if metadata.AccumulatedFrames == 0 || metadata.LastPresentTime == 0 {
+                self.release_frame()?;
+                return Ok(None);
+            }
+            let texture: ID3D11Texture2D = match resource
+                .ok_or_else(|| io::Error::other("DXGI returned no desktop resource"))
+                .and_then(|resource| resource.cast().map_err(capture_error))
+            {
+                Ok(texture) => texture,
+                Err(err) => {
+                    self.release_frame()?;
+                    return Err(err);
+                }
+            };
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                self.release_frame()?;
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "desktop texture is not SDR BGRA8",
+                ));
+            }
+            if desc.Width != self.info.width || desc.Height != self.info.height {
+                self.release_frame()?;
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "desktop dimensions changed; reopen capture",
+                ));
+            }
+            Ok(Some(CapturedFrame {
+                capture: self,
+                texture,
+                captured_at: Instant::now(),
+                last_present_qpc: metadata.LastPresentTime,
+                accumulated_frames: metadata.AccumulatedFrames,
+            }))
+        }
+    }
+
+    fn release_frame(&mut self) -> io::Result<()> {
+        // RustDesk FrameState::Acquired -> Idle. Advance even on error so Drop
+        // never releases the same acquisition twice.
+        if !self.acquired {
+            return Ok(());
+        }
+        self.acquired = false;
+        unsafe { self.duplication.ReleaseFrame().map_err(capture_error) }
+    }
+}
+
+impl Drop for DesktopCapture {
+    fn drop(&mut self) {
+        let _ = self.release_frame();
+    }
+}
+
+pub struct CapturedFrame<'a> {
+    capture: &'a mut DesktopCapture,
+    texture: ID3D11Texture2D,
+    pub captured_at: Instant,
+    /// Windows QueryPerformanceCounter domain, not a cross-device timestamp.
+    pub last_present_qpc: i64,
+    pub accumulated_frames: u32,
+}
+
+impl CapturedFrame<'_> {
+    /// Borrowed DXGI texture, valid only until this frame is finished or dropped.
+    /// Copy it into an encoder-owned texture before retaining it asynchronously.
+    pub fn texture(&self) -> &ID3D11Texture2D {
+        &self.texture
+    }
+
+    pub fn device(&self) -> &ID3D11Device {
+        &self.capture.device
+    }
+
+    pub fn info(&self) -> &DisplayInfo {
+        &self.capture.info
+    }
+
+    /// Independent CPU readback for diagnostics or a RAM-input encoder. Rows are
+    /// tightly packed BGRA8; GPU pitch padding is deliberately not transmitted.
+    pub fn copy_bgra(&mut self) -> io::Result<BgraFrame> {
+        unsafe {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            self.texture.GetDesc(&mut desc);
+            // RustDesk Capturer::ohgodwhat: STAGING + CPU_READ, zero bind/misc,
+            // CopyResource, then map. Reuse staging across unchanged dimensions.
+            if self.capture.staging.is_none() {
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.BindFlags = 0;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                desc.MiscFlags = 0;
+                self.capture
+                    .device
+                    .CreateTexture2D(&desc, None, Some(&mut self.capture.staging))
+                    .map_err(capture_error)?;
+            }
+            let staging = self
+                .capture
+                .staging
+                .as_ref()
+                .ok_or_else(|| io::Error::other("D3D11 returned no staging texture"))?;
+            self.capture.context.CopyResource(staging, &self.texture);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.capture
+                .context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(capture_error)?;
+            let stride = desc.Width as usize * 4;
+            let pitch = mapped.RowPitch as usize;
+            let result = if mapped.pData.is_null() || pitch < stride {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid mapped BGRA row pitch",
+                ))
+            } else {
+                let mut data = vec![0; stride * desc.Height as usize];
+                for (row, destination) in data.chunks_exact_mut(stride).enumerate() {
+                    let source =
+                        slice::from_raw_parts((mapped.pData as *const u8).add(row * pitch), stride);
+                    destination.copy_from_slice(source);
+                }
+                Ok(BgraFrame {
+                    width: desc.Width,
+                    height: desc.Height,
+                    stride,
+                    data,
+                })
+            };
+            self.capture.context.Unmap(staging, 0);
+            result
+        }
+    }
+
+    /// Release immediately and surface a DXGI release failure to the owner.
+    pub fn finish(self) -> io::Result<()> {
+        self.capture.release_frame()
+    }
+}
+
+impl Drop for CapturedFrame<'_> {
+    fn drop(&mut self) {
+        let _ = self.capture.release_frame();
+    }
+}
+
+#[derive(Debug)]
+pub struct BgraFrame {
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+    pub data: Vec<u8>,
+}
+
+fn utf16_name(value: &[u16]) -> String {
+    let end = value
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(value.len());
+    String::from_utf16_lossy(&value[..end])
+}
+
+fn capture_error(error: Error) -> io::Error {
+    // Keep the HRESULT, unlike RustDesk's ErrorKind-only mapping, so access-loss
+    // and unsupported environments can be independently diagnosed in run logs.
+    let kind = match error.code() {
+        DXGI_ERROR_ACCESS_LOST => io::ErrorKind::ConnectionReset,
+        DXGI_ERROR_SESSION_DISCONNECTED => io::ErrorKind::ConnectionAborted,
+        E_ACCESSDENIED => io::ErrorKind::PermissionDenied,
+        DXGI_ERROR_WAIT_TIMEOUT => io::ErrorKind::TimedOut,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(
+        kind,
+        format!(
+            "desktop capture: {error} (HRESULT {:#010x})",
+            error.code().0 as u32
+        ),
+    )
+}

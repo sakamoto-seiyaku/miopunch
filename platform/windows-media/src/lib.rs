@@ -1,0 +1,22 @@
+//! RustDesk-derived Windows media primitives, without its product session or UI.
+//!
+//! Capture requires an interactive Windows desktop and a hardware D3D11 adapter.
+//! See `UPSTREAM.md` for source provenance and the intentionally excluded codecs.
+
+#[cfg(windows)]
+mod capture;
+#[cfg(windows)]
+pub use capture::{AdapterInfo, BgraFrame, CapturedFrame, DesktopCapture, DisplayInfo};
+
+#[cfg(windows)]
+mod backend;
+#[cfg(windows)]
+pub use backend::{
+    DecodedFrame, HardwareFrameEvidence, HardwareSessionInfo, HwBackend, HwDecoder, HwEncoder,
+};
+
+mod media;
+pub use media::{BackendPacket, Codec, EncodedAccessUnit, EncodedVideo, map_encoded_video};
+
+mod config;
+pub use config::{CodecCandidate, EncoderConfig, EncoderParameters, select_texture_codec};
