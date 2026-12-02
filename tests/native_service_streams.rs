@@ -1781,10 +1781,15 @@ async fn only_configured_mqtt_contact_qualifies_the_first_native_member_path() {
 #[ignore = "requires a disposable namespace for the UDP filter"]
 async fn native_tcp_channel_keeps_quic_and_stream_when_only_udp_path_is_cut() {
     let relay = relay().await;
+    let (relay_url, proxy) = delayed_relay::delay_relay(
+        relay.http_addr().unwrap(), Duration::from_millis(20),
+    ).await;
     let mut config = ResourceConfig::with_defaults(ResourceTable {
         revision: 1,
-        resources: vec![relay_resource(&relay.http_url().unwrap())],
+        resources: vec![relay_resource(&relay_url)],
     });
+    // Keep this UDP-to-relay fixture from selecting a faster loopback TCP path.
+    config.tcp_direct_disabled = true;
     config.maintenance.standby_member_limit = Some(0);
     let pair = Pair::admit_with_resources(config).await;
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -1825,7 +1830,7 @@ async fn native_tcp_channel_keeps_quic_and_stream_when_only_udp_path_is_cut() {
     pair.consumer
         .ping(
             iroh::EndpointAddr::new(pair.provider.address().id)
-                .with_relay_url(relay.http_url().unwrap()),
+                .with_relay_url(relay_url),
         )
         .await
         .unwrap();
@@ -1855,9 +1860,10 @@ async fn native_tcp_channel_keeps_quic_and_stream_when_only_udp_path_is_cut() {
             .frame_tx
             .stream
             > udp_frames,
-        "the pre-fault business uses UDP"
+        "the pre-fault business uses UDP: {}", flow(&pair.consumer, Protocol::Tcp)
     );
     let before = flow(&pair.consumer, Protocol::Tcp);
+    let recovery_before = [pair.consumer.test_forward_reconciliation(), pair.provider.test_forward_reconciliation()];
     let iroh::TransportAddr::Ip(address) = original.initial_data_path() else {
         unreachable!()
     };
@@ -1884,9 +1890,14 @@ async fn native_tcp_channel_keeps_quic_and_stream_when_only_udp_path_is_cut() {
         after["transport"]["connection"]
     );
     assert_eq!(before["transport"]["stream"], after["transport"]["stream"]);
+    assert_eq!(before["transport"]["control_stream"], after["transport"]["control_stream"]);
+    assert_eq!(recovery_before,
+        [pair.consumer.test_forward_reconciliation(), pair.provider.test_forward_reconciliation()],
+        "a path change neither reconciles the channel nor starts its recovery deadline");
     assert!(fault_filter.dropped() > 0);
     eprintln!("MIO170 same carrier before={before} after={after}");
     pair.close().await;
+    proxy.cancel();
     relay.shutdown().await.unwrap();
 }
 

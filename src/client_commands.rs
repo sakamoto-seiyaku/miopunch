@@ -45,6 +45,10 @@ pub enum Command {
     TerminalDisable,
     TerminalStatus,
     #[cfg(feature = "nat-lab-test-hooks")]
+    TestInterruptTerminalControl {
+        attachment: String,
+    },
+    #[cfg(feature = "nat-lab-test-hooks")]
     TestPingMemberPaths {
         peer: iroh::EndpointId,
         stable: usize,
@@ -570,6 +574,10 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
         #[cfg(feature = "member-signaling-test-hooks")]
         Command::TestMemberRelayCounts => Ok(json!({"counts":client.test_member_relay_counts()})),
         Command::TerminalStatus => Ok(client.terminal_status()),
+        #[cfg(feature = "nat-lab-test-hooks")]
+        Command::TestInterruptTerminalControl { attachment } => {
+            Ok(json!({"interrupted":client.test_interrupt_terminal_control(&attachment)}))
+        }
         #[cfg(feature = "nat-lab-test-hooks")]
         Command::TestPingMemberPaths { peer, stable, paths } => {
             let connection = client.test_member_connection(peer).await?;

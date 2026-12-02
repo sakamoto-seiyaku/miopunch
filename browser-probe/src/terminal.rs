@@ -149,7 +149,18 @@ impl BrowserTerminal {
             }
             let carrier = {
                 let _setup = attempt.run(async { Ok(contact.lock().await) }).await.map_err(recovery_error)?;
-                dialer.terminal_channel(address.clone(), at, owner.cancel.clone(), Some(request)).await
+                let phase = crate::connection_coordinator::connection_diagnostic::AttemptLog::new(
+                    crate::connection_coordinator::AttemptRole::Initiator, "terminal_recovery",
+                ).phase("channel-reopen", serde_json::json!({
+                    "budgetMs":at.saturating_duration_since(n0_future::time::Instant::now()).as_millis() as u64,
+                }));
+                let result = dialer.terminal_channel(address.clone(), at, owner.cancel.clone(), Some(request)).await;
+                match &result {
+                    Ok(_) => phase.finish("succeeded"),
+                    Err(ContactDialFailure::Unavailable(_)) => phase.finish_with("failed", serde_json::json!({"reason":"transport"})),
+                    Err(ContactDialFailure::Terminal(_)) => phase.finish_with("failed", serde_json::json!({"reason":"terminal"})),
+                }
+                result
             };
             let (next, stream, sent) = match carrier {
                 Ok(next) => next,

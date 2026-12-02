@@ -381,6 +381,54 @@ class BrowserRunner(TerminalRunner):
             "global_cancel_released_pending_and_attachment_owners": True,
             "healthy_peer_reattached_after_cancel": True})
 
+    def pair_replacement(self, provider, consumer, directory):
+        """A reset control stream replaces only its pair on the healthy member."""
+        shells = []
+        for _ in range(2):
+            workspace = consumer.call("terminal_create", address=provider.address)["workspace"]
+            attachment = consumer.call("terminal_attach", address=provider.address, workspace=workspace)["id"]
+            self.send(consumer, attachment, "stty -echo; printf '%s' $$ > shell; printf 'before\\n' > observed; printf 'PAIR_'; printf 'READY\\n'\n")
+            self.read_until(consumer, attachment, b"PAIR_READY")
+            shells.append((attachment, workspace, (directory/workspace/"shell").read_bytes()))
+        before = consumer.call("terminal_status")["operations"]
+        a, b = [next(row for row in before if row["id"] == attachment) for attachment, _, _ in shells]
+        assert a["transport"]["connection"] == b["transport"]["connection"]
+        provider_before = provider.call("terminal_status")["operations"]
+        provider_a = next(row for row in provider_before
+                          if row["transport"]["control_stream"] == str(a["transport"]["control_stream"]))
+        assert provider.call("test_interrupt_terminal_control", attachment=provider_a["id"])["interrupted"]
+        for attachment, _, _ in reversed(shells):
+            self.send(consumer, attachment, "printf '%s' $$ > shell-after; printf 'after\\n' >> observed; printf 'PAIR_'; printf 'AFTER\\n'\n")
+            received = self.read_until(consumer, attachment, b"PAIR_AFTER")
+            assert received.count(b"PAIR_AFTER") == 1
+            for _ in range(3):
+                reply = consumer.call("terminal_read", attachment=attachment, timeout_ms=100)
+                assert reply["attached"], reply
+                assert b"PAIR_AFTER" not in bytes(reply.get("message", {}).get("data", []))
+        after = consumer.call("terminal_status")["operations"]
+        provider_after = provider.call("terminal_status")["operations"]
+        for index, (attachment, workspace, shell) in enumerate(shells):
+            old = (a, b)[index]
+            current = next(row for row in after if row["id"] == attachment)
+            old_provider = next(row for row in provider_before
+                                if row["transport"]["control_stream"] == str(old["transport"]["control_stream"]))
+            current_provider = next(row for row in provider_after if row["id"] == old_provider["id"])
+            assert current_provider["channel"] == old_provider["channel"]
+            assert current_provider["transport"]["connection"] == old_provider["transport"]["connection"]
+            assert current_provider["transport"]["control_stream"] == str(current["transport"]["control_stream"])
+            assert current["transport"]["connection"] == old["transport"]["connection"]
+            assert not current["carrier_closed"]
+            for key in ["stream", "control_stream"]:
+                assert (current["transport"][key] == old["transport"][key]) == (index == 1), (old, current)
+            assert (directory/workspace/"shell-after").read_bytes() == shell
+            assert (directory/workspace/"observed").read_bytes() == b"before\nafter\n"
+            assert not consumer.call("terminal_detach", attachment=attachment)["failed"]
+            assert consumer.call("terminal_end", address=provider.address, workspace=workspace)["ended"]
+        self.record("controller", "terminal_control_pair_replaced_on_healthy_browser_member", {
+            "same_member_connection": True, "same_shells": True, "exact_input_and_output": True,
+            "affected_pair_replaced": True, "sibling_pair_unchanged": True,
+            "before": before, "after": after, "provider_before": provider_before, "provider_after": provider_after})
+
     def recovery_retry(self):
         self.poll_seconds = .1
         cancelling = self.case == "recovery-cancel"
@@ -390,8 +438,10 @@ class BrowserRunner(TerminalRunner):
         configured = json.loads(self.native_configuration.read_text())
         blackout = RelayBlackout(self, configured["replacement"][0]["url"])
         configured["replacement"][0]["url"] = blackout.url
+        # Idle retention is not the fault under test. Keep the member used by
+        # create available until attach opens its paired business streams.
         configured.update(udp_direct_disabled=True, tcp_direct_disabled=True,
-                          maintenance=dict(standby_member_limit=0, exploration_interval_ms=60000,
+                          maintenance=dict(standby_member_limit=1, exploration_interval_ms=60000,
                                            contact_timeout_ms=10000))
         self.native_configuration.write_text(json.dumps(configured))
         self.configuration = json.dumps(dict(rtc_enabled=False, relays=[blackout.url],
@@ -416,6 +466,15 @@ class BrowserRunner(TerminalRunner):
         shell = (directory/workspace/"shell-before").read_bytes()
         before = provider.call("terminal_status")
         channel = next(flow["channel"] for flow in before["operations"] if flow["channel"])
+        if expiring:
+            producer = ('import sys; sys.stdout.buffer.write(b"EXPIRY_UNREAD_BEGIN" + '
+                        'b"".join(format(n,"08x").encode()+b"T"*1016 for n in range(1024))); '
+                        'sys.stdout.buffer.flush()')
+            self.send(consumer, attachment, "python3 -c '" + producer + "'\n")
+            self.until(lambda: browser.call("forwarding_status")["channel_buffers"]["terminal_receive_bytes"] > 0,
+                       "the browser must hold accepted unread terminal bytes before the outage")
+            retained_before = browser.call("forwarding_status")["channel_buffers"]["terminal_receive_bytes"]
+            assert retained_before > 0
         assert browser.call("terminal_recovery_watch")
         started = time.monotonic()
         blackout.paused.set()
@@ -464,15 +523,27 @@ class BrowserRunner(TerminalRunner):
             if expiring:
                 self.send(consumer, attachment, "printf 'expired\\n' >> observed\n")
                 remaining_started = time.monotonic()
-                self.until(lambda: browser.call("terminal_recovery_state")["terminal"]["active_operations"] == 0,
-                           "retries cannot extend the original recovery deadline",
-                           seconds=second["budgetMs"]/1000 + 3)
-                remaining_seconds = time.monotonic() - remaining_started
-                assert remaining_seconds >= second["budgetMs"]/1000 - 2
-                reply = consumer.call("terminal_read", attachment=attachment, timeout_ms=100)
-                while reply.get("attached") and not reply.get("pending"):
+                # Expiry must drain accepted output, so its owner may remain
+                # active until the application resumes reading after the deadline.
+                time.sleep(second["budgetMs"]/1000 + .2)
+                received = bytearray()
+                read_deadline = time.monotonic() + 2.5
+                while time.monotonic() < read_deadline:
                     reply = consumer.call("terminal_read", attachment=attachment, timeout_ms=100)
+                    if reply.get("message", {}).get("type") == "bytes":
+                        received.extend(reply["message"]["data"])
+                        assert len(received) <= 1024 * 1024 + 65536
+                    if not reply.get("attached"):
+                        break
                 assert not reply.get("attached") and reply["failed"], reply
+                remaining_seconds = time.monotonic() - remaining_started
+                assert second["budgetMs"]/1000 - 2 <= remaining_seconds <= second["budgetMs"]/1000 + 3
+                marker = b"EXPIRY_UNREAD_BEGIN"
+                assert received.count(marker) == 1, received[:100]
+                payload = received[received.index(marker) + len(marker):]
+                expected = b"".join(format(n, "08x").encode() + b"T" * 1016 for n in range(1024))
+                assert len(payload) >= retained_before and payload == expected[:len(payload)], \
+                    "accepted unread output must drain in order without duplication before failure"
                 detached = consumer.call("terminal_detach", attachment=attachment)
                 assert detached["failed"] and not detached["workspace_ended"], detached
                 blackout.paused.clear()
@@ -483,6 +554,7 @@ class BrowserRunner(TerminalRunner):
                 self.record("controller", "terminal_retry_expires_at_original_deadline", {
                     "first_failed_route": first, "second_attempt": second,
                     "same_original_deadline": True, "remaining_seconds": remaining_seconds,
+                    "retained_before_outage": retained_before, "ordered_output_before_failure": len(payload),
                     "failed_reported_after_recovery_expiry": True,
                     "queued_input_not_executed": True, "workspace_retained": True})
                 return
@@ -535,7 +607,7 @@ class BrowserRunner(TerminalRunner):
         blackout = RelayBlackout(self, configured["replacement"][0]["url"])
         configured["replacement"][0]["url"] = blackout.url
         configured.update(udp_direct_disabled=True, tcp_direct_disabled=True,
-                          maintenance=dict(standby_member_limit=0, exploration_interval_ms=60000,
+                          maintenance=dict(standby_member_limit=1, exploration_interval_ms=60000,
                                            contact_timeout_ms=10000))
         self.native_configuration.write_text(json.dumps(configured))
         self.configuration = json.dumps(dict(rtc_enabled=False, relays=[blackout.url],
@@ -644,6 +716,9 @@ class BrowserRunner(TerminalRunner):
             browser.call("sync_services", provider.identity)
         consumer = BrowserTerminalNode(browser, status["id"])
         self.record("controller", "independent_terminal_wasm_admission", {"distinct_identity":True,"real_admission":True,"service_sync":self.case != "entry"})
+        if self.case == "pair-replacement":
+            self.pair_replacement(provider, consumer, directory)
+            return
         if self.case == "output-pressure":
             self.output_pressure(provider, consumer, directory)
             return

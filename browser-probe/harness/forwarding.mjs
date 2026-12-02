@@ -420,8 +420,8 @@ async function dispatch({ actor: name, op, args = [] }) {
     console.debug = function(message, ...values) {
       try {
         const event = JSON.parse(message);
-        if (event.event === 'connection-timeline' && event.phase === 'route-dial' && event.source === 'connect') {
-          if (event.result === 'started' && event.detail.input.budgetMs > 15000) {
+        if (event.event === 'connection-timeline' && event.phase === 'channel-reopen' && event.source === 'terminal_recovery') {
+          if (event.result === 'started') {
             fixture.dials.push({ attempt: event.localAttemptId, startedMs: event.monotonicMs,
               budgetMs: event.detail.input.budgetMs });
           } else {
