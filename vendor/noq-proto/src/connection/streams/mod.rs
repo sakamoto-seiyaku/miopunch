@@ -339,6 +339,19 @@ pub struct SendStream<'a> {
     pub(super) conn_state: &'a super::State,
 }
 
+/// Scalar-only state at the real stream write boundary.
+#[cfg(feature = "miopunch-test-hooks")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct SendStreamFlowState {
+    pub connection_max_data: u64,
+    pub connection_data_sent: u64,
+    pub send_window: u64,
+    pub unacked_data: u64,
+    pub stream_max_data: u64,
+    pub stream_offset: u64,
+}
+
 #[allow(clippy::needless_lifetimes)] // Needed for cfg(fuzzing)
 impl<'a> SendStream<'a> {
     #[cfg(fuzzing)]
@@ -379,6 +392,21 @@ impl<'a> SendStream<'a> {
         let previous = self.state.credit.insert(self.id, credit::Credit::new(send_prefix, receive_prefix, terminal));
         assert!(previous.is_none(), "configure member carrier only once");
         Ok(())
+    }
+
+    /// Actual write limits for an explicitly opted-in integration diagnostic.
+    #[cfg(feature = "miopunch-test-hooks")]
+    #[doc(hidden)]
+    pub fn test_flow_state(&self) -> Option<SendStreamFlowState> {
+        let stream = self.state.send.get(&self.id)?.as_ref()?;
+        Some(SendStreamFlowState {
+            connection_max_data: self.state.max_data,
+            connection_data_sent: self.state.data_sent,
+            send_window: self.state.send_window,
+            unacked_data: self.state.unacked_data,
+            stream_max_data: stream.max_data,
+            stream_offset: stream.pending.offset(),
+        })
     }
 
     /// Send data on the given stream

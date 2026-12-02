@@ -28,6 +28,8 @@ fn terminal_rows() -> u16 {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Command {
+    #[cfg(feature = "member-signaling-test-hooks")]
+    TestMemberRelayCounts,
     WebEnable {
         targets: Vec<String>,
         #[serde(default)]
@@ -565,6 +567,8 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
                 .await
         }
         Command::TerminalDisable => client.disable_terminal().await,
+        #[cfg(feature = "member-signaling-test-hooks")]
+        Command::TestMemberRelayCounts => Ok(json!({"counts":client.test_member_relay_counts()})),
         Command::TerminalStatus => Ok(client.terminal_status()),
         #[cfg(feature = "nat-lab-test-hooks")]
         Command::TestPingMemberPaths { peer, stable, paths } => {

@@ -126,13 +126,16 @@ impl<T: Clone> Clone for FileFlow<T> {
 }
 
 impl<T: FileTransport> Active<T> {
-    fn new(transport: T, budget: Arc<ChannelBudget>, id: String) -> Arc<Self> {
+    fn new(transport: T, budget: Arc<ChannelBudget>, id: String, purpose: Purpose) -> Arc<Self> {
         let (ended, _) = watch::channel(None);
         Arc::new(Self {
             current: Mutex::new(transport),
             id,
             replacements: AtomicU64::new(0),
-            channel: BusinessChannel::new(budget, ChannelClass::File),
+            channel: match purpose {
+                Purpose::Transfer => BusinessChannel::file_transfer(budget),
+                Purpose::CheckSender => BusinessChannel::new(budget, ChannelClass::File),
+            },
             ended,
             stopped: Mutex::new(None),
             cancel: CancellationToken::new(),
@@ -281,7 +284,7 @@ where
             Err(error) => return Err(failure(&error).unwrap_or(FileError::Interrupted)),
         }
     };
-    let active = Active::new(transport.clone(), budget, request.id.clone());
+    let active = Active::new(transport.clone(), budget, request.id.clone(), purpose);
     let (application, read, write) = DataStream::local(crate::data_stream::CHUNK_BYTES);
     let runner = active.clone();
     spawn(async move {
@@ -516,7 +519,7 @@ impl<T: FileTransport + ChannelTransport> FileChannels<T> {
             return Err(ChannelReady::Busy);
         }
         let (replacements, incoming) = mpsc::channel(1);
-        let active = Active::new(transport.clone(), budget, request.id.clone());
+        let active = Active::new(transport.clone(), budget, request.id.clone(), purpose);
         channels.insert(
             key.clone(),
             Attachment {

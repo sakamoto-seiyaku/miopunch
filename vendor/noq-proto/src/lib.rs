@@ -559,4 +559,7 @@ impl From<SocketAddr> for FourTuple {
     }
 }
 
+#[cfg(feature = "miopunch-test-hooks")]
+#[doc(hidden)]
+pub use connection::SendStreamFlowState;
 pub use connection::{MemberReceiveCredit, MemberTerminalCredit};

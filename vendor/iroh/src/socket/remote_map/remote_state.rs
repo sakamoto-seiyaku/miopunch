@@ -1099,6 +1099,7 @@ impl RemoteStateActor {
             RemoteStateMessage::TestLimitTransportPaths {
                 conn_id,
                 allowed,
+                released,
                 tx,
             } => {
                 let result = if allowed.len() > 8 {
@@ -1113,6 +1114,9 @@ impl RemoteStateActor {
                         mapped.to_transport_addr(address).is_some_and(|path| {
                             let path: TransportAddr = path.into();
                             allowed.contains(&path)
+                                || released.as_ref().is_some_and(|flag| {
+                                    flag.load(std::sync::atomic::Ordering::Acquire)
+                                })
                         })
                     });
                     Ok(())
@@ -3223,6 +3227,7 @@ pub(crate) enum RemoteStateMessage {
     TestLimitTransportPaths {
         conn_id: usize,
         allowed: Vec<TransportAddr>,
+        released: Option<Arc<std::sync::atomic::AtomicBool>>,
         tx: oneshot::Sender<Result<(), &'static str>>,
     },
     /// Opens a known UDP path on an already authenticated connection.

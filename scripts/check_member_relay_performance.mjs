@@ -27,12 +27,18 @@ const fileChannelEvidence=process.env.MIO_PERF_FILE_CHANNEL_EVIDENCE==='1';
 const reference = process.env.MIO_PERF_ROUTE === 'iroh';
 const diagnosticMode=process.env.MIO_PERF_DIAGNOSTIC??null;
 const caseWatchdogs=JSON.parse(process.env.MIO_PERF_CASE_WATCHDOGS??'{}');
+// Cover each original file watchdog, its control/cleanup work, and startup.
+// Shared-exit and same-source pause cases each include a second full file.
+const fileSlots=(cases?.length??13)+['shared-exit','slow-reader-same-source','relay-local-shared-exit']
+  .filter(label=>cases?.includes(label)).length;
+const relayLifetimeMs=180000+fileSlots*(Math.max(Number(process.env.MIO_PERF_FILE_TIMEOUT_MS??300000),...Object.values(caseWatchdogs))+60000);
 const emit = value => { const row={at:new Date().toISOString(),...value}; console.log(JSON.stringify(row)); appendFileSync(join(output,'measurements.jsonl'),JSON.stringify(row)+'\n'); };
 const proxies=[];
 const temp = mkdtempSync(join(tmpdir(), 'mio-default-relay-field-'));
 const processes = [];
 const nativeClients=[];
-let browser;
+const browserContexts=new Map();
+let relayFixture,relayFixtureStarted,cleaningUp=false;
 const deadline = (promise, label, ms = 25000) => {
   let timer;
   return Promise.race([
@@ -73,6 +79,9 @@ function start(binary, args, name, environment={}) {
   proc.stderr.on('data', data => {
     stderr.push(String(data));
     if (stderr.length > 48) stderr.shift();
+  });
+  if(process.env.MIOPUNCH_TRACE_STREAM_FLOW)createInterface({input:proc.stderr}).on('line',line=>{
+    if(line.startsWith('STREAM_FLOW '))appendFileSync(join(output,'stream-flow-'+name.replace(/[^a-zA-Z0-9_-]/g,'_')+'.log'),line+'\n',{mode:0o600});
   });
   createInterface({input: proc.stdout}).on('line', line => {
     buffered.push(line);
@@ -132,14 +141,31 @@ const server = createServer((req, res) => {
   res.setHeader('Content-Type', path.endsWith('.wasm') ? 'application/wasm' : 'text/javascript');
   res.end(readFileSync(path));
 });
-async function sdk(browser) {
-  const context = await browser.newContext();
-  const tab = await context.newPage();
-  tab.on('pageerror', error => emit({event:'browser_error',error:String(error)}));
-  await tab.goto('http://127.0.0.1:' + server.address().port);
-  await tab.waitForFunction(() => window.initSdk !== undefined);
-  await tab.evaluate(async () => { await window.initSdk; });
-  return {context, tab};
+async function sdk(name) {
+  const profile=join(temp,'chromium-'+name);
+  const context=await chromium.launchPersistentContext(profile,{
+    executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE??chromium.executablePath(),
+    headless:true,args:['--no-sandbox'],
+  });
+  browserContexts.set(name,context);
+  const browser=context.browser();
+  assert(browser,name+' Chromium browser handle is missing');
+  const version=browser.version();
+  emit({event:'browser_profile',node:name,mode:'temporary-persistent',profile,version});
+  const tab=context.pages()[0]??await context.newPage();
+  tab.on('pageerror',error=>emit({event:'browser_error',error:String(error)}));
+  await tab.goto('http://127.0.0.1:'+server.address().port);
+  await tab.waitForFunction(()=>window.initSdk!==undefined);
+  await tab.evaluate(async()=>{await window.initSdk;});
+  return {context,tab,browser,version};
+}
+async function browserProcesses(browser) {
+  const cdp=await browser.newBrowserCDPSession();
+  try {
+    return (await cdp.send('SystemInfo.getProcessInfo')).processInfo;
+  } finally {
+    await cdp.detach();
+  }
 }
 const relayAddress = (id, url) => ({id, addrs: [{Relay: url}]});
 function containsRelay(path) {
@@ -259,13 +285,19 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
       assert(selected.some(p=>p.remote.Custom?.id===0x6d696f646174 && Buffer.from(p.remote.Custom.data.slice(0,32)).toString('hex')===nodes.C.id),JSON.stringify(status));
     } else assert(selected.some(p=>p.remote.Relay),JSON.stringify(status));
   }
-  const outerSnapshot=async()=>{
+  const outerSnapshot=async phase=>{
     const c=nodes.C;
     if(sender===c||receiver===c)return undefined;
-    return {source:await sender.ping(c),destination:await receiver.ping(c),
-      relay_source:await c.ping(sender),relay_destination:await c.ping(receiver)};
+    const result={};
+    for(const [role,from,to] of [['source',sender,c],['destination',receiver,c],['relay_source',c,sender],['relay_destination',c,receiver]]) {
+      try {
+        result[role]=await from.ping(to);
+        emit({event:'outer_snapshot_item',label,phase,role,from:from.name,to:to.name,result:result[role]});
+      }catch(error){emit({event:'outer_snapshot_item',label,phase,role,from:from.name,to:to.name,error:String(error)});throw error;}
+    }
+    return result;
   };
-  const outerBefore=await outerSnapshot();
+  const outerBefore=await outerSnapshot('before');
   if(healthyBulk)await sender.ping(healthyBulk.receiver);
   const collectionErrors=[],cleanupErrors=[],samples=[],pings=[],terminals=[];
   const terminal={requested:interact&&!!receiver.cli,workspace:null,attachment:null,setup_error:null};
@@ -286,6 +318,7 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
   let paused=false,slowOccurred=false,pauseOccurred=false,resumeOccurred=false,debuggerActive=false,resumeAt=0,cdp,running=true;
   let after,receivedAfter,outerAfter,senderTransport,channelBudgets;
   let healthyTransfer,healthyProgress=false,pausedAt,resumedAt,healthyResult;
+  const cpuProfiles=[];
   let hostCallback;
   const observeHostCallback=label==='mid1-browser-native'&&delayMs>0&&!diagnosticMode;
   const interactions=[];
@@ -298,6 +331,12 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
       emit({event:'reader_slowed',label,cpu_throttling_rate:4});
     }
     id=await sender.send(receiver,name,file);
+    if(process.env.MIO_PERF_CPU_PROFILE)for(const node of [sender,receiver]) {
+      if(!node.tab)continue;
+      const session=await node.tab.context().newCDPSession(node.tab);
+      await session.send('Profiler.enable');await session.send('Profiler.start');
+      cpuProfiles.push({name:node.name,session});
+    }
     if(interact&&diagnosticMode!=='solo')interactions.push((async()=>{
       while(running) {
         if(!paused||other) {
@@ -316,10 +355,14 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
       while(running) {
         const observation=observe(),token='PERF_'+serial+'_'+(++sequence);
         try {
+          const sentAt=performance.now();
           await sender.terminal('send',receiver,{attachment:terminal.attachment,message:{type:'bytes',data:[...Buffer.from("printf 'MIO_%s\\n' '"+token+"'\r")]}});
+          if(process.env.MIO_PERF_TERMINAL_TIMING){observation.send_call_ms=performance.now()-sentAt;observation.read_calls=[];}
           let text='';
           while(!text.includes('MIO_'+token)&&performance.now()-started-observation.start_ms<15000) {
+            const readAt=performance.now();
             const result=await sender.terminal('read',receiver,{attachment:terminal.attachment});
+            if(process.env.MIO_PERF_TERMINAL_TIMING)observation.read_calls.push({start_ms:readAt-started,duration_ms:performance.now()-readAt,pending:!!result.pending,bytes:result.message?.type==='bytes'?result.message.data.length:0});
             if(result.message?.type==='bytes')text+=Buffer.from(result.message.data).toString();
           }
           observation.echo=text.includes('MIO_'+token);
@@ -440,6 +483,13 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
     if(id){try{await sender.cancel(id);}catch(error){cleanupErrors.push('file cancel: '+error);}}
   }finally {
     running=false;
+    for(const {name,session} of cpuProfiles) {
+      try {
+        const {profile}=await session.send('Profiler.stop');
+        writeFileSync(join(output,label+'-'+name+'.cpuprofile'),JSON.stringify(profile));
+        await session.detach();
+      }catch(error){collectionErrors.push('CPU profile: '+error);}
+    }
     if(debuggerActive){try{await deadline(cdp.send('Debugger.disable'),'release reader debugger');}catch(error){cleanupErrors.push('reader resume: '+error);}}
     if(healthyTransfer&&!healthyResult)try{healthyResult=await healthyTransfer;}catch(error){cleanupErrors.push('healthy bulk: '+error);}
     await Promise.all(interactions);
@@ -472,7 +522,7 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
           assert(budget.peak_receive_reserved_bytes<=budget.total_limit_bytes_per_direction);
         }
       }
-      after=await sender.ping(receiver);receivedAfter=await receiver.ping(sender);outerAfter=await outerSnapshot();
+      after=await sender.ping(receiver);receivedAfter=await receiver.ping(sender);outerAfter=await outerSnapshot('after');
       assert.equal(final.transport.connection,receivedBefore.transport.connection,'file uses the original receiver shared session');
       assert.equal(final.transport.peer,sender.id,'file peer is the admitted sender');
       assert.equal(after.transport.connection,before.transport.connection,'sender retains original shared session');
@@ -484,35 +534,32 @@ async function transfer(label,sender,receiver,file,nodes,{pause=false,other,heal
     terminal_requested:terminal.requested,terminal_setup_succeeded:!!terminal.attachment,terminal_setup_error:terminal.setup_error,
     terminal_echoes:terminals.filter(t=>t.echo).length,terminal_errors:terminals.filter(t=>!t.echo).length};
   const interactionFailures=interactionSummary.ping_errors+interactionSummary.terminal_errors+(terminal.setup_error?1:0);
+  const fixtureFailure=!!relayFixture&&(relayFixture.proc.exitCode!==null||relayFixture.proc.signalCode!==null)&&!cleaningUp;
+  if(fixtureFailure)collectionErrors.push('owned Rust delay fixture exited before case completion');
   const complete=fileVerified&&collectionErrors.length===0;
   emit({event:'transfer',label,delay_ms_per_tcp_leg:delayMs,observation_watchdog_ms:watchdog,bytes:final?.bytes??previous,file_completed_ms:fileCompletedMs,matched_sender_receipt_ms:matchedReceiptMs,
     mib_per_second:fileCompletedMs===null?null:(final.bytes/1048576/(fileCompletedMs/1000)),file_verified:fileVerified,
-    collection_complete:complete,collection_errors:collectionErrors,cleanup_errors:cleanupErrors,thresholds_evaluated:false,
+    collection_complete:complete,collection_errors:collectionErrors,cleanup_errors:cleanupErrors,fixture_failure:fixtureFailure,thresholds_evaluated:false,
     interaction_summary:interactionSummary,slow_reader:pause?{slow_occurred:slowOccurred,pause_occurred:pauseOccurred,resume_occurred:resumeOccurred}:undefined,
     sender:sender.name,receiver:receiver.name,started_at_ms:started,before,after,receivedBefore,receivedAfter,outerBefore,outerAfter,
     channel_budgets:channelBudgets,sender_transport:senderTransport,receiver_transport:final?.transport,terminal_transport:observeTerminal?{before:terminal.before,after:terminal.after}:undefined,
     host_callback:hostCallback,samples,pings,terminals});
-
   return {collectionFailures:complete?0:1,interactionFailures,cleanupFailures:cleanupErrors.length,startedAtMs:started,samples};
 }
 try {
   const clockTicksPerSecond=platform()==='linux'?Number(execFileSync('getconf',['CLK_TCK'],{encoding:'utf8'})):null;
   emit({event:'environment',platform:platform(),arch:arch(),kernel:release(),cpu:cpus()[0],cpus:cpus().length,
-    file_bytes:fileBytes,clock_ticks_per_second:clockTicksPerSecond,delay_ms_per_tcp_leg:delayMs,diagnostic_mode:diagnosticMode,delay_pipeline:process.env.MIO_PERF_RUST_DELAY_FIXTURE?'rust':'javascript',client:clientBinary,relay:relayBinary,browser_pkg:browserPkg});
+    file_bytes:fileBytes,clock_ticks_per_second:clockTicksPerSecond,delay_ms_per_tcp_leg:delayMs,diagnostic_mode:diagnosticMode,relay_lifetime_ms:relayLifetimeMs,delay_pipeline:process.env.MIO_PERF_RUST_DELAY_FIXTURE?'rust':'javascript',client:clientBinary,relay:relayBinary,browser_pkg:browserPkg});
   const relays=[1,2,3,4].map(i=>start(relayBinary,['relay','0'],'relay '+i));
   const targets=[];
   for(const r of relays) {const line=await r.line(line=>line.startsWith('RELAY '),'address');targets.push(line.slice(6));}
   let urls;
   if(process.env.MIO_PERF_RUST_DELAY_FIXTURE) {
-    const fixtureEnvironment={MIO_PERF_RELAY_TARGETS:JSON.stringify(targets),MIO_PERF_DELAY_MS:String(delayMs)};
-    if(cases?.includes('relay-local-shared-exit')) {
-      // The relay must outlive both file watchdogs plus setup and cleanup.
-      const watchdogs=['outer-relay-local-file','mid1-relay-local-forwarded-file']
-        .map(label=>Number(caseWatchdogs[label]??process.env.MIO_PERF_FILE_TIMEOUT_MS??300000));
-      fixtureEnvironment.MIO_PERF_RELAY_LIFETIME_MS=String(180000+watchdogs[0]+watchdogs[1]);
-    }
     const fixture=start(process.env.MIO_PERF_RUST_DELAY_FIXTURE,
-      ['serve_rust_delayed_relays','--exact','--ignored','--nocapture'],'Rust delay fixture',fixtureEnvironment);
+      ['serve_rust_delayed_relays','--exact','--ignored','--nocapture'],'Rust delay fixture',
+      {MIO_PERF_RELAY_TARGETS:JSON.stringify(targets),MIO_PERF_DELAY_MS:String(delayMs),MIO_PERF_RELAY_LIFETIME_MS:String(relayLifetimeMs)});
+    relayFixture=fixture;relayFixtureStarted=performance.now();
+    fixture.proc.once('exit',(code,signal)=>emit({event:'delay_fixture_exit',elapsed_ms:performance.now()-relayFixtureStarted,code,signal,cleanup:cleaningUp}));
     const line=await fixture.line(line=>line.includes('RUST_DELAY_RELAYS '),'existing delay fixture');
     urls=JSON.parse(line.slice(line.indexOf('RUST_DELAY_RELAYS ')+'RUST_DELAY_RELAYS '.length));
   }else{
@@ -542,30 +589,35 @@ try {
   const c=native('C',cCli,cr.address.id);
   const nodes={C:c};
   if(!nativeOnly) {
-  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  browser=await chromium.launch({executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE??chromium.executablePath(),headless:true,args:['--no-sandbox']});
-  emit({event:'browser_version',version:browser.version()});
-  const users={};
-  for(const name of ['A','B']) {
-    const user=await sdk(browser);const invitation=await invite(name);
-    user.id=await user.tab.evaluate(async([cfg,invitation])=>{
-      window.network=await window.BrowserNetwork.join(cfg,invitation);
-      if(await window.network.request_join(false)!=='Complete')await window.network.complete_admission();
-      if(JSON.parse(window.network.status()).stage!=='Complete')throw Error('admission incomplete');
-      return window.network.id();
-    },[browserConfig(primary),invitation.text]);users[name]=user;
-  }
-  for(const [name,user] of Object.entries(users)) {
-    if(reference)await user.tab.evaluate(()=>window.network.set_member_data_relay_enabled(false));
-    await user.tab.evaluate(async cfg=>{await window.network.close();window.network.free();window.network=await window.BrowserNetwork.start(cfg);},browserConfig(routes[name]));
-  }
-  [a,b]=[web('A',users.A),web('B',users.B)];
-  Object.assign(nodes,{A:a,B:b});
-  const browserCdp=await browser.newBrowserCDPSession();
-  for(const process of (await browserCdp.send('SystemInfo.getProcessInfo')).processInfo) {
-    nodes['chromium-'+process.type+'-'+process.id]={proc:{pid:process.id}};
-  }
-  await browserCdp.detach();
+    await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+    const users={};
+    for(const name of ['A','B']) {
+      const user=await sdk(name);const invitation=await invite(name);
+      user.id=await user.tab.evaluate(async([cfg,invitation])=>{
+        window.network=await window.BrowserNetwork.join(cfg,invitation);
+        if(await window.network.request_join(false)!=='Complete')await window.network.complete_admission();
+        if(JSON.parse(window.network.status()).stage!=='Complete')throw Error('admission incomplete');
+        return window.network.id();
+      },[browserConfig(primary),invitation.text]);users[name]=user;
+    }
+    assert.equal(users.A.version,users.B.version);
+    emit({event:'browser_version',version:users.A.version,profile_mode:'temporary-persistent-per-node'});
+    for(const [name,user] of Object.entries(users)) {
+      if(reference)await user.tab.evaluate(()=>window.network.set_member_data_relay_enabled(false));
+      await user.tab.evaluate(async cfg=>{await window.network.close();window.network.free();window.network=await window.BrowserNetwork.start(cfg);},browserConfig(routes[name]));
+    }
+    [a,b]=[web('A',users.A),web('B',users.B)];
+    Object.assign(nodes,{A:a,B:b});
+    const seen=new Set();
+    for(const [name,user] of Object.entries(users)) {
+      const inventory=await browserProcesses(user.browser);
+      emit({event:'browser_process_inventory',node:name,processes:inventory.map(({id,type})=>({id,type}))});
+      for(const {id,type} of inventory) {
+        if(seen.has(id))continue;
+        seen.add(id);
+        nodes['chromium-'+type+'-'+id]={proc:{pid:id}};
+      }
+    }
   }
   for(const [name,url] of [['D',routes.D],['E',routes.E]]) {
     const inv=await invite(name),path=join(temp,name),cfg=join(temp,name+'.json');
@@ -595,7 +647,7 @@ try {
   let failures=0,interactionFailures=0,cleanupFailures=0;
   const runCase=async(label,sender,receiver,options,caseFile=file)=>{
     try {const result=await transfer(label,sender,receiver,caseFile,nodes,options);failures+=result.collectionFailures;interactionFailures+=result.interactionFailures;cleanupFailures+=result.cleanupFailures;}
-    catch(error){failures++;emit({event:'case_failure',label,error:String(error)});}
+    catch(error){failures++;emit({event:'case_failure',label,error:String(error),fixture_failure:!!relayFixture&&(relayFixture.proc.exitCode!==null||relayFixture.proc.signalCode!==null)});}
   };
   for(const [label,sender,receiver] of matrix) {
     if(cases&&!cases.includes(label))continue;
@@ -638,15 +690,28 @@ try {
     await assert.rejects(a.ping(nodes.E),/identity or admission rejected/);
     emit({event:'ping_authorization',unrelated_network_rejected:true,current_member_ping_succeeded:true,removed_member_rejected:true});
   }
+  if(process.env.MIOPUNCH_TRACE_STREAM_FLOW||process.env.MIO_PERF_RELAY_COUNTS)try{emit({event:'relay_queue_counts',...(await cCli.run('test_member_relay_counts'))});}catch(error){emit({event:'relay_queue_counts_error',error:String(error)});}
   emit({event:'proxy_stats',proxies:proxies.map(p=>p.stats)});
   emit({event:'run_result',collection_failures:failures,interaction_failures:interactionFailures,cleanup_failures:cleanupFailures,thresholds_evaluated:false});
   process.exitCode=failures||interactionFailures||cleanupFailures?1:0;
 } finally {
-  if(browser)await browser.close();server.close();
+  cleaningUp=true;
+  const browsers=[...browserContexts];
+  const browserCleanup=await Promise.allSettled(browsers.map(([,context])=>context.close()));
+  const retainedProfiles=[];
+  for(const [index,result] of browserCleanup.entries()) {
+    if(result.status==='fulfilled')continue;
+    const [name]=browsers[index];
+    retainedProfiles.push(name);
+    emit({event:'cleanup_error',browser:name,error:String(result.reason)});
+    process.exitCode=1;
+  }
+  server.close();
   for(const {proxy,sockets} of proxies){for(const s of sockets)s.destroy();proxy.close();}
   await Promise.all(nativeClients.map(async cli=>{
     if(cli.proc.exitCode===null)try{await cli.run('stop');}catch(error){emit({event:'cleanup_error',error:String(error)});process.exitCode=1;}
   }));
   for(const proc of processes)if(proc.exitCode===null)proc.kill('SIGINT');
-  rmSync(temp,{recursive:true,force:true});
+  if(!retainedProfiles.length)rmSync(temp,{recursive:true,force:true});
+  if(browsers.length)emit({event:'browser_cleanup',retained_profiles:retainedProfiles,temporary_directory_removed:!existsSync(temp)});
 }

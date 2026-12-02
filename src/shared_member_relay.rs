@@ -2,7 +2,7 @@
 use crate::member_data_wire::{self as wire, Route};
 use futures_util::{Stream, StreamExt, stream};
 use iroh::{
-    EndpointId, TransportAddr,
+    EndpointId,
     endpoint::{
         MemberConnection, MemberStream, WeakConnectionHandle,
         transports::{CustomEndpoint, CustomSender, CustomTransport, RecvInfo, Transmit},
@@ -26,6 +26,42 @@ pub(crate) const ATTACH: u8 = 1;
 pub(crate) const OFFER: u8 = 2;
 pub(crate) const STREAM_SETUP: Duration = Duration::from_secs(5);
 
+/// A buffered outer stream must give its ready egress/inner QUIC driver a turn
+/// before filling the datagram queue in one poll. This is a work batch bound,
+/// independent of time or traffic rate; genuinely full targets still drop.
+#[derive(Default)]
+pub(crate) struct ReceiveBatch(usize);
+
+impl ReceiveBatch {
+    pub(crate) async fn next(&mut self) {
+        if self.0 < wire::QUEUE_DEPTH / 2 {
+            self.0 += 1;
+            return;
+        }
+        self.0 = 1;
+        // Tokio defers this wake until ready tasks and its driver have run.
+        // A direct self-wake can otherwise reclaim the native LIFO slot before
+        // the egress task whose queue the previous batch just filled.
+        #[cfg(not(target_arch = "wasm32"))]
+        tokio::task::yield_now().await;
+        // The browser executor schedules self-wakes at the back of its FIFO
+        // microtask queue; it has no Tokio runtime/LIFO slot to defer through.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut yielded = false;
+            std::future::poll_fn(|cx| {
+                if std::mem::replace(&mut yielded, true) {
+                    Poll::Ready(())
+                } else {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            })
+            .await;
+        }
+    }
+}
+
 pub(crate) fn relay_address(via: EndpointId, route: Route) -> CustomAddr {
     CustomAddr::from_parts(
         wire::DATA_TRANSPORT_ID,
@@ -33,22 +69,21 @@ pub(crate) fn relay_address(via: EndpointId, route: Route) -> CustomAddr {
     )
 }
 
-pub(crate) fn relay_via(address: &CustomAddr) -> Option<EndpointId> {
+fn relay_via_bytes(address: &CustomAddr) -> Option<&[u8; 32]> {
     if address.id() != wire::DATA_TRANSPORT_ID || address.data().len() != 48 {
         return None;
     }
-    EndpointId::from_bytes(address.data()[..32].try_into().ok()?).ok()
+    address.data()[..32].try_into().ok()
 }
 
-fn is_member_relay(address: &TransportAddr) -> bool {
-    matches!(address, TransportAddr::Custom(address) if address.id() == wire::DATA_TRANSPORT_ID)
+pub(crate) fn relay_via(address: &CustomAddr) -> Option<EndpointId> {
+    EndpointId::from_bytes(relay_via_bytes(address)?).ok()
 }
 
 fn has_member_relay(connection: &MemberConnection) -> bool {
     connection
-        .paths()
-        .iter()
-        .any(|path| is_member_relay(path.remote_addr()))
+        .connection()
+        .has_open_custom_path(wire::DATA_TRANSPORT_ID)
 }
 
 pub(crate) fn eligible_outer(connection: &MemberConnection) -> bool {
@@ -204,19 +239,21 @@ impl MemberRelay {
         );
     }
 
-    fn link(&self, via: EndpointId) -> Option<Arc<Link>> {
+    fn link(&self, via: &[u8; 32]) -> Option<(EndpointId, Arc<Link>)> {
+        // The current map only contains typed identities from admitted outer
+        // sessions. Borrow the wire bytes to find that already validated key.
         self.0
             .state
             .lock()
             .unwrap()
             .links
-            .get(&via)
-            .filter(|link| link.live())
-            .cloned()
+            .get_key_value(via)
+            .filter(|(_, link)| link.live())
+            .map(|(&id, link)| (id, link.clone()))
     }
 
     pub(crate) fn permits_address(&self, address: &CustomAddr) -> bool {
-        relay_via(address).is_some_and(|via| self.link(via).is_some())
+        relay_via_bytes(address).is_some_and(|via| self.link(via).is_some())
     }
 
     /// Find a route through each current outer session within the caller's
@@ -282,7 +319,7 @@ impl MemberRelay {
     /// open a path. The fallback stream itself carries no application bytes.
     async fn offer(&self, connection: &MemberConnection, address: &CustomAddr) -> io::Result<()> {
         let via = relay_via(address).ok_or(io::ErrorKind::InvalidData)?;
-        let link = self.link(via).ok_or(io::ErrorKind::NotConnected)?;
+        let (_, link) = self.link(via.as_bytes()).ok_or(io::ErrorKind::NotConnected)?;
         let mut stream = connection.open_relay_bi().await?;
         let send = stream.streams().0;
         send.write_all(&[OFFER]).await?;
@@ -323,7 +360,7 @@ impl MemberRelay {
         let mut topology = self.0.topology.subscribe();
         let mut paths = connection.connection().path_events();
         loop {
-            if self.link(connection.remote_id()).is_none()
+            if self.link(connection.remote_id().as_bytes()).is_none()
                 && !has_member_relay(connection)
                 && needs_relay()
                 && let Some(addresses) = self.candidates(connection.remote_id())
@@ -429,14 +466,14 @@ impl MemberRelay {
                     if !link.live() {
                         return Err(io::ErrorKind::NotConnected.into());
                     }
-                    send.write_all(&wire::header(packet.route, packet.bytes.len())?)
-                        .await?;
-                    send.write_all(&packet.bytes).await?;
+                    wire::write_packet(&mut send, packet.route, packet.bytes).await?;
                 }
                 Ok::<_, io::Error>(())
             };
             let receive = async {
+                let mut batch = ReceiveBatch::default();
                 loop {
+                    batch.next().await;
                     let mut header = [0; 18];
                     recv.read_exact(&mut header)
                         .await
@@ -587,6 +624,54 @@ impl MemberSender {
             sending: Mutex::new(BTreeMap::new()),
         }
     }
+
+    fn poll_packet(
+        &self,
+        cx: &mut Context<'_>,
+        destination: &CustomAddr,
+        source: Option<&CustomAddr>,
+        contents: &[u8],
+    ) -> Poll<io::Result<()>> {
+        let Some((via, link)) = relay_via_bytes(destination).and_then(|via| self.relay.link(via))
+        else {
+            return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+        };
+        if source.is_some_and(|source| source != &relay_address(via, link.route)) {
+            return Poll::Ready(Err(io::ErrorKind::AddrNotAvailable.into()));
+        }
+        if !wire::valid_payload_len(contents.len()) {
+            return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+        }
+        let route = destination.data()[32..]
+            .try_into()
+            .expect("validated MID1 address");
+        let mut sending = self.sending.lock().unwrap();
+        sending.retain(|_, (link, _)| link.live());
+        let binding = (destination.clone(), source.cloned());
+        let (waiting_link, mut sender) = sending
+            .remove(&binding)
+            .unwrap_or_else(|| (link.clone(), PollSender::new(link.outbound.clone())));
+        match sender.poll_reserve(cx) {
+            Poll::Pending => {
+                sending.insert(binding, (waiting_link, sender));
+                Poll::Pending
+            }
+            Poll::Ready(Err(_)) => Poll::Ready(Err(io::ErrorKind::NotConnected.into())),
+            Poll::Ready(Ok(())) => {
+                if !waiting_link.live() {
+                    return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+                }
+                Poll::Ready(
+                    sender
+                        .send_item(Packet {
+                            route,
+                            bytes: contents.to_vec(),
+                        })
+                        .map_err(|_| io::ErrorKind::NotConnected.into()),
+                )
+            }
+        }
+    }
 }
 
 impl CustomSender for MemberSender {
@@ -616,46 +701,7 @@ impl CustomSender for MemberSender {
         source: Option<&CustomAddr>,
         transmit: &Transmit<'_>,
     ) -> Poll<io::Result<()>> {
-        let Some((via, link)) =
-            relay_via(destination).and_then(|via| self.relay.link(via).map(|link| (via, link)))
-        else {
-            return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
-        };
-        if source.is_some_and(|source| source != &relay_address(via, link.route)) {
-            return Poll::Ready(Err(io::ErrorKind::AddrNotAvailable.into()));
-        }
-        if transmit.contents.is_empty() || transmit.contents.len() > wire::MAX_DATAGRAM {
-            return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
-        }
-        let route = destination.data()[32..]
-            .try_into()
-            .expect("validated MID1 address");
-        let mut sending = self.sending.lock().unwrap();
-        sending.retain(|_, (link, _)| link.live());
-        let binding = (destination.clone(), source.cloned());
-        let (waiting_link, mut sender) = sending
-            .remove(&binding)
-            .unwrap_or_else(|| (link.clone(), PollSender::new(link.outbound.clone())));
-        match sender.poll_reserve(cx) {
-            Poll::Pending => {
-                sending.insert(binding, (waiting_link, sender));
-                Poll::Pending
-            }
-            Poll::Ready(Err(_)) => Poll::Ready(Err(io::ErrorKind::NotConnected.into())),
-            Poll::Ready(Ok(())) => {
-                if !waiting_link.live() {
-                    return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
-                }
-                Poll::Ready(
-                    sender
-                        .send_item(Packet {
-                            route,
-                            bytes: transmit.contents.to_vec(),
-                        })
-                        .map_err(|_| io::ErrorKind::NotConnected.into()),
-                )
-            }
-        }
+        self.poll_packet(cx, destination, source, transmit.contents)
     }
 }
 
@@ -664,6 +710,119 @@ mod receive_queue_tests {
     use super::*;
     use iroh::{Endpoint, endpoint::presets};
     use std::net::Ipv4Addr;
+
+    async fn attach_packet_reader(
+        relay: &MemberRelay,
+        client: &MemberConnection,
+        server: &MemberConnection,
+    ) -> (CustomAddr, MemberStream) {
+        let local = client.open_relay_bi().await.unwrap();
+        let mut peer = server.accept_bi().await.unwrap();
+        let accept = async {
+            let (send, recv) = peer.streams();
+            let mut hello = [0; 20];
+            recv.read_exact(&mut hello).await.unwrap();
+            assert_eq!(&hello[..4], wire::MAGIC);
+            send.write_all(wire::MAGIC).await.unwrap();
+            let mut ready = [0];
+            recv.read_exact(&mut ready).await.unwrap();
+            assert_eq!(ready, [1]);
+            hello[4..].try_into().unwrap()
+        };
+        let (attached, route) = timeout(STREAM_SETUP, async {
+            tokio::join!(relay.attach(client, local), accept)
+        })
+        .await
+        .unwrap();
+        attached.unwrap();
+        (relay_address(client.remote_id(), route), peer)
+    }
+
+    #[tokio::test]
+    async fn shared_sender_requires_a_live_member_and_current_source_route() {
+        let (a, b, client, server) =
+            crate::member_service::tests::pair_with_receive_window(None).await;
+        let relay = MemberRelay::new(true);
+        let _endpoint = relay.bind().unwrap();
+        let sender = MemberSender::new(relay.clone());
+        let _outer = relay.track(&client);
+        let (original, mut peer) = attach_packet_reader(&relay, &client, &server).await;
+        let route = [0x73; 16];
+        let destination = relay_address(client.remote_id(), route);
+        let payload = b"owned test packet";
+        let send = async |destination: &CustomAddr, source: &CustomAddr| {
+            timeout(
+                STREAM_SETUP,
+                std::future::poll_fn(|cx| {
+                    sender.poll_packet(cx, destination, Some(source), payload)
+                }),
+            )
+            .await
+            .unwrap()
+        };
+        let expect_packet = async |peer: &mut MemberStream| {
+            let recv = peer.streams().1;
+            timeout(STREAM_SETUP, async {
+                let mut header = [0; 18];
+                recv.read_exact(&mut header).await.unwrap();
+                assert_eq!(wire::parse_header(&header).unwrap(), (route, payload.len()));
+                let mut received = vec![0; payload.len()];
+                recv.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, payload);
+            })
+            .await
+            .unwrap();
+        };
+
+        let unknown = relay_address(a.id(), route);
+        let malformed = (0..=u8::MAX)
+            .map(|byte| [byte; 32])
+            .find(|key| EndpointId::from_bytes(key).is_err())
+            .unwrap();
+        let malformed = CustomAddr::from_parts(
+            wire::DATA_TRANSPORT_ID,
+            &wire::address_data(&malformed, route),
+        );
+        let wrong_type = CustomAddr::from_parts(wire::DATA_TRANSPORT_ID ^ 1, destination.data());
+        let short = CustomAddr::from_parts(wire::DATA_TRANSPORT_ID, &destination.data()[..47]);
+        for address in [&unknown, &malformed, &wrong_type, &short] {
+            assert!(!sender.is_valid_send_addr(address));
+            assert_eq!(
+                send(address, &original).await.unwrap_err().kind(),
+                io::ErrorKind::NotConnected
+            );
+        }
+        assert_eq!(
+            relay.offer(&client, &malformed).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            relay.offer(&client, &unknown).await.unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        assert!(sender.is_valid_send_addr(&destination));
+        send(&destination, &original).await.unwrap();
+        expect_packet(&mut peer).await;
+
+        relay.set_enabled(false);
+        assert!(!sender.is_valid_send_addr(&destination));
+        assert_eq!(
+            send(&destination, &original).await.unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        relay.set_enabled(true);
+        let (replacement, mut peer) = attach_packet_reader(&relay, &client, &server).await;
+        assert_ne!(replacement, original);
+        assert!(sender.is_valid_send_addr(&destination));
+        assert_eq!(
+            send(&destination, &original).await.unwrap_err().kind(),
+            io::ErrorKind::AddrNotAvailable
+        );
+        send(&destination, &replacement).await.unwrap();
+        expect_packet(&mut peer).await;
+        relay.set_enabled(false);
+        tokio::join!(a.close(), b.close());
+    }
 
     #[tokio::test]
     async fn retired_link_generations_share_one_bounded_receive_queue() {

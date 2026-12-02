@@ -2449,3 +2449,17 @@ mod tests {
 #[cfg(all(test, feature = "nat-lab-test-hooks"))]
 #[path = "native_client_dual_stack_tests.rs"]
 mod dual_stack_tests;
+
+#[cfg(all(test, target_os = "linux", feature = "nat-lab-test-hooks"))]
+#[path = "native_client_relay_performance_tests.rs"]
+mod relay_performance_tests;
+
+#[cfg(feature = "member-signaling-test-hooks")]
+impl NativeClient {
+    #[doc(hidden)]
+    pub fn test_member_relay_counts(&self) -> Option<(u64, u64, u64)> {
+        self.runtime().resources.member_relay.as_ref().map(|relay| relay.test_counts())
+    }
+
+
+}

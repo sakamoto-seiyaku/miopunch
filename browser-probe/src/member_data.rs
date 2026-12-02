@@ -7,7 +7,7 @@ pub(super) const DATA_TRANSPORT_ID: u64 = wire::DATA_TRANSPORT_ID;
 use crate::connection_coordinator::AttemptContext;
 use futures_util::{FutureExt, future::poll_fn};
 use iroh::{
-    EndpointId, TransportAddr,
+    EndpointId,
     endpoint::{
         Connection, RecvStream, SendStream, WeakConnectionHandle,
         transports::{
@@ -63,10 +63,7 @@ impl MemberDataPermission {
             current: Arc::new(current),
         };
         if original.alpn() != crate::connection_coordinator::MEMBER_ALPN
-            || original.paths().iter().any(|path| {
-                matches!(path.remote_addr(),
-                TransportAddr::Custom(address) if address.id() == wire::DATA_TRANSPORT_ID)
-            })
+            || original.has_open_custom_path(wire::DATA_TRANSPORT_ID)
             || !permission.permitted()
         {
             return Err(denied(
@@ -96,10 +93,7 @@ impl MemberDataPermission {
             };
             loop {
                 let nested_or_closed = self.original.upgrade().is_none_or(|original| {
-                    original.paths().iter().any(|path| {
-                        matches!(path.remote_addr(),
-                        TransportAddr::Custom(address) if address.id() == wire::DATA_TRANSPORT_ID)
-                    })
+                    original.has_open_custom_path(wire::DATA_TRANSPORT_ID)
                 });
                 if nested_or_closed {
                     break;
@@ -405,7 +399,9 @@ async fn forward(
     mut recv: RecvStream,
 ) -> io::Result<()> {
     let receive = async {
+        let mut batch = crate::shared_member_relay::ReceiveBatch::default();
         loop {
+            batch.next().await;
             let packet = read_packet(&mut recv).await?;
             if !permission.permitted() {
                 return Err(denied("MID1 receive permission changed"));
@@ -421,9 +417,7 @@ async fn forward(
             if !permission.permitted() {
                 return Err(denied("MID1 egress permission changed"));
             }
-            send.write_all(&wire::header(packet.peer, packet.bytes.len())?)
-                .await?;
-            send.write_all(&packet.bytes).await?;
+            wire::write_packet(&mut send, packet.peer, packet.bytes).await?;
         }
         Ok(())
     }
@@ -563,8 +557,11 @@ impl CustomSender for MemberSender {
             Ok(peer) => peer,
             Err(error) => return Poll::Ready(Err(error)),
         };
-        if let Err(error) = wire::header(peer, transmit.contents.len()) {
-            return Poll::Ready(Err(error));
+        if !wire::valid_payload_len(transmit.contents.len()) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid MID1 datagram size",
+            )));
         }
         let mut sending = self.sending.lock().unwrap();
         let binding = (peer, src.cloned());

@@ -1,5 +1,7 @@
-//! Existing native MID1 client envelope. This is a port, not a new protocol.
+//! Existing MID1 client envelope and datagram frame shared with signaling.
+use iroh::endpoint::SendStream;
 use std::io;
+use tokio_util::bytes::Bytes;
 
 pub(super) const MAGIC: &[u8; 4] = b"MID1";
 pub(super) const DATA_TRANSPORT_ID: u64 = 0x6d696f646174;
@@ -31,22 +33,36 @@ pub(super) fn route(id: u64, bytes: &[u8], via: &[u8; 32]) -> io::Result<Route> 
     Ok(bytes[32..].try_into().expect("checked MID1 route length"))
 }
 
-pub(super) fn header(peer: Route, bytes: usize) -> io::Result<[u8; 18]> {
-    if bytes == 0 || bytes > MAX_DATAGRAM {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid MID1 datagram size",
-        ));
-    }
+pub(super) fn valid_payload_len(bytes: usize) -> bool {
+    (1..=MAX_DATAGRAM).contains(&bytes)
+}
+
+fn header(peer: Route, bytes: usize) -> [u8; 18] {
+    debug_assert!(valid_payload_len(bytes));
     let mut header = [0; 18];
     header[..16].copy_from_slice(&peer);
     header[16..].copy_from_slice(&(bytes as u16).to_be_bytes());
-    Ok(header)
+    header
+}
+
+/// Writes one datagram whose length was checked before queueing.
+pub(super) async fn write_packet(
+    send: &mut SendStream,
+    peer: Route,
+    bytes: Vec<u8>,
+) -> io::Result<()> {
+    // Offer both chunks together so Noq needs only one write when credit allows.
+    let mut frame = [
+        Bytes::copy_from_slice(&header(peer, bytes.len())),
+        Bytes::from(bytes),
+    ];
+    send.write_all_chunks(&mut frame).await?;
+    Ok(())
 }
 
 pub(super) fn parse_header(header: &[u8; 18]) -> io::Result<(Route, usize)> {
     let length = usize::from(u16::from_be_bytes(header[16..].try_into().unwrap()));
-    if length == 0 || length > MAX_DATAGRAM {
+    if !valid_payload_len(length) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid MID1 datagram size",
@@ -83,7 +99,7 @@ mod tests {
     fn native_datagram_header_and_bounded_payload_length_match() {
         let peer = [0x42; 16];
         for length in [1, 1200, MAX_DATAGRAM] {
-            let encoded = header(peer, length).unwrap();
+            let encoded = header(peer, length);
             assert_eq!(&encoded[..16], peer);
             assert_eq!(&encoded[16..], &(length as u16).to_be_bytes());
             assert_eq!(parse_header(&encoded).unwrap(), (peer, length));
@@ -93,7 +109,7 @@ mod tests {
     #[test]
     fn zero_and_oversized_lengths_cannot_allocate_or_enqueue_payloads() {
         for length in [0, MAX_DATAGRAM + 1, u16::MAX as usize] {
-            assert!(header([0; 16], length).is_err());
+            assert!(!valid_payload_len(length));
             let mut raw = [0; 18];
             raw[16..].copy_from_slice(&(length as u16).to_be_bytes());
             assert_eq!(

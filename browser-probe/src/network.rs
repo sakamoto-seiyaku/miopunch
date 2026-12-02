@@ -1171,15 +1171,16 @@ impl BrowserNetwork {
         let mut builder = crate::endpoint_crypto::prefer_chacha20(Endpoint::builder(presets::Minimal))
             .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .transport_config(
-                if irc.is_empty() || !mqtt.is_empty() || !relays.is_empty()
+                (if irc.is_empty() || !mqtt.is_empty() || !relays.is_empty()
                     || rtc_effective || member_data_transport.is_some()
                 {
-                    iroh::endpoint::QuicTransportConfig::default()
+                    iroh::endpoint::QuicTransportConfig::builder()
                 } else {
                     iroh::endpoint::QuicTransportConfig::builder()
                         .active_connection_id_limit(2)
-                        .build()
-                },
+                })
+                    .stream_receive_window(2_500_000u32.into())
+                    .build(),
             )
             .congestion_control(congestion_control)
             .secret_key(SecretKey::from_bytes(&saved.key))

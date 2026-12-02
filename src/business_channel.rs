@@ -162,6 +162,8 @@ struct ReceiveLease<'a> {
     queued: usize,
     waiting: bool,
     window: usize,
+    file_window_delivered: u64,
+    first_file_window: bool,
 }
 
 impl<'a> ReceiveLease<'a> {
@@ -175,6 +177,8 @@ impl<'a> ReceiveLease<'a> {
             queued: 0,
             waiting: false,
             window: 0,
+            file_window_delivered: 0,
+            first_file_window: false,
         }
     }
 
@@ -228,6 +232,10 @@ impl<'a> ReceiveLease<'a> {
         let queued = remote.arrived.saturating_sub(self.taken) as usize;
         self.replace_queued(usage, queued);
         let requested = remote.requested.saturating_sub(self.granted) as usize;
+        // A newly authorized file transfer already requests an initial exchange.
+        // Use the ordinary starting window once, without waiting for its NEED.
+        // A competing waiter still takes priority over an unused opening grant.
+        let initial_file_demand = std::mem::take(&mut self.first_file_window);
         let total = usage.receive + usage.receive_promised;
         let terminal = usage.terminal_receive + usage.terminal_receive_promised;
         let base = self.budget.policy.node_bytes_per_direction;
@@ -249,9 +257,23 @@ impl<'a> ReceiveLease<'a> {
             requested.min(available)
         } else {
             let remaining = self.unaccepted();
-            let next_window = if self.window == 0 && requested > 0 {
+            let half_window = self.window.div_ceil(2);
+            let warming_file = self.class == ChannelClass::File && self.window < limit;
+            // A pipelined NEED can fill unused credit before the previous
+            // data arrives. Use delivered bytes, not unused promises, to
+            // tell whether the file has worked through half this window.
+            let grow_file = warming_file
+                && self.window != 0
+                && state.progress.delivered - self.file_window_delivered >= half_window as u64;
+            // Once a file window is warm, return credit in record-sized
+            // batches rather than waiting half a window per round trip.
+            let file_refill = (self.class == ChannelClass::File && self.window == limit)
+                .then(|| CHUNK_BYTES.min(half_window));
+            let refill_at = self.window - file_refill.unwrap_or(half_window);
+            let has_demand = requested > 0 || initial_file_demand;
+            let next_window = if self.window == 0 && has_demand {
                 CHUNK_BYTES.min(limit)
-            } else if self.window > 0 && remaining <= self.window / 2 {
+            } else if grow_file || !warming_file && self.window > 0 && remaining <= refill_at {
                 self.window.saturating_mul(2).min(limit)
             } else {
                 0
@@ -259,7 +281,13 @@ impl<'a> ReceiveLease<'a> {
             // Refill an active stream while it can still send. Batch freed
             // space rather than emitting a grant for every consumed packet.
             let refill = next_window.saturating_sub(remaining).min(available);
-            if refill != 0 && (requested > 0 || refill >= next_window.div_ceil(2)) {
+            let batch = file_refill.unwrap_or(next_window.div_ceil(2));
+            if grow_file || refill != 0 && (has_demand || refill >= batch) {
+                if grow_file {
+                    self.file_window_delivered += half_window as u64;
+                } else if warming_file && self.window == 0 {
+                    self.file_window_delivered = state.progress.delivered;
+                }
                 self.window = next_window;
                 requested.min(available).max(refill)
             } else {
@@ -568,6 +596,7 @@ pub(crate) struct BusinessChannel {
     budget: Arc<ChannelBudget>,
     class: ChannelClass,
     response_mode: TcpMode,
+    prime_file_transfer: bool,
     #[cfg(feature = "nat-lab-test-hooks")]
     hooks: Arc<TestHooks>,
 }
@@ -708,6 +737,206 @@ mod tests {
         assert!(budget.status()["peak_receive_reserved_bytes"].as_u64().unwrap() <= 8192 + 4096);
         drop(regs);
         tokio::join!(a.close(), b.close(), c.close(), d.close());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn file_open_credit_spends_the_shared_window_once_and_falls_back_to_need() {
+        use crate::member_service::tests::pair_with_receive_window;
+        use n0_future::time::{Duration, timeout};
+
+        let (a, b, client, server) = pair_with_receive_window(None).await;
+        let (mut first, mut incoming) = credit_carrier(&client, &server, false).await;
+        let (mut later, mut other_incoming) = credit_carrier(&client, &server, false).await;
+        let budget = ChannelBudget::new(crate::forwarding::ChannelPolicy {
+            channel_bytes: CHUNK_BYTES,
+            node_bytes_per_direction: CHUNK_BYTES,
+            ..Default::default()
+        })
+        .unwrap();
+        let state = State::default();
+        let control = incoming.control();
+        let mut lease = ReceiveLease::new(&budget, control.clone(), 1, ChannelClass::File);
+        lease.refresh(&state, &mut budget.usage.lock().unwrap());
+        assert_eq!(control.member_receive_credit().unwrap().granted, 1);
+        assert_eq!(budget.status()["receive_reserved_bytes"], 0);
+
+        lease.first_file_window = true;
+        lease.refresh(&state, &mut budget.usage.lock().unwrap());
+        let opening = control.member_receive_credit().unwrap();
+        assert_eq!(opening.requested, 0);
+        assert_eq!(
+            opening.granted,
+            1 + CHUNK_BYTES as u64,
+            "authorized FileChannel opening should grant its first window without a NEED"
+        );
+        assert_eq!(budget.status()["file_receive_reserved_bytes"], CHUNK_BYTES);
+
+        let other_control = other_incoming.control();
+        let mut other = ReceiveLease::new(&budget, other_control.clone(), 1, ChannelClass::File);
+        other.first_file_window = true;
+        other.refresh(&state, &mut budget.usage.lock().unwrap());
+        assert_eq!(other_control.member_receive_credit().unwrap().granted, 1);
+        assert_eq!(budget.status()["receive_reserved_bytes"], CHUNK_BYTES);
+
+        timeout(Duration::from_secs(3), async {
+            first.streams().0.write_all(b"open").await.unwrap();
+            let mut observed = [0; 4];
+            incoming
+                .streams()
+                .1
+                .read_exact(&mut observed)
+                .await
+                .unwrap();
+            assert_eq!(&observed, b"open");
+            control.abort(END_CHANNEL.into());
+            drop(lease);
+            let _ = first.streams().0.stopped().await;
+            first.control().abort(END_CHANNEL.into());
+            while budget.status()["receive_reserved_bytes"] != 0 {
+                tokio::task::yield_now().await;
+            }
+            // No second unsolicited grant when shared capacity returns. The
+            // first real need can now use that same capacity as before.
+            other.refresh(&state, &mut budget.usage.lock().unwrap());
+            assert_eq!(other_control.member_receive_credit().unwrap().granted, 1);
+            let mut write = std::pin::pin!(later.streams().0.write_all(b"next"));
+            assert!(futures_util::poll!(write.as_mut()).is_pending());
+            while other_control.member_receive_credit().unwrap().requested < 5 {
+                tokio::task::yield_now().await;
+            }
+            other.refresh(&state, &mut budget.usage.lock().unwrap());
+            write.await.unwrap();
+            other_incoming
+                .streams()
+                .1
+                .read_exact(&mut observed)
+                .await
+                .unwrap();
+            assert_eq!(&observed, b"next");
+        })
+        .await
+        .unwrap();
+        other_control.abort(END_CHANNEL.into());
+        drop(other);
+        tokio::join!(a.close(), b.close());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn delivered_file_records_grow_and_refill_quic_credit_without_fresh_need() {
+        use crate::member_service::tests::pair_with_receive_window;
+        use n0_future::time::{Duration, timeout};
+        use tokio::io::AsyncReadExt;
+
+        struct LivePeer<'a>(&'a iroh::endpoint::MemberConnection);
+        impl ChannelTransport for LivePeer<'_> {
+            fn network_interrupted(&self) -> bool {
+                self.0.close_reason().is_some()
+            }
+        }
+
+        let (a, b, client, server) = pair_with_receive_window(None).await;
+        let (mut outgoing, mut incoming) = credit_carrier(&client, &server, false).await;
+        let control = incoming.control();
+        let budget = ChannelBudget::new(Default::default()).unwrap();
+        let channel = BusinessChannel::new(budget.clone(), ChannelClass::File);
+        let mut lease = Some(ReceiveLease::new(
+            &budget,
+            control.clone(),
+            1,
+            ChannelClass::File,
+        ));
+        let limit = channel.channel_bytes() as u64;
+        let record_bytes = CHUNK_BYTES as u64;
+        let record = vec![0x5d; CHUNK_BYTES];
+        let (mut write, mut read) = tokio::io::duplex(CHUNK_BYTES);
+        let transport = LivePeer(&server);
+        let wait_for_credit = async |offset| {
+            timeout(Duration::from_secs(1), async {
+                loop {
+                    let credit = control.member_receive_credit().unwrap();
+                    if credit.granted >= offset {
+                        break credit;
+                    }
+                    n0_future::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+        };
+        // Observe two actual NEEDs before downloading the first record. The
+        // second arrives while the first grant is still charged at this end.
+        for step in 1..=2 {
+            let send = outgoing.streams().0;
+            let mut sending = std::pin::pin!(send.write_all(&record));
+            assert!(futures_util::poll!(sending.as_mut()).is_pending());
+            let end = 1 + step * record_bytes;
+            timeout(Duration::from_secs(1), async {
+                while control.member_receive_credit().unwrap().requested < end {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the peer requests one file record");
+            lease.as_mut().unwrap().refresh(
+                &channel.state.lock().unwrap(),
+                &mut budget.usage.lock().unwrap(),
+            );
+            assert_eq!(control.member_receive_credit().unwrap().granted, end);
+            if step == 1 {
+                timeout(Duration::from_secs(1), sending)
+                    .await
+                    .expect("the first grant reaches the sender")
+                    .unwrap();
+            }
+        }
+        let exchange = async {
+            let send = outgoing.streams().0;
+            let mut observed = vec![0; CHUNK_BYTES];
+            read.read_exact(&mut observed).await.unwrap();
+            assert_eq!(observed, record);
+            // Exactly one record was delivered, leaving the other earlier
+            // grant intact. It must not hide this real consumption from the
+            // growing file window or require a third NEED to grow it.
+            let grown = wait_for_credit(1 + 2 * record_bytes + record_bytes / 2)
+                .await
+                .expect("delivery must advance the file window despite the queued second NEED");
+            assert_eq!(grown.requested, 1 + 2 * record_bytes);
+            let mut offset = 1 + record_bytes;
+            let before = loop {
+                send.write_all(&record).await.unwrap();
+                read.read_exact(&mut observed).await.unwrap();
+                assert_eq!(observed, record);
+                offset += record_bytes;
+                let credit = control.member_receive_credit().unwrap();
+                if credit.granted.saturating_sub(offset) >= limit - record_bytes {
+                    break credit;
+                }
+            };
+            // There is still almost a full window (no sender NEED). The next
+            // delivered record must be made available to a future write.
+            send.write_all(&record).await.unwrap();
+            read.read_exact(&mut observed).await.unwrap();
+            assert_eq!(observed, record);
+            let after = wait_for_credit(before.granted + record_bytes)
+                .await
+                .expect("a delivered record must refill a warm file window without fresh demand");
+            assert_eq!(after.requested, before.requested);
+            assert!(
+                budget.status()["peak_receive_reserved_bytes"]
+                    .as_u64()
+                    .unwrap()
+                    <= limit
+            );
+        };
+        tokio::select! {
+            result = timeout(Duration::from_secs(5), exchange) => result.expect("establish a warm file window"),
+            _ = channel.download(incoming.streams().1, &mut lease, None, &transport) => panic!("the live receive stream ended unexpectedly"),
+            result = channel.deliver(&mut write, false) => panic!("the file reader ended unexpectedly: {result:?}"),
+        }
+        control.abort(crate::channel_stream::END_CHANNEL.into());
+        drop(lease);
+        tokio::join!(a.close(), b.close());
     }
 
     #[tokio::test]
@@ -882,10 +1111,17 @@ impl BusinessChannel {
             budget,
             class,
             response_mode: TcpMode::Stream,
+            prime_file_transfer: false,
             #[cfg(feature = "nat-lab-test-hooks")]
             hooks: Default::default(),
         }
     }
+    pub(crate) fn file_transfer(budget: Arc<ChannelBudget>) -> Self {
+        let mut channel = Self::new(budget, ChannelClass::File);
+        channel.prime_file_transfer = true;
+        channel
+    }
+
     pub(crate) fn tcp_responder(budget: Arc<ChannelBudget>, mode: TcpMode) -> Self {
         let mut channel = Self::new(budget, ChannelClass::Forwarding);
         channel.response_mode = mode;
@@ -1138,9 +1374,18 @@ impl BusinessChannel {
                 self.state.lock().unwrap().progress.accepted,
             )
         });
-        let mut receive_lease = data
-            .member_receive_credit()
-            .map(|_| ReceiveLease::new(&self.budget, data.clone(), data_recv.bytes_read().unwrap_or_default(), self.class));
+        let mut receive_lease = data.member_receive_credit().map(|_| {
+            let mut lease = ReceiveLease::new(
+                &self.budget,
+                data.clone(),
+                data_recv.bytes_read().unwrap_or_default(),
+                self.class,
+            );
+            // File owners reach carry after authorizing the pair and writing
+            // or reading Ready. A reconnect must not repeat this initial grant.
+            lease.first_file_window = self.prime_file_transfer && !stream.attempt.resume;
+            lease
+        });
         // Drop the fence before refunding promises on task cancellation.
         let mut fence = stream.fence;
         let result = async {

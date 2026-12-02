@@ -1986,6 +1986,17 @@ impl EndpointInner {
         conn_id: usize,
         allowed: Vec<iroh_base::TransportAddr>,
     ) -> io::Result<()> {
+        self.test_hold_transport_paths(remote, conn_id, allowed, None).await
+    }
+
+    #[cfg(feature = "miopunch-test-hooks")]
+    pub(crate) async fn test_hold_transport_paths(
+        &self,
+        remote: EndpointId,
+        conn_id: usize,
+        allowed: Vec<iroh_base::TransportAddr>,
+        released: Option<Arc<AtomicBool>>,
+    ) -> io::Result<()> {
         let (tx, rx) = oneshot::channel();
         self.sock
             .try_send_remote_state_msg(
@@ -1993,6 +2004,7 @@ impl EndpointInner {
                 RemoteStateMessage::TestLimitTransportPaths {
                     conn_id,
                     allowed,
+                    released,
                     tx,
                 },
             )

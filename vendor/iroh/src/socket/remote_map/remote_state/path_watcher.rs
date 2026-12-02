@@ -318,6 +318,25 @@ impl PathStateReceiver {
         PathList::new(self.shared.state.lock().expect("poisoned").clone(), conn)
     }
 
+    pub(crate) fn has_open_custom_path(&self, conn: &noq::Connection, transport_id: u64) -> bool {
+        let candidates: SmallVec<[PathId; 4]> = {
+            let state = self.shared.state.lock().expect("poisoned");
+            state
+                .list
+                .iter()
+                .filter_map(|path| match &path.remote_addr {
+                    TransportAddr::Custom(addr) if addr.id() == transport_id => {
+                        Some(path.handle.id())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        // A path may have closed before the actor removes it from the
+        // snapshot. Check only candidates against Noq, without the watcher lock.
+        candidates.into_iter().any(|id| conn.path(id).is_some())
+    }
+
     /// Returns a stream of [`PathEvent`]s.
     ///
     /// Already closed if the sender has been dropped.

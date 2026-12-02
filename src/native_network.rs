@@ -1092,6 +1092,9 @@ impl NativeNetwork {
     ) -> Result<crate::resources::ResourceEndpoint, NodeError> {
         self.bind_configured_endpoint_with_options(
             crate::endpoint_crypto::prefer_chacha20(Endpoint::builder(presets::Minimal))
+                .transport_config(iroh::endpoint::QuicTransportConfig::builder()
+                    .stream_receive_window(2_500_000u32.into())
+                    .build())
                 .bind_addr(SocketAddr::from((bind_ip, 0)))
                 .map_err(|_| NodeError::InvalidData)?,
             #[cfg(feature = "rtc-probe")]

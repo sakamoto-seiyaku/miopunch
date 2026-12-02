@@ -38,6 +38,11 @@ impl MemberRelayProvider {
         self.transport.set_enabled(enabled);
     }
 
+    #[cfg(feature = "member-signaling-test-hooks")]
+    pub(crate) fn test_counts(&self) -> (u64, u64, u64) {
+        self.forwarder.test_counts()
+    }
+
     pub(crate) fn resource_allowed(&self) -> bool {
         self.resource_allowed
     }

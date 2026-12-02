@@ -1674,9 +1674,10 @@ impl BrowserGate {
         if original.alpn() != BUSINESS_ALPN
             || !Self::proved_member_current(&gate, saved, original)
             || !Self::member_data_allowed(saved, original.remote_id())
-            || original.paths().iter().any(|path| matches!(path.remote_addr(),
-                iroh::TransportAddr::Custom(address) if address.id() == crate::member_data::DATA_TRANSPORT_ID))
-        { return Err(error("MID1 requires proved outer M and saved explicit ForwardData permission")); }
+            || original.has_open_custom_path(crate::member_data::DATA_TRANSPORT_ID)
+        {
+            return Err(error("MID1 requires proved outer M and saved explicit ForwardData permission"));
+        }
         gate.member_data_sources
             .retain(|_, source| source.original.is_open());
         if gate.member_data_sources.len() >= 16 {

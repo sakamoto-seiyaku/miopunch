@@ -40,6 +40,34 @@ pub trait AsyncTimer: Send + Debug + 'static {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()>;
 }
 
+/// A browser task turn owned by the driver that exhausted its IO budget.
+#[cfg(wasm_browser)]
+#[derive(Debug, Default)]
+pub(crate) struct DriverYield(Option<Pin<Box<dyn AsyncTimer>>>);
+
+#[cfg(wasm_browser)]
+impl DriverYield {
+    pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if let Some(timer) = self.0.as_mut() {
+            if timer.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+        }
+        self.0 = None;
+        Poll::Ready(())
+    }
+
+    pub(crate) fn schedule(&mut self, runtime: &dyn Runtime, cx: &mut Context<'_>) {
+        let mut timer = runtime.new_timer(runtime.now());
+        if timer.as_mut().poll(cx).is_pending() {
+            self.0 = Some(timer);
+        } else {
+            // A runtime may complete an already-expired timer immediately.
+            cx.waker().wake_by_ref();
+        }
+    }
+}
+
 /// Abstract implementation of a UDP socket for runtime independence
 pub trait AsyncUdpSocket: Send + Sync + Debug + 'static {
     /// Create a [`UdpSender`] that can register a single task for write-readiness notifications

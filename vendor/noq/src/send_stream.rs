@@ -37,6 +37,8 @@ pub struct SendStream {
     conn: ConnectionRef,
     stream: StreamId,
     is_0rtt: bool,
+    #[cfg(feature = "miopunch-test-hooks")]
+    trace_flow_blocked: Option<std::time::Instant>,
 }
 
 impl SendStream {
@@ -45,6 +47,8 @@ impl SendStream {
             conn,
             stream,
             is_0rtt,
+            #[cfg(feature = "miopunch-test-hooks")]
+            trace_flow_blocked: None,
         }
     }
 
@@ -155,9 +159,23 @@ impl SendStream {
             return Poll::Ready(Err(WriteError::ConnectionLost(conn_err)));
         }
 
+        #[cfg(feature = "miopunch-test-hooks")]
+        let trace_flow = {
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ENABLED.get_or_init(|| std::env::var_os("MIOPUNCH_TRACE_STREAM_FLOW").is_some())
+        };
+        #[cfg(feature = "miopunch-test-hooks")]
+        let flow_before = trace_flow.then(|| conn.inner.send_stream(self.stream).test_flow_state());
         let result = match write_fn(&mut conn.inner.send_stream(self.stream)) {
             Ok(result) => result,
             Err(Blocked) => {
+                #[cfg(feature = "miopunch-test-hooks")]
+                if trace_flow && self.trace_flow_blocked.is_none() {
+                    self.trace_flow_blocked = Some(std::time::Instant::now());
+                    eprintln!("STREAM_FLOW blocked stable={} stream={} state={:?}",
+                        self.conn.stable_id(), u64::from(self.stream),
+                        conn.inner.send_stream(self.stream).test_flow_state());
+                }
                 conn.blocked_writers.insert(self.stream, cx.waker().clone());
                 if !conn.inner.send_stream(self.stream).member_send_credit_pending() {
                     conn.skip_waking();
@@ -174,6 +192,11 @@ impl SendStream {
             }
         };
 
+        #[cfg(feature = "miopunch-test-hooks")]
+        if let Some(started) = self.trace_flow_blocked.take() {
+            eprintln!("STREAM_FLOW resumed stable={} stream={} blocked_us={} state={:?}",
+                self.conn.stable_id(), u64::from(self.stream), started.elapsed().as_micros(), flow_before.flatten());
+        }
         Poll::Ready(Ok(result))
     }
 

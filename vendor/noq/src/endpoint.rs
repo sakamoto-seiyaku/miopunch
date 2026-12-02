@@ -173,7 +173,11 @@ impl Endpoint {
             addr.is_ipv6(),
             runtime.clone(),
         );
-        let driver = EndpointDriver(rc.clone());
+        let driver = EndpointDriver(
+            rc.clone(),
+            #[cfg(wasm_browser)]
+            crate::runtime::DriverYield::default(),
+        );
         runtime.spawn(Box::pin(
             async {
                 if let Err(e) = driver.await {
@@ -459,41 +463,53 @@ pub struct EndpointStats {
 /// an I/O error occurs.
 #[must_use = "endpoint drivers must be spawned for I/O to occur"]
 #[derive(Debug)]
-pub(crate) struct EndpointDriver(pub(crate) EndpointRef);
+pub(crate) struct EndpointDriver(
+    pub(crate) EndpointRef,
+    #[cfg(wasm_browser)] crate::runtime::DriverYield,
+);
 
 impl Future for EndpointDriver {
     type Output = Result<(), io::Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut endpoint = self.0.state.lock().unwrap();
+        let this = self.get_mut();
+        #[cfg(wasm_browser)]
+        if this.1.poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        let mut endpoint = this.0.state.lock().unwrap();
         if endpoint.driver.is_none() {
             endpoint.driver = Some(cx.waker().clone());
         }
 
         let now = endpoint.runtime.now();
-        let mut keep_going = false;
-        keep_going |= endpoint.drive_recv(cx, now)?;
-        keep_going |= endpoint.handle_events(cx, &self.0.shared);
+        let mut budget_exhausted = endpoint.drive_recv(cx, now)?;
+        budget_exhausted |= endpoint.handle_events(cx, &this.0.shared);
 
         if !endpoint.recv_state.incoming.is_empty() {
-            self.0.shared.incoming.notify_waiters();
+            this.0.shared.incoming.notify_waiters();
         }
 
         // Stop the driver if either:
         // - all `Endpoint` structs are dropped and all connections are drained,
         // - or `Endpoint::close` has been called and all connections are drained.
         if endpoint.recv_state.connections.is_empty()
-            && (self.0.shared.ref_count.load(Ordering::Relaxed) == 0
+            && (this.0.shared.ref_count.load(Ordering::Relaxed) == 0
                 || endpoint.recv_state.connections.close.is_some())
         {
             trace!("endpoint driver stopping");
             Poll::Ready(Ok(()))
         } else {
-            drop(endpoint);
             // If there is more work to do schedule the endpoint task again.
             // `wake_by_ref()` is called outside the lock to minimize
             // lock contention on a multithreaded runtime.
-            if keep_going {
+            if budget_exhausted {
+                #[cfg(wasm_browser)]
+                let runtime = endpoint.runtime.clone();
+                drop(endpoint);
+                #[cfg(wasm_browser)]
+                this.1.schedule(&*runtime, cx);
+                #[cfg(not(wasm_browser))]
                 cx.waker().wake_by_ref();
             }
             Poll::Pending
@@ -970,7 +986,19 @@ impl RecvState {
             // exactly BATCH_SIZE times.
             std::array::from_fn(|_| bufs.next().expect("BATCH_SIZE elements"))
         };
+        #[cfg(wasm_browser)]
+        let mut receives = 0;
         loop {
+            #[cfg(wasm_browser)]
+            {
+                if receives == IO_LOOP_BOUND {
+                    return Ok(PollProgress {
+                        received_connection_packet,
+                        keep_going: true,
+                    });
+                }
+                receives += 1;
+            }
             match socket.poll_recv_with_sockets(cx, &mut iovs, &mut metas, &mut local_sockets) {
                 Poll::Ready(Ok(msgs)) => {
                     self.recv_limiter.record_work(msgs);
@@ -1046,7 +1074,7 @@ impl RecvState {
                     return Err(e);
                 }
             }
-            if !self.recv_limiter.allow_work(|| runtime.now()) {
+            if !cfg!(wasm_browser) && !self.recv_limiter.allow_work(|| runtime.now()) {
                 return Ok(PollProgress {
                     received_connection_packet,
                     keep_going: true,

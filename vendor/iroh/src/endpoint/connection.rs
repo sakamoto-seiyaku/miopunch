@@ -1530,6 +1530,14 @@ impl Connection<HandshakeCompleted> {
         self.data.paths.get(&self.inner)
     }
 
+    /// Returns whether any open path uses this custom transport ID.
+    ///
+    /// Paths already closed in QUIC are excluded even if their path event has
+    /// not yet been published.
+    pub fn has_open_custom_path(&self, transport_id: u64) -> bool {
+        self.data.paths.has_open_custom_path(&self.inner, transport_id)
+    }
+
     #[cfg(feature = "miopunch-test-hooks")]
     pub(super) fn test_suppress_path_acks(
         &self,
@@ -1542,6 +1550,13 @@ impl Connection<HandshakeCompleted> {
     #[cfg(feature = "miopunch-test-hooks")]
     pub(super) fn test_suppress_remote_acks(&self, remote: SocketAddr, suppressed: Arc<std::sync::atomic::AtomicBool>) {
         self.inner.test_suppress_remote_acks(remote, suppressed);
+    }
+
+    /// Hold only the original Noq state for a controlled transport fixture.
+    #[cfg(feature = "miopunch-test-hooks")]
+    #[doc(hidden)]
+    pub fn test_with_state_held<T>(&self, action: impl FnOnce() -> T) -> T {
+        self.inner.test_with_state_held(action)
     }
 
     /// Returns a stream of [`PathList`] snapshots for this connection.

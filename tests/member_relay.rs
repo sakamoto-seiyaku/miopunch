@@ -403,6 +403,8 @@ fn relay_path_snapshot(connection: &Connection, since: std::time::Instant) -> se
 }
 
 async fn backup_survives(loss: RelayLoss) {
+    use futures_util::StreamExt;
+
     let mut topology = Topology::with_options(LEASE, true).await;
     let (client, server) = business(&topology).await;
     let ids = (client.stable_id(), server.stable_id());
@@ -426,6 +428,7 @@ async fn backup_survives(loss: RelayLoss) {
     .await
     .unwrap();
     assert!(client.paths().iter().any(|p| p.is_selected() && matches!(p.remote_addr(), TransportAddr::Custom(a) if a.id() == miopunch_native_probe::member_transport::DATA_TRANSPORT_ID)));
+    let mut path_events = client.path_events();
     let since = std::time::Instant::now();
     match loss {
         RelayLoss::Disabled => topology.forwarder.set_enabled(false),
@@ -474,16 +477,33 @@ async fn backup_survives(loss: RelayLoss) {
     })
     .await
     .expect("the affected member carrier withdraws");
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let mut after_delivered = false;
+    let selected_ip = tokio::time::timeout(Duration::from_secs(5), async {
         send.write_all(b"after").await.unwrap();
         let mut bytes = [0; 5];
         recv.read_exact(&mut bytes).await.unwrap();
         assert_eq!(&bytes, b"after");
+        after_delivered = true;
+        // Iroh publishes selection after path removal; a stream can already
+        // resume before the new selection appears in the path snapshot.
+        loop {
+            if client.paths().iter().any(|path| {
+                path.is_selected() && path.remote_addr() == &TransportAddr::Ip(expected_backup)
+            }) {
+                break true;
+            }
+            if path_events.next().await.is_none() {
+                break false;
+            }
+        }
     })
     .await
-    .expect("the same stream continues on its existing allowed backup");
+    .unwrap_or(false);
+    assert!(
+        after_delivered,
+        "the same stream continues on its existing allowed backup"
+    );
     assert_eq!((client.stable_id(), server.stable_id()), ids);
-    let selected_ip = client.paths().iter().any(|p| p.is_ip() && p.is_selected());
     assert!(selected_ip, "relay withdrawal selection snapshot: {}", serde_json::json!({
         "expected_backup":expected_backup,"selected_ip_at_assertion":selected_ip,
         "client":relay_path_snapshot(&client,since),"server":relay_path_snapshot(&server,since),
@@ -628,15 +648,57 @@ async fn expired_data_routes_cannot_revive_after_reenabling_the_service() {
 
 #[tokio::test]
 async fn an_inner_member_relay_connection_cannot_be_used_as_another_relay_outer_link() {
-    let topology = Topology::new().await;
+    let topology = Topology::with_options(LEASE, true).await;
     let (client, server) = business(&topology).await;
+    let transport = miopunch_native_probe::member_transport::DATA_TRANSPORT_ID;
+    assert!(client.has_open_custom_path(transport));
+    assert!(!client.has_open_custom_path(transport ^ 1));
+
     let nested = MemberDataRelay::new(topology._nodes.0.admission_gate());
     nested.set_enabled(true);
-    assert!(nested.accept_link(&client, LEASE).await.is_err());
     let adapter = MemberDataTransport::new(topology.c.id(), topology._nodes.0.admission_gate());
-    assert!(adapter.attach(&client, LEASE).await.is_err());
+    for denied in [
+        nested.accept_link(&client, LEASE).await.unwrap_err(),
+        adapter.attach(&client, LEASE).await.unwrap_err(),
+    ] {
+        assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(denied.to_string(), "nested member data circuit");
+    }
     echo(&client, &server).await;
-    println!("MEMBER_DATA_ONE_HOP_PASS nested_circuit_denied=true original_business_alive=true");
+
+    let backup = *topology.c.addr().ip_addrs().next().unwrap();
+    topology.a.open_data_path(&client, backup).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !client
+            .paths()
+            .iter()
+            .any(|path| path.remote_addr() == &TransportAddr::Ip(backup))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("an ordinary backup is open before closing MID1");
+    let snapshot = client.paths();
+    let matching = snapshot
+        .iter()
+        .find(|path| {
+            matches!(path.remote_addr(), TransportAddr::Custom(addr) if addr.id() == transport)
+        })
+        .unwrap();
+    matching.close().unwrap();
+    // Check before yielding the current-thread runtime to the path watcher.
+    assert!(snapshot.get(matching.id()).is_some());
+    assert!(!client.has_open_custom_path(transport));
+    assert!(!client.paths().iter().any(|path| path.id() == matching.id()));
+    assert!(
+        client
+            .paths()
+            .iter()
+            .any(|path| path.remote_addr() == &TransportAddr::Ip(backup))
+    );
+    echo(&client, &server).await;
+    println!("MEMBER_DATA_ONE_HOP_PASS nested_circuit_denied=true closed_path_excluded=true original_business_alive=true");
     topology.close().await;
 }
 #[cfg(feature = "member-signaling-test-hooks")]

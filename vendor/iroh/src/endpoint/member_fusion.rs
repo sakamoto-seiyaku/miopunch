@@ -838,6 +838,21 @@ impl MemberFusionEndpoint {
             .await
     }
 
+    /// Hold a fixture path fault until its owner releases it. The composed
+    /// production restrictions continue to apply after this fault is released.
+    #[cfg(feature = "miopunch-test-hooks")]
+    #[doc(hidden)]
+    pub async fn test_hold_transport_paths(
+        &self,
+        connection: &MemberConnection,
+        allowed: Vec<TransportAddr>,
+        released: Arc<std::sync::atomic::AtomicBool>,
+    ) -> io::Result<()> {
+        self.inner.endpoint.inner.inner.test_hold_transport_paths(
+            connection.remote_id(), connection.stable_id(), allowed, Some(released),
+        ).await
+    }
+
     /// Expose the test barriers for preferred qualification, release of READY,
     /// and the reverse candidate's first response, in that order.
     #[cfg(feature = "miopunch-test-hooks")]

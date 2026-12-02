@@ -24,7 +24,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 use tokio::sync::watch;
-use tokio_util::sync::PollSender;
+use tokio_util::sync::{CancellationToken, PollSender};
 
 #[cfg(feature = "member-signaling-test-hooks")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -54,14 +54,16 @@ impl Carrier {
         check_member(gate, connection)?;
         // An outer connection must not itself use a member circuit. This keeps
         // this service to one hop, including later outer path changes.
-        if matches!(self, Self::Data) && connection.paths().iter().any(|p|
-            matches!(p.remote_addr(), iroh::TransportAddr::Custom(a) if a.id() == DATA_TRANSPORT_ID)) {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "nested member data circuit"));
+        if matches!(self, Self::Data) && connection.has_open_custom_path(DATA_TRANSPORT_ID) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "nested member data circuit",
+            ));
         }
         Ok(())
     }
 }
-use wire::{MAX_DATAGRAM, QUEUE_DEPTH, Route};
+use wire::{QUEUE_DEPTH, Route};
 const MAX_LINKS: usize = 16;
 const MAX_DATA_REGISTRATIONS: usize = 4096;
 fn address(carrier: Carrier, via: EndpointId, route: Route) -> CustomAddr {
@@ -81,7 +83,8 @@ fn route(carrier: Carrier, addr: &CustomAddr, via: EndpointId) -> io::Result<Rou
     Ok(addr.data()[32..].try_into().unwrap())
 }
 fn check_member(gate: &AdmissionGate, connection: &Connection) -> io::Result<()> {
-    if !gate.allows(connection, ProtocolScope::Member) || connection.close_reason().is_some() {
+    // The gate already checks the original connection's liveness.
+    if !gate.allows(connection, ProtocolScope::Member) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "signaling requires a live admitted member connection",
@@ -111,7 +114,7 @@ async fn read_packet(recv: &mut RecvStream) -> io::Result<Packet> {
         .await
         .map_err(io::Error::other)?;
     let len = u16::from_be_bytes(header[16..].try_into().unwrap()) as usize;
-    if len == 0 || len > MAX_DATAGRAM {
+    if !wire::valid_payload_len(len) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid member datagram size",
@@ -126,35 +129,25 @@ async fn read_packet(recv: &mut RecvStream) -> io::Result<Packet> {
         bytes,
     })
 }
-async fn write_packet(send: &mut SendStream, packet: Packet) -> io::Result<()> {
-    send.write_all(&packet.peer).await?;
-    send.write_all(&(packet.bytes.len() as u16).to_be_bytes())
-        .await?;
-    send.write_all(&packet.bytes).await?;
-    Ok(())
-}
-
 async fn transmit_packets(
     carrier: Carrier,
     connection: &Connection,
     gate: &AdmissionGate,
     send: &mut SendStream,
     queue: &mut mpsc::Receiver<Packet>,
-    permission: Option<&watch::Receiver<bool>>,
+    epoch: Option<&ForwardEpoch>,
 ) -> io::Result<()> {
     while let Some(packet) = queue.recv().await {
-        // Queueing permission is not a grant to start a later frame after
-        // disable/re-enable. Already begun outer writes remain in flight.
-        if permission.is_some_and(|permission| {
-            !*permission.borrow() || permission.has_changed().unwrap_or(true)
-        }) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "member data relay changed before egress",
-            ));
+        if let Some(epoch) = epoch {
+            epoch.check()?;
         }
         carrier.check(gate, connection)?;
-        write_packet(send, packet).await?;
+        // Queueing does not authorize a new write after retirement while
+        // checking the outer path. Already begun outer writes stay in flight.
+        if let Some(epoch) = epoch {
+            epoch.check()?;
+        }
+        wire::write_packet(send, packet.peer, packet.bytes).await?;
     }
     Ok(())
 }
@@ -162,24 +155,59 @@ async fn transmit_packets(
 /// Owns only a reserved signaling stream. Expiry/drop interrupts forwarding,
 /// without closing the underlying A-B or B-C member connection.
 #[derive(Debug)]
-pub struct SignalingLease(Option<tokio::task::JoinHandle<()>>);
+pub struct SignalingLease {
+    task: Option<tokio::task::JoinHandle<()>>,
+    stop: Option<CancellationToken>,
+}
 impl Drop for SignalingLease {
     fn drop(&mut self) {
-        if let Some(task) = self.0.take() {
-            task.abort();
-        }
+        self.stop();
     }
 }
 impl SignalingLease {
+    fn stop(&self) {
+        if let Some(task) = &self.task {
+            if let Some(stop) = &self.stop {
+                stop.cancel();
+            } else {
+                task.abort();
+            }
+        }
+    }
+
     /// Stop and join only this forwarding stream, preserving its outer M.
     pub async fn close(&mut self) {
-        if let Some(task) = self.0.take() {
-            task.abort();
+        self.stop();
+        if let Some(task) = self.task.take() {
             let _ = task.await;
         }
     }
     pub fn is_finished(&self) -> bool {
-        self.0.as_ref().is_none_or(|task| task.is_finished())
+        self.task.as_ref().is_none_or(|task| task.is_finished())
+    }
+}
+
+#[derive(Clone)]
+struct ForwardEpoch {
+    permission: watch::Receiver<bool>,
+    stop: CancellationToken,
+    expires: Option<tokio::time::Instant>,
+}
+impl ForwardEpoch {
+    fn check(&self) -> io::Result<()> {
+        if self.stop.is_cancelled()
+            || !*self.permission.borrow()
+            || self.permission.has_changed().unwrap_or(true)
+            || self
+                .expires
+                .is_some_and(|end| tokio::time::Instant::now() >= end)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "member forwarding registration retired",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -187,16 +215,16 @@ impl SignalingLease {
 struct ForwardLink {
     connection: Connection,
     sender: mpsc::Sender<Packet>,
-    marker: Arc<()>,
     expires: Option<tokio::time::Instant>,
 }
+type ForwardLinks = Arc<Mutex<HashMap<Route, Arc<ForwardLink>>>>;
 #[derive(Clone, Debug)]
 pub struct MemberForwarder {
     carrier: Carrier,
     enabled: watch::Sender<bool>,
     used_data_routes: Arc<Mutex<HashSet<Route>>>,
     gate: AdmissionGate,
-    links: Arc<Mutex<HashMap<Route, ForwardLink>>>,
+    links: ForwardLinks,
     #[cfg(feature = "member-signaling-test-hooks")]
     faults: Arc<ForwardFaults>,
 }
@@ -205,11 +233,66 @@ pub struct MemberForwarder {
 struct ForwardFaults {
     duplicate: AtomicBool,
     forward_delay_ms: AtomicU64,
+    target: Mutex<Option<ForwardWitness>>,
+    egress_turn: Mutex<Option<EgressTurn>>,
     observed: Mutex<Vec<Vec<u8>>>,
     forwarded: AtomicU64,
     unknown_route: AtomicU64,
     queue_dropped: AtomicU64,
 }
+#[cfg(feature = "member-signaling-test-hooks")]
+#[derive(Debug)]
+struct ForwardWitness {
+    route: Route,
+    check: Option<tokio::sync::oneshot::Sender<()>>,
+    enqueued: tokio::sync::oneshot::Sender<()>,
+}
+#[cfg(feature = "member-signaling-test-hooks")]
+#[derive(Debug)]
+struct EgressTurn {
+    route: Route,
+    entered: Option<tokio::sync::oneshot::Sender<()>>,
+    delayed: Option<tokio::sync::oneshot::Receiver<()>>,
+    release: tokio::sync::oneshot::Sender<()>,
+}
+#[cfg(feature = "member-signaling-test-hooks")]
+impl ForwardFaults {
+    fn witness_target_check(&self, route: Route) {
+        let mut witness = self.target.lock().unwrap();
+        if let Some(witness) = witness.as_mut().filter(|w| w.route == route)
+            && let Some(check) = witness.check.take()
+        {
+            let _ = check.send(());
+        }
+    }
+
+    fn witness_target_enqueue(&self, route: Route) {
+        let mut witness = self.target.lock().unwrap();
+        if witness.as_ref().is_some_and(|w| w.route == route) {
+            let _ = witness.take().unwrap().enqueued.send(());
+        }
+    }
+    async fn delay_egress_until_full(&self, route: Route) {
+        let wait = {
+            let mut gate = self.egress_turn.lock().unwrap();
+            gate.as_mut()
+                .filter(|gate| gate.route == route)
+                .and_then(|gate| Some((gate.entered.take()?, gate.delayed.take()?)))
+        };
+        if let Some((entered, delayed)) = wait {
+            let _ = entered.send(());
+            let _ = delayed.await;
+        }
+    }
+
+    fn release_egress_on_full(&self, route: Route) {
+        let mut gate = self.egress_turn.lock().unwrap();
+        if gate.as_ref().is_some_and(|gate| gate.route == route) {
+            let _ = gate.take().unwrap().release.send(());
+        }
+    }
+}
+
 impl MemberForwarder {
     pub fn new(gate: AdmissionGate) -> Self {
         Self::with_carrier(gate, Carrier::Signaling)
@@ -302,12 +385,16 @@ impl MemberForwarder {
         }
         let own: Route = hello[4..].try_into().unwrap();
         let (sender, mut queue) = mpsc::channel(QUEUE_DEPTH);
-        let marker = Arc::new(());
         let expires = lifetime.map(|lifetime| tokio::time::Instant::now() + lifetime);
+        let link = Arc::new(ForwardLink {
+            connection: connection.clone(),
+            sender,
+            expires,
+        });
+        self.carrier.check(&self.gate, connection)?;
         {
             let mut links = self.links.lock().unwrap();
-            self.carrier.check(&self.gate, connection)?;
-            if !*self.enabled.borrow() {
+            if !*enabled.borrow() || enabled.has_changed().unwrap_or(true) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "member data relay disabled",
@@ -333,20 +420,12 @@ impl MemberForwarder {
                     ));
                 }
             }
-            links.insert(
-                own,
-                ForwardLink {
-                    connection: connection.clone(),
-                    sender,
-                    marker: marker.clone(),
-                    expires,
-                },
-            );
+            links.insert(own, link.clone());
         }
         let registration = Registration {
             links: self.links.clone(),
             route: own,
-            marker,
+            link,
         };
         tokio::time::timeout(Duration::from_secs(5), send.write_all(self.carrier.magic()))
             .await
@@ -372,79 +451,144 @@ impl MemberForwarder {
         let links = self.links.clone();
         #[cfg(feature = "member-signaling-test-hooks")]
         let faults = self.faults.clone();
-        let task = tokio::spawn(async move {
-            let _registration = registration;
-            let permission = enabled.clone();
-            let receive = async {
-                loop {
-                    let packet = read_packet(&mut recv).await?;
-                    #[cfg(feature = "member-signaling-test-hooks")]
-                    {
-                        let delay_ms = faults.forward_delay_ms.load(Ordering::Relaxed);
-                        if delay_ms != 0 {
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        }
-                    }
-                    carrier.check(&gate, &connection)?;
-                    if packet.peer == own {
-                        continue;
-                    }
-                    let links = links.lock().unwrap();
-                    if !*permission.borrow() || permission.has_changed().unwrap_or(true) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "member data relay changed",
-                        ));
-                    }
-                    if let Some(target) = links.get(&packet.peer) {
-                        carrier.check(&gate, &target.connection)?;
-                        if target
-                            .expires
-                            .is_some_and(|end| tokio::time::Instant::now() >= end)
-                        {
-                            continue;
-                        }
-                        #[cfg(feature = "member-signaling-test-hooks")]
-                        {
-                            faults.forwarded.fetch_add(1, Ordering::Relaxed);
-                            let mut observed = faults.observed.lock().unwrap();
-                            if observed.len() < 64 {
-                                observed.push(packet.bytes.clone());
-                            }
-                            if faults.duplicate.load(Ordering::Relaxed) {
-                                let _ = target.sender.try_send(Packet {
-                                    peer: own,
-                                    bytes: packet.bytes.clone(),
-                                });
-                            }
-                        }
-                        // Full target queues drop packets; QUIC owns retransmission.
-                        let result = target.sender.try_send(Packet {
-                            peer: own,
-                            bytes: packet.bytes,
-                        });
-                        #[cfg(feature = "member-signaling-test-hooks")]
-                        if matches!(result, Err(mpsc::error::TrySendError::Full(_))) {
-                            faults.queue_dropped.fetch_add(1, Ordering::Relaxed);
-                        }
-                        #[cfg(not(feature = "member-signaling-test-hooks"))]
-                        let _ = result;
-                    } else {
-                        #[cfg(feature = "member-signaling-test-hooks")]
-                        faults.unknown_route.fetch_add(1, Ordering::Relaxed);
+        let stop = CancellationToken::new();
+        let epoch = ForwardEpoch {
+            permission: enabled.clone(),
+            stop: stop.clone(),
+            expires,
+        };
+        let receive_connection = connection.clone();
+        let receive_gate = gate.clone();
+        let receive_epoch = epoch.clone();
+        #[cfg(feature = "member-signaling-test-hooks")]
+        let egress_faults = faults.clone();
+        let receive = async move {
+            let mut batch = crate::shared_member_relay::ReceiveBatch::default();
+            loop {
+                batch.next().await;
+                let packet = read_packet(&mut recv).await?;
+                #[cfg(feature = "member-signaling-test-hooks")]
+                {
+                    let delay_ms = faults.forward_delay_ms.load(Ordering::Relaxed);
+                    if delay_ms != 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     }
                 }
-                #[allow(unreachable_code)]
-                Ok::<_, io::Error>(())
-            };
-            let transmit = transmit_packets(
+                receive_epoch.check()?;
+                carrier.check(&receive_gate, &receive_connection)?;
+                if packet.peer == own {
+                    continue;
+                }
+
+                // No route-table lock may be held while checking an outer
+                // connection. Its synchronous path query may wait on Noq.
+                let target = links.lock().unwrap().get(&packet.peer).cloned();
+                let Some(target) = target else {
+                    #[cfg(feature = "member-signaling-test-hooks")]
+                    faults.unknown_route.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                let route = packet.peer;
+                let submit = |outbound: Packet, initial: bool| -> io::Result<Option<Packet>> {
+                    #[cfg(feature = "member-signaling-test-hooks")]
+                    if initial {
+                        faults.witness_target_check(route);
+                    }
+                    #[cfg(not(feature = "member-signaling-test-hooks"))]
+                    let _ = initial;
+                    let target_check = carrier.check(&receive_gate, &target.connection);
+                    let links = links.lock().unwrap();
+                    // Do not enqueue for an old route, including a disable/enable
+                    // epoch or a lease that expired while the check was waiting.
+                    receive_epoch.check()?;
+                    if !links
+                        .get(&route)
+                        .is_some_and(|current| Arc::ptr_eq(current, &target))
+                        || target
+                            .expires
+                            .is_some_and(|end| tokio::time::Instant::now() >= end)
+                    {
+                        return Ok(None);
+                    }
+                    target_check?;
+
+                    #[cfg(feature = "member-signaling-test-hooks")]
+                    if initial {
+                        faults.forwarded.fetch_add(1, Ordering::Relaxed);
+                        let mut observed = faults.observed.lock().unwrap();
+                        if observed.len() < 64 {
+                            observed.push(outbound.bytes.clone());
+                        }
+                        if faults.duplicate.load(Ordering::Relaxed) {
+                            let _ = target.sender.try_send(Packet {
+                                peer: outbound.peer,
+                                bytes: outbound.bytes.clone(),
+                            });
+                        }
+                    }
+                    match target.sender.try_send(outbound) {
+                        Ok(()) => {
+                            #[cfg(feature = "member-signaling-test-hooks")]
+                            faults.witness_target_enqueue(route);
+                            Ok(None)
+                        }
+                        Err(mpsc::error::TrySendError::Full(pending)) => Ok(Some(pending)),
+                        Err(mpsc::error::TrySendError::Closed(_)) => Ok(None),
+                    }
+                };
+
+                let Some(pending) = submit(
+                    Packet {
+                        peer: own,
+                        bytes: packet.bytes,
+                    },
+                    true,
+                )?
+                else {
+                    continue;
+                };
+                #[cfg(feature = "member-signaling-test-hooks")]
+                faults.release_egress_on_full(route);
+                if matches!(carrier, Carrier::Data) {
+                    // Give a ready egress one turn with no table lock held.
+                    // Never wait for this target's capacity or retain a backlog.
+                    tokio::task::yield_now().await;
+                    receive_epoch.check()?;
+                    carrier.check(&receive_gate, &receive_connection)?;
+                    if submit(pending, false)?.is_none() {
+                        continue;
+                    }
+                }
+                // A target still full after its opportunity loses the
+                // datagram; inner QUIC owns retransmission.
+                #[cfg(feature = "member-signaling-test-hooks")]
+                faults.queue_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            #[allow(unreachable_code)]
+            Ok::<_, io::Error>(())
+        };
+        let transmit_connection = connection.clone();
+        let transmit_gate = gate.clone();
+        let transmit_epoch = epoch.clone();
+        let transmit = async move {
+            #[cfg(feature = "member-signaling-test-hooks")]
+            egress_faults.delay_egress_until_full(own).await;
+            transmit_packets(
                 carrier,
-                &connection,
-                &gate,
+                &transmit_connection,
+                &transmit_gate,
                 &mut send,
                 &mut queue,
-                matches!(carrier, Carrier::Data).then_some(&permission),
-            );
+                Some(&transmit_epoch),
+            )
+            .await
+        };
+        let task = tokio::spawn(async move {
+            // A receive-side check of another member must not stall writes
+            // that are already ready on this member's own outer connection.
+            let mut workers = tokio::task::JoinSet::new();
+            workers.spawn(receive);
+            workers.spawn(transmit);
             let operation = async {
                 let invalid = async {
                     let mut paths = connection.path_events();
@@ -453,33 +597,42 @@ impl MemberForwarder {
                     }
                 };
                 tokio::select! {
-                    result = receive => result,
-                    result = transmit => result,
-                    _ = enabled.changed() => Ok(()),
-                    _ = connection.closed() => Ok(()),
-                    _ = invalid, if lifetime.is_none() => Ok(()),
+                    _ = workers.join_next() => {},
+                    _ = epoch.stop.cancelled() => {},
+                    _ = enabled.changed() => {},
+                    _ = connection.closed() => {},
+                    _ = invalid, if lifetime.is_none() => {},
                 }
             };
             if let Some(end) = expires {
                 let _ = tokio::time::timeout_at(end, operation).await;
             } else {
-                let _ = operation.await;
+                operation.await;
             }
+            epoch.stop.cancel();
+            drop(registration);
+            workers.shutdown().await;
         });
-        Ok((SignalingLease(Some(task)), own))
+        Ok((
+            SignalingLease {
+                task: Some(task),
+                stop: Some(stop),
+            },
+            own,
+        ))
     }
 }
 struct Registration {
-    links: Arc<Mutex<HashMap<Route, ForwardLink>>>,
+    links: ForwardLinks,
     route: Route,
-    marker: Arc<()>,
+    link: Arc<ForwardLink>,
 }
 impl Drop for Registration {
     fn drop(&mut self) {
         let mut links = self.links.lock().unwrap();
         if links
             .get(&self.route)
-            .is_some_and(|link| Arc::ptr_eq(&link.marker, &self.marker))
+            .is_some_and(|link| Arc::ptr_eq(link, &self.link))
         {
             links.remove(&self.route);
         }
@@ -585,10 +738,12 @@ impl MemberSignalingTransport {
         addresses
             .set(vec![address(carrier, self.via, self.own)])
             .ok();
-        Ok(SignalingLease(Some(tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let _advertisement = Advertisement(addresses);
             let receive = async {
+                let mut batch = crate::shared_member_relay::ReceiveBatch::default();
                 loop {
+                    batch.next().await;
                     let packet = read_packet(&mut recv).await?;
                     carrier.check(&gate, &connection)?;
                     let _ = incoming.try_send(packet);
@@ -602,7 +757,11 @@ impl MemberSignalingTransport {
                 tokio::select! { result = receive => result, result = transmit => result, _ = stopped.changed() => Ok(()) }
             };
             let _ = tokio::time::timeout(lifetime, operation).await;
-        }))))
+        });
+        Ok(SignalingLease {
+            task: Some(task),
+            stop: None,
+        })
     }
 }
 struct Advertisement(Watchable<Vec<CustomAddr>>);
@@ -740,7 +899,7 @@ impl CustomSender for MemberSender {
             Ok(peer) => peer,
             Err(error) => return Poll::Ready(Err(error)),
         };
-        if transmit.contents.is_empty() || transmit.contents.len() > MAX_DATAGRAM {
+        if !wire::valid_payload_len(transmit.contents.len()) {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid member datagram size",
@@ -863,9 +1022,48 @@ impl MemberDataRelay {
         let (mut lease, route) = self.0.register(connection, send, recv, None).await?;
         // The forwarding task owns its registration and ends with this stream
         // or with the provider's current permission generation.
-        lease.0.take();
+        lease.task.take();
         Ok(route)
     }
+    /// Observe a real incoming frame's target check and successful enqueue.
+    #[cfg(feature = "member-signaling-test-hooks")]
+    #[doc(hidden)]
+    pub fn test_watch_target(
+        &self,
+        route: Route,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (check, checked) = tokio::sync::oneshot::channel();
+        let (enqueued, queued) = tokio::sync::oneshot::channel();
+        let mut witness = self.0.faults.target.lock().unwrap();
+        assert!(witness.is_none());
+        *witness = Some(ForwardWitness {
+            route,
+            check: Some(check),
+            enqueued,
+        });
+        (checked, queued)
+    }
+
+    /// Delay the target worker's first queue poll until its real queue fills.
+    #[cfg(feature = "member-signaling-test-hooks")]
+    #[doc(hidden)]
+    pub fn test_release_target_on_full(&self, route: Route) -> tokio::sync::oneshot::Receiver<()> {
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (release, delayed) = tokio::sync::oneshot::channel();
+        let mut gate = self.0.faults.egress_turn.lock().unwrap();
+        assert!(gate.is_none());
+        *gate = Some(EgressTurn {
+            route,
+            entered: Some(entered),
+            delayed: Some(delayed),
+            release,
+        });
+        waiting
+    }
+
     /// Delay each actual forwarding operation before its current permission check.
     /// Existing operation cancellation also cancels this test-only delay.
     #[cfg(feature = "member-signaling-test-hooks")]
@@ -880,8 +1078,8 @@ impl MemberDataRelay {
     pub fn test_observed_datagrams(&self) -> Vec<Vec<u8>> {
         self.0.test_observed_datagrams()
     }
-    /// Actual forwarding attempts, unknown destination, and full-target drops. No
-    /// inner plaintext, keys or per-packet private routing state is retained.
+    /// Initial target submissions, unknown destinations, and datagrams dropped
+    /// for a full target. A successful retry does not increase either count.
     #[cfg(feature = "member-signaling-test-hooks")]
     pub fn test_counts(&self) -> (u64, u64, u64) {
         self.0.test_counts()

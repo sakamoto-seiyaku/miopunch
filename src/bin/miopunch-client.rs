@@ -325,7 +325,8 @@ async fn run_client(
     }
     let host = Arc::new(ClientHost::from_client(client, directory_lease));
     let mut observations = JoinSet::new();
-    // Observations wait independently; mutating/ordinary commands remain serial.
+    // Long-poll observations and Ping wait independently; other commands
+    // retain their input order, including all ordinary mutations.
     // Match installed hosts' active-command capacity without an unbounded task list.
     const MAX_OBSERVATIONS: usize = 16;
     // Limit control input as well as network messages; malformed/oversized
@@ -358,7 +359,7 @@ async fn run_client(
             if let Command::ReplacementPrepare { path } = request.command {
                 return Ok(Some(Ending::Replace(request.id, path)));
             }
-            if matches!(request.command, Command::ObserveState { .. }) {
+            if matches!(request.command, Command::ObserveState { .. } | Command::Ping { .. }) {
                 if observations.len() >= MAX_OBSERVATIONS {
                     emit(json!({"id":request.id,"ok":false,"error":"host_busy"}));
                 } else {

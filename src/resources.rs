@@ -1,5 +1,9 @@
 //! Startup resource configuration. Candidate provenance never grants permission.
 
+#[cfg(test)]
+#[path = "resource_permission_tests.rs"]
+mod resource_permission_tests;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -334,6 +338,48 @@ impl ResourceConfig {
                 })
     }
 
+    /// Freeze the same startup consent as `allows`, without reparsing the
+    /// configured origins while QUIC holds its connection lock on every send.
+    pub(crate) fn prepare_resource_permission(
+        &self,
+    ) -> impl Fn(&RelayUrl, ResourceUse) -> bool + Send + Sync + use<> {
+        let allowed: Vec<(RelayUrl, BTreeSet<ResourceUse>)> = self
+            .replacement
+            .as_ref()
+            .unwrap_or(&self.defaults.resources)
+            .iter()
+            .filter_map(|resource| {
+                let url = resource.url.parse().ok()?;
+                let uses = resource
+                    .uses
+                    .iter()
+                    .copied()
+                    .filter(|usage| self.allows(&resource.url, *usage))
+                    .collect::<BTreeSet<_>>();
+                (!uses.is_empty()).then_some((url, uses))
+            })
+            .collect();
+        move |url, usage| {
+            if !url.username().is_empty() || url.password().is_some() {
+                return false;
+            }
+            let Some(host) = url.host_str().map(|host| host.trim_end_matches('.')) else {
+                return false;
+            };
+            if host.is_empty() {
+                return false;
+            }
+            allowed.iter().any(|(origin, uses)| {
+                uses.contains(&usage)
+                    && origin.scheme() == url.scheme()
+                    && origin.port() == url.port()
+                    && origin.host_str().is_some_and(|allowed_host| {
+                        allowed_host.trim_end_matches('.').eq_ignore_ascii_case(host)
+                    })
+            })
+        }
+    }
+
     pub(crate) fn observation_dial_addresses(
         &self,
         url: &RelayUrl,
@@ -479,7 +525,7 @@ impl ResourceConfig {
         ),
         std::io::Error,
     > {
-        let config = self.clone();
+        let permits_resource = self.prepare_resource_permission();
         let builder = builder.default_connection_path_selector(
             self.path_selection
                 .selector_with_native_rtc(rtc_installed)?,
@@ -521,8 +567,8 @@ impl ResourceConfig {
         Ok((
             builder.relay_resource_policy(
                 iroh::endpoint::RelayResourcePolicy::new(move |url, usage| {
-                    config.allows(
-                        url.as_str(),
+                    permits_resource(
+                        url,
                         match usage {
                             iroh::endpoint::RelayResourceUse::DataRelay => ResourceUse::DataRelay,
                             iroh::endpoint::RelayResourceUse::Observation => {

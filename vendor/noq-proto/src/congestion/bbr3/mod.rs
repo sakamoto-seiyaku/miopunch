@@ -1741,7 +1741,11 @@ impl Bbr3 {
         if largest_packet_num_acked.is_some() {
             if self.app_limited != 0 && self.delivered > self.app_limited {
                 self.app_limited = 0;
-            } else if app_limited {
+            }
+            // Exhausting an earlier application-limited bubble does not mean
+            // the caller now has data. Sparse control exchanges can still be
+            // application-limited on this ACK and must mark the next packets.
+            if app_limited {
                 self.app_limited = Ord::max(self.delivered + self.inflight, 1);
             }
             let round_count = self.round_count;

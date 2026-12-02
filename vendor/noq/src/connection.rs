@@ -92,7 +92,11 @@ impl Connecting {
             driver_stopped,
         })));
 
-        let driver = ConnectionDriver(conn.clone());
+        let driver = ConnectionDriver(
+            conn.clone(),
+            #[cfg(wasm_browser)]
+            crate::runtime::DriverYield::default(),
+        );
         runtime.spawn(Box::pin(
             async move {
                 if let Err(e) = driver.await {
@@ -277,32 +281,51 @@ impl Future for ZeroRttAccepted {
 /// packets still in flight from the peer are handled gracefully.
 #[must_use = "connection drivers must be spawned for their connections to function"]
 #[derive(Debug)]
-struct ConnectionDriver(ConnectionRef);
+struct ConnectionDriver(
+    ConnectionRef,
+    #[cfg(wasm_browser)] crate::runtime::DriverYield,
+);
 
 impl Future for ConnectionDriver {
     type Output = Result<(), io::Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let conn = &mut *self.0.lock_without_waking("poll");
+        let this = self.get_mut();
+        #[cfg(wasm_browser)]
+        if this.1.poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        let conn = &mut *this.0.lock_without_waking("poll");
 
-        let _witness_context = proto::packet_witness::enter_connection(self.0.stable_id());
+        let _witness_context = proto::packet_witness::enter_connection(this.0.stable_id());
         let span = debug_span!("drive", id = conn.handle.0);
         let _guard = span.enter();
 
-        if let Err(e) = conn.process_conn_events(&self.0.shared, cx) {
-            conn.terminate(e, &self.0.shared);
-            return Poll::Ready(Ok(()));
-        }
-        let mut keep_going = conn.drive_transmit(cx)?;
+        let mut budget_exhausted = match conn.process_conn_events(&this.0.shared, cx) {
+            Ok(exhausted) => exhausted,
+            Err(e) => {
+                conn.terminate(e, &this.0.shared);
+                return Poll::Ready(Ok(()));
+            }
+        };
+        budget_exhausted |= conn.drive_transmit(cx)?;
         // If a timer expires, there might be more to transmit. When we transmit something, we
         // might need to reset a timer. Hence, we must loop until neither happens.
-        keep_going |= conn.drive_timer(cx);
+        let timer_work_ready = conn.drive_timer(cx);
         conn.forward_endpoint_events();
-        conn.forward_app_events(&self.0.shared);
+        conn.forward_app_events(&this.0.shared);
 
         if !conn.inner.is_drained() {
-            if keep_going {
-                // If the connection hasn't processed all tasks, schedule it again
+            if budget_exhausted || timer_work_ready {
+                #[cfg(wasm_browser)]
+                if budget_exhausted {
+                    // Bound ready IO without adding a host timer to each
+                    // elapsed QUIC pacing/protocol timeout.
+                    this.1.schedule(&*conn.runtime, cx);
+                } else {
+                    cx.waker().wake_by_ref();
+                }
+                #[cfg(not(wasm_browser))]
                 cx.waker().wake_by_ref();
             } else {
                 conn.driver = Some(cx.waker().clone());
@@ -424,6 +447,14 @@ impl Connection {
     #[doc(hidden)]
     pub fn test_suppress_remote_acks(&self, remote: SocketAddr, suppressed: Arc<AtomicBool>) {
         self.0.lock_and_wake("test route ACK fault").inner.test_suppress_remote_acks(remote, suppressed);
+    }
+
+    /// Hold just this connection's actual state while a fixture witnesses its use.
+    #[cfg(feature = "miopunch-test-hooks")]
+    #[doc(hidden)]
+    pub fn test_with_state_held<T>(&self, action: impl FnOnce() -> T) -> T {
+        let _state = self.0.lock_without_waking("test_with_state_held");
+        action()
     }
 
     /// Returns a weak reference to the inner connection struct.
@@ -2221,13 +2252,23 @@ impl State {
         }
     }
 
-    /// If this returns `Err`, the endpoint is dead, so the driver should exit immediately.
+    /// True means the browser event budget was exhausted. An error means the
+    /// endpoint is dead, so the driver should exit immediately.
     fn process_conn_events(
         &mut self,
         shared: &Shared,
         cx: &mut Context<'_>,
-    ) -> Result<(), ConnectionError> {
+    ) -> Result<bool, ConnectionError> {
+        #[cfg(wasm_browser)]
+        let mut events = 0;
         loop {
+            #[cfg(wasm_browser)]
+            {
+                if events == crate::IO_LOOP_BOUND {
+                    return Ok(true);
+                }
+                events += 1;
+            }
             match self.conn_events.poll_recv(cx) {
                 Poll::Ready(Some(ConnectionEvent::Rebind(sender))) => {
                     self.sender = sender;
@@ -2258,7 +2299,7 @@ impl State {
                     )));
                 }
                 Poll::Pending => {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }

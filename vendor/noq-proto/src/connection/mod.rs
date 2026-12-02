@@ -96,6 +96,8 @@ mod stats;
 pub use stats::{ConnectionStats, FrameStats, PathAcknowledgment, PathStats, UdpStats};
 
 mod streams;
+#[cfg(feature = "miopunch-test-hooks")]
+pub use streams::SendStreamFlowState;
 pub use streams::{MemberReceiveCredit, MemberTerminalCredit};
 #[cfg(fuzzing)]
 pub use streams::StreamsState;
