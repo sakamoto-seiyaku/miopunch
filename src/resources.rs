@@ -471,7 +471,17 @@ impl ResourceConfig {
 
     pub fn load(path: &Path) -> Result<Self, std::io::Error> {
         match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other),
+            Ok(bytes) => {
+                let mut stored: serde_json::Value =
+                    serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+                // Migrate persisted node settings only. New configuration inputs
+                // still reject the retired business byte limits.
+                if let Some(policy) = stored.get_mut("business_channel").and_then(|v| v.as_object_mut()) {
+                    policy.remove("channel_bytes");
+                    policy.remove("node_bytes_per_direction");
+                }
+                serde_json::from_value(stored).map_err(std::io::Error::other)
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(err) => Err(err),
         }

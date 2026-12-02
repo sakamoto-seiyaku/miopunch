@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     business_channel::{
-        self, BusinessChannel, ChannelBudget, ChannelClass, ChannelError, ChannelFailure,
+        self, BusinessChannel, ChannelContext, ChannelClass, ChannelError, ChannelFailure,
         ChannelTransport, OpenBusy, OpenReceiptLost, RecoveryExpired,
     },
     channel_stream::{ChannelStream, REPLACE_CARRIER},
@@ -126,7 +126,7 @@ impl<T: Clone> Clone for FileFlow<T> {
 }
 
 impl<T: FileTransport> Active<T> {
-    fn new(transport: T, budget: Arc<ChannelBudget>, id: String, purpose: Purpose) -> Arc<Self> {
+    fn new(transport: T, budget: Arc<ChannelContext>, id: String, purpose: Purpose) -> Arc<Self> {
         let (ended, _) = watch::channel(None);
         Arc::new(Self {
             current: Mutex::new(transport),
@@ -188,7 +188,6 @@ impl<T: FileTransport> FileTransport for FileFlow<T> {
                 status["channel_id"] = active.id.clone().into();
                 status["channel_carrier_replacements"] =
                     active.replacements.load(Ordering::Relaxed).into();
-                status["channel_limit_bytes_per_direction"] = active.channel.channel_bytes().into();
                 status["channel_unconfirmed_bytes"] = active.channel.unconfirmed_bytes().into();
                 status
             }
@@ -263,7 +262,7 @@ impl<T: FileTransport> FileTransport for FileFlow<T> {
 /// this task replaces carriers. Only the reserved control stream carries Open.
 pub(crate) async fn open<T, F, Reconnect>(
     (mut transport, mut stream, mut request): Carrier<T>,
-    budget: Arc<ChannelBudget>,
+    budget: Arc<ChannelContext>,
     deadline: Instant,
     purpose: Purpose,
     mut reconnect: Reconnect,
@@ -409,7 +408,7 @@ impl<T: FileTransport + ChannelTransport> FileChannels<T> {
         origin: ChannelOrigin,
         transport: T,
         mut stream: ChannelStream,
-        budget: Arc<ChannelBudget>,
+        budget: Arc<ChannelContext>,
         authorize: impl Fn(Purpose, bool) -> Result<(), FileError>,
         application: impl AsyncFnOnce(Purpose, FileFlow<T>, DataStream),
     ) {
@@ -486,7 +485,7 @@ impl<T: FileTransport + ChannelTransport> FileChannels<T> {
         request: &ChannelRequest,
         purpose: Purpose,
         transport: &T,
-        budget: Arc<ChannelBudget>,
+        budget: Arc<ChannelContext>,
     ) -> Result<Accept<T>, ChannelReady> {
         let mut channels = self.0.lock().unwrap();
         if let Some(attachment) = channels.get_mut(key) {

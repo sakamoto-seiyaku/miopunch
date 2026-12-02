@@ -134,6 +134,39 @@ async fn reopen_with_resources(
     NativeClient::open(path, Ipv4Addr::LOCALHOST).await.unwrap()
 }
 
+#[tokio::test]
+async fn existing_node_reopens_after_business_byte_limits_are_retired() {
+    let server = relay().await;
+    let url = server.http_url().unwrap();
+    let pair = Pair::admit(url).await;
+    let path = pair.root.path().join("provider");
+    let identity = pair.provider.address().id;
+    pair.provider.close().await.unwrap();
+    let config_path = path.join("resources.json");
+    let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    saved["business_channel"] = serde_json::json!({
+        "recovery_ms": 45000, "channel_bytes": 262144, "node_bytes_per_direction": 2097152
+    });
+    std::fs::write(&config_path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let provider = NativeClient::open(&path, Ipv4Addr::LOCALHOST).await
+        .expect("retired byte limits must not prevent reopening an existing node");
+    assert_eq!(provider.address().id, identity);
+    member_pong(&pair.consumer, provider.address()).await;
+    provider.close().await.unwrap();
+    let node = NativeNetwork::open(&path).await.unwrap();
+    let resources = node.resource_configuration().unwrap();
+    assert_eq!(resources.business_channel.recovery_ms, 45000);
+    assert_eq!(serde_json::to_value(&resources.business_channel).unwrap(),
+        serde_json::json!({"recovery_ms": 45000}));
+    node.save_resource_configuration(&resources).unwrap();
+    node.close().await;
+    saved["business_channel"] = serde_json::json!({"recovery_ms": 45000});
+    let rewritten: serde_json::Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(rewritten, saved, "other stored settings must survive migration");
+    pair.consumer.close().await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
 async fn member_pong(client: &NativeClient, target: iroh::EndpointAddr) -> serde_json::Value {
     let peer = target.id.to_string();
     // The SDK bounds the cold dial, then starts the five-second PING budget.
@@ -3908,16 +3941,17 @@ async fn lost_open_record_reports_unknown_without_opening_another_target() {
 #[tokio::test]
 #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
 #[ignore = "requires a disposable network namespace"]
-async fn disconnected_channel_accepts_bounded_bytes_while_application_wait_can_cancel() {
+async fn disconnected_channel_leaves_new_bytes_in_the_original_application_socket() {
     let mut cut = NativeStreamCut::new().await;
     cut.learn_contact(0).await;
     let faults = cut.hold_interruption().await;
+    wait_until(|| cut.pair.consumer.test_forward_reconciliation().1 == 1).await;
     cut.sender.write_all(&[173; 4096]).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     let status = cut.pair.consumer.forwarding_status();
     assert_eq!(
-        status["channel_buffers"]["send_bytes"], 4096,
-        "the channel accepts application bytes during carrier recovery"
+        status["channel_buffers"]["send_bytes"], 0,
+        "new bytes wait in the original application socket during carrier recovery"
     );
     let mut byte = [0];
     assert!(
@@ -3995,6 +4029,58 @@ async fn recovery_expiry_delivers_accepted_unread_tail_before_interruption() {
 
 #[tokio::test]
 #[cfg(feature = "nat-lab-test-hooks")]
+async fn healthy_tcp_does_not_wait_for_remote_application_progress() {
+    let mut cut = NativeStreamCut::new().await;
+    cut.pair.provider.test_pause_channel_progress(true);
+    let payload: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let mut received = vec![0; payload.len()];
+    let transfer = timeout(IO, async {
+        tokio::try_join!(
+            cut.sender.write_all(&payload),
+            cut.receiver.read_exact(&mut received),
+        )
+    }).await;
+    cut.pair.provider.test_pause_channel_progress(false);
+    assert!(transfer.is_ok(), "healthy QUIC must continue while cumulative channel progress is delayed");
+    transfer.unwrap().unwrap();
+    assert_eq!(received, payload);
+    assert!(timeout(Duration::from_millis(100), cut.target.accept()).await.is_err(),
+        "the original target socket carries the complete stream");
+    cut.close().await;
+}
+
+#[tokio::test]
+#[cfg(feature = "nat-lab-test-hooks")]
+async fn stopped_tcp_reader_backpressures_upload_without_freezing_reverse_data() {
+    let mut cut = NativeStreamCut::new().await;
+    socket2::SockRef::from(&cut.receiver).set_recv_buffer_size(8192).unwrap();
+    socket2::SockRef::from(&cut.sender).set_send_buffer_size(8192).unwrap();
+    let payload: Vec<u8> = (0..32 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let mut received = vec![0; payload.len()];
+    let reply = b"the reverse direction remains usable while the target is stopped";
+    let mut observed = vec![0; reply.len()];
+    {
+        let (mut source_read, mut source_write) = cut.sender.split();
+        let (mut target_read, mut target_write) = cut.receiver.split();
+        let upload = source_write.write_all(&payload);
+        tokio::pin!(upload);
+        assert!(timeout(Duration::from_millis(300), &mut upload).await.is_err(),
+            "a stopped target must backpressure the original TCP writer");
+        timeout(IO, async {
+            tokio::try_join!(target_write.write_all(reply), source_read.read_exact(&mut observed)).unwrap();
+        }).await.expect("stopping one direction must not freeze the reverse direction");
+        assert_eq!(observed, reply);
+        timeout(Duration::from_secs(30), async {
+            tokio::try_join!(&mut upload, target_read.read_exact(&mut received)).unwrap();
+        }).await.expect("the original TCP connection resumes after the target starts reading");
+    }
+    assert_eq!(received, payload);
+    assert!(timeout(Duration::from_millis(100), cut.target.accept()).await.is_err());
+    cut.close().await;
+}
+
+#[tokio::test]
+#[cfg(feature = "nat-lab-test-hooks")]
 async fn healthy_quiet_and_one_way_channels_do_not_spend_recovery_time() {
     let policy = miopunch_native_probe::forwarding::ChannelPolicy {
         recovery_ms: 100,
@@ -4020,132 +4106,69 @@ async fn healthy_quiet_and_one_way_channels_do_not_spend_recovery_time() {
 #[tokio::test]
 #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
 #[ignore = "requires a disposable network namespace"]
-async fn node_and_channel_limits_backpressure_both_directions_and_release_after_resume() {
-    let policy = miopunch_native_probe::forwarding::ChannelPolicy {
-        channel_bytes: 64 * 1024,
-        node_bytes_per_direction: 96 * 1024,
-        ..Default::default()
-    };
-    let mut cut = NativeStreamCut::new_policy(false, policy).await;
+async fn disconnected_channels_stop_local_reads_and_resume_the_original_sockets() {
+    let mut cut = NativeStreamCut::new().await;
     cut.learn_contact(0).await;
-    let listener = cut.pair.consumer.forwarding_status()["listeners"][0]["listen"].clone();
-    let address: SocketAddr = serde_json::from_value(listener).unwrap();
+    let address: SocketAddr = serde_json::from_value(
+        cut.pair.consumer.forwarding_status()["listeners"][0]["listen"].clone(),
+    ).unwrap();
     let mut second_sender = TcpStream::connect(address).await.unwrap();
     let (mut second_receiver, _) = timeout(IO, cut.target.accept()).await.unwrap().unwrap();
     sequence_reply(&mut second_sender, &mut second_receiver, 1).await;
-    wait_until(|| {
-        [&cut.pair.consumer, &cut.pair.provider]
-            .iter()
-            .all(|node| node.forwarding_status()["channel_buffers"]["send_bytes"] == 0)
-    })
-    .await;
+    wait_until(|| [&cut.pair.consumer, &cut.pair.provider].iter().all(|node| {
+        node.forwarding_status()["channel_buffers"]["send_bytes"] == 0
+    })).await;
+    let provider_connection = cut.pair.provider
+        .test_member_connection(cut.pair.consumer.address().id).await.unwrap();
     let faults = cut.hold_interruption().await;
+    assert!(matches!(timeout(Duration::from_secs(36), provider_connection.closed()).await.unwrap(),
+        iroh::endpoint::ConnectionError::TimedOut));
+    wait_until(|| [&cut.pair.consumer, &cut.pair.provider].iter().all(|node| {
+        node.test_forward_reconciliation().1 == 2
+    })).await;
     cut.sender.write_all(&vec![1; 128 * 1024]).await.unwrap();
     cut.receiver.write_all(&vec![2; 128 * 1024]).await.unwrap();
+    second_sender.write_all(&vec![3; 48 * 1024]).await.unwrap();
+    second_receiver.write_all(&vec![4; 48 * 1024]).await.unwrap();
     sleep(Duration::from_millis(200)).await;
-    eprintln!(
-        "MIO173 first quota consumer={} provider={}",
-        cut.pair.consumer.forwarding_status()["channel_buffers"],
-        cut.pair.provider.forwarding_status()["channel_buffers"]
-    );
-    wait_until(|| {
-        [&cut.pair.consumer, &cut.pair.provider].iter().all(|node| {
-            node.forwarding_status()["channel_buffers"]["send_bytes"]
-                .as_u64()
-                .is_some_and(|bytes| (65520..=65552).contains(&bytes))
-        })
-    })
-    .await;
-    second_sender.write_all(&[3; 16 * 1024]).await.unwrap();
-    second_receiver.write_all(&[4; 16 * 1024]).await.unwrap();
-    sleep(Duration::from_millis(200)).await;
-    eprintln!(
-        "MIO173 spare quota consumer={} provider={}",
-        cut.pair.consumer.forwarding_status()["channel_buffers"],
-        cut.pair.provider.forwarding_status()["channel_buffers"]
-    );
-    wait_until(|| {
-        [&cut.pair.consumer, &cut.pair.provider].iter().all(|node| {
-            node.forwarding_status()["channel_buffers"]["send_bytes"]
-                .as_u64()
-                .is_some_and(|bytes| (81904..=81936).contains(&bytes))
-        })
-    })
-    .await;
-    second_sender.write_all(&[5; 32 * 1024]).await.unwrap();
-    second_receiver.write_all(&[6; 32 * 1024]).await.unwrap();
-    wait_until(|| {
-        [&cut.pair.consumer, &cut.pair.provider]
-            .iter()
-            .all(|node| node.forwarding_status()["channel_buffers"]["send_bytes"] == 98304)
-    })
-    .await;
-    socket2::SockRef::from(&cut.sender)
-        .set_send_buffer_size(4096)
-        .unwrap();
+    for node in [&cut.pair.consumer, &cut.pair.provider] {
+        assert_eq!(node.forwarding_status()["channel_buffers"]["send_bytes"], 0,
+            "disconnected channels do not consume new application bytes into an offline buffer");
+    }
+    socket2::SockRef::from(&cut.sender).set_send_buffer_size(4096).unwrap();
     let fill = vec![7; 4 * 1024 * 1024];
-    assert!(
-        timeout(Duration::from_millis(150), cut.sender.write_all(&fill))
-            .await
-            .is_err(),
-        "full channel eventually backpressures the application socket"
-    );
-    // The cancelled write may have enqueued a prefix in the OS. Verify the
-    // independent second channel exactly, and consume the first's known prefix.
-    drop(faults);
-    cut.broker.unmute_datagrams();
-    let started = Instant::now();
-    let mut first_out = vec![0; 128 * 1024];
+    let mut first_out = vec![0; 128 * 1024 + fill.len()];
     let mut first_in = vec![0; 128 * 1024];
     let mut second_out = vec![0; 48 * 1024];
     let mut second_in = vec![0; 48 * 1024];
-    timeout(Duration::from_secs(20), async {
-        tokio::try_join!(
-            cut.receiver.read_exact(&mut first_out),
-            cut.sender.read_exact(&mut first_in),
-            second_receiver.read_exact(&mut second_out),
-            second_sender.read_exact(&mut second_in)
-        )
-        .unwrap();
-    })
-    .await
-    .unwrap();
-    assert_eq!(first_out, vec![1; 128 * 1024]);
+    {
+        let (mut read, mut write) = cut.sender.split();
+        let pending = write.write_all(&fill);
+        tokio::pin!(pending);
+        assert!(timeout(Duration::from_millis(150), &mut pending).await.is_err(),
+            "the original application writer waits while disconnected");
+        drop(faults);
+        cut.broker.unmute_datagrams();
+        timeout(Duration::from_secs(30), async {
+            tokio::try_join!(pending, cut.receiver.read_exact(&mut first_out),
+                read.read_exact(&mut first_in), second_receiver.read_exact(&mut second_out),
+                second_sender.read_exact(&mut second_in)).unwrap();
+        }).await.unwrap();
+    }
+    assert_eq!(&first_out[..128 * 1024], vec![1; 128 * 1024]);
+    assert_eq!(&first_out[128 * 1024..], fill);
     assert_eq!(first_in, vec![2; 128 * 1024]);
-    assert_eq!(&second_out[..16 * 1024], &[3; 16 * 1024]);
-    assert_eq!(&second_out[16 * 1024..], &[5; 32 * 1024]);
-    assert_eq!(&second_in[..16 * 1024], &[4; 16 * 1024]);
-    assert_eq!(&second_in[16 * 1024..], &[6; 32 * 1024]);
+    assert_eq!(second_out, vec![3; 48 * 1024]);
+    assert_eq!(second_in, vec![4; 48 * 1024]);
+    sequence_reply(&mut cut.sender, &mut cut.receiver, 172).await;
     sequence_reply(&mut second_sender, &mut second_receiver, 173).await;
     for node in [&cut.pair.consumer, &cut.pair.provider] {
         let stats = node.forwarding_status();
-        assert!(
-            stats["channel_buffers"]["peak_send_bytes"]
-                .as_u64()
-                .unwrap()
-                <= 98304
-        );
-        assert!(
-            stats["channel_buffers"]["peak_receive_bytes"]
-                .as_u64()
-                .unwrap()
-                <= 98304
-        );
-        assert_eq!(
-            flow(node, Protocol::Tcp)["transport"]["connection"],
-            stats["flows"][1]["transport"]["connection"],
-            "both channels reuse the one admitted member connection"
-        );
+        assert_eq!(stats["flows"][0]["transport"]["connection"], stats["flows"][1]["transport"]["connection"],
+            "both channels reuse the one admitted member connection");
     }
-    eprintln!(
-        "MIO173 two-way channel=65536 node=98304 spare=16384 full-write-cancel=true resumed_bytes={} elapsed={:?} budgets={} {}",
-        352 * 1024,
-        started.elapsed(),
-        cut.pair.consumer.forwarding_status()["channel_buffers"],
-        cut.pair.provider.forwarding_status()["channel_buffers"]
-    );
-    drop(second_sender);
-    drop(second_receiver);
+    assert!(timeout(Duration::from_millis(120), cut.target.accept()).await.is_err());
+    drop((second_sender, second_receiver));
     cut.close().await;
 }
 
@@ -4553,7 +4576,7 @@ async fn scoped_guest_expiry_during_outage_retires_its_original_target() {
 
 #[tokio::test]
 #[cfg(feature = "nat-lab-test-hooks")]
-async fn reliable_channel_defaults_have_measured_bidirectional_progress_and_bounded_memory() {
+async fn reliable_channel_has_measured_bidirectional_progress() {
     let mut cut = NativeStreamCut::new().await;
     let before = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let before_rss = before
@@ -4590,7 +4613,7 @@ async fn reliable_channel_defaults_have_measured_bidirectional_progress_and_boun
         .filter(|line| line.starts_with("VmRSS:") || line.starts_with("VmHWM:"))
         .collect::<Vec<_>>();
     eprintln!(
-        "MIO173 measured duplex bytes={} elapsed={elapsed:?} bytes_per_second={} RSS_before={before_rss} RSS_after={after_rss:?} budget_consumer={} budget_provider={}",
+        "MIO173 measured duplex bytes={} elapsed={elapsed:?} bytes_per_second={} RSS_before={before_rss} RSS_after={after_rss:?} buffers_consumer={} buffers_provider={}",
         2 * count,
         (2 * count) as f64 / elapsed.as_secs_f64(),
         cut.pair.consumer.forwarding_status()["channel_buffers"],
@@ -4601,10 +4624,8 @@ async fn reliable_channel_defaults_have_measured_bidirectional_progress_and_boun
 
 #[tokio::test]
 #[cfg(feature = "nat-lab-test-hooks")]
-async fn receive_node_quota_is_shared_and_released_by_application_delivery() {
+async fn retained_bytes_are_delivered_once_on_each_original_socket() {
     let policy = miopunch_native_probe::forwarding::ChannelPolicy {
-        channel_bytes: 64 * 1024,
-        node_bytes_per_direction: 96 * 1024,
         ..Default::default()
     };
     let mut cut = NativeStreamCut::new_policy(false, policy).await;
@@ -4636,7 +4657,7 @@ async fn receive_node_quota_is_shared_and_released_by_application_delivery() {
     wait_until(|| {
         [&cut.pair.consumer, &cut.pair.provider]
             .iter()
-            .all(|node| node.forwarding_status()["channel_buffers"]["receive_bytes"] == 98304)
+            .all(|node| node.forwarding_status()["channel_buffers"]["receive_bytes"] == 112 * 1024)
     })
     .await;
     cut.pair.consumer.test_limit_channel_delivery(0);
@@ -4668,7 +4689,7 @@ async fn receive_node_quota_is_shared_and_released_by_application_delivery() {
     .await;
     sequence_reply(&mut sender2, &mut receiver2, 173).await;
     eprintln!(
-        "MIO173 receive pool at capacity=98304 both directions; application release drained exact bytes and next sequence"
+        "MIO252 two original sockets drained 114688 bytes in each direction and the next sequence"
     );
     drop(sender2);
     drop(receiver2);
@@ -4677,18 +4698,20 @@ async fn receive_node_quota_is_shared_and_released_by_application_delivery() {
 
 #[tokio::test]
 #[cfg(feature = "nat-lab-test-hooks")]
-#[ignore = "explicit eight-flow default quota measurement with real tmux"]
-async fn terminal_uses_its_shared_reserve_while_eight_forwarding_channels_hold_the_base_pool() {
+#[ignore = "eight real stopped-reader flows and real tmux"]
+async fn terminal_and_reverse_upload_proceed_while_eight_tcp_targets_stop_reading() {
     use miopunch_native_probe::terminal::{TerminalInput, TerminalProvider, TerminalRequest};
     let relay = relay().await;
     let pair = Box::pin(Pair::admit(relay.http_url().unwrap())).await;
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    socket2::SockRef::from(&target).set_recv_buffer_size(8192).unwrap();
+    pair.provider.test_forwarding_target_send_buffer(8192);
     let destination = target.local_addr().unwrap();
     pair.provider
         .enable_forwarding(Protocol::Tcp, vec![destination])
         .await
         .unwrap();
-    let directory = pair.root.path().join("quota-terminal");
+    let directory = pair.root.path().join("stopped-reader-terminal");
     pair.provider
         .enable_terminal(TerminalProvider {
             directory: directory.to_str().unwrap().into(),
@@ -4742,129 +4765,56 @@ async fn terminal_uses_its_shared_reserve_while_eight_forwarding_channels_hold_t
         sequence_reply(&mut sender, &mut receiver, index).await;
         peers.push((sender, receiver));
     }
-    let directions = [&pair.consumer, &pair.provider];
-    let quota = NativeClient::test_channel_buffers;
-    let snapshot = || directions.map(|node| {
-        let status = node.forwarding_status();
-        let connections = status["flows"].as_array().unwrap().iter()
-            .map(|flow| flow["transport"]["connection"].clone()).collect::<Vec<_>>();
-        serde_json::json!({"connections": connections, "buffers": status["channel_buffers"]})
-    });
-    let wait = |phase: &'static str, check: fn(&serde_json::Value, &serde_json::Value) -> bool| {
-        let snapshot = &snapshot;
-        async move {
-            timeout(IO, async {
-                loop {
-                    let [consumer, provider] = directions.map(quota);
-                    if check(&consumer, &provider) { break; }
-                    sleep(Duration::from_millis(10)).await;
-                }
-            }).await.unwrap_or_else(|_| panic!("{phase}: {:?}", snapshot()));
-        }
-    };
-    // Each warmup writes eight bytes in both directions. Free both pending
-    // tails before freezing their ACKs, or those setup bytes occupy the pool.
-    wait("both warmup send tails acknowledged", |consumer, provider| {
-        [consumer, provider].into_iter().all(|buffers| buffers["send_bytes"] == 0)
-    }).await;
-    for node in directions {
-        assert_eq!(quota(node)["terminal_receive_reserved_bytes"], 0,
-            "opening four idle terminals must not reserve terminal credit");
+    let payload = std::sync::Arc::new((0..32 * 1024 * 1024).map(|n| (n % 251) as u8).collect::<Vec<_>>());
+    let mut stopped = Vec::new();
+    for (sender, receiver) in peers {
+        socket2::SockRef::from(&sender).set_send_buffer_size(8192).unwrap();
+        let (read, mut write) = sender.into_split();
+        let payload = payload.clone();
+        let upload = tokio::spawn(async move {
+            write.write_all(&payload).await.unwrap();
+            write
+        });
+        stopped.push((read, receiver, upload));
     }
-    pair.consumer.test_limit_channel_delivery(8);
-    pair.consumer.test_pause_channel_progress(true);
-    pair.provider.test_limit_channel_delivery(8);
-    pair.provider.test_pause_channel_progress(true);
-    let payload = vec![0x55; 256 * 1024];
-    let reverse_payload = vec![0x77; payload.len()];
-    for (sender, receiver) in &mut peers {
-        sender.write_all(&payload).await.unwrap();
-        receiver.write_all(&reverse_payload).await.unwrap();
+    sleep(Duration::from_millis(300)).await;
+    assert!(stopped.iter().all(|(_, _, upload)| !upload.is_finished()),
+        "all eight real writers must remain blocked while their targets do not read");
+    let effect = directory.join(workspace).join("stopped-reader-effect");
+    let started = Instant::now();
+    pair.consumer.send_terminal(id, TerminalInput::Bytes {
+        data: b"printf released > stopped-reader-effect; printf 'STOPPED_'; printf 'EXECUTED\\n'\n".to_vec(),
+    }).await.unwrap();
+    timeout(Duration::from_secs(1), async {
+        while !effect.exists() { sleep(Duration::from_millis(5)).await; }
+        terminal_literal(&pair.consumer, id, b"STOPPED_EXECUTED").await;
+    }).await.expect("the idle terminal's first command executes while all eight targets remain stopped");
+    assert_eq!(std::fs::read(effect).unwrap(), b"released");
+    let reverse: Vec<_> = (0..192 * 1024).map(|n| (n % 239) as u8).collect();
+    for (read, receiver, upload) in &mut stopped {
+        let mut observed = vec![0; reverse.len()];
+        timeout(IO, async {
+            tokio::try_join!(receiver.write_all(&reverse), read.read_exact(&mut observed)).unwrap();
+        }).await.unwrap();
+        assert_eq!(observed, reverse);
+        assert!(!upload.is_finished(), "reverse data does not require the target to resume reading");
     }
-    wait("eight forwarding channels fill both base pools", |consumer, provider| {
-        [consumer, provider].into_iter().all(|buffers| {
-            buffers["forwarding_send_bytes"] == 2 * 1024 * 1024
-                && buffers["forwarding_receive_reserved_bytes"] == 2 * 1024 * 1024
-                && buffers["receive_bytes"] == 2 * 1024 * 1024
-        })
-    }).await;
-    let effect = directory.join(&workspace).join("quota-effect");
-    let start = Instant::now();
-    pair.consumer
-        .send_terminal(
-            id,
-            TerminalInput::Bytes {
-                data: b"printf released > quota-effect; printf 'QUOTA_'; printf 'EXECUTED\n'\n"
-                    .to_vec(),
-            },
-        )
-        .await
-        .unwrap();
-    timeout(Duration::from_millis(1000), async {
-        while !effect.exists() {
-            sleep(Duration::from_millis(5)).await;
-        }
-        terminal_literal(&pair.consumer, id, b"QUOTA_EXECUTED").await;
-    })
-    .await
-    .expect("terminal command and echo proceed while forwarding remains full");
-    assert_eq!(std::fs::read(&effect).unwrap(), b"released");
-    wait("first echo leaves a reusable window in both directions", |consumer, provider| {
-        [consumer, provider].into_iter().all(|buffers| {
-            matches!(buffers["terminal_receive_reserved_bytes"].as_u64(), Some(3073..=4096))
-        })
-    }).await;
-    let primed = directions.map(quota);
-    assert_eq!(primed[0]["terminal_receive_need_frames"], 0,
-        "the first real command must carry enough return credit for the reply");
-    for index in 0..6 {
-        let command = format!("printf 'REUSE_'; printf '{index}\\n'\n");
-        pair.consumer.send_terminal(id, TerminalInput::Bytes { data: command.into_bytes() })
-            .await.unwrap();
-        let echo = format!("REUSE_{index}");
-        timeout(IO, terminal_literal(&pair.consumer, id, echo.as_bytes())).await.unwrap();
+    eprintln!("MIO252 eight_stopped_targets=true idle_terminal_echo_ms={} reverse_bytes_per_flow={}",
+        started.elapsed().as_millis(), reverse.len());
+    for (read, mut receiver, upload) in stopped {
+        let mut observed = vec![0; payload.len()];
+        timeout(Duration::from_secs(30), receiver.read_exact(&mut observed)).await.unwrap().unwrap();
+        assert_eq!(observed, *payload);
+        let write = timeout(IO, upload).await.unwrap().unwrap();
+        let mut sender = read.reunite(write).unwrap();
+        sequence_reply(&mut sender, &mut receiver, 252).await;
     }
-    for (node, before) in directions.into_iter().zip(primed) {
-        let after = quota(node);
-        assert!(after["terminal_quic_arrived_offset"].as_u64().unwrap()
-            > before["terminal_quic_arrived_offset"].as_u64().unwrap());
-        assert_eq!(after["terminal_receive_need_frames"], before["terminal_receive_need_frames"]);
-        assert_eq!(after["terminal_send_grant_frames"], before["terminal_send_grant_frames"]);
-    }
-    for node in [&pair.consumer, &pair.provider] {
-        let buffers = node.forwarding_status()["channel_buffers"].clone();
-        assert_eq!(buffers["forwarding_send_bytes"], 2 * 1024 * 1024);
-        assert_eq!(
-            buffers["forwarding_receive_reserved_bytes"],
-            2 * 1024 * 1024
-        );
-        assert!(buffers["peak_send_bytes"].as_u64().unwrap() > 2 * 1024 * 1024);
-        assert!(buffers["peak_send_bytes"].as_u64().unwrap() <= 2 * 1024 * 1024 + 4096);
-        assert!(buffers["peak_receive_reserved_bytes"].as_u64().unwrap() <= 2 * 1024 * 1024 + 4096);
-    }
-    eprintln!(
-        "DEFAULT_QUOTA base_bytes=2097152 extra_terminal_bytes=4096 eight_duplex_forwardings_stalled=true command_and_echo_ms={}",
-        start.elapsed().as_millis()
-    );
-    for node in [&pair.consumer, &pair.provider] {
-        node.test_pause_channel_progress(false);
-        node.test_limit_channel_delivery(0);
-    }
-    let mut observed = vec![0; payload.len()];
-    for (sender, receiver) in &mut peers {
-        receiver.read_exact(&mut observed).await.unwrap();
-        assert_eq!(observed, payload);
-        sender.read_exact(&mut observed).await.unwrap();
-        assert_eq!(observed, reverse_payload);
-    }
+    assert!(timeout(Duration::from_millis(120), target.accept()).await.is_err());
     for (id, workspace) in idle {
         pair.consumer.detach_terminal(&id).await.unwrap();
-        pair.consumer
-            .request_terminal(pair.provider.address(), TerminalRequest::End { workspace })
-            .await
-            .unwrap();
+        pair.consumer.request_terminal(pair.provider.address(), TerminalRequest::End { workspace })
+            .await.unwrap();
     }
-    drop(peers);
     pair.close().await;
     relay.shutdown().await.unwrap();
 }
@@ -4910,10 +4860,8 @@ async fn bounded_exchange_fin_reaches_a_blocked_target_after_its_early_reply() {
 
 #[tokio::test]
 #[cfg(feature = "nat-lab-test-hooks")]
-async fn full_receive_quota_does_not_block_the_reading_reverse_direction() {
+async fn stopped_delivery_does_not_block_reverse_data_or_independent_cancellation() {
     let policy = miopunch_native_probe::forwarding::ChannelPolicy {
-        channel_bytes: 64 * 1024,
-        node_bytes_per_direction: 96 * 1024,
         ..Default::default()
     };
     let mut cut = NativeStreamCut::new_policy(false, policy).await;
@@ -4931,11 +4879,11 @@ async fn full_receive_quota_does_not_block_the_reading_reverse_direction() {
     receiver2.write_all(&vec![2; 32 * 1024]).await.unwrap();
     wait_until(|| cut.pair.consumer.forwarding_status()["channel_buffers"]["receive_bytes"] == 98304).await;
     active_receiver.write_all(b"blocked download").await.unwrap();
-    // Let this DATA reach the quota wait before its later reverse ACKs.
+    // Let this DATA reach the delivery wait before its later reverse ACKs.
     sleep(Duration::from_millis(100)).await;
     let outgoing: Vec<_> = (0..192 * 1024).map(|n| (n % 251) as u8).collect();
     let mut observed = vec![0; outgoing.len()];
-    let blocked_payload = vec![0x46; 8 * 1024 * 1024];
+    let blocked_payload = vec![0x46; 32 * 1024 * 1024];
     socket2::SockRef::from(&active_receiver).set_send_buffer_size(8192).unwrap();
     let mut first = vec![0; 64 * 1024];
     let mut second = vec![0; 32 * 1024];
@@ -4953,11 +4901,11 @@ async fn full_receive_quota_does_not_block_the_reading_reverse_direction() {
             ).unwrap();
         }).await;
         if reverse.is_err() {
-            eprintln!("reverse quota diagnostic consumer={} provider={} received_prefix={}",
+            eprintln!("reverse delivery diagnostic consumer={} provider={} received_prefix={}",
                 cut.pair.consumer.forwarding_status(), cut.pair.provider.forwarding_status(),
                 observed.iter().rposition(|byte| *byte != 0).map_or(0, |index| index + 1));
         }
-        reverse.expect("reverse DATA stalled behind the full receive quota despite a reading application");
+        reverse.expect("reverse DATA stalled behind the stopped delivery despite a reading application");
         assert_eq!(observed, outgoing);
 
         let ids = |node: &NativeClient| {
@@ -4980,7 +4928,7 @@ async fn full_receive_quota_does_not_block_the_reading_reverse_direction() {
         cut.pair.consumer.cancel_forwarding_flow(cancel).await.unwrap();
         let mut end = [0];
         assert_eq!(timeout(IO, independent_target.read(&mut end)).await.unwrap().unwrap(), 0);
-        assert_eq!(cut.pair.consumer.forwarding_status()["channel_buffers"]["receive_bytes"], 98304);
+        assert!(timeout(Duration::from_millis(100), &mut blocked).await.is_err());
 
         cut.pair.consumer.test_limit_channel_delivery(0);
         let drain = async {
@@ -5001,15 +4949,15 @@ async fn full_receive_quota_does_not_block_the_reading_reverse_direction() {
     assert_eq!(&tail[..16], b"blocked download");
     assert_eq!(&tail[16..], blocked_payload);
     sequence_reply(&mut active_sender, &mut active_receiver, 15).await;
-    eprintln!("architecture #15: consumer receive quota held at 98304 while provider continuously read 196608 reverse bytes; retained download drained exactly once");
+    eprintln!("MIO252 stopped delivery preserved 196608 reverse bytes and isolated cancellation; retained download drained exactly once");
     drop((sender2, receiver2, active_sender, active_receiver));
     cut.close().await;
 }
 
 #[tokio::test]
 #[cfg(feature = "nat-lab-test-hooks")]
-#[ignore = "explicit cross-connection credit measurement with real tmux"]
-async fn two_member_connections_share_and_reassign_actual_receive_credit() {
+#[ignore = "distinct admitted members and real tmux"]
+async fn separate_member_connections_keep_original_flows_and_terminal_interaction() {
     const WINDOW: usize = 64 * 1024;
     let relay = relay().await;
     let relay_url = relay.http_url().unwrap();
@@ -5020,8 +4968,6 @@ async fn two_member_connections_share_and_reassign_actual_receive_credit() {
     resources.udp_direct_disabled = true;
     resources.tcp_direct_disabled = true;
     resources.business_channel = miopunch_native_probe::forwarding::ChannelPolicy {
-        channel_bytes: WINDOW,
-        node_bytes_per_direction: WINDOW,
         ..Default::default()
     };
     let pair = Pair::admit_with_resources(resources.clone()).await;
@@ -5050,66 +4996,13 @@ async fn two_member_connections_share_and_reassign_actual_receive_credit() {
     let flows = before["flows"].as_array().unwrap();
     assert_eq!(flows.len(), 2);
     assert_ne!(flows[0]["transport"]["connection"], flows[1]["transport"]["connection"]);
-    assert_eq!(before["channel_buffers"]["receive_reserved_bytes"], 0);
-    let channel_for = |consumer: &NativeClient| flows.iter().find(|f| f["peer"] == consumer.address().id.to_string())
-        .unwrap()["channel"].as_str().unwrap().to_owned();
-    let first_channel = channel_for(&pair.consumer);
-    let second_channel = channel_for(&other);
-    let initial = pair.provider.test_forwarding_receive_windows();
-
-    // One byte activates a warm QUIC lease. After the application reads that
-    // byte, the other 65,535 have been granted but have never reached QUIC.
-    first.write_all(&[0x91]).await.unwrap();
-    let mut sample = [0];
-    timeout(IO, first_target.read_exact(&mut sample)).await.unwrap().unwrap();
-    assert_eq!(sample, [0x91]);
-    wait_until(|| {
-        let quota = &pair.provider.forwarding_status()["channel_buffers"];
-        quota["receive_bytes"] == 0
-            && quota["receive_promised_not_arrived_bytes"] == WINDOW - 1
-            && quota["receive_quic_accounted_bytes"] == 0
-    }).await;
-
-    // The other QUIC cannot borrow those same bytes until the idle first
-    // sender has fenced its lease. It neither ends nor rebuilds that flow.
     let payload: Vec<_> = (0..WINDOW).map(|offset| (offset % 251) as u8).collect();
     let mut observed = vec![0; WINDOW];
-    timeout(IO, async {
-        tokio::try_join!(second.write_all(&payload), second_target.read_exact(&mut observed)).unwrap();
-    }).await.unwrap();
-    assert_eq!(observed, payload);
-    let quota = &pair.provider.forwarding_status()["channel_buffers"];
-    assert_eq!(quota["peak_receive_reserved_bytes"], WINDOW);
-    // Reading the final byte releases the retained data, not credit that
-    // QUIC still permits on the active stream. Reconcile the real offsets.
-    wait_until(|| {
-        let quota = pair.provider.test_channel_buffers();
-        let windows = pair.provider.test_forwarding_receive_windows();
-        let first = &windows[&first_channel];
-        let second = &windows[&second_channel];
-        let unspent = second.granted - second.arrived;
-        first.granted == first.arrived && first.arrived - initial[&first_channel].arrived == 1
-            && second.arrived - initial[&second_channel].arrived == WINDOW as u64
-            && quota["receive_bytes"] == 0 && quota["receive_quic_accounted_bytes"] == 0
-            && quota["receive_promised_not_arrived_bytes"] == unspent
-            && quota["receive_reserved_bytes"] == unspent
-    }).await;
-    // A drained, active QUIC stream should have room for the next burst
-    // before its sender writes again. No additional application data is
-    // offered until we see that credit on the receiver's real stream.
-    wait_until(|| {
-        let windows = pair.provider.test_forwarding_receive_windows();
-        let stream = &windows[&second_channel];
-        stream.granted - stream.arrived >= WINDOW as u64 / 2
-    }).await;
-    sequence_reply(&mut second, &mut second_target, 243).await;
-    eprintln!("MIO244 distinct_connections=true idle_forward_credit=65535 peer_readback=65536 peak_node_commitment=65536");
-    sequence_reply(&mut first, &mut first_target, 244).await;
-    let after = pair.provider.forwarding_status();
-    for flow in flows {
-        assert!(after["flows"].as_array().unwrap().iter().any(|next| {
-            flow["channel"] == next["channel"] && flow["transport"]["connection"] == next["transport"]["connection"]
-        }));
+    for (sender, receiver) in [(&mut first, &mut first_target), (&mut second, &mut second_target)] {
+        timeout(IO, async {
+            tokio::try_join!(sender.write_all(&payload), receiver.read_exact(&mut observed)).unwrap();
+        }).await.unwrap();
+        assert_eq!(observed, payload);
     }
     use miopunch_native_probe::terminal::{TerminalInput, TerminalProvider, TerminalRequest};
     let directory = pair.root.path().join("two-connection-terminal");
@@ -5120,7 +5013,7 @@ async fn two_member_connections_share_and_reassign_actual_receive_credit() {
     first.write_all(&vec![0x42; WINDOW]).await.unwrap();
     wait_until(|| {
         let buffers = &pair.provider.forwarding_status()["channel_buffers"];
-        buffers["forwarding_receive_reserved_bytes"] == WINDOW && buffers["receive_bytes"] == WINDOW
+        buffers["receive_bytes"] == WINDOW
     }).await;
     let mut attachments = Vec::new();
     for consumer in [&pair.consumer, &other] {
@@ -5130,28 +5023,14 @@ async fn two_member_connections_share_and_reassign_actual_receive_credit() {
             .await.unwrap();
         attachments.push((consumer, attachment["id"].as_str().unwrap().to_owned(), workspace));
     }
-    assert_eq!(pair.provider.forwarding_status()["channel_buffers"]["terminal_receive_reserved_bytes"], 0);
-    // A real forwarding writer also wants the full base pool. It cannot
-    // borrow terminal-only bytes or force each short command to renegotiate them.
     let pending = b"pending ordinary bytes";
     second.write_all(pending).await.unwrap();
-    wait_until(|| pair.provider.test_channel_buffers()["forwarding_receive_waiters"] == 1).await;
-    let (consumer, id, _) = &attachments[0];
-    consumer.send_terminal(id, TerminalInput::Bytes {
-        data: b"printf 'LEASE_'; printf 'PRIMED\\n'\n".to_vec(),
-    }).await.unwrap();
-    terminal_literal(consumer, id, b"LEASE_PRIMED").await;
-    let buffers = || pair.provider.test_channel_buffers();
-    wait_until(|| matches!(buffers()["terminal_receive_reserved_bytes"].as_u64(), Some(3073..=4096))).await;
-    let before = buffers();
-    assert_eq!(before["forwarding_receive_waiters"], 1);
+    wait_until(|| pair.provider.test_channel_buffers()["receive_bytes"] == WINDOW + pending.len()).await;
     timeout(IO, async {
         let command = |index: usize| {
             let (consumer, id, workspace) = &attachments[index];
             let directory = &directory;
             async move {
-                // The second connection must cross the remaining <1 KiB of
-                // unreserved space while the first connection is still open.
                 let mut data = if index == 1 { vec![b' '; 2048] } else { Vec::new() };
                 data.extend_from_slice(b"printf credited > credit-effect; printf 'CREDIT_'; printf 'RETURNED\\n'\n");
                 consumer.send_terminal(id, TerminalInput::Bytes { data }).await.unwrap();
@@ -5161,14 +5040,6 @@ async fn two_member_connections_share_and_reassign_actual_receive_credit() {
         };
         tokio::join!(command(0), command(1));
     }).await.unwrap();
-    let quota = &buffers();
-    assert!(quota["terminal_settled_epochs"].as_u64().unwrap()
-        > before["terminal_settled_epochs"].as_u64().unwrap(),
-        "the provider must see a fenced old epoch before reusing its credit: {before} -> {quota}");
-    eprintln!("MIO244 cross-connection terminal credit before={before} after={quota}");
-    assert_eq!(quota["forwarding_receive_reserved_bytes"], WINDOW);
-    assert!(quota["peak_receive_reserved_bytes"].as_u64().unwrap() > WINDOW as u64);
-    assert!(quota["peak_receive_reserved_bytes"].as_u64().unwrap() <= (WINDOW + 4096) as u64);
     pair.provider.test_limit_channel_delivery(0);
     let mut held = vec![0; WINDOW];
     timeout(IO, first_target.read_exact(&mut held)).await.unwrap().unwrap();
@@ -5180,8 +5051,16 @@ async fn two_member_connections_share_and_reassign_actual_receive_credit() {
         consumer.detach_terminal(&id).await.unwrap();
         consumer.request_terminal(provider.clone(), TerminalRequest::End { workspace }).await.unwrap();
     }
+    sequence_reply(&mut first, &mut first_target, 243).await;
+    sequence_reply(&mut second, &mut second_target, 244).await;
+    let after = pair.provider.forwarding_status();
+    for flow in flows {
+        assert!(after["flows"].as_array().unwrap().iter().any(|next| {
+            flow["channel"] == next["channel"] && flow["transport"]["connection"] == next["transport"]["connection"]
+        }));
+    }
     drop((first, first_target, second, second_target));
-    wait_until(|| pair.provider.test_channel_buffers()["receive_reserved_bytes"] == 0).await;
+    wait_until(|| pair.provider.test_channel_buffers()["receive_bytes"] == 0).await;
     other.close().await.unwrap();
     pair.close().await;
     relay.shutdown().await.unwrap();
@@ -5262,9 +5141,6 @@ async fn tcp_ready_waits_for_matching_halves_in_either_order() {
 
     for control_first in [true, false] {
         let mut data = connection.open_bi().await.unwrap();
-        // One activity byte, service byte and 25-byte attempt header.
-        let data_control = data.control();
-        data_control.configure_member_credit(27, 0, false).unwrap();
         let mut control = connection.open_business_control().await.unwrap();
         let request = ChannelRequest {
             origin: ChannelOrigin { connection: origin, stream: data.streams().0.id().into() },
@@ -5326,7 +5202,6 @@ async fn tcp_ready_waits_for_matching_halves_in_either_order() {
         }).await.unwrap();
         assert_eq!(received, outgoing);
         assert_eq!(timeout(IO, target.read(&mut byte)).await.unwrap().unwrap(), 0);
-        data_control.grant_member_receive(64);
         target.write_all(b"reverse after FIN").await.unwrap();
         target.shutdown().await.unwrap();
         assert_eq!(timeout(IO, recv.read_to_end(64)).await.unwrap().unwrap(), b"reverse after FIN");
@@ -5877,17 +5752,13 @@ async fn terminal_expiry_delivers_queued_confirmed_output_before_failure() {
         .await
         .unwrap();
     terminal_literal(&cut.pair.consumer, id, b"MIO174_PREPARED").await;
-    let arrived = || cut.pair.consumer.test_channel_buffers()["terminal_quic_arrived_offset"].as_u64().unwrap();
-    let before = arrived();
     cut.pair.consumer.send_terminal(id, TerminalInput::Bytes {
         data: b"printf 'MIO174_'; printf 'UNREAD\\n'; printf '%1024s\\n' ''; printf done > unread-produced\n".to_vec(),
     }).await.unwrap();
     let produced = directory.join(&workspace).join("unread-produced");
     wait_until(|| {
-        // The large output comes after the marker. Crossing 1 KiB on the
-        // actual terminal stream cannot be the prompt or initial input echo.
+        // The process has produced the marker and all output is taken over.
         std::fs::read(&produced).is_ok_and(|bytes| bytes == b"done")
-            && arrived() >= before + 1024
             && cut.pair.provider.test_channel_buffers()["terminal_send_bytes"] == 0
             && cut.pair.consumer.terminal_status()["queued_output_records"].as_u64().unwrap() > 0
     }).await;

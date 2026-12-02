@@ -910,7 +910,7 @@ pub struct BrowserNetwork {
     files: std::rc::Rc<files::BrowserFiles>,
     _file_owner: files::FileOwner,
     clipboard: std::rc::Rc<clipboard_host::BrowserClipboard>,
-    channel_budget: std::sync::Arc<crate::business_channel::ChannelBudget>,
+    channel_budget: std::sync::Arc<crate::business_channel::ChannelContext>,
     forwarding: std::rc::Rc<forwarding_host::BrowserForwarding>,
     web: std::rc::Rc<web_host::BrowserWeb>,
     _web_owner: web_host::WebOwner,
@@ -1321,7 +1321,7 @@ impl BrowserNetwork {
         }
         let incoming = incoming::IncomingDispatcher::start(endpoint.clone());
         gate.install_active_responder(&endpoint, &incoming);
-        let channel_budget = crate::business_channel::ChannelBudget::new(Default::default())
+        let channel_budget = crate::business_channel::ChannelContext::new(Default::default())
             .expect("default channel limits");
         let files = files::BrowserFiles::start(
             endpoint.clone(),

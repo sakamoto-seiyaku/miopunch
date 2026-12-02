@@ -1,6 +1,6 @@
 //! Real native sockets behind the existing identity, admission and service ACL.
 use crate::{
-    business_channel::{BusinessChannel, ChannelBudget, ChannelClass, ChannelError, OpenBusy, OpenOutcomeUnknown, RecoveryExpired},
+    business_channel::{BusinessChannel, ChannelContext, ChannelClass, ChannelError, OpenBusy, OpenOutcomeUnknown, RecoveryExpired},
     channel_stream::{ChannelStream, MemberPair, unavailable_replacement},
     data_stream::DataStream,
     forwarding::{self, ChannelOrigin, ChannelReady, ChannelRequest, MemberTcpOpen, Protocol, TcpMode},
@@ -111,7 +111,7 @@ pub(crate) struct NativeForwarding {
     #[cfg(feature = "nat-lab-test-hooks")]
     target_send_buffer: std::sync::atomic::AtomicUsize,
     state: Mutex<State>,
-    pub(crate) channel_budget: Arc<ChannelBudget>,
+    pub(crate) channel_budget: Arc<ChannelContext>,
     setup: tokio::sync::Mutex<()>,
     gate: crate::admission_gate::AdmissionGate,
     joined: tokio::sync::Notify,
@@ -180,7 +180,7 @@ impl NativeForwarding {
     pub fn new(gate: crate::admission_gate::AdmissionGate, policy: forwarding::ChannelPolicy, handles: Arc<std::sync::atomic::AtomicU64>) -> Result<Arc<Self>, std::io::Error> {
         Ok(Arc::new(Self {
             handles,
-            channel_budget: ChannelBudget::new(policy)?,
+            channel_budget: ChannelContext::new(policy)?,
             #[cfg(feature = "nat-lab-test-hooks")]
             channel_hooks: Default::default(),
             #[cfg(feature = "nat-lab-test-hooks")]
@@ -817,14 +817,6 @@ impl NativeClient {
     #[cfg(feature = "nat-lab-test-hooks")]
     pub fn test_channel_buffers(&self) -> Value {
         self.runtime().forwarding.channel_budget.status()
-    }
-
-    #[cfg(feature = "nat-lab-test-hooks")]
-    pub fn test_forwarding_receive_windows(&self) -> BTreeMap<String, noq_proto::MemberReceiveCredit> {
-        self.runtime().forwarding.state.lock().unwrap().flows.values().filter_map(|flow| {
-            let channel = flow.channel.as_ref()?;
-            Some((channel.clone(), flow.connection.as_ref()?.test_receive_credit()?))
-        }).collect()
     }
 
     #[cfg(feature = "nat-lab-test-hooks")]

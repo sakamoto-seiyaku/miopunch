@@ -2,7 +2,7 @@
 use super::*;
 use super::member_services::{ServiceConnection as Connection, ServiceDialer};
 use crate::{
-    business_channel::ChannelBudget,
+    business_channel::ChannelContext,
     channel_stream::ChannelStream,
     forwarding::ChannelOrigin,
     data_stream::{CHUNK_BYTES, DataStream},
@@ -282,7 +282,7 @@ pub(super) struct BrowserFiles {
     reopened: RefCell<BTreeMap<String, (ReceiveCheckpoint, JsValue)>>,
     cleared: RefCell<BTreeMap<String, file_transfer::TaskIdentity>>,
     paused_sends: RefCell<BTreeMap<String, RetainedSend>>,
-    channel_budget: Arc<ChannelBudget>,
+    channel_budget: Arc<ChannelContext>,
     channels: Arc<FileChannels<Connection>>,
     pub(super) tasks: FileTasks,
     cancel: tokio_util::sync::CancellationToken,
@@ -325,7 +325,7 @@ impl BrowserFiles {
         gate: BrowserGate,
         incoming: Rc<incoming::IncomingDispatcher>,
         budget: Duration,
-        channel_budget: Arc<ChannelBudget>,
+        channel_budget: Arc<ChannelContext>,
         lease: u32,
         network: Option<Hash>,
     ) -> Result<Rc<Self>, JsValue> {

@@ -25,7 +25,6 @@ use send::{BytesSource, Send, SendState};
 pub use send::{FinishError, WriteError};
 
 mod credit;
-pub use credit::{MemberReceiveCredit, MemberTerminalCredit};
 
 mod state;
 #[allow(unreachable_pub)] // fuzzing only
@@ -147,58 +146,6 @@ impl RecvStream<'_> {
         Ok(())
     }
 
-    /// Read the effective admitted member receive quota.
-    #[doc(hidden)]
-    pub fn member_receive_credit(&self) -> Option<MemberReceiveCredit> {
-        let credit = self.state.credit.get(&self.id)?;
-        if credit.terminal {
-            return None;
-        }
-        let recv = self.state.recv.get(&self.id)?;
-        let arrived = recv.as_ref().and_then(StreamRecv::as_open_recv).map_or(0, |stream| stream.end);
-        Some(credit.receive_status(arrived))
-    }
-
-    /// Increase the effective admitted member receive offset.
-    #[doc(hidden)]
-    pub fn grant_member_receive(&mut self, offset: u64) {
-        if let Some(credit) = self.state.credit.get_mut(&self.id) {
-            credit.grant(self.pending, self.id, offset);
-        }
-    }
-
-    /// Ask the peer to fence and return any unspent quota from this epoch.
-    #[doc(hidden)]
-    pub fn recall_member_receive(&mut self) {
-        if let Some(credit) = self.state.credit.get_mut(&self.id) {
-            credit.recall(self.pending, self.id);
-        }
-    }
-
-    /// Connection-wide receive state, independent of this stream's lifetime.
-    #[doc(hidden)]
-    pub fn member_terminal_credit(&self) -> MemberTerminalCredit {
-        self.state.terminal_credit.receive
-    }
-
-    /// Whether this stream draws payload from the connection's terminal class.
-    #[doc(hidden)]
-    pub fn is_member_terminal(&self) -> bool {
-        self.state.credit.get(&self.id).is_some_and(|credit| credit.terminal)
-    }
-
-    /// Set a connection-wide terminal payload ceiling already reserved by the node.
-    #[doc(hidden)]
-    pub fn grant_member_terminal_receive(&mut self, offset: u64) {
-        self.state.terminal_credit.grant(self.pending, offset);
-    }
-
-    /// Fence unused class credit before transferring its reservation.
-    #[doc(hidden)]
-    pub fn recall_member_terminal_receive(&mut self) {
-        self.state.terminal_credit.recall(self.pending);
-    }
-
     /// Whether this stream is still in ordered read mode.
     ///
     /// A stream switches permanently to unordered mode when [`Self::read`] is called with
@@ -249,9 +196,6 @@ impl RecvStream<'_> {
 
         let member_control = stream.member_control;
         let reset = stream.reset_code().is_some();
-        let terminal_discard = self.state.credit.get(&self.id)
-            .filter(|credit| credit.terminal && !reset && !stream.final_offset_unknown())
-            .map_or(0, |credit| stream.end.saturating_sub(stream.assembler.bytes_read().max(credit.receive_prefix)));
         let (read_credits, stop_sending) = stream.stop()?;
         if stop_sending.should_transmit() {
             self.pending.stop_sending.push(frame::StopSending {
@@ -272,7 +216,6 @@ impl RecvStream<'_> {
             self.state.consume_member_control(read_credits);
             self.state.queue_member_control_consumed(self.pending);
         }
-        self.state.account_terminal_receive(0, terminal_discard);
 
         if self.state.add_read_credits(read_credits).should_transmit() {
             self.pending.max_data = true;
@@ -369,31 +312,6 @@ impl<'a> SendStream<'a> {
         }
     }
 
-    /// Whether a blocked write generated a member flow-credit update.
-    #[doc(hidden)]
-    pub fn member_send_credit_pending(&self) -> bool {
-        self.state.credit.get(&self.id).is_some_and(|credit| {
-            self.pending.member_credit.iter().any(|entry| {
-                entry.id == self.id || (credit.terminal
-                    && entry.operation.into_inner() == crate::frame::MemberCredit::TERMINAL_NEED)
-            })
-        })
-    }
-
-    /// Opt in one admitted MioCube stream to explicit transport credit.
-    #[doc(hidden)]
-    pub fn configure_member_credit(&mut self, send_prefix: u64, receive_prefix: u64, terminal: bool) -> Result<(), crate::TransportError> {
-        assert!(self.state.bi_control_reserve, "member connection required");
-        if self.state.recv.get(&self.id).and_then(Option::as_ref)
-            .and_then(StreamRecv::as_open_recv).is_some_and(|stream| stream.end > receive_prefix)
-        {
-            return Err(crate::TransportError::FLOW_CONTROL_ERROR("business payload arrived before carrier admission"));
-        }
-        let previous = self.state.credit.insert(self.id, credit::Credit::new(send_prefix, receive_prefix, terminal));
-        assert!(previous.is_none(), "configure member carrier only once");
-        Ok(())
-    }
-
     /// Actual write limits for an explicitly opted-in integration diagnostic.
     #[cfg(feature = "miopunch-test-hooks")]
     #[doc(hidden)]
@@ -452,30 +370,7 @@ impl<'a> SendStream<'a> {
         if let Some(code) = stream.stop_reason {
             return Err(WriteError::Stopped(code));
         }
-        let mut limit = StreamsState::stream_write_limit(stream, ordinary, control);
-        let mut terminal_prefix = None;
-        if let Some(credit) = self.state.credit.get_mut(&self.id) {
-            let wanted = source.wanted();
-            let lease = if credit.terminal {
-                let offset = stream.offset();
-                let prefix = credit.send_prefix.saturating_sub(offset);
-                terminal_prefix = Some(prefix);
-                let cap = credit.terminal_send_limit(offset);
-                if limit > prefix && cap > prefix && stream.max_data > offset + prefix {
-                    let wanted = wanted.saturating_sub(prefix).min(cap - prefix);
-                    cap.min(prefix + self.state.terminal_credit.write_limit(self.pending, self.id, wanted))
-                } else {
-                    cap.min(prefix)
-                }
-            } else {
-                credit.send_limit(self.pending, self.id, stream.offset(), wanted)
-            };
-            if limit != 0 && lease == 0 && wanted != 0 && (!credit.terminal || stream.max_data > stream.offset()) {
-                // A GRANT wakes this writer; ordinary MAX_DATA or ACKs do not.
-                return Err(WriteError::Blocked);
-            }
-            limit = limit.min(lease);
-        }
+        let limit = StreamsState::stream_write_limit(stream, ordinary, control);
         if limit == 0 {
             trace!(
                 stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
@@ -489,9 +384,6 @@ impl<'a> SendStream<'a> {
         }
 
         let written = stream.write(source, limit)?;
-        if let Some(prefix) = terminal_prefix {
-            self.state.terminal_credit.submitted(self.id, (written.bytes as u64).saturating_sub(prefix));
-        }
         self.state.data_sent += written.bytes as u64;
         self.state.unacked_data += written.bytes as u64;
         if stream.member_control {
@@ -518,7 +410,6 @@ impl<'a> SendStream<'a> {
     ///
     /// [`StreamEvent::Finished`]: crate::StreamEvent::Finished
     pub fn finish(&mut self) -> Result<(), FinishError> {
-        self.state.terminal_credit.cancel_write(self.id, self.pending);
         let max_send_data = self.state.max_send_data(self.id);
         let stream = self
             .state
@@ -538,7 +429,6 @@ impl<'a> SendStream<'a> {
     /// # Panics
     /// - when applied to a receive stream
     pub fn reset(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
-        self.state.terminal_credit.cancel_write(self.id, self.pending);
         let max_send_data = self.state.max_send_data(self.id);
         let stream = self
             .state
@@ -825,8 +715,6 @@ pub enum StreamEvent {
         /// Directionality for which streams are newly available
         dir: Dir,
     },
-    /// Shared terminal receive offsets or wire credit changed.
-    MemberTerminalCredit,
 }
 
 /// Indicates whether a frame needs to be transmitted

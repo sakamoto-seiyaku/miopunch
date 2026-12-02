@@ -19,7 +19,7 @@ use tokio::{
 };
 
 use crate::{
-    business_channel::ChannelBudget,
+    business_channel::ChannelContext,
     channel_stream::MemberPair,
     data_stream::{CHUNK_BYTES, DataStream},
     file_transfer::{
@@ -734,7 +734,7 @@ pub(crate) struct NativeFiles {
     jobs: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     generation: AtomicU64,
     dials: PeerDials,
-    channel_budget: Arc<ChannelBudget>,
+    channel_budget: Arc<ChannelContext>,
     paused_sends: Mutex<BTreeMap<String, RetainedSend>>,
     channels: Arc<FileChannels<ServiceTransport>>,
     receivers: Mutex<BTreeMap<(usize, Option<u64>), ServiceTransport>>,
@@ -770,7 +770,7 @@ impl Drop for ReceiveOwner {
 impl NativeFiles {
     pub fn open(
         gate: crate::admission_gate::AdmissionGate,
-        channel_budget: Arc<ChannelBudget>,
+        channel_budget: Arc<ChannelContext>,
         profile: &Path,
         local_invitation: Option<Hash>,
     ) -> io::Result<Self> {

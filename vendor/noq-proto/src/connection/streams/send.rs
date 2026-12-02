@@ -177,9 +177,6 @@ impl<'a> BytesArray<'a> {
 }
 
 impl<'a> BytesSource<'a> for BytesArray<'a> {
-    fn wanted(&self) -> u64 {
-        self.chunks[self.consumed..].iter().map(|chunk| chunk.len() as u64).sum()
-    }
     fn pop_chunk<'b>(&'b mut self, limit: usize) -> (impl BytesOrSlice<'b>, usize)
     where
         'a: 'b,
@@ -228,9 +225,6 @@ impl<'a> ByteSlice<'a> {
 }
 
 impl<'a> BytesSource<'a> for ByteSlice<'a> {
-    fn wanted(&self) -> u64 {
-        self.data.len() as u64
-    }
     fn pop_chunk<'b>(&'b mut self, limit: usize) -> (impl BytesOrSlice<'b>, usize)
     where
         'a: 'b,
@@ -253,8 +247,6 @@ impl<'a> BytesSource<'a> for ByteSlice<'a> {
 /// The purpose of this data type is to defer conversion as long as possible,
 /// so that no heap allocation is required in case no data is writable.
 pub(super) trait BytesSource<'a> {
-    fn wanted(&self) -> u64;
-
     /// Returns the next chunk from the source of owned chunks.
     ///
     /// This method will consume parts of the source.

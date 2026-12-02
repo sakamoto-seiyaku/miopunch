@@ -74,7 +74,6 @@ pub use proto::{
 #[cfg(feature = "qlog")]
 pub use proto::{QlogConfig, QlogFactory, QlogFileFactory};
 #[doc(hidden)]
-pub use proto::MemberTerminalCredit;
 #[cfg(feature = "rustls")]
 pub use rustls;
 pub use udp;

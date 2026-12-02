@@ -1033,7 +1033,7 @@ mod projection_tests {
         let mut services = NativeServices::load(&node).await.unwrap();
         let files = Arc::new(NativeFiles::open(
             node.admission_gate().clone(),
-            crate::business_channel::ChannelBudget::new(Default::default()).unwrap(),
+            crate::business_channel::ChannelContext::new(Default::default()).unwrap(),
             &node.directory,
             None,
         ).unwrap());
@@ -1120,7 +1120,7 @@ mod projection_tests {
         let mut services = NativeServices::load(&node).await.unwrap();
         let files = Arc::new(NativeFiles::open(
             node.admission_gate().clone(),
-            crate::business_channel::ChannelBudget::new(Default::default()).unwrap(),
+            crate::business_channel::ChannelContext::new(Default::default()).unwrap(),
             &node.directory,
             None,
         ).unwrap());
@@ -1203,7 +1203,7 @@ mod projection_tests {
         let mut services = NativeServices::load(&node).await.unwrap();
         let files = Arc::new(NativeFiles::open(
             node.admission_gate().clone(),
-            crate::business_channel::ChannelBudget::new(Default::default()).unwrap(),
+            crate::business_channel::ChannelContext::new(Default::default()).unwrap(),
             &node.directory,
             None,
         ).unwrap());

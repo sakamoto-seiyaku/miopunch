@@ -748,16 +748,8 @@ pub(crate) struct MemberCredit {
 impl MemberCredit {
     const fn get_type(self) -> FrameType { FrameType::MemberCredit }
 
-    pub const NEED: u64 = 0;
-    pub const GRANT: u64 = 1;
-    pub const RECALL: u64 = 2;
-    pub const SETTLED: u64 = 3;
+    // Retain this operation and its wire value for the dedicated control pool.
     pub const CONTROL_CONSUMED: u64 = 4;
-    pub const TERMINAL_NEED: u64 = 5;
-    pub const TERMINAL_GRANT: u64 = 6;
-    pub const TERMINAL_RECALL: u64 = 7;
-    pub const TERMINAL_SETTLED: u64 = 8;
-    pub const TERMINAL_WITHDRAW: u64 = 9;
 }
 
 impl FrameStruct for MemberCredit {

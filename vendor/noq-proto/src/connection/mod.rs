@@ -98,7 +98,6 @@ pub use stats::{ConnectionStats, FrameStats, PathAcknowledgment, PathStats, UdpS
 mod streams;
 #[cfg(feature = "miopunch-test-hooks")]
 pub use streams::SendStreamFlowState;
-pub use streams::{MemberReceiveCredit, MemberTerminalCredit};
 #[cfg(fuzzing)]
 pub use streams::StreamsState;
 #[cfg(not(fuzzing))]
@@ -3585,6 +3584,11 @@ impl Connection {
         self.streams.max_concurrent(dir)
     }
 
+    /// Configured capacity of the transport's outgoing byte buffer.
+    pub fn send_window(&self) -> u64 {
+        self.streams.send_window()
+    }
+
     /// See [`TransportConfig::send_window()`]
     pub fn set_send_window(&mut self, send_window: u64) {
         self.streams.set_send_window(send_window);
@@ -5939,8 +5943,7 @@ impl Connection {
                     self.streams.received_max_stream_data(id, offset)?;
                 }
                 Frame::MemberCredit(frame) => {
-                    let pending = &mut self.spaces[SpaceId::Data].pending;
-                    self.streams.received_member_credit(frame, pending)?;
+                    self.streams.received_member_credit(frame)?;
                 }
                 Frame::MaxStreams(frame::MaxStreams { dir, count }) => {
                     self.streams.received_max_streams(dir, count)?;

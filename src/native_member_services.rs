@@ -359,12 +359,6 @@ impl ServiceTransport {
         true
     }
 
-    #[cfg(feature = "nat-lab-test-hooks")]
-    pub(crate) fn test_receive_credit(&self) -> Option<noq_proto::MemberReceiveCredit> {
-        let Self::Member(flow) = self else { return None };
-        flow.control.member_receive_credit()
-    }
-
     pub(crate) fn same_flow(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Legacy(a), Self::Legacy(b)) => a.stable_id() == b.stable_id(),

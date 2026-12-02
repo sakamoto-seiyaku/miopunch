@@ -290,10 +290,6 @@ pub(crate) struct MemberPair {
 }
 
 impl MemberPair {
-    // Activity tag, service tag, and Attempt identity only. Payload has no
-    // implicit stream credit, regardless of the connection transport params.
-    const DATA_PREFIX: u64 = 2 + Attempt::LEN as u64;
-
     pub(crate) fn origin(
         connection: &MemberConnection,
         service: MemberService,
@@ -325,11 +321,6 @@ impl MemberPair {
             .await?;
         data.fence_opening(REPLACE_CARRIER.into());
         let (send, _) = data.streams();
-        send.control().configure_member_credit(
-            MemberPair::DATA_PREFIX,
-            0,
-            service == MemberService::TerminalChannel,
-        )?;
         let request = match previous {
             Some(request) => request.next_attempt()?,
             None => ChannelRequest::new(Self::origin(connection, service, send.id().into())?),
@@ -451,11 +442,6 @@ impl Pairings {
         } else {
             (stream, other)
         };
-        data.streams().0.control().configure_member_credit(
-            0,
-            MemberPair::DATA_PREFIX,
-            service == MemberService::TerminalChannel,
-        )?;
         data.claim_paired_business(service as u8, attempt.id)?;
         Ok(Some(MemberPair {
             data,

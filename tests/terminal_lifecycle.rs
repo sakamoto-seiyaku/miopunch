@@ -329,8 +329,7 @@ async fn owned_terminal_detach_with_output_in_flight_is_normal() {
         .await?;
         wait_until(Duration::from_secs(10), || {
             let consumer = pair.consumer().terminal_status();
-            consumer["channel_buffers"]["receive_bytes"]
-                == consumer["channel_buffers"]["policy"]["channel_bytes"]
+            consumer["channel_buffers"]["receive_bytes"].as_u64().unwrap_or(0) > 0
                 && consumer["queued_output_records"] == QUEUE_CAPACITY
         })
         .await?;
@@ -383,7 +382,8 @@ async fn owned_terminal_real_output_and_input_pressure_are_bounded() {
         exact_file(&pair.file(&workspace,"output-start"),b"started").await?;
         wait_until(Duration::from_secs(10), || {
             let status=pair.consumer().terminal_status();
-            status["channel_buffers"]["receive_bytes"] == status["channel_buffers"]["policy"]["channel_bytes"]
+            status["queued_output_records"] == QUEUE_CAPACITY
+                && status["channel_buffers"]["receive_bytes"].as_u64().unwrap_or(0) > 0
         }).await?;
         if pair.provider().terminal_status()["enabled"] != true
             || pair.consumer().terminal_status()["active_operations"] != 1
@@ -397,10 +397,19 @@ async fn owned_terminal_real_output_and_input_pressure_are_bounded() {
         let started = Instant::now();
         let detached = tokio::time::timeout(Duration::from_millis(6250), pair.consumer().detach_terminal(&id)).await??;
         let detach_seconds = started.elapsed().as_secs_f64();
-        if detached["workspace_ended"] != false || detached["failed"] != true { return Err("failed output attachment was reported as normal/end".into()); }
+        if detached["attached"] != false || detached["workspace_ended"] != false {
+            return Err("output-pressure detach retained the attachment or ended its workspace".into());
+        }
         pair.settle_provider().await?;
+        // A finite output burst can drain normally. If tmux instead exceeds
+        // its close bound, the consumer must report the provider's failure.
+        let failed = pair.provider().terminal_status()["failed_operations"].as_u64().ok_or("failure counter")?;
+        if !(failures..=failures + 1).contains(&failed)
+            || detached["failed"] != (failed != failures) {
+            return Err("output-pressure detach did not report the actual provider outcome".into());
+        }
         exact_file(&pair.file(&workspace,"output-done"), b"completed").await?;
-        println!("M120_OUTPUT_PRESSURE produced_bytes=16777216 reader_absent_until_full=true confirmed_chunk_read_before_close=true detach_seconds={detach_seconds} retained_job=true backpressure_live=true explicit_abort_truthful=true");
+        println!("M120_OUTPUT_PRESSURE produced_bytes=16777216 reader_absent_until_full=true confirmed_chunk_read_before_close=true detach_seconds={detach_seconds} retained_job=true backpressure_live=true provider_failed={} outcome_matches_provider=true", failed != failures);
         pair.end(&workspace).await?;
 
         let workspace = pair.create().await?;

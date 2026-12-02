@@ -2019,8 +2019,6 @@ pub(crate) struct State {
     endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
     pub(crate) blocked_writers: FxHashMap<StreamId, Waker>,
     pub(crate) blocked_readers: FxHashMap<StreamId, Waker>,
-    pub(crate) retiring_member_readers: FxHashMap<StreamId, Waker>,
-    pub(crate) terminal_credit_waker: Option<Waker>,
     pub(crate) stopped: FxHashMap<StreamId, Arc<Notify>>,
     /// Always set to Some before the connection becomes drained
     pub(crate) error: Option<ConnectionError>,
@@ -2088,8 +2086,6 @@ impl State {
             endpoint_events,
             blocked_writers: FxHashMap::default(),
             blocked_readers: FxHashMap::default(),
-            retiring_member_readers: FxHashMap::default(),
-            terminal_credit_waker: None,
             stopped: FxHashMap::default(),
             open_path: FxHashMap::default(),
             error: None,
@@ -2326,7 +2322,6 @@ impl State {
                         // `ZeroRttRejected` errors.
                         wake_all(&mut self.blocked_writers);
                         wake_all(&mut self.blocked_readers);
-                        wake_all(&mut self.retiring_member_readers);
                         wake_all_notify(&mut self.stopped);
                     }
                 }
@@ -2352,12 +2347,6 @@ impl State {
                 }
                 Stream(StreamEvent::Readable { id }) => {
                     wake_stream(id, &mut self.blocked_readers);
-                    wake_stream(id, &mut self.retiring_member_readers);
-                }
-                Stream(StreamEvent::MemberTerminalCredit) => {
-                    if let Some(waker) = self.terminal_credit_waker.take() {
-                        waker.wake();
-                    }
                 }
                 Stream(StreamEvent::Available { dir }) => {
                     // Might mean any number of streams are ready, so we wake up everyone
@@ -2489,7 +2478,6 @@ impl State {
         }
         wake_all(&mut self.blocked_writers);
         wake_all(&mut self.blocked_readers);
-        wake_all(&mut self.retiring_member_readers);
         shared.stream_budget_available[Dir::Uni as usize].notify_waiters();
         shared.stream_budget_available[Dir::Bi as usize].notify_waiters();
         shared.stream_incoming[Dir::Uni as usize].notify_waiters();

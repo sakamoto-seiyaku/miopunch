@@ -1,6 +1,6 @@
 //! Terminal service ownership, using the existing admitted connection and ACL.
 use crate::{
-    business_channel::{BusinessChannel, ChannelBudget, ChannelClass, ChannelError, OpenBusy, OpenReceiptLost, RecoveryExpired},
+    business_channel::{BusinessChannel, ChannelContext, ChannelClass, ChannelError, OpenBusy, OpenReceiptLost, RecoveryExpired},
     channel_stream::{ChannelStream, accept_scoped_terminal, unavailable_replacement},
     data_stream::DataStream,
     forwarding::{ChannelOrigin, ChannelReady, ChannelRequest},
@@ -71,7 +71,7 @@ pub(crate) struct NativeTerminal {
     tasks: AsyncMutex<JoinSet<()>>,
     configuring: AsyncMutex<()>,
     joined: Notify,
-    budget: Arc<ChannelBudget>,
+    budget: Arc<ChannelContext>,
     #[cfg(feature = "nat-lab-test-hooks")]
     pub(crate) pairing_fault: crate::channel_stream::PairingFault,
     #[cfg(feature = "nat-lab-test-hooks")]
@@ -129,7 +129,7 @@ impl Drop for Operation {
 impl NativeTerminal {
     pub fn new(
         gate: crate::admission_gate::AdmissionGate,
-        budget: Arc<ChannelBudget>,
+        budget: Arc<ChannelContext>,
         handles: Arc<std::sync::atomic::AtomicU64>,
     ) -> Arc<Self> {
         Arc::new(Self {
