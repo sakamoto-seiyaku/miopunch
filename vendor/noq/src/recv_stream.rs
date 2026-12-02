@@ -350,6 +350,7 @@ impl RecvStream {
     pub async fn received_reset(&mut self) -> Result<Option<VarInt>, ResetError> {
         poll_fn(|cx| {
             let mut conn = self.conn.lock_without_waking("RecvStream::reset");
+            conn.blocked_readers.remove(&self.stream);
             if self.is_0rtt && conn.check_0rtt().is_err() {
                 return Poll::Ready(Err(ResetError::ZeroRttRejected));
             }
@@ -403,6 +404,9 @@ impl RecvStream {
         }
 
         let mut conn = self.conn.lock_without_waking("RecvStream::poll_read");
+        // A cancelled read or reset observer may have left its waker behind.
+        // Only a pending operation needs a blocked-reader entry.
+        conn.blocked_readers.remove(&self.stream);
         if self.is_0rtt {
             conn.check_0rtt().map_err(|()| ReadError::ZeroRttRejected)?;
         }

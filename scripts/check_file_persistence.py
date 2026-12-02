@@ -82,7 +82,9 @@ class PersistenceRunner(ResumeRunner):
             if isinstance(sender, str):
                 receiver.call("service_sync", address=dict(id=self.browser_nodes[sender], addrs=[{"Relay": self.relay_url}]))
             else:
-                sender.call("service_sync", address=receiver.address)
+                address = dict(id=self.browser_nodes[receiver], addrs=[{"Relay": self.relay_url}]) \
+                    if isinstance(receiver, str) else receiver.address
+                sender.call("service_sync", address=address)
         if isinstance(sender, str):
             assert json.loads(self.browser.call(sender, "ping", receiver.node))["reply"] == "PONG"
         else:
@@ -229,6 +231,9 @@ class PersistenceRunner(ResumeRunner):
         self.record(receiver.label, "continued_reopened_directory_task", {"offset": paused["bytes"], "created_before_ownership_record": bool(fence), "sender": sent, "receiver": saved})
 
     def chromium(self):
+        if self.args.case == "before-save":
+            self.interrupted_after_takeover_before_save()
+            return
         if self.args.case in ("native-save-fence", "browser-save-fence"):
             self.saved_without_receipt(self.args.case == "browser-save-fence")
             return
@@ -325,6 +330,51 @@ class PersistenceRunner(ResumeRunner):
                 assert self.hash_file(saved["local_path"], False) == expected
             self.record("mixed", "continued_reopened_chromium_task", {"case": case, "offset": offset, "sender": sent, "receiver": saved})
 
+    def interrupted_after_takeover_before_save(self):
+        native = self.native_creator("sender-before-save")
+        browser = self.browser_member(native, "receiver-before-save")
+        self.browser.call(browser, "enable_files")
+        address = dict(id=self.browser_nodes[browser], addrs=[{"Relay": self.relay_url}])
+        native.call("service_sync", address=address)
+        name = "taken-over-not-saved.bin"
+        source, expected = self.generate(native, name, 4 * 1024**2 + 23)
+        self.browser.call(browser, "file_hold_save")
+        task = self.send(native, browser, source)
+        try:
+            receiving = self.wait_task(browser, task, terminal=False, state="saving")
+            deadline = time.monotonic() + 10
+            while True:
+                sending = self.task(native, task)
+                if sending["bytes"] == expected["size"] and sending["transport"]["channel_unconfirmed_bytes"] == 0:
+                    break
+                assert time.monotonic() < deadline, sending
+                time.sleep(0.02)
+            assert sending["state"] != "complete" and sending["receipt"] is None, sending
+            assert receiving["bytes"] == expected["size"] and receiving["receipt"] is None, receiving
+            assert name not in self.browser.call(browser, "file_list")
+            self.record("mixed", "takeover_before_storage_publication", dict(
+                task=task, sender=sending, receiver=receiving))
+        except BaseException:
+            self.browser.call(browser, "file_release_save")
+            raise
+
+        self.kill_native(native)
+        self.reopen_browser(browser, task, True)
+        native = self.reopen_native(native, "before-save")
+        paused, received = self.advance_to_pause(native, browser, task, both_reopened=True)
+        assert paused["receipt"] is None and received["receipt"] is None
+        assert self.browser.call(browser, "file_partial_size", task) == expected["size"]
+        assert name not in self.browser.call(browser, "file_list")
+        self.browser.call(browser, "enable_files")
+        native.call("file_continue", task=task)
+        sent, saved = self.complete_pair(native, browser, task, 2)
+        assert sent["transport"]["channel_id"] != sending["transport"]["channel_id"]
+        assert sent["resumed_bytes"] == saved["resumed_bytes"] == expected["size"]
+        assert saved["receipt"] == dict(id=task, saved_name=name, **expected)
+        assert self.browser.call(browser, "file_hash", name, False) == expected
+        self.record("mixed", "explicit_continue_saves_previously_taken_over_bytes", dict(
+            sender=sent, receiver=saved, independent_readback=expected))
+
     def saved_without_receipt(self, browser_receives):
         name = "published-before-receipt.bin"
         if browser_receives:
@@ -384,6 +434,6 @@ if __name__ == "__main__":
     def configure(parser):
         parser.add_argument("--case", choices=["sender", "receiver", "both", "close", "directory", "tree-entry-fence",
                                                "browser-sender", "browser-receiver", "both-with-handle",
-                                               "native-save-fence", "browser-save-fence"])
+                                               "before-save", "native-save-fence", "browser-save-fence"])
 
     main(PersistenceRunner, "file-persistence", configure)
