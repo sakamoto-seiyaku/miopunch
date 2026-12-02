@@ -1,6 +1,8 @@
 # RustDesk 媒体抽取与 Windows 三编码器串流：Goal 计划与执行提示词
 
-2026-12-01 启动。当前进展、部署件和接续条件见 [实测记录](../evidence/windows-streaming-prototype/README.md#当前状态)。
+2026-12-01 启动。2026-12-02 用户确认本阶段以两台 Windows 设备之间显示真实远端桌面为止。三种编码均已实测硬编、硬解和 UDP 直连；数据、已知问题和部署件见 [实测记录](../evidence/windows-streaming-prototype/README.md#当前状态)。
+
+以下保留原计划与完整验收门槛，供将来恢复时使用；本次阶段收尾不代表完成了这些验收。
 
 ## Goal 目标
 

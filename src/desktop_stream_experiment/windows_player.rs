@@ -58,17 +58,25 @@ pub async fn play_windows_view<D: WindowsVideoDecoder + 'static>(
     let closed = window.closed();
     let (mut generation, _) = window.next_generation()?;
     let open_decoder = Arc::new(open_decoder);
+    let first_open_deadline = watch_started + crate::connection_budget::DEFAULT;
     let mut reconnecting = false;
+    let mut retrying = false;
     let result = 'watch: loop {
         let dial_target = target.clone();
-        let reopening = reconnecting;
-        let open = async move {
-            if reopening {
+        let attempt = async move {
+            if retrying {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
             client
                 .open_experimental_desktop_stream(dial_target, codec)
                 .await
+        };
+        let open = async move {
+            if reconnecting {
+                attempt.await
+            } else {
+                tokio::time::timeout_at(first_open_deadline, attempt).await?
+            }
         };
         tokio::pin!(open);
         let viewer = loop {
@@ -85,8 +93,23 @@ pub async fn play_windows_view<D: WindowsVideoDecoder + 'static>(
             };
             match result {
                 Ok(viewer) => break viewer,
-                Err(error) if reconnecting && retry_open(&error) => continue 'watch,
-                Err(error) => break 'watch Err(error),
+                Err(error) => {
+                    let can_retry = if reconnecting {
+                        retry_open(&error)
+                    } else {
+                        // The sender can retire a stale stream before the
+                        // first readiness reply reaches this viewer.
+                        Instant::now() < first_open_deadline
+                            && error
+                                .downcast_ref::<io::Error>()
+                                .is_some_and(|error| error.kind() == io::ErrorKind::TimedOut)
+                    };
+                    if !can_retry {
+                        break 'watch Err(error);
+                    }
+                    retrying = true;
+                    continue 'watch;
+                }
             }
         };
         let evidence = evidence_directory
@@ -123,6 +146,7 @@ pub async fn play_windows_view<D: WindowsVideoDecoder + 'static>(
             Ok(()) => break Ok(()),
             Err(AttemptError::Stream(error)) if interrupted(&error) => {
                 reconnecting = true;
+                retrying = true;
             }
             Err(AttemptError::Stream(error) | AttemptError::Local(error)) => {
                 break Err(error.into());
@@ -267,13 +291,30 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
         result
     });
     let closed = window.closed();
+    let mut path_trace = evidence.as_ref().map(|_| Timeline::new());
+    let path_evidence = evidence
+        .as_ref()
+        .map(|evidence| (viewer.transport.clone(), evidence.watch_started));
+    let paths = &mut path_trace;
     let (video, controls) = viewer.parts();
     let receive = async move {
+        let mut next_path_sample = Instant::now();
         loop {
             let frame = ReceivedFrame {
                 frame: video.next().await?,
                 received: Instant::now(),
             };
+            if frame.received >= next_path_sample
+                && let (Some((transport, started)), Some(paths)) = (&path_evidence, &mut *paths)
+            {
+                let status = transport.status();
+                paths.record(json!({
+                    "viewer_received_us": micros(frame.received.duration_since(*started)),
+                    "sequence": frame.frame.sequence,
+                    "paths": status["paths"],
+                }));
+                next_path_sample = frame.received + Duration::from_secs(1);
+            }
             if encoded.send(frame).await.is_err() {
                 // The worker is authoritative about why decode ended.
                 return std::future::pending::<io::Result<()>>().await;
@@ -313,7 +354,7 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
     };
     let next_generation = window.next_generation();
     // End the old QUIC stream promptly, before waiting for a native decode
-    // call; the sender drops any held input while the viewer goes blank.
+    // call; the sender drops any held input while the viewer waits for live video.
     drop(viewer);
     stop.cancel();
     let (next_generation, paints) = match next_generation {
@@ -325,12 +366,17 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
             return Err(AttemptError::Local(error));
         }
     };
-    let paint_write = match (paints, evidence) {
-        (Some(paints), Some(evidence)) => Some(tokio::task::spawn_blocking(move || {
-            paints.write(&evidence.directory.join("painted.json"))
-        })),
-        _ => None,
-    };
+    let evidence_write = evidence.map(|evidence| {
+        tokio::task::spawn_blocking(move || {
+            let paint_result = paints
+                .map(|paints| paints.write(&evidence.directory.join("painted.json")))
+                .transpose();
+            let path_result = path_trace
+                .map(|paths| paths.write(&evidence.directory.join("member-paths.json")))
+                .transpose();
+            paint_result.and(path_result).map(|_| ())
+        })
+    });
     let mut worker = Ok(());
     if !worker_ended {
         worker = decode
@@ -338,7 +384,7 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
             .map_err(io::Error::other)
             .and_then(|result| result);
     }
-    if let Some(write) = paint_write {
+    if let Some(write) = evidence_write {
         write
             .await
             .map_err(io::Error::other)

@@ -19,8 +19,8 @@ use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, DIB_RGB_COLORS, EndPaint,
-        FillRect, GDI_ERROR, GdiFlush, GetStockObject, InvalidateRect, PAINTSTRUCT, SRCCOPY,
-        ScreenToClient, StretchDIBits,
+        FillRect, GDI_ERROR, GdiFlush, GetStockObject, HALFTONE, InvalidateRect, PAINTSTRUCT,
+        SRCCOPY, ScreenToClient, SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
     },
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
@@ -236,6 +236,7 @@ struct WindowState {
     waiting_title: Vec<u16>,
     generation: Cell<u64>,
     frame: RefCell<Option<Arc<BgraFrame>>>,
+    last_painted: RefCell<Option<Arc<BgraFrame>>>,
     presented: Cell<Option<u64>>,
     keys: RefCell<BTreeSet<u16>>,
     buttons: Cell<u8>,
@@ -333,16 +334,54 @@ impl WindowState {
             self.fail(io::Error::last_os_error());
             return;
         }
-        unsafe {
-            FillRect(dc, &paint.rcPaint, GetStockObject(BLACK_BRUSH));
-        }
-        let frame = self.frame.borrow().clone();
-        let mut shown = None;
         let current = self.shared.image.lock().unwrap().generation == self.generation.get();
-        if current
-            && let Some(frame) = frame
-            && let Some(rect) = self.viewport(window)
-        {
+        let live = self.frame.borrow().as_ref().filter(|_| current).cloned();
+        // A reconnect retains only the last picture already shown. It stays
+        // visible under the waiting title and cannot acknowledge or enable input.
+        let display = live.clone().or_else(|| self.last_painted.borrow().clone());
+        let mut client = RECT::default();
+        let viewport = display.as_ref().and_then(|frame| {
+            if unsafe { GetClientRect(window, &mut client) } == 0 {
+                return None;
+            }
+            image_rect(client.right, client.bottom, frame.width, frame.height)
+        });
+        let mut shown = None;
+        if let (Some(frame), Some(rect)) = (display, viewport) {
+            // Use averaged RGB when resizing the decoded image. GDI's
+            // monochrome stretch mode can turn white glyphs on dark pixels black.
+            if (rect.right - rect.left != frame.width as i32
+                || rect.bottom - rect.top != frame.height as i32)
+                && unsafe {
+                    SetStretchBltMode(dc, HALFTONE as i32) == 0
+                        || SetBrushOrgEx(dc, rect.left, rect.top, null_mut()) == 0
+                }
+            {
+                unsafe { EndPaint(window, &paint) };
+                self.fail(io::Error::other(
+                    "could not configure color-preserving window scaling",
+                ));
+                return;
+            }
+            // Painting black inside the video rectangle before every blit can
+            // expose a black frame to the compositor. Clear only the gutters.
+            let brush = unsafe { GetStockObject(BLACK_BRUSH) };
+            for (left, top, right, bottom) in [
+                (0, 0, client.right, rect.top),
+                (0, rect.bottom, client.right, client.bottom),
+                (0, rect.top, rect.left, rect.bottom),
+                (rect.right, rect.top, client.right, rect.bottom),
+            ] {
+                if left < right && top < bottom {
+                    let gutter = RECT {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    };
+                    unsafe { FillRect(dc, &gutter, brush) };
+                }
+            }
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -375,14 +414,18 @@ impl WindowState {
             if lines == 0 || lines == GDI_ERROR || unsafe { GdiFlush() } == 0 {
                 self.fail(io::Error::other("BGRA window drawing failed"));
             } else {
-                shown = Some(frame.sequence);
+                shown = live;
             }
+        } else {
+            unsafe { FillRect(dc, &paint.rcPaint, GetStockObject(BLACK_BRUSH)) };
         }
         unsafe {
             EndPaint(window, &paint);
         }
-        if let Some(sequence) = shown {
+        if let Some(frame) = shown {
             let painted = Instant::now();
+            let sequence = frame.sequence;
+            self.last_painted.replace(Some(frame));
             let previous = self.presented.replace(Some(sequence));
             if previous == Some(sequence) {
                 return;
@@ -423,6 +466,7 @@ fn run_window(
         waiting_title,
         generation: Cell::new(0),
         frame: RefCell::new(None),
+        last_painted: RefCell::new(None),
         presented: Cell::new(None),
         keys: RefCell::new(BTreeSet::new()),
         buttons: Cell::new(0),
@@ -938,6 +982,7 @@ mod tests {
             waiting_title: Vec::new(),
             generation: Cell::new(3),
             frame: RefCell::new(None),
+            last_painted: RefCell::new(None),
             presented: Cell::new(None),
             keys: RefCell::new(BTreeSet::from([0x04, 0xe0])),
             buttons: Cell::new(1),
