@@ -1179,7 +1179,7 @@ impl Bbr3 {
         };
         if has_newest_sample
             && let Some(rate_sample) = self.rs
-            && rate_sample.rtt >= Duration::from_secs(0)
+            && rate_sample.rtt > Duration::ZERO
             && (rate_sample.rtt < self.probe_rtt_min_delay || self.probe_rtt_expired)
         {
             self.probe_rtt_min_delay = rate_sample.rtt;
@@ -1322,6 +1322,7 @@ impl Bbr3 {
         if self.inflight == 0 && self.app_limited != 0 {
             self.idle_restart = true;
             self.extra_acked_interval_start = Some(now);
+            self.extra_acked_delivered = 0;
             match self.state {
                 BbrState::ProbeBw(_) => {
                     self.set_pacing_rate_with_gain(1.0);
@@ -1836,9 +1837,15 @@ impl Bbr3 {
             let has_valid_bw_sample = if has_newest_sample {
                 rate_sample.interval = Ord::max(rate_sample.send_elapsed, rate_sample.ack_elapsed);
                 rate_sample.delivered = self.delivered.saturating_sub(rate_sample.prior_delivered);
+                let min_rtt_floor = if self.min_rtt == Duration::from_secs(u64::MAX) {
+                    rate_sample.rtt
+                } else {
+                    self.min_rtt
+                };
                 let valid = rate_sample.interval != Duration::ZERO
-                    && (rate_sample.interval >= self.min_rtt
-                        || self.min_rtt == Duration::from_secs(u64::MAX));
+                    && rate_sample.rtt > Duration::ZERO
+                    && min_rtt_floor > Duration::ZERO
+                    && rate_sample.interval >= min_rtt_floor;
                 rate_sample.delivery_rate = if valid {
                     rate_sample.delivered as f64 / rate_sample.interval.as_secs_f64()
                 } else {
@@ -7439,5 +7446,108 @@ mod test {
         bbr.in_recovery = true;
         bbr.on_spurious_congestion_event();
         assert_eq!(bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Cruise));
+    }
+
+    #[test]
+    fn restart_from_idle_resets_extra_acked_delivered_and_bounds_cwnd() {
+        let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), 1452);
+        let t0 = Instant::now();
+        let rtt_dur = Duration::from_millis(1);
+        let mut rtt = RttEstimator::new(rtt_dur);
+        rtt.update(Duration::ZERO, rtt_dur);
+
+        // Drive the connection into ProbeBW with a ~75 MB/s, ~1 ms RTT LAN path,
+        // repeatedly hitting inflight == 0 with app_limited == true every 2 ms.
+        // Without resetting `extra_acked_delivered = 0` in `handle_restart_from_idle`,
+        // `extra_acked_interval_start` keeps advancing while `extra_acked_delivered`
+        // accumulates indefinitely, snowballing `extra_acked` and `cwnd` past tens of MiB.
+        let mut pn = 0u64;
+        let mut now = t0;
+        let burst_pkts = 50u64; // ~72.6 KiB per 1 ms burst (~72 MB/s)
+        for iter in 0..200u64 {
+            let send_t = now;
+            let first_pn = pn;
+            for _ in 0..burst_pkts {
+                bbr.on_packet_sent(send_t, 1452, pn, SpaceKind::Data);
+                pn += 1;
+            }
+            let ack_t = send_t + rtt_dur;
+            for p in first_pn..pn {
+                bbr.on_ack(ack_t, send_t, 1452, p, SpaceKind::Data, true, &rtt);
+            }
+            // Pipe fully drains (in_flight = 0) and sender is briefly app-limited,
+            // triggering `handle_restart_from_idle` on the next iteration's first send.
+            bbr.on_end_acks(ack_t, 0, true, Some(pn - 1), SpaceKind::Data);
+            if iter == 10 {
+                bbr.full_bw_reached = true;
+                bbr.state = BbrState::ProbeBw(ProbeBwSubstate::Cruise);
+            }
+            now = ack_t + Duration::from_millis(1);
+        }
+
+        assert!(
+            bbr.window() < 1_000_000,
+            "repeated idle restarts must not snowball extra_acked/cwnd (cwnd={}, extra_acked={}, bdp={})",
+            bbr.window(),
+            bbr.extra_acked,
+            bbr.bdp
+        );
+        assert!(
+            bbr.extra_acked < 500_000,
+            "extra_acked must stay bounded after idle restarts (extra_acked={})",
+            bbr.extra_acked
+        );
+    }
+
+    #[test]
+    fn zero_rtt_and_sub_rtt_initial_ack_cannot_poison_min_rtt_or_max_bw() {
+        let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), 1452);
+        let t0 = Instant::now();
+        let rtt_dur = Duration::from_millis(2);
+        let mut rtt = RttEstimator::new(rtt_dur);
+        rtt.update(Duration::ZERO, rtt_dur);
+
+        // Send two packets 1 us apart; ACK only the second one with a bogus 0-RTT timestamp
+        // (now == send_time). Neither min_rtt nor max_bw may be poisoned.
+        bbr.on_packet_sent(t0, 1452, 0, SpaceKind::Data);
+        let t1 = t0 + Duration::from_micros(1);
+        bbr.on_packet_sent(t1, 1452, 1, SpaceKind::Data);
+        bbr.on_ack(t1, t1, 1452, 1, SpaceKind::Data, false, &rtt);
+        bbr.on_end_acks(t1, 1452, false, Some(1), SpaceKind::Data);
+        assert_eq!(
+            bbr.min_rtt,
+            Duration::from_secs(u64::MAX),
+            "zero-RTT sample must not initialize min_rtt to 0"
+        );
+        assert_eq!(
+            bbr.max_bw, 0.0,
+            "zero-RTT sample must not produce a valid max_bw measurement"
+        );
+
+        // Now establish a valid 2ms RTT sample.
+        let t2 = t0 + Duration::from_millis(2);
+        bbr.on_packet_sent(t2, 1452, 2, SpaceKind::Data);
+        let ack2 = t2 + Duration::from_millis(2);
+        bbr.on_ack(ack2, t2, 1452, 2, SpaceKind::Data, false, &rtt);
+        bbr.on_end_acks(ack2, 0, false, Some(2), SpaceKind::Data);
+        assert_eq!(bbr.min_rtt, Duration::from_millis(2));
+        let good_bw = bbr.max_bw;
+        assert!(good_bw > 0.0);
+
+        // Subsequent zero-RTT sample (e.g. saturating_duration_since == 0) must not collapse
+        // min_rtt to 0 or inflate max_bw.
+        let t3 = ack2 + Duration::from_micros(10);
+        bbr.on_packet_sent(t3, 1452, 3, SpaceKind::Data);
+        bbr.on_ack(t3, t3, 1452, 3, SpaceKind::Data, false, &rtt);
+        bbr.on_end_acks(t3, 0, false, Some(3), SpaceKind::Data);
+        assert_eq!(
+            bbr.min_rtt,
+            Duration::from_millis(2),
+            "zero-RTT sample must not collapse existing min_rtt"
+        );
+        assert_eq!(
+            bbr.max_bw, good_bw,
+            "zero-RTT sample must not poison max_bw"
+        );
     }
 }
