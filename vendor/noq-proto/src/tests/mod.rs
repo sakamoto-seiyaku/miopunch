@@ -4711,10 +4711,73 @@ fn cwnd_limited_is_not_reported_when_only_pacing_blocks() {
     );
 }
 
-/// A controller that never limits the window or the rate, but reports a small send quantum, so
-/// the quantum is the only thing that can bound an aggregate handed to the NIC.
+/// The last full datagram that fits exactly in cwnd must be sent. It does not
+/// exceed the budget, and no extra datagram may follow until an ACK arrives.
+#[test]
+fn full_datagram_can_fill_congestion_window_exactly() {
+    let _guard = subscribe();
+    const MTU: u16 = DEFAULT_MTU as u16;
+    for packets in [2, 4] {
+        let window = packets * u64::from(MTU);
+        let mut transport = TransportConfig::default();
+        transport.initial_mtu(MTU);
+        transport.min_mtu(MTU);
+        transport.mtu_discovery_config(None);
+        transport.congestion_controller_factory(Arc::new(FixedQuantumController {
+            window,
+            send_quantum: 10 * u64::from(MTU),
+        }));
+        let mut config = client_config();
+        config.transport = Arc::new(transport);
+        let mut pair = Pair::default();
+        let (client_ch, server_ch) = pair.connect_with(config);
+        assert_eq!(pair.client_conn_mut(client_ch).bytes_in_flight(), 0);
+        assert!(pair.client.outbound.is_empty());
+
+        let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+        let payload = vec![42; 64 * 1024];
+        assert_eq!(
+            pair.client_send(client_ch, stream).write(&payload),
+            Ok(payload.len())
+        );
+        pair.client_send(client_ch, stream).finish().unwrap();
+        // Refill the pacer, then create real encrypted datagrams without
+        // delivering them to the server or advancing a loss timer.
+        pair.time += Duration::from_millis(1);
+        pair.client.drive(pair.time);
+        assert_eq!(pair.client.outbound.len(), packets as usize);
+        for (transmit, buffer) in &pair.client.outbound {
+            assert_eq!(transmit.size, usize::from(MTU));
+            assert_eq!(buffer.len(), usize::from(MTU));
+        }
+        assert_eq!(pair.client_conn_mut(client_ch).bytes_in_flight(), window);
+        pair.client.drive(pair.time);
+        assert_eq!(
+            pair.client.outbound.len(),
+            packets as usize,
+            "must not exceed cwnd without an ACK"
+        );
+
+        // The same encoded packets then traverse the normal receive path.
+        pair.drive();
+        assert_eq!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream));
+        let mut recv = pair.server_recv(server_ch, stream);
+        let mut chunks = recv.read(true).unwrap();
+        let mut received = Vec::new();
+        while let Some(chunk) = chunks.next(usize::MAX).unwrap() {
+            assert_eq!(chunk.offset, received.len() as u64);
+            received.extend_from_slice(&chunk.bytes);
+        }
+        let _ = chunks.finalize();
+        assert_eq!(received, payload);
+    }
+}
+
+/// A fixed window and send quantum, with a pacing rate high enough that it
+/// does not limit either budget in these tests.
 #[derive(Debug, Clone)]
 struct FixedQuantumController {
+    window: u64,
     send_quantum: u64,
 }
 
@@ -4733,7 +4796,7 @@ impl Controller for FixedQuantumController {
     fn on_mtu_update(&mut self, _new_mtu: u16) {}
 
     fn window(&self) -> u64 {
-        u64::MAX / 2
+        self.window
     }
 
     fn metrics(&self) -> ControllerMetrics {
@@ -4751,7 +4814,7 @@ impl Controller for FixedQuantumController {
     }
 
     fn initial_window(&self) -> u64 {
-        u64::MAX / 2
+        self.window
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
@@ -4778,6 +4841,7 @@ fn send_quantum_bounds_the_gso_batch() {
 
     let mut transport = TransportConfig::default();
     transport.congestion_controller_factory(Arc::new(FixedQuantumController {
+        window: u64::MAX / 2,
         send_quantum: QUANTUM_DATAGRAMS as u64 * DEFAULT_MTU as u64,
     }));
     let mut client_cfg = client_config();

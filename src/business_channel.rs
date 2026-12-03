@@ -325,7 +325,7 @@ impl State {
     }
     fn acknowledge(&mut self, progress: Progress) -> io::Result<()> {
         if progress.accepted < self.acknowledged
-            || progress.accepted > self.end()
+            || progress.accepted > self.sent
             || progress.delivered < self.remote_delivered
             || progress.delivered > progress.accepted
             || self.fin_acknowledged && !progress.fin
@@ -352,6 +352,13 @@ pub(crate) struct BusinessChannel {
     #[cfg(feature = "nat-lab-test-hooks")]
     hooks: Arc<TestHooks>,
 }
+#[derive(Debug, PartialEq, Eq)]
+enum UploadStep {
+    AwaitLocalRead,
+    Wrote,
+    Finish,
+}
+
 /// Stops local read-ahead even when an in-flight writer is cancelled.
 struct ActiveUpload<'a>(&'a BusinessChannel);
 impl Drop for ActiveUpload<'_> {
@@ -379,6 +386,90 @@ impl Drop for BusinessChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn upload_borrows_wrapped_tail_across_short_writes_ack_and_replay() {
+        struct ShortWriter {
+            observed: Vec<u8>,
+            ranges: [std::ops::Range<usize>; 2],
+            blocked_once: bool,
+        }
+        impl AsyncWrite for ShortWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let start = bytes.as_ptr() as usize;
+                assert!(self.ranges.iter().any(|range| {
+                    range.contains(&start) && start + bytes.len() <= range.end
+                }), "upload must borrow retained send storage");
+                assert!(bytes.len() <= CHUNK_BYTES);
+                if !self.blocked_once {
+                    self.blocked_once = true;
+                    return Poll::Pending;
+                }
+                let count = bytes.len().min(8191);
+                self.observed.extend_from_slice(&bytes[..count]);
+                Poll::Ready(Ok(count))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let channel = BusinessChannel::new(ChannelContext::new(Default::default()).unwrap(), ChannelClass::Forwarding);
+        let payload = {
+            let mut state = channel.state.lock().unwrap();
+            state.pending = VecDeque::with_capacity(2 * CHUNK_BYTES + 257);
+            let capacity = state.pending.capacity();
+            state.pending.extend((0..capacity).map(|n| (n % 251) as u8));
+            state.pending.rotate_left(123);
+            state.local_fin = true;
+            assert!(!state.pending.as_slices().1.is_empty());
+            state.pending.iter().copied().collect::<Vec<_>>()
+        };
+        channel.budget.usage.lock().unwrap().send = payload.len();
+        let ranges = || {
+            let state = channel.state.lock().unwrap();
+            let (front, back) = state.pending.as_slices();
+            [front.as_ptr() as usize..front.as_ptr() as usize + front.len(),
+             back.as_ptr() as usize..back.as_ptr() as usize + back.len()]
+        };
+        let mut write = ShortWriter { observed: Vec::new(), ranges: ranges(), blocked_once: false };
+        {
+            let mut blocked = Box::pin(channel.write_pending(&mut write));
+            assert!(futures_util::poll!(blocked.as_mut()).is_pending());
+        }
+        assert!(write.observed.is_empty());
+        // Unsent read-ahead cannot be released while the stream is blocked.
+        assert!(channel.acknowledge(Progress { accepted: 1, ..Progress::default() }).is_err());
+        let mut accepted = 0;
+        loop {
+            write.ranges = ranges();
+            match channel.write_pending(&mut write).await.unwrap() {
+                UploadStep::Finish => break,
+                UploadStep::Wrote => {}
+                UploadStep::AwaitLocalRead => panic!("all bytes are already buffered"),
+            }
+            if accepted == 0 && write.observed.len() > payload.len() / 3 {
+                accepted = write.observed.len() as u64 / 2;
+                assert!(channel.acknowledge(Progress { accepted, ..Progress::default() }).is_ok());
+            }
+        }
+        assert_eq!(write.observed, payload);
+        // A replacement carrier starts at the last accepted position.
+        write.observed.clear();
+        channel.state.lock().unwrap().sent = accepted;
+        while channel.write_pending(&mut write).await.unwrap() == UploadStep::Wrote {}
+        assert_eq!(write.observed, payload[accepted as usize..]);
+        assert!(channel.acknowledge(Progress {
+            accepted: payload.len() as u64, fin: true, ..Progress::default()
+        }).is_ok());
+        assert!(channel.state.lock().unwrap().fin_acknowledged);
+    }
 
     #[tokio::test]
     async fn short_writes_borrow_receive_storage_and_commit_each_prefix() {
@@ -822,11 +913,7 @@ impl BusinessChannel {
         transport: &impl ChannelTransport,
     ) -> Result<(), ChannelError> {
         let mut updates = self.budget.changed.subscribe();
-        let (mut cursor, fin_acknowledged) = {
-            let state = self.state.lock().unwrap();
-            (state.acknowledged, state.fin_acknowledged)
-        };
-        if fin_acknowledged {
+        if self.state.lock().unwrap().fin_acknowledged {
             // Reconciliation proved the peer already took this direction's
             // FIN. Retire only the unused send half; Drop would issue a FIN.
             let _ = send.reset(0u32.into());
@@ -834,44 +921,47 @@ impl BusinessChannel {
         }
         {
             let mut state = self.state.lock().unwrap();
-            state.sent = cursor;
+            state.sent = state.acknowledged;
             state.replay_capacity = send.control().send_window().try_into().unwrap_or(usize::MAX);
             state.uploading = true;
         }
         let _active = ActiveUpload(self);
         self.budget.notify();
-        let mut bytes = Vec::new();
         loop {
             updates.borrow_and_update();
-            let finish = {
-                let state = self.state.lock().unwrap();
-                let count = (state.end() - cursor).min(CHUNK_BYTES as u64) as usize;
-                bytes.clear();
-                bytes.extend(
-                    state
-                        .pending
-                        .iter()
-                        .skip((cursor - state.acknowledged) as usize)
-                        .take(count),
-                );
-                state.local_fin && count == 0
-            };
-            if !bytes.is_empty() {
-                let count = send
-                    .write(&bytes)
-                    .await
-                    .map_err(|error| carrier_error(transport, error.into()))?;
-                cursor += count as u64;
-                self.state.lock().unwrap().sent = cursor;
-                self.budget.notify();
-            } else if finish {
-                send.finish()
-                    .map_err(|error| carrier_error(transport, error.into()))?;
-                return Ok(());
-            } else {
-                let _ = updates.changed().await;
+            match self.write_pending(send).await.map_err(|error| carrier_error(transport, error))? {
+                UploadStep::Wrote => self.budget.notify(),
+                UploadStep::AwaitLocalRead => { let _ = updates.changed().await; }
+                UploadStep::Finish => {
+                    send.finish().map_err(|error| carrier_error(transport, error.into()))?;
+                    return Ok(());
+                }
             }
         }
+    }
+
+    async fn write_pending<W: AsyncWrite + Unpin>(&self, write: &mut W) -> io::Result<UploadStep> {
+        poll_fn(|cx| {
+            let mut state = self.state.lock().unwrap();
+            let offset = (state.sent - state.acknowledged) as usize;
+            if offset == state.pending.len() {
+                return Poll::Ready(Ok(if state.local_fin { UploadStep::Finish } else { UploadStep::AwaitLocalRead }));
+            }
+            // Borrow just the contiguous prefix for this poll. An ACK may trim
+            // the deque while the stream is blocked; re-borrow it on wake.
+            let (front, back) = state.pending.as_slices();
+            let bytes = if offset < front.len() { &front[offset..] } else { &back[offset - front.len()..] };
+            let bytes = &bytes[..bytes.len().min(CHUNK_BYTES)];
+            match Pin::new(&mut *write).poll_write(cx, bytes) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Ready(Ok(0)) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Poll::Ready(Ok(n)) => {
+                    state.sent += n as u64;
+                    Poll::Ready(Ok(UploadStep::Wrote))
+                }
+            }
+        }).await
     }
 
     async fn download(

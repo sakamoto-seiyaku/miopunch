@@ -175,6 +175,8 @@ enum BbrState {
 /// equivalent to BBR.ack_phase states <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6>
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum AckPhase {
+    /// equivalent to ACKS_INIT
+    Init,
     /// equivalent to ACKS_PROBE_STARTING
     ProbeStarting,
     /// equivalent to ACKS_PROBE_STOPPING
@@ -682,7 +684,7 @@ impl Bbr3 {
             bw_probe_up_acks: 0,
             probe_up_cnt: 0,
             cycle_stamp: None,
-            ack_phase: AckPhase::ProbeStarting,
+            ack_phase: AckPhase::Init,
             bw_probe_samples: false,
             loss_events_in_round: 0,
             last_lost_packet: None,
@@ -963,7 +965,11 @@ impl Bbr3 {
         if !self.full_bw_reached {
             return;
         }
-        self.adapt_long_term_model();
+        // This ACK may grow the upper bound. Both growth and plateau detection
+        // must use whether the sender filled the bound before that growth.
+        let cwnd_limited_by_longterm =
+            self.is_cwnd_limited && self.cwnd >= self.inflight_longterm;
+        self.adapt_long_term_model(cwnd_limited_by_longterm);
         let state = self.state;
         match state {
             BbrState::ProbeBw(ProbeBwSubstate::Down) => {
@@ -980,25 +986,28 @@ impl Bbr3 {
                 self.bw_probe_samples = true;
                 self.start_probe_bw_up();
             }
-            BbrState::ProbeBw(ProbeBwSubstate::Up) if self.maybe_go_down() => {
+            BbrState::ProbeBw(ProbeBwSubstate::Up) if self.maybe_go_down(cwnd_limited_by_longterm) => {
                 self.start_probe_bw_down(now);
             }
             _ => {}
         }
     }
 
-    /// equivalent to BBRAdaptLongTermModel <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6-8>
-    fn adapt_long_term_model(&mut self) {
+    /// End a bandwidth probe once its last round of feedback arrives.
+    /// See <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.3.3.9>.
+    fn adapt_long_term_model(&mut self, cwnd_limited_by_longterm: bool) {
         if self.ack_phase == AckPhase::ProbeStarting && self.round_start {
             self.ack_phase = AckPhase::ProbeFeedback;
         }
-        if self.ack_phase == AckPhase::ProbeStopping
-            && self.round_start
-            && let BbrState::ProbeBw(_) = self.state
-            && let Some(rate_sample) = self.rs
-            && !rate_sample.is_app_limited
-        {
-            self.advance_max_bw_filter();
+        if self.ack_phase == AckPhase::ProbeStopping && self.round_start {
+            self.bw_probe_samples = false;
+            self.ack_phase = AckPhase::Init;
+            if let BbrState::ProbeBw(_) = self.state
+                && let Some(rate_sample) = self.rs
+                && !rate_sample.is_app_limited
+            {
+                self.advance_max_bw_filter();
+            }
         }
         if !self.is_inflight_too_high() {
             if self.inflight_longterm == u64::MAX {
@@ -1010,7 +1019,7 @@ impl Bbr3 {
                 self.inflight_longterm = rate_sample.tx_in_flight;
             }
             if self.state == BbrState::ProbeBw(ProbeBwSubstate::Up) {
-                self.probe_inflight_long_term_upward();
+                self.probe_inflight_long_term_upward(cwnd_limited_by_longterm);
             }
         }
     }
@@ -1086,8 +1095,8 @@ impl Bbr3 {
     }
 
     /// equivalent to BBRIsTimeToGoDown <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6-6>
-    fn maybe_go_down(&mut self) -> bool {
-        if self.is_cwnd_limited && self.cwnd >= self.inflight_longterm {
+    fn maybe_go_down(&mut self, cwnd_limited_by_longterm: bool) -> bool {
+        if cwnd_limited_by_longterm {
             self.reset_full_bw();
             if let Some(rate_sample) = self.rs {
                 self.full_bw = rate_sample.delivery_rate;
@@ -1099,8 +1108,8 @@ impl Bbr3 {
     }
 
     /// equivalent to BBRProbeInflightLongtermUpward <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6-8>
-    fn probe_inflight_long_term_upward(&mut self) {
-        if !self.is_cwnd_limited || self.cwnd < self.inflight_longterm {
+    fn probe_inflight_long_term_upward(&mut self, cwnd_limited_by_longterm: bool) {
+        if !cwnd_limited_by_longterm {
             return;
         }
         if let Some(rate_sample) = self.rs {
@@ -2206,6 +2215,60 @@ mod test {
             }
             panic!("simulation exceeded {max_iters} iterations without reaching the target state");
         }
+    }
+
+    /// End the probing-feedback interval once, not once per round in CRUISE.
+    #[test]
+    fn probe_stopping_advances_bw_filter_once() {
+        let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), 1200);
+        let sent = Instant::now();
+        let now = sent + Duration::from_millis(20);
+        let rtt = RttEstimator::new(Duration::from_millis(20));
+        bbr.on_packet_sent(sent, 1200, 0, SpaceKind::Data);
+        bbr.on_ack(now, sent, 1200, 0, SpaceKind::Data, false, &rtt);
+        bbr.on_end_acks(now, 0, false, Some(0), SpaceKind::Data);
+        bbr.state = BbrState::ProbeBw(ProbeBwSubstate::Cruise);
+        bbr.ack_phase = AckPhase::ProbeStopping;
+        bbr.bw_probe_samples = true;
+        bbr.round_start = true;
+
+        let before = bbr.cycle_count;
+        bbr.adapt_long_term_model(false);
+        assert_eq!(bbr.cycle_count, before + 1);
+        // A later CRUISE round is not another completed bandwidth probe.
+        bbr.round_start = true;
+        bbr.adapt_long_term_model(false);
+        assert_eq!(bbr.cycle_count, before + 1);
+        assert!(!bbr.bw_probe_samples, "probing samples must stop after the feedback round");
+    }
+
+    /// App-limited feedback still ends probing; it only skips aging max_bw.
+    #[test]
+    fn probe_stopping_ends_on_app_limited_round() {
+        let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), 1200);
+        let sent = Instant::now();
+        let now = sent + Duration::from_millis(20);
+        let rtt = RttEstimator::new(Duration::from_millis(20));
+        bbr.app_limited = 1;
+        bbr.on_packet_sent(sent, 1200, 0, SpaceKind::Data);
+        bbr.on_ack(now, sent, 1200, 0, SpaceKind::Data, true, &rtt);
+        bbr.on_end_acks(now, 0, true, Some(0), SpaceKind::Data);
+        bbr.state = BbrState::ProbeBw(ProbeBwSubstate::Cruise);
+        bbr.ack_phase = AckPhase::ProbeStopping;
+        bbr.bw_probe_samples = true;
+        bbr.round_start = true;
+
+        let before = bbr.cycle_count;
+        bbr.adapt_long_term_model(false);
+        assert_eq!(bbr.cycle_count, before);
+        assert!(!bbr.bw_probe_samples, "app-limited ACKs also end the probing interval");
+        // Loss outside the probe must not overwrite the long-term upper bound.
+        let before_bound = bbr.inflight_longterm;
+        let sent = now + Duration::from_millis(1);
+        bbr.app_limited = 0;
+        bbr.on_packet_sent(sent, 1200, 1, SpaceKind::Data);
+        bbr.on_packet_lost(1200, 1, SpaceKind::Data, sent + Duration::from_millis(20));
+        assert_eq!(bbr.inflight_longterm, before_bound);
     }
 
     #[test]
