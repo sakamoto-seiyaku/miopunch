@@ -9,9 +9,11 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
-    sync::watch,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::Notify,
 };
+#[cfg(feature = "nat-lab-test-hooks")]
+use tokio::sync::watch;
 
 use crate::{
     channel_stream::{ChannelStream, END_CHANNEL, RECOVERY_EXPIRED, REPLACE_CARRIER},
@@ -61,15 +63,21 @@ struct Usage {
 pub(crate) struct ChannelContext {
     pub policy: crate::forwarding::ChannelPolicy,
     usage: Mutex<Usage>,
+    #[cfg(feature = "nat-lab-test-hooks")]
     changed: watch::Sender<u64>,
 }
 impl ChannelContext {
     pub(crate) fn new(policy: crate::forwarding::ChannelPolicy) -> io::Result<Arc<Self>> {
         policy.validate()?;
-        let (changed, _) = watch::channel(0);
-        Ok(Arc::new(Self { policy, usage: Default::default(), changed }))
+        Ok(Arc::new(Self {
+            policy,
+            usage: Default::default(),
+            #[cfg(feature = "nat-lab-test-hooks")]
+            changed: watch::channel(0).0,
+        }))
     }
 
+    #[cfg(feature = "nat-lab-test-hooks")]
     pub(crate) fn notify(&self) {
         self.changed.send_modify(|v| *v = v.wrapping_add(1));
     }
@@ -316,6 +324,7 @@ struct State {
     fin_acknowledged: bool,
     received: VecDeque<u8>,
     progress: Progress,
+    progress_wake_at: u64,
     delivered_fin: bool,
     recovery_deadline: Option<n0_future::time::Instant>,
 }
@@ -342,10 +351,20 @@ impl State {
     }
 }
 
+#[derive(Default)]
+struct Signals {
+    read: Notify,
+    upload: Notify,
+    download: Notify,
+    deliver: Notify,
+    progress: Notify,
+}
+
 /// Local IO stays alive while the carrier future waits for another stream.
 /// Each carry owns all old stream futures, fencing them before replacement.
 pub(crate) struct BusinessChannel {
     state: Mutex<State>,
+    signals: Signals,
     budget: Arc<ChannelContext>,
     class: ChannelClass,
     response_mode: TcpMode,
@@ -364,7 +383,7 @@ struct ActiveUpload<'a>(&'a BusinessChannel);
 impl Drop for ActiveUpload<'_> {
     fn drop(&mut self) {
         self.0.state.lock().unwrap().uploading = false;
-        self.0.budget.notify();
+        self.0.signals.read.notify_waiters();
     }
 }
 
@@ -378,8 +397,6 @@ impl Drop for BusinessChannel {
         usage.receive -= state.received.len();
         usage.terminal_receive -= self.class.terminal_bytes(state.received.len());
         usage.file_receive -= self.class.file_bytes(state.received.len());
-        drop(usage);
-        self.budget.notify();
     }
 }
 
@@ -557,12 +574,68 @@ mod tests {
         );
     }
 
+    #[test]
+    fn progress_coalescing_suppresses_delivered_only_and_flushes_on_watermark_fin_or_tail() {
+        assert_eq!(progress_watermark(0), CHUNK_BYTES as u64);
+        assert_eq!(progress_watermark(512 * 1024), CHUNK_BYTES as u64);
+        assert_eq!(progress_watermark(2 * 1024 * 1024), 128 * 1024);
+        assert_eq!(progress_watermark(4 * 1024 * 1024), 256 * 1024);
+        assert_eq!(progress_watermark(16 * 1024 * 1024), 256 * 1024);
+
+        let sent = Progress { accepted: 1000, delivered: 0, fin: false };
+        let watermark = progress_watermark(4 * 1024 * 1024);
+        // Delivered-only change must not trigger a Progress frame.
+        let delivered_only = Progress { accepted: 1000, delivered: 1000, fin: false };
+        assert!(!should_flush_progress(delivered_only, sent, watermark, false));
+        assert!(!should_flush_progress(delivered_only, sent, watermark, true));
+
+        // Sub-watermark accepted bytes wait for the 5ms tail timer.
+        let small = Progress { accepted: 1064, delivered: 0, fin: false };
+        assert!(!should_flush_progress(small, sent, watermark, false));
+        assert!(should_flush_progress(small, sent, watermark, true));
+
+        // Reaching watermark flushes immediately without waiting for the tail timer.
+        let at_watermark = Progress { accepted: 1000 + watermark, delivered: 0, fin: false };
+        assert!(should_flush_progress(at_watermark, sent, watermark, false));
+
+        // FIN flushes immediately even with zero new accepted bytes.
+        let fin_only = Progress { accepted: 1000, delivered: 1000, fin: true };
+        assert!(should_flush_progress(fin_only, sent, watermark, false));
+    }
+
+    #[tokio::test]
+    async fn channel_local_notify_does_not_wake_sibling_channel_on_same_context() {
+        let context = ChannelContext::new(Default::default()).unwrap();
+        let first = BusinessChannel::new(context.clone(), ChannelClass::Forwarding);
+        let second = BusinessChannel::new(context, ChannelClass::Forwarding);
+
+        let mut second_wait = Box::pin(second.signals.read.notified());
+        second_wait.as_mut().enable();
+        let mut first_wait = Box::pin(first.signals.read.notified());
+        first_wait.as_mut().enable();
+
+        first.signals.read.notify_waiters();
+        assert!(futures_util::poll!(first_wait.as_mut()).is_ready());
+        assert!(futures_util::poll!(second_wait.as_mut()).is_pending());
+    }
+
+}
+
+fn progress_watermark(replay_capacity: usize) -> u64 {
+    (replay_capacity / 16).clamp(CHUNK_BYTES, 4 * CHUNK_BYTES) as u64
+}
+
+fn should_flush_progress(current: Progress, sent: Progress, watermark: u64, tail_expired: bool) -> bool {
+    let unreported = current.accepted.saturating_sub(sent.accepted);
+    let fin_changed = current.fin != sent.fin;
+    fin_changed || unreported >= watermark || (unreported > 0 && tail_expired)
 }
 
 impl BusinessChannel {
     pub(crate) fn new(budget: Arc<ChannelContext>, class: ChannelClass) -> Self {
         Self {
             state: Mutex::new(State::default()),
+            signals: Signals::default(),
             budget,
             class,
             response_mode: TcpMode::Stream,
@@ -620,45 +693,56 @@ impl BusinessChannel {
     }
 
     async fn read_local<R: AsyncRead + Unpin>(&self, read: &mut R) -> io::Result<()> {
-        let mut updates = self.budget.changed.subscribe();
         let mut bytes = vec![0; CHUNK_BYTES];
         loop {
-            updates.borrow_and_update();
-            let result = tokio::select! {
-                result = poll_fn(|cx| {
-                    let mut state = self.state.lock().unwrap();
-                    let mut usage = self.budget.usage.lock().unwrap();
-                    if self.response_mode == TcpMode::Exchange && state.delivered_fin {
-                        state.local_fin = true;
-                        return Poll::Ready(Ok(0));
-                    }
-                    if !state.uploading || state.end() != state.sent {
-                        return Poll::Pending;
-                    }
+            let notified = self.signals.read.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let available = {
+                let mut state = self.state.lock().unwrap();
+                if self.response_mode == TcpMode::Exchange && state.delivered_fin {
+                    state.local_fin = true;
+                    drop(state);
+                    self.signals.upload.notify_waiters();
+                    return Ok(());
+                }
+                if !state.uploading || state.end() != state.sent {
+                    0
+                } else {
                     // Retain unconfirmed bytes for recovery, bounded by the
                     // existing QUIC send-buffer capacity, not remote consumption.
-                    let available = state.replay_capacity.saturating_sub(state.pending.len()).min(bytes.len());
-                    if available == 0 { return Poll::Pending; }
-                    let mut buffer = ReadBuf::new(&mut bytes[..available]);
-                    match Pin::new(&mut *read).poll_read(cx, &mut buffer) {
-                        Poll::Pending => Poll::Pending,
-                        Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-                        Poll::Ready(Ok(())) => {
-                            let count = buffer.filled().len();
-                            state.pending.extend(buffer.filled());
-                            usage.send += count;
-                            usage.terminal_send += self.class.terminal_bytes(count);
-                            usage.file_send += self.class.file_bytes(count);
-                            usage.peak_send = usage.peak_send.max(usage.send);
-                            if count == 0 { state.local_fin = true; }
-                            Poll::Ready(Ok(count))
-                        }
-                    }
-                }) => result?,
-                _ = updates.changed() => continue,
+                    state
+                        .replay_capacity
+                        .saturating_sub(state.pending.len())
+                        .min(bytes.len())
+                }
             };
-            self.budget.notify();
-            if result == 0 {
+            if available == 0 {
+                notified.await;
+                continue;
+            }
+            let count = tokio::select! {
+                biased;
+                _ = &mut notified => continue,
+                result = read.read(&mut bytes[..available]) => result?,
+            };
+            if count > 0 {
+                let mut usage = self.budget.usage.lock().unwrap();
+                usage.send += count;
+                usage.terminal_send += self.class.terminal_bytes(count);
+                usage.file_send += self.class.file_bytes(count);
+                usage.peak_send = usage.peak_send.max(usage.send);
+            }
+            {
+                let mut state = self.state.lock().unwrap();
+                if count == 0 {
+                    state.local_fin = true;
+                } else {
+                    state.pending.extend(&bytes[..count]);
+                }
+            }
+            self.signals.upload.notify_waiters();
+            if count == 0 {
                 return Ok(());
             }
         }
@@ -891,19 +975,25 @@ impl BusinessChannel {
     }
 
     fn acknowledge(&self, progress: Progress) -> Result<(), ChannelError> {
-        let mut state = self.state.lock().unwrap();
-        let before = state.pending.len();
-        state
-            .acknowledge(progress)
-            .map_err(ChannelError::Business)?;
-        let count = before - state.pending.len();
-        let mut usage = self.budget.usage.lock().unwrap();
-        usage.send -= count;
-        usage.terminal_send -= self.class.terminal_bytes(count);
-        usage.file_send -= self.class.file_bytes(count);
-        drop(usage);
-        drop(state);
-        self.budget.notify();
+        let (count, fin_acked) = {
+            let mut state = self.state.lock().unwrap();
+            let before = state.pending.len();
+            state
+                .acknowledge(progress)
+                .map_err(ChannelError::Business)?;
+            (before - state.pending.len(), state.fin_acknowledged)
+        };
+        if count > 0 {
+            let mut usage = self.budget.usage.lock().unwrap();
+            usage.send -= count;
+            usage.terminal_send -= self.class.terminal_bytes(count);
+            usage.file_send -= self.class.file_bytes(count);
+            drop(usage);
+            self.signals.read.notify_waiters();
+        }
+        if fin_acked {
+            self.signals.progress.notify_waiters();
+        }
         Ok(())
     }
 
@@ -912,7 +1002,6 @@ impl BusinessChannel {
         send: &mut iroh::endpoint::SendStream,
         transport: &impl ChannelTransport,
     ) -> Result<(), ChannelError> {
-        let mut updates = self.budget.changed.subscribe();
         if self.state.lock().unwrap().fin_acknowledged {
             // Reconciliation proved the peer already took this direction's
             // FIN. Retire only the unused send half; Drop would issue a FIN.
@@ -926,12 +1015,14 @@ impl BusinessChannel {
             state.uploading = true;
         }
         let _active = ActiveUpload(self);
-        self.budget.notify();
+        self.signals.read.notify_waiters();
         loop {
-            updates.borrow_and_update();
+            let notified = self.signals.upload.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             match self.write_pending(send).await.map_err(|error| carrier_error(transport, error))? {
-                UploadStep::Wrote => self.budget.notify(),
-                UploadStep::AwaitLocalRead => { let _ = updates.changed().await; }
+                UploadStep::Wrote => self.signals.read.notify_waiters(),
+                UploadStep::AwaitLocalRead => notified.await,
                 UploadStep::Finish => {
                     send.finish().map_err(|error| carrier_error(transport, error.into()))?;
                     return Ok(());
@@ -969,46 +1060,65 @@ impl BusinessChannel {
         recv: &mut iroh::endpoint::RecvStream,
         transport: &impl ChannelTransport,
     ) -> Result<(), ChannelError> {
-        let mut updates = self.budget.changed.subscribe();
         let mut bytes = vec![0; CHUNK_BYTES];
         loop {
-            updates.borrow_and_update();
-            let count = tokio::select! {
-                result = poll_fn(|cx| {
-                    let mut state = self.state.lock().unwrap();
-                    if state.progress.fin { return Poll::Ready(Ok(0)); }
-                    let mut usage = self.budget.usage.lock().unwrap();
+            let notified = self.signals.download.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let (fin, available) = {
+                let state = self.state.lock().unwrap();
+                (
+                    state.progress.fin,
                     // Leave the rest in QUIC until the application makes room.
                     // Only this bounded handoff survives a carrier replacement.
-                    let available = CHUNK_BYTES.saturating_sub(state.received.len());
-                    if available == 0 {
-                        use iroh::endpoint::ReadError;
-                        return match std::pin::pin!(recv.received_reset()).poll(cx) {
-                            Poll::Ready(Ok(Some(code))) => Poll::Ready(Err(ReadError::Reset(code).into())),
-                            Poll::Ready(Err(error)) => Poll::Ready(Err(ReadError::from(error).into())),
-                            _ => Poll::Pending,
-                        };
-                    }
-                    let mut buffer = ReadBuf::new(&mut bytes[..available]);
-                    match Pin::new(&mut *recv).poll_read(cx, &mut buffer) {
-                        Poll::Pending => Poll::Pending,
-                        Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-                        Poll::Ready(Ok(())) => {
-                            let count = buffer.filled().len();
-                            state.received.extend(buffer.filled());
-                            state.progress.accepted += count as u64;
-                            state.progress.fin = count == 0;
-                            usage.receive += count;
-                            usage.terminal_receive += self.class.terminal_bytes(count);
-                            usage.file_receive += self.class.file_bytes(count);
-                            usage.peak_receive = usage.peak_receive.max(usage.receive);
-                            Poll::Ready(Ok(count))
-                        }
-                    }
-                }) => result.map_err(|error| carrier_error(transport, error))?,
-                _ = updates.changed() => continue,
+                    CHUNK_BYTES.saturating_sub(state.received.len()),
+                )
             };
-            self.budget.notify();
+            if fin {
+                return Ok(());
+            }
+            if available == 0 {
+                use iroh::endpoint::ReadError;
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => continue,
+                    reset = recv.received_reset() => match reset {
+                        Ok(Some(code)) => return Err(carrier_error(transport, ReadError::Reset(code).into())),
+                        Ok(None) => {
+                            notified.await;
+                            continue;
+                        }
+                        Err(error) => return Err(carrier_error(transport, ReadError::from(error).into())),
+                    },
+                }
+            }
+            let count = match recv.read(&mut bytes[..available]).await {
+                Ok(Some(n)) => n,
+                Ok(None) => 0,
+                Err(error) => return Err(carrier_error(transport, error.into())),
+            };
+            if count > 0 {
+                let mut usage = self.budget.usage.lock().unwrap();
+                usage.receive += count;
+                usage.terminal_receive += self.class.terminal_bytes(count);
+                usage.file_receive += self.class.file_bytes(count);
+                usage.peak_receive = usage.peak_receive.max(usage.receive);
+            }
+            let wake_progress = {
+                let mut state = self.state.lock().unwrap();
+                if count == 0 {
+                    state.progress.fin = true;
+                    true
+                } else {
+                    state.received.extend(&bytes[..count]);
+                    state.progress.accepted += count as u64;
+                    state.progress.accepted >= state.progress_wake_at
+                }
+            };
+            self.signals.deliver.notify_waiters();
+            if wake_progress {
+                self.signals.progress.notify_waiters();
+            }
             if count == 0 {
                 return Ok(());
             }
@@ -1021,25 +1131,62 @@ impl BusinessChannel {
         transport: &impl ChannelTransport,
         mut sent: Progress,
     ) -> Result<(), ChannelError> {
-        let mut updates = self.budget.changed.subscribe();
+        const PROGRESS_TAIL_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
+        #[cfg(feature = "nat-lab-test-hooks")]
+        let mut hook_updates = self.budget.changed.subscribe();
+        let mut tail_deadline: Option<n0_future::time::Instant> = None;
+        let mut tail_expired = false;
+
         loop {
-            updates.borrow_and_update();
-            let (current, complete) = {
-                let state = self.state.lock().unwrap();
+            #[cfg(feature = "nat-lab-test-hooks")]
+            hook_updates.borrow_and_update();
+
+            let notified = self.signals.progress.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let (current, complete, watermark) = {
+                let mut state = self.state.lock().unwrap();
+                let watermark = progress_watermark(state.replay_capacity);
+                let unreported = state.progress.accepted.saturating_sub(sent.accepted);
+                let fin_changed = state.progress.fin != sent.fin;
+                if !fin_changed && unreported < watermark {
+                    state.progress_wake_at = if unreported == 0 {
+                        sent.accepted.saturating_add(1)
+                    } else {
+                        sent.accepted.saturating_add(watermark)
+                    };
+                }
                 (
                     state.progress,
                     state.fin_acknowledged && state.delivered_fin,
+                    watermark,
                 )
             };
-            if current != sent {
+
+            let unreported = current.accepted.saturating_sub(sent.accepted);
+            let flush_now = should_flush_progress(current, sent, watermark, tail_expired);
+
+            if flush_now {
                 #[cfg(feature = "nat-lab-test-hooks")]
                 if self.hooks.paused.load(std::sync::atomic::Ordering::SeqCst) {
                     self.hooks
                         .suppressed
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let _ = updates.changed().await;
+                    tail_deadline = None;
+                    tail_expired = false;
+                    {
+                        let mut state = self.state.lock().unwrap();
+                        state.progress_wake_at = state.progress.accepted.saturating_add(1);
+                    }
+                    tokio::select! {
+                        _ = &mut notified => {}
+                        _ = hook_updates.changed() => {}
+                    }
                     continue;
                 }
+                tail_deadline = None;
+                tail_expired = false;
                 let mut record = current;
                 let mut offset = 0;
                 poll_fn(|cx| {
@@ -1061,12 +1208,35 @@ impl BusinessChannel {
                 .await
                 .map_err(|error| carrier_error(transport, error.into()))?;
                 sent = record;
+            } else if unreported > 0 {
+                let now = n0_future::time::Instant::now();
+                let deadline = *tail_deadline.get_or_insert(now + PROGRESS_TAIL_DELAY);
+                let wait = deadline.saturating_duration_since(now);
+                #[cfg(feature = "nat-lab-test-hooks")]
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = n0_future::time::sleep(wait) => { tail_expired = true; }
+                    _ = hook_updates.changed() => {}
+                }
+                #[cfg(not(feature = "nat-lab-test-hooks"))]
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = n0_future::time::sleep(wait) => { tail_expired = true; }
+                }
             } else if complete {
                 send.finish()
                     .map_err(|error| carrier_error(transport, error.into()))?;
                 return Ok(());
             } else {
-                let _ = updates.changed().await;
+                tail_deadline = None;
+                tail_expired = false;
+                #[cfg(feature = "nat-lab-test-hooks")]
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = hook_updates.changed() => {}
+                }
+                #[cfg(not(feature = "nat-lab-test-hooks"))]
+                notified.await;
             }
         }
     }
@@ -1105,9 +1275,16 @@ impl BusinessChannel {
         draining: bool,
     ) -> io::Result<()> {
         let state = &self.state;
-        let mut updates = self.budget.changed.subscribe();
+        #[cfg(feature = "nat-lab-test-hooks")]
+        let mut hook_updates = self.budget.changed.subscribe();
         loop {
-            updates.borrow_and_update();
+            #[cfg(feature = "nat-lab-test-hooks")]
+            hook_updates.borrow_and_update();
+
+            let notified = self.signals.deliver.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let (count, fin, finished) = poll_fn(|cx| {
                 let mut state = state.lock().unwrap();
                 if state.delivered_fin || state.received.is_empty() {
@@ -1148,12 +1325,6 @@ impl BusinessChannel {
                     Poll::Ready(Ok(count)) => count,
                 };
                 state.received.drain(..count);
-                {
-                    let mut usage = self.budget.usage.lock().unwrap();
-                    usage.receive -= count;
-                    usage.terminal_receive -= self.class.terminal_bytes(count);
-                    usage.file_receive -= self.class.file_bytes(count);
-                }
                 state.progress.delivered += count as u64;
                 Poll::Ready(Ok((count, false, false)))
             })
@@ -1162,14 +1333,29 @@ impl BusinessChannel {
                 return Ok(());
             }
             if count > 0 {
-                self.budget.notify();
+                {
+                    let mut usage = self.budget.usage.lock().unwrap();
+                    usage.receive -= count;
+                    usage.terminal_receive -= self.class.terminal_bytes(count);
+                    usage.file_receive -= self.class.file_bytes(count);
+                }
+                self.signals.download.notify_waiters();
             } else if fin {
                 write.shutdown().await?;
                 state.lock().unwrap().delivered_fin = true;
-                self.budget.notify();
+                self.signals.progress.notify_waiters();
+                if self.response_mode == TcpMode::Exchange {
+                    self.signals.read.notify_waiters();
+                }
                 return Ok(());
             } else {
-                let _ = updates.changed().await;
+                #[cfg(feature = "nat-lab-test-hooks")]
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = hook_updates.changed() => {}
+                }
+                #[cfg(not(feature = "nat-lab-test-hooks"))]
+                notified.await;
             }
         }
     }
