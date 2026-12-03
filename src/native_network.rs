@@ -1096,7 +1096,7 @@ impl NativeNetwork {
             .max_ack_delay(Some(std::time::Duration::from_millis(2)))
             .reordering_threshold(iroh::endpoint::VarInt::from_u32(4));
         self.bind_configured_endpoint_with_options(
-            crate::endpoint_crypto::prefer_chacha20(Endpoint::builder(presets::Minimal))
+            crate::endpoint_crypto::prefer_product_cipher(Endpoint::builder(presets::Minimal))
                 .transport_config(iroh::endpoint::QuicTransportConfig::builder()
                     .stream_receive_window(2_500_000u32.into())
                     .ack_frequency_config(Some(ack_frequency))

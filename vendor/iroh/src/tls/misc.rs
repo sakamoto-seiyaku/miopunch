@@ -32,7 +32,7 @@ impl RustlsTokenKey {
             .cipher_suites
             .iter()
             .filter_map(|suite| suite.tls13())
-            .next()?;
+            .find(|suite| suite.aead_alg.key_len() == 32)?;
         let aead = suite.aead_alg;
         Some(Self {
             key: rng.random(),

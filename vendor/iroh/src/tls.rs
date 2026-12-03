@@ -133,6 +133,14 @@ impl TlsConfig {
             .with_protocol_versions(verifier::PROTOCOL_VERSIONS)?
             .with_client_cert_verifier(self.client_verifier.clone())
             .with_cert_resolver(self.cert_resolver.clone());
+        if self
+            .crypto_provider
+            .cipher_suites
+            .first()
+            .is_some_and(|s| s.suite() == rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256)
+        {
+            crypto.ignore_client_order = true;
+        }
         if keylog {
             warn!("enabling SSLKEYLOGFILE for TLS pre-master keys");
             crypto.key_log = Arc::new(rustls::KeyLogFile::new());
