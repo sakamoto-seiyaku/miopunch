@@ -1090,10 +1090,16 @@ impl NativeNetwork {
         &self,
         bind_ip: Ipv4Addr,
     ) -> Result<crate::resources::ResourceEndpoint, NodeError> {
+        let mut ack_frequency = iroh::endpoint::AckFrequencyConfig::default();
+        ack_frequency
+            .ack_eliciting_threshold(iroh::endpoint::VarInt::from_u32(10))
+            .max_ack_delay(Some(std::time::Duration::from_millis(2)))
+            .reordering_threshold(iroh::endpoint::VarInt::from_u32(4));
         self.bind_configured_endpoint_with_options(
             crate::endpoint_crypto::prefer_chacha20(Endpoint::builder(presets::Minimal))
                 .transport_config(iroh::endpoint::QuicTransportConfig::builder()
                     .stream_receive_window(2_500_000u32.into())
+                    .ack_frequency_config(Some(ack_frequency))
                     .build())
                 .bind_addr(SocketAddr::from((bind_ip, 0)))
                 .map_err(|_| NodeError::InvalidData)?,
