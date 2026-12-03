@@ -407,9 +407,18 @@ impl BlackHoleDetector {
     }
 
     fn on_non_probe_acked(&mut self, pn: u64, len: u16) {
-        if len <= self.acked_mtu {
-            // We've already seen a larger packet since the most recent suspicious loss burst;
-            // nothing to do.
+        if len <= self.min_mtu || len < self.acked_mtu {
+            // Either smaller than a packet already proven since the last suspicious loss, or
+            // no larger than `min_mtu` (which always traverses an MTU black hole).
+            return;
+        }
+        if len == self.acked_mtu {
+            // Advance the watermark when a newer packet at the current `acked_mtu` is delivered,
+            // so earlier non-contiguous losses swept in a single time-threshold batch do not
+            // appear newer than the last proven delivery at this MTU.
+            if pn > self.largest_post_loss_packet {
+                self.largest_post_loss_packet = pn;
+            }
             return;
         }
         self.acked_mtu = len;
@@ -978,5 +987,31 @@ mod tests {
         bhd.on_non_probe_acked(BLACK_HOLE_THRESHOLD as u64 * 2, 1400);
         bhd.on_non_probe_lost(BLACK_HOLE_THRESHOLD as u64 * 2 + 1, 1400);
         assert!(!bhd.black_hole_detected());
+    }
+
+    // Ongoing deliveries at the same proven MTU advance `largest_post_loss_packet` so
+    // discontiguous earlier losses swept in one batch do not trigger a false black hole,
+    // while losses sent strictly after the latest proven delivery still detect a real black hole.
+    #[test]
+    fn same_mtu_acks_advance_largest_post_loss_packet() {
+        let mut bhd = BlackHoleDetector::new(1200);
+        bhd.on_non_probe_acked(10, 1452);
+        bhd.on_non_probe_acked(100, 1452);
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            bhd.on_non_probe_lost(80 + i as u64 * 2, 1452);
+        }
+        assert!(
+            !bhd.black_hole_detected(),
+            "losses preceding the latest 1452-byte delivery must not trigger a false black hole"
+        );
+        // Min-MTU deliveries after a real black hole starts must not advance the watermark.
+        bhd.on_non_probe_acked(200, 1200);
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            bhd.on_non_probe_lost(101 + i as u64 * 2, 1452);
+        }
+        assert!(
+            bhd.black_hole_detected(),
+            "losses following the latest 1452-byte delivery must still detect a real black hole"
+        );
     }
 }

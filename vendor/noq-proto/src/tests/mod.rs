@@ -5181,3 +5181,153 @@ fn regression_initial_coalescing_large_cid() {
     pair.time += Duration::from_secs(5);
     pair.drive_client(); // this used to try to build a packet without enough datagram space
 }
+
+#[test]
+fn adaptive_packet_threshold_and_episode_spurious_loss() {
+    let _guard = subscribe();
+    let mut cfg = client_config();
+    let mut transport = TransportConfig::default();
+    transport
+        .deterministic_packet_numbers(true)
+        .packet_threshold(3)
+        .mtu_discovery_config(None)
+        .congestion_controller_factory(Arc::new(crate::congestion::Bbr3Config::default()));
+    cfg.transport = Arc::new(transport);
+
+    let mut pair = Pair::default();
+    pair.routes.set_latency(Duration::from_millis(50));
+    let (client_ch, _server_ch) = pair.connect_with(cfg);
+    pair.drive();
+
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .data_packet_threshold(PathId::ZERO),
+        3
+    );
+
+    let s = pair
+        .client_streams(client_ch)
+        .open(Dir::Uni)
+        .expect("open uni stream");
+
+    // Step 1: Delay one packet, then send 4 subsequent packets in one flight so
+    // packet_threshold=3 marks the delayed packet lost within 2*PTO. Deliver the delayed
+    // packet and verify threshold rises and spurious undo fires.
+    pair.client_send(client_ch, s).write(b"pkt-0").unwrap();
+    pair.client.drive(pair.time);
+    assert!(!pair.client.outbound.is_empty());
+    pair.client.delay_outbound();
+
+    for i in 1..=4 {
+        pair.time += Duration::from_millis(2);
+        pair.client_send(client_ch, s)
+            .write(format!("pkt-{i}").as_bytes())
+            .unwrap();
+        pair.client.drive(pair.time);
+    }
+    pair.drive();
+
+    let stats_after_loss = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::ZERO)
+        .unwrap();
+    assert!(
+        stats_after_loss.lost_packets >= 1,
+        "expected delayed packet to be declared lost with packet_threshold=3"
+    );
+    assert_eq!(stats_after_loss.spurious_congestion_events, 0);
+
+    // Deliver the delayed original packet; server ACKs its original PN.
+    pair.time += Duration::from_millis(2);
+    pair.client.finish_delay();
+    pair.drive_client();
+    pair.time += Duration::from_millis(50);
+    pair.drive();
+    pair.time += Duration::from_millis(50);
+    pair.drive();
+
+    let stats_after_spurious = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::ZERO)
+        .unwrap();
+    assert_eq!(stats_after_spurious.spurious_congestion_events, 1);
+    let raised_threshold = pair
+        .client_conn_mut(client_ch)
+        .data_packet_threshold(PathId::ZERO);
+    assert!(
+        raised_threshold > 3 && raised_threshold <= 256,
+        "adaptive packet_threshold should rise above 3, got {raised_threshold}"
+    );
+
+    // Step 2: Introduce a genuine packet drop that stays in `lost_packets` (< 2 * PTO), then a
+    // second spurious loss episode; the second episode must still trigger spurious undo.
+    let lost_before = pair
+        .client_conn_mut(client_ch)
+        .data_lost_packets_len(PathId::ZERO);
+    assert_eq!(lost_before, 0);
+
+    pair.time += Duration::from_millis(2);
+    pair.mtu = 0;
+    pair.client_send(client_ch, s).write(b"real-drop").unwrap();
+    pair.drive_client();
+    pair.mtu = DEFAULT_MTU;
+
+    for i in 0..=raised_threshold {
+        pair.time += Duration::from_millis(2);
+        pair.client_send(client_ch, s)
+            .write(format!("after-drop-{i}").as_bytes())
+            .unwrap();
+        pair.client.drive(pair.time);
+    }
+    pair.drive();
+    assert!(
+        pair.client_conn_mut(client_ch)
+            .data_lost_packets_len(PathId::ZERO)
+            >= 1,
+        "genuine loss must still be retained in lost_packets within 2*PTO"
+    );
+
+    // Second episode: delay a new packet beyond `raised_threshold`, trigger loss, then deliver it.
+    pair.time += Duration::from_millis(2);
+    pair.client_send(client_ch, s).write(b"delayed-2").unwrap();
+    pair.client.drive(pair.time);
+    assert!(!pair.client.outbound.is_empty());
+    pair.client.delay_outbound();
+
+    for i in 0..=raised_threshold {
+        pair.time += Duration::from_millis(2);
+        pair.client_send(client_ch, s)
+            .write(format!("ep2-{i}").as_bytes())
+            .unwrap();
+        pair.client.drive(pair.time);
+    }
+    pair.drive();
+
+    pair.time += Duration::from_millis(2);
+    pair.client.finish_delay();
+    pair.drive_client();
+    pair.time += Duration::from_millis(50);
+    pair.drive();
+    pair.time += Duration::from_millis(50);
+    pair.drive();
+
+    let stats_ep2 = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::ZERO)
+        .unwrap();
+    assert_eq!(
+        stats_ep2.spurious_congestion_events, 2,
+        "episode 2 must trigger spurious undo even while earlier true loss remains in lost_packets"
+    );
+
+    // Step 3: Verify adaptive packet_threshold is capped at 256.
+    let spurious = pair
+        .client_conn_mut(client_ch)
+        .record_test_lost_for_spurious_cap(PathId::ZERO, 10, 400);
+    assert!(spurious);
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .data_packet_threshold(PathId::ZERO),
+        256
+    );
+}

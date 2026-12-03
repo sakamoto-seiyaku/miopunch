@@ -378,15 +378,44 @@ impl Connection {
         let connection_side = ConnectionSide::from(side_args);
         let side = connection_side.side();
         let mut rng = StdRng::from_seed(rng_seed);
-        let mut initial_space = PacketSpace::new(now, SpaceId::Initial, &mut rng);
-        let mut handshake_space = PacketSpace::new(now, SpaceId::Handshake, &mut rng);
+        let mut initial_space = PacketSpace::new(
+            now,
+            SpaceId::Initial,
+            &mut rng,
+            config.packet_threshold,
+            config.time_threshold,
+        );
+        let mut handshake_space = PacketSpace::new(
+            now,
+            SpaceId::Handshake,
+            &mut rng,
+            config.packet_threshold,
+            config.time_threshold,
+        );
         #[cfg(test)]
         let mut data_space = match config.deterministic_packet_numbers {
-            true => PacketSpace::new_deterministic(now, SpaceId::Data),
-            false => PacketSpace::new(now, SpaceId::Data, &mut rng),
+            true => PacketSpace::new_deterministic(
+                now,
+                SpaceId::Data,
+                config.packet_threshold,
+                config.time_threshold,
+            ),
+            false => PacketSpace::new(
+                now,
+                SpaceId::Data,
+                &mut rng,
+                config.packet_threshold,
+                config.time_threshold,
+            ),
         };
         #[cfg(not(test))]
-        let mut data_space = PacketSpace::new(now, SpaceId::Data, &mut rng);
+        let mut data_space = PacketSpace::new(
+            now,
+            SpaceId::Data,
+            &mut rng,
+            config.packet_threshold,
+            config.time_threshold,
+        );
 
         // The spaces for PathId::ZERO do not need the PathEvent::Established event.
         initial_space.for_path(PathId::ZERO).open_status = OpenStatus::Informed;
@@ -1101,7 +1130,13 @@ impl Connection {
 
         let path = vacant_entry.insert(PathState { data, prev: None });
 
-        let mut pn_space = spaces::PacketNumberSpace::new(now, SpaceId::Data, &mut self.rng);
+        let mut pn_space = spaces::PacketNumberSpace::new(
+            now,
+            SpaceId::Data,
+            &mut self.rng,
+            self.config.packet_threshold,
+            self.config.time_threshold,
+        );
         if let Some(pn) = pn {
             pn_space.dedup.insert(pn);
         }
@@ -3716,7 +3751,7 @@ impl Connection {
             }
         };
 
-        if self.detect_spurious_loss(&ack, space, path) {
+        if self.detect_spurious_loss(now, &ack, space, path) {
             self.path_stats.get_mut(path).spurious_congestion_events += 1;
             self.path_data_mut(path)
                 .congestion
@@ -3889,29 +3924,87 @@ impl Connection {
         Ok(())
     }
 
-    fn detect_spurious_loss(&mut self, ack: &frame::Ack, space: SpaceId, path: PathId) -> bool {
-        let lost_packets = &mut self.spaces[space].for_path(path).lost_packets;
+    fn loss_delay(&self, space: SpaceId, path: PathId) -> Duration {
+        let path_data = self.path_data(path);
+        let time_threshold = self.spaces[space]
+            .path_space(path)
+            .map_or(self.config.time_threshold, |s| s.time_threshold);
+        path_data
+            .rtt
+            .conservative()
+            .mul_f32(time_threshold)
+            .max(TIMER_GRANULARITY)
+    }
 
-        if lost_packets.is_empty() {
+    fn detect_spurious_loss(
+        &mut self,
+        now: Instant,
+        ack: &frame::Ack,
+        space: SpaceId,
+        path: PathId,
+    ) -> bool {
+        if self.spaces[space].for_path(path).lost_packets.is_empty() {
             return false;
         }
 
-        for range in ack.iter() {
-            let spurious_losses: Vec<u64> = lost_packets
-                .iter_range(range.clone())
-                .map(|(pn, _info)| pn)
-                .collect();
+        let current_loss_delay = self.loss_delay(space, path);
+        let max_time_threshold = self.config.time_threshold.max(2.0);
+        let pn_space = self.spaces[space].for_path(path);
 
-            for pn in spurious_losses {
-                lost_packets.remove(pn);
+        let largest_acked = pn_space.largest_acked_packet_pn.unwrap_or(ack.largest);
+        let episode_min_pn = pn_space.loss_episode_min_pn;
+        let mut removed_in_episode = false;
+        let mut spurious_losses: Vec<u64> = Vec::new();
+
+        for range in ack.iter() {
+            spurious_losses.clear();
+            spurious_losses.extend(
+                pn_space
+                    .lost_packets
+                    .iter_range(range.clone())
+                    .map(|(pn, _info)| pn),
+            );
+
+            for &pn in &spurious_losses {
+                let Some(lost_info) = pn_space.lost_packets.remove(pn) else {
+                    continue;
+                };
+                // RFC 9002 §6.1.1 / Linux tcp_update_reordering: monotonically raise
+                // packet reordering threshold up to 256 on late original-PN deliveries.
+                let reordering_threshold = largest_acked
+                    .saturating_sub(pn)
+                    .saturating_add(1)
+                    .min(256) as u32;
+                pn_space.packet_threshold = pn_space.packet_threshold.max(reordering_threshold);
+                // RFC 9002 §6.1.2 / RACK RFC 8985 §6.2: gently adapt time_threshold up to 2.0x
+                // conservative RTT on late original-PN deliveries past loss_delay without adding
+                // PTO-scale 4*rttvar stalls; genuine expired drops decay it back toward baseline.
+                if now.saturating_duration_since(lost_info.time_sent) >= current_loss_delay {
+                    pn_space.time_threshold =
+                        (pn_space.time_threshold + 0.125).min(max_time_threshold);
+                }
+                if episode_min_pn.is_none_or(|min_pn| pn >= min_pn) {
+                    removed_in_episode = true;
+                }
             }
         }
 
-        // If this ACK frame acknowledged all deemed lost packets,
-        // then we have raised a spurious congestion event in the past.
-        // We cannot conclude when there are remaining packets,
-        // but future ACK frames might indicate a spurious loss detection.
-        lost_packets.is_empty()
+        if !removed_in_episode {
+            return false;
+        }
+
+        // Trigger spurious congestion undo once all packets declared lost in the current
+        // loss episode have been delivered by their original PN, even if genuinely lost
+        // packets from an earlier episode are still awaiting `2 * PTO` drain.
+        let episode_cleared = match episode_min_pn {
+            Some(min_pn) => pn_space.lost_packets.iter_range(min_pn..).next().is_none(),
+            None => pn_space.lost_packets.is_empty(),
+        };
+        if episode_cleared {
+            pn_space.loss_episode_min_pn = None;
+            pn_space.loss_episode_recovery_pn = None;
+        }
+        episode_cleared
     }
 
     /// Drain lost packets that we reasonably think will never arrive
@@ -3919,10 +4012,32 @@ impl Connection {
     /// The current criterion is copied from `msquic`:
     /// discard packets that were sent earlier than 2 probe timeouts ago.
     fn drain_lost_packets(&mut self, now: Instant, space: SpaceId, path: PathId) {
+        if self.spaces[space].for_path(path).lost_packets.is_empty() {
+            return;
+        }
         let two_pto = 2 * self.path_data(path).rtt.pto_base();
+        let min_time_threshold = self.config.time_threshold;
 
-        let lost_packets = &mut self.spaces[space].for_path(path).lost_packets;
-        lost_packets.retain(|_pn, info| now.saturating_duration_since(info.time_sent) <= two_pto);
+        let pn_space = self.spaces[space].for_path(path);
+        let mut expired_genuine_loss = false;
+        pn_space.lost_packets.retain(|_pn, info| {
+            let keep = now.saturating_duration_since(info.time_sent) <= two_pto;
+            if !keep {
+                expired_genuine_loss = true;
+            }
+            keep
+        });
+        if expired_genuine_loss {
+            // Packets that remained un-acknowledged past 2*PTO were genuinely dropped;
+            // decay time_threshold back toward baseline so real-drop paths recover quickly.
+            pn_space.time_threshold = (pn_space.time_threshold - 0.0625).max(min_time_threshold);
+        }
+        if let Some(min_pn) = pn_space.loss_episode_min_pn
+            && pn_space.lost_packets.iter_range(min_pn..).next().is_none()
+        {
+            pn_space.loss_episode_min_pn = None;
+            pn_space.loss_episode_recovery_pn = None;
+        }
     }
 
     /// Process a new ECN block from an in-order ACK
@@ -4092,20 +4207,21 @@ impl Connection {
 
         // Find all the lost packets, populating all variables initialised above.
 
+        let loss_delay = self.loss_delay(pn_space, path_id);
         let path = self.path_data(path_id);
         let in_flight_mtu_probe = path.mtud.in_flight_mtu_probe();
-        let loss_delay = path
-            .rtt
-            .conservative()
-            .mul_f32(self.config.time_threshold)
-            .max(TIMER_GRANULARITY);
         let first_packet_after_rtt_sample = path.first_packet_after_rtt_sample;
+        let cwnd_packets = path.congestion.window() / u64::from(path.current_mtu().max(1));
 
         let largest_acked_packet_pn = self.spaces[pn_space]
             .for_path(path_id)
             .largest_acked_packet_pn
             .expect("detect_lost_packets only to be called if path received at least one ACK");
-        let packet_threshold = self.config.packet_threshold as u64;
+        // Clamp active packet reordering threshold to at most half the current cwnd (floored at
+        // configured packet_threshold) so genuine drops on moderate-cwnd paths are still detected
+        // promptly within ~0.5 RTT rather than stalling behind a large learned threshold.
+        let packet_threshold = u64::from(self.spaces[pn_space].for_path(path_id).packet_threshold)
+            .min((cwnd_packets / 2).max(u64::from(self.config.packet_threshold)));
 
         // InPersistentCongestion: Determine if all packets in the time period before the newest
         // lost packet, including the edges, are marked lost. PTO computation must always
@@ -4160,7 +4276,10 @@ impl Connection {
                     // always be the earliest.
                     space.loss_time = Some(info.time_sent + loss_delay);
                 }
-                persistent_congestion_start = None;
+                // `sent_packets` is ordered by monotonically increasing packet number and
+                // non-decreasing `time_sent`, so no later packet can be older than `loss_delay`
+                // or further behind `largest_acked_packet_pn` than `packet_threshold`.
+                break;
             }
 
             prev_packet = Some(packet);
@@ -4248,6 +4367,29 @@ impl Connection {
 
         // OnPacketsLost
         if let Some(largest_lost) = lost_packets.last().cloned() {
+            if let Some(first_lost) = lost_packets.first().copied() {
+                let pn_space_mut = self.spaces[pn_space].for_path(path_id);
+                let starting_new_episode = pn_space_mut.loss_episode_min_pn.is_none()
+                    || pn_space_mut.loss_episode_recovery_pn.is_some_and(|rec_pn| {
+                        pn_space_mut
+                            .largest_acked_packet_pn
+                            .is_some_and(|la| la >= rec_pn)
+                    });
+                if starting_new_episode {
+                    if pn_space_mut.loss_episode_min_pn.is_some() {
+                        // The previous loss episode finished with genuine (un-recovered) loss;
+                        // gently decay time_threshold back toward the configured baseline so
+                        // paths with real packet drops keep fast time-based recovery.
+                        pn_space_mut.time_threshold = (pn_space_mut.time_threshold - 0.0625)
+                            .max(self.config.time_threshold);
+                    }
+                    pn_space_mut.loss_episode_min_pn = Some(first_lost);
+                    pn_space_mut.loss_episode_recovery_pn =
+                        Some(pn_space_mut.next_packet_number);
+                } else if let Some(min_pn) = pn_space_mut.loss_episode_min_pn {
+                    pn_space_mut.loss_episode_min_pn = Some(min_pn.min(first_lost));
+                }
+            }
             let old_bytes_in_flight = self.path_data_mut(path_id).in_flight.bytes;
             let largest_lost_sent = self.spaces[pn_space]
                 .for_path(path_id)
@@ -5436,7 +5578,13 @@ impl Connection {
                     .for_path(path_id)
                     .next_packet_number;
                 self.spaces[SpaceId::Initial] = {
-                    let mut space = PacketSpace::new(now, SpaceId::Initial, &mut self.rng);
+                    let mut space = PacketSpace::new(
+                        now,
+                        SpaceId::Initial,
+                        &mut self.rng,
+                        self.config.packet_threshold,
+                        self.config.time_threshold,
+                    );
                     space.for_path(path_id).next_packet_number = next_pn;
                     self.side
                         .queue_client_hello(&mut space.pending.crypto, client_hello);
@@ -7809,6 +7957,49 @@ impl Connection {
             .pending
             .path_abandon
             .insert(path_id, TransportErrorCode::NO_ERROR);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn data_packet_threshold(&self, path: PathId) -> u32 {
+        self.spaces[SpaceId::Data]
+            .path_space(path)
+            .expect("missing data path space")
+            .packet_threshold
+    }
+
+    #[cfg(test)]
+    pub(crate) fn data_lost_packets_len(&self, path: PathId) -> usize {
+        self.spaces[SpaceId::Data]
+            .path_space(path)
+            .expect("missing data path space")
+            .lost_packets
+            .iter_range(0..)
+            .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_test_lost_for_spurious_cap(
+        &mut self,
+        path: PathId,
+        lost_pn: u64,
+        largest_acked: u64,
+    ) -> bool {
+        let pn_space = self.spaces[SpaceId::Data].for_path(path);
+        pn_space.largest_acked_packet_pn = Some(largest_acked);
+        let time_sent = pn_space.largest_acked_packet_send_time;
+        pn_space
+            .lost_packets
+            .insert(lost_pn, LostPacket { time_sent });
+        pn_space.loss_episode_min_pn = Some(lost_pn);
+        let mut ranges = ArrayRangeSet::new();
+        ranges.insert_one(lost_pn);
+        let ack = frame::Ack {
+            largest: lost_pn,
+            delay: 0,
+            ranges,
+            ecn: None,
+        };
+        self.detect_spurious_loss(time_sent, &ack, SpaceId::Data, path)
     }
 
     /// The number of bytes of packets containing retransmittable frames that have not been
