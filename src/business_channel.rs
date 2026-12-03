@@ -8,6 +8,7 @@ use std::{
     task::Poll,
 };
 
+use tokio_util::bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::Notify,
@@ -309,10 +310,96 @@ impl Progress {
     }
 }
 
+const UPLOAD_SLAB_BYTES: usize = 4 * CHUNK_BYTES;
+const UPLOAD_BATCH_CHUNKS: usize = 8;
+const DOWNLOAD_BATCH_CHUNKS: usize = 48;
+const DELIVER_IOV_MAX: usize = 64;
+
+#[derive(Default)]
+struct ByteQueue {
+    chunks: VecDeque<Bytes>,
+    len: usize,
+}
+
+impl ByteQueue {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push(&mut self, chunk: Bytes) {
+        if !chunk.is_empty() {
+            self.len += chunk.len();
+            self.chunks.push_back(chunk);
+        }
+    }
+
+    fn advance(&mut self, mut count: usize) {
+        debug_assert!(count <= self.len);
+        self.len -= count;
+        while count > 0 {
+            let front = self
+                .chunks
+                .front_mut()
+                .expect("byte queue length matches chunks");
+            if count < front.len() {
+                front.advance(count);
+                break;
+            }
+            count -= front.len();
+            self.chunks.pop_front();
+        }
+    }
+
+    fn clone_from_offset(&self, mut offset: usize, out: &mut [Bytes], max_bytes: usize) -> usize {
+        if offset >= self.len || out.is_empty() || max_bytes == 0 {
+            return 0;
+        }
+        let mut count = 0;
+        let mut remaining = max_bytes;
+        for chunk in &self.chunks {
+            if offset >= chunk.len() {
+                offset -= chunk.len();
+                continue;
+            }
+            let take = (chunk.len() - offset).min(remaining);
+            out[count] = if offset == 0 && take == chunk.len() {
+                chunk.clone()
+            } else {
+                chunk.slice(offset..offset + take)
+            };
+            count += 1;
+            remaining -= take;
+            offset = 0;
+            if count == out.len() || remaining == 0 {
+                break;
+            }
+        }
+        count
+    }
+}
+
+trait ChunkSink {
+    fn write_many<'a>(
+        &'a mut self,
+        bufs: &'a mut [Bytes],
+    ) -> impl Future<Output = io::Result<usize>> + 'a;
+}
+
+impl ChunkSink for iroh::endpoint::SendStream {
+    async fn write_many<'a>(&'a mut self, bufs: &'a mut [Bytes]) -> io::Result<usize> {
+        let mut slice = bufs;
+        self.write_many_chunks(&mut slice).await.map_err(Into::into)
+    }
+}
+
 #[derive(Default)]
 struct State {
     // Bytes stay here until the peer has accepted them into its channel buffer.
-    pending: VecDeque<u8>,
+    pending: ByteQueue,
     acknowledged: u64,
     remote_delivered: u64,
     // The active writer permits at most one chunk of read-ahead. Recovery
@@ -322,7 +409,7 @@ struct State {
     replay_capacity: usize,
     local_fin: bool,
     fin_acknowledged: bool,
-    received: VecDeque<u8>,
+    received: ByteQueue,
     progress: Progress,
     progress_wake_at: u64,
     delivered_fin: bool,
@@ -343,7 +430,7 @@ impl State {
             return Err(invalid());
         }
         self.pending
-            .drain(..(progress.accepted - self.acknowledged) as usize);
+            .advance((progress.accepted - self.acknowledged) as usize);
         self.acknowledged = progress.accepted;
         self.remote_delivered = progress.delivered;
         self.fin_acknowledged |= progress.fin;
@@ -406,66 +493,81 @@ mod tests {
 
     #[tokio::test]
     async fn upload_borrows_wrapped_tail_across_short_writes_ack_and_replay() {
-        struct ShortWriter {
+        struct ShortSink {
             observed: Vec<u8>,
-            ranges: [std::ops::Range<usize>; 2],
+            ranges: Vec<std::ops::Range<usize>>,
             blocked_once: bool,
         }
-        impl AsyncWrite for ShortWriter {
-            fn poll_write(
-                mut self: Pin<&mut Self>,
-                _: &mut std::task::Context<'_>,
-                bytes: &[u8],
-            ) -> Poll<io::Result<usize>> {
-                let start = bytes.as_ptr() as usize;
-                assert!(self.ranges.iter().any(|range| {
-                    range.contains(&start) && start + bytes.len() <= range.end
-                }), "upload must borrow retained send storage");
-                assert!(bytes.len() <= CHUNK_BYTES);
+        impl ChunkSink for ShortSink {
+            async fn write_many<'a>(&'a mut self, bufs: &'a mut [Bytes]) -> io::Result<usize> {
+                let mut total_offered = 0usize;
+                for chunk in bufs.iter() {
+                    let start = chunk.as_ptr() as usize;
+                    assert!(
+                        self.ranges
+                            .iter()
+                            .any(|range| range.contains(&start) && start + chunk.len() <= range.end),
+                        "upload must zero-copy share retained Bytes storage"
+                    );
+                    total_offered += chunk.len();
+                }
+                assert!(total_offered <= CHUNK_BYTES);
                 if !self.blocked_once {
                     self.blocked_once = true;
-                    return Poll::Pending;
+                    return std::future::pending().await;
                 }
-                let count = bytes.len().min(8191);
-                self.observed.extend_from_slice(&bytes[..count]);
-                Poll::Ready(Ok(count))
-            }
-            fn poll_flush(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-            fn poll_shutdown(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
-                Poll::Ready(Ok(()))
+                let mut remaining = total_offered.min(8191);
+                let mut written = 0;
+                for chunk in bufs.iter() {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let take = chunk.len().min(remaining);
+                    self.observed.extend_from_slice(&chunk[..take]);
+                    written += take;
+                    remaining -= take;
+                }
+                Ok(written)
             }
         }
-        let channel = BusinessChannel::new(ChannelContext::new(Default::default()).unwrap(), ChannelClass::Forwarding);
-        let payload = {
+        let channel = BusinessChannel::new(
+            ChannelContext::new(Default::default()).unwrap(),
+            ChannelClass::Forwarding,
+        );
+        let payload: Vec<u8> = (0..(2 * CHUNK_BYTES + 257)).map(|n| (n % 251) as u8).collect();
+        let ranges = {
             let mut state = channel.state.lock().unwrap();
-            state.pending = VecDeque::with_capacity(2 * CHUNK_BYTES + 257);
-            let capacity = state.pending.capacity();
-            state.pending.extend((0..capacity).map(|n| (n % 251) as u8));
-            state.pending.rotate_left(123);
+            for chunk in payload.chunks(4093) {
+                state.pending.push(Bytes::copy_from_slice(chunk));
+            }
             state.local_fin = true;
-            assert!(!state.pending.as_slices().1.is_empty());
-            state.pending.iter().copied().collect::<Vec<_>>()
+            state
+                .pending
+                .chunks
+                .iter()
+                .map(|c| c.as_ptr() as usize..c.as_ptr() as usize + c.len())
+                .collect::<Vec<_>>()
         };
         channel.budget.usage.lock().unwrap().send = payload.len();
-        let ranges = || {
-            let state = channel.state.lock().unwrap();
-            let (front, back) = state.pending.as_slices();
-            [front.as_ptr() as usize..front.as_ptr() as usize + front.len(),
-             back.as_ptr() as usize..back.as_ptr() as usize + back.len()]
+        let mut write = ShortSink {
+            observed: Vec::new(),
+            ranges,
+            blocked_once: false,
         };
-        let mut write = ShortWriter { observed: Vec::new(), ranges: ranges(), blocked_once: false };
         {
             let mut blocked = Box::pin(channel.write_pending(&mut write));
             assert!(futures_util::poll!(blocked.as_mut()).is_pending());
         }
         assert!(write.observed.is_empty());
         // Unsent read-ahead cannot be released while the stream is blocked.
-        assert!(channel.acknowledge(Progress { accepted: 1, ..Progress::default() }).is_err());
+        assert!(channel
+            .acknowledge(Progress {
+                accepted: 1,
+                ..Progress::default()
+            })
+            .is_err());
         let mut accepted = 0;
         loop {
-            write.ranges = ranges();
             match channel.write_pending(&mut write).await.unwrap() {
                 UploadStep::Finish => break,
                 UploadStep::Wrote => {}
@@ -473,7 +575,12 @@ mod tests {
             }
             if accepted == 0 && write.observed.len() > payload.len() / 3 {
                 accepted = write.observed.len() as u64 / 2;
-                assert!(channel.acknowledge(Progress { accepted, ..Progress::default() }).is_ok());
+                assert!(channel
+                    .acknowledge(Progress {
+                        accepted,
+                        ..Progress::default()
+                    })
+                    .is_ok());
             }
         }
         assert_eq!(write.observed, payload);
@@ -482,9 +589,13 @@ mod tests {
         channel.state.lock().unwrap().sent = accepted;
         while channel.write_pending(&mut write).await.unwrap() == UploadStep::Wrote {}
         assert_eq!(write.observed, payload[accepted as usize..]);
-        assert!(channel.acknowledge(Progress {
-            accepted: payload.len() as u64, fin: true, ..Progress::default()
-        }).is_ok());
+        assert!(channel
+            .acknowledge(Progress {
+                accepted: payload.len() as u64,
+                fin: true,
+                ..Progress::default()
+            })
+            .is_ok());
         assert!(channel.state.lock().unwrap().fin_acknowledged);
     }
 
@@ -492,9 +603,11 @@ mod tests {
     async fn short_writes_borrow_receive_storage_and_commit_each_prefix() {
         struct ShortWriter {
             observed: Vec<u8>,
-            range: std::ops::Range<usize>,
+            ranges: Vec<std::ops::Range<usize>>,
             pending: bool,
             polls: usize,
+            vectored_polls: usize,
+            vectored: bool,
         }
         impl AsyncWrite for ShortWriter {
             fn poll_write(
@@ -503,7 +616,10 @@ mod tests {
                 bytes: &[u8],
             ) -> Poll<io::Result<usize>> {
                 assert!(
-                    self.range.contains(&(bytes.as_ptr() as usize)),
+                    self.ranges.iter().any(|range| {
+                        range.contains(&(bytes.as_ptr() as usize))
+                            && bytes.as_ptr() as usize + bytes.len() <= range.end
+                    }),
                     "delivery must borrow retained receive storage"
                 );
                 self.polls += 1;
@@ -515,6 +631,45 @@ mod tests {
                 let count = bytes.len().min(31);
                 self.observed.extend_from_slice(&bytes[..count]);
                 Poll::Ready(Ok(count))
+            }
+            fn poll_write_vectored(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                bufs: &[io::IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                assert!(bufs.len() <= DELIVER_IOV_MAX);
+                for slice in bufs {
+                    let bytes = slice.as_ref();
+                    assert!(
+                        self.ranges.iter().any(|range| {
+                            range.contains(&(bytes.as_ptr() as usize))
+                                && bytes.as_ptr() as usize + bytes.len() <= range.end
+                        }),
+                        "vectored delivery must borrow retained Bytes chunks"
+                    );
+                }
+                self.polls += 1;
+                self.vectored_polls += 1;
+                self.pending = !self.pending;
+                if self.pending {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                let mut remaining = 2777usize;
+                let mut written = 0;
+                for slice in bufs {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let take = slice.len().min(remaining);
+                    self.observed.extend_from_slice(&slice[..take]);
+                    written += take;
+                    remaining -= take;
+                }
+                Poll::Ready(Ok(written))
+            }
+            fn is_write_vectored(&self) -> bool {
+                self.vectored
             }
             fn poll_flush(
                 self: std::pin::Pin<&mut Self>,
@@ -529,49 +684,60 @@ mod tests {
                 Poll::Ready(Ok(()))
             }
         }
-        let budget = ChannelContext::new(Default::default()).unwrap();
-        let channel = BusinessChannel::new(budget, ChannelClass::Forwarding);
-        let mut payload: Vec<_> = (0..256 * 1024).map(|n| (n % 251) as u8).collect();
-        let range = {
-            let mut state = channel.state.lock().unwrap();
-            state.received = VecDeque::from(payload.clone());
-            state.received.rotate_left(123);
-            state.progress.accepted = payload.len() as u64;
-            state.progress.fin = true;
-            let (front, back) = state.received.as_slices();
-            assert!(!back.is_empty(), "exercise both deque segments");
-            back.as_ptr() as usize..front.as_ptr() as usize + front.len()
-        };
-        payload.rotate_left(123);
-        {
-            let mut usage = channel.budget.usage.lock().unwrap();
-            usage.receive = payload.len();
+        let payload: Vec<_> = (0..256 * 1024).map(|n| (n % 251) as u8).collect();
+        for vectored in [false, true] {
+            let budget = ChannelContext::new(Default::default()).unwrap();
+            let channel = BusinessChannel::new(budget, ChannelClass::Forwarding);
+            let ranges = {
+                let mut state = channel.state.lock().unwrap();
+                for chunk in payload.chunks(1360) {
+                    state.received.push(Bytes::copy_from_slice(chunk));
+                }
+                state.progress.accepted = payload.len() as u64;
+                state.progress.fin = true;
+                state
+                    .received
+                    .chunks
+                    .iter()
+                    .map(|c| c.as_ptr() as usize..c.as_ptr() as usize + c.len())
+                    .collect::<Vec<_>>()
+            };
+            {
+                let mut usage = channel.budget.usage.lock().unwrap();
+                usage.receive = payload.len();
+            }
+            let mut write = ShortWriter {
+                observed: Vec::new(),
+                ranges,
+                pending: false,
+                polls: 0,
+                vectored_polls: 0,
+                vectored,
+            };
+            let start = std::time::Instant::now();
+            {
+                let mut first_delivery = Box::pin(channel.deliver(&mut write, false));
+                assert!(futures_util::poll!(first_delivery.as_mut()).is_pending());
+                assert_eq!(channel.state.lock().unwrap().progress.delivered, 0);
+            }
+            channel.deliver(&mut write, false).await.unwrap();
+            assert_eq!(write.observed, payload);
+            assert_eq!(channel.budget.status()["receive_bytes"], 0);
+            assert_eq!(
+                channel.state.lock().unwrap().progress.delivered,
+                payload.len() as u64
+            );
+            if vectored {
+                assert!(write.vectored_polls > 0, "must exercise poll_write_vectored");
+            }
+            eprintln!(
+                "SHORT_WRITE vectored={} bytes={} polls={} receive_snapshot_copies=0 elapsed_us={}",
+                vectored,
+                payload.len(),
+                write.polls,
+                start.elapsed().as_micros()
+            );
         }
-        let mut write = ShortWriter {
-            observed: Vec::new(),
-            range,
-            pending: false,
-            polls: 0,
-        };
-        let start = std::time::Instant::now();
-        {
-            let mut first_delivery = Box::pin(channel.deliver(&mut write, false));
-            assert!(futures_util::poll!(first_delivery.as_mut()).is_pending());
-            assert_eq!(channel.state.lock().unwrap().progress.delivered, 0);
-        }
-        channel.deliver(&mut write, false).await.unwrap();
-        assert_eq!(write.observed, payload);
-        assert_eq!(channel.budget.status()["receive_bytes"], 0);
-        assert_eq!(
-            channel.state.lock().unwrap().progress.delivered,
-            payload.len() as u64
-        );
-        eprintln!(
-            "SHORT_WRITE bytes={} polls={} receive_snapshot_copies=0 elapsed_us={}",
-            payload.len(),
-            write.polls,
-            start.elapsed().as_micros()
-        );
     }
 
     #[test]
@@ -693,7 +859,7 @@ impl BusinessChannel {
     }
 
     async fn read_local<R: AsyncRead + Unpin>(&self, read: &mut R) -> io::Result<()> {
-        let mut bytes = vec![0; CHUNK_BYTES];
+        let mut slab = BytesMut::with_capacity(UPLOAD_SLAB_BYTES);
         loop {
             let notified = self.signals.read.notified();
             tokio::pin!(notified);
@@ -714,31 +880,38 @@ impl BusinessChannel {
                     state
                         .replay_capacity
                         .saturating_sub(state.pending.len())
-                        .min(bytes.len())
+                        .min(CHUNK_BYTES)
                 }
             };
             if available == 0 {
                 notified.await;
                 continue;
             }
+            if slab.capacity() < available {
+                slab.reserve(UPLOAD_SLAB_BYTES.max(available));
+            }
+            let mut limited = (&mut slab).limit(available);
             let count = tokio::select! {
                 biased;
                 _ = &mut notified => continue,
-                result = read.read(&mut bytes[..available]) => result?,
+                result = read.read_buf(&mut limited) => result?,
             };
-            if count > 0 {
+            let chunk = if count > 0 {
+                let chunk = slab.split().freeze();
                 let mut usage = self.budget.usage.lock().unwrap();
                 usage.send += count;
                 usage.terminal_send += self.class.terminal_bytes(count);
                 usage.file_send += self.class.file_bytes(count);
                 usage.peak_send = usage.peak_send.max(usage.send);
-            }
+                Some(chunk)
+            } else {
+                None
+            };
             {
                 let mut state = self.state.lock().unwrap();
-                if count == 0 {
-                    state.local_fin = true;
-                } else {
-                    state.pending.extend(&bytes[..count]);
+                match chunk {
+                    Some(chunk) => state.pending.push(chunk),
+                    None => state.local_fin = true,
                 }
             }
             self.signals.upload.notify_waiters();
@@ -1031,28 +1204,30 @@ impl BusinessChannel {
         }
     }
 
-    async fn write_pending<W: AsyncWrite + Unpin>(&self, write: &mut W) -> io::Result<UploadStep> {
-        poll_fn(|cx| {
-            let mut state = self.state.lock().unwrap();
+    async fn write_pending<S: ChunkSink>(&self, sink: &mut S) -> io::Result<UploadStep> {
+        let mut chunks: [Bytes; UPLOAD_BATCH_CHUNKS] = std::array::from_fn(|_| Bytes::new());
+        let count = {
+            let state = self.state.lock().unwrap();
             let offset = (state.sent - state.acknowledged) as usize;
             if offset == state.pending.len() {
-                return Poll::Ready(Ok(if state.local_fin { UploadStep::Finish } else { UploadStep::AwaitLocalRead }));
+                return Ok(if state.local_fin {
+                    UploadStep::Finish
+                } else {
+                    UploadStep::AwaitLocalRead
+                });
             }
-            // Borrow just the contiguous prefix for this poll. An ACK may trim
-            // the deque while the stream is blocked; re-borrow it on wake.
-            let (front, back) = state.pending.as_slices();
-            let bytes = if offset < front.len() { &front[offset..] } else { &back[offset - front.len()..] };
-            let bytes = &bytes[..bytes.len().min(CHUNK_BYTES)];
-            match Pin::new(&mut *write).poll_write(cx, bytes) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-                Poll::Ready(Ok(0)) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                Poll::Ready(Ok(n)) => {
-                    state.sent += n as u64;
-                    Poll::Ready(Ok(UploadStep::Wrote))
-                }
-            }
-        }).await
+            // Clone zero-copy Bytes slices before awaiting QUIC write readiness so
+            // state.lock() is never held across an await or QUIC connection lock.
+            state
+                .pending
+                .clone_from_offset(offset, &mut chunks, CHUNK_BYTES)
+        };
+        let written = sink.write_many(&mut chunks[..count]).await?;
+        if written == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        self.state.lock().unwrap().sent += written as u64;
+        Ok(UploadStep::Wrote)
     }
 
     async fn download(
@@ -1060,7 +1235,7 @@ impl BusinessChannel {
         recv: &mut iroh::endpoint::RecvStream,
         transport: &impl ChannelTransport,
     ) -> Result<(), ChannelError> {
-        let mut bytes = vec![0; CHUNK_BYTES];
+        let mut chunks: [Bytes; DOWNLOAD_BATCH_CHUNKS] = std::array::from_fn(|_| Bytes::new());
         loop {
             let notified = self.signals.download.notified();
             tokio::pin!(notified);
@@ -1092,11 +1267,12 @@ impl BusinessChannel {
                     },
                 }
             }
-            let count = match recv.read(&mut bytes[..available]).await {
+            let chunk_count = match recv.read_many_chunks_bounded(&mut chunks, available).await {
                 Ok(Some(n)) => n,
                 Ok(None) => 0,
                 Err(error) => return Err(carrier_error(transport, error.into())),
             };
+            let count: usize = chunks[..chunk_count].iter().map(Bytes::len).sum();
             if count > 0 {
                 let mut usage = self.budget.usage.lock().unwrap();
                 usage.receive += count;
@@ -1106,11 +1282,13 @@ impl BusinessChannel {
             }
             let wake_progress = {
                 let mut state = self.state.lock().unwrap();
-                if count == 0 {
+                if chunk_count == 0 {
                     state.progress.fin = true;
                     true
                 } else {
-                    state.received.extend(&bytes[..count]);
+                    for chunk in &mut chunks[..chunk_count] {
+                        state.received.push(std::mem::take(chunk));
+                    }
                     state.progress.accepted += count as u64;
                     state.progress.accepted >= state.progress_wake_at
                 }
@@ -1119,7 +1297,7 @@ impl BusinessChannel {
             if wake_progress {
                 self.signals.progress.notify_waiters();
             }
-            if count == 0 {
+            if chunk_count == 0 {
                 return Ok(());
             }
         }
@@ -1290,31 +1468,51 @@ impl BusinessChannel {
                 if state.delivered_fin || state.received.is_empty() {
                     return Poll::Ready(Ok((0, state.progress.fin, state.delivered_fin)));
                 }
-                let bytes = state.received.as_slices().0;
                 #[cfg(feature = "nat-lab-test-hooks")]
-                let bytes = if !draining {
+                let max_bytes = if !draining {
                     let limit = self
                         .hooks
                         .delivery_limit
                         .load(std::sync::atomic::Ordering::SeqCst);
                     if limit > 0 {
-                        &bytes[..bytes
-                            .len()
-                            .min(limit.saturating_sub(state.progress.delivered) as usize)]
+                        limit.saturating_sub(state.progress.delivered) as usize
                     } else {
-                        bytes
+                        usize::MAX
                     }
                 } else {
-                    bytes
+                    usize::MAX
                 };
                 #[cfg(not(feature = "nat-lab-test-hooks"))]
-                let _ = draining;
-                if bytes.is_empty() {
+                let max_bytes = {
+                    let _ = draining;
+                    usize::MAX
+                };
+                if max_bytes == 0 {
                     return Poll::Ready(Ok((0, false, false)));
                 }
-                // Borrow the deque only during one synchronous write poll. Publish
-                // successful partial writes before yielding or replacing a carrier.
-                let count = match Pin::new(&mut *write).poll_write(cx, bytes) {
+                let mut slices = [io::IoSlice::new(&[]); DELIVER_IOV_MAX];
+                let mut slice_count = 0;
+                let mut remaining = max_bytes;
+                for chunk in &state.received.chunks {
+                    if slice_count == DELIVER_IOV_MAX || remaining == 0 {
+                        break;
+                    }
+                    let take = chunk.len().min(remaining);
+                    slices[slice_count] = io::IoSlice::new(&chunk[..take]);
+                    slice_count += 1;
+                    remaining -= take;
+                }
+                if slice_count == 0 {
+                    return Poll::Ready(Ok((0, false, false)));
+                }
+                // Borrow retained Bytes chunks only during one synchronous vectored
+                // write poll. Partial writes advance the front Bytes cursor cleanly.
+                let write_poll = if write.is_write_vectored() && slice_count > 1 {
+                    Pin::new(&mut *write).poll_write_vectored(cx, &slices[..slice_count])
+                } else {
+                    Pin::new(&mut *write).poll_write(cx, slices[0].as_ref())
+                };
+                let count = match write_poll {
                     Poll::Pending => {
                         #[cfg(feature = "nat-lab-test-hooks")]
                         self.hooks.write_waits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1324,7 +1522,7 @@ impl BusinessChannel {
                     Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
                     Poll::Ready(Ok(count)) => count,
                 };
-                state.received.drain(..count);
+                state.received.advance(count);
                 state.progress.delivered += count as u64;
                 Poll::Ready(Ok((count, false, false)))
             })

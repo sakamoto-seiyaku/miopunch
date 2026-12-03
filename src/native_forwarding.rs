@@ -692,30 +692,37 @@ fn wildcard(target: SocketAddr) -> SocketAddr {
 async fn tcp_bridge(socket: TcpStream, stream: DataStream) -> Result<(), ClientError> {
     let (mut local_read, mut local_write) = socket.into_split();
     let (mut remote_write, mut remote_read) = stream.split();
-    let upload = async {
-        let mut buffer = vec![0u8; crate::data_stream::CHUNK_BYTES];
-        loop {
-            let count = tokio::time::timeout(IDLE, local_read.read(&mut buffer)).await??;
-            if count == 0 {
-                remote_write.finish()?;
-                return Ok::<_, ClientError>(());
-            }
-            remote_write.write_chunk(&buffer[..count]).await?;
-        }
-    };
-    let download = async {
-        loop {
-            let bytes = match remote_read.read_chunk_or_end().await? {
-                Some(bytes) => bytes,
-                None => {
-                    local_write.shutdown().await?;
+    let result = {
+        let upload = async {
+            let mut buffer = vec![0u8; crate::data_stream::CHUNK_BYTES];
+            loop {
+                let count = tokio::time::timeout(IDLE, local_read.read(&mut buffer)).await??;
+                if count == 0 {
+                    remote_write.finish()?;
                     return Ok::<_, ClientError>(());
                 }
-            };
-            tokio::time::timeout(IDLE, local_write.write_all(&bytes)).await??;
-        }
+                remote_write.write_chunk(&buffer[..count]).await?;
+            }
+        };
+        let download = async {
+            loop {
+                let bytes = match remote_read.read_chunk_or_end().await? {
+                    Some(bytes) => bytes,
+                    None => {
+                        local_write.shutdown().await?;
+                        return Ok::<_, ClientError>(());
+                    }
+                };
+                tokio::time::timeout(IDLE, local_write.write_all(&bytes)).await??;
+            }
+        };
+        tokio::try_join!(upload, download)
     };
-    tokio::try_join!(upload, download)?;
+    if result.is_err() {
+        remote_write.cancel();
+        remote_read.cancel();
+    }
+    result?;
     Ok(())
 }
 /// None means one unsupported host datagram was consumed. Other receive errors
@@ -824,6 +831,7 @@ impl NativeClient {
         let client_runtime = self.runtime();
         use std::sync::atomic::Ordering;
         client_runtime.forwarding.channel_hooks.paused.store(paused, Ordering::SeqCst);
+        client_runtime.forwarding.channel_budget.notify();
         client_runtime.forwarding.channel_hooks.suppressed.load(Ordering::SeqCst)
     }
 

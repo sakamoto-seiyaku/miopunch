@@ -225,29 +225,49 @@ impl RecvStream {
         &mut self,
         bufs: &mut [Bytes],
     ) -> Result<Option<usize>, ReadError> {
-        ReadChunks { stream: self, bufs }.await
+        self.read_many_chunks_bounded(bufs, usize::MAX).await
     }
 
-    /// Foundation of [`Self::read_many_chunks`]
+    /// Like [`read_many_chunks`](Self::read_many_chunks), but stops after at most
+    /// `max_bytes` payload bytes or `bufs.len()` pieces. It waits only when no
+    /// data is ready, and returns `Ok(Some(0))` immediately if either limit is zero.
+    ///
+    /// This operation is cancel-safe.
+    pub async fn read_many_chunks_bounded(
+        &mut self,
+        bufs: &mut [Bytes],
+        max_bytes: usize,
+    ) -> Result<Option<usize>, ReadError> {
+        ReadChunks {
+            stream: self,
+            bufs,
+            max_bytes,
+        }
+        .await
+    }
+
+    /// Foundation of [`Self::read_many_chunks_bounded`]
     fn poll_read_chunks(
         &mut self,
         cx: &mut Context<'_>,
         bufs: &mut [Bytes],
+        mut remaining: usize,
     ) -> Poll<Result<Option<usize>, ReadError>> {
-        if bufs.is_empty() {
+        if bufs.is_empty() || remaining == 0 {
             return Poll::Ready(Ok(Some(0)));
         }
 
         self.poll_read_generic(cx, true, |chunks| {
             let mut read = 0;
             loop {
-                if read >= bufs.len() {
-                    // We know `read > 0` because `bufs` cannot be empty here
+                if read >= bufs.len() || remaining == 0 {
+                    // We know `read > 0` because `bufs` and `remaining` were non-zero
                     return ReadStatus::Readable(read);
                 }
 
-                match chunks.next(usize::MAX) {
+                match chunks.next(remaining) {
                     Ok(Some(chunk)) => {
+                        remaining -= chunk.bytes.len();
                         bufs[read] = chunk.bytes;
                         read += 1;
                     }
@@ -834,12 +854,13 @@ impl Future for ReadChunk<'_> {
 struct ReadChunks<'a> {
     stream: &'a mut RecvStream,
     bufs: &'a mut [Bytes],
+    max_bytes: usize,
 }
 
 impl Future for ReadChunks<'_> {
     type Output = Result<Option<usize>, ReadError>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        this.stream.poll_read_chunks(cx, this.bufs)
+        this.stream.poll_read_chunks(cx, this.bufs, this.max_bytes)
     }
 }
