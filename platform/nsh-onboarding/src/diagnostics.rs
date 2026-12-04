@@ -157,9 +157,9 @@ impl Summary {
             }
         }
 
-        #[cfg(windows)]
+        #[cfg(any(windows, test))]
         {
-            let desktop_input = state.desktop_input.diagnostic(&state.devices);
+            let desktop_input = state.desktop_input.diagnostic();
             services.push(desktop_input.slot);
             if let Some(error) = desktop_input.error {
                 errors.push(error);
@@ -224,7 +224,7 @@ impl Summary {
     pub(crate) fn to_clipboard_text(&self) -> String {
         let mut lines = vec![
             "MioCube 诊断摘要（不含敏感信息）".to_owned(),
-            self.link_line().to_owned(),
+            sanitize_diagnostic_text(self.link_line()),
             self.services_line(),
             self.error_line(),
         ];
@@ -232,7 +232,7 @@ impl Summary {
             lines.push(format!("本次日志：{name}"));
         }
         for peer in &self.peer_lines {
-            lines.push(format!("- {peer}"));
+            lines.push(format!("- {}", sanitize_diagnostic_text(peer)));
         }
         lines.join("\n")
     }
@@ -240,8 +240,7 @@ impl Summary {
 
 /// Strips capability URIs, key/token pairs (both inline `k=v`/`k:v` and
 /// whitespace-separated `k: v`, `k = v`, `Authorization: Bearer v`), and opaque
-/// credential blobs so plain-text diagnostic surfaces and clipboard summaries
-/// never emit secrets.
+/// credential blobs and absolute local paths from diagnostic text.
 pub(crate) fn sanitize_diagnostic_text(raw: &str) -> String {
     let parts: Vec<&str> = raw.split_whitespace().collect();
     let mut out = Vec::with_capacity(parts.len());
@@ -253,6 +252,15 @@ pub(crate) fn sanitize_diagnostic_text(raw: &str) -> String {
 
         if lower.contains("miopunch://") || lower.contains("miocube-onboarding://") {
             out.push("[已隐藏链接]".to_owned());
+            index += 1;
+            continue;
+        }
+
+        let trimmed = token.trim_matches(|ch: char| {
+            matches!(ch, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}')
+        });
+        if looks_like_local_path(trimmed) {
+            out.push("[本地路径]".to_owned());
             index += 1;
             continue;
         }
@@ -303,9 +311,6 @@ pub(crate) fn sanitize_diagnostic_text(raw: &str) -> String {
             continue;
         }
 
-        let trimmed = token.trim_matches(|ch: char| {
-            matches!(ch, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}')
-        });
         if is_opaque_secret_blob(trimmed) {
             out.push("[已隐藏凭据]".to_owned());
         } else {
@@ -315,6 +320,16 @@ pub(crate) fn sanitize_diagnostic_text(raw: &str) -> String {
     }
 
     out.join(" ")
+}
+
+fn looks_like_local_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (value.starts_with('/') && value.len() > 1)
+        || (value.starts_with("\\\\") && value.len() > 2)
+        || matches!(
+            bytes,
+            [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()
+        )
 }
 
 fn try_redact_inline_pair(token: &str, next: Option<&str>) -> Option<(String, bool)> {

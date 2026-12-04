@@ -27,8 +27,15 @@ fn fresh_input_can_complete_a_relay_round_trip_but_a_stalled_grant_expires() {
     assert!(!slow.fresh(0, origin + FOCUS_TIMEOUT));
 }
 
-#[tokio::test]
-async fn released_selection_saves_all_roots_only_in_the_chosen_folder() -> Result<(), ClientError> {
+async fn admitted_pair() -> Result<
+    (
+        tempfile::TempDir,
+        iroh_relay::server::Server,
+        NativeClient,
+        NativeClient,
+    ),
+    ClientError,
+> {
     let mut config = iroh_relay::server::ServerConfig::default();
     config.relay = Some(iroh_relay::server::RelayConfig::new((
         Ipv4Addr::LOCALHOST,
@@ -69,6 +76,13 @@ async fn released_selection_saves_all_roots_only_in_the_chosen_folder() -> Resul
         receiver.request_admission(&invitation).await?,
         crate::manual_admission::AdmissionStage::Complete
     );
+    Ok((root, relay, sender, receiver))
+}
+
+#[tokio::test]
+async fn released_selection_saves_all_roots_only_in_the_chosen_folder() -> Result<(), ClientError> {
+    let (root, _relay, sender, receiver) = admitted_pair().await?;
+    let path = root.path();
     let inbox = path.join("default");
     let target = path.join("chosen");
     fs::create_dir(&target)?;
@@ -245,9 +259,61 @@ async fn released_selection_saves_all_roots_only_in_the_chosen_folder() -> Resul
 }
 
 #[derive(Default)]
-struct RecordingHost(Mutex<Vec<Input>>, Mutex<Point>, Mutex<Option<Vec<Rect>>>);
+struct RecordingHost(
+    Mutex<Vec<Input>>,
+    Mutex<Point>,
+    Mutex<Option<Vec<Rect>>>,
+    Mutex<Option<PathBuf>>,
+    std::sync::atomic::AtomicBool,
+);
+
+struct HeadlessDrop {
+    callbacks: Mutex<Option<DropCallbacks>>,
+    destination: Option<PathBuf>,
+}
+
+impl IncomingDrag for HeadlessDrop {
+    fn activate(&mut self) -> Result<(), ClientError> {
+        Ok(())
+    }
+
+    fn release(&self, _: Point, focus: &FocusStop) {
+        let Some(callbacks) = focus.while_active(|| {
+            self.callbacks
+                .lock()
+                .unwrap()
+                .take()
+                .expect("single button-up")
+        }) else {
+            return;
+        };
+        if let Some(directory) = self.destination.clone() {
+            (callbacks.save)(directory).expect("start Files task");
+        } else {
+            (callbacks.discard)();
+        }
+    }
+
+    fn release_pending(&self) -> bool {
+        false
+    }
+}
 
 impl DesktopHost for RecordingHost {
+    fn prepare_drop(
+        &self,
+        _: DragSelection,
+        _: CancellationToken,
+        callbacks: DropCallbacks,
+    ) -> PrepareDrop {
+        let destination = self.3.lock().unwrap().clone();
+        Box::pin(async move {
+            Ok(Box::new(HeadlessDrop {
+                callbacks: Mutex::new(Some(callbacks)),
+                destination,
+            }) as Box<dyn IncomingDrag>)
+        })
+    }
     fn interactive(&self) -> bool {
         true
     }
@@ -260,10 +326,12 @@ impl DesktopHost for RecordingHost {
             .unwrap_or_else(|| vec![Rect::new(0, 0, 100, 100)]))
     }
     fn capture(&self, _: bool) {}
-    fn receive_route(&self, _: u64, _: CancellationToken) -> bool {
+    fn receive_route(&self, _: u64, _: FocusStop) -> bool {
         true
     }
-    fn resume_local(&self, _: u64) {}
+    fn resume_local(&self, _: u64) {
+        self.4.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     fn place(&self, point: Point) -> io::Result<()> {
         *self.1.lock().unwrap() = point;
         Ok(())
@@ -278,17 +346,22 @@ impl DesktopHost for RecordingHost {
     fn cursor(&self) -> io::Result<Point> {
         Ok(*self.1.lock().unwrap())
     }
-    #[cfg(windows)]
-    fn route(&self, _: u64, _: CancellationToken, _: bool) -> bool {
-        unreachable!()
+    fn route(&self, _: u64, _: FocusStop, dragging: bool) -> bool {
+        self.4.store(dragging, std::sync::atomic::Ordering::Relaxed);
+        true
     }
     #[cfg(windows)]
     fn arm_drag_edge(&self, _: Point, _: Point) {
         unreachable!()
     }
-    #[cfg(windows)]
     fn held_input(&self) -> (Instant, HeldInput) {
-        unreachable!()
+        (
+            Instant::now(),
+            HeldInput {
+                dragging: self.4.load(std::sync::atomic::Ordering::Relaxed),
+                ..HeldInput::default()
+            },
+        )
     }
 }
 
@@ -388,15 +461,18 @@ async fn prepared_handoff_waits_for_commit_and_uses_the_final_edge_point() -> Re
     let start = Point::new(63, 7);
     for (commit, resized) in [(false, false), (true, false), (true, true)] {
         let host = Arc::new(RecordingHost::default());
+        owner.state.lock().unwrap().host = Some(host.clone());
         host.place(start)?;
         let focus = 7;
-        let cancel = CancellationToken::new();
+        let stop = FocusStop::new(CancellationToken::new());
         owner.state.lock().unwrap().focus = Some(Focus {
             generation: focus,
             peer: a,
             direction: Direction::Incoming,
             established: false,
-            cancel: cancel.clone(),
+            stop: stop.clone(),
+            pressed: HeldInput::default(),
+            dragging: false,
         });
         let lease = Lease {
             owner: owner.clone(),
@@ -404,10 +480,7 @@ async fn prepared_handoff_waits_for_commit_and_uses_the_final_edge_point() -> Re
             generation: focus,
             local: b,
             peer: a,
-            direction: Direction::Incoming,
-            cancel,
-            keys: Default::default(),
-            buttons: Default::default(),
+            stop,
             layout: SavedLayout {
                 revision: 1,
                 author: a,
@@ -526,6 +599,7 @@ async fn middle_screen_stays_active_until_it_can_yield_at_the_current_edge()
     let [a, b, c] =
         [1, 2, 3].map(|seed| p2panda_core::SigningKey::from_bytes(&[seed; 32]).verifying_key());
     let host = Arc::new(RecordingHost::default());
+    owner.state.lock().unwrap().host = Some(host.clone());
     let monitors = host.monitors()?;
     let saved = Arrangement::new(vec![
         Placement {
@@ -551,13 +625,15 @@ async fn middle_screen_stays_active_until_it_can_yield_at_the_current_edge()
         monitors: monitors.clone(),
     };
     let focus = 7;
-    let cancel = CancellationToken::new();
+    let stop = FocusStop::new(CancellationToken::new());
     owner.state.lock().unwrap().focus = Some(Focus {
         generation: focus,
         peer: a,
         direction: Direction::Incoming,
         established: false,
-        cancel: cancel.clone(),
+        stop: stop.clone(),
+        pressed: HeldInput::default(),
+        dragging: false,
     });
     let lease = Lease {
         owner: owner.clone(),
@@ -565,16 +641,13 @@ async fn middle_screen_stays_active_until_it_can_yield_at_the_current_edge()
         generation: focus,
         local: b,
         peer: a,
-        direction: Direction::Incoming,
-        cancel,
+        stop,
         layout: SavedLayout {
             revision: 1,
             author: a,
             arrangement: saved.clone(),
         },
         arrangement: approach.project(&saved, b, monitors.clone()).unwrap(),
-        keys: Default::default(),
-        buttons: Default::default(),
     };
     let (remote, local) = connected_streams();
     let at = approach.point;
@@ -688,16 +761,19 @@ async fn pause_preserves_shift_discards_click_and_releases_on_timeout() -> Resul
     let directory = tempfile::tempdir()?;
     let owner = NativeDesktopInput::open(directory.path().join("input.json"))?;
     let host = Arc::new(RecordingHost::default());
+    owner.state.lock().unwrap().host = Some(host.clone());
     let local = p2panda_core::SigningKey::from_bytes(&[1; 32]).verifying_key();
     let peer = p2panda_core::SigningKey::from_bytes(&[2; 32]).verifying_key();
-    let cancel = CancellationToken::new();
+    let stop = FocusStop::new(CancellationToken::new());
     let focus = 7;
     owner.state.lock().unwrap().focus = Some(Focus {
         generation: focus,
         peer,
         direction: Direction::Incoming,
         established: false,
-        cancel: cancel.clone(),
+        stop: stop.clone(),
+        pressed: HeldInput::default(),
+        dragging: false,
     });
     let arrangement = Arrangement::new(vec![
         Placement {
@@ -717,16 +793,13 @@ async fn pause_preserves_shift_discards_click_and_releases_on_timeout() -> Resul
         generation: focus,
         local,
         peer,
-        direction: Direction::Incoming,
-        cancel,
+        stop,
         layout: SavedLayout {
             revision: 1,
             author: peer,
             arrangement: arrangement.clone(),
         },
         arrangement,
-        keys: Default::default(),
-        buttons: Default::default(),
     };
     let (a, b) = connected_streams();
     let receiver = tokio::spawn(lease.receive(b, 1, Point::new(5, 5), None, None));
@@ -811,4 +884,606 @@ async fn pause_preserves_shift_discards_click_and_releases_on_timeout() -> Resul
     );
     assert!(owner.state.lock().unwrap().focus.is_none());
     Ok(())
+}
+
+struct DesktopPair {
+    _relay: iroh_relay::server::Server,
+    directory: tempfile::TempDir,
+    sender: NativeClient,
+    receiver: NativeClient,
+    source: Arc<RecordingHost>,
+    target: Arc<RecordingHost>,
+    layout: SavedLayout,
+    approach: Approach,
+    to: VerifyingKey,
+}
+
+impl DesktopPair {
+    async fn new() -> Result<Self, ClientError> {
+        let (directory, relay, sender, receiver) = admitted_pair().await?;
+        let from = VerifyingKey::from_bytes(sender.address().id.as_bytes())?;
+        let to = VerifyingKey::from_bytes(receiver.address().id.as_bytes())?;
+        let source = Arc::new(RecordingHost::default());
+        let target = Arc::new(RecordingHost::default());
+        for (client, host, peer) in [(&sender, &source, to), (&receiver, &target, from)] {
+            let runtime = client.runtime();
+            {
+                let mut state = runtime.desktop_input.state.lock().unwrap();
+                state.host = Some(host.clone());
+                state.runtime = Arc::downgrade(&runtime);
+            }
+            client.set_desktop_input_enabled(true).await?;
+            client.set_desktop_input_permission(peer, true).await?;
+        }
+        sender.sync_services(receiver.address()).await?;
+        receiver.sync_services(sender.address()).await?;
+        sender.arrange_desktop_input(to, Edge::Right, 0).await?;
+        let layout = sender
+            .runtime()
+            .desktop_input
+            .state
+            .lock()
+            .unwrap()
+            .settings
+            .layout
+            .clone()
+            .unwrap();
+        let reply = drop_request(
+            &sender.runtime().resources,
+            to,
+            Request::Arrange(layout.clone()),
+        )
+        .await?;
+        assert!(matches!(reply, Reply::Arranged));
+        let geometry = Approach {
+            desktop: from,
+            edge: Edge::Right,
+            point: Point::new(99, 50),
+            monitors: source.monitors()?,
+        };
+        target.place(Point::new(65, 20))?;
+        Ok(Self {
+            _relay: relay,
+            directory,
+            sender,
+            receiver,
+            source,
+            target,
+            layout,
+            approach: geometry,
+            to,
+        })
+    }
+
+    async fn start_control(&self) -> Result<(CaptureQueueHandle, ControlTask), ClientError> {
+        self.cross(None).await
+    }
+
+    async fn cross(
+        &self,
+        file: Option<OwnedFileSelection>,
+    ) -> Result<(CaptureQueueHandle, ControlTask), ClientError> {
+        let runtime = self.sender.runtime();
+        let lease = runtime
+            .desktop_input
+            .reserve(self.to, Direction::Outgoing)?;
+        let generation = lease.generation;
+        let queue = Arc::new(CaptureQueue::default());
+        let captured = queue.clone();
+        let approach = self.approach.clone();
+        self.source.place(approach.point)?;
+        let task = tokio::spawn(async move {
+            lease
+                .control(
+                    &runtime.resources,
+                    approach,
+                    &captured,
+                    file.map(|files| (files, CancellationToken::new())),
+                )
+                .await
+        });
+        until(|| self.receiver.desktop_input_status().controlled_by == Some(self.approach.desktop))
+            .await;
+        Ok((CaptureQueueHandle { queue, generation }, task))
+    }
+
+    async fn close(self) -> Result<(), ClientError> {
+        self.receiver.close().await?;
+        self.sender.close().await?;
+        Ok(())
+    }
+}
+
+type ControlTask = tokio::task::JoinHandle<Result<(), ClientError>>;
+
+struct CaptureQueueHandle {
+    queue: Arc<CaptureQueue>,
+    generation: u64,
+}
+
+impl CaptureQueueHandle {
+    fn send(&self, input: Input) {
+        assert!(self.queue.push(Capture::Event {
+            generation: self.generation,
+            captured_at: Instant::now(),
+            input,
+        }));
+    }
+}
+
+async fn until(mut condition: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("desktop input state did not converge");
+}
+
+fn pressed_inputs(down: bool) -> [Input; 3] {
+    [
+        Input::Key {
+            key: PhysicalKey {
+                page: 7,
+                usage: 0xe1,
+            },
+            down,
+        },
+        Input::Key {
+            key: PhysicalKey {
+                page: 7,
+                usage: 0x04,
+            },
+            down,
+        },
+        Input::Button {
+            button: Button::Left,
+            down,
+        },
+    ]
+}
+
+fn assert_released(host: &RecordingHost) {
+    let events = std::mem::take(&mut *host.0.lock().unwrap());
+    assert_eq!(events[..3], pressed_inputs(true));
+    let up = pressed_inputs(false);
+    assert_eq!(
+        events[3..],
+        [
+            Input::Key {
+                key: PhysicalKey {
+                    page: 7,
+                    usage: 0x29,
+                },
+                down: true,
+            },
+            Input::Key {
+                key: PhysicalKey {
+                    page: 7,
+                    usage: 0x29,
+                },
+                down: false,
+            },
+            up[2],
+            up[1],
+            up[0],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn admitted_duplicate_inbound_standby_replaces_the_old_stream() -> Result<(), ClientError> {
+    let pair = DesktopPair::new().await?;
+    let resources = pair.sender.runtime().resources.clone();
+    let receiver = pair.receiver.runtime().desktop_input.clone();
+    let request = Request::Standby {
+        layout: pair.layout.version(),
+    };
+    let mut first = connect(&resources, pair.to).await?;
+    first.write_control(&request).await?;
+    assert!(matches!(first.read_control().await?, Reply::Standby));
+    let mut second = connect(&resources, pair.to).await?;
+    second.write_control(&request).await?;
+    assert!(matches!(second.read_control().await?, Reply::Standby));
+    assert!(
+        tokio::time::timeout(STANDBY_INTERVAL, first.read_control::<()>())
+            .await?
+            .is_err(),
+        "the superseded stream should close without waiting for its ping timeout"
+    );
+    assert!(
+        receiver
+            .state
+            .lock()
+            .unwrap()
+            .inbound_standby
+            .contains_key(&pair.approach.desktop)
+    );
+    second.write_control(&()).await?;
+    second.read_control::<()>().await?;
+    second.finish()?;
+    until(|| {
+        receiver
+            .state
+            .lock()
+            .unwrap()
+            .inbound_standby
+            .is_empty()
+    })
+    .await;
+    drop((first, second, resources, receiver));
+    pair.close().await
+}
+
+#[tokio::test]
+async fn admitted_ack_timeout_and_disconnect_release_modifier_key_and_button()
+-> Result<(), ClientError> {
+    let pair = DesktopPair::new().await?;
+    use DesktopInputEndReason::*;
+    for reason in [AckTimeout, Disconnected] {
+        let runtime = pair.sender.runtime();
+        let cancel = CancellationToken::new();
+        let PreparedFocus {
+            mut send,
+            recv,
+            focus,
+            ..
+        } = prepare_focus(
+            &runtime.resources,
+            pair.to,
+            19,
+            &pair.layout,
+            pair.approach.clone(),
+            None,
+            &cancel,
+        )
+        .await?;
+        write(
+            &mut send,
+            &Event::Commit {
+                focus,
+                point: pair.approach.point,
+            },
+            &cancel,
+        )
+        .await?;
+        for (index, input) in pressed_inputs(true).into_iter().enumerate() {
+            write(
+                &mut send,
+                &Event::Ordered {
+                    focus,
+                    grant: 0,
+                    sequence: index as u64 + 1,
+                    input,
+                },
+                &cancel,
+            )
+            .await?;
+        }
+        until(|| pair.target.0.lock().unwrap().len() == 3).await;
+        if reason == Disconnected {
+            send.cancel();
+        }
+        until(|| pair.receiver.desktop_input_status().last_reason == Some(reason)).await;
+        assert_eq!(pair.receiver.desktop_input_status().controlled_by, None);
+        assert_released(&pair.target);
+        drop(recv);
+    }
+    pair.close().await
+}
+
+#[tokio::test]
+async fn admitted_member_connection_loss_rebuilds_standby_without_focus() -> Result<(), ClientError>
+{
+    let pair = DesktopPair::new().await?;
+    let runtime = pair.sender.runtime();
+    let owner = runtime.desktop_input.clone();
+    owner.tasks.lock().unwrap().push(tokio::spawn(
+        owner.clone().maintain_standby(runtime.resources.clone()),
+    ));
+    until(|| {
+        pair.sender
+            .desktop_input_status()
+            .standby
+            .contains(&pair.to)
+    })
+    .await;
+    let (active, task) = pair.start_control().await?;
+    active.send(pressed_inputs(true)[1]);
+    until(|| pair.target.0.lock().unwrap().len() == 1).await;
+
+    let (fusion, _) = runtime.resources.member_fusion.as_ref().unwrap();
+    let original = fusion
+        .selected_connection(pair.receiver.address().id)
+        .unwrap();
+    original
+        .connection()
+        .close(72u32.into(), b"desktop input recovery fixture");
+    let _ = tokio::time::timeout(Duration::from_secs(8), task).await??;
+    until(|| {
+        pair.receiver.desktop_input_status().last_reason
+            == Some(DesktopInputEndReason::Disconnected)
+    })
+    .await;
+    let pointer_after_loss = pair.target.cursor()?;
+    until(|| {
+        fusion
+            .selected_connection(pair.receiver.address().id)
+            .is_some_and(|new| new.stable_id() != original.stable_id())
+            && pair
+                .sender
+                .desktop_input_status()
+                .standby
+                .contains(&pair.to)
+    })
+    .await;
+    assert_eq!(pair.sender.desktop_input_status().controlling, None);
+    assert_eq!(pair.receiver.desktop_input_status().controlled_by, None);
+    assert_eq!(pair.target.cursor()?, pointer_after_loss);
+    assert_eq!(
+        *pair.target.0.lock().unwrap(),
+        [pressed_inputs(true)[1], pressed_inputs(false)[1]]
+    );
+
+    // Cut the idle standby's member stream as well; no input is generated.
+    let standby = fusion
+        .selected_connection(pair.receiver.address().id)
+        .unwrap();
+    standby
+        .connection()
+        .close(73u32.into(), b"standby recovery fixture");
+    until(|| {
+        fusion
+            .selected_connection(pair.receiver.address().id)
+            .is_some_and(|new| new.stable_id() != standby.stable_id())
+            && pair
+                .sender
+                .desktop_input_status()
+                .standby
+                .contains(&pair.to)
+    })
+    .await;
+    assert_eq!(pair.receiver.desktop_input_status().controlled_by, None);
+    assert_eq!(pair.target.cursor()?, pointer_after_loss);
+    let (_, task) = pair.start_control().await?;
+    assert!(pair.sender.force_release_desktop_input());
+    task.await??;
+    drop(runtime);
+    pair.close().await
+}
+
+#[tokio::test]
+async fn admitted_force_reclaim_from_both_ends_releases_all_input() -> Result<(), ClientError> {
+    let pair = DesktopPair::new().await?;
+    for (client, peer) in [
+        (&pair.sender, &pair.receiver),
+        (&pair.receiver, &pair.sender),
+    ] {
+        let (active, task) = pair.start_control().await?;
+        for input in pressed_inputs(true) {
+            active.send(input);
+        }
+        until(|| pair.target.0.lock().unwrap().len() == 3).await;
+        assert!(client.force_release_desktop_input());
+        assert!(!client.force_release_desktop_input());
+        assert_eq!(
+            client.desktop_input_status().last_reason,
+            Some(DesktopInputEndReason::ForceReleased)
+        );
+        if std::ptr::eq(client, &pair.receiver) {
+            assert_released(&pair.target);
+        }
+        task.await??;
+        until(|| {
+            peer.desktop_input_status().last_reason == Some(DesktopInputEndReason::PeerReleased)
+        })
+        .await;
+        assert_eq!(pair.sender.desktop_input_status().controlling, None);
+        assert_eq!(pair.receiver.desktop_input_status().controlled_by, None);
+        if std::ptr::eq(client, &pair.sender) {
+            assert_released(&pair.target);
+        }
+    }
+    pair.close().await
+}
+
+#[tokio::test]
+async fn admitted_drag_hover_has_no_payload_and_escape_return_and_forbidden_cancel()
+-> Result<(), ClientError> {
+    let pair = DesktopPair::new().await?;
+    let root = pair.directory.path();
+    let inbox = root.join("inbox");
+    pair.receiver.enable_files(&inbox).await?;
+    pair.sender.sync_services(pair.receiver.address()).await?;
+    let file = root.join("hover.txt");
+    fs::write(&file, "payload must stay on the source")?;
+
+    for cancel in [
+        Input::Key {
+            key: PhysicalKey {
+                page: 7,
+                usage: 0x29,
+            },
+            down: true,
+        },
+        Input::Motion(Point::new(-20, 0)),
+        Input::Button {
+            button: Button::Left,
+            down: false,
+        },
+    ] {
+        let files = OwnedFileSelection::open(vec![file.clone()]).await?;
+        let id = files.drag_descriptor()?.id().to_owned();
+        let (input, control) = pair.cross(Some(files)).await?;
+        assert_eq!(
+            pair.receiver.desktop_input_status().drag,
+            DesktopDragStatus::Hovering
+        );
+        assert!(matches!(
+            drop_request(
+                &pair.receiver.runtime().resources,
+                pair.approach.desktop,
+                Request::TakeDroppedFile { id: id.clone() }
+            )
+            .await?,
+            Reply::Rejected
+        ));
+        assert!(pair.receiver.file_tasks().is_empty());
+        assert_eq!(fs::read_dir(&inbox)?.count(), 0);
+
+        input.send(cancel);
+        let runtime = pair.sender.runtime();
+        match cancel {
+            Input::Key { .. } => {
+                until(|| {
+                    pair.sender.desktop_input_status().last_reason
+                        == Some(DesktopInputEndReason::Escape)
+                })
+                .await
+            }
+            Input::Motion(_) => {
+                until(|| {
+                    pair.sender.desktop_input_status().last_reason
+                        == Some(DesktopInputEndReason::Returned)
+                })
+                .await
+            }
+            _ => {
+                // A forbidden button-up gets an explicit discard over a
+                // separate stream, but leaves ordinary input running.
+                until(|| {
+                    pair.receiver.desktop_input_status().drag == DesktopDragStatus::Idle
+                        && !runtime
+                            .desktop_input
+                            .state
+                            .lock()
+                            .unwrap()
+                            .released
+                            .contains_key(&id)
+                })
+                .await;
+                assert_eq!(
+                    pair.sender.desktop_input_status().controlling,
+                    Some(pair.to)
+                );
+                assert!(pair.sender.force_release_desktop_input());
+            }
+        }
+        control.await??;
+        until(|| pair.receiver.desktop_input_status().controlled_by.is_none()).await;
+        assert_eq!(
+            pair.receiver.desktop_input_status().drag,
+            DesktopDragStatus::Idle
+        );
+        assert!(
+            runtime
+                .desktop_input
+                .state
+                .lock()
+                .unwrap()
+                .released
+                .is_empty()
+        );
+        assert!(pair.receiver.file_tasks().is_empty());
+        assert_eq!(fs::read_dir(&inbox)?.count(), 0);
+    }
+    pair.close().await
+}
+
+#[tokio::test]
+async fn admitted_drop_saves_single_files_groups_and_tree_while_input_is_live()
+-> Result<(), ClientError> {
+    let pair = DesktopPair::new().await?;
+    let root = pair.directory.path();
+    let inbox = root.join("inbox");
+    pair.receiver.enable_files(&inbox).await?;
+    pair.sender.sync_services(pair.receiver.address()).await?;
+    let one = root.join("single.txt");
+    let two = root.join("two.txt");
+    let tree = root.join("directory");
+    let empty = tree.join("nested/empty");
+    fs::create_dir_all(&empty)?;
+    fs::write(&one, "single body")?;
+    fs::write(&two, "second body")?;
+    let large = tree.join("nested/body.bin");
+    const BYTES: u64 = 16 * 1024 * 1024;
+    fs::File::create(&large)?.set_len(BYTES)?;
+
+    for (name, paths) in [
+        ("single", vec![one.clone()]),
+        ("multi", vec![one.clone(), two.clone()]),
+        ("tree", vec![tree.clone()]),
+    ] {
+        let destination = root.join(name);
+        fs::create_dir(&destination)?;
+        *pair.target.3.lock().unwrap() = Some(destination.clone());
+        let selection = OwnedFileSelection::open(paths).await?;
+        let offer = selection.drag_descriptor()?;
+        let ids = offer
+            .items
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>();
+        let (input, control) = pair.cross(Some(selection)).await?;
+        assert_eq!(
+            pair.receiver.desktop_input_status().drag,
+            DesktopDragStatus::Hovering
+        );
+        input.send(Input::Button {
+            button: Button::Left,
+            down: false,
+        });
+        until(|| pair.receiver.desktop_input_status().drag != DesktopDragStatus::Hovering).await;
+        if name == "tree" {
+            assert_eq!(
+                pair.receiver.desktop_input_status().drag,
+                DesktopDragStatus::Transferring(1)
+            );
+            let wheel = Input::Wheel {
+                horizontal: false,
+                delta: 120,
+            };
+            input.send(wheel);
+            until(|| pair.target.0.lock().unwrap().contains(&wheel)).await;
+            assert_eq!(
+                pair.receiver.desktop_input_status().drag,
+                DesktopDragStatus::Transferring(1)
+            );
+        }
+        assert!(pair.sender.force_release_desktop_input());
+        control.await??;
+        until(|| pair.receiver.desktop_input_status().controlled_by.is_none()).await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !ids.iter().all(|id| {
+                pair.receiver.file_tasks().iter().any(|task| {
+                    task.id == *id && task.state == crate::file_transfer::FileState::Complete
+                })
+            }) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        if name == "tree" {
+            assert!(destination.join("directory/nested/empty").is_dir());
+            assert_eq!(
+                fs::metadata(destination.join("directory/nested/body.bin"))?.len(),
+                BYTES
+            );
+        } else {
+            assert_eq!(
+                fs::read_to_string(destination.join("single.txt"))?,
+                "single body"
+            );
+            if name == "multi" {
+                assert_eq!(
+                    fs::read_to_string(destination.join("two.txt"))?,
+                    "second body"
+                );
+            }
+        }
+        until(|| pair.receiver.desktop_input_status().drag == DesktopDragStatus::Idle).await;
+    }
+    assert_eq!(fs::read_dir(inbox)?.count(), 0);
+    pair.close().await
 }

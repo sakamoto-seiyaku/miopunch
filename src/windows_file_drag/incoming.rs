@@ -3,12 +3,16 @@ mod stream;
 
 use super::{Apartment, explorer};
 use crate::{
-    desktop_input::Point, native_client::ClientError, native_file_transfer::DragSelection,
+    desktop_input::Point,
+    native_client::ClientError,
+    native_desktop_input::{DropCallbacks, FocusStop, IncomingDrag, SaveDrop},
+    native_file_transfer::DragSelection,
     windows_desktop_input::PhysicalPixels,
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     path::PathBuf,
+    rc::Rc,
     sync::{Arc, Mutex},
     thread,
     time::Duration,
@@ -31,27 +35,36 @@ use windows::{
         },
         UI::WindowsAndMessaging::{
             DispatchMessageW, GA_ROOT, GetAncestor, GetClassNameW, GetMessageW,
-            GetPhysicalCursorPos, IsChild, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-            TranslateMessage, WM_MOUSEMOVE, WM_QUIT, WindowFromPoint,
+            GetPhysicalCursorPos, IDC_NO, IsChild, LoadCursorW, MSG, PM_NOREMOVE, PeekMessageW,
+            PostThreadMessageW, SetCursor, TranslateMessage, WM_MOUSEMOVE, WM_QUIT,
+            WindowFromPoint,
         },
     },
     core::{BOOL, HRESULT, Result, implement},
 };
 
-pub(crate) type SaveDrop = Box<
-    dyn FnOnce(
-            PathBuf,
-        ) -> std::result::Result<
-            tokio::sync::oneshot::Receiver<std::result::Result<(), String>>,
-            ClientError,
-        > + Send,
->;
+struct Release {
+    at: Option<Point>,
+    resolved: bool,
+    ended: bool,
+    discard: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Release {
+    fn end(&mut self, accepted: bool) -> Option<Box<dyn FnOnce() + Send>> {
+        self.ended = true;
+        if accepted {
+            self.discard.take();
+        } else if self.at.is_some() {
+            return self.discard.take();
+        }
+        None
+    }
+}
 
 pub(crate) struct Incoming {
     cancel: CancellationToken,
-    release: Arc<Mutex<Option<Point>>>,
-    save: Arc<Mutex<Option<SaveDrop>>>,
-    application_file: bool,
+    release: Arc<Mutex<Release>>,
     thread_id: u32,
     activation: Option<oneshot::Sender<()>>,
 }
@@ -60,21 +73,28 @@ impl Incoming {
     pub(crate) async fn prepare(
         selection: DragSelection,
         focus: CancellationToken,
-        save: SaveDrop,
-        claim: Box<dyn FnOnce() -> tokio_util::sync::DropGuard + Send>,
+        DropCallbacks {
+            save,
+            claim,
+            discard,
+        }: DropCallbacks,
         timeout: Duration,
     ) -> std::result::Result<Self, ClientError> {
-        let cancel = focus.child_token();
-        let release = Arc::new(Mutex::new(None));
+        let cancel = CancellationToken::new();
+        let release = Arc::new(Mutex::new(Release {
+            at: None,
+            resolved: false,
+            ended: false,
+            discard: Some(discard),
+        }));
         let save = Arc::new(Mutex::new(Some(save)));
-        let application_file =
-            matches!(selection.items.as_slice(), [file] if file.tree_entries.is_none());
         let (ready, start) = oneshot::channel();
         let (activation, activate) = oneshot::channel();
         let extraction = Arc::new(data::Extraction::for_release(claim));
         let thread_save = save.clone();
         let source_cancel = cancel.clone();
         let source_release = release.clone();
+        let executor = tokio::runtime::Handle::current();
         thread::Builder::new()
             .name("miocube-file-drop".into())
             .spawn(move || {
@@ -87,12 +107,13 @@ impl Incoming {
                     let data = data::create(
                         &selection,
                         extraction.clone(),
-                        thread_save,
+                        thread_save.clone(),
                         lifetime.clone(),
+                        executor,
                     )?;
                     Ok((pixels, apartment, data))
                 })();
-                let (_pixels, _apartment, data) = match setup {
+                let (_pixels, _apartment, (data, attachment)) = match setup {
                     Ok(state) => state,
                     Err(error) => {
                         let _ = ready.send(Err(error));
@@ -101,11 +122,16 @@ impl Incoming {
                 };
                 let mut message = MSG::default();
                 unsafe {
-                    PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+                    let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
                 }
+                let explorer_accepted = Rc::new(Cell::new(false));
                 let source: IDropSource = Source {
                     cancel: source_cancel.clone(),
-                    release: source_release,
+                    release: source_release.clone(),
+                    save: thread_save.clone(),
+                    application_supported: attachment.is_some(),
+                    explorer_accepted: explorer_accepted.clone(),
+                    explorer_hover: RefCell::new(None),
                     target: Cell::new(HWND::default()),
                     feedback: Cell::new(None),
                     refresh_requested: Cell::new(false),
@@ -120,10 +146,24 @@ impl Incoming {
                 }
                 let mut effect = DROPEFFECT::default();
                 let result = unsafe { DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect) };
-                extraction
-                    .finish_drop(result == DRAGDROP_S_DROP && effect.contains(DROPEFFECT_COPY));
+                let application_accepted =
+                    result == DRAGDROP_S_DROP && effect.contains(DROPEFFECT_COPY);
+                extraction.finish_drop(application_accepted);
+                if application_accepted {
+                    if let Some(attachment) = &attachment {
+                        let _ = attachment.stage();
+                    }
+                }
+                let discard = source_release
+                    .lock()
+                    .unwrap()
+                    .end(application_accepted || explorer_accepted.get());
+                if let Some(discard) = discard {
+                    discard();
+                }
                 source_cancel.cancel();
-                eprintln!("desktop OLE drop returned {result:?}, effect {}", effect.0);
+                drop(attachment);
+                drop(thread_save);
                 drop(source);
                 drop(data);
                 drop(lifetime);
@@ -138,56 +178,29 @@ impl Incoming {
             })
             .map_err(|error| windows::core::Error::new(E_FAIL, error.to_string()))?;
         let thread_id = tokio::select! {
-            _ = cancel.cancelled() => return Err("drop preparation cancelled".into()),
+            _ = focus.cancelled() => return Err("drop preparation cancelled".into()),
             result = tokio::time::timeout(timeout, start) => result???,
         };
+        let wake = cancel.clone();
+        let pending_release = release.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = wake.cancelled() => {},
+                _ = focus.cancelled() => {
+                    // Once the button-up was handed to OLE, resolve that
+                    // latched drop even if focus leaves the desktop.
+                    if pending_release.lock().unwrap().at.is_some() { return; }
+                    wake.cancel();
+                }
+            }
+            wake_drag(thread_id);
+        });
         Ok(Self {
             cancel,
             release,
-            save,
-            application_file,
             thread_id,
             activation: Some(activation),
         })
-    }
-
-    pub(crate) fn activate(&mut self) -> std::result::Result<(), ClientError> {
-        self.activation
-            .take()
-            .ok_or("drop already active")?
-            .send(())
-            .map_err(|_| "drop preparation ended".into())
-    }
-
-    pub(crate) fn release(&self, point: Point) -> std::result::Result<(), ClientError> {
-        if self.cancel.is_cancelled() {
-            return Ok(());
-        }
-        let _pixels = PhysicalPixels::enter()?;
-        let hit = hit_window(point);
-        if hit.is_invalid() {
-            self.cancel();
-        } else if explorer_window(hit) {
-            let _apartment = Apartment::open()?;
-            let directory = explorer::folder_at(point)?;
-            if !self.cancel.is_cancelled()
-                && let Some(directory) = directory
-                && let Some(save) = self.save.lock().unwrap().take()
-            {
-                // Files writes the Explorer directory directly. Cancel the
-                // Shell hover so it cannot write a second copy.
-                self.cancel();
-                save(directory)?;
-            } else {
-                self.cancel();
-            }
-        } else if self.application_file {
-            *self.release.lock().unwrap() = Some(point);
-            wake_drag(self.thread_id);
-        } else {
-            self.cancel();
-        }
-        Ok(())
     }
 
     fn cancel(&self) {
@@ -196,9 +209,40 @@ impl Incoming {
     }
 }
 
+impl IncomingDrag for Incoming {
+    fn activate(&mut self) -> std::result::Result<(), ClientError> {
+        self.activation
+            .take()
+            .ok_or("drop already active")?
+            .send(())
+            .map_err(|_| "drop preparation ended".into())
+    }
+
+    fn release(&self, point: Point, focus: &FocusStop) {
+        let discard = focus.while_active(|| {
+            let mut release = self.release.lock().unwrap();
+            release.at = Some(point);
+            if release.ended {
+                release.discard.take()
+            } else {
+                wake_drag(self.thread_id);
+                None
+            }
+        });
+        if let Some(Some(discard)) = discard {
+            discard();
+        }
+    }
+
+    fn release_pending(&self) -> bool {
+        let release = self.release.lock().unwrap();
+        release.at.is_some() && !release.resolved && !release.ended
+    }
+}
+
 impl Drop for Incoming {
     fn drop(&mut self) {
-        if self.release.lock().unwrap().is_none() {
+        if self.release.lock().unwrap().at.is_none() {
             self.cancel();
         }
     }
@@ -248,7 +292,11 @@ fn physical_cursor() -> Option<Point> {
 #[implement(IDropSource, IDropSourceNotify, Agile = false)]
 struct Source {
     cancel: CancellationToken,
-    release: Arc<Mutex<Option<Point>>>,
+    release: Arc<Mutex<Release>>,
+    save: Arc<Mutex<Option<SaveDrop>>>,
+    application_supported: bool,
+    explorer_accepted: Rc<Cell<bool>>,
+    explorer_hover: RefCell<Option<(Point, Option<PathBuf>)>>,
     target: Cell<HWND>,
     feedback: Cell<Option<(Point, DROPEFFECT)>>,
     refresh_requested: Cell<bool>,
@@ -261,17 +309,74 @@ impl IDropSource_Impl for Source_Impl {
             self.cancel.cancel();
             return DRAGDROP_S_CANCEL;
         }
-        let Some(point) = *self.release.lock().unwrap() else {
+        let Some(point) = self.release.lock().unwrap().at else {
             return S_OK;
         };
-        if physical_cursor() != Some(point) {
+        let result = self.resolve_drop(point);
+        if result != S_OK {
+            // OLE has chosen its target. Allow pointer movement again even
+            // if the application reads the attachment before returning.
+            self.release.lock().unwrap().resolved = true;
+        }
+        result
+    }
+
+    fn GiveFeedback(&self, effect: DROPEFFECT) -> HRESULT {
+        let at = physical_cursor();
+        self.feedback.set(at.map(|point| (point, effect)));
+        let allowed = at.is_some_and(|point| {
+            let hit = hit_window(point);
+            if hit.is_invalid() {
+                false
+            } else if explorer_window(hit) {
+                let cached = self
+                    .explorer_hover
+                    .borrow()
+                    .as_ref()
+                    .filter(|(previous, _)| *previous == point)
+                    .map(|(_, folder)| folder.is_some());
+                cached.unwrap_or_else(|| {
+                    let folder = explorer::folder_at(point).ok().flatten();
+                    let allowed = folder.is_some();
+                    *self.explorer_hover.borrow_mut() = Some((point, folder));
+                    allowed
+                })
+            } else {
+                self.application_supported && effect.contains(DROPEFFECT_COPY)
+            }
+        });
+        if !allowed && let Ok(cursor) = unsafe { LoadCursorW(None, IDC_NO) } {
+            unsafe {
+                SetCursor(Some(cursor));
+            }
+            return S_OK;
+        }
+        DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+impl Source_Impl {
+    fn resolve_drop(&self, point: Point) -> HRESULT {
+        let hit = hit_window(point);
+        if !hit.is_invalid() && explorer_window(hit) {
+            // Resolve the latched release position on the OLE apartment, not
+            // the member input task. Files owns the copy from this point on.
+            if let Ok(Some(directory)) = explorer::folder_at(point)
+                && !self.cancel.is_cancelled()
+                && let Some(save) = self.save.lock().unwrap().take()
+            {
+                self.explorer_accepted.set(save(directory).is_ok());
+            }
+            // Prevent the Shell from copying a second time.
             return DRAGDROP_S_CANCEL;
         }
-        let hit = hit_window(point);
+        if !self.application_supported || physical_cursor() != Some(point) {
+            return DRAGDROP_S_CANCEL;
+        }
         let target = self.target.get();
         let target_owns_hit =
             !target.is_invalid() && (target == hit || unsafe { IsChild(target, hit).as_bool() });
-        if !hit.is_invalid() && !explorer_window(hit) {
+        if !hit.is_invalid() {
             if target_owns_hit
                 && let Some((at, effect)) = self.feedback.get()
                 && at == point
@@ -291,24 +396,20 @@ impl IDropSource_Impl for Source_Impl {
         }
         DRAGDROP_S_CANCEL
     }
-
-    fn GiveFeedback(&self, effect: DROPEFFECT) -> HRESULT {
-        self.feedback
-            .set(physical_cursor().map(|point| (point, effect)));
-        DRAGDROP_S_USEDEFAULTCURSORS
-    }
 }
 
 impl IDropSourceNotify_Impl for Source_Impl {
     fn DragEnterTarget(&self, target: HWND) -> Result<()> {
         self.target.set(target);
         self.feedback.set(None);
+        self.explorer_hover.borrow_mut().take();
         Ok(())
     }
 
     fn DragLeaveTarget(&self) -> Result<()> {
         self.target.set(HWND::default());
         self.feedback.set(None);
+        self.explorer_hover.borrow_mut().take();
         Ok(())
     }
 }

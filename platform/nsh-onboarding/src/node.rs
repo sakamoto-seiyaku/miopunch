@@ -54,7 +54,7 @@ pub struct Snapshot {
     pub files: crate::shares::Snapshot,
     #[cfg(windows)]
     pub external_share: u64,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub desktop_input: crate::desktop_input::ViewState,
     #[cfg(any(windows, test))]
     pub links: crate::links::Snapshot,
@@ -99,7 +99,7 @@ pub enum Action {
         crate::windows_share::IncomingSelection,
         std::sync::mpsc::Sender<Result<(), String>>,
     ),
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     DesktopInput(crate::desktop_input::Action),
     #[cfg(any(windows, test))]
     StartPing(NetworkAnchor, EndpointId),
@@ -111,9 +111,27 @@ pub enum Action {
     Quit(oneshot::Sender<Result<(), String>>),
 }
 
+#[cfg(windows)]
+type ActiveClient = Arc<Mutex<std::sync::Weak<NativeClient>>>;
+
 pub struct Worker {
     pub sender: UnboundedSender<Action>,
     pub state: Arc<Mutex<Snapshot>>,
+    #[cfg(windows)]
+    pub(crate) active_client: ActiveClient,
+}
+
+impl Worker {
+    #[cfg(windows)]
+    pub(crate) fn force_release_desktop_input(&self) -> Option<crate::desktop_input::ViewState> {
+        // Reclaim must not wait behind a layout save or another network action.
+        let active = self.active_client.lock().unwrap();
+        let client = active.upgrade()?;
+        client.force_release_desktop_input();
+        let mut snapshot = self.state.lock().unwrap();
+        snapshot.desktop_input.refresh_status(&client);
+        Some(snapshot.desktop_input.clone())
+    }
 }
 
 pub fn worker(base: PathBuf) -> &'static Worker {
@@ -122,6 +140,10 @@ pub fn worker(base: PathBuf) -> &'static Worker {
         let (sender, mut receiver) = unbounded_channel();
         let state = Arc::new(Mutex::new(Snapshot::default()));
         let view = state.clone();
+        #[cfg(windows)]
+        let active_client = ActiveClient::default();
+        #[cfg(windows)]
+        let worker_client = active_client.clone();
         std::thread::Builder::new()
             .name("miocube-node".into())
             .stack_size(8 * 1024 * 1024)
@@ -133,7 +155,11 @@ pub fn worker(base: PathBuf) -> &'static Worker {
                     .build()
                     .expect("node runtime")
                     .block_on(async {
-                        let mut node = Controller::new(base, view);
+                        let mut node = Controller::new(
+                            base, view,
+                            #[cfg(windows)]
+                            worker_client,
+                        );
                         if let Err(error) = node.open().await {
                             node.change(|state| {
                                 state.stage = Stage::Unavailable;
@@ -179,7 +205,11 @@ pub fn worker(base: PathBuf) -> &'static Worker {
                     });
             })
             .expect("node worker");
-        Worker { sender, state }
+        Worker {
+            sender, state,
+            #[cfg(windows)]
+            active_client,
+        }
     })
 }
 
@@ -187,13 +217,15 @@ struct Controller {
     path: PathBuf,
     state: Arc<Mutex<Snapshot>>,
     client: Option<Arc<NativeClient>>,
+    #[cfg(windows)]
+    active_client: ActiveClient,
     pairing: Option<NativePairing>,
     invitation: Option<ClientInvitation>,
     sync_job: Option<tokio::task::JoinHandle<()>>,
     #[cfg(any(windows, test))]
     shares: crate::shares::Controller,
     #[cfg(windows)]
-    desktop_input_error: Option<String>,
+    desktop_input_error: bool,
     #[cfg(any(windows, test))]
     links: crate::links::Controller,
     // Keep ownership while the worker lives, including when its window is hidden.
@@ -201,20 +233,26 @@ struct Controller {
 }
 
 impl Controller {
-    fn new(base: PathBuf, state: Arc<Mutex<Snapshot>>) -> Self {
+    fn new(
+        base: PathBuf,
+        state: Arc<Mutex<Snapshot>>,
+        #[cfg(windows)] active_client: ActiveClient,
+    ) -> Self {
         #[cfg(any(windows, test))]
         let links = crate::links::Controller::start(&base, &state);
         Self {
             path: base.join("node"),
             state,
             client: None,
+            #[cfg(windows)]
+            active_client,
             pairing: None,
             invitation: None,
             sync_job: None,
             #[cfg(any(windows, test))]
             shares: Default::default(),
             #[cfg(windows)]
-            desktop_input_error: None,
+            desktop_input_error: false,
             #[cfg(any(windows, test))]
             links,
             lease: None,
@@ -223,6 +261,15 @@ impl Controller {
 
     fn change(&self, update: impl FnOnce(&mut Snapshot)) {
         update(&mut self.state.lock().expect("onboarding view state"));
+    }
+
+    fn set_client(&mut self, client: NativeClient) {
+        let client = Arc::new(client);
+        #[cfg(windows)]
+        {
+            *self.active_client.lock().unwrap() = Arc::downgrade(&client);
+        }
+        self.client = Some(client);
     }
 
     async fn open(&mut self) -> Result<(), ClientError> {
@@ -238,7 +285,7 @@ impl Controller {
         self.invitation = std::fs::read(self.path.join("client.invitation"))
             .ok()
             .and_then(|bytes| ClientInvitation::decode(&bytes).ok());
-        self.client = Some(Arc::new(client));
+        self.set_client(client);
         self.refresh().await;
         Ok(())
     }
@@ -277,8 +324,11 @@ impl Controller {
                 }
                 result?;
             }
-            #[cfg(windows)]
-            Action::DesktopInput(action) => action.run(self.client()?).await?,
+            #[cfg(any(windows, test))]
+            Action::DesktopInput(action) => action
+                .run(self.client()?)
+                .await
+                .map_err(|error| crate::desktop_input::settings_error(&error))?,
             #[cfg(any(windows, test))]
             Action::StartPing(network, peer) => {
                 let client = self.client.clone().ok_or("节点尚未打开")?;
@@ -445,6 +495,10 @@ impl Controller {
         if let Some(pairing) = self.pairing.take() {
             pairing.close().await?;
         }
+        #[cfg(windows)]
+        {
+            *self.active_client.lock().unwrap() = std::sync::Weak::new();
+        }
         if let Some(client) = self.client.take() {
             Arc::try_unwrap(client)
                 .map_err(|_| "节点仍在使用中")?
@@ -469,7 +523,7 @@ impl Controller {
     fn install(&mut self, result: Result<NativeClient, ClientError>) -> Result<(), ClientError> {
         match result {
             Ok(client) => {
-                self.client = Some(Arc::new(client));
+                self.set_client(client);
                 Ok(())
             }
             Err(error) => {
@@ -490,7 +544,8 @@ impl Controller {
             let pairing = self.pairing.take().expect("pairing checked");
             let result = async {
                 let invitation = pairing.invitation().await?;
-                self.client = Some(Arc::new(pairing.join(Ipv4Addr::UNSPECIFIED).await?));
+                let client = pairing.join(Ipv4Addr::UNSPECIFIED).await?;
+                self.set_client(client);
                 self.invitation = Some(invitation);
                 Ok::<_, ClientError>(())
             }
@@ -526,10 +581,9 @@ impl Controller {
         if status.admission == AdmissionStage::Complete
             && status.recovery_saved
             && status.replacement_ready
-            && (!client.desktop_input_status().capable || self.desktop_input_error.is_some())
+            && (!client.desktop_input_status().capable || self.desktop_input_error)
         {
-            self.desktop_input_error = client.install_desktop_input().await.err()
-                .map(|error| format!("键鼠共享暂不可用。{error}"));
+            self.desktop_input_error = client.install_desktop_input().await.is_err();
         }
         if let Some(invitation) = &self.invitation {
             if status.admission == AdmissionStage::Complete {
@@ -618,12 +672,6 @@ impl Controller {
             None
         };
         let holds_genesis = self.path.join("genesis.credential").is_file();
-        #[cfg(windows)]
-        let mut desktop_input = crate::desktop_input::ViewState::read(
-            &client,
-            stage == Stage::Ready,
-            self.desktop_input_error.clone(),
-        );
         #[cfg(any(windows, test))]
         let mut files = if stage == Stage::Ready {
             self.shares.snapshot(&client).await
@@ -655,7 +703,12 @@ impl Controller {
         }
         #[cfg(windows)]
         {
-            desktop_input.sync_error_from(&state.desktop_input, &state.devices);
+            let mut desktop_input = crate::desktop_input::ViewState::read(
+                &client,
+                state.stage == Stage::Ready,
+                self.desktop_input_error,
+            );
+            desktop_input.sync_error_from(&state.desktop_input);
             state.desktop_input = desktop_input;
         }
         #[cfg(any(windows, test))]

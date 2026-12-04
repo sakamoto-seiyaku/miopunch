@@ -54,6 +54,8 @@ fn ReadyDuringRefresh() -> impl IntoElement {
         worker: WORKER.get_or_init(|| Worker {
             sender: tokio::sync::mpsc::unbounded_channel().0,
             state: Arc::new(Mutex::new(Snapshot::default())),
+            #[cfg(windows)]
+            active_client: Default::default(),
         }),
         owner: Owner::current(),
         state: signal(stage),
@@ -63,7 +65,6 @@ fn ReadyDuringRefresh() -> impl IntoElement {
         message: signal(String::new()),
         tab: signal(Tab::Devices),
         confirmation: signal(None),
-        #[cfg(windows)]
         desktop_input: desktop_input::Panel::new(),
         links: links::Panel::new(),
         #[cfg(target_os = "android")]
@@ -243,6 +244,8 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
         Worker {
             sender,
             state: Arc::new(Mutex::new(Snapshot::default())),
+            #[cfg(windows)]
+            active_client: Default::default(),
         }
     });
     let ui = Ui {
@@ -255,7 +258,6 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
         message: signal(String::new()),
         tab: signal(Tab::Links),
         confirmation: signal(None),
-        #[cfg(windows)]
         desktop_input: desktop_input::Panel::new(),
         links: links::Panel::new(),
         #[cfg(target_os = "android")]
@@ -575,6 +577,43 @@ fn manual_ping_updates_links_and_cross_tab_diagnostic_strip_without_destroying_c
     assert!(!clipboard_cmd.contains("LEAK"));
 }
 
+#[test]
+fn copied_diagnostics_redact_peer_display_names_on_both_link_lines() {
+    let peer = links::tests::test_peer(1);
+    let name = r"Office C:\Users\private-fixture /home/private-fixture token=PEER_TOKEN";
+    let snapshot = Snapshot {
+        devices: vec![node::Device {
+            id: peer.to_string(),
+            display_name: Some(name.into()),
+            own: false,
+            administrator: false,
+        }],
+        links: links::Snapshot::from_test_parts(
+            Some(MemberLinks {
+                network: links::tests::test_network(0),
+                peers: vec![MemberLink {
+                    peer,
+                    display_name: Some(name.into()),
+                    session: Some(MemberLinkSession {
+                        id: None,
+                        paths: vec![],
+                    }),
+                }],
+                member_data_relay_enabled: true,
+                member_data_relay_available: true,
+            }),
+            None,
+        ),
+        ..Default::default()
+    };
+    let text = diagnostics::Summary::from_snapshot(&snapshot).to_clipboard_text();
+    let redacted = "Office [本地路径] [本地路径] token=[已隐藏]";
+    assert!(text.contains(&format!("链路：会话 1/1 · {redacted}")));
+    assert!(text.contains(&format!("- {redacted} · 1 会话")));
+    assert!(!text.contains("private-fixture"));
+    assert!(!text.contains("PEER_TOKEN"));
+}
+
 static FILES_ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
 static FILES_WORKER: OnceLock<Worker> = OnceLock::new();
 
@@ -755,6 +794,8 @@ fn FilesWorkbenchDuringRefresh() -> impl IntoElement {
         Worker {
             sender,
             state: Arc::new(Mutex::new(Snapshot::default())),
+            #[cfg(windows)]
+            active_client: Default::default(),
         }
     });
     let ui = Ui {
@@ -767,7 +808,6 @@ fn FilesWorkbenchDuringRefresh() -> impl IntoElement {
         message: signal(String::new()),
         tab: signal(Tab::Share),
         confirmation: signal(None),
-        #[cfg(windows)]
         desktop_input: desktop_input::Panel::new(),
         links: links::Panel::new(),
         #[cfg(target_os = "android")]
@@ -1280,6 +1320,8 @@ fn FilesErrorRecencyDuringRefresh() -> impl IntoElement {
         worker: RECENCY_WORKER.get_or_init(|| Worker {
             sender: tokio::sync::mpsc::unbounded_channel().0,
             state: Arc::new(Mutex::new(Snapshot::default())),
+            #[cfg(windows)]
+            active_client: Default::default(),
         }),
         owner: Owner::current(),
         state: signal(initial),
@@ -1289,7 +1331,6 @@ fn FilesErrorRecencyDuringRefresh() -> impl IntoElement {
         message: signal(String::new()),
         tab: signal(Tab::Share),
         confirmation: signal(None),
-        #[cfg(windows)]
         desktop_input: desktop_input::Panel::new(),
         links: links::Panel::new(),
         #[cfg(target_os = "android")]
@@ -1520,6 +1561,8 @@ fn ClipboardDuringRefresh() -> impl IntoElement {
         Worker {
             sender,
             state: Arc::new(Mutex::new(Snapshot::default())),
+            #[cfg(windows)]
+            active_client: Default::default(),
         }
     });
     let ui = Ui {
@@ -1532,7 +1575,6 @@ fn ClipboardDuringRefresh() -> impl IntoElement {
         message: signal(String::new()),
         tab: signal(Tab::Clipboard),
         confirmation: signal(None),
-        #[cfg(windows)]
         desktop_input: desktop_input::Panel::new(),
         links: links::Panel::new(),
         #[cfg(target_os = "android")]
@@ -1709,5 +1751,193 @@ fn clipboard_panel_refreshes_counters_formats_and_errors_without_destroying_cont
         let rx = rx_guard.as_mut().expect("receiver present");
         let action = rx.try_recv().expect("second ClipboardAccess action emitted");
         assert!(matches!(action, Action::ClipboardAccess(_, true)));
+    }
+}
+
+static INPUT_ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+
+#[component]
+fn DesktopInputDuringRefresh() -> impl IntoElement {
+    use miopunch_native_probe::desktop_input::{
+        DesktopDragStatus, DesktopInputEndReason, DesktopInputStatus, Rect,
+    };
+
+    let ids = [
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+        "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+    ];
+    let [here, left, right] = ids.map(|id| id.parse().unwrap());
+    let input = DesktopInputStatus {
+        capable: true,
+        enabled: true,
+        available: true,
+        standby: [left].into(),
+        display_sizes: [(here, vec![Rect::new(0, 0, 1600, 900)])].into(),
+        ..Default::default()
+    };
+    let initial = Snapshot {
+        stage: Stage::Ready,
+        devices: ids
+            .into_iter()
+            .zip(["本机", "左方设备", "右方设备"])
+            .enumerate()
+            .map(|(index, (id, name))| node::Device {
+                id: id.into(),
+                display_name: Some(name.into()),
+                own: index == 0,
+                administrator: false,
+            })
+            .collect(),
+        desktop_input: desktop_input::ViewState::with_status(input.clone()),
+        ..Default::default()
+    };
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+    let ui = Ui {
+        worker: WORKER.get_or_init(|| {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            *INPUT_ACTIONS.lock().unwrap() = Some(receiver);
+            Worker {
+                sender,
+                state: Arc::new(Mutex::new(Snapshot::default())),
+                #[cfg(windows)]
+                active_client: Default::default(),
+            }
+        }),
+        owner: Owner::current(),
+        state: signal(initial),
+        draft: signal(String::new()),
+        initial_alias: signal(String::new()),
+        alias_edit: signal(None),
+        message: signal(String::new()),
+        tab: signal(Tab::DesktopInput),
+        confirmation: signal(None),
+        desktop_input: desktop_input::Panel::new(),
+        links: links::Panel::new(),
+        #[cfg(target_os = "android")]
+        recovery_exported: signal(false),
+    };
+
+    let tick = std::cell::Cell::new(0u32);
+    element::set_interval(Duration::from_secs(2), move || {
+        tick.set(tick.get() + 1);
+        let mut next = input.clone();
+        if tick.get() == 1 {
+            next.controlling = Some(right);
+            next.drag = DesktopDragStatus::Hovering;
+        } else {
+            next.controlled_by = Some(left);
+            next.last_reason = Some(DesktopInputEndReason::AckTimeout);
+            next.drop_error = Some(r"failed C:\private\desktop.txt token=SECRET_DROP".into());
+            next.drag = DesktopDragStatus::Transferring(1);
+        }
+        next.display_sizes
+            .insert(right, vec![Rect::new(0, 0, 1920, 1080)]);
+        next.permitted_members.insert(right);
+        ui.state.update(|snapshot| {
+            snapshot.desktop_input = desktop_input::ViewState::with_status(next);
+            snapshot.devices[2].display_name = Some("右方设备（已更新）".into());
+        });
+    });
+    ui.screen_region()
+}
+
+#[test]
+fn desktop_input_refresh_keeps_selection_offset_and_force_reclaim_live_across_tabs() {
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(760.0)));
+    core.mount_root(&element::Root::of::<DesktopInputDuringRefresh>());
+    let initial = core.commit().expect("DesktopInput mounted");
+    let [peer, right, force, edit, clipboard, copy] = [
+        "右方设备",
+        "右侧",
+        "一键强制释放／归还键鼠",
+        "编辑屏幕摆放",
+        "剪贴板",
+        "复制诊断摘要",
+    ]
+    .map(|label| find_press_node(&initial.items, label));
+    let offset = initial
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Input { id, .. } => Some(*id),
+            _ => None,
+        })
+        .expect("offset input");
+    assert!(core.component_event(peer, EventKind::Press, &EventPayload::None));
+    assert!(core.component_event(
+        offset,
+        EventKind::ChangeText,
+        &EventPayload::Text {
+            text: "37".into(),
+            count: 1,
+        }
+    ));
+    core.commit();
+    core.run_component_tasks();
+    for expected in [
+        "正在控制对端 · 右方设备（已更新）",
+        "正被对端控制 · 左方设备",
+    ] {
+        clock.advance_to(clock.now() + Duration::from_secs(2));
+        core.run_component_tasks();
+        let refresh = core.commit().expect("status refresh");
+        assert!(
+            refresh.items.iter().any(|item| {
+                matches!(item, MountItem::Text { text, .. } if text.text == expected)
+            })
+        );
+        assert!(!refresh.items.iter().any(|item| {
+            matches!(item, MountItem::Delete { id } | MountItem::Remove { id }
+                if [peer, right, force, edit, offset, copy].contains(id))
+        }));
+    }
+    assert!(core.component_event(right, EventKind::Press, &EventPayload::None));
+    assert!(core.component_event(force, EventKind::Press, &EventPayload::None));
+    {
+        let mut receiver = INPUT_ACTIONS.lock().unwrap();
+        let receiver = receiver.as_mut().unwrap();
+        let Action::DesktopInput(desktop_input::Action::Refresh(selected)) =
+            receiver.try_recv().unwrap()
+        else {
+            panic!("selecting a peer should refresh its display");
+        };
+        assert!(matches!(receiver.try_recv().unwrap(),
+            Action::DesktopInput(desktop_input::Action::Arrange { peer, edge: miopunch_native_probe::desktop_input::Edge::Right, offset: 37 }) if peer == selected));
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            Action::DesktopInput(desktop_input::Action::ForceRelease)
+        ));
+    }
+
+    assert!(core.component_event(clipboard, EventKind::Press, &EventPayload::None));
+    core.commit();
+    assert!(core.component_event(copy, EventKind::Press, &EventPayload::None));
+    let copied = core
+        .commit()
+        .expect("DesktopInput copied from Clipboard tab");
+    let summary = copied
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Command { command, .. } => {
+                let text = format!("{command:?}");
+                text.contains("MioCube 诊断摘要").then_some(text)
+            }
+            _ => None,
+        })
+        .expect("copied diagnostic summary");
+    for expected in [
+        "正被对端控制",
+        "正在投放 1 组文件",
+        "输入确认超时",
+        "文件投放失败",
+    ] {
+        assert!(summary.contains(expected), "{summary}");
+    }
+    for forbidden in ["desktop.txt", "SECRET_DROP", "private"] {
+        assert!(!summary.contains(forbidden), "{summary}");
     }
 }

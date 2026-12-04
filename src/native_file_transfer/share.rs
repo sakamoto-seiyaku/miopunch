@@ -3,11 +3,13 @@ use std::{collections::{BTreeSet, VecDeque}, path::PathBuf, sync::{Arc, Mutex}, 
 use serde::Serialize;
 
 use super::tree::{Outgoing, Root};
-use super::{
-    DragFile, DragSelection, EndpointAddr, FileError, FileReceipt, FileTaskStatus, NativeFiles,
-    ResourceEndpoint,
+#[cfg(any(windows, test))]
+use super::{DragFile, DragSelection};
+use super::{EndpointAddr, FileError, FileReceipt, FileTaskStatus, NativeFiles, ResourceEndpoint};
+use crate::{
+    file_transfer::{FileState, TASK_HISTORY},
+    native_client::ClientError,
 };
-use crate::{file_transfer::{FileState, TASK_HISTORY}, native_client::ClientError};
 
 /// The source objects behind one picker or drop result.
 pub struct OwnedFileSelection(Vec<Root>);
@@ -34,21 +36,23 @@ impl OwnedFileSelection {
             .find_map(|root| root.source.as_ref().err().map(String::as_str))
     }
 
+    #[cfg(any(windows, test))]
     pub(crate) fn drag_descriptor(&self) -> Result<DragSelection, FileError> {
         let items = self
             .0
             .iter()
             .map(|root| {
-                let tree_entries =
+                let (tree_entries, preview) =
                     match root.source.as_ref().map_err(|_| FileError::SourceFailed)? {
-                        Outgoing::File(_) => None,
-                        Outgoing::Directory(tree) => Some(tree.count()),
+                        Outgoing::File(_) => (None, None),
+                        Outgoing::Directory(tree) => (Some(tree.count()), tree.drag_preview()),
                     };
                 Ok(DragFile {
                     id: root.task_id.clone(),
                     name: root.name.clone(),
                     size: root.size,
                     tree_entries,
+                    preview,
                 })
             })
             .collect::<Result<Vec<_>, FileError>>()?;

@@ -14,7 +14,6 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::{
     Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR},
@@ -71,8 +70,12 @@ use windows_sys::Win32::{
 };
 
 use crate::{
-    desktop_input::{Button, Input, PhysicalKey, Point, Rect},
-    native_desktop_input::{Capture, CaptureQueue, DesktopHost, HeldInput},
+    desktop_input::{Button, DesktopInputEndReason as End, Input, PhysicalKey, Point, Rect},
+    native_desktop_input::{
+        Capture, CaptureQueue, DesktopHost, DropCallbacks, FocusStop, HeldInput, IncomingDrag,
+        PrepareDrop,
+    },
+    native_file_transfer::DragSelection,
 };
 
 thread_local! {
@@ -98,33 +101,27 @@ struct Router {
     route: Option<Route>,
     receiving: Option<Route>,
     drag_routed: bool,
-    drag_escaped: bool,
     remote_holds: BTreeSet<Press>,
     local_holds: BTreeSet<Press>,
 }
 
 impl Router {
-    fn active(&mut self) -> Option<&Route> {
-        if self
-            .route
+    fn active(&self) -> Option<&Route> {
+        self.route
             .as_ref()
-            .is_some_and(|route| route.cancel.is_cancelled())
-        {
-            self.route = None;
-        }
-        self.route.as_ref()
+            .filter(|route| !route.cancel.is_cancelled())
     }
 
-    fn stop_incoming(&self) {
+    fn stop_incoming(&self, reason: End) {
         if let Some(route) = &self.receiving {
-            route.cancel.cancel();
+            route.cancel.end(reason);
         }
     }
 }
 
 struct Route {
     generation: u64,
-    cancel: CancellationToken,
+    cancel: FocusStop,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -185,9 +182,9 @@ impl WindowsInput {
                 }
                 state.alive.store(false, Ordering::Release);
                 let mut router = state.router.lock().unwrap();
-                router.stop_incoming();
+                router.stop_incoming(End::Closed);
                 if let Some(route) = router.route.take() {
-                    route.cancel.cancel();
+                    route.cancel.end(End::Closed);
                 }
                 drop(router);
                 drop(registration);
@@ -211,6 +208,24 @@ impl WindowsInput {
 }
 
 impl DesktopHost for WindowsInput {
+    fn prepare_drop(
+        &self,
+        selection: DragSelection,
+        focus: tokio_util::sync::CancellationToken,
+        callbacks: DropCallbacks,
+    ) -> PrepareDrop {
+        Box::pin(async move {
+            let incoming = crate::windows_file_drag::Incoming::prepare(
+                selection,
+                focus,
+                callbacks,
+                std::time::Duration::from_secs(2),
+            )
+            .await?;
+            Ok(Box::new(incoming) as Box<dyn IncomingDrag>)
+        })
+    }
+
     fn interactive(&self) -> bool {
         self.hook.alive.load(Ordering::Acquire) && interactive()
     }
@@ -246,8 +261,10 @@ impl DesktopHost for WindowsInput {
         }
     }
 
-    fn route(&self, generation: u64, cancel: CancellationToken, dragging: bool) -> bool {
-        if !dragging && mouse_buttons_down() {
+    fn route(&self, generation: u64, cancel: FocusStop, dragging: bool) -> bool {
+        if !self.hook.pending_release.lock().unwrap().is_empty()
+            || (!dragging && mouse_buttons_down())
+        {
             return false;
         }
         let mut router = self.hook.router.lock().unwrap();
@@ -262,7 +279,6 @@ impl DesktopHost for WindowsInput {
             return false;
         }
         router.drag_routed = dragging;
-        router.drag_escaped = false;
         router.route = Some(Route { generation, cancel });
         true
     }
@@ -270,7 +286,7 @@ impl DesktopHost for WindowsInput {
     fn held_input(&self) -> (std::time::Instant, HeldInput) {
         let router = self.hook.router.lock().unwrap();
         let mut held = HeldInput {
-            dragging: router.drag_routed && !router.drag_escaped,
+            dragging: router.drag_routed,
             ..HeldInput::default()
         };
         for press in &router.remote_holds {
@@ -286,7 +302,7 @@ impl DesktopHost for WindowsInput {
         (std::time::Instant::now(), held)
     }
 
-    fn receive_route(&self, generation: u64, cancel: CancellationToken) -> bool {
+    fn receive_route(&self, generation: u64, cancel: FocusStop) -> bool {
         if !self.hook.pending_release.lock().unwrap().is_empty() {
             return false;
         }
@@ -306,6 +322,7 @@ impl DesktopHost for WindowsInput {
             .is_some_and(|route| route.generation == generation)
         {
             router.route = None;
+            self.hook.clear_drag_edge();
         }
         if router
             .receiving
@@ -533,8 +550,8 @@ fn keyboard_input(state: &HookState, event: &KBDLLHOOKSTRUCT, message: u32) -> b
             }
     };
     let Some(key) = physical_key(scan) else {
-        let mut router = state.router.lock().unwrap();
-        router.stop_incoming();
+        let router = state.router.lock().unwrap();
+        router.stop_incoming(End::LocalInput);
         return router.active().is_some();
     };
     state.press(Press::Key(key), down, Input::Key { key, down })
@@ -564,7 +581,7 @@ fn mouse_input(state: &HookState, event: &MSLLHOOKSTRUCT, message: u32) -> bool 
         }
         WM_MOUSEMOVE => {
             let mut router = state.router.lock().unwrap();
-            router.stop_incoming();
+            router.stop_incoming(End::LocalInput);
             if router.active().is_some() {
                 return true;
             }
@@ -605,13 +622,13 @@ impl HookState {
         }) {
             return true;
         }
-        route.cancel.cancel();
+        route.cancel.end(End::InputQueueFull);
         false
     }
 
     fn forward(&self, input: Input) -> bool {
-        let mut router = self.router.lock().unwrap();
-        router.stop_incoming();
+        let router = self.router.lock().unwrap();
+        router.stop_incoming(End::LocalInput);
         if let Some(route) = router.active() {
             self.send(route, input);
             return true;
@@ -634,29 +651,18 @@ impl HookState {
 
     fn press(&self, press: Press, down: bool, input: Input) -> bool {
         let mut router = self.router.lock().unwrap();
-        router.stop_incoming();
+        router.stop_incoming(End::LocalInput);
         let key = |usage| Press::Key(PhysicalKey { page: 7, usage });
         if down
             && press == key(0x29)
-            && router.remote_holds.contains(&key(0xe0))
-            && router.remote_holds.contains(&key(0xe2))
+            && (router.drag_routed
+                || (router.remote_holds.contains(&key(0xe0))
+                    && router.remote_holds.contains(&key(0xe2))))
             && let Some(route) = router.active()
         {
-            route.cancel.cancel();
+            route.cancel.end(End::Escape);
             router.remote_holds.insert(press);
             return true;
-        }
-        if down
-            && router.drag_routed
-            && matches!(
-                press,
-                Press::Key(PhysicalKey {
-                    page: 7,
-                    usage: 0x29
-                })
-            )
-        {
-            router.drag_escaped = true;
         }
         if press == Press::Button(Button::Left) && !down {
             self.clear_drag_edge();
@@ -699,7 +705,7 @@ impl HookState {
         if delta == Point::default() {
             return;
         }
-        let mut router = self.router.lock().unwrap();
+        let router = self.router.lock().unwrap();
         if let Some(route) = router.active() {
             self.send(route, Input::Motion(delta));
         } else if router.enabled
@@ -730,9 +736,9 @@ fn refresh_displays(state: &HookState) {
     drop(snapshot);
     let mut router = state.router.lock().unwrap();
     if let Some(route) = router.route.take() {
-        route.cancel.cancel();
+        route.cancel.end(End::DisplayChanged);
     }
-    router.stop_incoming();
+    router.stop_incoming(End::DisplayChanged);
     router.last_local_pointer = None;
     router.last_absolute = None;
     state.clear_drag_edge();
@@ -810,10 +816,15 @@ unsafe extern "system" fn raw_window(
         CALLBACK.with(|slot| {
             if let Some(state) = slot.get() {
                 let mut router = state.router.lock().unwrap();
+                let reason = if message == WM_POWERBROADCAST {
+                    End::Suspended
+                } else {
+                    End::SessionLocked
+                };
                 if let Some(route) = router.route.take() {
-                    route.cancel.cancel();
+                    route.cancel.end(reason);
                 }
-                router.stop_incoming();
+                router.stop_incoming(reason);
                 // Key-up may be delivered to the lock desktop. Start the next
                 // local gesture with the state of the newly active desktop.
                 router.local_holds.clear();

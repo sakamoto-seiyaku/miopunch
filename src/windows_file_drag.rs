@@ -33,7 +33,7 @@ use crate::{
 
 mod explorer;
 mod incoming;
-pub(crate) use incoming::{Incoming, SaveDrop};
+pub(crate) use incoming::Incoming;
 
 struct Apartment;
 impl Apartment {

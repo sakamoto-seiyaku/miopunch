@@ -1,27 +1,27 @@
 use miopunch_native_probe::{
     desktop_input::{
-        DesktopInputIssue, DesktopInputStatus, DesktopLayoutVersion, Edge, Placement, Point, Rect,
+        DesktopDragStatus, DesktopInputEndReason, DesktopInputIssue, DesktopInputStatus,
+        DesktopLayoutVersion, Edge, Placement, Point, Rect,
     },
     native_client::{ClientError, NativeClient},
 };
 use nsh_base::{input, theme};
 use nsh_core::{
     PointerEvents,
-    element::{AnyElement, ClaimRequest, ResponderEvent, TouchClaim},
+    element::{AnyElement, ClaimRequest, ResponderEvent, TouchClaim, dynamic, each, when},
     prelude::*,
 };
 use tokio::sync::oneshot;
 
 use crate::{
     Ui, control,
-    diagnostics::{
-        self, DiagnosticError, ServiceDiagnostic, ServiceSlot, sanitize_diagnostic_text,
-    },
+    diagnostics::{self, DiagnosticError, ServiceDiagnostic, ServiceSlot},
     node, peer_label,
 };
 
-pub(crate) enum Action {
+pub enum Action {
     Enable(bool),
+    ForceRelease,
     Arrange {
         peer: String,
         edge: Edge,
@@ -43,6 +43,10 @@ impl Action {
     pub(crate) async fn run(self, client: &NativeClient) -> Result<(), ClientError> {
         match self {
             Self::Enable(enabled) => client.set_desktop_input_enabled(enabled).await,
+            Self::ForceRelease => {
+                client.force_release_desktop_input();
+                Ok(())
+            }
             Self::Arrange { peer, edge, offset } => {
                 client
                     .arrange_desktop_input(peer.parse()?, edge, offset)
@@ -63,7 +67,12 @@ impl Action {
                 done,
             } => {
                 let result = client.save_desktop_input_layout(placements, version).await;
-                let _ = done.send(result.as_ref().map(|_| ()).map_err(ToString::to_string));
+                let _ = done.send(
+                    result
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|error| settings_error(error).into()),
+                );
                 result
             }
         }
@@ -78,48 +87,117 @@ pub(crate) struct ViewState {
 }
 
 impl ViewState {
-    pub(crate) fn read(client: &NativeClient, ready: bool, error: Option<String>) -> Self {
+    #[cfg(windows)]
+    pub(crate) fn read(client: &NativeClient, ready: bool, error: bool) -> Self {
         if !ready {
             return Self::default();
         }
         Self {
             input: client.desktop_input_status(),
-            error: error.map(|reason| sanitize_diagnostic_text(&reason)),
+            error: error.then(|| "无法启动键鼠共享。".into()),
             latest_error: None,
         }
     }
 
-    pub(crate) fn sync_error_from(&mut self, previous: &Self, devices: &[node::Device]) {
+    #[cfg(windows)]
+    pub(crate) fn refresh_status(&mut self, client: &NativeClient) {
+        let mut next = Self {
+            input: client.desktop_input_status(),
+            error: self.error.clone(),
+            latest_error: None,
+        };
+        next.sync_error_from(self);
+        *self = next;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_status(input: DesktopInputStatus) -> Self {
+        let mut view = Self {
+            input,
+            ..Self::default()
+        };
+        view.sync_error_from(&Self::default());
+        view
+    }
+
+    pub(crate) fn sync_error_from(&mut self, previous: &Self) {
         let current = self
             .error
             .clone()
-            .or_else(|| self.input.drop_error.clone())
             .or_else(|| {
-                self.input.handoff_issue.map(|(peer, issue)| {
-                    format!(
-                        "{} · {}",
-                        peer_label(devices, &peer.to_string()),
-                        issue_text(issue)
-                    )
-                })
+                self.input
+                    .drop_error
+                    .as_ref()
+                    .map(|_| "文件投放失败".into())
+            })
+            .or_else(|| {
+                self.input
+                    .handoff_issue
+                    .map(|(_, issue)| issue_text(issue).into())
+            })
+            .or_else(|| {
+                self.input
+                    .last_reason
+                    .filter(|reason| {
+                        matches!(
+                            reason,
+                            DesktopInputEndReason::AckTimeout | DesktopInputEndReason::Disconnected
+                        )
+                    })
+                    .map(|reason| end_text(reason).into())
             });
         self.latest_error = diagnostics::sync_error(previous.latest_error.as_ref(), current);
     }
 
-    pub(crate) fn diagnostic(&self, devices: &[node::Device]) -> ServiceDiagnostic {
-        let status = if let Some(target) = self.input.controlling {
-            format!("控制 {}", peer_label(devices, &target.to_string()))
+    fn control_text(&self, devices: &[node::Device]) -> String {
+        if let Some(target) = self.input.controlling {
+            if devices.is_empty() {
+                return "正在控制对端".into();
+            }
+            format!(
+                "正在控制对端 · {}",
+                peer_label(devices, &target.to_string())
+            )
         } else if let Some(controller) = self.input.controlled_by {
-            format!("受控于 {}", peer_label(devices, &controller.to_string()))
+            if devices.is_empty() {
+                return "正被对端控制".into();
+            }
+            format!(
+                "正被对端控制 · {}",
+                peer_label(devices, &controller.to_string())
+            )
         } else if !self.input.capable {
             "不可用".into()
+        } else if !self.input.enabled {
+            "已关闭".into()
         } else if !self.input.available {
             "桌面未解锁".into()
-        } else if self.input.enabled {
-            format!("开(允许 {})", self.input.permitted_members.len())
+        } else if self.input.arrangement.is_none() {
+            "待命 · 未配置屏幕布局".into()
+        } else if self.input.standby.is_empty() {
+            "待命 · 等待对端连接".into()
         } else {
-            "关".into()
-        };
+            format!("待命 · {} 台对端就绪", self.input.standby.len())
+        }
+    }
+
+    fn drag_text(&self) -> String {
+        match self.input.drag {
+            DesktopDragStatus::Idle if self.input.drop_error.is_some() => "文件投放失败".into(),
+            DesktopDragStatus::Idle => "无".into(),
+            DesktopDragStatus::Hovering => "悬停，尚未传输".into(),
+            DesktopDragStatus::Transferring(count) => format!("正在投放 {count} 组文件"),
+        }
+    }
+
+    pub(crate) fn diagnostic(&self) -> ServiceDiagnostic {
+        let mut status = self.control_text(&[]);
+        if self.input.drag != DesktopDragStatus::Idle {
+            status.push_str(&format!("（{}）", self.drag_text()));
+        }
+        if let Some(reason) = self.input.last_reason {
+            status.push_str(&format!(" · 最近中断原因：{}", end_text(reason)));
+        }
         ServiceDiagnostic {
             slot: ServiceSlot {
                 name: "键鼠",
@@ -191,242 +269,328 @@ impl Panel {
         }
     }
 
-    pub(crate) fn render(self, ui: Ui, state: &ViewState, devices: &[node::Device]) -> AnyElement {
-        let status = &state.input;
-        let label = |id: &str| peer_label(devices, id);
-        let mut pane = view().gap_3();
-        if let Some(error) = &state.error {
-            return pane.child(text(error.clone())).into_element();
-        }
-        if !status.available {
-            return pane
-                .child(text("解锁 Windows 桌面后即可共享键鼠。"))
-                .into_element();
-        }
-        if let Some(error) = &status.drop_error {
-            pane = pane.child(text(format!(
-                "文件投放失败：{}",
-                sanitize_diagnostic_text(error)
-            )));
-        }
-        if let Some((peer, issue)) = status.handoff_issue {
-            pane = pane.child(text(format!(
-                "{} · {}",
-                label(&peer.to_string()),
-                issue_text(issue)
-            )));
-        }
-        let enabled = status.enabled;
-        pane = pane.child(control(
-            if enabled {
-                "关闭键鼠共享"
-            } else {
-                "开启键鼠共享"
-            },
-            move || {
-                ui.send(node::Action::DesktopInput(Action::Enable(!enabled)));
-            },
-        ));
-        if let Some(peer) = status.controlling {
-            pane = pane
-                .child(text(format!("正在控制 {}", label(&peer.to_string()))))
-                .child(text("左 Ctrl＋左 Alt＋Esc 收回键鼠"));
-        }
-        if let Some(peer) = status.controlled_by {
-            pane = pane.child(text(format!("正由 {} 控制", label(&peer.to_string()))));
-        }
-
-        let Some(local) = devices.iter().find(|device| device.own) else {
-            return pane.into_element();
-        };
-        let selected = self.selected.get();
-        let saved_peer = status.arrangement.as_ref().and_then(|layout| {
-            layout
-                .placements()
-                .iter()
-                .find(|placement| placement.node.to_string() != local.id)
-                .map(|placement| placement.node.to_string())
-        });
-        let peers: Vec<_> = devices.iter().filter(|device| !device.own).collect();
-        let active = selected
-            .as_ref()
-            .and_then(|id| peers.iter().find(|peer| peer.id == *id).copied())
-            .or_else(|| {
-                saved_peer
-                    .as_ref()
-                    .and_then(|id| peers.iter().find(|peer| peer.id == *id).copied())
+    pub(crate) fn render(self, ui: Ui) -> AnyElement {
+        let local = computed(move || {
+            ui.state.with(|state| {
+                state
+                    .devices
+                    .iter()
+                    .find(|device| device.own)
+                    .map(|device| device.id.clone())
             })
-            .or_else(|| peers.first().copied());
-        let Some(peer) = active else {
-            return pane
-                .child(text("添加另一台 Windows 设备后可以排列屏幕。"))
-                .into_element();
-        };
-
-        let mut choices = view().gap_2();
-        for device in peers {
-            let id = device.id.clone();
-            let name = label(&id);
-            let label = if id == peer.id {
-                format!("已选 {name}")
-            } else {
-                name
-            };
-            choices = choices.child(control(label, move || {
-                self.selected.set(Some(id.clone()));
-                self.offset.set(String::new());
-                ui.send(node::Action::DesktopInput(Action::Refresh(id.clone())));
-            }));
-        }
-        pane = pane.child(choices);
-
-        if let Some(layout) = &status.arrangement
-            && let (Ok(local_id), Ok(peer_id)) = (local.id.parse(), peer.id.parse())
-            && let (Some(local), Some(remote)) = (layout.desktop(local_id), layout.desktop(peer_id))
-            && let (Some(a), Some(b)) = (
-                Rect::bounds(&local.monitors),
-                Rect::bounds(&remote.monitors),
-            )
-        {
-            let ax = a.left + local.offset.x;
-            let ay = a.top + local.offset.y;
-            let bx = b.left + remote.offset.x;
-            let by = b.top + remote.offset.y;
-            let left = b.right + remote.offset.x == ax;
-            let right = a.right + local.offset.x == bx;
-            let top = b.bottom + remote.offset.y == ay;
-            let mut diagram = view().gap_2();
-            if left || right {
-                diagram = diagram.flex_row();
-            }
-            let local_size = status
-                .display_sizes
-                .get(&local.node)
-                .unwrap_or(&local.monitors);
-            let remote_size = status
-                .display_sizes
-                .get(&remote.node)
-                .unwrap_or(&remote.monitors);
-            let local_card = display(
-                "此设备",
-                Rect::bounds(local_size).unwrap_or(a),
-                local_size.len(),
-            );
-            let remote_card = display(
-                label(&peer.id),
-                Rect::bounds(remote_size).unwrap_or(b),
-                remote_size.len(),
-            );
-            diagram = if left || top {
-                diagram.child(remote_card).child(local_card)
-            } else {
-                diagram.child(local_card).child(remote_card)
-            };
-            let saved_offset = if left || right { by - ay } else { bx - ax };
-            pane = pane
-                .child(diagram)
-                .child(text(format!("已保存的边缘偏移：{saved_offset} 像素")));
-        } else if let Ok(key) = peer.id.parse()
-            && let Some(monitors) = status.display_sizes.get(&key)
-            && let Some(bounds) = Rect::bounds(monitors)
-        {
-            pane = pane.child(display(label(&peer.id), bounds, monitors.len()));
-        }
-
-        if let Some(draft) = self.draft.get() {
-            return pane
-                .child(self.layout_editor(ui, status, devices, draft))
-                .into_element();
-        }
-        let initial = status.arrangement.as_ref().map_or_else(
-            || {
-                local
-                    .id
-                    .parse()
-                    .ok()
-                    .and_then(|key| {
-                        let monitors = status.display_sizes.get(&key)?.clone();
-                        (!monitors.is_empty()).then_some(vec![Placement {
-                            node: key,
-                            offset: Point::default(),
-                            monitors,
-                        }])
+        });
+        let peers = computed(move || {
+            ui.state.with(|state| {
+                state
+                    .devices
+                    .iter()
+                    .filter(|device| !device.own)
+                    .map(|device| device.id.clone())
+                    .collect::<Vec<_>>()
+            })
+        });
+        let active = computed(move || {
+            let peers = peers.get();
+            let saved = ui.state.with(|state| {
+                state
+                    .desktop_input
+                    .input
+                    .arrangement
+                    .as_ref()
+                    .and_then(|layout| {
+                        layout
+                            .placements()
+                            .iter()
+                            .map(|p| p.node.to_string())
+                            .find(|id| peers.contains(id))
                     })
-                    .unwrap_or_default()
-            },
-            |layout| layout.placements().to_vec(),
-        );
-        let version = status.layout_version;
-        if !initial.is_empty() {
-            pane = pane.child(control("编辑屏幕摆放", move || {
-                self.draft.set(Some(LayoutDraft {
-                    version,
-                    placements: initial.clone(),
-                }));
-            }));
-        }
-        pane = pane.child(text("将所选设备放在此设备的哪一侧？")).child(
-            input()
-                .value(move || self.offset.get())
-                .placeholder("沿相邻边偏移像素，默认 0")
-                .on_change(move |value: &str| self.offset.set(value.to_owned())),
-        );
-        let mut directions = view().flex_row().gap_2();
-        for (label, edge) in [
-            ("左侧", Edge::Left),
-            ("右侧", Edge::Right),
-            ("上方", Edge::Top),
-            ("下方", Edge::Bottom),
-        ] {
-            let id = peer.id.clone();
-            directions = directions.child(control(label, move || {
-                let offset = self.offset.get();
-                let offset = if offset.trim().is_empty() {
-                    Ok(0)
-                } else {
-                    offset.trim().parse()
-                };
-                match offset {
-                    Ok(offset) => ui.send(node::Action::DesktopInput(Action::Arrange {
-                        peer: id.clone(),
-                        edge,
-                        offset,
-                    })),
-                    Err(_) => ui.message.set("偏移量须为整数像素。".into()),
+            });
+            self.selected
+                .get()
+                .filter(|id| peers.contains(id))
+                .or(saved)
+                .or_else(|| peers.into_iter().next())
+        });
+        let enabled = computed(move || ui.state.with(|s| s.desktop_input.input.enabled));
+        let editing = computed(move || self.draft.with(Option::is_some));
+        let diagram = computed(move || {
+            let peer = active.get()?;
+            let local = local.get()?;
+            ui.state.with(|state| {
+                let input = &state.desktop_input.input;
+                let local = local.parse().ok()?;
+                let remote = peer.parse().ok()?;
+                let layout = input
+                    .arrangement
+                    .as_ref()
+                    .and_then(|layout| Some((layout.desktop(local)?, layout.desktop(remote)?)));
+                Some((
+                    peer_label(&state.devices, &peer),
+                    layout.map(|(a, b)| (a.clone(), b.clone())),
+                    input.display_sizes.get(&local).cloned(),
+                    input.display_sizes.get(&remote).cloned(),
+                ))
+            })
+        });
+        let initial_layout = move || {
+            ui.state.with_untracked(|state| {
+                let input = &state.desktop_input.input;
+                let placements = input.arrangement.as_ref().map_or_else(
+                    || {
+                        local
+                            .get_untracked()
+                            .and_then(|id| {
+                                let node = id.parse().ok()?;
+                                let monitors = input.display_sizes.get(&node)?.clone();
+                                (!monitors.is_empty()).then_some(vec![Placement {
+                                    node,
+                                    offset: Point::default(),
+                                    monitors,
+                                }])
+                            })
+                            .unwrap_or_default()
+                    },
+                    |layout| layout.placements().to_vec(),
+                );
+                LayoutDraft {
+                    version: input.layout_version,
+                    placements,
                 }
-            }));
-        }
-        let allowed = peer
-            .id
-            .parse()
-            .ok()
-            .is_some_and(|id| status.permitted_members.contains(&id));
-        let peer_id = peer.id.clone();
-        let name = label(&peer.id);
-        pane.child(directions)
-            .child(control(
-                if allowed {
-                    format!("禁止 {name} 控制此设备")
+            })
+        };
+        let can_edit = computed(move || {
+            ui.state.with(|state| {
+                let input = &state.desktop_input.input;
+                input.arrangement.is_some()
+                    || local
+                        .get()
+                        .and_then(|id| id.parse().ok())
+                        .and_then(|id| input.display_sizes.get(&id))
+                        .is_some_and(|monitors| !monitors.is_empty())
+            })
+        });
+
+        let allowed = computed(move || {
+            let peer = active.get().and_then(|id| id.parse().ok());
+            ui.state.with(|state| {
+                peer.is_some_and(|id| state.desktop_input.input.permitted_members.contains(&id))
+            })
+        });
+
+        view()
+            .gap_3()
+            .child(text(move || {
+                ui.state.with(|s| s.desktop_input.control_text(&s.devices))
+            }))
+            .child(text(move || {
+                ui.state.with(|s| {
+                    format!(
+                        "最近中断原因：{}",
+                        s.desktop_input.input.last_reason.map_or("无", end_text)
+                    )
+                })
+            }))
+            .child(text(move || {
+                ui.state
+                    .with(|s| format!("拖放：{}", s.desktop_input.drag_text()))
+            }))
+            .child(dynamic(move || {
+                ui.state.with(|s| {
+                    s.desktop_input
+                        .error
+                        .clone()
+                        .or_else(|| {
+                            s.desktop_input.input.handoff_issue.map(|(peer, issue)| {
+                                format!(
+                                    "{} · {}",
+                                    peer_label(&s.devices, &peer.to_string()),
+                                    issue_text(issue)
+                                )
+                            })
+                        })
+                        .map(text)
+                })
+            }))
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(control(
+                        move || {
+                            if enabled.get() {
+                                "关闭键鼠共享"
+                            } else {
+                                "开启键鼠共享"
+                            }
+                        },
+                        move || {
+                            ui.send(node::Action::DesktopInput(Action::Enable(
+                                !enabled.get_untracked(),
+                            )));
+                        },
+                    ))
+                    .child(control("一键强制释放／归还键鼠", move || {
+                        #[cfg(windows)]
+                        if let Some(next) = ui.worker.force_release_desktop_input() {
+                            ui.state.update(|snapshot| snapshot.desktop_input = next);
+                            return;
+                        }
+                        ui.send(node::Action::DesktopInput(Action::ForceRelease));
+                    })),
+            )
+            .child(text("左 Ctrl＋左 Alt＋Esc 收回键鼠"))
+            .child(when(
+                move || peers.with(Vec::is_empty),
+                || text("添加另一台 Windows 设备后可以排列屏幕。"),
+            ))
+            .child(each(peers, String::clone, move |id, _| {
+                let id = id.get_untracked();
+                let name_id = id.clone();
+                control(
+                    move || {
+                        ui.state.with(|state| {
+                            let name = peer_label(&state.devices, &name_id);
+                            if active.with(|peer| peer.as_ref() == Some(&name_id)) {
+                                format!("已选 {name}")
+                            } else {
+                                name
+                            }
+                        })
+                    },
+                    move || {
+                        self.selected.set(Some(id.clone()));
+                        self.offset.set(String::new());
+                        ui.send(node::Action::DesktopInput(Action::Refresh(id.clone())));
+                    },
+                )
+            }))
+            .child(dynamic(move || {
+                let (name, layout, local, remote) = diagram.get()?;
+                if let Some((a, b)) = layout {
+                    let (x, y) = (Rect::bounds(&a.monitors)?, Rect::bounds(&b.monitors)?);
+                    let left = y.right + b.offset.x == x.left + a.offset.x;
+                    let right = x.right + a.offset.x == y.left + b.offset.x;
+                    let top = y.bottom + b.offset.y == x.top + a.offset.y;
+                    let saved_offset = if left || right {
+                        y.top + b.offset.y - x.top - a.offset.y
+                    } else {
+                        y.left + b.offset.x - x.left - a.offset.x
+                    };
+                    let local = local.as_ref().unwrap_or(&a.monitors);
+                    let remote = remote.as_ref().unwrap_or(&b.monitors);
+                    let here = display("此设备", Rect::bounds(local).unwrap_or(x), local.len());
+                    let there = display(name, Rect::bounds(remote).unwrap_or(y), remote.len());
+                    let mut row = view().gap_2();
+                    if left || right {
+                        row = row.flex_row();
+                    }
+                    row = if left || top {
+                        row.child(there).child(here)
+                    } else {
+                        row.child(here).child(there)
+                    };
+                    Some(
+                        view()
+                            .gap_2()
+                            .child(row)
+                            .child(text(format!("已保存的边缘偏移：{saved_offset} 像素")))
+                            .into_element(),
+                    )
                 } else {
-                    format!("允许 {name} 控制此设备")
-                },
+                    let remote = remote?;
+                    Some(display(name, Rect::bounds(&remote)?, remote.len()))
+                }
+            }))
+            .child(when(
+                move || can_edit.get() && !editing.get(),
                 move || {
-                    ui.send(node::Action::DesktopInput(Action::Permit {
-                        peer: peer_id.clone(),
-                        allowed: !allowed,
-                    }));
+                    control("编辑屏幕摆放", move || {
+                        self.draft.set(Some(initial_layout()))
+                    })
+                },
+            ))
+            .child(dynamic(move || {
+                let draft = self.draft.get()?;
+                Some(self.layout_editor(ui, draft))
+            }))
+            .child(when(
+                move || !editing.get() && active.with(Option::is_some),
+                move || {
+                    view()
+                        .gap_2()
+                        .child(text("将所选设备放在此设备的哪一侧？"))
+                        .child(
+                            input()
+                                .value(move || self.offset.get())
+                                .placeholder("沿相邻边偏移像素，默认 0")
+                                .on_change(move |value: &str| self.offset.set(value.to_owned())),
+                        )
+                },
+            ))
+            .child(when(
+                move || !editing.get() && active.with(Option::is_some),
+                move || {
+                    let mut directions = view().flex_row().gap_2();
+                    for (label, edge) in [
+                        ("左侧", Edge::Left),
+                        ("右侧", Edge::Right),
+                        ("上方", Edge::Top),
+                        ("下方", Edge::Bottom),
+                    ] {
+                        directions = directions.child(control(label, move || {
+                            let Some(peer) = active.get_untracked() else {
+                                return;
+                            };
+                            let offset = self.offset.get_untracked();
+                            let offset = if offset.trim().is_empty() {
+                                Ok(0)
+                            } else {
+                                offset.trim().parse()
+                            };
+                            match offset {
+                                Ok(offset) => {
+                                    ui.send(node::Action::DesktopInput(Action::Arrange {
+                                        peer,
+                                        edge,
+                                        offset,
+                                    }))
+                                }
+                                Err(_) => ui.message.set("偏移量须为整数像素。".into()),
+                            }
+                        }));
+                    }
+                    directions
+                },
+            ))
+            .child(when(
+                move || !editing.get() && active.with(Option::is_some),
+                move || {
+                    control(
+                        move || {
+                            let peer = active.get().unwrap_or_default();
+                            let name = ui.state.with(|state| peer_label(&state.devices, &peer));
+                            if allowed.get() {
+                                format!("禁止 {name} 控制此设备")
+                            } else {
+                                format!("允许 {name} 控制此设备")
+                            }
+                        },
+                        move || {
+                            if let Some(peer) = active.get_untracked() {
+                                ui.send(node::Action::DesktopInput(Action::Permit {
+                                    peer,
+                                    allowed: !allowed.get_untracked(),
+                                }));
+                            }
+                        },
+                    )
                 },
             ))
             .into_element()
     }
 
-    fn layout_editor(
-        self,
-        ui: Ui,
-        status: &DesktopInputStatus,
-        devices: &[node::Device],
-        draft: LayoutDraft,
-    ) -> AnyElement {
+    fn layout_editor(self, ui: Ui, draft: LayoutDraft) -> AnyElement {
         let mut panel = view().gap_2();
         let tiles: Vec<_> = draft.placements.iter().filter_map(placement_rect).collect();
         let Some(bounds) = Rect::bounds(&tiles) else {
@@ -459,7 +623,7 @@ impl Panel {
             let Some(desktop) = Rect::bounds(&placement.monitors) else {
                 continue;
             };
-            let name = peer_label(devices, &placement.node.to_string());
+            let id = placement.node.to_string();
             let x = left + (tile.left - bounds.left) as f32 * scale;
             let y = top + (tile.top - bounds.top) as f32 * scale;
             let mut tile = view()
@@ -542,7 +706,12 @@ impl Panel {
                         .pointer_events(PointerEvents::None),
                 );
             }
-            canvas = canvas.child(tile.child(text(name).text_color(move || theme().foreground)));
+            canvas = canvas.child(
+                tile.child(
+                    text(move || ui.state.with(|s| peer_label(&s.devices, &id)))
+                        .text_color(move || theme().foreground),
+                ),
+            );
         }
         for (index, placement) in draft.placements.iter().enumerate() {
             for other in &draft.placements[index + 1..] {
@@ -557,50 +726,75 @@ impl Panel {
                             .w(px(width))
                             .h(px(height))
                             .bg(move || theme().foreground)
-                            .opacity(move || if self.drag.get().is_some() { 0.0 } else { 0.7 })
+                            .opacity(move || {
+                                if self.drag.get().is_some() {
+                                    0.0_f32
+                                } else {
+                                    0.7_f32
+                                }
+                            })
                             .pointer_events(PointerEvents::None),
                     );
                 }
             }
         }
         panel = panel.child(canvas);
-        for device in devices.iter().filter(|device| !device.own) {
-            let Ok(key) = device.id.parse() else { continue };
-            if draft
-                .placements
-                .iter()
-                .any(|placement| placement.node == key)
-            {
-                continue;
-            }
-            let id = device.id.clone();
-            let label = peer_label(devices, &id);
-            if let Some(monitors) = status.display_sizes.get(&key).cloned()
-                && let Some(screen) = Rect::bounds(&monitors)
-            {
-                panel = panel.child(control(format!("加入布局 · {label}"), move || {
-                    self.draft.update(|draft| {
-                        if let Some(draft) = draft {
-                            draft.placements.push(Placement {
-                                node: key,
-                                monitors: monitors.clone(),
-                                offset: Point::new(
-                                    bounds.right - screen.left,
-                                    bounds.top - screen.top,
-                                ),
-                            });
-                        }
-                    });
-                }));
-            } else {
-                panel = panel.child(control(
-                    format!("读取屏幕尺寸 · {label}"),
-                    move || {
+        let placed = draft
+            .placements
+            .iter()
+            .map(|p| p.node.to_string())
+            .collect::<Vec<_>>();
+        let addable = computed(move || {
+            ui.state.with(|state| {
+                state
+                    .devices
+                    .iter()
+                    .filter(|device| !device.own && !placed.contains(&device.id))
+                    .map(|device| device.id.clone())
+                    .collect::<Vec<_>>()
+            })
+        });
+        panel = panel.child(each(addable, String::clone, move |id, _| {
+            let id = id.get_untracked();
+            let Ok(key) = id.parse() else {
+                return view().into_element();
+            };
+            let monitors = computed(move || {
+                ui.state
+                    .with(|s| s.desktop_input.input.display_sizes.get(&key).cloned())
+            });
+            let label_id = id.clone();
+            control(
+                move || {
+                    let name = ui.state.with(|s| peer_label(&s.devices, &label_id));
+                    if monitors.with(Option::is_some) {
+                        format!("加入布局 · {name}")
+                    } else {
+                        format!("读取屏幕尺寸 · {name}")
+                    }
+                },
+                move || {
+                    if let Some(monitors) = monitors.get_untracked()
+                        && let Some(screen) = Rect::bounds(&monitors)
+                    {
+                        self.draft.update(|draft| {
+                            if let Some(draft) = draft {
+                                draft.placements.push(Placement {
+                                    node: key,
+                                    monitors,
+                                    offset: Point::new(
+                                        bounds.right - screen.left,
+                                        bounds.top - screen.top,
+                                    ),
+                                });
+                            }
+                        });
+                    } else {
                         ui.send(node::Action::DesktopInput(Action::Refresh(id.clone())));
-                    },
-                ));
-            }
-        }
+                    }
+                },
+            )
+        }));
         panel
             .child(
                 view()
@@ -687,6 +881,23 @@ fn snap(placements: &mut [Placement], index: usize, tolerance: i32) {
     }
 }
 
+pub(crate) fn settings_error(error: &ClientError) -> &'static str {
+    if let Some(issue) = error.downcast_ref::<DesktopInputIssue>() {
+        return issue_text(*issue);
+    }
+    const MESSAGES: [&str; 4] = [
+        "屏幕布局重叠或设备数量无效。",
+        "屏幕布局需要包含本机和当前网络的设备。",
+        "保存多设备布局前，请让布局内的设备上线并升级 MioCube。",
+        "屏幕布局已在另一台设备上更改，请重新打开布局后再保存。",
+    ];
+    let message = error.to_string();
+    MESSAGES
+        .into_iter()
+        .find(|&allowed| allowed == message)
+        .unwrap_or("键鼠设置未更新。")
+}
+
 pub(crate) fn issue_text(issue: DesktopInputIssue) -> &'static str {
     use DesktopInputIssue::*;
     match issue {
@@ -699,6 +910,27 @@ pub(crate) fn issue_text(issue: DesktopInputIssue) -> &'static str {
         DisplayChanged => "接管期间屏幕尺寸发生变化",
         Transport => "连接中断或接管未完成",
         InputQueueFull => "输入积压，键鼠已收回",
+    }
+}
+
+fn end_text(reason: DesktopInputEndReason) -> &'static str {
+    use DesktopInputEndReason::*;
+    match reason {
+        ForceReleased => "已强制归还",
+        Escape => "已按 Esc 取消",
+        LocalInput => "本机操作已收回键鼠",
+        SessionLocked => "桌面已锁定或注销",
+        Suspended => "设备进入睡眠",
+        DisplayChanged => "屏幕配置已更改",
+        AckTimeout => "输入确认超时",
+        Disconnected => "输入连接中断",
+        PeerReleased => "对端已归还键鼠",
+        PeerRevoked => "权限已撤销",
+        Disabled => "键鼠共享已关闭",
+        LayoutChanged => "屏幕布局已更改",
+        InputQueueFull => "输入积压，键鼠已收回",
+        Returned => "键鼠已返回源端",
+        Closed => "键鼠服务已关闭",
     }
 }
 

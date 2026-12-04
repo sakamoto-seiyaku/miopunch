@@ -1,4 +1,4 @@
-use super::{ApartmentLifetime, SaveDrop, stream::StagedFile};
+use super::{ApartmentLifetime, SaveDrop, stream::StagedSelection};
 use crate::{
     native_file_transfer::DragSelection,
     windows_clipboard_com::{
@@ -6,6 +6,7 @@ use crate::{
     },
 };
 use std::{
+    collections::BTreeSet,
     mem::ManuallyDrop,
     sync::{Arc, Mutex, OnceLock},
 };
@@ -121,49 +122,130 @@ impl Formats {
     }
 }
 
+// FILEGROUPDESCRIPTOR uses MAX_PATH UTF-16 slots and case-insensitive
+// Windows names. Never advertise a truncated or ambiguous application tree.
+fn virtual_entries(selection: &DragSelection) -> Option<Vec<VirtualEntry>> {
+    let mut entries = Vec::new();
+    let mut names = BTreeSet::new();
+    for root in &selection.items {
+        let start = entries.len();
+        let directory = root.tree_entries.is_some();
+        let mut add = |entries: &mut Vec<VirtualEntry>, path: String, size| {
+            if path.encode_utf16().count() >= 260 || !names.insert(path.to_uppercase()) {
+                return None;
+            }
+            entries.push(VirtualEntry { path, size });
+            Some(())
+        };
+        add(
+            &mut entries,
+            root.name.clone(),
+            (!directory).then_some(root.size),
+        )?;
+        if directory {
+            for entry in root.preview.as_ref()? {
+                let parent = &entries.get(start + entry.parent)?.path;
+                let path = format!("{parent}\\{}", entry.name);
+                add(&mut entries, path, entry.size)?;
+            }
+        }
+    }
+    Some(entries)
+}
+
+struct VirtualEntry {
+    path: String,
+    size: Option<u64>,
+}
+
 pub(super) fn create(
     selection: &DragSelection,
     extraction: Arc<Extraction>,
     save: Arc<Mutex<Option<SaveDrop>>>,
     lifetime: Arc<ApartmentLifetime>,
-) -> Result<IDataObject> {
-    let attachment = match selection.items.as_slice() {
-        [file] if file.tree_entries.is_none() => Some(Attachment {
-            name: file.name.clone(),
+    executor: tokio::runtime::Handle,
+) -> Result<(IDataObject, Option<Arc<Attachment>>)> {
+    let entries = virtual_entries(selection);
+    let descriptors = if let Some(entries) = &entries {
+        entries
+            .iter()
+            .map(|entry| {
+                file_descriptor(
+                    &entry.path,
+                    entry.size.is_none(),
+                    entry.size.unwrap_or_default(),
+                )
+            })
+            .collect()
+    } else {
+        // Explorer can still receive the complete tree through Files.
+        selection
+            .items
+            .iter()
+            .map(|file| file_descriptor(&file.name, file.tree_entries.is_some(), file.size))
+            .collect()
+    };
+    let attachment = entries.map(|entries| {
+        Arc::new(Attachment {
+            entries,
             save,
             staged: OnceLock::new(),
-        }),
-        _ => None,
-    };
+            lifetime: lifetime.clone(),
+            executor,
+        })
+    });
     let insert = match selection.items.as_slice() {
         [file] => file.name.clone(),
         items => format!("{} 个项目", items.len()),
     };
-    Ok(DragData {
+    let data = DragData {
         formats: Formats::register()?,
-        // Only top-level items are advertised here. Files owns the entire tree.
-        descriptors: selection
-            .items
-            .iter()
-            .map(|file| file_descriptor(&file.name, file.tree_entries.is_some(), file.size))
-            .collect(),
+        descriptors,
         description: Mutex::new(DROPDESCRIPTION {
             r#type: DROPIMAGE_COPY,
             szMessage: shell_text("复制 %1"),
             szInsert: shell_text(&insert),
         }),
-        attachment,
+        attachment: attachment.clone(),
         extraction,
         async_mode: Mutex::new(true),
-        lifetime,
+        _lifetime: lifetime,
     }
-    .into())
+    .into();
+    Ok((data, attachment))
 }
 
-struct Attachment {
-    name: String,
+pub(super) struct Attachment {
+    entries: Vec<VirtualEntry>,
     save: Arc<Mutex<Option<SaveDrop>>>,
-    staged: OnceLock<std::result::Result<Arc<StagedFile>, String>>,
+    staged: OnceLock<Result<Arc<StagedSelection>>>,
+    lifetime: Arc<ApartmentLifetime>,
+    executor: tokio::runtime::Handle,
+}
+
+impl Attachment {
+    pub(super) fn stage(&self) -> Result<&Arc<StagedSelection>> {
+        self.staged
+            .get_or_init(|| {
+                let save = self.save.lock().unwrap().take().ok_or(STG_E_READFAULT)?;
+                StagedSelection::receive(save, self.lifetime.clone(), &self.executor)
+                    .map_err(|_| STG_E_READFAULT.into())
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn file(&self, index: i32) -> Option<(&str, u64)> {
+        let entry = self.entries.get(usize::try_from(index).ok()?)?;
+        entry.size.map(|size| (entry.path.as_str(), size))
+    }
+
+    fn first_file(&self) -> Option<i32> {
+        self.entries
+            .iter()
+            .position(|entry| entry.size.is_some())
+            .map(|index| index as i32)
+    }
 }
 
 #[implement(IDataObject, IDataObjectAsyncCapability)]
@@ -171,16 +253,21 @@ struct DragData {
     formats: Formats,
     descriptors: Vec<FILEDESCRIPTORW>,
     description: Mutex<DROPDESCRIPTION>,
-    attachment: Option<Attachment>,
+    attachment: Option<Arc<Attachment>>,
     extraction: Arc<Extraction>,
     async_mode: Mutex<bool>,
-    lifetime: Arc<ApartmentLifetime>,
+    _lifetime: Arc<ApartmentLifetime>,
 }
 
 impl DragData {
     fn format(&self, id: u16) -> Result<FORMATETC> {
-        let (tymed, index) = if id == self.formats.contents && self.attachment.is_some() {
-            (TYMED_ISTREAM, 0)
+        let (tymed, index) = if id == self.formats.contents {
+            let index = self
+                .attachment
+                .as_ref()
+                .and_then(|attachment| attachment.first_file())
+                .ok_or(DV_E_FORMATETC)?;
+            (TYMED_ISTREAM, index)
         } else if [
             self.formats.descriptor,
             self.formats.description,
@@ -205,31 +292,26 @@ impl DragData {
     fn validate(&self, format: FORMATETC, query: bool) -> Result<FORMATETC> {
         let offered = self.format(format.cfFormat)?;
         validate_format(&format, offered.tymed)?;
-        if format.lindex != offered.lindex && !(query && offered.lindex == 0 && format.lindex == -1)
-        {
+        let valid = if format.cfFormat == self.formats.contents {
+            (query && format.lindex == -1)
+                || self
+                    .attachment
+                    .as_ref()
+                    .is_some_and(|attachment| attachment.file(format.lindex).is_some())
+        } else {
+            format.lindex == offered.lindex
+        };
+        if !valid {
             return Err(DV_E_LINDEX.into());
         }
         Ok(format)
     }
 
-    fn contents(&self, attachment: &Attachment) -> Result<STGMEDIUM> {
+    fn contents(&self, index: i32) -> Result<STGMEDIUM> {
         self.extraction.request_contents()?;
-        let staged = attachment.staged.get_or_init(|| {
-            let save = attachment
-                .save
-                .lock()
-                .unwrap()
-                .take()
-                .ok_or("desktop drop was already consumed")?;
-            StagedFile::receive(&attachment.name, save, self.lifetime.clone()).map_err(|error| {
-                eprintln!("desktop OLE attachment extraction failed: {error}");
-                error.to_string()
-            })
-        });
-        let staged = staged
-            .as_ref()
-            .map_err(|error| windows::core::Error::new(STG_E_READFAULT, error))?;
-        let stream = staged.stream()?;
+        let attachment = self.attachment.as_ref().ok_or(DV_E_FORMATETC)?;
+        let (name, size) = attachment.file(index).ok_or(DV_E_LINDEX)?;
+        let stream = attachment.stage()?.stream(name, size);
         Ok(STGMEDIUM {
             tymed: TYMED_ISTREAM.0 as u32,
             u: STGMEDIUM_0 {
@@ -245,7 +327,7 @@ impl IDataObject_Impl for DragData_Impl {
         let format = self.validate(unsafe { format.as_ref() }.copied().ok_or(E_POINTER)?, false)?;
         let id = format.cfFormat;
         if id == self.formats.contents {
-            self.contents(self.attachment.as_ref().ok_or(DV_E_FORMATETC)?)
+            self.contents(format.lindex)
         } else if id == self.formats.descriptor {
             descriptor_medium(&self.descriptors)
         } else if id == self.formats.description {
@@ -329,8 +411,8 @@ impl IDataObject_Impl for DragData_Impl {
             return Err(E_NOTIMPL.into());
         }
         let mut available = vec![self.format(self.formats.descriptor)?];
-        if self.attachment.is_some() {
-            available.push(self.format(self.formats.contents)?);
+        if let Ok(format) = self.format(self.formats.contents) {
+            available.push(format);
         }
         for id in [
             self.formats.description,
@@ -394,17 +476,24 @@ impl IDataObjectAsyncCapability_Impl for DragData_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_file_transfer::{DragEntry, DragFile};
     use std::{
         path::PathBuf,
         sync::atomic::{AtomicUsize, Ordering},
     };
-    use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
+    use windows::Win32::{
+        Foundation::S_FALSE,
+        System::Com::{IStream, STREAM_SEEK_CUR, STREAM_SEEK_SET},
+        UI::Shell::FILEGROUPDESCRIPTORW,
+    };
 
     const NAME: &str = "MioCube-234 资料.txt";
     const BODY: &[u8] = b"MIO234-COM-STREAM\nbytes-already-verified\n";
 
     fn fixture(
         fail: bool,
+        body: &'static [u8],
+        executor: tokio::runtime::Handle,
     ) -> (
         IDataObject,
         Arc<Extraction>,
@@ -415,8 +504,9 @@ mod tests {
             items: vec![DragFile {
                 id: "23400000000000000000000000000000".into(),
                 name: NAME.into(),
-                size: BODY.len() as u64,
+                size: body.len() as u64,
                 tree_entries: None,
+                preview: None,
             }],
         };
         let calls = Arc::new(AtomicUsize::new(0));
@@ -430,17 +520,18 @@ mod tests {
             if fail {
                 done.send(Err("fixture Files save failed".into())).unwrap();
             } else {
-                std::fs::write(path.join(NAME), BODY)?;
+                std::fs::write(path.join(NAME), body)?;
                 done.send(Ok(())).unwrap();
             }
             Ok(result)
         });
         let extraction = Arc::new(Extraction::default());
-        let object = create(
+        let (object, _) = create(
             &selection,
             extraction.clone(),
             Arc::new(Mutex::new(Some(save))),
             Arc::new(ApartmentLifetime(0)),
+            executor,
         )
         .unwrap();
         (object, extraction, calls, directory)
@@ -474,7 +565,11 @@ mod tests {
     #[test]
     fn com_contents_wait_for_drop_and_outlive_data_object_without_refetching() {
         let _apartment = super::super::super::Apartment::open().unwrap();
-        let (object, extraction, calls, directory) = fixture(false);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (object, extraction, calls, directory) = fixture(false, BODY, runtime.handle().clone());
         let formats = Formats::register().unwrap();
         let contents = contents_format();
         unsafe {
@@ -531,7 +626,28 @@ mod tests {
             let second = medium.u.pstm.as_ref().unwrap().clone();
             ReleaseStgMedium(&mut medium);
             assert_eq!(calls.load(Ordering::SeqCst), 1);
-            read_exact(&first, BODY);
+            read_exact(&first, &BODY[..5]);
+            read_exact(&first, &BODY[5..10]);
+            let mut last = vec![0u8; BODY.len()];
+            let mut count = 0;
+            assert_eq!(
+                first.Read(
+                    last.as_mut_ptr().cast(),
+                    last.len() as u32,
+                    Some(&mut count),
+                ),
+                S_FALSE
+            );
+            assert_eq!(count as usize, BODY.len() - 10);
+            assert_eq!(&last[..count as usize], &BODY[10..]);
+            let mut position = 0;
+            first.Seek(0, STREAM_SEEK_CUR, Some(&mut position)).unwrap();
+            assert_eq!(position, BODY.len() as u64);
+            assert_eq!(
+                first.Read(last.as_mut_ptr().cast(), 1, Some(&mut count)),
+                S_FALSE
+            );
+            assert_eq!(count, 0);
             first.Seek(5, STREAM_SEEK_SET, None).unwrap();
             read_exact(&first, &BODY[5..]);
             read_exact(&second, BODY);
@@ -542,6 +658,7 @@ mod tests {
             read_exact(&second, BODY);
             drop(first);
             assert!(staged.exists());
+            drop(runtime);
             drop(second);
             assert!(
                 !staged.exists(),
@@ -553,19 +670,151 @@ mod tests {
     #[test]
     fn com_contents_report_files_failure_without_retrying_or_leaking_staging() {
         let _apartment = super::super::super::Apartment::open().unwrap();
-        let (object, extraction, calls, directory) = fixture(true);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (object, extraction, calls, directory) = fixture(true, BODY, runtime.handle().clone());
         extraction.begin_drop();
         extraction.finish_drop(true);
         for _ in 0..2 {
+            let mut medium = unsafe { object.GetData(&contents_format()).unwrap() };
+            let stream = unsafe { medium.u.pstm.as_ref().unwrap().clone() };
+            unsafe { ReleaseStgMedium(&mut medium) };
+            let mut byte = 0u8;
+            let mut count = 1u32;
             assert_eq!(
-                unsafe { object.GetData(&contents_format()) }
-                    .err()
-                    .unwrap()
-                    .code(),
+                unsafe { stream.Read((&mut byte as *mut u8).cast(), 1, Some(&mut count)) },
                 STG_E_READFAULT
             );
+            assert_eq!(count, 0);
         }
+        drop(object);
+        drop(runtime);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(!directory.lock().unwrap().as_ref().unwrap().exists());
+    }
+
+    #[test]
+    fn com_empty_contents_only_report_eof_after_successful_staging() {
+        let _apartment = super::super::super::Apartment::open().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for (fail, expected) in [(false, S_FALSE), (true, STG_E_READFAULT)] {
+            let (object, extraction, _, _) = fixture(fail, b"", runtime.handle().clone());
+            extraction.begin_drop();
+            extraction.finish_drop(true);
+            let mut medium = unsafe { object.GetData(&contents_format()).unwrap() };
+            let stream = unsafe { medium.u.pstm.as_ref().unwrap().clone() };
+            unsafe { ReleaseStgMedium(&mut medium) };
+            let mut byte = 0u8;
+            let mut count = 1u32;
+            assert_eq!(
+                unsafe { stream.Read((&mut byte as *mut u8).cast(), 1, Some(&mut count)) },
+                expected
+            );
+            assert_eq!(count, 0);
+        }
+    }
+
+    #[test]
+    fn com_selection_previews_multiple_files_and_empty_nested_directories() {
+        let _apartment = super::super::super::Apartment::open().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let selection = DragSelection {
+            items: vec![
+                DragFile {
+                    id: "23400000000000000000000000000000".into(),
+                    name: "standalone.txt".into(),
+                    size: BODY.len() as u64,
+                    tree_entries: None,
+                    preview: None,
+                },
+                DragFile {
+                    id: "23400000000000000000000000000001".into(),
+                    name: "tree".into(),
+                    size: BODY.len() as u64,
+                    tree_entries: Some(3),
+                    preview: Some(vec![
+                        DragEntry {
+                            parent: 0,
+                            name: "nested".into(),
+                            size: None,
+                        },
+                        DragEntry {
+                            parent: 1,
+                            name: "empty".into(),
+                            size: None,
+                        },
+                        DragEntry {
+                            parent: 1,
+                            name: "body.txt".into(),
+                            size: Some(BODY.len() as u64),
+                        },
+                    ]),
+                },
+            ],
+        };
+        assert!(selection.valid());
+        let entries = virtual_entries(&selection).unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| (entry.path.as_str(), entry.size.is_none()))
+                .collect::<Vec<_>>(),
+            [
+                ("standalone.txt", false),
+                ("tree", true),
+                (r"tree\nested", true),
+                (r"tree\nested\empty", true),
+                (r"tree\nested\body.txt", false)
+            ]
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let staging_calls = calls.clone();
+        let save: SaveDrop = Box::new(move |path| {
+            staging_calls.fetch_add(1, Ordering::SeqCst);
+            std::fs::create_dir_all(path.join(r"tree\nested\empty"))?;
+            std::fs::write(path.join("standalone.txt"), BODY)?;
+            std::fs::write(path.join(r"tree\nested\body.txt"), BODY)?;
+            let (done, result) = tokio::sync::oneshot::channel();
+            done.send(Ok(())).unwrap();
+            Ok(result)
+        });
+        let extraction = Arc::new(Extraction::default());
+        let (object, _) = create(
+            &selection,
+            extraction.clone(),
+            Arc::new(Mutex::new(Some(save))),
+            Arc::new(ApartmentLifetime(0)),
+            runtime.handle().clone(),
+        )
+        .unwrap();
+        let mut format = contents_format();
+        for index in [0, 4] {
+            format.lindex = index;
+            assert_eq!(unsafe { object.QueryGetData(&format) }, S_OK);
+            assert_eq!(
+                unsafe { object.GetData(&format).err().unwrap().code() },
+                STG_E_ACCESSDENIED
+            );
+        }
+        format.lindex = 3;
+        assert_eq!(unsafe { object.QueryGetData(&format) }, DV_E_LINDEX);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        extraction.begin_drop();
+        for index in [0, 4] {
+            format.lindex = index;
+            let mut medium = unsafe { object.GetData(&format).unwrap() };
+            let stream = unsafe { medium.u.pstm.as_ref().unwrap().clone() };
+            unsafe { ReleaseStgMedium(&mut medium) };
+            read_exact(&stream, BODY);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

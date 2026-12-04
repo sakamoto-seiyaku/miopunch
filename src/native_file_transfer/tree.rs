@@ -119,6 +119,28 @@ impl TreeSource {
     pub fn count(&self) -> u64 {
         self.entries.len() as u64
     }
+    #[cfg(any(windows, test))]
+    pub fn drag_preview(&self) -> Option<Vec<DragEntry>> {
+        // The richer preview is optional for Explorer's direct Files path.
+        // Bound its work without reading file contents, even for large trees.
+        if self.entries.len() > 4096 {
+            return None;
+        }
+        Some(
+            self.entries
+                .iter()
+                .map(|(entry, _)| DragEntry {
+                    parent: entry.parent as usize,
+                    name: entry.name.clone(),
+                    size: match entry.kind {
+                        TreeKind::Directory => None,
+                        TreeKind::File { size, .. } => Some(size),
+                    },
+                })
+                .collect(),
+        )
+    }
+
     pub async fn prepare(&mut self) -> Result<String, FileError> {
         let mut digest = Sha256::new();
         for (entry, source) in &mut self.entries {

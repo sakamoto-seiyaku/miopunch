@@ -1,6 +1,6 @@
-#[cfg(windows)]
-mod desktop_input;
 mod clipboard;
+#[cfg(any(windows, test))]
+mod desktop_input;
 mod diagnostics;
 #[cfg(any(windows, test))]
 mod file_picker;
@@ -81,7 +81,7 @@ struct Ui {
     message: Signal<String>,
     tab: Signal<Tab>,
     confirmation: Signal<Option<(String, DeviceAction)>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     desktop_input: desktop_input::Panel,
     #[cfg(any(windows, test))]
     links: links::Panel,
@@ -96,7 +96,7 @@ enum Tab {
     Add,
     #[cfg(any(windows, test))]
     Share,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     DesktopInput,
     Clipboard,
     #[cfg(any(windows, test))]
@@ -305,7 +305,7 @@ impl Ui {
             ));
         #[cfg(any(windows, test))]
         let tabs = tabs.child(control("分享文件", move || self.tab.set(Tab::Share)));
-        #[cfg(windows)]
+        #[cfg(any(windows, test))]
         let tabs = tabs.child(control("键鼠共享", move || {
             self.tab.set(Tab::DesktopInput);
             self.state
@@ -354,16 +354,8 @@ impl Ui {
             }
             #[cfg(any(windows, test))]
             Tab::Share => shares::panel(self),
-            #[cfg(windows)]
-            Tab::DesktopInput => {
-                let data = computed(move || {
-                    self.state
-                        .with(|state| (state.desktop_input.clone(), state.devices.clone()))
-                });
-                dynamic(move || {
-                    data.with(|(input, devices)| self.desktop_input.render(self, input, devices))
-                })
-            }
+            #[cfg(any(windows, test))]
+            Tab::DesktopInput => self.desktop_input.render(self),
             Tab::Clipboard => clipboard::panel(self),
             #[cfg(any(windows, test))]
             Tab::Links => self.links.render(self),
@@ -632,7 +624,7 @@ pub fn App() -> impl IntoElement {
         message: signal(String::new()),
         tab: signal(Tab::Devices),
         confirmation: signal(None),
-        #[cfg(windows)]
+        #[cfg(any(windows, test))]
         desktop_input: desktop_input::Panel::new(),
         #[cfg(any(windows, test))]
         links: links::Panel::new(),

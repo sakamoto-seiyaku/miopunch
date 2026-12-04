@@ -8,7 +8,7 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
 };
 use windows::{
     Win32::{
@@ -24,18 +24,18 @@ use windows::{
     core::{HRESULT, Ref, Result, implement},
 };
 
-pub(super) struct StagedFile {
+pub(super) struct StagedSelection {
     directory: PathBuf,
-    path: PathBuf,
-    name: String,
+    result: Mutex<Option<bool>>,
+    ready: Condvar,
     _lifetime: Arc<ApartmentLifetime>,
 }
 
-impl StagedFile {
+impl StagedSelection {
     pub(super) fn receive(
-        name: &str,
         save: SaveDrop,
         lifetime: Arc<ApartmentLifetime>,
+        executor: &tokio::runtime::Handle,
     ) -> std::result::Result<Arc<Self>, ClientError> {
         let directory = std::env::temp_dir().join(format!(
             "MioCube-Drop-{}",
@@ -43,41 +43,81 @@ impl StagedFile {
         ));
         fs::create_dir(&directory)?;
         let staged = Arc::new(Self {
-            path: directory.join(name),
             directory,
-            name: name.to_owned(),
+            result: Mutex::new(None),
+            ready: Condvar::new(),
             _lifetime: lifetime,
         });
-        // The OLE STA can wait here for a synchronous target. Files runs
-        // independently, and its receipt means the verified file is visible.
-        save(staged.directory.clone())?
-            .blocking_recv()
-            .map_err(|_| "desktop drop result missing")??;
+        let result = save(staged.directory.clone())?;
+        let running = StagingCompletion(staged.clone());
+        executor.spawn(async move {
+            running.complete(matches!(result.await, Ok(Ok(()))));
+        });
         Ok(staged)
     }
 
-    pub(super) fn stream(self: &Arc<Self>) -> Result<IStream> {
-        let file = File::open(&self.path).map_err(read_error)?;
-        Ok(FileStream {
-            file: Mutex::new(file),
+    pub(super) fn stream(self: &Arc<Self>, name: &str, size: u64) -> IStream {
+        FileStream {
+            cursor: Mutex::new(FileCursor::default()),
             staged: self.clone(),
+            name: name.to_owned(),
+            size,
         }
-        .into())
+        .into()
+    }
+
+    fn open(&self, name: &str) -> Result<File> {
+        let ready = self
+            .ready
+            .wait_while(self.result.lock().unwrap(), |saved| saved.is_none())
+            .unwrap();
+        if *ready != Some(true) {
+            return Err(STG_E_READFAULT.into());
+        }
+        File::open(self.directory.join(name)).map_err(read_error)
     }
 }
 
-impl Drop for StagedFile {
+// Release synchronous COM readers even if runtime shutdown drops the job.
+struct StagingCompletion(Arc<StagedSelection>);
+
+impl StagingCompletion {
+    fn complete(self, saved: bool) {
+        *self.0.result.lock().unwrap() = Some(saved);
+        self.0.ready.notify_all();
+    }
+}
+
+impl Drop for StagingCompletion {
     fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.directory) {
-            eprintln!("could not remove the desktop drop directory: {error}");
+        let mut result = self.0.result.lock().unwrap();
+        if result.is_none() {
+            *result = Some(false);
+            self.0.ready.notify_all();
         }
     }
+}
+
+impl Drop for StagedSelection {
+    fn drop(&mut self) {
+        if fs::remove_dir_all(&self.directory).is_err() {
+            eprintln!("could not remove the desktop drop directory");
+        }
+    }
+}
+
+#[derive(Default)]
+struct FileCursor {
+    position: u64,
+    file: Option<File>,
 }
 
 #[implement(IStream)]
 struct FileStream {
-    file: Mutex<File>,
-    staged: Arc<StagedFile>,
+    cursor: Mutex<FileCursor>,
+    staged: Arc<StagedSelection>,
+    name: String,
+    size: u64,
 }
 
 impl ISequentialStream_Impl for FileStream_Impl {
@@ -89,7 +129,25 @@ impl ISequentialStream_Impl for FileStream_Impl {
         if buffer.is_null() {
             return E_POINTER;
         }
-        let mut file = self.file.lock().unwrap();
+        let mut cursor = self.cursor.lock().unwrap();
+        if self.size != 0 && cursor.position >= self.size {
+            return S_FALSE;
+        }
+        let position = cursor.position;
+        let file = match &mut cursor.file {
+            Some(file) => file,
+            slot @ None => match self.staged.open(&self.name) {
+                Ok(file) => slot.insert(file),
+                Err(_) => return STG_E_READFAULT,
+            },
+        };
+        // Opening an empty file still verifies that staging succeeded.
+        if self.size == 0 {
+            return S_FALSE;
+        }
+        if file.seek(SeekFrom::Start(position)).is_err() {
+            return STG_E_READFAULT;
+        }
         // COM's buffer is output-only and may contain uninitialized memory.
         // Read into initialized Rust storage before copying to that buffer.
         let mut chunk = [0u8; 64 * 1024];
@@ -105,11 +163,13 @@ impl ISequentialStream_Impl for FileStream_Impl {
                     total += length as u32;
                 }
                 Err(_) => {
+                    cursor.position += u64::from(total);
                     unsafe { write_if_present(read, total) };
                     return STG_E_READFAULT;
                 }
             }
         }
+        cursor.position += u64::from(total);
         unsafe { write_if_present(read, total) };
         if total == count { S_OK } else { S_FALSE }
     }
@@ -122,18 +182,15 @@ impl ISequentialStream_Impl for FileStream_Impl {
 
 impl IStream_Impl for FileStream_Impl {
     fn Seek(&self, offset: i64, origin: STREAM_SEEK, position: *mut u64) -> Result<()> {
-        let from = match origin {
-            STREAM_SEEK_SET => SeekFrom::Start(u64::try_from(offset).map_err(|_| STG_E_SEEKERROR)?),
-            STREAM_SEEK_CUR => SeekFrom::Current(offset),
-            STREAM_SEEK_END => SeekFrom::End(offset),
+        let mut cursor = self.cursor.lock().unwrap();
+        let at = match origin {
+            STREAM_SEEK_SET => u64::try_from(offset).ok(),
+            STREAM_SEEK_CUR => cursor.position.checked_add_signed(offset),
+            STREAM_SEEK_END => self.size.checked_add_signed(offset),
             _ => return Err(STG_E_INVALIDFUNCTION.into()),
-        };
-        let at = self
-            .file
-            .lock()
-            .unwrap()
-            .seek(from)
-            .map_err(|error| windows::core::Error::new(STG_E_SEEKERROR, error.to_string()))?;
+        }
+        .ok_or(STG_E_SEEKERROR)?;
+        cursor.position = at;
         unsafe { write_if_present(position, at) };
         Ok(())
     }
@@ -179,33 +236,24 @@ impl IStream_Impl for FileStream_Impl {
         if output.is_null() {
             return Err(E_POINTER.into());
         }
-        let size = self
-            .file
-            .lock()
-            .unwrap()
-            .metadata()
-            .map_err(read_error)?
-            .len();
-        unsafe { stream_stat(output, *flags, size, &self.staged.name) }
+        unsafe { stream_stat(output, *flags, self.size, &self.name) }
     }
 
     fn Clone(&self) -> Result<IStream> {
-        let at = self
-            .file
-            .lock()
-            .unwrap()
-            .stream_position()
-            .map_err(read_error)?;
-        let mut file = File::open(&self.staged.path).map_err(read_error)?;
-        file.seek(SeekFrom::Start(at)).map_err(read_error)?;
+        let position = self.cursor.lock().unwrap().position;
         Ok(FileStream {
-            file: Mutex::new(file),
+            cursor: Mutex::new(FileCursor {
+                position,
+                file: None,
+            }),
             staged: self.staged.clone(),
+            name: self.name.clone(),
+            size: self.size,
         }
         .into())
     }
 }
 
-fn read_error(error: std::io::Error) -> windows::core::Error {
-    windows::core::Error::new(STG_E_READFAULT, error.to_string())
+fn read_error(_: std::io::Error) -> windows::core::Error {
+    STG_E_READFAULT.into()
 }

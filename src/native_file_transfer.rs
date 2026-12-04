@@ -619,11 +619,22 @@ impl ReceiveDirectory {
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DragEntry {
+    // IDs are the one-based index; zero refers to the root.
+    pub parent: usize,
+    pub name: String,
+    // None represents a directory, including empty directories.
+    pub size: Option<u64>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DragFile {
     pub id: String,
     pub name: String,
     pub size: u64,
     pub tree_entries: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<Vec<DragEntry>>,
 }
 
 impl DragFile {
@@ -632,6 +643,15 @@ impl DragFile {
             && self.id.bytes().all(|b| b.is_ascii_hexdigit())
             && file_transfer::is_basename(&self.name)
             && self.name.encode_utf16().count() <= file_transfer::MAX_BASENAME
+            && self.preview.as_ref().is_none_or(|entries| {
+                self.tree_entries == Some(entries.len() as u64)
+                    && entries.iter().enumerate().all(|(index, entry)| {
+                        file_transfer::is_basename(&entry.name)
+                            && entry.name.encode_utf16().count() <= file_transfer::MAX_BASENAME
+                            && entry.parent <= index
+                            && (entry.parent == 0 || entries[entry.parent - 1].size.is_none())
+                    })
+            })
     }
 }
 
@@ -642,6 +662,7 @@ pub(crate) struct DragSelection {
 
 impl DragSelection {
     // The first task ID also identifies this one-shot release on the input stream.
+    #[cfg(any(windows, test))]
     pub fn id(&self) -> &str {
         &self.items[0].id
     }
@@ -666,17 +687,20 @@ struct SelectedDestination {
 /// Retained by the interactive receiver until the source reports its transfer
 /// result, or the control operation is cancelled. Once prepared, the partial
 /// owns the directory across reconnects on the Files service.
+#[cfg(any(windows, test))]
 pub(crate) struct DestinationBinding {
     files: Arc<NativeFiles>,
     target: Arc<SelectedDestination>,
 }
 
+#[cfg(any(windows, test))]
 impl DestinationBinding {
     pub async fn cancelled(&self) {
         self.target.cancel.cancelled().await;
     }
 }
 
+#[cfg(any(windows, test))]
 impl Drop for DestinationBinding {
     fn drop(&mut self) {
         let mut targets = self.files.destinations.lock().unwrap();
@@ -1132,10 +1156,12 @@ impl NativeFiles {
         }
     }
 
+    #[cfg(any(windows, test))]
     pub(crate) fn accepts_desktop_drop(&self, peer: &str) -> bool {
         self.enabled() && self.permits(peer, true) && self.member_pair(peer)
     }
 
+    #[cfg(any(windows, test))]
     pub(crate) fn bind_destination(
         self: &Arc<Self>,
         peer: &str,

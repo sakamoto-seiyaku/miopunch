@@ -2,7 +2,8 @@ use p2panda_core::VerifyingKey;
 use serde::{Deserialize, Serialize};
 
 pub use crate::native_desktop_input::{
-    DesktopInputIssue, DesktopInputStatus, DesktopLayoutVersion,
+    DesktopDragStatus, DesktopInputEndReason, DesktopInputIssue, DesktopInputStatus,
+    DesktopLayoutVersion,
 };
 
 const COORDINATE_LIMIT: i32 = 1_000_000;
