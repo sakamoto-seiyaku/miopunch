@@ -1764,7 +1764,8 @@ static INPUT_ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None
 #[component]
 fn DesktopInputDuringRefresh() -> impl IntoElement {
     use miopunch_native_probe::desktop_input::{
-        DesktopDragStatus, DesktopInputEndReason, DesktopInputStatus, Rect,
+        Arrangement, DesktopDragStatus, DesktopInputEndReason, DesktopInputStatus, Placement,
+        Point, Rect,
     };
 
     let ids = [
@@ -1773,12 +1774,25 @@ fn DesktopInputDuringRefresh() -> impl IntoElement {
         "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
     ];
     let [here, left, right] = ids.map(|id| id.parse().unwrap());
+    let monitors = vec![Rect::new(0, 0, 1600, 900)];
+    let arrangement = Arrangement::new(
+        [(here, 0), (left, -1600), (right, 1600)]
+            .into_iter()
+            .map(|(node, x)| Placement {
+                node,
+                offset: Point::new(x, 0),
+                monitors: monitors.clone(),
+            })
+            .collect(),
+    )
+    .unwrap();
     let input = DesktopInputStatus {
         capable: true,
         enabled: true,
         available: true,
-        standby: [left].into(),
-        display_sizes: [(here, vec![Rect::new(0, 0, 1600, 900)])].into(),
+        standby: [left, right].into(),
+        arrangement: Some(arrangement),
+        display_sizes: [(here, monitors)].into(),
         ..Default::default()
     };
     let initial = Snapshot {
@@ -1828,14 +1842,24 @@ fn DesktopInputDuringRefresh() -> impl IntoElement {
     element::set_interval(Duration::from_secs(2), move || {
         tick.set(tick.get() + 1);
         let mut next = input.clone();
-        if tick.get() == 1 {
-            next.controlling = Some(right);
-            next.drag = DesktopDragStatus::Hovering;
-        } else {
-            next.controlled_by = Some(left);
-            next.last_reason = Some(DesktopInputEndReason::AckTimeout);
-            next.drop_error = Some(r"failed C:\private\desktop.txt token=SECRET_DROP".into());
-            next.drag = DesktopDragStatus::Transferring(1);
+        match tick.get() {
+            1 => {
+                next.controlling = Some(right);
+                next.drag = DesktopDragStatus::Hovering;
+            }
+            2 | 3 => {
+                // The stream viewer suspends only the left-hand peer.
+                next.standby.remove(&left);
+                next.suspended_for_stream.insert(left);
+                if tick.get() == 2 {
+                    next.controlled_by = Some(right);
+                    next.last_reason = Some(DesktopInputEndReason::AckTimeout);
+                    next.drop_error =
+                        Some(r"failed C:\private\desktop.txt token=SECRET_DROP".into());
+                    next.drag = DesktopDragStatus::Transferring(1);
+                }
+            }
+            _ => {}
         }
         next.display_sizes
             .insert(right, vec![Rect::new(0, 0, 1920, 1080)]);
@@ -1855,13 +1879,14 @@ fn desktop_input_refresh_keeps_selection_offset_and_force_reclaim_live_across_ta
     let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(760.0)));
     core.mount_root(&element::Root::of::<DesktopInputDuringRefresh>());
     let initial = core.commit().expect("DesktopInput mounted");
-    let [peer, right, force, edit, clipboard, copy] = [
+    let [peer, right, force, edit, clipboard, copy, desktop_input] = [
         "右方设备",
         "右侧",
         "一键强制释放／归还键鼠",
         "编辑屏幕摆放",
         "剪贴板",
         "复制诊断摘要",
+        "键鼠共享",
     ]
     .map(|label| find_press_node(&initial.items, label));
     let offset = initial
@@ -1885,7 +1910,7 @@ fn desktop_input_refresh_keeps_selection_offset_and_force_reclaim_live_across_ta
     core.run_component_tasks();
     for expected in [
         "正在控制对端 · 右方设备（已更新）",
-        "正被对端控制 · 左方设备",
+        "正被对端控制 · 右方设备（已更新）",
     ] {
         clock.advance_to(clock.now() + Duration::from_secs(2));
         core.run_component_tasks();
@@ -1895,6 +1920,14 @@ fn desktop_input_refresh_keeps_selection_offset_and_force_reclaim_live_across_ta
                 matches!(item, MountItem::Text { text, .. } if text.text == expected)
             })
         );
+        if expected.starts_with("正被") {
+            assert!(refresh.items.iter().any(|item| matches!(
+                item, MountItem::Text { text, .. } if text.text == "左方设备 · 已因桌面串流暂停"
+            )));
+            assert!(refresh.items.iter().any(|item| matches!(
+                item, MountItem::Text { text, .. } if text.text.contains("1 台对端 · 已因桌面串流暂停")
+            )));
+        }
         assert!(!refresh.items.iter().any(|item| {
             matches!(item, MountItem::Delete { id } | MountItem::Remove { id }
                 if [peer, right, force, edit, offset, copy].contains(id))
@@ -1937,13 +1970,46 @@ fn desktop_input_refresh_keeps_selection_offset_and_force_reclaim_live_across_ta
         .expect("copied diagnostic summary");
     for expected in [
         "正被对端控制",
+        "1 台对端 · 已因桌面串流暂停",
         "正在投放 1 组文件",
         "输入确认超时",
         "文件投放失败",
     ] {
         assert!(summary.contains(expected), "{summary}");
     }
-    for forbidden in ["desktop.txt", "SECRET_DROP", "private"] {
+    for forbidden in [
+        "desktop.txt",
+        "SECRET_DROP",
+        "private",
+        "左方设备",
+        "3d4017c3e843",
+    ] {
         assert!(!summary.contains(forbidden), "{summary}");
+    }
+
+    assert!(core.component_event(desktop_input, EventKind::Press, &EventPayload::None));
+    let active = core.commit().expect("DesktopInput reopened while streaming");
+    let suspension = active
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Text { id, text, .. } if text.text == "左方设备 · 已因桌面串流暂停" => {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .expect("only the left-hand peer is suspended");
+    for ready in [1, 2] {
+        clock.advance_to(clock.now() + Duration::from_secs(2));
+        core.run_component_tasks();
+        let refresh = core.commit().expect("DesktopInput standby refreshed");
+        let label = format!("待命 · {ready} 台对端就绪");
+        assert!(refresh.items.iter().any(|item| matches!(
+            item, MountItem::Text { text, .. } if text.text == label
+        )));
+        let suspension_removed = refresh.items.iter().any(|item| matches!(
+            item, MountItem::Remove { id } | MountItem::Delete { id } if *id == suspension
+        ));
+        assert_eq!(suspension_removed, ready == 2);
     }
 }

@@ -262,8 +262,20 @@ async fn desktop_stream_product_rules_and_fresh_epochs_on_admitted_member_nodes(
                 BTreeSet::from([other_key])
             );
         } else {
-            drop(view);
+            let mut held = super::viewer_input::HeldControls::default();
+            held.record(key);
+            controls.release_and_finish(&held).await.unwrap();
+            assert_eq!(
+                observation(&mut events).await,
+                Observed::Input(ViewerEvent::Key {
+                    usage: 4,
+                    down: false,
+                })
+            );
             assert_eq!(observation(&mut events).await, Observed::Released);
+            let stopped = video.next().await.unwrap_err();
+            assert!(stopped.to_string().contains("fresh keyframe"), "{stopped}");
+            assert_eq!(host.desktop_stream_status().last_issue, None);
         }
     }
 

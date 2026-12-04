@@ -76,6 +76,7 @@ pub struct DesktopInputStatus {
     pub available: bool,
     pub drop_error: Option<String>,
     pub standby: BTreeSet<VerifyingKey>,
+    pub suspended_for_stream: BTreeSet<VerifyingKey>,
     pub last_reason: Option<DesktopInputEndReason>,
     pub drag: DesktopDragStatus,
     pub arrangement: Option<Arrangement>,
@@ -97,6 +98,7 @@ pub enum DesktopInputEndReason {
     LocalInput,
     SessionLocked,
     Suspended,
+    DesktopStream,
     DisplayChanged,
     AckTimeout,
     Disconnected,
@@ -622,6 +624,9 @@ struct State {
     drop_error: Option<String>,
     last_reason: Option<DesktopInputEndReason>,
     standby: BTreeMap<VerifyingKey, Standby>,
+    stream_viewers: BTreeMap<VerifyingKey, usize>,
+    #[cfg(any(windows, test))]
+    handoffs: BTreeMap<VerifyingKey, CancellationToken>,
     inbound_standby: BTreeMap<VerifyingKey, CancellationToken>,
     drops_in_progress: usize,
     displays: BTreeMap<VerifyingKey, Vec<Rect>>,
@@ -636,6 +641,38 @@ pub(crate) struct NativeDesktopInput {
 }
 
 pub(crate) struct DesktopInputOwner(pub(crate) Arc<NativeDesktopInput>);
+
+#[cfg(any(windows, test))]
+pub(crate) struct StreamInputSuspension {
+    owner: Arc<NativeDesktopInput>,
+    peer: VerifyingKey,
+}
+
+#[cfg(any(windows, test))]
+impl Drop for StreamInputSuspension {
+    fn drop(&mut self) {
+        let mut state = self.owner.state.lock().unwrap();
+        let count = state.stream_viewers.get_mut(&self.peer).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            state.stream_viewers.remove(&self.peer);
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+struct Handoff<'a> {
+    owner: &'a NativeDesktopInput,
+    peer: VerifyingKey,
+}
+
+#[cfg(any(windows, test))]
+impl Drop for Handoff<'_> {
+    fn drop(&mut self) {
+        let finished = self.owner.state.lock().unwrap().handoffs.remove(&self.peer);
+        finished.expect("handoff owned by guard").cancel();
+    }
+}
 
 impl Drop for DesktopInputOwner {
     fn drop(&mut self) {
@@ -663,6 +700,9 @@ impl NativeDesktopInput {
                 drop_error: None,
                 last_reason: None,
                 standby: BTreeMap::new(),
+                stream_viewers: BTreeMap::new(),
+                #[cfg(any(windows, test))]
+                handoffs: BTreeMap::new(),
                 inbound_standby: BTreeMap::new(),
                 drops_in_progress: 0,
                 displays: BTreeMap::new(),
@@ -699,8 +739,11 @@ impl NativeDesktopInput {
             standby: state
                 .standby
                 .iter()
-                .filter_map(|(&peer, link)| link.ready.then_some(peer))
+                .filter_map(|(&peer, link)| {
+                    (link.ready && !state.stream_viewers.contains_key(&peer)).then_some(peer)
+                })
                 .collect(),
+            suspended_for_stream: state.stream_viewers.keys().copied().collect(),
             drag: if focus.is_some_and(|focus| focus.dragging) {
                 DesktopDragStatus::Hovering
             } else if state.drops_in_progress > 0 {
@@ -734,9 +777,48 @@ impl NativeDesktopInput {
         }
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) async fn suspend_for_stream(
+        self: &Arc<Self>,
+        peer: VerifyingKey,
+    ) -> StreamInputSuspension {
+        loop {
+            let finished = {
+                let mut state = self.state.lock().unwrap();
+                if let Some(handoff) = state.handoffs.get(&peer) {
+                    handoff.clone()
+                } else {
+                    *state.stream_viewers.entry(peer).or_default() += 1;
+                    if state.focus.as_ref().is_some_and(|focus| focus.peer == peer) {
+                        Self::end_focus(&mut state, DesktopInputEndReason::DesktopStream);
+                    }
+                    if state.handoff_issue.is_some_and(|(target, _)| target == peer) {
+                        state.handoff_issue = None;
+                    }
+                    // The warm links remain ready when the window closes.
+                    return StreamInputSuspension {
+                        owner: self.clone(),
+                        peer,
+                    };
+                }
+            };
+            finished.cancelled().await;
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn begin_handoff(&self, peer: VerifyingKey) -> Option<Handoff<'_>> {
+        let mut state = self.state.lock().unwrap();
+        if state.stream_viewers.contains_key(&peer) || state.handoffs.contains_key(&peer) {
+            return None;
+        }
+        state.handoffs.insert(peer, CancellationToken::new());
+        Some(Handoff { owner: self, peer })
+    }
+
     fn report_handoff(&self, peer: VerifyingKey, issue: DesktopInputIssue) {
         let mut state = self.state.lock().unwrap();
-        if state.handoff_issue != Some((peer, issue)) {
+        if !state.stream_viewers.contains_key(&peer) && state.handoff_issue != Some((peer, issue)) {
             state.handoff_issue = Some((peer, issue));
             crate::connection_coordinator::connection_diagnostic::emit_link(serde_json::json!({
                 "event": "desktop-input-handoff",
@@ -913,7 +995,7 @@ impl NativeDesktopInput {
         if !permitted(access, peer, direction) {
             return Err(PermissionDenied);
         }
-        if state.focus.is_some() {
+        if state.stream_viewers.contains_key(&peer) || state.focus.is_some() {
             return Err(Busy);
         }
         let layout = state.settings.layout.clone().ok_or(LayoutChanged)?;
@@ -1382,21 +1464,24 @@ impl NativeDesktopInput {
                 let state = self.state.lock().unwrap();
                 if state.access.as_ref().is_some_and(|access| {
                     neighbours(&layout.arrangement, &approach).any(|peer| {
-                        permitted(access, peer, Direction::Outgoing) && access.can_send(peer)
+                        !state.stream_viewers.contains_key(&peer)
+                            && permitted(access, peer, Direction::Outgoing)
+                            && access.can_send(peer)
                     })
                 }) {
                     host.arm_drag_edge(cursor, delta);
                 }
                 continue;
             }
-            let target = match select_neighbour(&resources, &layout.arrangement, &approach).await {
-                Ok(Some(peer)) => peer,
-                Ok(None) => continue,
-                Err((peer, issue)) => {
-                    self.report_handoff(peer, issue);
-                    continue;
-                }
-            };
+            let target =
+                match select_neighbour(&resources, &self, &layout.arrangement, &approach).await {
+                    Ok(Some(peer)) => peer,
+                    Ok(None) => continue,
+                    Err((peer, issue)) => {
+                        self.report_handoff(peer, issue);
+                        continue;
+                    }
+                };
             if held
                 && !self
                     .state
@@ -1987,10 +2072,16 @@ async fn describe_display(
 #[cfg(any(windows, test))]
 async fn select_neighbour(
     resources: &ResourceEndpoint,
+    owner: &NativeDesktopInput,
     layout: &Arrangement,
     approach: &Approach,
 ) -> Result<Option<VerifyingKey>, (VerifyingKey, DesktopInputIssue)> {
-    let candidates: Vec<_> = neighbours(layout, approach).collect();
+    let candidates: Vec<_> = {
+        let state = owner.state.lock().unwrap();
+        neighbours(layout, approach)
+            .filter(|peer| !state.stream_viewers.contains_key(peer))
+            .collect()
+    };
     if candidates.len() < 2 {
         return Ok(candidates.first().copied());
     }
@@ -2006,8 +2097,10 @@ async fn select_neighbour(
         (peer, monitors)
     }))
     .await;
+    let state = owner.state.lock().unwrap();
     let mut covering = displays
         .into_iter()
+        .filter(|(peer, _)| !state.stream_viewers.contains_key(peer))
         .filter_map(|(peer, monitors)| approach.project(layout, peer, monitors?).map(|_| peer));
     let first = covering.next();
     if let Some(second) = covering.next() {
@@ -2110,7 +2203,8 @@ async fn prepare_next_focus(
     cancel: CancellationToken,
 ) -> Result<Option<NextFocus>, (VerifyingKey, DesktopInputIssue)> {
     use DesktopInputIssue::*;
-    let Some(peer) = select_neighbour(resources, &layout.arrangement, &approach).await? else {
+    let Some(peer) = select_neighbour(resources, owner, &layout.arrangement, &approach).await?
+    else {
         return Ok(None);
     };
     let (host, access) = owner.host_and_access().map_err(|_| (peer, Unavailable))?;
@@ -2404,6 +2498,14 @@ impl Lease {
                     if next.peer == self.local && host.monitors()?.as_slice() != monitors {
                         continue;
                     }
+                    // Once Yield is sent, the old peer may release control. Serialize
+                    // that decision with suspension of the destination until focus moves.
+                    let handoff = if next.pending.is_some() {
+                        let Some(handoff) = owner.begin_handoff(next.peer) else { continue };
+                        Some(handoff)
+                    } else {
+                        None
+                    };
                     let Some(point) = ask_yield(
                         &mut send, &mut recv, focus, next.peer, at.edge, monitors.clone(), &self.stop.token,
                     ).await? else { continue };
@@ -2416,14 +2518,17 @@ impl Lease {
                         }
                         {
                             let mut state = owner.state.lock().unwrap();
-                            if self.stop.token.is_cancelled() || !state.access.as_ref().is_some_and(|access| {
-                                permitted(access, next.peer, Direction::Outgoing)
-                            }) {
+                            if self.stop.token.is_cancelled()
+                                || !state.access.as_ref().is_some_and(|access| {
+                                    permitted(access, next.peer, Direction::Outgoing)
+                                })
+                            {
                                 return Ok(());
                             }
                             state.focus.as_mut().expect("outgoing desktop focus").peer = next.peer;
                             state.handoff_issue = None;
                         }
+                        drop(handoff);
                         self.peer = next.peer;
                         self.arrangement = next.arrangement;
                         write(&mut pending.send, &Event::Commit { focus: pending.focus, point }, &self.stop.token).await?;

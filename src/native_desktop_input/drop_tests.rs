@@ -27,6 +27,20 @@ fn fresh_input_can_complete_a_relay_round_trip_but_a_stalled_grant_expires() {
     assert!(!slow.fresh(0, origin + FOCUS_TIMEOUT));
 }
 
+fn desktop_resources(relay: &iroh_relay::server::Server) -> ResourceConfig {
+    let mut resources = ResourceConfig::with_defaults(ResourceTable {
+        revision: 1,
+        resources: vec![Resource {
+            url: format!("http://{}/", relay.http_addr().unwrap()),
+            uses: [ResourceUse::DataRelay].into(),
+            limitation: "local file drop test".into(),
+        }],
+    });
+    resources.udp_direct_disabled = true;
+    resources.tcp_direct_disabled = true;
+    resources
+}
+
 async fn admitted_pair() -> Result<
     (
         tempfile::TempDir,
@@ -42,16 +56,7 @@ async fn admitted_pair() -> Result<
         0,
     )));
     let relay = iroh_relay::server::Server::spawn(config).await?;
-    let mut resources = ResourceConfig::with_defaults(ResourceTable {
-        revision: 1,
-        resources: vec![Resource {
-            url: format!("http://{}/", relay.http_addr().unwrap()),
-            uses: [ResourceUse::DataRelay].into(),
-            limitation: "local file drop test".into(),
-        }],
-    });
-    resources.udp_direct_disabled = true;
-    resources.tcp_direct_disabled = true;
+    let resources = desktop_resources(&relay);
     let root = tempfile::tempdir()?;
     let path = root.path();
     let sender = NativeClient::create_with_resources(
@@ -1249,6 +1254,116 @@ async fn admitted_member_connection_loss_rebuilds_standby_without_focus() -> Res
     let (_, task) = pair.start_control().await?;
     assert!(pair.sender.force_release_desktop_input());
     task.await??;
+    drop(runtime);
+    pair.close().await
+}
+
+#[tokio::test]
+async fn desktop_stream_window_suspends_only_its_peer_and_restores_warm_standby()
+-> Result<(), ClientError> {
+    let pair = DesktopPair::new().await?;
+    let local = pair.approach.desktop;
+    let invite = pair.sender.issue_precode(now() + 300, Some(1)).await?;
+    let other = NativeClient::join_with_resources(
+        pair.directory.path().join("other-desktop"),
+        &invite,
+        Ipv4Addr::LOCALHOST,
+        desktop_resources(&pair._relay),
+    )
+    .await?;
+    assert_eq!(
+        other.request_admission(&invite).await?,
+        crate::manual_admission::AdmissionStage::Complete
+    );
+    let other_peer = VerifyingKey::from_bytes(other.address().id.as_bytes())?;
+    other.runtime().desktop_input.state.lock().unwrap().host =
+        Some(Arc::new(RecordingHost::default()));
+    other.set_desktop_input_enabled(true).await?;
+    other.set_desktop_input_permission(local, true).await?;
+    pair.sender.sync_services(other.address()).await?;
+    pair.receiver.sync_services(pair.sender.address()).await?;
+    pair.sender
+        .arrange_desktop_input(other_peer, Edge::Left, 0)
+        .await?;
+
+    let runtime = pair.sender.runtime();
+    let owner = runtime.desktop_input.clone();
+    let layout = owner.state.lock().unwrap().settings.layout.clone().unwrap();
+    for peer in [pair.to, other_peer] {
+        assert!(matches!(
+            drop_request(&runtime.resources, peer, Request::Arrange(layout.clone())).await?,
+            Reply::Arranged
+        ));
+    }
+    owner.tasks.lock().unwrap().push(tokio::spawn(
+        owner.clone().maintain_standby(runtime.resources.clone()),
+    ));
+    until(|| owner.status().standby == [pair.to, other_peer].into()).await;
+
+    let (active, task) = pair.start_control().await?;
+    let handoff = owner.begin_handoff(other_peer).unwrap();
+    let other_window = owner.suspend_for_stream(other_peer);
+    tokio::pin!(other_window);
+    assert!(futures_util::poll!(&mut other_window).is_pending());
+    drop(handoff);
+    let other_window = other_window.await;
+    assert!(owner.begin_handoff(other_peer).is_none());
+    assert_eq!(owner.status().controlling, Some(pair.to));
+    assert_eq!(pair.receiver.desktop_input_status().controlled_by, Some(local));
+    for input in pressed_inputs(true) {
+        active.send(input);
+    }
+    until(|| pair.target.0.lock().unwrap().len() == 3).await;
+    drop(other_window);
+    // The Win32 window owns this lease across media changes. Its drop
+    // represents every path that destroys the HWND, including startup failure.
+    let window = owner.suspend_for_stream(pair.to).await;
+    task.await??;
+    until(|| pair.receiver.desktop_input_status().controlled_by.is_none()).await;
+    assert_released(&pair.target);
+    let status = owner.status();
+    assert_eq!(status.controlling, None);
+    assert_eq!(
+        status.last_reason,
+        Some(DesktopInputEndReason::DesktopStream)
+    );
+    assert_eq!(status.suspended_for_stream, [pair.to].into());
+    assert_eq!(status.standby, [other_peer].into());
+    assert!(matches!(
+        owner.reserve(pair.to, Direction::Outgoing),
+        Err(DesktopInputIssue::Busy)
+    ));
+    assert_eq!(
+        select_neighbour(
+            &runtime.resources,
+            &owner,
+            &layout.arrangement,
+            &pair.approach
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    let left = Approach {
+        edge: Edge::Left,
+        point: Point::new(0, 50),
+        ..pair.approach.clone()
+    };
+    assert_eq!(
+        select_neighbour(&runtime.resources, &owner, &layout.arrangement, &left)
+            .await
+            .unwrap(),
+        Some(other_peer)
+    );
+    drop(owner.reserve(other_peer, Direction::Outgoing)?);
+
+    drop(window);
+    assert_eq!(owner.status().standby, [pair.to, other_peer].into());
+    assert!(owner.status().suspended_for_stream.is_empty());
+    let (_, resumed) = pair.start_control().await?;
+    assert!(pair.sender.force_release_desktop_input());
+    resumed.await??;
+    other.close().await?;
     drop(runtime);
     pair.close().await
 }

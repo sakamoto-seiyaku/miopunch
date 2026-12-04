@@ -72,6 +72,9 @@ impl ViewState {
             line.push_str(" · ");
             line.push_str(route_label(path));
         }
+        if let Some(rtt) = self.playback.rtt_ms {
+            line.push_str(&format!(" · RTT {rtt} ms"));
+        }
         line
     }
 
@@ -176,23 +179,26 @@ impl Panel {
                 }
             })
         });
+        let selected_codec = computed(move || {
+            ui.state
+                .with(|state| state.desktop_stream.playback.codec)
+                .unwrap_or_else(|| self.codec.get())
+        });
         let codecs = [Codec::Av1, Codec::Hevc, Codec::H264].into_iter().fold(
             view().flex_row().flex_wrap().gap_2(),
             |row, codec| {
                 row.child(control(
                     move || {
-                        if self.codec.get() == codec {
+                        if selected_codec.get() == codec {
                             format!("{} · 已选", codec.label())
                         } else {
                             codec.label().to_owned()
                         }
                     },
                     move || {
-                        if self.codec.get_untracked() != codec {
-                            self.codec.set(codec);
-                            if open.get_untracked() || opening.get_untracked() {
-                                ui.send(node::Action::DesktopStream(Action::Switch(codec)));
-                            }
+                        self.codec.set(codec);
+                        if open.get_untracked() || opening.get_untracked() {
+                            ui.send(node::Action::DesktopStream(Action::Switch(codec)));
                         }
                     },
                 ))
@@ -282,6 +288,10 @@ impl Panel {
                 },
             ))
             .child(codecs)
+            .child(when(
+                move || open.get(),
+                || text("观看窗口：F11 切换全屏，Ctrl+Alt+~ 显示或收起控制条"),
+            ))
             .child(when(
                 move || open.get() || current.with(Option::is_some),
                 move || {
@@ -400,11 +410,7 @@ mod windows {
                 }
                 Action::Switch(codec) => {
                     if let Some(running) = &self.running {
-                        running.request.send_if_modified(|request| {
-                            let changed = *request != Some(codec);
-                            *request = Some(codec);
-                            changed
-                        });
+                        running.request.send_replace(Some(codec));
                     }
                 }
                 Action::Close => self.close().await,
@@ -558,6 +564,7 @@ mod tests {
                         kbps: 1200,
                         decode_present_ms: Some(16),
                         route: Some(MemberPathKind::Direct),
+                        rtt_ms: Some(23),
                         ..Default::default()
                     };
                     stream.issue(Some(StreamIssue::Interrupted));
@@ -602,6 +609,11 @@ mod tests {
             MountItem::Delete { id } | MountItem::Remove { id } if [peer, hevc, allow, open].contains(id))));
         assert!(core.component_event(open, EventKind::Press, &EventPayload::None));
         assert!(core.component_event(h264, EventKind::Press, &EventPayload::None));
+        let switching = core.commit().unwrap();
+        assert!(
+            switching.items.iter().any(|item| matches!(item, MountItem::Text { text, .. }
+                if text.text == "H.264 · 已选"))
+        );
 
         clock.advance_to(clock.now() + Duration::from_secs(1));
         core.run_component_tasks();
@@ -610,13 +622,19 @@ mod tests {
             live.items
                 .iter()
                 .any(|item| matches!(item, MountItem::Text { text, .. }
-            if text.text.contains("57 FPS · 1200 kbps · 解码及绘制 16 ms · 直连")))
+            if text.text.contains("57 FPS · 1200 kbps · 解码及绘制 16 ms · 直连 · RTT 23 ms")))
         );
         assert!(
             live.items
                 .iter()
                 .any(|item| matches!(item, MountItem::Text { text, .. }
             if text.text == "关闭观看窗口"))
+        );
+        assert!(
+            live.items
+                .iter()
+                .any(|item| matches!(item, MountItem::Text { text, .. }
+            if text.text == "HEVC · 已选"))
         );
         for node in [hevc, allow, open, clipboard] {
             assert!(core.component_event(node, EventKind::Press, &EventPayload::None));

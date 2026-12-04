@@ -2,7 +2,6 @@
 //! not evidence of hardware decoding; the decoder must establish that separately.
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
     io,
     mem::size_of,
     ptr::{null, null_mut},
@@ -11,40 +10,53 @@ use std::{
 };
 
 use tokio::{
-    sync::mpsc::{Receiver, Sender, channel},
+    sync::{
+        mpsc::{Receiver, Sender, channel},
+        watch,
+    },
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, DIB_RGB_COLORS, EndPaint,
-        FillRect, GDI_ERROR, GdiFlush, GetStockObject, HALFTONE, InvalidateRect, PAINTSTRUCT,
-        SRCCOPY, ScreenToClient, SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, DC_BRUSH, DEFAULT_GUI_FONT,
+        DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+        DrawTextW, EndPaint, ExcludeClipRect, FillRect, GDI_ERROR, GdiFlush, GetMonitorInfoW,
+        GetStockObject, HALFTONE, HDC, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MonitorFromWindow, PAINTSTRUCT, RestoreDC, SRCCOPY, SaveDC, ScreenToClient, SelectObject,
+        SetBkMode, SetBrushOrgEx, SetDCBrushColor, SetStretchBltMode, SetTextColor, StretchDIBits,
+        TRANSPARENT,
     },
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
         Controls::WM_MOUSELEAVE,
+        HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
-            GetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_PAUSE, VK_SNAPSHOT,
+            GetFocus, GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_F11,
+            VK_MENU, VK_OEM_3, VK_PAUSE, VK_SNAPSHOT,
         },
         WindowsAndMessaging::{
             CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-            DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos,
-            GetMessageW, GetWindowLongPtrW, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostMessageW,
-            PostQuitMessage, RegisterClassW, SW_SHOW, SetTimer, SetWindowLongPtrW, SetWindowTextW,
-            ShowWindow, UnregisterClassW, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE,
-            WM_DESTROY, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
-            WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+            DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetCursorPos,
+            GetMessageW, GetWindowLongPtrW, GetWindowPlacement, IDC_ARROW, KillTimer, LoadCursorW,
+            MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOW, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW,
+            SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, UnregisterClassW,
+            WINDOWPLACEMENT, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
+            WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
             WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-            WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+            WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_MAXIMIZE,
+            WS_OVERLAPPEDWINDOW, WS_POPUP,
         },
     },
 };
 
 use super::{
-    Codec, DESKTOP_SIZE, MouseButton, PlaybackStatus, ViewerEvent,
+    Codec, DESKTOP_SIZE, MouseButton, PlaybackStatus, ViewerEvent, ViewerStatus,
     presentation::Presentation,
+    viewer_input::{BarCodecChoice, Boundary, LocalAction, LocalKey, ViewerInputState},
     windows_evidence::{PaintPoint, Timeline, micros},
 };
 
@@ -150,10 +162,20 @@ pub(super) struct ViewerWindow {
     thread: Option<JoinHandle<io::Result<()>>>,
 }
 
+/// Decode workers can publish frames without owning the window thread.
+pub(super) struct ViewerPresentation(Arc<Shared>);
+
+pub(super) struct BarCodecControl {
+    pub nsh: watch::Receiver<Option<Codec>>,
+    pub bar: watch::Sender<Option<BarCodecChoice>>,
+}
+
 impl ViewerWindow {
     pub fn spawn(
         title: &str,
         playback: PlaybackStatus,
+        codec: Option<BarCodecControl>,
+        input_suspension: Option<crate::native_desktop_input::StreamInputSuspension>,
     ) -> io::Result<(Self, Receiver<WindowEvent>)> {
         let shared = Arc::new(Shared {
             image: Mutex::new(ImageSlot::default()),
@@ -171,7 +193,8 @@ impl ViewerWindow {
             .name("miocube-stream-view".into())
             .spawn(move || {
                 let _closed = state.closed.clone().drop_guard();
-                run_window(state, events, title, waiting_title, started)
+                let _input_suspension = input_suspension;
+                run_window(state, events, codec, title, waiting_title, started)
             })?;
         let window = Self {
             shared,
@@ -183,45 +206,12 @@ impl ViewerWindow {
         Ok((window, receiver))
     }
 
-    /// Supersedes any unpainted frame; it never queues one UI message per frame.
-    pub fn present(
-        &self,
-        generation: u64,
-        codec: Codec,
-        mut frame: BgraFrame,
-        decode_started: std::time::Instant,
-    ) -> io::Result<()> {
-        frame.desktop_picture(codec)?;
-        if self.shared.stop.is_cancelled() || self.shared.closed.is_cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "viewer window is closed",
-            ));
-        }
-        let mut slot = self.shared.image.lock().unwrap();
-        if slot.presentation.queue(
-            generation,
-            Picture {
-                frame,
-                decode_started,
-            },
-        ) {
-            slot.notify()?;
-        }
-        Ok(())
+    pub fn presentation(&self) -> ViewerPresentation {
+        ViewerPresentation(self.shared.clone())
     }
 
     pub fn start_paint_trace(&self, watch_started: Instant) {
         self.shared.image.lock().unwrap().paint_trace = Some((watch_started, Timeline::new()));
-    }
-
-    pub fn presented_sequence(&self, generation: u64) -> Option<u64> {
-        let slot = self.shared.image.lock().unwrap();
-        let presentation = &slot.presentation;
-        if !presentation.accepts_input(generation) {
-            return None;
-        }
-        presentation.shown.as_ref().map(|picture| picture.frame.sequence)
     }
 
     pub fn next_generation(&self) -> io::Result<(u64, Option<Timeline<PaintPoint>>)> {
@@ -236,6 +226,10 @@ impl ViewerWindow {
 
     pub fn close(&self) {
         self.shared.stop.cancel();
+        let slot = self.shared.image.lock().unwrap();
+        if slot.window != 0 {
+            unsafe { PostMessageW(slot.window as HWND, WM_CLOSE, 0, 0) };
+        }
     }
 
     pub fn closed(&self) -> CancellationToken {
@@ -252,6 +246,42 @@ impl ViewerWindow {
     }
 }
 
+impl ViewerPresentation {
+    /// Supersedes any unpainted frame; it never queues one UI message per frame.
+    pub fn present(
+        &self,
+        generation: u64,
+        codec: Codec,
+        mut frame: BgraFrame,
+        decode_started: std::time::Instant,
+    ) -> io::Result<()> {
+        frame.desktop_picture(codec)?;
+        let mut slot = self.0.image.lock().unwrap();
+        if self.0.stop.is_cancelled() || self.0.closed.is_cancelled() {
+            return Ok(());
+        }
+        if slot.presentation.queue(
+            generation,
+            Picture {
+                frame,
+                decode_started,
+            },
+        ) {
+            slot.notify()?;
+        }
+        Ok(())
+    }
+
+    pub fn presented_sequence(&self, generation: u64) -> Option<u64> {
+        let slot = self.0.image.lock().unwrap();
+        let presentation = &slot.presentation;
+        if !presentation.accepts_input(generation) {
+            return None;
+        }
+        presentation.shown.as_ref().map(|picture| picture.frame.sequence)
+    }
+}
+
 impl Drop for ViewerWindow {
     fn drop(&mut self) {
         self.close();
@@ -261,6 +291,151 @@ impl Drop for ViewerWindow {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Windowed {
+    style: isize,
+    placement: WINDOWPLACEMENT,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BarAction {
+    Fullscreen,
+    Codec(Codec),
+    Disconnect,
+}
+
+struct Bar {
+    rect: RECT,
+    row: i32,
+    can_switch: bool,
+}
+
+impl Bar {
+    fn buttons(&self) -> impl Iterator<Item = (BarAction, RECT)> + '_ {
+        let segments: &[(BarAction, i32, i32)] = if self.can_switch {
+            &[
+                (BarAction::Fullscreen, 0, 29),
+                (BarAction::Codec(Codec::Av1), 29, 45),
+                (BarAction::Codec(Codec::Hevc), 45, 61),
+                (BarAction::Codec(Codec::H264), 61, 77),
+                (BarAction::Disconnect, 77, 100),
+            ]
+        } else {
+            &[
+                (BarAction::Fullscreen, 0, 50),
+                (BarAction::Disconnect, 50, 100),
+            ]
+        };
+        let width = self.rect.right - self.rect.left;
+        segments.iter().map(move |&(action, left, right)| {
+            (
+                action,
+                RECT {
+                    left: self.rect.left + width * left / 100,
+                    right: self.rect.left + width * right / 100,
+                    top: self.rect.top,
+                    bottom: self.rect.bottom.min(self.row),
+                },
+            )
+        })
+    }
+
+    fn hit(&self, point: POINT) -> Option<BarAction> {
+        self.buttons()
+            .find_map(|(action, bounds)| contains(bounds, point).then_some(action))
+    }
+
+    fn paint(
+        &self,
+        dc: HDC,
+        playback: &ViewerStatus,
+        fullscreen: bool,
+        hovered: Option<BarAction>,
+        pressed: Option<BarAction>,
+    ) {
+        // COLORREF is 0x00BBGGRR.
+        let brush = unsafe { GetStockObject(DC_BRUSH) };
+        let text = |label: &str, mut rect: RECT, color| {
+            let utf16: Vec<u16> = label.encode_utf16().collect();
+            unsafe {
+                SetTextColor(dc, color);
+                DrawTextW(
+                    dc,
+                    utf16.as_ptr(),
+                    utf16.len() as i32,
+                    &mut rect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
+        };
+        unsafe {
+            SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetDCBrushColor(dc, 0x28221d);
+            FillRect(dc, &self.rect, brush);
+        }
+        for (action, mut rect) in self.buttons() {
+            let label = match action {
+                BarAction::Fullscreen if fullscreen => "退出全屏 (F11)",
+                BarAction::Fullscreen => "全屏 (F11)",
+                BarAction::Codec(codec) => codec.label(),
+                BarAction::Disconnect => "断开连接",
+            };
+            let selected =
+                matches!(action, BarAction::Codec(codec) if playback.codec == Some(codec));
+            let color = if pressed == Some(action) {
+                0x886332
+            } else if hovered == Some(action) {
+                0x64503b
+            } else if selected {
+                0x68502c
+            } else {
+                0x3c3229
+            };
+            rect.left += 1;
+            rect.right -= 1;
+            rect.top += 1;
+            rect.bottom -= 1;
+            unsafe {
+                SetDCBrushColor(dc, color);
+                FillRect(dc, &rect, brush);
+            }
+            text(label, rect, 0xf6f5f2);
+        }
+        use crate::path_selection::MemberPathKind::{Direct, Relay};
+        let route = match playback.route {
+            Some(Direct) => "直连",
+            Some(Relay) => "中继",
+            None => "路径未知",
+        };
+        let rtt = playback.rtt_ms.map_or("—".into(), |ms| format!("{ms} ms"));
+        let codec = playback.codec.map_or("—", Codec::label);
+        let stats = format!(
+            "{codec}  ·  {} FPS  ·  RTT {rtt}  ·  {route}     |     Ctrl+Alt+~",
+            playback.fps
+        );
+        text(
+            &stats,
+            RECT {
+                top: self.row,
+                ..self.rect
+            },
+            0xdbcec1,
+        );
+    }
+}
+
+fn contains(rect: RECT, point: POINT) -> bool {
+    point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
+}
+
+fn contains_rect(outer: RECT, inner: RECT) -> bool {
+    inner.left >= outer.left
+        && inner.right <= outer.right
+        && inner.top >= outer.top
+        && inner.bottom <= outer.bottom
+}
+
 struct WindowState {
     shared: Arc<Shared>,
     events: Sender<WindowEvent>,
@@ -268,8 +443,11 @@ struct WindowState {
     waiting_title: Vec<u16>,
     generation: Cell<u64>,
     tracking_mouse: Cell<bool>,
-    keys: RefCell<BTreeSet<u16>>,
-    buttons: Cell<u8>,
+    input: RefCell<ViewerInputState>,
+    windowed: Cell<Option<Windowed>>,
+    codec: Option<BarCodecControl>,
+    bar_pressed: Cell<Option<BarAction>>,
+    bar_hovered: Cell<Option<BarAction>>,
     error: RefCell<Option<io::Error>>,
 }
 
@@ -296,28 +474,160 @@ impl WindowState {
         }
     }
 
-    fn release(&self) {
-        let keys = std::mem::take(&mut *self.keys.borrow_mut());
-        for usage in keys {
-            self.emit(ViewerEvent::Key { usage, down: false });
+    fn release(&self, boundary: Boundary) {
+        for event in self.input.borrow_mut().boundary(boundary) {
+            self.emit(event);
         }
-        self.release_buttons();
     }
 
-    fn release_buttons(&self) {
-        let held = self.buttons.replace(0);
-        for (mask, button) in [
-            (1, MouseButton::Left),
-            (2, MouseButton::Middle),
-            (4, MouseButton::Right),
-        ] {
-            if held & mask != 0 {
-                self.emit(ViewerEvent::Button {
-                    button,
-                    down: false,
-                });
+    fn bar(&self, window: HWND) -> Option<Bar> {
+        if !self.input.borrow().bar_visible() {
+            return None;
+        }
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(window, &mut client) } == 0 || client.right <= 0 {
+            return None;
+        }
+        let dpi = unsafe { GetDpiForWindow(window) }.max(96) as i32;
+        let width = client.right.min(620 * dpi / 96);
+        let left = (client.right - width) / 2;
+        Some(Bar {
+            rect: RECT {
+                left,
+                top: 0,
+                right: left + width,
+                bottom: client.bottom.min(64 * dpi / 96),
+            },
+            row: 35 * dpi / 96,
+            can_switch: self.codec.is_some(),
+        })
+    }
+
+    fn repaint_bar(&self, window: HWND) {
+        if let Some(bar) = self.bar(window) {
+            unsafe { InvalidateRect(window, &bar.rect, 0) };
+        }
+    }
+
+    fn local_action(&self, window: HWND, action: LocalAction) {
+        if action == LocalAction::None {
+            return;
+        }
+        self.release(Boundary::LocalControl);
+        self.bar_pressed.set(None);
+        self.bar_hovered.set(None);
+        match action {
+            LocalAction::ToggleBar => self.input.borrow_mut().toggle_bar(),
+            LocalAction::ToggleFullscreen => {
+                if let Err(error) = self.toggle_fullscreen(window) {
+                    self.fail(error);
+                }
+            }
+            LocalAction::None => unreachable!(),
+        }
+        // Exposing the bar's old rectangle must repaint the retained picture.
+        unsafe { InvalidateRect(window, null(), 0) };
+    }
+
+    fn toggle_fullscreen(&self, window: HWND) -> io::Result<()> {
+        const FLAGS: u32 = SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE;
+        if let Some(saved) = self.windowed.take() {
+            self.input.borrow_mut().set_fullscreen(false);
+            if unsafe {
+                SetWindowLongPtrW(window, GWL_STYLE, saved.style) == 0
+                    || SetWindowPlacement(window, &saved.placement) == 0
+                    || SetWindowPos(
+                        window,
+                        null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        FLAGS | SWP_NOMOVE | SWP_NOSIZE,
+                    ) == 0
+            } {
+                return Err(io::Error::last_os_error());
+            }
+        } else {
+            let style = unsafe { GetWindowLongPtrW(window, GWL_STYLE) };
+            let mut placement = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            let mut monitor = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe {
+                GetWindowPlacement(window, &mut placement) == 0
+                    || GetMonitorInfoW(
+                        MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+                        &mut monitor,
+                    ) == 0
+            } {
+                return Err(io::Error::last_os_error());
+            }
+            self.windowed.set(Some(Windowed { placement, style }));
+            self.input.borrow_mut().set_fullscreen(true);
+            let area = monitor.rcMonitor;
+            // Keep the HWND, paint slot and decoder. Reframe the existing
+            // window without hiding it, erasing it, or forcing a redraw.
+            let style =
+                (style & !((WS_OVERLAPPEDWINDOW | WS_MAXIMIZE) as isize)) | WS_POPUP as isize;
+            if unsafe {
+                SetWindowLongPtrW(window, GWL_STYLE, style) == 0
+                    || SetWindowPos(
+                        window,
+                        null_mut(),
+                        area.left,
+                        area.top,
+                        area.right - area.left,
+                        area.bottom - area.top,
+                        FLAGS,
+                    ) == 0
+            } {
+                return Err(io::Error::last_os_error());
             }
         }
+        Ok(())
+    }
+
+    fn bar_click(&self, window: HWND, point: POINT, message: u32) -> bool {
+        let bar = self.bar(window);
+        let hit = bar.as_ref().and_then(|bar| bar.hit(point));
+        let on_bar = bar.is_some_and(|bar| contains(bar.rect, point));
+        if on_bar {
+            self.release(Boundary::LocalControl);
+        }
+        if message == WM_LBUTTONDOWN {
+            self.bar_pressed.set(hit);
+            if on_bar {
+                self.repaint_bar(window);
+            }
+        } else if message == WM_LBUTTONUP
+            && let Some(pressed) = self.bar_pressed.take()
+        {
+            self.repaint_bar(window);
+            if hit == Some(pressed) {
+                match pressed {
+                    BarAction::Fullscreen => {
+                        self.local_action(window, LocalAction::ToggleFullscreen)
+                    }
+                    BarAction::Codec(codec) => {
+                        if let Some(command) = &self.codec {
+                            let choice = BarCodecChoice::new(codec, &command.nsh);
+                            command.bar.send_replace(Some(choice));
+                            self.repaint_bar(window);
+                        }
+                    }
+                    BarAction::Disconnect => unsafe {
+                        DestroyWindow(window);
+                    },
+                }
+            }
+            return true;
+        }
+        on_bar
     }
 
     fn viewport(&self, window: HWND) -> Option<RECT> {
@@ -338,15 +648,15 @@ impl WindowState {
     }
 
     fn image_point(&self, window: HWND, point: POINT) -> Option<RECT> {
-        if unsafe { GetFocus() } != window {
+        if unsafe { GetFocus() } != window
+            || self.bar_pressed.get().is_some()
+            || self
+                .bar(window)
+                .is_some_and(|bar| contains(bar.rect, point))
+        {
             return None;
         }
-        self.viewport(window).filter(|rect| {
-            point.x >= rect.left
-                && point.x < rect.right
-                && point.y >= rect.top
-                && point.y < rect.bottom
-        })
+        self.viewport(window).filter(|rect| contains(*rect, point))
     }
 
     fn cursor_in_image(&self, window: HWND) -> bool {
@@ -357,7 +667,7 @@ impl WindowState {
 
     fn pointer(&self, window: HWND, point: POINT) -> bool {
         let Some(rect) = self.image_point(window, point) else {
-            self.release();
+            self.release(Boundary::LocalControl);
             return false;
         };
         self.emit(ViewerEvent::Pointer {
@@ -374,6 +684,32 @@ impl WindowState {
             self.fail(io::Error::last_os_error());
             return;
         }
+        let bar = self.bar(window);
+        let paint_video = bar
+            .as_ref()
+            .is_none_or(|bar| !contains_rect(bar.rect, paint.rcPaint));
+        let clip = if let Some(bar) = &bar
+            && paint_video
+        {
+            unsafe {
+                let saved = SaveDC(dc);
+                if saved == 0 {
+                    EndPaint(window, &paint);
+                    self.fail(io::Error::other("could not save viewer paint state"));
+                    return;
+                }
+                ExcludeClipRect(
+                    dc,
+                    bar.rect.left,
+                    bar.rect.top,
+                    bar.rect.right,
+                    bar.rect.bottom,
+                );
+                Some(saved)
+            }
+        } else {
+            None
+        };
         let generation = self.generation.get();
         let display = self.shared.image.lock().unwrap()
             .presentation
@@ -387,7 +723,9 @@ impl WindowState {
             image_rect(client.right, client.bottom, frame.width, frame.height)
         });
         let mut drawn = false;
-        if let (Some(frame), Some(rect)) = (frame, viewport) {
+        if !paint_video {
+            // A toolbar-only refresh is not a new video presentation.
+        } else if let (Some(frame), Some(rect)) = (frame, viewport) {
             // Use averaged RGB when resizing the decoded image. GDI's
             // monochrome stretch mode can turn white glyphs on dark pixels black.
             if (rect.right - rect.left != frame.width as i32
@@ -459,9 +797,20 @@ impl WindowState {
         } else {
             unsafe { FillRect(dc, &paint.rcPaint, GetStockObject(BLACK_BRUSH)) };
         }
-        unsafe {
-            EndPaint(window, &paint);
+        if let Some(clip) = clip {
+            unsafe { RestoreDC(dc, clip) };
         }
+        if let Some(bar) = bar {
+            let fullscreen = self.input.borrow().fullscreen();
+            bar.paint(
+                dc,
+                &self.shared.playback.snapshot(),
+                fullscreen,
+                self.bar_hovered.get(),
+                self.bar_pressed.get(),
+            );
+        }
+        unsafe { EndPaint(window, &paint) };
         if drawn && let Some(picture) = display {
             let mut slot = self.shared.image.lock().unwrap();
             let was_live = slot.presentation.live;
@@ -491,6 +840,7 @@ impl WindowState {
 fn run_window(
     shared: Arc<Shared>,
     events: Sender<WindowEvent>,
+    codec: Option<BarCodecControl>,
     title: Vec<u16>,
     waiting_title: Vec<u16>,
     started: mpsc::SyncSender<io::Result<()>>,
@@ -502,8 +852,11 @@ fn run_window(
         waiting_title,
         generation: Cell::new(0),
         tracking_mouse: Cell::new(false),
-        keys: RefCell::new(BTreeSet::new()),
-        buttons: Cell::new(0),
+        input: RefCell::default(),
+        windowed: Cell::new(None),
+        codec,
+        bar_pressed: Cell::new(None),
+        bar_hovered: Cell::new(None),
         error: RefCell::new(None),
     });
     let instance = unsafe { GetModuleHandleW(null()) };
@@ -601,12 +954,37 @@ unsafe extern "system" fn window_proc(
         return unsafe { DefWindowProcW(window, message, wparam, lparam) };
     }
     let state = unsafe { &*state };
+    // These are local even when the pointer is outside the picture, the
+    // stream is reconnecting, or an earlier key press reached the peer.
+    if matches!(message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP) {
+        let key = match wparam as u16 {
+            VK_OEM_3 => Some(LocalKey::Grave),
+            VK_F11 => Some(LocalKey::Fullscreen),
+            _ => None,
+        };
+        if let Some(key) = key {
+            let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let repeat = lparam & (1 << 30) != 0;
+            let ctrl_alt =
+                unsafe { GetKeyState(VK_CONTROL as i32) < 0 && GetKeyState(VK_MENU as i32) < 0 };
+            let action = state
+                .input
+                .borrow_mut()
+                .local_key(key, down, repeat, ctrl_alt);
+            if let Some(action) = action {
+                state.local_action(window, action);
+                return 0;
+            }
+        }
+    }
     match message {
         WM_TIMER => {
             if state.shared.stop.is_cancelled() {
                 unsafe {
                     DestroyWindow(window);
                 }
+            } else {
+                state.repaint_bar(window);
             }
             return 0;
         }
@@ -616,9 +994,9 @@ unsafe extern "system" fn window_proc(
                 image.notified = false;
                 image.presentation.generation
             };
-            if state.generation.replace(generation) != generation {
-                state.keys.borrow_mut().clear();
-                state.buttons.set(0);
+            if state.generation.get() != generation {
+                state.release(Boundary::StreamEnded);
+                state.generation.set(generation);
                 unsafe {
                     SetWindowTextW(window, state.waiting_title.as_ptr());
                 }
@@ -639,12 +1017,13 @@ unsafe extern "system" fn window_proc(
             }
             return 0;
         }
-        WM_KILLFOCUS | WM_CANCELMODE | WM_ENTERMENULOOP | WM_ENTERSIZEMOVE => {
-            state.release();
-            return 0;
-        }
-        WM_CAPTURECHANGED => {
-            state.release_buttons();
+        WM_KILLFOCUS | WM_CANCELMODE | WM_ENTERMENULOOP | WM_ENTERSIZEMOVE | WM_CAPTURECHANGED => {
+            state.bar_pressed.set(None);
+            state.release(if message == WM_KILLFOCUS {
+                Boundary::FocusLost
+            } else {
+                Boundary::Cancelled
+            });
             return 0;
         }
         WM_MOUSEMOVE => {
@@ -659,31 +1038,41 @@ unsafe extern "system" fn window_proc(
                     .tracking_mouse
                     .set(unsafe { TrackMouseEvent(&mut tracking) } != 0);
             }
-            state.pointer(window, client_point(lparam));
+            let point = client_point(lparam);
+            let hovered = state.bar(window).and_then(|bar| bar.hit(point));
+            if state.bar_hovered.replace(hovered) != hovered {
+                state.repaint_bar(window);
+            }
+            state.pointer(window, point);
             return 0;
         }
         WM_MOUSELEAVE => {
             state.tracking_mouse.set(false);
-            state.release();
+            state.bar_pressed.set(None);
+            if state.bar_hovered.take().is_some() {
+                state.repaint_bar(window);
+            }
+            state.release(Boundary::PointerLeft);
             return 0;
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_RBUTTONDOWN
         | WM_RBUTTONUP => {
             let down = matches!(message, WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN);
-            let (mask, button) = match message {
-                WM_LBUTTONDOWN | WM_LBUTTONUP => (1, MouseButton::Left),
-                WM_MBUTTONDOWN | WM_MBUTTONUP => (2, MouseButton::Middle),
-                _ => (4, MouseButton::Right),
+            let point = client_point(lparam);
+            if state.bar_click(window, point, message) {
+                return 0;
+            }
+            let button = match message {
+                WM_LBUTTONDOWN | WM_LBUTTONUP => MouseButton::Left,
+                WM_MBUTTONDOWN | WM_MBUTTONUP => MouseButton::Middle,
+                _ => MouseButton::Right,
             };
-            if down {
-                if state.pointer(window, client_point(lparam)) {
-                    state.buttons.set(state.buttons.get() | mask);
-                    state.emit(ViewerEvent::Button { button, down });
-                }
-            } else if state.buttons.get() & mask != 0 && state.pointer(window, client_point(lparam))
+            let forward = down || state.input.borrow().button_held(button);
+            if forward
+                && state.pointer(window, point)
+                && let Some(event) = state.input.borrow_mut().button(button, down)
             {
-                state.buttons.set(state.buttons.get() & !mask);
-                state.emit(ViewerEvent::Button { button, down });
+                state.emit(event);
             }
             return 0;
         }
@@ -697,33 +1086,19 @@ unsafe extern "system" fn window_proc(
             return 0;
         }
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
-            if state.cursor_in_image(window)
+            let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+            if (!down || state.cursor_in_image(window))
                 && let Some(usage) = key_usage(wparam, lparam)
             {
-                let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
-                if down && lparam & (1 << 30) != 0 {
-                    // Forward repeat only for a key pressed in this focused
-                    // epoch, never for a key held across a release boundary.
-                    if state.keys.borrow().contains(&usage) {
-                        state.emit(ViewerEvent::Key { usage, down });
-                    }
-                    return 0;
-                }
+                let repeat = lparam & (1 << 30) != 0;
                 if wparam == VK_PAUSE as usize {
                     // Pause has no ordinary break sequence on Windows.
-                    if down {
+                    if down && !repeat {
                         state.emit(ViewerEvent::Key { usage, down: true });
                         state.emit(ViewerEvent::Key { usage, down: false });
                     }
-                    return 0;
-                }
-                let changed = if down {
-                    state.keys.borrow_mut().insert(usage)
-                } else {
-                    state.keys.borrow_mut().remove(&usage)
-                };
-                if changed {
-                    state.emit(ViewerEvent::Key { usage, down });
+                } else if let Some(event) = state.input.borrow_mut().key(usage, down, repeat) {
+                    state.emit(event);
                 }
             }
             return 0;
@@ -735,8 +1110,13 @@ unsafe extern "system" fn window_proc(
             return 0;
         }
         WM_DESTROY => {
-            state.shared.image.lock().unwrap().window = 0;
-            state.release();
+            state.shared.stop.cancel();
+            {
+                let mut slot = state.shared.image.lock().unwrap();
+                slot.window = 0;
+                slot.presentation = Presentation::default();
+            }
+            state.release(Boundary::StreamEnded);
             unsafe {
                 KillTimer(window, 1);
                 PostQuitMessage(0);
@@ -999,9 +1379,9 @@ mod tests {
         assert_eq!(frame.pixels.last(), Some(&123));
     }
 
-    #[tokio::test]
-    async fn focus_release_emits_each_hold_once_and_overflow_stops_window() {
-        let (events, mut receiver) = channel(4);
+    #[test]
+    fn window_input_queue_overflow_stops_window() {
+        let (events, _receiver) = channel(4);
         let state = WindowState {
             shared: Arc::new(Shared {
                 image: Mutex::new(ImageSlot::default()),
@@ -1014,40 +1394,13 @@ mod tests {
             waiting_title: Vec::new(),
             generation: Cell::new(3),
             tracking_mouse: Cell::new(false),
-            keys: RefCell::new(BTreeSet::from([0x04, 0xe0])),
-            buttons: Cell::new(1),
+            input: RefCell::default(),
+            windowed: Cell::new(None),
+            codec: None,
+            bar_pressed: Cell::new(None),
+            bar_hovered: Cell::new(None),
             error: RefCell::new(None),
         };
-        state.release();
-        assert_eq!(
-            receiver
-                .recv()
-                .await
-                .map(|event| (event.generation, event.event)),
-            Some((
-                3,
-                ViewerEvent::Key {
-                    usage: 0x04,
-                    down: false
-                }
-            ))
-        );
-        assert_eq!(
-            receiver.recv().await.map(|event| event.event),
-            Some(ViewerEvent::Key {
-                usage: 0xe0,
-                down: false
-            })
-        );
-        assert_eq!(
-            receiver.recv().await.map(|event| event.event),
-            Some(ViewerEvent::Button {
-                button: MouseButton::Left,
-                down: false
-            })
-        );
-        state.release();
-        assert!(receiver.try_recv().is_err());
         for _ in 0..5 {
             state.emit(ViewerEvent::Wheel { delta: 120 });
         }

@@ -1,19 +1,18 @@
-use std::{collections::BTreeSet, io};
+use std::io;
 
 use crate::{
     desktop_input::{Button, Input, PhysicalKey, Point, Rect},
     windows_desktop_input::{inject_desktop_point, inject_event, interactive, monitor_rects},
 };
 
-use super::{MouseButton, ViewerEvent};
+use super::{MouseButton, ViewerEvent, viewer_input::HeldControls};
 
 const STREAM_INPUT_MARKER: usize = 0x4d49_4f53;
 
 /// Input owned by one authorized stream on one captured Windows monitor.
 pub struct WindowsInputSession {
     monitor: Rect,
-    keys: BTreeSet<PhysicalKey>,
-    buttons: BTreeSet<Button>,
+    held: HeldControls,
 }
 
 impl WindowsInputSession {
@@ -37,8 +36,7 @@ impl WindowsInputSession {
                 edge(origin.0, width)?,
                 edge(origin.1, height)?,
             ),
-            keys: BTreeSet::new(),
-            buttons: BTreeSet::new(),
+            held: HeldControls::default(),
         })
     }
 
@@ -71,33 +69,15 @@ impl WindowsInputSession {
                 );
                 inject_desktop_point(STREAM_INPUT_MARKER, point, bounds)
             }
-            ViewerEvent::Key { usage, down } => {
-                let key = PhysicalKey { page: 7, usage };
-                if !down && !self.keys.contains(&key) {
-                    return Ok(());
-                }
-                inject_event(STREAM_INPUT_MARKER, Input::Key { key, down })?;
-                if down {
-                    self.keys.insert(key);
-                } else {
-                    self.keys.remove(&key);
+            ViewerEvent::Key { down, .. } => {
+                if down || self.held.contains(event) {
+                    self.inject_control(event)?;
                 }
                 Ok(())
             }
-            ViewerEvent::Button { button, down } => {
-                let button = match button {
-                    MouseButton::Left => Button::Left,
-                    MouseButton::Middle => Button::Middle,
-                    MouseButton::Right => Button::Right,
-                };
-                if self.buttons.contains(&button) == down {
-                    return Ok(());
-                }
-                inject_event(STREAM_INPUT_MARKER, Input::Button { button, down })?;
-                if down {
-                    self.buttons.insert(button);
-                } else {
-                    self.buttons.remove(&button);
+            ViewerEvent::Button { down, .. } => {
+                if self.held.contains(event) != down {
+                    self.inject_control(event)?;
                 }
                 Ok(())
             }
@@ -112,32 +92,34 @@ impl WindowsInputSession {
         }
     }
 
+    fn inject_control(&mut self, event: ViewerEvent) -> io::Result<()> {
+        let input = match event {
+            ViewerEvent::Key { usage, down } => Input::Key {
+                key: PhysicalKey { page: 7, usage },
+                down,
+            },
+            ViewerEvent::Button { button, down } => Input::Button {
+                button: match button {
+                    MouseButton::Left => Button::Left,
+                    MouseButton::Middle => Button::Middle,
+                    MouseButton::Right => Button::Right,
+                },
+                down,
+            },
+            _ => unreachable!("not a held control"),
+        };
+        inject_event(STREAM_INPUT_MARKER, input)?;
+        self.held.record(event);
+        Ok(())
+    }
+
     pub fn release(&mut self) -> io::Result<()> {
         let mut failure = None;
-        self.buttons.retain(|&button| {
-            match inject_event(
-                STREAM_INPUT_MARKER,
-                Input::Button {
-                    button,
-                    down: false,
-                },
-            ) {
-                Ok(()) => false,
-                Err(error) => {
-                    failure = Some(error);
-                    true
-                }
+        for event in self.held.releases() {
+            if let Err(error) = self.inject_control(event) {
+                failure = Some(error);
             }
-        });
-        self.keys.retain(|&key| {
-            match inject_event(STREAM_INPUT_MARKER, Input::Key { key, down: false }) {
-                Ok(()) => false,
-                Err(error) => {
-                    failure = Some(error);
-                    true
-                }
-            }
-        });
+        }
         failure.map_or(Ok(()), Err)
     }
 }

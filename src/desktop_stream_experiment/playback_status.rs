@@ -3,6 +3,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::path_selection::MemberPathKind;
 
@@ -66,12 +67,17 @@ impl PlaybackStatus {
         state.status.encoder = Some(codec);
     }
 
-    pub(super) fn decoder(&self, codec: Codec) {
-        self.0.lock().unwrap().status.decoder = Some(codec);
+    pub(super) fn decoder(&self, codec: Codec, stop: &CancellationToken) {
+        let mut state = self.0.lock().unwrap();
+        if !stop.is_cancelled() {
+            state.status.decoder = Some(codec);
+        }
     }
 
-    pub(super) fn route(&self, route: Option<MemberPathKind>) {
-        self.0.lock().unwrap().status.route = route;
+    pub(super) fn path(&self, route: Option<MemberPathKind>, rtt_ms: Option<u64>) {
+        let mut state = self.0.lock().unwrap();
+        state.status.route = route;
+        state.status.rtt_ms = rtt_ms;
     }
 
     pub(super) fn received(&self, size: usize) {

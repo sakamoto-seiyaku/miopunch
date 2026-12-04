@@ -175,10 +175,31 @@ impl ViewState {
         } else if self.input.arrangement.is_none() {
             "待命 · 未配置屏幕布局".into()
         } else if self.input.standby.is_empty() {
-            "待命 · 等待对端连接".into()
+            if self.input.suspended_for_stream.is_empty() {
+                "待命 · 等待对端连接".into()
+            } else {
+                "待命 · 暂无可越界对端".into()
+            }
         } else {
             format!("待命 · {} 台对端就绪", self.input.standby.len())
         }
+    }
+
+    fn stream_suspension_text(&self, devices: &[node::Device]) -> Option<String> {
+        let peers = &self.input.suspended_for_stream;
+        if peers.is_empty() {
+            return None;
+        }
+        let targets = if devices.is_empty() {
+            format!("{} 台对端", peers.len())
+        } else {
+            peers
+                .iter()
+                .map(|peer| peer_label(devices, &peer.to_string()))
+                .collect::<Vec<_>>()
+                .join("、")
+        };
+        Some(format!("{targets} · 已因桌面串流暂停"))
     }
 
     fn drag_text(&self) -> String {
@@ -192,6 +213,10 @@ impl ViewState {
 
     pub(crate) fn diagnostic(&self) -> ServiceDiagnostic {
         let mut status = self.control_text(&[]);
+        if let Some(suspended) = self.stream_suspension_text(&[]) {
+            status.push_str(" · ");
+            status.push_str(&suspended);
+        }
         if self.input.drag != DesktopDragStatus::Idle {
             status.push_str(&format!("（{}）", self.drag_text()));
         }
@@ -381,6 +406,10 @@ impl Panel {
             .gap_3()
             .child(text(move || {
                 ui.state.with(|s| s.desktop_input.control_text(&s.devices))
+            }))
+            .child(dynamic(move || {
+                ui.state
+                    .with(|s| s.desktop_input.stream_suspension_text(&s.devices).map(text))
             }))
             .child(text(move || {
                 ui.state.with(|s| {
@@ -921,6 +950,7 @@ fn end_text(reason: DesktopInputEndReason) -> &'static str {
         LocalInput => "本机操作已收回键鼠",
         SessionLocked => "桌面已锁定或注销",
         Suspended => "设备进入睡眠",
+        DesktopStream => "已让出键鼠给桌面串流",
         DisplayChanged => "屏幕配置已更改",
         AckTimeout => "输入确认超时",
         Disconnected => "输入连接中断",

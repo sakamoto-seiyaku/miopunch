@@ -35,6 +35,8 @@ mod playback_status;
 mod presentation;
 #[cfg(test)]
 mod session_tests;
+#[cfg(any(windows, test))]
+mod viewer_input;
 #[cfg(windows)]
 pub use playback_status::PlaybackStatus;
 #[cfg(windows)]
@@ -155,6 +157,7 @@ pub struct ViewerStatus {
     pub kbps: usize,
     pub decode_present_ms: Option<u64>,
     pub route: Option<MemberPathKind>,
+    pub rtt_ms: Option<u64>,
     pub last_issue: Option<StreamIssue>,
     pub last_issue_at: Option<IssueTime>,
 }
@@ -256,7 +259,7 @@ pub enum ViewerEvent {
     KeepAlive,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MouseButton {
     Left,
@@ -348,7 +351,10 @@ impl HostSession {
         let receive_actions = async {
             let mut input_ready = version == Version::Experiment;
             loop {
-                let event = tokio::time::timeout(INPUT_IDLE, actions.next()).await??;
+                let Some(event) = tokio::time::timeout(INPUT_IDLE, actions.next_event()).await??
+                else {
+                    return Ok(()); // The viewer finished the input half at a record boundary.
+                };
                 if cancel.is_cancelled() {
                     return Ok(());
                 }
@@ -463,10 +469,21 @@ pub struct HostInput {
 }
 impl HostInput {
     pub async fn next(&mut self) -> io::Result<ViewerEvent> {
-        let len = self.recv.read_u8().await? as usize;
+        self.next_event()
+            .await?
+            .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+    }
+
+    async fn next_event(&mut self) -> io::Result<Option<ViewerEvent>> {
+        let mut len = [0];
+        if self.recv.read(&mut len).await?.is_none() {
+            return Ok(None);
+        }
+        let len = usize::from(len[0]);
         let mut bytes = [0; u8::MAX as usize];
         AsyncReadExt::read_exact(&mut self.recv, &mut bytes[..len]).await?;
         serde_json::from_slice(&bytes[..len])
+            .map(Some)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 }
@@ -523,6 +540,14 @@ pub struct ViewerInput {
     send: SendStream,
 }
 impl ViewerInput {
+    #[cfg(any(windows, test))]
+    async fn release_and_finish(&mut self, held: &viewer_input::HeldControls) -> io::Result<()> {
+        for event in held.releases() {
+            self.send(event).await?;
+        }
+        self.send.finish().map_err(io::Error::other)
+    }
+
     pub async fn send(&mut self, event: ViewerEvent) -> io::Result<()> {
         let body = serde_json::to_vec(&event).map_err(io::Error::other)?;
         let len = u8::try_from(body.len()).map_err(io::Error::other)?;

@@ -655,7 +655,13 @@ impl Controller {
             return;
         }
         let stream = self.desktop_stream.snapshot(client, &previous).await;
-        self.change(|state| state.desktop_stream = stream);
+        let mut input =
+            crate::desktop_input::ViewState::read(client, true, self.desktop_input_error);
+        self.change(|state| {
+            input.sync_error_from(&state.desktop_input);
+            state.desktop_input = input;
+            state.desktop_stream = stream;
+        });
     }
 
     async fn refresh(&mut self) {
