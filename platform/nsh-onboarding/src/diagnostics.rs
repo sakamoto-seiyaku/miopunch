@@ -166,6 +166,15 @@ impl Summary {
             }
         }
 
+        #[cfg(any(windows, test))]
+        {
+            let stream = state.desktop_stream.diagnostic();
+            services.push(stream.slot);
+            if let Some(error) = stream.error {
+                errors.push(error);
+            }
+        }
+
         let clipboard = match &state.clipboard {
             Some(panel) => panel.diagnostic(),
             None => ServiceDiagnostic {

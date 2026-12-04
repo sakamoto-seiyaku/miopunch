@@ -2,7 +2,7 @@
 """Verify a received desktop bitstream using local Linux FFmpeg 5.1 libraries.
 
 This independently checks the sample's codec, dimensions and fresh decode
-from its first access unit. It does not measure Windows hardware execution.
+from its first access unit, and validates supplied Windows hardware evidence.
 """
 
 import argparse
@@ -10,10 +10,12 @@ import ctypes as c
 import errno
 import json
 from pathlib import Path
+import re
 import sys
 
 
 DECODERS = {"h264": "h264", "hevc": "hevc", "av1": "libdav1d"}
+SOFTWARE_CODEC = re.compile(r"software|libx26[45]|libaom|dav1d|openh264|msmpeg|cpu|\bsw\b")
 MAX_PACKET = 4 * 1024 * 1024
 MAX_SAMPLE = 8 * 1024 * 1024
 MAX_PACKETS = 90
@@ -129,7 +131,22 @@ def decode(codec, data, sizes, dimensions, on_first_frame=None):
         free_context(c.byref(context))
 
 
-def check_sample(directory, codec, dimensions, minimum, on_first_frame=None):
+def check_hardware(evidence):
+    if not isinstance(evidence, dict):
+        raise ValueError("missing Windows hardware evidence")
+    for flag, role in (("hardware_encode", "encoder"), ("hardware_decode", "decoder")):
+        if evidence.get(flag) is not True:
+            raise ValueError(f"{flag} must be true in the Windows hardware evidence")
+        name = evidence.get(role)
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"missing Windows hardware {role} name")
+        # Underscores and slashes delimit implementation suffixes such as sw.
+        if SOFTWARE_CODEC.search(name.lower().replace("_", " ")):
+            raise ValueError(f"software {role} is not valid Windows hardware evidence: {name!r}")
+    return {key: evidence[key] for key in ("encoder", "decoder", "hardware_encode", "hardware_decode")}
+
+
+def check_sample(directory, codec, dimensions, minimum, on_first_frame=None, *, evidence=None):
     index_path = directory / "sample.json"
     if index_path.stat().st_size > 8192:
         raise ValueError("oversized sample index")
@@ -138,6 +155,7 @@ def check_sample(directory, codec, dimensions, minimum, on_first_frame=None):
         raise ValueError("unsupported received sample format")
     if index.get("codec") != codec:
         raise ValueError(f"index reports {index.get('codec')!r}; expected {codec}")
+    hardware = check_hardware(index if evidence is None else evidence)
     sizes = index.get("packet_lengths")
     if not isinstance(sizes, list) or not 1 <= len(sizes) <= MAX_PACKETS or not all(
         type(size) is int and 0 < size <= MAX_PACKET for size in sizes
@@ -154,13 +172,15 @@ def check_sample(directory, codec, dimensions, minimum, on_first_frame=None):
         raise ValueError(f"decoded only {len(frames)} frames; need {minimum}")
     if frames[0]["packet"] != 0 or not frames[0]["key_frame"]:
         raise ValueError("first received packet did not produce the first decoded random-access frame")
-    return result
+    return {**result, "windows_hardware": hardware}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("attempt", type=Path, help="directory containing sample.json and received.es")
     parser.add_argument("--codec", required=True, choices=DECODERS)
+    parser.add_argument("--evidence", type=Path,
+                        help="JSON with encoder, decoder, hardware_encode and hardware_decode; defaults to fields in sample.json")
     parser.add_argument("--width", type=int, default=1920)
     parser.add_argument("--height", type=int, default=1080)
     parser.add_argument("--min-frames", type=int, default=30)
@@ -168,7 +188,15 @@ def main():
     if not (1 <= args.width <= 8192 and 1 <= args.height <= 8192 and 1 <= args.min_frames <= MAX_PACKETS):
         parser.error("dimensions or frame count out of range")
     try:
-        proof = check_sample(args.attempt, args.codec, (args.width, args.height), args.min_frames)
+        evidence = None
+        if args.evidence is not None:
+            if args.evidence.stat().st_size > 8192:
+                raise ValueError("oversized Windows hardware evidence")
+            evidence = json.loads(args.evidence.read_text(encoding="utf-8"))
+            if evidence is None:
+                raise ValueError("missing Windows hardware evidence")
+        proof = check_sample(args.attempt, args.codec, (args.width, args.height), args.min_frames,
+                             evidence=evidence)
     except (OSError, ValueError, MemoryError) as error:
         print(f"sample check failed: {error}", file=sys.stderr)
         return 1

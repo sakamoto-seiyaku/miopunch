@@ -53,6 +53,18 @@ To remove this user's sharing and Explorer registration:
 This removes both the identity and its current-user classic menu registration,
 and retains the deployment files and MioCube node data.
 
+## 桌面串流
+
+将 [Windows 媒体构建](../../windows-media/README.md)输出的整个 `runtime/` 目录
+放在 `MioCube-Onboarding.exe` 旁并命名为 `media-runtime/`。两端都需要该目录。
+被控端需要支持所选编码的 AMD AMF 显卡；观看端需要所选编码的 D3D11 硬解。
+媒体组件或驱动不可用时，「桌面串流」会报告错误，不回退软件编解码。
+
+两台已入网的 Windows 设备打开「桌面串流」。在被控端为观看设备点
+「开启被控授权」；在观看端选设备与编码，点「打开观看窗口」。在同一窗口中
+切换 AV1、HEVC、H.264。主窗口关闭后仍保留原来的节点；在被控端点
+「立即撤权」只结束对应串流。重新启动宿主后须再次明确授权。
+
 Manifest sources: [external-location identity](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/grant-identity-to-nonpackaged-apps),
 [share target](https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-uap-sharetarget),
 and [Explorer command](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/integrate-packaged-app-with-file-explorer).

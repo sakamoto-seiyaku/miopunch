@@ -1,6 +1,8 @@
 mod clipboard;
 #[cfg(any(windows, test))]
 mod desktop_input;
+#[cfg(any(windows, test))]
+mod desktop_stream;
 mod diagnostics;
 #[cfg(any(windows, test))]
 mod file_picker;
@@ -84,6 +86,8 @@ struct Ui {
     #[cfg(any(windows, test))]
     desktop_input: desktop_input::Panel,
     #[cfg(any(windows, test))]
+    desktop_stream: desktop_stream::Panel,
+    #[cfg(any(windows, test))]
     links: links::Panel,
     #[cfg(target_os = "android")]
     recovery_exported: Signal<bool>,
@@ -98,6 +102,8 @@ enum Tab {
     Share,
     #[cfg(any(windows, test))]
     DesktopInput,
+    #[cfg(any(windows, test))]
+    DesktopStream,
     Clipboard,
     #[cfg(any(windows, test))]
     Links,
@@ -311,6 +317,8 @@ impl Ui {
             self.state
                 .with(|state| self.desktop_input.open(self, state));
         }));
+        #[cfg(any(windows, test))]
+        let tabs = tabs.child(control("桌面串流", move || self.tab.set(Tab::DesktopStream)));
         let tabs = tabs
             .flex_wrap()
             .child(control("剪贴板", move || self.tab.set(Tab::Clipboard)));
@@ -356,6 +364,8 @@ impl Ui {
             Tab::Share => shares::panel(self),
             #[cfg(any(windows, test))]
             Tab::DesktopInput => self.desktop_input.render(self),
+            #[cfg(any(windows, test))]
+            Tab::DesktopStream => self.desktop_stream.render(self),
             Tab::Clipboard => clipboard::panel(self),
             #[cfg(any(windows, test))]
             Tab::Links => self.links.render(self),
@@ -626,6 +636,8 @@ pub fn App() -> impl IntoElement {
         confirmation: signal(None),
         #[cfg(any(windows, test))]
         desktop_input: desktop_input::Panel::new(),
+        #[cfg(any(windows, test))]
+        desktop_stream: desktop_stream::Panel::new(),
         #[cfg(any(windows, test))]
         links: links::Panel::new(),
         #[cfg(target_os = "android")]

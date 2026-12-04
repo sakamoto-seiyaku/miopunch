@@ -100,10 +100,16 @@ LAPTOP 单机真实桌面近端验证 3/3 通过：AV1、H.264、HEVC 各硬编 
 只有明确指定新的证据目录时，观看入口才保存画面：每次换流在自己的 `attempt-*` 目录保存接收的前 90 个访问单元（最多 8 MiB）及包长度。只在专用测试桌面启用。结束播放后，用辅助电脑上现有的 FFmpeg 5.1 库（libavcodec ABI 59、libavutil ABI 57）检查实际接收的样本：
 
 ```sh
-rtk proxy python3 scripts/check_windows_stream_sample.py <证据目录>/attempt-0001 --codec av1
+rtk proxy python3 scripts/check_windows_stream_sample.py <接收端尝试目录> --codec av1 --evidence hardware.json
 ```
 
-使用当次请求的 `h264`、`hevc` 或 `av1`。检查默认要求 1920×1080，至少独立解出 30 帧，并确认解出的第一帧是来自样本首个访问单元的关键帧。该检查证明码流身份及可独立起播；Windows 硬解仍须核对真实 D3D11 硬件帧。
+使用当次请求的 `h264`、`hevc` 或 `av1`。从同一次尝试的发送端 `capture-source.json` 和接收端 `decode-device.json` 取编解码器名称；确认采集端硬件输入和接收端首个真实 D3D11 硬件帧后，记录为 `hardware.json`，例如：
+
+```json
+{"encoder":"av1_amf","decoder":"av1/d3d11va","hardware_encode":true,"hardware_decode":true}
+```
+
+检查会拒绝缺失的硬件证据和软件编解码器名称。Linux 上的独立解码默认要求 1920×1080、至少 30 帧，并确认首个访问单元生成第一张关键帧；它不替代 Windows 上的硬件帧证据。
 已明确使用 AMD 1080p 对齐模式的 AV1 样本用 `--height 1082` 检查**码流**，并另外核对接收窗实际显示裁去底部两行后的 1920×1080。
 
 `decoded.json` 记录每个访问单元的完整到达时间、解码调用耗时、输出帧数和编解码负载字节数；`painted.json` 只记录 Win32 绘制提交成功的不同帧。用同一轮接收端时钟比较接收到绘制的耗时、呈现帧率和换流间隔。若时间线标为 `truncated`，不得据此证明完整持续运行。

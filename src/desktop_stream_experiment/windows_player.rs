@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -8,20 +9,26 @@ use std::{
 use iroh::EndpointAddr;
 use miocube_windows_media::{HardwareFrameEvidence, HardwareSessionInfo};
 use serde_json::json;
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::native_client::{ClientError, NativeClient};
 
 use super::{
-    Codec, Frame, Viewer, ViewerEvent,
+    Codec, Frame, PlaybackStatus, StreamIssue, Viewer, ViewerEvent, ViewerPhase,
+    interrupted, retry_open,
     windows_evidence::{
         DecodePoint, Sample, Timeline, attempt_directory, hardware_session, micros, write_json,
     },
     windows_view::{BgraFrame, ViewerWindow, WindowEvent},
 };
 
+const RECOVERY_BUDGET: Duration = Duration::from_secs(8);
 const CONTROL_BUDGET: Duration = Duration::from_millis(600);
+const MAX_DECODE_TIMINGS: usize = 64;
 
 /// The hardware decoder and its native objects stay on the decode worker.
 /// Only display pixels cross to Win32.
@@ -49,33 +56,100 @@ pub async fn play_windows_view<D: WindowsVideoDecoder + 'static>(
     evidence_directory: Option<&Path>,
     open_decoder: impl Fn() -> io::Result<D> + Send + Sync + 'static,
 ) -> Result<(), ClientError> {
+    let (_command, requested) = watch::channel(Some(codec));
+    play(
+        client,
+        target,
+        requested,
+        PlaybackStatus::default(),
+        title,
+        evidence_directory,
+        false,
+        move |_| open_decoder(),
+    )
+    .await
+}
+
+pub(super) async fn play_product<D: WindowsVideoDecoder + 'static>(
+    client: &NativeClient,
+    target: EndpointAddr,
+    requested: watch::Receiver<Option<Codec>>,
+    status: PlaybackStatus,
+    open_decoder: impl Fn(Codec) -> io::Result<D> + Send + Sync + 'static,
+) -> Result<(), ClientError> {
+    let result = play(
+        client,
+        target,
+        requested,
+        status.clone(),
+        "MioCube — 桌面串流",
+        None,
+        true,
+        open_decoder,
+    )
+    .await;
+    status.transition(
+        ViewerPhase::Closed,
+        None,
+        result.as_ref().err().map(StreamIssue::from_error),
+    );
+    result
+}
+
+async fn play<D: WindowsVideoDecoder + 'static>(
+    client: &NativeClient,
+    target: EndpointAddr,
+    mut requested: watch::Receiver<Option<Codec>>,
+    status: PlaybackStatus,
+    title: &str,
+    evidence_directory: Option<&Path>,
+    product: bool,
+    open_decoder: impl Fn(Codec) -> io::Result<D> + Send + Sync + 'static,
+) -> Result<(), ClientError> {
     if let Some(directory) = evidence_directory {
         fs::create_dir(directory)?;
     }
     let watch_started = Instant::now();
-    let (window, mut events) = ViewerWindow::spawn(title)?;
+    let (window, mut events) = ViewerWindow::spawn(title, status.clone()).map_err(|error| {
+        eprintln!("Windows desktop viewer could not open: {error}");
+        super::RemoteIssue(StreamIssue::Window, "could not open desktop viewer window")
+    })?;
     let window = Arc::new(window);
     let closed = window.closed();
     let (mut generation, _) = window.next_generation()?;
     let open_decoder = Arc::new(open_decoder);
-    let first_open_deadline = watch_started + crate::connection_budget::DEFAULT;
-    let mut reconnecting = false;
+    let mut deadline = watch_started + crate::connection_budget::DEFAULT;
+    let mut phase = ViewerPhase::Connecting;
     let mut retrying = false;
+    let mut issue = None;
+    let resource = client.runtime();
+    let classify = resource.resources.member_path_classifier();
     let result = 'watch: loop {
-        let dial_target = target.clone();
+        if requested.has_changed().is_err() {
+            break Ok(());
+        }
+        let Some(codec) = *requested.borrow_and_update() else {
+            break Ok(());
+        };
+        status.transition(phase, Some(codec), issue.take());
+        let dial_target = &target;
         let attempt = async move {
             if retrying {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            client
-                .open_experimental_desktop_stream(dial_target, codec)
-                .await
+            if product {
+                client.open_desktop_stream(dial_target.id, codec).await
+            } else {
+                client
+                    .open_experimental_desktop_stream(dial_target.clone(), codec)
+                    .await
+            }
         };
         let open = async move {
-            if reconnecting {
-                attempt.await
+            if product || phase == ViewerPhase::Connecting {
+                tokio::time::timeout_at(deadline, attempt).await?
             } else {
-                tokio::time::timeout_at(first_open_deadline, attempt).await?
+                attempt.await
             }
         };
         tokio::pin!(open);
@@ -83,6 +157,16 @@ pub async fn play_windows_view<D: WindowsVideoDecoder + 'static>(
             let result = tokio::select! {
                 biased;
                 _ = closed.cancelled() => break 'watch Ok(()),
+                changed = requested.changed() => {
+                    if changed.is_err() || requested.borrow().is_none() {
+                        break 'watch Ok(());
+                    }
+                    phase = ViewerPhase::Switching;
+                    issue = None;
+                    retrying = false;
+                    deadline = Instant::now() + RECOVERY_BUDGET;
+                    continue 'watch;
+                }
                 event = events.recv() => {
                     if event.is_none() {
                         break 'watch Ok(());
@@ -94,16 +178,11 @@ pub async fn play_windows_view<D: WindowsVideoDecoder + 'static>(
             match result {
                 Ok(viewer) => break viewer,
                 Err(error) => {
-                    let can_retry = if reconnecting {
-                        retry_open(&error)
-                    } else {
-                        // The sender can retire a stale stream before the
-                        // first readiness reply reaches this viewer.
-                        Instant::now() < first_open_deadline
-                            && error
-                                .downcast_ref::<io::Error>()
-                                .is_some_and(|error| error.kind() == io::ErrorKind::TimedOut)
-                    };
+                    let switch_handoff_busy = phase == ViewerPhase::Switching
+                        && StreamIssue::from_error(&error) == StreamIssue::Busy;
+                    let can_retry = (retry_open(&error) || switch_handoff_busy)
+                        && ((!product && phase != ViewerPhase::Connecting)
+                            || Instant::now() < deadline);
                     if !can_retry {
                         break 'watch Err(error);
                     }
@@ -112,6 +191,9 @@ pub async fn play_windows_view<D: WindowsVideoDecoder + 'static>(
                 }
             }
         };
+        if product {
+            status.ready(codec);
+        }
         let evidence = evidence_directory
             .map(|directory| attempt_directory(directory, generation))
             .transpose()?
@@ -132,6 +214,7 @@ pub async fn play_windows_view<D: WindowsVideoDecoder + 'static>(
                 }),
             )?;
         }
+        let mut presented = false;
         let session = play_attempt(
             viewer,
             codec,
@@ -140,13 +223,28 @@ pub async fn play_windows_view<D: WindowsVideoDecoder + 'static>(
             &mut generation,
             open_decoder.clone(),
             evidence,
+            &mut requested,
+            &status,
+            product,
+            &classify,
+            &mut presented,
         )
         .await;
         match session {
-            Ok(()) => break Ok(()),
+            Ok(End::Closed) => break Ok(()),
+            Ok(End::Changed) => {
+                phase = ViewerPhase::Switching;
+                issue = None;
+                retrying = false;
+                deadline = Instant::now() + RECOVERY_BUDGET;
+            }
             Err(AttemptError::Stream(error)) if interrupted(&error) => {
-                reconnecting = true;
+                phase = ViewerPhase::Reconnecting;
+                issue = Some(StreamIssue::Interrupted);
                 retrying = true;
+                if presented {
+                    deadline = Instant::now() + RECOVERY_BUDGET;
+                }
             }
             Err(AttemptError::Stream(error) | AttemptError::Local(error)) => {
                 break Err(error.into());
@@ -157,30 +255,19 @@ pub async fn play_windows_view<D: WindowsVideoDecoder + 'static>(
     let finish = Arc::try_unwrap(window)
         .map_err(|_| io::Error::other("decoder retained viewer window"))?
         .join()
-        .map_err(ClientError::from);
+        .map_err(|error| {
+            eprintln!("Windows desktop viewer closed: {error}");
+            Box::new(super::RemoteIssue(
+                StreamIssue::Window,
+                "Windows desktop viewer failed",
+            )) as ClientError
+        });
     result.and(finish)
 }
 
-fn retry_open(error: &ClientError) -> bool {
-    error.is::<tokio::time::error::Elapsed>()
-        || error.downcast_ref::<io::Error>().is_some_and(interrupted)
-        || error
-            .downcast_ref::<iroh::endpoint::WriteError>()
-            .is_some_and(|error| matches!(error, iroh::endpoint::WriteError::ConnectionLost(_)))
-}
-
-fn interrupted(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::BrokenPipe
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::Interrupted
-            | io::ErrorKind::NotConnected
-            | io::ErrorKind::TimedOut
-            | io::ErrorKind::UnexpectedEof
-            | io::ErrorKind::WouldBlock
-    )
+enum End {
+    Closed,
+    Changed,
 }
 
 enum AttemptError {
@@ -206,9 +293,14 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
     window: &Arc<ViewerWindow>,
     events: &mut mpsc::Receiver<WindowEvent>,
     generation: &mut u64,
-    open_decoder: Arc<impl Fn() -> io::Result<D> + Send + Sync + 'static>,
+    open_decoder: Arc<impl Fn(Codec) -> io::Result<D> + Send + Sync + 'static>,
     evidence: Option<AttemptEvidence>,
-) -> Result<(), AttemptError> {
+    requested: &mut watch::Receiver<Option<Codec>>,
+    status: &PlaybackStatus,
+    product: bool,
+    classify: &(impl Fn(&iroh::TransportAddr) -> Option<crate::path_selection::MemberPathKind> + Sync),
+    presented: &mut bool,
+) -> Result<End, AttemptError> {
     let this_generation = *generation;
     if let Some(evidence) = &evidence {
         window.start_paint_trace(evidence.watch_started);
@@ -218,13 +310,36 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
     let stop = CancellationToken::new();
     let worker_stop = stop.clone();
     let decode_evidence = evidence.clone();
+    let decode_status = status.clone();
     let mut decode = tokio::task::spawn_blocking(move || {
         let mut trace = decode_evidence
             .as_ref()
             .map(|_| (Sample::new(), Timeline::new()));
         let mut hardware = None;
         let result = (|| {
-            let mut decoder = open_decoder()?;
+            let mut decoder = if product {
+                open_decoder(codec).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("{} hardware decode: {error}", codec.label()),
+                    )
+                })?
+            } else {
+                open_decoder(codec)?
+            };
+            if product {
+                let info = decoder.hardware_session();
+                super::wire::validate_decoder(
+                    codec,
+                    info.codec.into(),
+                    &info.implementation,
+                    &info.hardware_frame_format,
+                )?;
+                decode_status.decoder(codec);
+            }
+            let mut decode_timings = BTreeMap::new();
+            let mut first_input = None;
+            let mut first_output = true;
             while let Some(ReceivedFrame { frame, received }) = frames.blocking_recv() {
                 if worker_stop.is_cancelled() {
                     break;
@@ -236,7 +351,27 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
                     sample.record(&frame);
                 }
                 let started = Instant::now();
-                let images = decoder.decode(frame)?;
+                let presented_seq = presentation.presented_sequence(this_generation);
+                while decode_timings.first_key_value().is_some_and(|(&seq, _)|
+                    presented_seq.is_some_and(|presented| seq <= presented)
+                ) {
+                    decode_timings.pop_first();
+                }
+                if decode_timings.len() == MAX_DECODE_TIMINGS {
+                    decode_timings.pop_first();
+                }
+                decode_timings.insert(sequence, started);
+                first_input.get_or_insert(sequence);
+                let images = decoder.decode(frame).map_err(|error| {
+                    if product && error.kind() == io::ErrorKind::Other {
+                        io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!("{} hardware decode: {error}", codec.label()),
+                        )
+                    } else {
+                        error
+                    }
+                })?;
                 if let Some((_, timeline)) = &mut trace
                     && let Some(evidence) = &decode_evidence
                 {
@@ -257,6 +392,42 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
                     if worker_stop.is_cancelled() {
                         return Ok(());
                     }
+                    if product {
+                        let info = decoder.hardware_session();
+                        super::wire::validate_decoder(
+                            codec,
+                            info.codec.into(),
+                            &info.implementation,
+                            &surface.format,
+                        )?;
+                        if surface.adapter_luid != info.adapter.luid
+                            || (surface.visible_width, surface.visible_height)
+                                != (pixels.width, pixels.height)
+                            || surface.texture_width < pixels.width
+                            || surface.texture_height < pixels.height
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid hardware decoder surface",
+                            ));
+                        }
+                        if first_output && Some(pixels.sequence) != first_input {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "initial desktop keyframe did not decode first",
+                            ));
+                        }
+                    }
+                    first_output = false;
+                    if presented_seq.is_some_and(|presented| pixels.sequence <= presented) {
+                        continue;
+                    }
+                    let decode_started = decode_timings.remove(&pixels.sequence).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "decoder returned an unknown desktop frame",
+                        )
+                    })?;
                     if trace.is_some() && hardware.is_none() {
                         hardware = Some(json!({
                             "decoder": hardware_session(decoder.hardware_session()),
@@ -269,7 +440,12 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
                             },
                         }));
                     }
-                    if let Err(error) = presentation.present(this_generation, codec, pixels) {
+                    if let Err(error) = presentation.present(
+                        this_generation,
+                        codec,
+                        pixels,
+                        decode_started.into_std(),
+                    ) {
                         if presentation.closed().is_cancelled() {
                             return Ok(());
                         }
@@ -296,14 +472,39 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
         .as_ref()
         .map(|evidence| (viewer.transport.clone(), evidence.watch_started));
     let paths = &mut path_trace;
+    let connection = viewer.transport.member_connection();
+    let monitor_path = async {
+        let mut clock = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            clock.tick().await;
+            if let Some(connection) = &connection {
+                status.route(
+                    connection
+                        .paths()
+                        .iter()
+                        .find(|path| path.is_selected())
+                        .and_then(|path| classify(path.remote_addr())),
+                );
+            }
+        }
+    };
     let (video, controls) = viewer.parts();
     let receive = async move {
         let mut next_path_sample = Instant::now();
+        let mut first = true;
         loop {
             let frame = ReceivedFrame {
-                frame: video.next().await?,
+                frame: if first && product {
+                    tokio::time::timeout(Duration::from_secs(3), video.next()).await??
+                } else {
+                    video.next().await?
+                },
                 received: Instant::now(),
             };
+            first = false;
+            if product {
+                status.received(frame.frame.data.len());
+            }
             if frame.received >= next_path_sample
                 && let (Some((transport, started)), Some(paths)) = (&path_evidence, &mut *paths)
             {
@@ -347,11 +548,22 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
     };
     let (result, worker_ended) = tokio::select! {
         biased;
-        _ = closed.cancelled() => (Ok(()), false),
-        result = &mut decode => (result.map_err(io::Error::other).and_then(|result| result).map_err(AttemptError::Local), true),
-        result = receive => (result.map_err(AttemptError::Stream), false),
-        result = send => (result.map_err(AttemptError::Stream), false),
+        _ = closed.cancelled() => (Ok(End::Closed), false),
+        changed = requested.changed() => {
+            let end = if changed.is_err() || requested.borrow().is_none() {
+                End::Closed
+            } else {
+                End::Changed
+            };
+            (Ok(end), false)
+        }
+        result = &mut decode => (result.map_err(io::Error::other).and_then(|result| result)
+            .map(|()| End::Closed).map_err(AttemptError::Local), true),
+        result = receive => (result.map(|()| End::Closed).map_err(AttemptError::Stream), false),
+        result = send => (result.map(|()| End::Closed).map_err(AttemptError::Stream), false),
+        never = monitor_path, if product => never,
     };
+    *presented = status.snapshot().phase == ViewerPhase::Live;
     let next_generation = window.next_generation();
     // End the old QUIC stream promptly, before waiting for a native decode
     // call; the sender drops any held input while the viewer waits for live video.
@@ -377,12 +589,15 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
             paint_result.and(path_result).map(|_| ())
         })
     });
-    let mut worker = Ok(());
     if !worker_ended {
-        worker = decode
+        let retired = decode
             .await
             .map_err(io::Error::other)
             .and_then(|result| result);
+        if !product {
+            // The experiment's evidence writer also runs on this worker.
+            retired.map_err(AttemptError::Local)?;
+        }
     }
     if let Some(write) = evidence_write {
         write
@@ -391,7 +606,6 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
             .and_then(|result| result)
             .map_err(AttemptError::Local)?;
     }
-    worker.map_err(AttemptError::Local)?;
     *generation = next_generation;
     result
 }

@@ -78,11 +78,18 @@ where
                 .map(|(root, next)| attempt_directory(root, next.fetch_add(1, Ordering::Relaxed)))
                 .transpose()?;
             let cancel = session.cancellation().child_token();
-            let _guard = cancel.clone().drop_guard();
+            let _stop_on_drop = cancel.clone().drop_guard();
             let worker_cancel = cancel.clone();
+            let lease = session.lease.clone();
             let (opened, ready) = oneshot::channel();
             let (frames, source) = mpsc::channel(1);
             let worker = tokio::task::spawn_blocking(move || {
+                // A dropped async task detaches this worker. Keep the display
+                // occupied until the capture and encoder have been dropped.
+                let _lease = lease;
+                if worker_cancel.is_cancelled() {
+                    return Ok(());
+                }
                 let mut desktop = DesktopCapture::primary()?;
                 // Encode at the same experimental output resolution regardless
                 // of the physical monitor's pixels. Pointer mapping uses the
@@ -90,7 +97,19 @@ where
                 let (width, height) = DESKTOP_SIZE;
                 let settings = EncoderConfig::desktop(media_codec, width, height).parameters()?;
                 let period = Duration::from_secs_f64(1.0 / f64::from(settings.fps));
-                let mut encoder = open(&desktop, settings.clone())?;
+                let mut encoder = open(&desktop, settings.clone()).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("{} hardware encode: {error}", codec.label()),
+                    )
+                })?;
+                let implementation = encoder.hardware_session().implementation.clone();
+                if encoder.hardware_session().hardware_frame_format != "d3d11/nv12" {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "desktop encoder has no D3D11 NV12 input",
+                    ));
+                }
                 let display = desktop.info();
                 if let Some(directory) = &evidence {
                     write_json(
@@ -110,7 +129,12 @@ where
                     )?;
                 }
                 if opened
-                    .send((display.origin, display.width, display.height))
+                    .send((
+                        display.origin,
+                        display.width,
+                        display.height,
+                        implementation,
+                    ))
                     .is_err()
                 {
                     return Ok(());
@@ -193,8 +217,7 @@ where
                     }
                     Ok::<_, io::Error>(())
                 })();
-                // Release the physical capture and encoder before evidence I/O,
-                // so a redial can acquire another fresh hardware session.
+                // Release the physical capture and encoder before evidence I/O.
                 drop(encoder);
                 drop(desktop);
                 if let (Some(directory), Some(captures), Some(queue)) = (evidence, captures, queue)
@@ -205,12 +228,12 @@ where
                 }
                 run
             });
-            let Ok((origin, width, height)) = ready.await else {
+            let Ok((origin, width, height, implementation)) = ready.await else {
                 return worker.await.map_err(io::Error::other)?;
             };
             let mut input = WindowsInputSession::new(origin, width, height)?;
             let result = session
-                .serve_frames(source, |event| input.apply(event))
+                .serve_hardware_frames(&implementation, source, |event| input.apply(event))
                 .await;
             cancel.cancel();
             let released = input.release();

@@ -17,6 +17,7 @@ use tokio::sync::Mutex;
 pub(crate) struct NativeServices {
     path: PathBuf,
     records: Vec<Vec<u8>>,
+    policy_writer: Arc<Mutex<()>>,
     access_projection: std::sync::Mutex<Option<AccessProjection>>,
     published_access: Option<PublishedAccess>,
     pub guest: Option<GuestInvitation>,
@@ -41,6 +42,13 @@ struct AccessProjection {
 }
 
 impl NativeServices {
+    /// Reserve the ledger writer before taking either runtime mutex. Policy
+    /// readers do not wait on disk, and no writer can replace a staged ledger.
+    pub(crate) async fn lock_policy_writer(services: &Mutex<Self>) -> tokio::sync::OwnedMutexGuard<()> {
+        let writer = services.lock().await.policy_writer.clone();
+        writer.lock_owned().await
+    }
+
     pub(crate) fn attach_runtimes(
         &mut self,
         files: &Arc<NativeFiles>,
@@ -195,6 +203,7 @@ impl NativeServices {
         let state = Self {
             path,
             records,
+            policy_writer: Arc::default(),
             access_projection: Default::default(),
             published_access: None,
             guest,
@@ -348,6 +357,38 @@ impl NativeServices {
         self.accept(node, files, bytes).await?;
         Ok(id)
     }
+
+    pub(crate) fn prepare_policy_update(
+        &self,
+        node: &NativeNetwork,
+        access: &ServiceAccess,
+        actions: Vec<ServiceAction>,
+    ) -> Result<Option<(PathBuf, Vec<Vec<u8>>)>, ClientError> {
+        if actions.is_empty() {
+            return Ok(None);
+        }
+        let mut ledger = access.ledger.clone();
+        for action in actions {
+            let record = ledger.author(node.anchor, &access.auth, &node.node_key, action)?;
+            ledger = ledger.merge(node.anchor, &access.auth, &[record])?;
+        }
+        Ok(Some((self.path.clone(), ledger.records().to_vec())))
+    }
+
+    pub(crate) fn publish_saved_policy(
+        &mut self,
+        node: &NativeNetwork,
+        files: &Arc<NativeFiles>,
+        records: Vec<Vec<u8>>,
+    ) -> Result<Arc<ServiceAccess>, ClientError> {
+        self.records = records;
+        *self.access_projection.get_mut().unwrap() = None;
+        // Management may have changed while the writer was on disk. Publish
+        // against the currently committed authority, not the signing snapshot.
+        let access = self.access_shared(node)?;
+        self.publish_access(files, access.as_ref().clone());
+        Ok(access)
+    }
     pub async fn accept(
         &mut self,
         node: &NativeNetwork,
@@ -438,6 +479,7 @@ pub(crate) async fn serve_policy(
         .await??;
         let mode = remote.mode();
         let response = {
+            let _writer = NativeServices::lock_policy_writer(&services).await;
             let mut node = node.lock().await;
             require_current_member_sync_access(&node, &admitted)?;
             let mut services = services.lock().await;
@@ -538,6 +580,7 @@ pub(crate) async fn sync_member(
     commits: &tokio_util::task::TaskTracker,
 ) -> Result<(), ClientError> {
     let (snapshot, admitted, known) = {
+        let _writer = NativeServices::lock_policy_writer(services).await;
         let node = node.lock().await;
         let admitted = member_sync_admission(&node, connection)?;
         let mut services = services.lock().await;
@@ -554,6 +597,7 @@ pub(crate) async fn sync_member(
         }),
     )
     .await??;
+    let _writer = NativeServices::lock_policy_writer(services).await;
     let mut node = node.lock().await;
     require_current_member_sync_access(&node, &admitted)?;
     services
@@ -574,6 +618,7 @@ pub(crate) async fn serve_guest(
     let result = async {
         let exchange = connection.accept_control_exchange().await?;
         let request: GuestRequest = read_guest(&exchange).await?;
+        let writer = NativeServices::lock_policy_writer(&services).await;
         let node = node.lock().await;
         let mut state = services.lock().await;
         let peer = VerifyingKey::from_bytes(connection.remote_id().as_bytes())?;
@@ -610,6 +655,7 @@ pub(crate) async fn serve_guest(
                 let bundle = state.snapshot(&node).await?;
                 drop(state);
                 drop(node);
+                drop(writer);
                 bundle.send_guest_history(&exchange, invitation).await?;
             }
             GuestRequest::End { record } => {
@@ -619,6 +665,7 @@ pub(crate) async fn serve_guest(
                 state.accept(&node, &files, record).await?;
                 drop(state);
                 drop(node);
+                drop(writer);
                 write_guest(&exchange, &json!({"saved_locally":true})).await?;
             }
         }
@@ -700,6 +747,7 @@ impl crate::native_client::NativeClient {
         if expires <= created {
             return Err("guest deadline must be in the future".into());
         }
+        let _writer = NativeServices::lock_policy_writer(&client_runtime.services).await;
         let node = client_runtime.node.lock().await;
         let mut state = client_runtime.services.lock().await;
         let access = state.access_shared(&node)?;
@@ -779,6 +827,7 @@ impl crate::native_client::NativeClient {
             )
             .await?;
             exchange.finish_send().await?;
+            let _writer = NativeServices::lock_policy_writer(&client_runtime.services).await;
             let mut node = client_runtime.node.lock().await;
             let mut state = client_runtime.services.lock().await;
             state
@@ -819,6 +868,7 @@ impl crate::native_client::NativeClient {
             .clone()
             .ok_or("not a guest")?;
         let record = {
+            let _writer = NativeServices::lock_policy_writer(&client_runtime.services).await;
             let node = client_runtime.node.lock().await;
             let mut state = client_runtime.services.lock().await;
             let access = state.access_shared(&node)?;
@@ -946,6 +996,7 @@ impl crate::native_client::NativeClient {
     ) -> Result<Hash, ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
+        let _writer = NativeServices::lock_policy_writer(&client_runtime.services).await;
         let node = client_runtime.node.lock().await;
         client_runtime.services
             .lock()
@@ -965,6 +1016,7 @@ impl crate::native_client::NativeClient {
     pub async fn revoke_guest(&self, invitation: Hash) -> Result<Hash, ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
+        let _writer = NativeServices::lock_policy_writer(&client_runtime.services).await;
         let node = client_runtime.node.lock().await;
         client_runtime.services
             .lock()

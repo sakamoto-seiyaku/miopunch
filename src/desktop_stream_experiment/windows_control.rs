@@ -73,7 +73,7 @@ impl WindowsInputSession {
             }
             ViewerEvent::Key { usage, down } => {
                 let key = PhysicalKey { page: 7, usage };
-                if self.keys.contains(&key) == down {
+                if !down && !self.keys.contains(&key) {
                     return Ok(());
                 }
                 inject_event(STREAM_INPUT_MARKER, Input::Key { key, down })?;

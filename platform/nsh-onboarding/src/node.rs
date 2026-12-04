@@ -57,6 +57,8 @@ pub struct Snapshot {
     #[cfg(any(windows, test))]
     pub desktop_input: crate::desktop_input::ViewState,
     #[cfg(any(windows, test))]
+    pub(crate) desktop_stream: crate::desktop_stream::ViewState,
+    #[cfg(any(windows, test))]
     pub links: crate::links::Snapshot,
     pub clipboard: Option<crate::clipboard::Panel>,
 }
@@ -101,6 +103,8 @@ pub enum Action {
     ),
     #[cfg(any(windows, test))]
     DesktopInput(crate::desktop_input::Action),
+    #[cfg(any(windows, test))]
+    DesktopStream(crate::desktop_stream::Action),
     #[cfg(any(windows, test))]
     StartPing(NetworkAnchor, EndpointId),
     #[cfg(any(windows, test))]
@@ -173,8 +177,14 @@ pub fn worker(base: PathBuf) -> &'static Worker {
                         }
                         let mut clock = tokio::time::interval(Duration::from_secs(2));
                         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        let mut stream_clock = tokio::time::interval(Duration::from_millis(500));
+                        stream_clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         loop {
                             tokio::select! {
+                                _ = stream_clock.tick(), if cfg!(windows) => {
+                                    #[cfg(windows)]
+                                    node.refresh_stream().await;
+                                }
                                 action = receiver.recv() => {
                                     let Some(action) = action else { break };
                                     match node.perform(action).await {
@@ -195,6 +205,8 @@ pub fn worker(base: PathBuf) -> &'static Worker {
                                         }
                                     }
                                     node.refresh().await;
+                                    #[cfg(windows)]
+                                    node.refresh_stream().await;
                                 }
                                 _ = clock.tick() => {
                                     node.advance().await;
@@ -226,6 +238,8 @@ struct Controller {
     shares: crate::shares::Controller,
     #[cfg(windows)]
     desktop_input_error: bool,
+    #[cfg(windows)]
+    desktop_stream: crate::desktop_stream::Controller,
     #[cfg(any(windows, test))]
     links: crate::links::Controller,
     // Keep ownership while the worker lives, including when its window is hidden.
@@ -253,6 +267,8 @@ impl Controller {
             shares: Default::default(),
             #[cfg(windows)]
             desktop_input_error: false,
+            #[cfg(windows)]
+            desktop_stream: Default::default(),
             #[cfg(any(windows, test))]
             links,
             lease: None,
@@ -329,6 +345,13 @@ impl Controller {
                 .run(self.client()?)
                 .await
                 .map_err(|error| crate::desktop_input::settings_error(&error))?,
+            #[cfg(windows)]
+            Action::DesktopStream(action) => {
+                let client = self.client.clone().ok_or("节点尚未打开")?;
+                self.desktop_stream.perform(client, action).await;
+            }
+            #[cfg(all(test, not(windows)))]
+            Action::DesktopStream(_) => {}
             #[cfg(any(windows, test))]
             Action::StartPing(network, peer) => {
                 let client = self.client.clone().ok_or("节点尚未打开")?;
@@ -487,6 +510,7 @@ impl Controller {
 
     #[cfg(windows)]
     async fn close(&mut self) -> Result<(), ClientError> {
+        self.desktop_stream.close().await;
         self.links.stop_pings().await;
         if let Some(sync) = self.sync_job.take() {
             sync.abort();
@@ -617,6 +641,21 @@ impl Controller {
                 });
             }
         }
+    }
+
+    #[cfg(windows)]
+    async fn refresh_stream(&mut self) {
+        let Some(client) = self.client.as_ref() else { return };
+        let (ready, previous) = {
+            let state = self.state.lock().expect("onboarding view state");
+            (state.stage == Stage::Ready, state.desktop_stream.clone())
+        };
+        if !ready {
+            self.desktop_stream.close().await;
+            return;
+        }
+        let stream = self.desktop_stream.snapshot(client, &previous).await;
+        self.change(|state| state.desktop_stream = stream);
     }
 
     async fn refresh(&mut self) {

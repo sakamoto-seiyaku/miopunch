@@ -1029,6 +1029,7 @@ impl NativeClient {
     ) -> Result<(), ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
+        let _writer = crate::native_services::NativeServices::lock_policy_writer(&client_runtime.services).await;
         let node = client_runtime.node.lock().await;
         let access = client_runtime.services.lock().await.access(&node).await?;
         if node.admission_stage() != AdmissionStage::Complete && access.guest_pairs().is_empty() {
@@ -1053,6 +1054,7 @@ impl NativeClient {
 impl NativeClientRuntime {
     async fn disable_files(&self) -> Result<(), ClientError> {
         self.files.disable().await;
+        let _writer = crate::native_services::NativeServices::lock_policy_writer(&self.services).await;
         let node = self.node.lock().await;
         self.services
             .lock()
@@ -1671,6 +1673,7 @@ impl NativeClientRuntime {
         self.clipboard.close().await;
         self.files.close().await;
         let service_stop = {
+            let _writer = crate::native_services::NativeServices::lock_policy_writer(&self.services).await;
             let node = self.node.lock().await;
             self.services.lock().await.declare_files(&node, &self.files, false).await
         };

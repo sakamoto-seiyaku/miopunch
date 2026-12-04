@@ -2578,6 +2578,7 @@ impl NativeClient {
         // The startup observation is just a baseline. Do not read or publish it.
         changes.borrow_and_update();
         {
+            let _writer = crate::native_services::NativeServices::lock_policy_writer(&runtime.services).await;
             let node = runtime.node.lock().await;
             if let Err(error) = runtime
                 .services
@@ -2627,6 +2628,7 @@ impl NativeClientRuntime {
         self.clipboard.stop_now();
         let _setup = self.clipboard.setup.lock().await;
         self.clipboard.close_locked().await;
+        let _writer = crate::native_services::NativeServices::lock_policy_writer(&self.services).await;
         let node = self.node.lock().await;
         self.services
             .lock()

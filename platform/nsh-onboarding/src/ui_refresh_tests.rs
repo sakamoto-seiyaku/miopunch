@@ -66,6 +66,7 @@ fn ReadyDuringRefresh() -> impl IntoElement {
         tab: signal(Tab::Devices),
         confirmation: signal(None),
         desktop_input: desktop_input::Panel::new(),
+        desktop_stream: desktop_stream::Panel::new(),
         links: links::Panel::new(),
         #[cfg(target_os = "android")]
         recovery_exported: signal(false),
@@ -120,7 +121,7 @@ fn find_all_press_nodes(items: &[MountItem], label: &str) -> Vec<u32> {
     nodes
 }
 
-fn find_press_node(items: &[MountItem], label: &str) -> u32 {
+pub(super) fn find_press_node(items: &[MountItem], label: &str) -> u32 {
     find_all_press_nodes(items, label)
         .into_iter()
         .next()
@@ -259,6 +260,7 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
         tab: signal(Tab::Links),
         confirmation: signal(None),
         desktop_input: desktop_input::Panel::new(),
+        desktop_stream: desktop_stream::Panel::new(),
         links: links::Panel::new(),
         #[cfg(target_os = "android")]
         recovery_exported: signal(false),
@@ -809,6 +811,7 @@ fn FilesWorkbenchDuringRefresh() -> impl IntoElement {
         tab: signal(Tab::Share),
         confirmation: signal(None),
         desktop_input: desktop_input::Panel::new(),
+        desktop_stream: desktop_stream::Panel::new(),
         links: links::Panel::new(),
         #[cfg(target_os = "android")]
         recovery_exported: signal(false),
@@ -1332,6 +1335,7 @@ fn FilesErrorRecencyDuringRefresh() -> impl IntoElement {
         tab: signal(Tab::Share),
         confirmation: signal(None),
         desktop_input: desktop_input::Panel::new(),
+        desktop_stream: desktop_stream::Panel::new(),
         links: links::Panel::new(),
         #[cfg(target_os = "android")]
         recovery_exported: signal(false),
@@ -1576,6 +1580,7 @@ fn ClipboardDuringRefresh() -> impl IntoElement {
         tab: signal(Tab::Clipboard),
         confirmation: signal(None),
         desktop_input: desktop_input::Panel::new(),
+        desktop_stream: desktop_stream::Panel::new(),
         links: links::Panel::new(),
         #[cfg(target_os = "android")]
         recovery_exported: signal(false),
@@ -1813,6 +1818,7 @@ fn DesktopInputDuringRefresh() -> impl IntoElement {
         tab: signal(Tab::DesktopInput),
         confirmation: signal(None),
         desktop_input: desktop_input::Panel::new(),
+        desktop_stream: desktop_stream::Panel::new(),
         links: links::Panel::new(),
         #[cfg(target_os = "android")]
         recovery_exported: signal(false),

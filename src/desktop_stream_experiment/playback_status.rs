@@ -1,0 +1,106 @@
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use crate::path_selection::MemberPathKind;
+
+use super::{Codec, StreamIssue, ViewerPhase, ViewerStatus};
+
+#[derive(Default)]
+struct Playback {
+    status: ViewerStatus,
+    received: VecDeque<(Instant, usize)>,
+    presented: VecDeque<Instant>,
+}
+
+#[derive(Clone, Default)]
+pub struct PlaybackStatus(Arc<Mutex<Playback>>);
+
+impl PlaybackStatus {
+    pub fn snapshot(&self) -> ViewerStatus {
+        let now = Instant::now();
+        let mut state = self.0.lock().unwrap();
+        while state
+            .received
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= Duration::from_secs(1))
+        {
+            state.received.pop_front();
+        }
+        while state
+            .presented
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(1))
+        {
+            state.presented.pop_front();
+        }
+        let mut snapshot = state.status.clone();
+        snapshot.fps = state.presented.len();
+        snapshot.kbps = state.received.iter().map(|(_, size)| size).sum::<usize>() * 8 / 1000;
+        snapshot
+    }
+
+    pub(super) fn transition(
+        &self,
+        phase: ViewerPhase,
+        codec: Option<Codec>,
+        issue: Option<StreamIssue>,
+    ) {
+        let mut state = self.0.lock().unwrap();
+        state.status = ViewerStatus {
+            phase,
+            codec,
+            last_issue: issue.or(state.status.last_issue),
+            last_issue_at: issue.map(|_| Instant::now()).or(state.status.last_issue_at),
+            ..Default::default()
+        };
+        state.received.clear();
+        state.presented.clear();
+    }
+
+    pub(super) fn ready(&self, codec: Codec) {
+        let mut state = self.0.lock().unwrap();
+        state.status.phase = ViewerPhase::WaitingForKeyframe;
+        state.status.encoder = Some(codec);
+    }
+
+    pub(super) fn decoder(&self, codec: Codec) {
+        self.0.lock().unwrap().status.decoder = Some(codec);
+    }
+
+    pub(super) fn route(&self, route: Option<MemberPathKind>) {
+        self.0.lock().unwrap().status.route = route;
+    }
+
+    pub(super) fn received(&self, size: usize) {
+        // Only retain one second of encoded payload measurements.
+        let now = Instant::now();
+        let mut state = self.0.lock().unwrap();
+        while state
+            .received
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= Duration::from_secs(1))
+        {
+            state.received.pop_front();
+        }
+        state.received.push_back((now, size));
+    }
+
+    pub(super) fn presented(&self, decode_started: Instant) {
+        let now = Instant::now();
+        let mut state = self.0.lock().unwrap();
+        while state
+            .presented
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(1))
+        {
+            state.presented.pop_front();
+        }
+        state.presented.push_back(now);
+        state.status.phase = ViewerPhase::Live;
+        state.status.decode_present_ms =
+            Some(now.duration_since(decode_started).as_millis() as u64);
+    }
+}

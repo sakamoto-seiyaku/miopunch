@@ -3161,6 +3161,7 @@ impl NativeClient {
         let runtime = self.runtime();
         runtime.require_ready()?;
         runtime.desktop_input.install(&runtime)?;
+        let _writer = crate::native_services::NativeServices::lock_policy_writer(&runtime.services).await;
         let node = runtime.node.lock().await;
         let mut service = runtime.services.lock().await;
         service
@@ -3215,6 +3216,7 @@ impl NativeClient {
     pub async fn set_desktop_input_enabled(&self, enabled: bool) -> Result<(), ClientError> {
         let runtime = self.runtime();
         runtime.require_ready()?;
+        let _writer = crate::native_services::NativeServices::lock_policy_writer(&runtime.services).await;
         let node = runtime.node.lock().await;
         let mut service = runtime.services.lock().await;
         let access = service.access_shared(&node)?;
@@ -3251,6 +3253,7 @@ impl NativeClient {
     ) -> Result<(), ClientError> {
         let runtime = self.runtime();
         runtime.require_ready()?;
+        let _writer = crate::native_services::NativeServices::lock_policy_writer(&runtime.services).await;
         let node = runtime.node.lock().await;
         let mut services = runtime.services.lock().await;
         let access = services.access_shared(&node)?;
