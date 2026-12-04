@@ -1,4 +1,9 @@
-use crate::{Ui, control, node::Action, peer_label};
+use crate::{
+    Ui, control,
+    diagnostics::{ServiceDiagnostic, ServiceSlot},
+    node::Action,
+    peer_label,
+};
 use miopunch_native_probe::{
     clipboard::ClipboardStatus,
     native_client::{ClientError, NativeClient},
@@ -26,6 +31,37 @@ async fn policy(client: &NativeClient) -> Result<RuleStatus, ClientError> {
 }
 
 impl Panel {
+    pub(crate) fn diagnostic(&self) -> ServiceDiagnostic {
+        let status = if !self.status.capability.read || !self.status.capability.write {
+            "不支持".into()
+        } else if self.status.enabled {
+            format!(
+                "开(公{}/供{}/呈{}/败{})",
+                self.status.announced,
+                self.status.served,
+                self.status.rendered,
+                self.status.failed
+            )
+        } else {
+            "关".into()
+        };
+        ServiceDiagnostic {
+            slot: ServiceSlot {
+                name: "剪贴板",
+                status,
+            },
+            error: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_status(status: ClipboardStatus) -> Self {
+        Self {
+            status,
+            peers: Vec::new(),
+        }
+    }
+
     pub async fn read(
         client: &NativeClient,
         devices: &[crate::node::Device],

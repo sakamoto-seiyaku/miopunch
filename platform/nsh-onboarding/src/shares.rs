@@ -14,7 +14,14 @@ use nsh_core::{
 };
 use tokio::sync::oneshot;
 
-use crate::{Ui, control, file_picker, peer_label, shell_path, windows_share::IncomingSelection};
+use crate::{
+    Ui, control,
+    diagnostics::{
+        self, DiagnosticError, ServiceDiagnostic, ServiceSlot, sanitize_diagnostic_text,
+    },
+    file_picker, peer_label, shell_path,
+    windows_share::IncomingSelection,
+};
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct SelectionRef {
@@ -30,6 +37,77 @@ pub(crate) struct Snapshot {
     shares: Vec<FileShareStatus>,
     receive_folder: Option<Result<(FileReceiveFolder, PathBuf), String>>,
     tasks: Vec<FileTaskStatus>,
+    latest_error: Option<DiagnosticError>,
+}
+
+impl Snapshot {
+    fn current_error_text(&self) -> Option<String> {
+        for task in &self.tasks {
+            if let Some(error) = task_error(task) {
+                return Some(error);
+            }
+        }
+        for share in &self.shares {
+            for item in &share.items {
+                match &item.outcome {
+                    FileShareItemOutcome::Task { status } => {
+                        if let Some(error) = task_error(status) {
+                            return Some(error);
+                        }
+                    }
+                    FileShareItemOutcome::InvalidSource { detail } => {
+                        return Some(format!(
+                            "源文件不可读 · {}",
+                            sanitize_diagnostic_text(detail)
+                        ));
+                    }
+                    FileShareItemOutcome::FailedToStart { reason } => {
+                        return Some(sanitize_diagnostic_text(&reason.to_string()));
+                    }
+                    FileShareItemOutcome::Queued { .. }
+                    | FileShareItemOutcome::NotStarted { .. } => {}
+                }
+            }
+        }
+        if let Some(Err(error)) = &self.receive_folder {
+            return Some(sanitize_diagnostic_text(error));
+        }
+        None
+    }
+
+    pub(crate) fn sync_error_from(&mut self, previous: &Self) {
+        self.latest_error =
+            diagnostics::sync_error(previous.latest_error.as_ref(), self.current_error_text());
+    }
+
+    pub(crate) fn diagnostic(&self) -> ServiceDiagnostic {
+        let mut active = 0usize;
+        let mut total = self.tasks.len();
+
+        for task in &self.tasks {
+            if task.state.active() {
+                active += 1;
+            }
+        }
+        for share in &self.shares {
+            total += share.items.len();
+            for item in &share.items {
+                match &item.outcome {
+                    FileShareItemOutcome::Queued { .. } => active += 1,
+                    FileShareItemOutcome::Task { status } if status.state.active() => active += 1,
+                    _ => {}
+                }
+            }
+        }
+        let toggle = if self.receiving { "开" } else { "关" };
+        ServiceDiagnostic {
+            slot: ServiceSlot {
+                name: "文件",
+                status: format!("{toggle}(活动 {active}/总 {total})"),
+            },
+            error: self.latest_error.clone(),
+        }
+    }
 }
 
 pub(crate) enum Action {
@@ -202,10 +280,11 @@ impl Controller {
             receive_folder: Some(
                 client
                     .file_receive_folder()
-                    .map_err(|error| error.to_string()),
+                    .map_err(|error| sanitize_diagnostic_text(&error.to_string())),
             ),
             shares,
             tasks,
+            latest_error: None,
         }
     }
 }
@@ -525,11 +604,15 @@ fn share_item_outcome(outcome: &FileShareItemOutcome) -> (String, Option<String>
             };
             (label.into(), None)
         }
-        FileShareItemOutcome::InvalidSource { detail } => (format!("无法读取 · {detail}"), None),
+        FileShareItemOutcome::InvalidSource { detail } => (
+            format!("无法读取 · {}", sanitize_diagnostic_text(detail)),
+            None,
+        ),
         FileShareItemOutcome::NotStarted { .. } => ("已取消 · 未开始".into(), None),
-        FileShareItemOutcome::FailedToStart { reason } => {
-            ("发送失败 · 未开始".into(), Some(reason.to_string()))
-        }
+        FileShareItemOutcome::FailedToStart { reason } => (
+            "发送失败 · 未开始".into(),
+            Some(sanitize_diagnostic_text(&reason.to_string())),
+        ),
         FileShareItemOutcome::Task { status } => (task_progress(status), task_error(status)),
     }
 }
@@ -579,7 +662,7 @@ fn task_error(task: &FileTaskStatus) -> Option<String> {
         FileError::Rejected if task.state == FileState::NotSent => Some("没有发送权限".into()),
         FileError::AccessRevoked => Some("文件访问权限已撤销".into()),
         FileError::ServiceDisabled => Some("文件服务已关闭".into()),
-        error => Some(error.to_string()),
+        error => Some(sanitize_diagnostic_text(&error.to_string())),
     }
 }
 

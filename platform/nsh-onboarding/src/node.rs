@@ -8,7 +8,7 @@ use miopunch_native_probe::{
     native_pairing::NativePairing,
 };
 use p2panda_auth::Access;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use miopunch_native_probe::{management_auth::NetworkAnchor, native_client::EndpointId};
 use std::{
     net::Ipv4Addr,
@@ -20,6 +20,8 @@ use tokio::sync::{
     mpsc::{UnboundedSender, unbounded_channel},
     oneshot,
 };
+
+use crate::diagnostics::{self, DiagnosticError};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Device {
@@ -47,13 +49,14 @@ pub struct Snapshot {
     pub holds_genesis: bool,
     pub code: String,
     pub message: String,
+    pub(crate) last_error: Option<DiagnosticError>,
     #[cfg(windows)]
     pub files: crate::shares::Snapshot,
     #[cfg(windows)]
     pub external_share: u64,
     #[cfg(windows)]
     pub desktop_input: crate::desktop_input::ViewState,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub links: crate::links::Snapshot,
     pub clipboard: Option<crate::clipboard::Panel>,
 }
@@ -98,11 +101,11 @@ pub enum Action {
     ),
     #[cfg(windows)]
     DesktopInput(crate::desktop_input::Action),
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     StartPing(NetworkAnchor, EndpointId),
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     StopPing(NetworkAnchor, EndpointId),
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     MemberDataRelayEnabled(bool),
     #[cfg(windows)]
     Quit(oneshot::Sender<Result<(), String>>),
@@ -134,7 +137,12 @@ pub fn worker(base: PathBuf) -> &'static Worker {
                         if let Err(error) = node.open().await {
                             node.change(|state| {
                                 state.stage = Stage::Unavailable;
-                                state.message = error.to_string();
+                                let recorded = diagnostics::record_error(error.to_string());
+                                state.message = recorded
+                                    .as_ref()
+                                    .map(|entry| entry.text.clone())
+                                    .unwrap_or_default();
+                                state.last_error = recorded;
                             });
                         }
                         let mut clock = tokio::time::interval(Duration::from_secs(2));
@@ -143,8 +151,22 @@ pub fn worker(base: PathBuf) -> &'static Worker {
                             tokio::select! {
                                 action = receiver.recv() => {
                                     let Some(action) = action else { break };
-                                    if let Err(error) = node.perform(action).await {
-                                        node.change(|state| state.message = error.to_string());
+                                    match node.perform(action).await {
+                                        Ok(()) => {
+                                            node.change(|state| {
+                                                state.last_error = None;
+                                            });
+                                        }
+                                        Err(error) => {
+                                            node.change(|state| {
+                                                let recorded = diagnostics::record_error(error.to_string());
+                                                state.message = recorded
+                                                    .as_ref()
+                                                    .map(|entry| entry.text.clone())
+                                                    .unwrap_or_default();
+                                                state.last_error = recorded;
+                                            });
+                                        }
                                     }
                                     node.refresh().await;
                                 }
@@ -172,7 +194,7 @@ struct Controller {
     shares: crate::shares::Controller,
     #[cfg(windows)]
     desktop_input_error: Option<String>,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     links: crate::links::Controller,
     // Keep ownership while the worker lives, including when its window is hidden.
     lease: Option<HostLease>,
@@ -180,7 +202,7 @@ struct Controller {
 
 impl Controller {
     fn new(base: PathBuf, state: Arc<Mutex<Snapshot>>) -> Self {
-        #[cfg(windows)]
+        #[cfg(any(windows, test))]
         let links = crate::links::Controller::start(&base, &state);
         Self {
             path: base.join("node"),
@@ -193,7 +215,7 @@ impl Controller {
             shares: Default::default(),
             #[cfg(windows)]
             desktop_input_error: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, test))]
             links,
             lease: None,
         }
@@ -257,14 +279,14 @@ impl Controller {
             }
             #[cfg(windows)]
             Action::DesktopInput(action) => action.run(self.client()?).await?,
-            #[cfg(windows)]
+            #[cfg(any(windows, test))]
             Action::StartPing(network, peer) => {
                 let client = self.client.clone().ok_or("节点尚未打开")?;
                 self.links.start_ping(client, self.state.clone(), network, peer);
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, test))]
             Action::StopPing(network, peer) => self.links.stop_ping(&self.state, network, peer),
-            #[cfg(windows)]
+            #[cfg(any(windows, test))]
             Action::MemberDataRelayEnabled(enabled) => {
                 self.client()?.set_member_data_relay_enabled(enabled).await?;
             }
@@ -480,8 +502,18 @@ impl Controller {
                 } else {
                     Stage::New
                 };
-                if let Err(error) = result {
-                    state.message = error.to_string();
+                match result {
+                    Ok(()) => {
+                        state.last_error = None;
+                    }
+                    Err(error) => {
+                        let recorded = diagnostics::record_error(error.to_string());
+                        state.message = recorded
+                            .as_ref()
+                            .map(|entry| entry.text.clone())
+                            .unwrap_or_default();
+                        state.last_error = recorded;
+                    }
                 }
             });
         }
@@ -585,18 +617,18 @@ impl Controller {
         };
         let holds_genesis = self.path.join("genesis.credential").is_file();
         #[cfg(windows)]
-        let desktop_input = crate::desktop_input::ViewState::read(
+        let mut desktop_input = crate::desktop_input::ViewState::read(
             client,
             stage == Stage::Ready,
             self.desktop_input_error.clone(),
         );
         #[cfg(windows)]
-        let files = if stage == Stage::Ready {
+        let mut files = if stage == Stage::Ready {
             self.shares.snapshot(client).await
         } else {
             Default::default()
         };
-        #[cfg(windows)]
+        #[cfg(any(windows, test))]
         let links = if stage == Stage::Ready {
             Some(client.member_links().await)
         } else {
@@ -613,10 +645,13 @@ impl Controller {
         state.clipboard = clipboard;
         #[cfg(windows)]
         {
+            files.sync_error_from(&state.files);
+            desktop_input.sync_error_from(&state.desktop_input, &state.devices);
             state.files = files;
             state.desktop_input = desktop_input;
-            self.links.refresh(&mut state.links, links);
         }
+        #[cfg(any(windows, test))]
+        self.links.refresh(&mut state.links, links);
     }
 }
 

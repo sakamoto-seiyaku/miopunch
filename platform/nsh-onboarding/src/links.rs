@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    future::Future,
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -9,40 +10,97 @@ use std::{
 use miopunch_native_probe::{
     management_auth::NetworkAnchor,
     native_client::{
-        EndpointId, LinkLog, MemberAcquisition, MemberLink, MemberLinks, MemberPathKind,
-        MemberPing, MemberPingStage, NativeClient,
+        EndpointId, LinkLog, MemberAcquisition, MemberLink, MemberLinkPath, MemberLinks,
+        MemberPathKind, MemberPing, MemberPingStage, NativeClient,
     },
 };
 use nsh_core::{
-    element::{self, AnyElement},
+    element::{AnyElement, each, when},
     prelude::*,
 };
 use tokio::{
-    task::{AbortHandle, Id, JoinSet},
+    task::{AbortHandle, JoinSet},
     time::{Instant, sleep_until},
 };
 
-use crate::{Ui, control, node, peer_label, shell_path};
+use crate::{
+    Ui, control,
+    diagnostics::{
+        self, DiagnosticError, LinkDiagnostic, PeerDiagnostic, sanitize_diagnostic_text,
+    },
+    node, peer_label,
+};
 
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct Snapshot {
     current: Option<MemberLinks>,
     pings: BTreeMap<EndpointId, Ping>,
     log_path: Option<PathBuf>,
-    log_error: Option<String>,
+    log_error: Option<DiagnosticError>,
 }
 
 #[derive(Clone, PartialEq)]
 struct Ping {
-    task: Option<Id>,
+    active_run: Option<u64>,
     last: Option<MemberPing>,
+    error_seq: Option<u64>,
 }
 
 impl Snapshot {
+    #[cfg(test)]
+    pub(crate) fn from_test_parts(current: Option<MemberLinks>, log_path: Option<PathBuf>) -> Self {
+        Self {
+            current,
+            pings: BTreeMap::new(),
+            log_path,
+            log_error: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_ping_running(&mut self, peer: EndpointId, run_id: u64) {
+        self.pings.insert(
+            peer,
+            Ping {
+                active_run: Some(run_id),
+                last: None,
+                error_seq: None,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_test_ping(&mut self, peer: EndpointId) {
+        if let Some(ping) = self.pings.get_mut(&peer) {
+            ping.active_run = None;
+        }
+    }
+
+    pub(crate) fn has_log(&self) -> bool {
+        self.log_path.is_some()
+    }
+
+    pub(crate) fn log_path(&self) -> Option<PathBuf> {
+        self.log_path.clone()
+    }
+
     fn contains(&self, network: NetworkAnchor, peer: EndpointId) -> bool {
         self.current.as_ref().is_some_and(|links| {
             links.network == network && links.peers.iter().any(|row| row.peer == peer)
         })
+    }
+
+    fn peer_link(&self, network: NetworkAnchor, peer: EndpointId) -> Option<&MemberLink> {
+        let links = self.current.as_ref().filter(|links| links.network == network)?;
+        links.peers.iter().find(|row| row.peer == peer)
+    }
+
+    fn retain_current_pings(&mut self) {
+        self.pings.retain(|peer, _| {
+            self.current
+                .as_ref()
+                .is_some_and(|current| current.peers.iter().any(|row| &row.peer == peer))
+        });
     }
 
     pub(crate) fn refresh(&mut self, current: Option<MemberLinks>, log_error: Option<String>) {
@@ -52,13 +110,185 @@ impl Snapshot {
             self.pings.clear();
         }
         self.current = current;
-        self.pings.retain(|peer, _| {
-            self.current
-                .as_ref()
-                .is_some_and(|current| current.peers.iter().any(|row| &row.peer == peer))
-        });
+        self.retain_current_pings();
         if log_error.is_some() {
-            self.log_error = log_error;
+            self.log_error = diagnostics::sync_error(self.log_error.as_ref(), log_error);
+        }
+    }
+
+    /// Applies one completed manual Ping probe together with the fresh
+    /// `MemberLinks` snapshot read right after the probe, returning whether
+    /// this ping run should continue to its next scheduled round.
+    pub(crate) fn apply_ping_round(
+        &mut self,
+        network: NetworkAnchor,
+        peer: EndpointId,
+        run_id: u64,
+        result: MemberPing,
+        current: MemberLinks,
+    ) -> bool {
+        let still_running = self
+            .pings
+            .get(&peer)
+            .is_some_and(|ping| ping.active_run == Some(run_id));
+        if !still_running {
+            return false;
+        }
+        if result.network != network || current.network != network {
+            self.pings.remove(&peer);
+            return false;
+        }
+        self.current = Some(current);
+        self.retain_current_pings();
+        let Some(ping) = self
+            .pings
+            .get_mut(&peer)
+            .filter(|ping| ping.active_run == Some(run_id))
+        else {
+            return false;
+        };
+        ping.error_seq = if result.failure.is_some() {
+            Some(diagnostics::next_error_seq())
+        } else {
+            None
+        };
+        ping.last = Some(result);
+        true
+    }
+
+    pub(crate) fn diagnostic(&self, devices: &[node::Device]) -> LinkDiagnostic {
+        let log_name = self
+            .log_path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+        let mut latest_error = self.log_error.clone();
+
+        let Some(current) = &self.current else {
+            let total_peers = devices.iter().filter(|device| !device.own).count();
+            return LinkDiagnostic {
+                link_line: format!("链路：会话 0/{total_peers} · 当前无连接 · 未就绪"),
+                peer_lines: Vec::new(),
+                log_name,
+                latest_error,
+            };
+        };
+
+        let relay_status = if !current.member_data_relay_available {
+            "中继禁用"
+        } else if current.member_data_relay_enabled {
+            "中继开"
+        } else {
+            "中继关"
+        };
+
+        let mut peers = Vec::with_capacity(current.peers.len());
+        for link in &current.peers {
+            let label = peer_label(devices, &link.peer.to_string());
+            let ping = self.pings.get(&link.peer);
+            let mut own_ping_rtt: Option<Duration> = None;
+            let ping_note = match ping {
+                Some(Ping {
+                    last: Some(result),
+                    error_seq,
+                    ..
+                }) => {
+                    if let Some(failure) = &result.failure {
+                        let candidate = DiagnosticError {
+                            seq: error_seq.unwrap_or(0),
+                            text: sanitize_diagnostic_text(&format!(
+                                "Ping #{} {} · {}",
+                                result.request_id,
+                                ping_stage_label(failure.stage),
+                                failure.reason
+                            )),
+                        };
+                        if !candidate.text.is_empty()
+                            && latest_error
+                                .as_ref()
+                                .is_none_or(|prev| candidate.seq >= prev.seq)
+                        {
+                            latest_error = Some(candidate);
+                        }
+                    } else {
+                        own_ping_rtt = result.response_time.or(Some(result.total_time));
+                    }
+                    format!(" · {}", ping_message(result))
+                }
+                Some(Ping {
+                    active_run: Some(_),
+                    last: None,
+                    ..
+                }) => " · Ping 进行中…".into(),
+                _ => String::new(),
+            };
+
+            if let Some(session) = &link.session {
+                let selected = session.paths.iter().find(|path| path.selected);
+                let route = selected.map_or_else(
+                    || "未选中路径".to_owned(),
+                    |path| path_label(path, devices),
+                );
+                let rtt = match selected.and_then(|path| path.quality.rtt_us) {
+                    Some(us) => format_rtt_us(us),
+                    None => own_ping_rtt.map_or_else(|| "—".into(), milliseconds),
+                };
+                let lost_packets = format_lost_packets(
+                    selected.and_then(|path| path.quality.lost_packets),
+                );
+                peers.push(PeerDiagnostic {
+                    label,
+                    connected: true,
+                    path_count: session.paths.len(),
+                    route,
+                    rtt,
+                    lost_packets,
+                    ping_note,
+                });
+            } else {
+                peers.push(PeerDiagnostic {
+                    label,
+                    connected: false,
+                    path_count: 0,
+                    route: "当前无连接".to_owned(),
+                    rtt: own_ping_rtt.map_or_else(|| "—".into(), milliseconds),
+                    lost_packets: "—".to_owned(),
+                    ping_note,
+                });
+            }
+        }
+
+        let total_peers = peers.len();
+        let connected: Vec<&PeerDiagnostic> = peers.iter().filter(|peer| peer.connected).collect();
+        let link_line = match connected.as_slice() {
+            [] => format!("链路：会话 0/{total_peers} · 当前无连接 · {relay_status}"),
+            [single] => format!(
+                "链路：会话 1/{total_peers} · {} {} · RTT {} · 丢包 {} · {relay_status}",
+                single.label, single.route, single.rtt, single.lost_packets
+            ),
+            many => {
+                let joined = many
+                    .iter()
+                    .map(|peer| peer.compact_connected())
+                    .collect::<Vec<_>>()
+                    .join(" / ");
+                format!(
+                    "链路：会话 {}/{total_peers} · {joined} · {relay_status}",
+                    many.len()
+                )
+            }
+        };
+
+        let peer_lines = peers
+            .iter()
+            .map(|peer| sanitize_diagnostic_text(&peer.clipboard_line()))
+            .collect();
+
+        LinkDiagnostic {
+            link_line,
+            peer_lines,
+            log_name,
+            latest_error,
         }
     }
 }
@@ -66,7 +296,8 @@ impl Snapshot {
 pub(crate) struct Controller {
     log: Option<LinkLog>,
     tasks: JoinSet<()>,
-    running: BTreeMap<EndpointId, AbortHandle>,
+    running: BTreeMap<EndpointId, (u64, AbortHandle)>,
+    next_run_id: u64,
 }
 
 impl Controller {
@@ -78,7 +309,7 @@ impl Controller {
             }
             Err(error) => {
                 state.lock().expect("onboarding view state").links.log_error =
-                    Some(format!("无法创建本次日志 · {error}"));
+                    diagnostics::record_error(format!("无法创建本次日志 · {error}"));
                 None
             }
         };
@@ -86,6 +317,17 @@ impl Controller {
             log,
             tasks: JoinSet::new(),
             running: BTreeMap::new(),
+            next_run_id: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn new_without_log() -> Self {
+        Self {
+            log: None,
+            tasks: JoinSet::new(),
+            running: BTreeMap::new(),
+            next_run_id: 0,
         }
     }
 
@@ -95,8 +337,11 @@ impl Controller {
             current,
             log_error.map(|error| format!("日志写入失败 · {error}")),
         );
-        self.running.retain(|peer, handle| {
-            let active = view.pings.get(peer).and_then(|ping| ping.task) == Some(handle.id());
+        self.running.retain(|peer, (run_id, handle)| {
+            let active = view
+                .pings
+                .get(peer)
+                .is_some_and(|ping| ping.active_run == Some(*run_id));
             if !active {
                 handle.abort();
             }
@@ -112,19 +357,47 @@ impl Controller {
         network: NetworkAnchor,
         peer: EndpointId,
     ) {
+        self.start_ping_with(
+            view,
+            network,
+            peer,
+            Duration::from_secs(1),
+            move || {
+                let client = client.clone();
+                async move {
+                    let result = client.ping_member(peer).await;
+                    let current = client.member_links().await;
+                    (result, current)
+                }
+            },
+        );
+    }
+
+    fn start_ping_with<F, Fut>(
+        &mut self,
+        view: Arc<Mutex<node::Snapshot>>,
+        network: NetworkAnchor,
+        peer: EndpointId,
+        interval: Duration,
+        mut probe: F,
+    ) where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = (MemberPing, MemberLinks)> + Send,
+    {
         let mut state = view.lock().expect("onboarding view state");
         if !state.links.contains(network, peer)
             || state
                 .links
                 .pings
                 .get(&peer)
-                .is_some_and(|ping| ping.task.is_some())
+                .is_some_and(|ping| ping.active_run.is_some())
         {
             return;
         }
+        self.next_run_id = self.next_run_id.wrapping_add(1);
+        let run_id = self.next_run_id;
         let task_view = view.clone();
         let task = self.tasks.spawn(async move {
-            let id = tokio::task::id();
             loop {
                 if task_view
                     .lock()
@@ -132,32 +405,21 @@ impl Controller {
                     .links
                     .pings
                     .get(&peer)
-                    .and_then(|ping| ping.task)
-                    != Some(id)
+                    .and_then(|ping| ping.active_run)
+                    != Some(run_id)
                 {
                     return;
                 }
-                let next = Instant::now() + Duration::from_secs(1);
-                let result = client.ping_member(peer).await;
-                let current = client.member_links().await;
-                {
+                let next = Instant::now() + interval;
+                let (result, current) = probe().await;
+                let keep_going = {
                     let mut state = task_view.lock().expect("onboarding view state");
-                    let Some(ping) = state
+                    state
                         .links
-                        .pings
-                        .get_mut(&peer)
-                        .filter(|ping| ping.task == Some(id))
-                    else {
-                        return;
-                    };
-                    if result.network != network
-                        || current.network != network
-                        || !current.peers.iter().any(|row| row.peer == peer)
-                    {
-                        state.links.pings.remove(&peer);
-                        return;
-                    }
-                    ping.last = Some(result);
+                        .apply_ping_round(network, peer, run_id, result, current)
+                };
+                if !keep_going {
+                    return;
                 }
                 sleep_until(next).await;
             }
@@ -165,11 +427,12 @@ impl Controller {
         state.links.pings.insert(
             peer,
             Ping {
-                task: Some(task.id()),
+                active_run: Some(run_id),
                 last: None,
+                error_seq: None,
             },
         );
-        if let Some(previous) = self.running.insert(peer, task) {
+        if let Some((_, previous)) = self.running.insert(peer, (run_id, task)) {
             previous.abort();
         }
     }
@@ -183,18 +446,20 @@ impl Controller {
         let mut state = view.lock().expect("onboarding view state");
         if state.links.contains(network, peer)
             && let Some(ping) = state.links.pings.get_mut(&peer)
-            && ping.task.take().is_some()
-            && let Some(handle) = self.running.remove(&peer)
+            && ping.active_run.take().is_some()
+            && let Some((_, handle)) = self.running.remove(&peer)
         {
             handle.abort();
         }
     }
 
+    #[cfg(windows)]
     pub(crate) async fn stop_pings(&mut self) {
         self.tasks.shutdown().await;
         self.running.clear();
     }
 
+    #[cfg(windows)]
     pub(crate) fn finish_log(&mut self) {
         if let Some(log) = self.log.take() {
             let _ = log.finish();
@@ -220,146 +485,302 @@ fn open_log(base: &Path) -> io::Result<(PathBuf, LinkLog)> {
 #[derive(Clone, Copy)]
 pub(crate) struct Panel {
     expanded: Signal<Option<(NetworkAnchor, EndpointId)>>,
-    open_error: Signal<Option<String>>,
 }
 
 impl Panel {
     pub(crate) fn new() -> Self {
         Self {
             expanded: signal(None),
-            open_error: signal(None),
         }
     }
 
-    pub(crate) fn render(self, ui: Ui, state: &Snapshot, devices: &[node::Device]) -> AnyElement {
-        let mut panel = view().gap_3();
-        if let Some(path) = &state.log_path {
-            let path = path.clone();
-            panel = panel.child(control("打开本次日志", move || {
-                self.open_error.set(None);
-                let path = shell_path(&path);
-                ui.owner.run(|| {
-                    spawn(async move {
-                        if let Err(error) = element::open_path(path).await {
-                            self.open_error
-                                .set(Some(format!("无法打开本次日志 · {error}")));
-                        }
-                    });
-                });
-            }));
-        }
-        if let Some(error) = state.log_error.as_ref() {
-            panel = panel.child(text(error.clone()));
-        }
-        if let Some(error) = self.open_error.get() {
-            panel = panel.child(text(error));
-        }
-        let Some(links) = state.current.as_ref() else {
-            return panel.into_element();
-        };
-        let enabled = links.member_data_relay_enabled;
-        panel = if links.member_data_relay_available {
-            panel.child(control(
-                if enabled { "成员数据中继已开启 · 关闭" } else { "成员数据中继已关闭 · 开启" },
-                move || ui.send(node::Action::MemberDataRelayEnabled(!enabled)),
+    pub(crate) fn render(self, ui: Ui) -> AnyElement {
+        let log_error = computed(move || {
+            ui.state
+                .with(|state| state.links.log_error.as_ref().map(|error| error.text.clone()))
+        });
+        let relay_availability = computed(move || {
+            ui.state.with(|state| {
+                state
+                    .links
+                    .current
+                    .as_ref()
+                    .map(|links| links.member_data_relay_available)
+            })
+        });
+        let has_no_peers = computed(move || {
+            ui.state.with(|state| {
+                state
+                    .links
+                    .current
+                    .as_ref()
+                    .is_some_and(|links| links.peers.is_empty())
+            })
+        });
+        let peer_keys = computed(move || {
+            ui.state.with(|state| {
+                state
+                    .links
+                    .current
+                    .as_ref()
+                    .map(|links| {
+                        links
+                            .peers
+                            .iter()
+                            .map(|row| (links.network, row.peer))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
+        });
+
+        view()
+            .gap_3()
+            .child(when(
+                move || log_error.with(Option::is_some),
+                move || text(move || log_error.get().unwrap_or_default()),
             ))
-        } else {
-            panel.child(text("本机资源设置已关闭成员数据中继。"))
-        };
-        if links.peers.is_empty() {
-            return panel
-                .child(text("当前网络还没有其他已准入设备。"))
-                .into_element();
-        }
-        for link in &links.peers {
-            let label = peer_label(devices, &link.peer.to_string());
-            panel =
-                panel.child(self.row(ui, links.network, link, state.pings.get(&link.peer), label, devices));
-        }
-        panel.into_element()
+            .child(when(
+                move || relay_availability.get() == Some(true),
+                move || {
+                    control(
+                        move || {
+                            let enabled = ui.state.with(|state| {
+                                state
+                                    .links
+                                    .current
+                                    .as_ref()
+                                    .is_some_and(|links| links.member_data_relay_enabled)
+                            });
+                            if enabled {
+                                "成员数据中继已开启 · 关闭"
+                            } else {
+                                "成员数据中继已关闭 · 开启"
+                            }
+                        },
+                        move || {
+                            let enabled = ui.state.with_untracked(|state| {
+                                state
+                                    .links
+                                    .current
+                                    .as_ref()
+                                    .is_some_and(|links| links.member_data_relay_enabled)
+                            });
+                            ui.send(node::Action::MemberDataRelayEnabled(!enabled));
+                        },
+                    )
+                },
+            ))
+            .child(when(
+                move || relay_availability.get() == Some(false),
+                move || text("本机资源设置已关闭成员数据中继。"),
+            ))
+            .child(when(
+                move || has_no_peers.get(),
+                move || text("当前网络还没有其他已准入设备。"),
+            ))
+            .child(each(
+                peer_keys,
+                |key| (format!("{:?}", key.0), key.1),
+                move |key, _| self.row(ui, key),
+            ))
+            .into_element()
     }
 
-    fn row(
-        self,
-        ui: Ui,
-        network: NetworkAnchor,
-        link: &MemberLink,
-        ping: Option<&Ping>,
-        label: String,
-        devices: &[node::Device],
-    ) -> AnyElement {
-        let peer = link.peer;
-        let key = (network, peer);
-        let expanded = self.expanded.get() == Some(key);
-        let mut row = view().gap_2().child(text(label));
-        let mut actions = view().flex_row().flex_wrap().gap_2();
-        if let Some(session) = &link.session {
-            let selected = session.paths.iter().find(|path| path.selected).map_or_else(
-                || "当前未选中数据路径".to_owned(),
-                |path| format!("当前选中{}", path_label(path, devices)),
-            );
-            row = row.child(text(format!(
-                "1 条会话 · {} 条数据路径 · {selected}",
-                session.paths.len()
-            )));
-            actions = actions.child(control(
-                if expanded {
-                    "收起路径"
-                } else {
-                    "展开路径"
-                },
+    fn row(self, ui: Ui, key: ReadSignal<(NetworkAnchor, EndpointId)>) -> AnyElement {
+        // `each` keys this row by `(network, peer)`, which stay fixed for these controls.
+        let (network, peer) = key.get_untracked();
+        let peer_id = peer.to_string();
+        let has_session = computed(move || {
+            ui.state.with(|state| {
+                state
+                    .links
+                    .peer_link(network, peer)
+                    .is_some_and(|link| link.session.is_some())
+            })
+        });
+        let running = computed(move || {
+            ui.state.with(|state| {
+                state
+                    .links
+                    .pings
+                    .get(&peer)
+                    .is_some_and(|ping| ping.active_run.is_some())
+            })
+        });
+        let expanded = computed(move || self.expanded.get() == Some((network, peer)));
+        let path_ids = computed(move || {
+            ui.state.with(|state| {
+                state
+                    .links
+                    .peer_link(network, peer)
+                    .and_then(|link| link.session.as_ref())
+                    .map(|session| session.paths.iter().map(|path| path.id.clone()).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            })
+        });
+        let has_ping_line = computed(move || {
+            ui.state.with(|state| {
+                state
+                    .links
+                    .pings
+                    .get(&peer)
+                    .is_some_and(|ping| ping.last.is_some() || ping.active_run.is_some())
+            })
+        });
+
+        let actions = view()
+            .flex_row()
+            .flex_wrap()
+            .gap_2()
+            .child(when(
+                move || has_session.get(),
                 move || {
-                    self.expanded.set(if expanded { None } else { Some(key) });
+                    control(
+                        move || if expanded.get() { "收起路径" } else { "展开路径" },
+                        move || {
+                            let current = self.expanded.get_untracked() == Some((network, peer));
+                            self.expanded.set(if current { None } else { Some((network, peer)) });
+                        },
+                    )
+                },
+            ))
+            .child(control(
+                move || if running.get() { "停止 Ping" } else { "Ping" },
+                move || {
+                    let active = ui.state.with_untracked(|state| {
+                        state
+                            .links
+                            .pings
+                            .get(&peer)
+                            .is_some_and(|ping| ping.active_run.is_some())
+                    });
+                    if active {
+                        ui.send(node::Action::StopPing(network, peer));
+                    } else {
+                        ui.send(node::Action::StartPing(network, peer));
+                    }
                 },
             ));
-        } else {
-            row = row.child(text("0 条会话 · 0 条数据路径 · 当前无连接"));
-        }
-        let running = ping.is_some_and(|ping| ping.task.is_some());
-        if running {
-            actions = actions.child(control("停止 Ping", move || {
-                ui.send(node::Action::StopPing(network, peer))
-            }));
-        } else {
-            actions = actions.child(control("Ping", move || {
-                ui.send(node::Action::StartPing(network, peer))
-            }));
-        }
-        row = row.child(actions);
-        if expanded && let Some(session) = &link.session {
-            for path in &session.paths {
-                let selected = if path.selected { " · 已选中" } else { "" };
-                let kind = path_label(path, devices);
-                let rtt = path
-                    .quality
-                    .rtt_us
-                    .map_or_else(|| "—".into(), |us| format!("{:.1} ms", us as f64 / 1000.0));
-                let lost = path
-                    .quality
-                    .lost_packets
-                    .map_or_else(|| "—".into(), |packets| format!("{packets} 包"));
-                row = row.child(text(format!(
-                    "路径 {} · {kind}{selected} · RTT {rtt} · 累计丢包 {lost}",
-                    path.id
-                )));
-            }
-        }
-        if let Some(result) = ping.and_then(|ping| ping.last.as_ref()) {
-            row = row.child(text(ping_message(result)));
-        } else if running {
-            row = row.child(text("Ping 进行中…"));
-        }
-        row.into_element()
+
+        view()
+            .gap_2()
+            .child(text(move || {
+                ui.state
+                    .with(|state| peer_label(&state.devices, &peer_id))
+            }))
+            .child(text(move || {
+                ui.state
+                    .with(|state| peer_session_summary(state, network, peer))
+            }))
+            .child(actions)
+            .child(when(
+                move || expanded.get() && has_session.get(),
+                move || {
+                    each(path_ids, String::clone, move |path_id, _| {
+                        let id = path_id.get_untracked();
+                        text(move || {
+                            ui.state
+                                .with(|state| peer_path_line(state, network, peer, &id))
+                        })
+                    })
+                },
+            ))
+            .child(when(
+                move || has_ping_line.get(),
+                move || text(move || ui.state.with(|state| peer_ping_line(state, peer))),
+            ))
+            .into_element()
     }
 }
 
-fn path_label(path: &miopunch_native_probe::native_client::MemberLinkPath, devices: &[node::Device]) -> String {
+fn peer_session_summary(state: &node::Snapshot, network: NetworkAnchor, peer: EndpointId) -> String {
+    let Some(link) = state.links.peer_link(network, peer) else {
+        return "0 条会话 · 0 条数据路径 · 当前无连接".into();
+    };
+    let Some(session) = &link.session else {
+        return "0 条会话 · 0 条数据路径 · 当前无连接".into();
+    };
+    let selected = session.paths.iter().find(|path| path.selected).map_or_else(
+        || "当前未选中数据路径".to_owned(),
+        |path| {
+            let label = path_label(path, &state.devices);
+            if let Some(rtt_us) = path.quality.rtt_us {
+                format!("当前选中{label} · RTT {}", format_rtt_us(rtt_us))
+            } else {
+                format!("当前选中{label}")
+            }
+        },
+    );
+    format!(
+        "1 条会话 · {} 条数据路径 · {selected}",
+        session.paths.len()
+    )
+}
+
+fn peer_path_line(
+    state: &node::Snapshot,
+    network: NetworkAnchor,
+    peer: EndpointId,
+    path_id: &str,
+) -> String {
+    let Some(path) = state
+        .links
+        .peer_link(network, peer)
+        .and_then(|link| link.session.as_ref())
+        .and_then(|session| session.paths.iter().find(|path| path.id == path_id))
+    else {
+        return String::new();
+    };
+    let selected = if path.selected { " · 已选中" } else { "" };
+    let kind = path_label(path, &state.devices);
+    let rtt = path
+        .quality
+        .rtt_us
+        .map_or_else(|| "—".into(), format_rtt_us);
+    let lost = format_lost_packets(path.quality.lost_packets);
+    format!("路径 {} · {kind}{selected} · RTT {rtt} · 累计丢包 {lost}", path.id)
+}
+
+fn peer_ping_line(state: &node::Snapshot, peer: EndpointId) -> String {
+    match state.links.pings.get(&peer) {
+        Some(Ping {
+            last: Some(result), ..
+        }) => ping_message(result),
+        Some(Ping {
+            active_run: Some(_),
+            last: None,
+            ..
+        }) => "Ping 进行中…".into(),
+        _ => String::new(),
+    }
+}
+
+fn path_label(path: &MemberLinkPath, devices: &[node::Device]) -> String {
     if let Some(via) = path.relay_via {
         return format!("经 {} 中继", peer_label(devices, &via.to_string()));
     }
     match path.kind {
         MemberPathKind::Direct => "直连".into(),
         MemberPathKind::Relay => "中继".into(),
+    }
+}
+
+fn format_rtt_us(us: u64) -> String {
+    format!("{:.1} ms", us as f64 / 1000.0)
+}
+
+fn format_lost_packets(lost: Option<u64>) -> String {
+    lost.map_or_else(|| "—".into(), |packets| format!("{packets} 包"))
+}
+
+fn ping_stage_label(stage: MemberPingStage) -> &'static str {
+    match stage {
+        MemberPingStage::Ready => "检查节点",
+        MemberPingStage::Connect => "取得会话",
+        MemberPingStage::OpenStream => "打开业务流",
+        MemberPingStage::Send => "发送请求",
+        MemberPingStage::Response => "等待响应",
     }
 }
 
@@ -378,17 +799,9 @@ fn ping_message(result: &MemberPing) -> String {
         None => "",
     };
     if let Some(failure) = &result.failure {
-        let stage = match failure.stage {
-            MemberPingStage::Ready => "检查节点",
-            MemberPingStage::Connect => "取得会话",
-            MemberPingStage::OpenStream => "打开业务流",
-            MemberPingStage::Send => "发送请求",
-            MemberPingStage::Response => "等待响应",
-        };
-        format!(
-            "Ping #{request} 失败{connection} · 总耗时 {total} · {stage} · {}",
-            failure.reason
-        )
+        let stage = ping_stage_label(failure.stage);
+        let reason = sanitize_diagnostic_text(&failure.reason);
+        format!("Ping #{request} 失败{connection} · 总耗时 {total} · {stage} · {reason}")
     } else {
         let response = result
             .response_time
@@ -399,4 +812,416 @@ fn ping_message(result: &MemberPing) -> String {
 
 fn milliseconds(duration: Duration) -> String {
     format!("{:.1} ms", duration.as_secs_f64() * 1000.0)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use miopunch_native_probe::native_client::{
+        MemberLinkSession, MemberPathQuality, MemberPingFailure,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(crate) fn test_peer(index: usize) -> EndpointId {
+        const KEYS: &[&str] = &[
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+            "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+        ];
+        KEYS[index % KEYS.len()]
+            .parse()
+            .expect("valid RFC 8032 Ed25519 endpoint id")
+    }
+
+    pub(crate) fn test_network(index: usize) -> NetworkAnchor {
+        let root = test_peer(index).to_string();
+        let genesis = format!("{:064x}", index + 1);
+        serde_json::from_value(serde_json::json!({
+            "root": root,
+            "genesis": genesis,
+        }))
+        .expect("valid test NetworkAnchor")
+    }
+
+    fn make_links(
+        network: NetworkAnchor,
+        peer: EndpointId,
+        session: Option<MemberLinkSession>,
+    ) -> MemberLinks {
+        MemberLinks {
+            network,
+            peers: vec![MemberLink {
+                peer,
+                display_name: Some("Peer-B".into()),
+                session,
+            }],
+            member_data_relay_enabled: true,
+            member_data_relay_available: true,
+        }
+    }
+
+    fn make_session(kind: MemberPathKind, rtt_us: u64, lost: u64) -> MemberLinkSession {
+        MemberLinkSession {
+            id: Some("sess-1".into()),
+            paths: vec![MemberLinkPath {
+                id: "p1".into(),
+                kind,
+                selected: true,
+                relay_via: None,
+                quality: MemberPathQuality {
+                    rtt_us: Some(rtt_us),
+                    lost_packets: Some(lost),
+                },
+            }],
+        }
+    }
+
+    fn make_ping_ok(network: NetworkAnchor, request_id: usize, rtt_ms: u64) -> MemberPing {
+        MemberPing {
+            request_id,
+            network,
+            session_id: Some("sess-1".into()),
+            acquisition: Some(MemberAcquisition::Reused),
+            total_time: Duration::from_millis(rtt_ms + 2),
+            response_time: Some(Duration::from_millis(rtt_ms)),
+            failure: None,
+        }
+    }
+
+    fn make_ping_err(network: NetworkAnchor, request_id: usize, reason: &str) -> MemberPing {
+        MemberPing {
+            request_id,
+            network,
+            session_id: None,
+            acquisition: Some(MemberAcquisition::Started {
+                local_attempt_id: Some(1),
+            }),
+            total_time: Duration::from_millis(55),
+            response_time: None,
+            failure: Some(MemberPingFailure {
+                stage: MemberPingStage::Response,
+                reason: reason.into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn apply_ping_round_updates_current_links_and_last_ping_atomically() {
+        let network = test_network(1);
+        let peer = test_peer(2);
+        let mut snapshot = Snapshot::default();
+        snapshot.refresh(Some(make_links(network, peer, None)), None);
+        snapshot.pings.insert(
+            peer,
+            Ping {
+                active_run: Some(7),
+                last: None,
+                error_seq: None,
+            },
+        );
+
+        let relay_links = make_links(
+            network,
+            peer,
+            Some(make_session(MemberPathKind::Relay, 42_500, 1)),
+        );
+        let ping1 = make_ping_ok(network, 1, 41);
+        assert!(snapshot.apply_ping_round(network, peer, 7, ping1.clone(), relay_links.clone()));
+        assert_eq!(snapshot.current, Some(relay_links));
+        assert_eq!(snapshot.pings.get(&peer).and_then(|p| p.last.clone()), Some(ping1));
+
+        // Second round switches to direct path and updates RTT/loss immediately.
+        let direct_links = make_links(
+            network,
+            peer,
+            Some(make_session(MemberPathKind::Direct, 3_400, 1)),
+        );
+        let ping2 = make_ping_ok(network, 2, 3);
+        assert!(snapshot.apply_ping_round(network, peer, 7, ping2.clone(), direct_links.clone()));
+        assert_eq!(snapshot.current, Some(direct_links));
+        assert_eq!(snapshot.pings.get(&peer).and_then(|p| p.last.clone()), Some(ping2));
+    }
+
+    #[test]
+    fn apply_ping_round_updates_links_even_on_failure_and_ignores_stopped_run() {
+        let network = test_network(3);
+        let peer = test_peer(4);
+        let mut snapshot = Snapshot::default();
+        let initial_links = make_links(
+            network,
+            peer,
+            Some(make_session(MemberPathKind::Direct, 5_000, 0)),
+        );
+        snapshot.refresh(Some(initial_links), None);
+        snapshot.pings.insert(
+            peer,
+            Ping {
+                active_run: Some(9),
+                last: None,
+                error_seq: None,
+            },
+        );
+
+        let degraded_links = make_links(network, peer, None);
+        let err_ping = make_ping_err(network, 1, "timeout waiting for pong");
+        assert!(snapshot.apply_ping_round(network, peer, 9, err_ping.clone(), degraded_links.clone()));
+        assert_eq!(snapshot.current, Some(degraded_links));
+        assert_eq!(snapshot.pings.get(&peer).and_then(|p| p.last.clone()), Some(err_ping.clone()));
+
+        // Simulate user clicking Stop: active_run cleared, late probe must not overwrite last or current.
+        snapshot.pings.get_mut(&peer).unwrap().active_run = None;
+        let stale_links = make_links(
+            network,
+            peer,
+            Some(make_session(MemberPathKind::Relay, 99_000, 5)),
+        );
+        let late_ping = make_ping_ok(network, 2, 99);
+        assert!(!snapshot.apply_ping_round(network, peer, 9, late_ping, stale_links));
+        assert_eq!(snapshot.pings.get(&peer).and_then(|p| p.last.clone()), Some(err_ping));
+        assert!(snapshot.current.as_ref().unwrap().peers[0].session.is_none());
+    }
+
+    #[tokio::test]
+    async fn controller_ping_refreshes_links_each_round_and_stop_cancels_wait_preserving_last() {
+        let network = test_network(5);
+        let peer = test_peer(6);
+        let view = Arc::new(Mutex::new(node::Snapshot::default()));
+        view.lock()
+            .unwrap()
+            .links
+            .refresh(Some(make_links(network, peer, None)), None);
+
+        let round = Arc::new(AtomicUsize::new(0));
+        let round_probe = round.clone();
+        let mut controller = Controller::new_without_log();
+        controller.start_ping_with(
+            view.clone(),
+            network,
+            peer,
+            Duration::from_secs(60),
+            move || {
+                let n = round_probe.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    let links = make_links(
+                        network,
+                        peer,
+                        Some(make_session(MemberPathKind::Direct, 4_200, 0)),
+                    );
+                    let ping = make_ping_ok(network, n, 4);
+                    (ping, links)
+                }
+            },
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if view
+                    .lock()
+                    .unwrap()
+                    .links
+                    .pings
+                    .get(&peer)
+                    .and_then(|p| p.last.as_ref())
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("first ping round completes promptly");
+
+        {
+            let guard = view.lock().unwrap();
+            let session = guard.links.peer_link(network, peer).and_then(|l| l.session.as_ref());
+            assert!(session.is_some(), "current links must be updated immediately after ping round");
+            assert_eq!(
+                session.unwrap().paths[0].quality.rtt_us,
+                Some(4_200)
+            );
+            assert_eq!(
+                guard.links.pings.get(&peer).and_then(|p| p.last.as_ref()).map(|p| p.request_id),
+                Some(1)
+            );
+        }
+
+        // Stop cancels the 60s wait immediately while preserving the latest ping result & links.
+        controller.stop_ping(&view, network, peer);
+        let started_shutdown = Instant::now();
+        controller.tasks.shutdown().await;
+        assert!(
+            started_shutdown.elapsed() < Duration::from_secs(1),
+            "stop_ping must abort pending interval wait immediately"
+        );
+        let guard = view.lock().unwrap();
+        let ping = guard.links.pings.get(&peer).expect("ping entry retained");
+        assert!(ping.active_run.is_none());
+        assert_eq!(ping.last.as_ref().map(|p| p.request_id), Some(1));
+        assert!(guard.links.peer_link(network, peer).and_then(|l| l.session.as_ref()).is_some());
+    }
+
+    #[test]
+    fn ping_message_redacts_inline_and_spaced_secrets() {
+        let network = test_network(0);
+        let ping = make_ping_err(
+            network,
+            7,
+            "dial failed token: spaced_secret Authorization: Bearer shorttok miopunch://invite/LEAK",
+        );
+        let rendered = ping_message(&ping);
+        for forbidden in ["spaced_secret", "shorttok", "LEAK", "miopunch://invite/"] {
+            assert!(
+                !rendered.contains(forbidden),
+                "secret `{forbidden}` leaked in `{rendered}`"
+            );
+        }
+        assert!(rendered.contains("token: [已隐藏]"));
+        assert!(rendered.contains("Authorization: [已隐藏]"));
+        assert!(rendered.contains("[已隐藏链接]"));
+    }
+
+    #[test]
+    fn multi_peer_diagnostic_binds_route_rtt_and_selected_loss_per_peer() {
+        let network = test_network(0);
+        let peer_a = test_peer(1);
+        let peer_b = test_peer(2);
+        let devices = vec![
+            node::Device {
+                id: peer_a.to_string(),
+                display_name: Some("Alpha".into()),
+                own: false,
+                administrator: false,
+            },
+            node::Device {
+                id: peer_b.to_string(),
+                display_name: Some("Beta".into()),
+                own: false,
+                administrator: false,
+            },
+        ];
+
+        // Peer A has direct selected path with no path RTT yet and 0 selected drops (inactive relay has 7 drops).
+        // Peer B has relay selected path with 45.0 ms RTT, 2 drops, AND a fast 9 ms Ping RTT.
+        let mut snapshot = Snapshot::default();
+        snapshot.refresh(
+            Some(MemberLinks {
+                network,
+                peers: vec![
+                    MemberLink {
+                        peer: peer_a,
+                        display_name: Some("Alpha".into()),
+                        session: Some(MemberLinkSession {
+                            id: Some("sess-a".into()),
+                            paths: vec![
+                                MemberLinkPath {
+                                    id: "a-relay".into(),
+                                    kind: MemberPathKind::Relay,
+                                    selected: false,
+                                    relay_via: None,
+                                    quality: MemberPathQuality {
+                                        rtt_us: Some(80_000),
+                                        lost_packets: Some(7),
+                                    },
+                                },
+                                MemberLinkPath {
+                                    id: "a-direct".into(),
+                                    kind: MemberPathKind::Direct,
+                                    selected: true,
+                                    relay_via: None,
+                                    quality: MemberPathQuality {
+                                        rtt_us: None,
+                                        lost_packets: Some(0),
+                                    },
+                                },
+                            ],
+                        }),
+                    },
+                    MemberLink {
+                        peer: peer_b,
+                        display_name: Some("Beta".into()),
+                        session: Some(make_session(MemberPathKind::Relay, 45_000, 2)),
+                    },
+                ],
+                member_data_relay_enabled: true,
+                member_data_relay_available: true,
+            }),
+            None,
+        );
+        snapshot.set_test_ping_running(peer_b, 1);
+        let current = snapshot.current.clone().unwrap();
+        assert!(snapshot.apply_ping_round(network, peer_b, 1, make_ping_ok(network, 1, 9), current));
+
+        let diag = snapshot.diagnostic(&devices);
+        assert!(
+            diag.link_line.contains("会话 2/2"),
+            "unexpected link_line: {}",
+            diag.link_line
+        );
+        // Peer A must stay RTT — and 0 包 (neither Peer B's 9 ms Ping RTT nor inactive relay's 7 drops).
+        assert!(
+            diag.link_line.contains("直连, RTT —, 丢包 0 包"),
+            "peer A contaminated in link_line: {}",
+            diag.link_line
+        );
+        assert!(
+            diag.link_line.contains("中继, RTT 45.0 ms, 丢包 2 包"),
+            "peer B missing or wrong in link_line: {}",
+            diag.link_line
+        );
+        assert!(!diag.link_line.contains("9.0 ms"));
+        assert!(!diag.link_line.contains("7 包"));
+    }
+
+    #[test]
+    fn latest_error_tracks_recency_and_clears_when_ping_recovers() {
+        let network = test_network(0);
+        let peer = test_peer(1);
+        let mut node_state = node::Snapshot::default();
+        let links = make_links(
+            network,
+            peer,
+            Some(make_session(MemberPathKind::Direct, 2_500, 0)),
+        );
+        node_state.links.refresh(Some(links.clone()), None);
+        node_state.links.set_test_ping_running(peer, 1);
+
+        // 1. Ping fails, then user stops Ping.
+        assert!(node_state.links.apply_ping_round(
+            network,
+            peer,
+            1,
+            make_ping_err(network, 1, "first ping failure"),
+            links.clone(),
+        ));
+        node_state.links.stop_test_ping(peer);
+        let summary1 = diagnostics::Summary::from_snapshot(&node_state);
+        assert!(
+            summary1
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("first ping failure"))
+        );
+
+        // 2. A newer node error must override the older stopped failed Ping.
+        node_state.last_error = diagnostics::record_error("newer file permission denied");
+        let summary2 = diagnostics::Summary::from_snapshot(&node_state);
+        assert_eq!(
+            summary2.last_error.as_deref(),
+            Some("newer file permission denied")
+        );
+
+        // 3. Clearing node error falls back to retained ping error until a fresh Ping succeeds.
+        node_state.last_error = None;
+        node_state.links.set_test_ping_running(peer, 2);
+        assert!(node_state.links.apply_ping_round(
+            network,
+            peer,
+            2,
+            make_ping_ok(network, 2, 3),
+            links,
+        ));
+        let summary3 = diagnostics::Summary::from_snapshot(&node_state);
+        assert_eq!(summary3.last_error, None);
+    }
 }

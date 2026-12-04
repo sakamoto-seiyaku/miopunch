@@ -124,27 +124,26 @@ a new receipt layer for routine checks.
 
 ## Native toolchain ABI boundary
 
-The Tauri Linux builder uses a pinned Ubuntu 24.04/WebKitGTK image whose host
-build scripts and proc macros can require GLIBC 2.39. The ordinary host is
-Debian with GLIBC 2.36. An explicit Rust `--target` does **not** isolate Cargo's
-host artifacts under `debug/`; sharing those host outputs across these systems
-can make a later Windows/WASM/native build execute an incompatible cached ELF.
+Containerized Linux builders (such as the now-retired Ubuntu 24.04/WebKitGTK
+Tauri desktop builder) can produce host build scripts and proc macros requiring
+GLIBC 2.39 while the ordinary host runs Debian with GLIBC 2.36. An explicit
+Rust `--target` does **not** isolate Cargo's host artifacts under `debug/`;
+sharing those host outputs across mismatched libc systems can make a later
+Windows/WASM/native build execute an incompatible cached ELF.
 
-`build_desktop_host.py` therefore uses one stable image-identified cache leaf at
-`target/.miopunch-toolchains/tauri-linux/<image>/cargo-target`, under the same
-outer repository cache lease and total disk budget. This is the documented
-different-toolchain isolation exception, never a per-run cache. Do not copy a
-target tree into it. Reuse qualified Linux pins until a real graph input changes.
-The normal Debian/native, Windows cross, WASM and Android graphs retain their
-existing shared locations and profiles.
+Any future different-libc containerized Linux builder must therefore keep one
+stable image-identified cache leaf under `target/.miopunch-toolchains/` inside
+the same outer repository cache lease and total disk budget—never a per-run
+cache, and never by copying `target/`. The normal Debian/native, Windows cross,
+WASM and Android graphs retain their existing shared locations and profiles.
 
-The first Ubuntu graph exposed this incompatibility during Windows integration.
-Its accepted executable is retained. Repair of the existing host cache is limited
-to an inventoried set of incompatible host fingerprint metadata, archived before
-invalidation and checked against host-visible processes. Dependency libraries,
-executables and immutable pins are preserved; Cargo regenerates the invalid
-entries with the baseline toolchain when needed. Never repair this by repeatedly
-cleaning whichever package fails next, changing Rust flags, or deleting `deps/`.
+If an incompatible host build script or proc-macro artifact is ever introduced,
+repair is limited to the inventoried incompatible host fingerprint metadata,
+archived before invalidation and checked against host-visible processes.
+Dependency libraries, executables and immutable pins are preserved; Cargo
+regenerates the invalid entries with the baseline toolchain when needed. Never
+repair this by repeatedly cleaning whichever package fails next, changing Rust
+flags, or deleting `deps/`.
 
 ## Immutable artifact storage
 

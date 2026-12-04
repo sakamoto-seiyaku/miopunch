@@ -12,7 +12,13 @@ use nsh_core::{
 };
 use tokio::sync::oneshot;
 
-use crate::{Ui, control, node, peer_label};
+use crate::{
+    Ui, control,
+    diagnostics::{
+        self, DiagnosticError, ServiceDiagnostic, ServiceSlot, sanitize_diagnostic_text,
+    },
+    node, peer_label,
+};
 
 pub(crate) enum Action {
     Enable(bool),
@@ -68,6 +74,7 @@ impl Action {
 pub(crate) struct ViewState {
     input: DesktopInputStatus,
     error: Option<String>,
+    latest_error: Option<DiagnosticError>,
 }
 
 impl ViewState {
@@ -77,7 +84,48 @@ impl ViewState {
         }
         Self {
             input: client.desktop_input_status(),
-            error,
+            error: error.map(|reason| sanitize_diagnostic_text(&reason)),
+            latest_error: None,
+        }
+    }
+
+    pub(crate) fn sync_error_from(&mut self, previous: &Self, devices: &[node::Device]) {
+        let current = self
+            .error
+            .clone()
+            .or_else(|| self.input.drop_error.clone())
+            .or_else(|| {
+                self.input.handoff_issue.map(|(peer, issue)| {
+                    format!(
+                        "{} · {}",
+                        peer_label(devices, &peer.to_string()),
+                        issue_text(issue)
+                    )
+                })
+            });
+        self.latest_error = diagnostics::sync_error(previous.latest_error.as_ref(), current);
+    }
+
+    pub(crate) fn diagnostic(&self, devices: &[node::Device]) -> ServiceDiagnostic {
+        let status = if let Some(target) = self.input.controlling {
+            format!("控制 {}", peer_label(devices, &target.to_string()))
+        } else if let Some(controller) = self.input.controlled_by {
+            format!("受控于 {}", peer_label(devices, &controller.to_string()))
+        } else if !self.input.capable {
+            "不可用".into()
+        } else if !self.input.available {
+            "桌面未解锁".into()
+        } else if self.input.enabled {
+            format!("开(允许 {})", self.input.permitted_members.len())
+        } else {
+            "关".into()
+        };
+        ServiceDiagnostic {
+            slot: ServiceSlot {
+                name: "键鼠",
+                status,
+            },
+            error: self.latest_error.clone(),
         }
     }
 }
@@ -156,7 +204,10 @@ impl Panel {
                 .into_element();
         }
         if let Some(error) = &status.drop_error {
-            pane = pane.child(text(format!("文件投放失败：{error}")));
+            pane = pane.child(text(format!(
+                "文件投放失败：{}",
+                sanitize_diagnostic_text(error)
+            )));
         }
         if let Some((peer, issue)) = status.handoff_issue {
             pane = pane.child(text(format!(
@@ -636,7 +687,7 @@ fn snap(placements: &mut [Placement], index: usize, tolerance: i32) {
     }
 }
 
-fn issue_text(issue: DesktopInputIssue) -> &'static str {
+pub(crate) fn issue_text(issue: DesktopInputIssue) -> &'static str {
     use DesktopInputIssue::*;
     match issue {
         Unavailable => "对端桌面暂不可用",

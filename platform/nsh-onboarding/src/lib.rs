@@ -1,9 +1,10 @@
 #[cfg(windows)]
 mod desktop_input;
 mod clipboard;
+mod diagnostics;
 #[cfg(any(windows, test))]
 mod file_picker;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod links;
 mod node;
 #[cfg(windows)]
@@ -67,7 +68,7 @@ fn decode_qr(width: usize, height: usize, gray: &[u8]) -> Option<String> {
 #[derive(Clone, Copy)]
 struct Ui {
     worker: &'static Worker,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     owner: Owner,
     state: Signal<Snapshot>,
     draft: Signal<String>,
@@ -78,7 +79,7 @@ struct Ui {
     confirmation: Signal<Option<(String, DeviceAction)>>,
     #[cfg(windows)]
     desktop_input: desktop_input::Panel,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     links: links::Panel,
     #[cfg(target_os = "android")]
     recovery_exported: Signal<bool>,
@@ -94,7 +95,7 @@ enum Tab {
     #[cfg(windows)]
     DesktopInput,
     Clipboard,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     Links,
 }
 
@@ -305,11 +306,11 @@ impl Ui {
             self.state
                 .with(|state| self.desktop_input.open(self, state));
         }));
-        let tabs = tabs.child(control("剪贴板", move || self.tab.set(Tab::Clipboard)));
-        #[cfg(windows)]
         let tabs = tabs
             .flex_wrap()
-            .child(control("链路信息", move || self.tab.set(Tab::Links)));
+            .child(control("剪贴板", move || self.tab.set(Tab::Clipboard)));
+        #[cfg(any(windows, test))]
+        let tabs = tabs.child(control("链路信息", move || self.tab.set(Tab::Links)));
         let active_tab = computed(move || {
             let tab = self.tab.get();
             if tab == Tab::Add && !self.state.with(|state| state.administrator) {
@@ -321,6 +322,7 @@ impl Ui {
         view()
             .gap_3()
             .child(tabs)
+            .child(diagnostics::strip(self))
             .child(dynamic(move || self.ready_page(active_tab.get())))
             .into_element()
     }
@@ -370,16 +372,8 @@ impl Ui {
                     )
                 })
             }
-            #[cfg(windows)]
-            Tab::Links => {
-                let data = computed(move || {
-                    self.state
-                        .with(|state| (state.links.clone(), state.devices.clone()))
-                });
-                dynamic(move || {
-                    data.with(|(links, devices)| self.links.render(self, links, devices))
-                })
-            }
+            #[cfg(any(windows, test))]
+            Tab::Links => self.links.render(self),
         }
     }
 
@@ -636,7 +630,7 @@ pub fn App() -> impl IntoElement {
     };
     let ui = Ui {
         worker: worker(base),
-        #[cfg(windows)]
+        #[cfg(any(windows, test))]
         owner: Owner::current(),
         state: signal(Snapshot::default()),
         draft: signal(String::new()),
@@ -647,7 +641,7 @@ pub fn App() -> impl IntoElement {
         confirmation: signal(None),
         #[cfg(windows)]
         desktop_input: desktop_input::Panel::new(),
-        #[cfg(windows)]
+        #[cfg(any(windows, test))]
         links: links::Panel::new(),
         #[cfg(target_os = "android")]
         recovery_exported: signal(false),
@@ -803,6 +797,11 @@ fn shell_path(path: &std::path::Path) -> PathBuf {
     };
     spelling.push(parts.as_path());
     spelling.into()
+}
+
+#[cfg(all(not(windows), test))]
+fn shell_path(path: &std::path::Path) -> PathBuf {
+    path.to_owned()
 }
 
 fn platform_data() -> Option<PathBuf> {
