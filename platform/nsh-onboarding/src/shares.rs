@@ -1,9 +1,15 @@
-use std::path::PathBuf;
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
+#[cfg(windows)]
+use miopunch_native_probe::native_client::FileSelection;
 use miopunch_native_probe::{
     file_transfer::{FileError, FileState, FileTaskStatus},
     native_client::{
-        ClientError, FileReceiveFolder, FileSelection, FileShareItem, FileShareItemOutcome,
+        ClientError, FileReceiveFolder, FileShareItem, FileShareItemOutcome,
         FileShareStatus, NativeClient, OwnedFileSelection,
     },
 };
@@ -14,19 +20,30 @@ use nsh_core::{
 };
 use tokio::sync::oneshot;
 
+#[cfg(windows)]
+use crate::windows_share::IncomingSelection;
 use crate::{
     Ui, control,
     diagnostics::{
         self, DiagnosticError, ServiceDiagnostic, ServiceSlot, sanitize_diagnostic_text,
     },
     file_picker, peer_label, shell_path,
-    windows_share::IncomingSelection,
 };
+
+const RATE_WINDOW: Duration = Duration::from_secs(6);
+const MIN_RATE_SPAN: Duration = Duration::from_millis(100);
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct SelectionRef {
     id: u64,
     names: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum ErrorKey {
+    ReceiveFolder,
+    Task(String),
+    ShareItem(u64, usize),
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -37,50 +54,40 @@ pub(crate) struct Snapshot {
     shares: Vec<FileShareStatus>,
     receive_folder: Option<Result<(FileReceiveFolder, PathBuf), String>>,
     tasks: Vec<FileTaskStatus>,
+    task_rates: BTreeMap<String, u64>,
+    active_errors: BTreeMap<ErrorKey, DiagnosticError>,
     latest_error: Option<DiagnosticError>,
 }
 
+fn all_tasks<'a>(
+    tasks: &'a [FileTaskStatus],
+    shares: &'a [FileShareStatus],
+) -> impl Iterator<Item = &'a FileTaskStatus> {
+    tasks.iter().chain(shares.iter().flat_map(|share| {
+        share.items.iter().filter_map(|item| match &item.outcome {
+            FileShareItemOutcome::Task { status } => Some(status.as_ref()),
+            _ => None,
+        })
+    }))
+}
+
 impl Snapshot {
-    fn current_error_text(&self) -> Option<String> {
-        for task in &self.tasks {
-            if let Some(error) = task_error(task) {
-                return Some(error);
+    pub(crate) fn active_rate(&self) -> u64 {
+        let mut seen = BTreeSet::new();
+        let mut total = 0u64;
+        for task in all_tasks(&self.tasks, &self.shares) {
+            if task.state.active() && seen.insert(task.id.as_str()) {
+                total = total.saturating_add(self.task_rates.get(&task.id).copied().unwrap_or(0));
             }
         }
-        for share in &self.shares {
-            for item in &share.items {
-                match &item.outcome {
-                    FileShareItemOutcome::Task { status } => {
-                        if let Some(error) = task_error(status) {
-                            return Some(error);
-                        }
-                    }
-                    FileShareItemOutcome::InvalidSource { detail } => {
-                        return Some(format!(
-                            "源文件不可读 · {}",
-                            sanitize_diagnostic_text(detail)
-                        ));
-                    }
-                    FileShareItemOutcome::FailedToStart { reason } => {
-                        return Some(sanitize_diagnostic_text(&reason.to_string()));
-                    }
-                    FileShareItemOutcome::Queued { .. }
-                    | FileShareItemOutcome::NotStarted { .. } => {}
-                }
-            }
-        }
-        if let Some(Err(error)) = &self.receive_folder {
-            return Some(sanitize_diagnostic_text(error));
-        }
-        None
+        total
     }
 
-    pub(crate) fn sync_error_from(&mut self, previous: &Self) {
-        self.latest_error =
-            diagnostics::sync_error(previous.latest_error.as_ref(), self.current_error_text());
+    pub(crate) fn rate_for(&self, task_id: &str) -> Option<u64> {
+        self.task_rates.get(task_id).copied()
     }
 
-    pub(crate) fn diagnostic(&self) -> ServiceDiagnostic {
+    fn counts(&self) -> (usize, usize) {
         let mut active = 0usize;
         let mut total = self.tasks.len();
 
@@ -99,15 +106,180 @@ impl Snapshot {
                 }
             }
         }
+        (active, total)
+    }
+
+    fn referenced_peers(&self) -> Vec<String> {
+        let mut peers = Vec::new();
+        let mut push_unique = |peer: &str| {
+            if !peer.is_empty() && !peers.iter().any(|existing| existing == peer) {
+                peers.push(peer.to_owned());
+            }
+        };
+        for task in &self.tasks {
+            if task.state.active() || task.state == FileState::Paused {
+                push_unique(&task.peer);
+            }
+        }
+        for share in &self.shares {
+            push_unique(&share.peer);
+        }
+        for task in &self.tasks {
+            push_unique(&task.peer);
+        }
+        for target in &self.targets {
+            push_unique(target);
+        }
+        peers
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        receiving: bool,
+        targets: Vec<String>,
+        shares: Vec<FileShareStatus>,
+        tasks: Vec<FileTaskStatus>,
+        task_rates: BTreeMap<String, u64>,
+    ) -> Self {
+        let mut snapshot = Self {
+            selection: None,
+            targets,
+            receiving,
+            shares,
+            receive_folder: Some(Ok((
+                FileReceiveFolder::SystemDownloads,
+                PathBuf::from("/tmp/downloads"),
+            ))),
+            tasks,
+            task_rates,
+            active_errors: BTreeMap::new(),
+            latest_error: None,
+        };
+        snapshot.sync_error_from(&Self::default());
+        snapshot
+    }
+
+    fn collect_errors(&self) -> Vec<(ErrorKey, String)> {
+        let mut errors = Vec::new();
+        if let Some(Err(error)) = &self.receive_folder {
+            errors.push((ErrorKey::ReceiveFolder, sanitize_diagnostic_text(error)));
+        }
+        for task in &self.tasks {
+            if let Some(error) = task_error(task) {
+                errors.push((ErrorKey::Task(task.id.clone()), error));
+            }
+        }
+        for share in &self.shares {
+            for item in &share.items {
+                if let Some(error) = share_item_diagnostic_error(&item.outcome) {
+                    errors.push((ErrorKey::ShareItem(share.id, item.entry_id), error));
+                }
+            }
+        }
+        errors
+    }
+
+    pub(crate) fn sync_error_from(&mut self, previous: &Self) {
+        let mut active = BTreeMap::new();
+        for (key, raw) in self.collect_errors() {
+            if let Some(error) = diagnostics::sync_error(previous.active_errors.get(&key), Some(raw))
+            {
+                active.insert(key, error);
+            }
+        }
+        self.latest_error = active.values().max_by_key(|error| error.seq).cloned();
+        self.active_errors = active;
+    }
+
+    pub(crate) fn diagnostic(&self) -> ServiceDiagnostic {
+        let (active, total) = self.counts();
         let toggle = if self.receiving { "开" } else { "关" };
+        let rate = self.active_rate();
+        let status = if active > 0 && rate > 0 {
+            format!("{toggle}(活动 {active}/总 {total} · {})", format_rate(rate))
+        } else {
+            format!("{toggle}(活动 {active}/总 {total})")
+        };
         ServiceDiagnostic {
             slot: ServiceSlot {
                 name: "文件",
-                status: format!("{toggle}(活动 {active}/总 {total})"),
+                status,
             },
             error: self.latest_error.clone(),
         }
     }
+}
+
+#[derive(Default)]
+struct RateTracker {
+    samples: BTreeMap<String, VecDeque<(Instant, u64)>>,
+}
+
+impl RateTracker {
+    fn update(&mut self, now: Instant, tasks: &[(&str, FileState, u64)]) -> BTreeMap<String, u64> {
+        let mut active_ids = BTreeSet::new();
+        let mut rates = BTreeMap::new();
+
+        for &(id, state, bytes) in tasks {
+            if !state.active() {
+                continue;
+            }
+            active_ids.insert(id.to_owned());
+            let history = self.samples.entry(id.to_owned()).or_default();
+            if history.back().is_some_and(|(_, prev)| bytes < *prev) {
+                history.clear();
+            }
+            match history.back_mut() {
+                Some((prev_time, prev_bytes)) if *prev_time >= now => {
+                    *prev_bytes = bytes;
+                }
+                _ => history.push_back((now, bytes)),
+            }
+            while history.len() > 2
+                && now.saturating_duration_since(history[1].0) >= RATE_WINDOW
+            {
+                history.pop_front();
+            }
+            if let (Some(&(first_time, first_bytes)), Some(&(last_time, last_bytes))) =
+                (history.front(), history.back())
+            {
+                let span = last_time.saturating_duration_since(first_time);
+                if span >= MIN_RATE_SPAN {
+                    let delta = last_bytes.saturating_sub(first_bytes);
+                    let rate = (delta as f64 / span.as_secs_f64()).round() as u64;
+                    rates.insert(id.to_owned(), rate);
+                }
+            }
+        }
+
+        self.samples.retain(|id, _| active_ids.contains(id));
+        rates
+    }
+}
+
+pub(crate) fn format_rate(bytes_per_sec: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let value = bytes_per_sec as f64;
+    if bytes_per_sec < 1024 {
+        format!("{bytes_per_sec} B/s")
+    } else if value < MIB {
+        format!("{:.1} KB/s", value / KIB)
+    } else if value < GIB {
+        format!("{:.2} MB/s", value / MIB)
+    } else {
+        format!("{:.2} GB/s", value / GIB)
+    }
+}
+
+fn parent_open_target(path: &Path) -> PathBuf {
+    let normalized = shell_path(path);
+    normalized
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or(normalized)
 }
 
 pub(crate) enum Action {
@@ -136,6 +308,7 @@ pub(crate) enum Action {
 pub(crate) struct Controller {
     selection: Option<(SelectionRef, OwnedFileSelection)>,
     next_selection: u64,
+    rates: RateTracker,
 }
 
 impl Controller {
@@ -201,6 +374,7 @@ impl Controller {
         Ok(())
     }
 
+    #[cfg(windows)]
     pub(crate) async fn select_external(
         &mut self,
         selection: IncomingSelection,
@@ -224,6 +398,7 @@ impl Controller {
         ));
     }
 
+    #[cfg(windows)]
     pub(crate) fn clear_selection(&mut self) {
         self.selection = None;
     }
@@ -251,7 +426,7 @@ impl Controller {
         client.submit_share(peer, files).await
     }
 
-    pub(crate) async fn snapshot(&self, client: &NativeClient) -> Snapshot {
+    pub(crate) async fn snapshot(&mut self, client: &NativeClient) -> Snapshot {
         let mut targets: Vec<_> = client
             .file_targets()
             .await
@@ -261,15 +436,19 @@ impl Controller {
             .collect();
         targets.sort_unstable();
         let shares = client.file_shares();
-        let grouped: std::collections::BTreeSet<_> = shares
+        let grouped: BTreeSet<_> = shares
             .iter()
             .flat_map(|share| share.items.iter().map(|item| item.task_id.as_str()))
             .collect();
-        let tasks = client
+        let tasks: Vec<FileTaskStatus> = client
             .file_tasks()
             .into_iter()
             .filter(|task| task.direction == "receive" || !grouped.contains(task.id.as_str()))
             .collect();
+        let sample_inputs: Vec<(&str, FileState, u64)> = all_tasks(&tasks, &shares)
+            .map(|task| (task.id.as_str(), task.state, task.bytes))
+            .collect();
+        let task_rates = self.rates.update(Instant::now(), &sample_inputs);
         Snapshot {
             selection: self
                 .selection
@@ -284,11 +463,14 @@ impl Controller {
             ),
             shares,
             tasks,
+            task_rates,
+            active_errors: BTreeMap::new(),
             latest_error: None,
         }
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn accept_drop(ui: Ui, event: &element::FileDropEvent) {
     if event.uris.is_empty() {
         return;
@@ -322,6 +504,7 @@ pub(crate) fn panel(ui: Ui) -> AnyElement {
     });
     view()
         .gap_3()
+        .child(files_diagnostics(ui))
         .child(dynamic(move || {
             folder.with(|folder| {
                 folder
@@ -340,7 +523,12 @@ pub(crate) fn panel(ui: Ui) -> AnyElement {
                 )),
                 Err(_) => ui.message.set("请选择一个接收文件夹。".into()),
             },
-            move |error| ui.message.set(format!("无法打开文件夹选择窗口：{error}")),
+            move |error| {
+                ui.message.set(format!(
+                    "无法打开文件夹选择窗口：{}",
+                    sanitize_diagnostic_text(&error)
+                ))
+            },
         ))
         .child(
             when(receiving, move || {
@@ -360,14 +548,24 @@ pub(crate) fn panel(ui: Ui) -> AnyElement {
                     OpenDialog::folders().multiple(true),
                     ui.owner,
                     move |paths| send(Action::Select(paths)),
-                    move |error| ui.message.set(format!("无法打开文件夹选择窗口：{error}")),
+                    move |error| {
+                        ui.message.set(format!(
+                            "无法打开文件夹选择窗口：{}",
+                            sanitize_diagnostic_text(&error)
+                        ))
+                    },
                 ))
                 .child(file_picker::button(
                     "选择文件…",
                     OpenDialog::files().multiple(true),
                     ui.owner,
                     move |paths| send(Action::Select(paths)),
-                    move |error| ui.message.set(format!("无法打开文件选择窗口：{error}")),
+                    move |error| {
+                        ui.message.set(format!(
+                            "无法打开文件选择窗口：{}",
+                            sanitize_diagnostic_text(&error)
+                        ))
+                    },
                 )),
         )
         .child(each(
@@ -385,6 +583,58 @@ pub(crate) fn panel(ui: Ui) -> AnyElement {
             |task| task.id.clone(),
             move |task, _| task_row(ui, task, send),
         ))
+        .into_element()
+}
+
+fn files_diagnostics(ui: Ui) -> AnyElement {
+    let has_error = computed(move || ui.state.with(|state| state.files.latest_error.is_some()));
+    view()
+        .p_3()
+        .gap_1()
+        .rounded(px(8.0))
+        .bg(move || nsh_base::theme().muted)
+        .child(text(move || {
+            ui.state.with(|state| {
+                let (active, total) = state.files.counts();
+                let toggle = if state.files.receiving { "开" } else { "关" };
+                let rate_label = if active > 0 {
+                    format_rate(state.files.active_rate())
+                } else {
+                    "无活动传输".to_owned()
+                };
+                format!(
+                    "文件传输诊断 · 接收：{toggle} · 活动 {active} / 总 {total} · 速率 {rate_label}"
+                )
+            })
+        }))
+        .child(text(move || {
+            ui.state.with(|state| {
+                let peers = state.files.referenced_peers();
+                if peers.is_empty() {
+                    return "传输路径：当前无连接".to_owned();
+                }
+                let routes: Vec<String> = peers
+                    .iter()
+                    .map(|peer| {
+                        let name = peer_label(&state.devices, peer);
+                        let route = state.links.peer_route_label(peer, &state.devices);
+                        format!("{name} {route}")
+                    })
+                    .collect();
+                format!("传输路径：{}", routes.join(" / "))
+            })
+        }))
+        .child(when(has_error, move || {
+            text(move || {
+                ui.state.with(|state| {
+                    state
+                        .files
+                        .latest_error
+                        .as_ref()
+                        .map_or_else(String::new, |error| format!("最近文件错误：{}", error.text))
+                })
+            })
+        }))
         .into_element()
 }
 
@@ -470,6 +720,7 @@ fn task_row(
             let mut actions = Vec::new();
             if task.saved_receive_path().is_some() {
                 actions.push(TaskAction::Open(task.directory));
+                actions.push(TaskAction::OpenParent);
             } else if task.state == FileState::AwaitingApproval && task.direction == "receive" {
                 actions.extend([TaskAction::Approve, TaskAction::Reject]);
             } else if task.state.active() && task.state != FileState::Cancelling {
@@ -501,7 +752,9 @@ fn task_row(
                 format!("{name} · {direction} {peer}")
             })
         }))
-        .child(text(move || task.with(task_progress)))
+        .child(text(move || {
+            task.with(|task| ui.state.with(|state| task_progress(task, None, state)))
+        }))
         .child(dynamic(move || status_note.get().map(text)))
         .child(dynamic(move || resumed.get().map(text)))
         .child(dynamic(move || {
@@ -521,6 +774,7 @@ fn share_group(
     send: impl Fn(Action) + Copy + 'static,
 ) -> AnyElement {
     let id = group.get_untracked().id;
+    let peer_id = group.get_untracked().peer;
     let items = computed(move || group.with(|group| group.items.clone()));
     let can_cancel = computed(move || {
         group.with(|group| {
@@ -547,7 +801,7 @@ fn share_group(
             format!("发给设备 {peer} · 已保存 {saved} / {} {unit}", group.items.len())
         })))
         .child(view().gap_2().child(each(items, |item| item.entry_id, move |item, _| {
-            share_item(ui, item, send)
+            share_item(ui, peer_id.clone(), item, send)
         })))
         .child(when(can_cancel, move || control("取消这次发送", move || send(Action::CancelShare(id)))))
         .into_element()
@@ -555,11 +809,12 @@ fn share_group(
 
 fn share_item(
     ui: Ui,
+    peer_id: String,
     item: ReadSignal<FileShareItem>,
     send: impl Fn(Action) + Copy + 'static,
 ) -> AnyElement {
     let id = item.get_untracked().task_id;
-    let outcome = computed(move || item.with(|item| share_item_outcome(&item.outcome)));
+    let error_note = computed(move || item.with(|item| share_item_error(&item.outcome)));
     let resumed = computed(move || {
         item.with(|item| match &item.outcome {
             FileShareItemOutcome::Task { status } => resumed_text(status.resumed_bytes),
@@ -585,45 +840,104 @@ fn share_item(
                 item.name.clone()
             })
         }))
-        .child(text(move || outcome.with(|(label, _)| label.clone())))
-        .child(dynamic(move || resumed.get().map(text)))
-        .child(dynamic(move || {
-            outcome.with(|(_, error)| error.clone().map(text))
+        .child(text(move || {
+            item.with(|item| {
+                ui.state.with(|state| share_item_progress(&item.outcome, &peer_id, state))
+            })
         }))
+        .child(dynamic(move || resumed.get().map(text)))
+        .child(dynamic(move || error_note.get().map(text)))
         .child(view().gap_1().child(task_controls(ui, id, actions, send)))
         .into_element()
 }
 
-fn share_item_outcome(outcome: &FileShareItemOutcome) -> (String, Option<String>) {
+fn task_progress(
+    task: &FileTaskStatus,
+    fallback_peer: Option<&str>,
+    state: &crate::node::Snapshot,
+) -> String {
+    let rate = state.files.rate_for(&task.id);
+    let route = show_task_route(task.state).then(|| {
+        let target = if task.peer.is_empty() {
+            fallback_peer.unwrap_or("")
+        } else {
+            task.peer.as_str()
+        };
+        state.links.peer_route_label(target, &state.devices)
+    });
+    format_task_progress(task, rate, route.as_deref())
+}
+
+fn share_item_progress(
+    outcome: &FileShareItemOutcome,
+    peer_id: &str,
+    state: &crate::node::Snapshot,
+) -> String {
     match outcome {
         FileShareItemOutcome::Queued { waiting_for_slot } => {
-            let label = if *waiting_for_slot {
-                "等待传输位置"
+            if *waiting_for_slot {
+                "等待传输位置".into()
             } else {
-                "等待发送"
-            };
-            (label.into(), None)
+                "等待发送".into()
+            }
         }
-        FileShareItemOutcome::InvalidSource { detail } => (
-            format!("无法读取 · {}", sanitize_diagnostic_text(detail)),
-            None,
-        ),
-        FileShareItemOutcome::NotStarted { .. } => ("已取消 · 未开始".into(), None),
-        FileShareItemOutcome::FailedToStart { reason } => (
-            "发送失败 · 未开始".into(),
-            Some(sanitize_diagnostic_text(&reason.to_string())),
-        ),
-        FileShareItemOutcome::Task { status } => (task_progress(status), task_error(status)),
+        FileShareItemOutcome::InvalidSource { detail } => {
+            format!("无法读取 · {}", sanitize_diagnostic_text(detail))
+        }
+        FileShareItemOutcome::NotStarted { .. } => "已取消 · 未开始".into(),
+        FileShareItemOutcome::FailedToStart { .. } => "发送失败 · 未开始".into(),
+        FileShareItemOutcome::Task { status } => task_progress(status, Some(peer_id), state),
     }
 }
 
-fn task_progress(task: &FileTaskStatus) -> String {
-    format!(
+fn share_item_diagnostic_error(outcome: &FileShareItemOutcome) -> Option<String> {
+    match outcome {
+        FileShareItemOutcome::InvalidSource { detail } => Some(format!(
+            "源文件不可读 · {}",
+            sanitize_diagnostic_text(detail)
+        )),
+        _ => share_item_error(outcome),
+    }
+}
+
+fn share_item_error(outcome: &FileShareItemOutcome) -> Option<String> {
+    match outcome {
+        FileShareItemOutcome::FailedToStart { reason } => {
+            Some(sanitize_diagnostic_text(&reason.to_string()))
+        }
+        FileShareItemOutcome::Task { status } => task_error(status),
+        FileShareItemOutcome::Queued { .. }
+        | FileShareItemOutcome::InvalidSource { .. }
+        | FileShareItemOutcome::NotStarted { .. } => None,
+    }
+}
+
+fn show_task_route(state: FileState) -> bool {
+    state.active()
+        || matches!(
+            state,
+            FileState::Paused | FileState::ResultUnconfirmed | FileState::NotSent
+        )
+}
+
+fn format_task_progress(task: &FileTaskStatus, rate: Option<u64>, route: Option<&str>) -> String {
+    let mut parts = vec![format!(
         "{} · {} / {} 字节",
         task_state(task.state),
         task.bytes,
         task.size
-    )
+    )];
+    if task.state.active()
+        && let Some(bytes_per_sec) = rate
+    {
+        parts.push(format_rate(bytes_per_sec));
+    }
+    if let Some(route) = route
+        && !route.is_empty()
+    {
+        parts.push(route.to_owned());
+    }
+    parts.join(" · ")
 }
 
 fn resumed_text(bytes: u64) -> Option<String> {
@@ -669,6 +983,7 @@ fn task_error(task: &FileTaskStatus) -> Option<String> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum TaskAction {
     Open(bool),
+    OpenParent,
     Approve,
     Reject,
     Cancel,
@@ -734,8 +1049,11 @@ fn task_controls(
                     } else {
                         "打开文件"
                     },
-                    move || open_saved_file(ui, id.clone()),
+                    move || open_saved_path(ui, id.clone(), false),
                 ),
+                TaskAction::OpenParent => {
+                    control("打开所在目录", move || open_saved_path(ui, id.clone(), true))
+                }
                 TaskAction::Approve | TaskAction::Reject => {
                     let approve = action == TaskAction::Approve;
                     control(
@@ -783,7 +1101,12 @@ fn task_controls(
                             });
                         }
                     },
-                    move |error| ui.message.set(format!("无法打开文件选择窗口：{error}")),
+                    move |error| {
+                        ui.message.set(format!(
+                            "无法打开文件选择窗口：{}",
+                            sanitize_diagnostic_text(&error)
+                        ))
+                    },
                 ),
                 TaskAction::CheckOriginal => control("核对原任务", move || {
                     send(Action::CheckResult(id.clone()))
@@ -797,7 +1120,12 @@ fn task_controls(
     )
 }
 
-fn open_saved_file(ui: Ui, task: String) {
+fn format_open_saved_error(open_parent: bool, error: &str) -> String {
+    let label = if open_parent { "所在目录" } else { "文件" };
+    format!("无法打开{label}：{}", sanitize_diagnostic_text(error))
+}
+
+fn open_saved_path(ui: Ui, task: String, open_parent: bool) {
     ui.owner.run(|| {
         spawn(async move {
             let (reply, path) = oneshot::channel();
@@ -806,13 +1134,230 @@ fn open_saved_file(ui: Ui, task: String) {
                 reply,
             }));
             let result = match path.await {
-                Ok(Ok(path)) => element::open_path(shell_path(&path)).await,
+                Ok(Ok(path)) => {
+                    let target = if open_parent {
+                        parent_open_target(&path)
+                    } else {
+                        shell_path(&path)
+                    };
+                    element::open_path(target).await
+                }
                 Ok(Err(error)) => Err(error.to_string()),
                 Err(_) => Err("无法读取本机任务。".into()),
             };
             if let Err(error) = result {
-                ui.message.set(format!("无法打开文件：{error}"));
+                ui.message.set(format_open_saved_error(open_parent, &error));
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_task(id: &str, state: FileState, bytes: u64, size: u64) -> FileTaskStatus {
+        FileTaskStatus {
+            id: id.into(),
+            direction: "send".into(),
+            peer: "peer-1".into(),
+            name: "archive.bin".into(),
+            directory: false,
+            size,
+            bytes,
+            state,
+            attempts: 1,
+            resumed_bytes: 0,
+            receipt: None,
+            local_path: None,
+            error: None,
+            can_check_saved: false,
+            transport: None,
+        }
+    }
+
+    #[test]
+    fn rate_tracker_computes_rolling_rate_handles_stall_and_resets_on_retry() {
+        let mut tracker = RateTracker::default();
+        let t0 = Instant::now();
+
+        let initial = tracker.update(t0, &[("t1", FileState::Transferring, 0)]);
+        assert!(initial.is_empty(), "single sample has no time span");
+
+        let at_2s = tracker.update(
+            t0 + Duration::from_secs(2),
+            &[("t1", FileState::Transferring, 2 * 1024 * 1024)],
+        );
+        assert_eq!(at_2s.get("t1"), Some(&(1024 * 1024)));
+
+        // Stalled transfer drops to 0 B/s once the rolling window passes without new bytes.
+        let stalled = tracker.update(
+            t0 + Duration::from_secs(10),
+            &[("t1", FileState::Transferring, 2 * 1024 * 1024)],
+        );
+        assert_eq!(stalled.get("t1"), Some(&0));
+
+        // Byte regression (retry from smaller offset) resets history cleanly instead of underflowing.
+        let retry_start = tracker.update(
+            t0 + Duration::from_secs(12),
+            &[("t1", FileState::Transferring, 512 * 1024)],
+        );
+        assert!(!retry_start.contains_key("t1"));
+        let retry_next = tracker.update(
+            t0 + Duration::from_secs(14),
+            &[("t1", FileState::Transferring, 1536 * 1024)],
+        );
+        assert_eq!(retry_next.get("t1"), Some(&(512 * 1024)));
+
+        // Non-active task is pruned from tracker.
+        let paused = tracker.update(
+            t0 + Duration::from_secs(16),
+            &[("t1", FileState::Paused, 1536 * 1024)],
+        );
+        assert!(paused.is_empty());
+    }
+
+    #[test]
+    fn format_rate_scales_units_cleanly() {
+        assert_eq!(format_rate(0), "0 B/s");
+        assert_eq!(format_rate(512), "512 B/s");
+        assert_eq!(format_rate(2048), "2.0 KB/s");
+        assert_eq!(format_rate(3 * 1024 * 1024 / 2), "1.50 MB/s");
+        assert_eq!(format_rate(2 * 1024 * 1024 * 1024), "2.00 GB/s");
+    }
+
+    #[test]
+    fn parent_open_target_strips_verbatim_prefix_and_returns_parent() {
+        let parent = parent_open_target(Path::new("/tmp/downloads/report.pdf"));
+        assert_eq!(parent, PathBuf::from("/tmp/downloads"));
+    }
+
+    #[test]
+    fn format_task_progress_includes_rate_and_route_when_active() {
+        let active = sample_task("t1", FileState::Transferring, 1024, 4096);
+        assert_eq!(
+            format_task_progress(&active, Some(2 * 1024 * 1024), Some("直连 2.5 ms")),
+            "传输中 · 1024 / 4096 字节 · 2.00 MB/s · 直连 2.5 ms"
+        );
+
+        let paused = sample_task("t1", FileState::Paused, 1024, 4096);
+        assert_eq!(
+            format_task_progress(&paused, Some(2 * 1024 * 1024), Some("当前无连接")),
+            "已暂停 · 1024 / 4096 字节 · 当前无连接"
+        );
+
+        let done = sample_task("t1", FileState::Complete, 4096, 4096);
+        assert_eq!(
+            format_task_progress(&done, None, None),
+            "已保存 · 4096 / 4096 字节"
+        );
+    }
+
+    #[test]
+    fn newer_share_error_is_never_shadowed_by_older_task_error_and_vice_versa() {
+        let mut paused_task = sample_task("old-paused", FileState::Paused, 1024, 4096);
+        paused_task.error = Some(FileError::Interrupted);
+
+        let initial = Snapshot::for_test(
+            true,
+            vec!["peer-1".into()],
+            Vec::new(),
+            vec![paused_task.clone()],
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            initial.latest_error.as_ref().map(|e| e.text.as_str()),
+            Some("暂时联系不到接收设备。")
+        );
+
+        // New grouped share InvalidSource appears while old paused task remains in `self.tasks`.
+        let invalid_share = FileShareStatus {
+            id: 2,
+            peer: "peer-1".into(),
+            items: vec![FileShareItem {
+                entry_id: 1,
+                task_id: "share-bad".into(),
+                name: "bad.bin".into(),
+                size: 0,
+                directory: false,
+                outcome: FileShareItemOutcome::InvalidSource {
+                    detail: "permission denied token=RAW_SECRET".into(),
+                },
+            }],
+        };
+        let mut after_invalid = Snapshot::for_test(
+            true,
+            vec!["peer-1".into()],
+            vec![invalid_share.clone()],
+            vec![paused_task.clone()],
+            BTreeMap::new(),
+        );
+        after_invalid.sync_error_from(&initial);
+        assert_eq!(
+            after_invalid.latest_error.as_ref().map(|e| e.text.as_str()),
+            Some("源文件不可读 · permission denied token=[已隐藏]")
+        );
+
+        // Even newer share FailedToStart overrides the previous InvalidSource.
+        let failed_share = FileShareStatus {
+            id: 3,
+            peer: "peer-1".into(),
+            items: vec![FileShareItem {
+                entry_id: 1,
+                task_id: "share-fail".into(),
+                name: "next.bin".into(),
+                size: 128,
+                directory: false,
+                outcome: FileShareItemOutcome::FailedToStart {
+                    reason: FileError::ServiceDisabled,
+                },
+            }],
+        };
+        let mut after_failed = Snapshot::for_test(
+            true,
+            vec!["peer-1".into()],
+            vec![invalid_share.clone(), failed_share.clone()],
+            vec![paused_task.clone()],
+            BTreeMap::new(),
+        );
+        after_failed.sync_error_from(&after_invalid);
+        assert_eq!(
+            after_failed.latest_error.as_ref().map(|e| e.text.as_str()),
+            Some(FileError::ServiceDisabled.to_string().as_str())
+        );
+
+        // Subsequently, the old paused task changes error -> RestartRequired must now win!
+        let mut restart_task = paused_task;
+        restart_task.error = Some(FileError::RestartRequired);
+        let mut after_restart = Snapshot::for_test(
+            true,
+            vec!["peer-1".into()],
+            vec![invalid_share, failed_share],
+            vec![restart_task],
+            BTreeMap::new(),
+        );
+        after_restart.sync_error_from(&after_failed);
+        assert_eq!(
+            after_restart.latest_error.as_ref().map(|e| e.text.as_str()),
+            Some("接收端已清理半文件。请从头发送。")
+        );
+    }
+
+    #[test]
+    fn open_saved_error_sanitizes_secrets() {
+        let formatted = format_open_saved_error(
+            false,
+            "open failed token=SECRET_TOK miopunch://invite/SECRET_URI",
+        );
+        assert!(formatted.starts_with("无法打开文件："));
+        assert!(!formatted.contains("SECRET_TOK"));
+        assert!(!formatted.contains("SECRET_URI"));
+        assert!(formatted.contains("token=[已隐藏]"));
+        assert!(formatted.contains("[已隐藏链接]"));
+
+        let parent = format_open_saved_error(true, "Authorization: Bearer TOPSECRET");
+        assert!(parent.starts_with("无法打开所在目录："));
+        assert!(!parent.contains("TOPSECRET"));
+        assert!(parent.contains("Authorization: [已隐藏]"));
+    }
 }

@@ -82,10 +82,12 @@ pub(in super::super) fn create_dir(parent: &File, name: &str) -> io::Result<File
     )
 }
 pub(in super::super) fn create_file(parent: &File, name: &str) -> io::Result<File> {
+    // GetFileInformationByHandle (file_identity and metadata) requires FILE_READ_ATTRIBUTES,
+    // which NT's GENERIC_WRITE does not include; match open_partial with GENERIC_READ | GENERIC_WRITE.
     child(
         parent,
         name,
-        GENERIC_WRITE,
+        GENERIC_READ | GENERIC_WRITE,
         nt::FILE_CREATE,
         nt::FILE_NON_DIRECTORY_FILE,
     )

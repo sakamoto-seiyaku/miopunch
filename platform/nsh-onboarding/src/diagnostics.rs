@@ -149,16 +149,21 @@ impl Summary {
             errors.push(error);
         }
 
+        #[cfg(any(windows, test))]
+        {
+            let files = state.files.diagnostic();
+            services.push(files.slot);
+            if let Some(error) = files.error {
+                errors.push(error);
+            }
+        }
+
         #[cfg(windows)]
         {
-            for service in [
-                state.files.diagnostic(),
-                state.desktop_input.diagnostic(&state.devices),
-            ] {
-                services.push(service.slot);
-                if let Some(error) = service.error {
-                    errors.push(error);
-                }
+            let desktop_input = state.desktop_input.diagnostic(&state.devices);
+            services.push(desktop_input.slot);
+            if let Some(error) = desktop_input.error {
+                errors.push(error);
             }
         }
 

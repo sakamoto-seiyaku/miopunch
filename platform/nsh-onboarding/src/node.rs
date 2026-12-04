@@ -50,7 +50,7 @@ pub struct Snapshot {
     pub code: String,
     pub message: String,
     pub(crate) last_error: Option<DiagnosticError>,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub files: crate::shares::Snapshot,
     #[cfg(windows)]
     pub external_share: u64,
@@ -92,7 +92,7 @@ pub enum Action {
     Retry,
     ClipboardEnabled(bool),
     ClipboardAccess(String, bool),
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     Files(crate::shares::Action),
     #[cfg(windows)]
     ExternalShare(
@@ -190,7 +190,7 @@ struct Controller {
     pairing: Option<NativePairing>,
     invitation: Option<ClientInvitation>,
     sync_job: Option<tokio::task::JoinHandle<()>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     shares: crate::shares::Controller,
     #[cfg(windows)]
     desktop_input_error: Option<String>,
@@ -211,7 +211,7 @@ impl Controller {
             pairing: None,
             invitation: None,
             sync_job: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, test))]
             shares: Default::default(),
             #[cfg(windows)]
             desktop_input_error: None,
@@ -250,7 +250,7 @@ impl Controller {
             Action::Quit(done) => {
                 let _ = done.send(self.close().await.map_err(|error| error.to_string()));
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, test))]
             Action::Files(action) => {
                 let client = self.client.clone().ok_or("节点尚未打开")?;
                 self.shares.perform(&client, action).await?;
@@ -566,7 +566,9 @@ impl Controller {
     }
 
     async fn refresh(&mut self) {
-        let Some(client) = &self.client else { return };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let status = client.status().await;
         let stage = if !status.recovery_saved {
             Stage::Recovery
@@ -611,20 +613,20 @@ impl Controller {
             Vec::new()
         };
         let clipboard = if stage == Stage::Ready {
-            crate::clipboard::Panel::read(client, &devices).await.ok()
+            crate::clipboard::Panel::read(&client, &devices).await.ok()
         } else {
             None
         };
         let holds_genesis = self.path.join("genesis.credential").is_file();
         #[cfg(windows)]
         let mut desktop_input = crate::desktop_input::ViewState::read(
-            client,
+            &client,
             stage == Stage::Ready,
             self.desktop_input_error.clone(),
         );
-        #[cfg(windows)]
+        #[cfg(any(windows, test))]
         let mut files = if stage == Stage::Ready {
-            self.shares.snapshot(client).await
+            self.shares.snapshot(&client).await
         } else {
             Default::default()
         };
@@ -643,11 +645,14 @@ impl Controller {
         state.has_device_alias = status.has_device_alias;
         state.stage = stage;
         state.clipboard = clipboard;
-        #[cfg(windows)]
+        #[cfg(any(windows, test))]
         {
             files.sync_error_from(&state.files);
-            desktop_input.sync_error_from(&state.desktop_input, &state.devices);
             state.files = files;
+        }
+        #[cfg(windows)]
+        {
+            desktop_input.sync_error_from(&state.desktop_input, &state.devices);
             state.desktop_input = desktop_input;
         }
         #[cfg(any(windows, test))]

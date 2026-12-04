@@ -5,14 +5,18 @@ mod diagnostics;
 #[cfg(any(windows, test))]
 mod file_picker;
 #[cfg(any(windows, test))]
+pub mod launch;
+#[cfg(any(windows, test))]
 mod links;
 mod node;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod shares;
 #[cfg(test)]
 mod ui_refresh_tests;
 #[cfg(windows)]
 pub mod windows_share;
+#[cfg(any(windows, test))]
+pub(crate) mod windows_share_ipc;
 
 use miopunch_native_probe::device_operation::DeviceAction;
 use node::{Action, Snapshot, Stage, Worker, worker};
@@ -90,7 +94,7 @@ enum Tab {
     #[default]
     Devices,
     Add,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     Share,
     #[cfg(windows)]
     DesktopInput,
@@ -214,6 +218,7 @@ impl Ui {
     }
 
     fn edit_code(self, live_admin: bool) -> AnyElement {
+        #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
         let mut buttons = view()
             .gap_2()
             .child(
@@ -298,7 +303,7 @@ impl Ui {
                 move || self.state.with(|state| state.administrator),
                 move || control("添加设备", move || self.tab.set(Tab::Add)),
             ));
-        #[cfg(windows)]
+        #[cfg(any(windows, test))]
         let tabs = tabs.child(control("分享文件", move || self.tab.set(Tab::Share)));
         #[cfg(windows)]
         let tabs = tabs.child(control("键鼠共享", move || {
@@ -347,7 +352,7 @@ impl Ui {
                     .child(self.edit_code(true))
                     .into_element()
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, test))]
             Tab::Share => shares::panel(self),
             #[cfg(windows)]
             Tab::DesktopInput => {
@@ -647,10 +652,8 @@ pub fn App() -> impl IntoElement {
         recovery_exported: signal(false),
     };
     #[cfg(windows)]
-    if !std::env::args_os().any(|arg| arg == "--data-dir") {
-        if let Err(error) = windows_share::start_receiver(ui.worker.sender.clone()) {
-            ui.message.set(error);
-        }
+    if let Err(error) = windows_share::start_receiver(ui.worker.sender.clone()) {
+        ui.message.set(error);
     }
     #[cfg(windows)]
     keep_window_background(ui);

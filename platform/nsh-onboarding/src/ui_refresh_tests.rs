@@ -7,9 +7,11 @@ use std::{
 
 use miopunch_native_probe::{
     clipboard::{ClipboardCapability, ClipboardStatus},
+    file_transfer::{FileError, FileState, FileTaskStatus},
     native_client::{
-        MemberAcquisition, MemberLink, MemberLinkPath, MemberLinkSession, MemberLinks,
-        MemberPathKind, MemberPathQuality, MemberPing, MemberPingFailure, MemberPingStage,
+        FileShareItem, FileShareItemOutcome, FileShareStatus, MemberAcquisition, MemberLink,
+        MemberLinkPath, MemberLinkSession, MemberLinks, MemberPathKind, MemberPathQuality,
+        MemberPing, MemberPingFailure, MemberPingStage,
     },
 };
 use nsh_core::{
@@ -87,7 +89,7 @@ fn ReadyDuringRefresh() -> impl IntoElement {
         .child(text(move || ui.state.with(|state| state.message.clone())))
 }
 
-fn find_press_node(items: &[MountItem], label: &str) -> u32 {
+fn find_all_press_nodes(items: &[MountItem], label: &str) -> Vec<u32> {
     let parents: BTreeMap<_, _> = items
         .iter()
         .filter_map(|item| match item {
@@ -95,16 +97,32 @@ fn find_press_node(items: &[MountItem], label: &str) -> u32 {
             _ => None,
         })
         .collect();
-    let label_node = items.iter().find_map(|item| match item {
-        MountItem::Text { id, text, .. } if text.text == label => Some(*id),
-        _ => None,
-    });
-    std::iter::successors(label_node, |node| parents.get(node).copied())
-        .find(|node| {
-            items.iter().any(|item| {
-                matches!(item, MountItem::Events { id, events } if id == node && events.contains(EventKind::Press))
+    let mut nodes = Vec::new();
+    for item in items {
+        let MountItem::Text { id, text, .. } = item else {
+            continue;
+        };
+        if text.text != label {
+            continue;
+        }
+        if let Some(press) = std::iter::successors(Some(*id), |node| parents.get(node).copied())
+            .find(|node| {
+                items.iter().any(|candidate| {
+                    matches!(candidate, MountItem::Events { id, events } if id == node && events.contains(EventKind::Press))
+                })
             })
-        })
+            && !nodes.contains(&press)
+        {
+            nodes.push(press);
+        }
+    }
+    nodes
+}
+
+fn find_press_node(items: &[MountItem], label: &str) -> u32 {
+    find_all_press_nodes(items, label)
+        .into_iter()
+        .next()
         .unwrap_or_else(|| panic!("original press node for {label}"))
 }
 
@@ -553,4 +571,844 @@ fn manual_ping_updates_links_and_cross_tab_diagnostic_strip_without_destroying_c
     assert!(!clipboard_cmd.contains("SECRET_XYZ"));
     assert!(!clipboard_cmd.contains("SPACED_SECRET"));
     assert!(!clipboard_cmd.contains("LEAK"));
+}
+
+static FILES_ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+static FILES_WORKER: OnceLock<Worker> = OnceLock::new();
+
+fn make_file_task(
+    id: &str,
+    direction: &str,
+    peer: &str,
+    name: &str,
+    directory: bool,
+    state: FileState,
+    bytes: u64,
+    size: u64,
+    local_path: Option<&str>,
+    error: Option<FileError>,
+) -> FileTaskStatus {
+    FileTaskStatus {
+        id: id.into(),
+        direction: direction.into(),
+        peer: peer.into(),
+        name: name.into(),
+        directory,
+        size,
+        bytes,
+        state,
+        attempts: 1,
+        resumed_bytes: 0,
+        receipt: None,
+        local_path: local_path.map(PathBuf::from),
+        error,
+        can_check_saved: false,
+        transport: None,
+    }
+}
+
+#[component]
+fn FilesWorkbenchDuringRefresh() -> impl IntoElement {
+    let network = links::tests::test_network(2);
+    let local = links::tests::test_peer(10);
+    let peer = links::tests::test_peer(11);
+    let peer_id = peer.to_string();
+
+    let relay_links = links::Snapshot::from_test_parts(
+        Some(MemberLinks {
+            network,
+            peers: vec![MemberLink {
+                peer,
+                display_name: Some("u22sz".into()),
+                session: Some(MemberLinkSession {
+                    id: Some("sess-files-1".into()),
+                    paths: vec![MemberLinkPath {
+                        id: "p-relay".into(),
+                        kind: MemberPathKind::Relay,
+                        selected: true,
+                        relay_via: None,
+                        quality: MemberPathQuality {
+                            rtt_us: Some(48_000),
+                            lost_packets: Some(0),
+                        },
+                    }],
+                }),
+            }],
+            member_data_relay_enabled: true,
+            member_data_relay_available: true,
+        }),
+        None,
+    );
+
+    let initial_shares = vec![FileShareStatus {
+        id: 1,
+        peer: peer_id.clone(),
+        items: vec![FileShareItem {
+            entry_id: 1,
+            task_id: "send-active".into(),
+            name: "video.bin".into(),
+            size: 4096,
+            directory: false,
+            outcome: FileShareItemOutcome::Task {
+                status: Box::new(make_file_task(
+                    "send-active",
+                    "send",
+                    &peer_id,
+                    "video.bin",
+                    false,
+                    FileState::Transferring,
+                    1024,
+                    4096,
+                    None,
+                    None,
+                )),
+            },
+        }],
+    }];
+    let initial_tasks = vec![
+        make_file_task(
+            "send-paused",
+            "send",
+            &peer_id,
+            "bundle.tar",
+            false,
+            FileState::Paused,
+            2048,
+            8192,
+            None,
+            Some(FileError::Interrupted),
+        ),
+        make_file_task(
+            "recv-paused",
+            "receive",
+            &peer_id,
+            "partial.dat",
+            false,
+            FileState::Paused,
+            512,
+            4096,
+            Some("/tmp/downloads/.partial.dat.part"),
+            None,
+        ),
+        make_file_task(
+            "recv-file-done",
+            "receive",
+            &peer_id,
+            "report.pdf",
+            false,
+            FileState::Complete,
+            4096,
+            4096,
+            Some("/tmp/downloads/report.pdf"),
+            None,
+        ),
+        make_file_task(
+            "recv-dir-done",
+            "receive",
+            &peer_id,
+            "project-tree",
+            true,
+            FileState::Complete,
+            8192,
+            8192,
+            Some("/tmp/downloads/project-tree"),
+            None,
+        ),
+    ];
+    let mut initial_rates = BTreeMap::new();
+    initial_rates.insert("send-active".into(), 1_572_864); // 1.50 MB/s
+
+    let initial = Snapshot {
+        stage: Stage::Ready,
+        code: "miopunch://invite/FILES_NEVER_LEAK".into(),
+        devices: vec![
+            node::Device {
+                id: local.to_string(),
+                display_name: Some("LAPTOP".into()),
+                own: true,
+                administrator: true,
+            },
+            node::Device {
+                id: peer_id.clone(),
+                display_name: Some("u22sz".into()),
+                own: false,
+                administrator: false,
+            },
+        ],
+        administrator: true,
+        links: relay_links,
+        files: shares::Snapshot::for_test(
+            true,
+            vec![peer_id.clone()],
+            initial_shares,
+            initial_tasks,
+            initial_rates,
+        ),
+        ..Default::default()
+    };
+
+    let worker = FILES_WORKER.get_or_init(|| {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        *FILES_ACTIONS.lock().expect("files action receiver") = Some(receiver);
+        Worker {
+            sender,
+            state: Arc::new(Mutex::new(Snapshot::default())),
+        }
+    });
+    let ui = Ui {
+        worker,
+        owner: Owner::current(),
+        state: signal(initial),
+        draft: signal(String::new()),
+        initial_alias: signal(String::new()),
+        alias_edit: signal(None),
+        message: signal(String::new()),
+        tab: signal(Tab::Share),
+        confirmation: signal(None),
+        #[cfg(windows)]
+        desktop_input: desktop_input::Panel::new(),
+        links: links::Panel::new(),
+        #[cfg(target_os = "android")]
+        recovery_exported: signal(false),
+    };
+
+    let step = signal(0u32);
+    let peer_for_ticks = peer_id.clone();
+    element::set_interval(Duration::from_secs(2), move || {
+        let next_step = step.get() + 1;
+        step.set(next_step);
+        ui.state.update(|snapshot| match next_step {
+            1 => {
+                // Progress advances, rate changes, and link upgrades from Relay to Direct.
+                snapshot.links = links::Snapshot::from_test_parts(
+                    Some(MemberLinks {
+                        network,
+                        peers: vec![MemberLink {
+                            peer,
+                            display_name: Some("u22sz".into()),
+                            session: Some(MemberLinkSession {
+                                id: Some("sess-files-1".into()),
+                                paths: vec![MemberLinkPath {
+                                    id: "p-direct".into(),
+                                    kind: MemberPathKind::Direct,
+                                    selected: true,
+                                    relay_via: None,
+                                    quality: MemberPathQuality {
+                                        rtt_us: Some(3_500),
+                                        lost_packets: Some(0),
+                                    },
+                                }],
+                            }),
+                        }],
+                        member_data_relay_enabled: true,
+                        member_data_relay_available: true,
+                    }),
+                    None,
+                );
+                let shares = vec![FileShareStatus {
+                    id: 1,
+                    peer: peer_for_ticks.clone(),
+                    items: vec![FileShareItem {
+                        entry_id: 1,
+                        task_id: "send-active".into(),
+                        name: "video.bin".into(),
+                        size: 4096,
+                        directory: false,
+                        outcome: FileShareItemOutcome::Task {
+                            status: Box::new(make_file_task(
+                                "send-active",
+                                "send",
+                                &peer_for_ticks,
+                                "video.bin",
+                                false,
+                                FileState::Transferring,
+                                3072,
+                                4096,
+                                None,
+                                None,
+                            )),
+                        },
+                    }],
+                }];
+                let tasks = vec![
+                    make_file_task(
+                        "send-paused",
+                        "send",
+                        &peer_for_ticks,
+                        "bundle.tar",
+                        false,
+                        FileState::Paused,
+                        2048,
+                        8192,
+                        None,
+                        Some(FileError::Interrupted),
+                    ),
+                    make_file_task(
+                        "recv-paused",
+                        "receive",
+                        &peer_for_ticks,
+                        "partial.dat",
+                        false,
+                        FileState::Paused,
+                        512,
+                        4096,
+                        Some("/tmp/downloads/.partial.dat.part"),
+                        None,
+                    ),
+                    make_file_task(
+                        "recv-file-done",
+                        "receive",
+                        &peer_for_ticks,
+                        "report.pdf",
+                        false,
+                        FileState::Complete,
+                        4096,
+                        4096,
+                        Some("/tmp/downloads/report.pdf"),
+                        None,
+                    ),
+                    make_file_task(
+                        "recv-dir-done",
+                        "receive",
+                        &peer_for_ticks,
+                        "project-tree",
+                        true,
+                        FileState::Complete,
+                        8192,
+                        8192,
+                        Some("/tmp/downloads/project-tree"),
+                        None,
+                    ),
+                ];
+                let mut rates = BTreeMap::new();
+                rates.insert("send-active".into(), 2_621_440); // 2.50 MB/s
+                let mut next_files = shares::Snapshot::for_test(
+                    true,
+                    vec![peer_for_ticks.clone()],
+                    shares,
+                    tasks,
+                    rates,
+                );
+                next_files.sync_error_from(&snapshot.files);
+                snapshot.files = next_files;
+            }
+            2 => {
+                // Receiver cleared partial and sender pressed Continue -> RestartRequired.
+                let shares = vec![FileShareStatus {
+                    id: 1,
+                    peer: peer_for_ticks.clone(),
+                    items: vec![FileShareItem {
+                        entry_id: 1,
+                        task_id: "send-active".into(),
+                        name: "video.bin".into(),
+                        size: 4096,
+                        directory: false,
+                        outcome: FileShareItemOutcome::Task {
+                            status: Box::new(make_file_task(
+                                "send-active",
+                                "send",
+                                &peer_for_ticks,
+                                "video.bin",
+                                false,
+                                FileState::Transferring,
+                                3584,
+                                4096,
+                                None,
+                                None,
+                            )),
+                        },
+                    }],
+                }];
+                let tasks = vec![
+                    make_file_task(
+                        "send-paused",
+                        "send",
+                        &peer_for_ticks,
+                        "bundle.tar",
+                        false,
+                        FileState::Paused,
+                        2048,
+                        8192,
+                        None,
+                        Some(FileError::RestartRequired),
+                    ),
+                    make_file_task(
+                        "recv-paused",
+                        "receive",
+                        &peer_for_ticks,
+                        "partial.dat",
+                        false,
+                        FileState::Paused,
+                        512,
+                        4096,
+                        Some("/tmp/downloads/.partial.dat.part"),
+                        None,
+                    ),
+                    make_file_task(
+                        "recv-file-done",
+                        "receive",
+                        &peer_for_ticks,
+                        "report.pdf",
+                        false,
+                        FileState::Complete,
+                        4096,
+                        4096,
+                        Some("/tmp/downloads/report.pdf"),
+                        None,
+                    ),
+                    make_file_task(
+                        "recv-dir-done",
+                        "receive",
+                        &peer_for_ticks,
+                        "project-tree",
+                        true,
+                        FileState::Complete,
+                        8192,
+                        8192,
+                        Some("/tmp/downloads/project-tree"),
+                        None,
+                    ),
+                ];
+                let mut rates = BTreeMap::new();
+                rates.insert("send-active".into(), 2_621_440);
+                let mut next_files = shares::Snapshot::for_test(
+                    true,
+                    vec![peer_for_ticks.clone()],
+                    shares,
+                    tasks,
+                    rates,
+                );
+                next_files.sync_error_from(&snapshot.files);
+                snapshot.files = next_files;
+            }
+            3 => {
+                // Secret-tainted InvalidSource detail must be sanitized everywhere.
+                let shares = vec![FileShareStatus {
+                    id: 1,
+                    peer: peer_for_ticks.clone(),
+                    items: vec![FileShareItem {
+                        entry_id: 1,
+                        task_id: "send-invalid".into(),
+                        name: "bad.bin".into(),
+                        size: 0,
+                        directory: false,
+                        outcome: FileShareItemOutcome::InvalidSource {
+                            detail: "open failed token=SECRET_FILE_TOK miopunch://invite/SECRET_INVITE".into(),
+                        },
+                    }],
+                }];
+                let tasks = vec![
+                    make_file_task(
+                        "recv-file-done",
+                        "receive",
+                        &peer_for_ticks,
+                        "report.pdf",
+                        false,
+                        FileState::Complete,
+                        4096,
+                        4096,
+                        Some("/tmp/downloads/report.pdf"),
+                        None,
+                    ),
+                    make_file_task(
+                        "recv-dir-done",
+                        "receive",
+                        &peer_for_ticks,
+                        "project-tree",
+                        true,
+                        FileState::Complete,
+                        8192,
+                        8192,
+                        Some("/tmp/downloads/project-tree"),
+                        None,
+                    ),
+                ];
+                let mut next_files = shares::Snapshot::for_test(
+                    true,
+                    vec![peer_for_ticks.clone()],
+                    shares,
+                    tasks,
+                    BTreeMap::new(),
+                );
+                next_files.sync_error_from(&snapshot.files);
+                snapshot.files = next_files;
+            }
+            _ => {}
+        });
+    });
+
+    view()
+        .child(ui.screen_region())
+        .child(text(move || {
+            let message = ui.message.get();
+            if message.is_empty() {
+                ui.state.with(|state| state.message.clone())
+            } else {
+                message
+            }
+        }))
+}
+
+#[test]
+fn files_workbench_keeps_controls_across_ticks_and_surfaces_live_diagnostics() {
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(960.0)));
+    core.mount_root(&element::Root::of::<FilesWorkbenchDuringRefresh>());
+    let initial = core.commit().expect("files workbench mounted");
+
+    // Initial live diagnostics & task progress rows.
+    assert!(initial.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "文件传输诊断 · 接收：开 · 活动 1 / 总 5 · 速率 1.50 MB/s")
+    }));
+    assert!(initial.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "传输路径：u22sz 中继 48.0 ms")
+    }));
+    assert!(initial.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text.contains("文件 开(活动 1/总 5 · 1.50 MB/s)"))
+    }));
+    assert!(initial.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "传输中 · 1024 / 4096 字节 · 1.50 MB/s · 中继 48.0 ms")
+    }));
+
+    // Completed file task exposes BOTH "打开文件" and "打开所在目录";
+    // completed directory task exposes BOTH "打开文件夹" and "打开所在目录".
+    let open_file_btn = find_press_node(&initial.items, "打开文件");
+    let open_dir_btn = find_press_node(&initial.items, "打开文件夹");
+    let open_parent_btns = find_all_press_nodes(&initial.items, "打开所在目录");
+    assert_eq!(
+        open_parent_btns.len(),
+        2,
+        "both completed file and completed directory tasks must render 打开所在目录"
+    );
+
+    let select_files_btn = find_press_node(&initial.items, "选择文件…");
+    let select_folders_btn = find_press_node(&initial.items, "选择文件夹…");
+    let select_recv_folder_btn = find_press_node(&initial.items, "选择接收文件夹…");
+    let continue_btn = find_press_node(&initial.items, "继续");
+    let abandon_btn = find_press_node(&initial.items, "放弃");
+    let clear_partial_btn = find_press_node(&initial.items, "清理半文件");
+    let copy_diag_btn = find_press_node(&initial.items, "复制诊断摘要");
+
+    let preserved_tick1 = [
+        select_files_btn,
+        select_folders_btn,
+        select_recv_folder_btn,
+        continue_btn,
+        abandon_btn,
+        clear_partial_btn,
+        open_file_btn,
+        open_dir_btn,
+        open_parent_btns[0],
+        open_parent_btns[1],
+        copy_diag_btn,
+    ];
+
+    // Tick 1 (+2s): progress, rate, and route update from Relay to Direct without recreating controls.
+    core.run_component_tasks();
+    clock.advance_to(clock.now() + Duration::from_secs(2));
+    core.run_component_tasks();
+    let tick1 = core.commit().expect("tick 1 applied");
+    assert!(
+        !tick1
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Delete { id } if preserved_tick1.contains(id))),
+        "2-second progress/rate/RTT refresh deleted unchanged interactive controls"
+    );
+    assert!(tick1.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "传输中 · 3072 / 4096 字节 · 2.50 MB/s · 直连 3.5 ms")
+    }));
+    assert!(tick1.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "文件传输诊断 · 接收：开 · 活动 1 / 总 5 · 速率 2.50 MB/s")
+    }));
+    assert!(tick1.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "传输路径：u22sz 直连 3.5 ms")
+    }));
+    assert!(tick1.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text.contains("文件 开(活动 1/总 5 · 2.50 MB/s)"))
+    }));
+
+    // Original press nodes remain interactive after refresh and emit exact actions.
+    assert!(core.component_event(continue_btn, EventKind::Press, &EventPayload::None));
+    assert!(core.component_event(abandon_btn, EventKind::Press, &EventPayload::None));
+    assert!(core.component_event(clear_partial_btn, EventKind::Press, &EventPayload::None));
+    {
+        let mut rx_guard = FILES_ACTIONS.lock().expect("files action receiver");
+        let rx = rx_guard.as_mut().expect("receiver present");
+        assert!(matches!(
+            rx.try_recv().expect("Continue action"),
+            Action::Files(shares::Action::Continue { ref task, source: None }) if task == "send-paused"
+        ));
+        assert!(matches!(
+            rx.try_recv().expect("Abandon action"),
+            Action::Files(shares::Action::Abandon(ref task)) if task == "send-paused"
+        ));
+        assert!(matches!(
+            rx.try_recv().expect("ClearPartial action"),
+            Action::Files(shares::Action::ClearPartial(ref task)) if task == "recv-paused"
+        ));
+    }
+
+    // Tick 2 (+2s): RestartRequired after receiver ClearPartial + sender Continue.
+    clock.advance_to(clock.now() + Duration::from_secs(2));
+    core.run_component_tasks();
+    let tick2 = core.commit().expect("tick 2 applied");
+    assert!(tick2.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "接收端已清理半文件。请从头发送。")
+    }));
+    assert!(tick2.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "最近文件错误：接收端已清理半文件。请从头发送。")
+    }));
+    assert!(tick2.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "最近错误：接收端已清理半文件。请从头发送。")
+    }));
+    // Continue button is removed once RestartRequired is reported, while unrelated controls stay alive.
+    assert!(
+        tick2
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Delete { id } if *id == continue_btn)),
+        "Continue button must disappear after RestartRequired"
+    );
+    let still_preserved = [
+        select_files_btn,
+        select_folders_btn,
+        select_recv_folder_btn,
+        abandon_btn,
+        clear_partial_btn,
+        open_file_btn,
+        open_dir_btn,
+        open_parent_btns[0],
+        open_parent_btns[1],
+        copy_diag_btn,
+    ];
+    assert!(
+        !tick2
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Delete { id } if still_preserved.contains(id))),
+        "RestartRequired transition deleted unrelated controls"
+    );
+
+    // Tick 3 (+2s): secret-tainted file failure is sanitized in both panel and diagnostic summary.
+    clock.advance_to(clock.now() + Duration::from_secs(2));
+    core.run_component_tasks();
+    let tick3 = core.commit().expect("tick 3 applied");
+    assert!(tick3.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text.contains("最近文件错误：源文件不可读 · open failed token=[已隐藏] [已隐藏链接]"))
+    }));
+    for item in &tick3.items {
+        if let MountItem::Text { text, .. } = item {
+            for forbidden in ["SECRET_FILE_TOK", "SECRET_INVITE", "FILES_NEVER_LEAK"] {
+                assert!(
+                    !text.text.contains(forbidden),
+                    "secret `{forbidden}` leaked into UI text: {}",
+                    text.text
+                );
+            }
+        }
+    }
+    assert!(core.component_event(copy_diag_btn, EventKind::Press, &EventPayload::None));
+    let copied = core.commit().expect("copied files diagnostic summary");
+    let clipboard_cmd = copied
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Command { command, .. } => {
+                let debug = format!("{command:?}");
+                debug.contains("MioCube 诊断摘要").then_some(debug)
+            }
+            _ => None,
+        })
+        .expect("clipboard summary command");
+    assert!(clipboard_cmd.contains("token=[已隐藏]"));
+    assert!(!clipboard_cmd.contains("SECRET_FILE_TOK"));
+    assert!(!clipboard_cmd.contains("SECRET_INVITE"));
+    assert!(!clipboard_cmd.contains("FILES_NEVER_LEAK"));
+}
+
+#[component]
+fn FilesErrorRecencyDuringRefresh() -> impl IntoElement {
+    let local = links::tests::test_peer(20);
+    let peer = links::tests::test_peer(21);
+    let peer_id = peer.to_string();
+
+    let old_paused = make_file_task(
+        "old-persisted-paused",
+        "send",
+        &peer_id,
+        "legacy.bin",
+        false,
+        FileState::Paused,
+        512,
+        4096,
+        None,
+        Some(FileError::Interrupted),
+    );
+    let initial = Snapshot {
+        stage: Stage::Ready,
+        devices: vec![
+            node::Device {
+                id: local.to_string(),
+                display_name: Some("LAPTOP".into()),
+                own: true,
+                administrator: true,
+            },
+            node::Device {
+                id: peer_id.clone(),
+                display_name: Some("u22sz".into()),
+                own: false,
+                administrator: false,
+            },
+        ],
+        administrator: true,
+        files: shares::Snapshot::for_test(
+            true,
+            vec![peer_id.clone()],
+            Vec::new(),
+            vec![old_paused.clone()],
+            BTreeMap::new(),
+        ),
+        ..Default::default()
+    };
+
+    static RECENCY_WORKER: OnceLock<Worker> = OnceLock::new();
+    let ui = Ui {
+        worker: RECENCY_WORKER.get_or_init(|| Worker {
+            sender: tokio::sync::mpsc::unbounded_channel().0,
+            state: Arc::new(Mutex::new(Snapshot::default())),
+        }),
+        owner: Owner::current(),
+        state: signal(initial),
+        draft: signal(String::new()),
+        initial_alias: signal(String::new()),
+        alias_edit: signal(None),
+        message: signal(String::new()),
+        tab: signal(Tab::Share),
+        confirmation: signal(None),
+        #[cfg(windows)]
+        desktop_input: desktop_input::Panel::new(),
+        links: links::Panel::new(),
+        #[cfg(target_os = "android")]
+        recovery_exported: signal(false),
+    };
+
+    let step = signal(0u32);
+    element::set_interval(Duration::from_secs(1), move || {
+        let next_step = step.get() + 1;
+        step.set(next_step);
+        ui.state.update(|snapshot| {
+            let invalid_share = FileShareStatus {
+                id: 10,
+                peer: peer_id.clone(),
+                items: vec![FileShareItem {
+                    entry_id: 1,
+                    task_id: "share-invalid".into(),
+                    name: "missing.bin".into(),
+                    size: 0,
+                    directory: false,
+                    outcome: FileShareItemOutcome::InvalidSource {
+                        detail: "unreadable source".into(),
+                    },
+                }],
+            };
+            let failed_share = FileShareStatus {
+                id: 11,
+                peer: peer_id.clone(),
+                items: vec![FileShareItem {
+                    entry_id: 1,
+                    task_id: "share-restart".into(),
+                    name: "retry.bin".into(),
+                    size: 4096,
+                    directory: false,
+                    outcome: FileShareItemOutcome::Task {
+                        status: Box::new(make_file_task(
+                            "share-restart",
+                            "send",
+                            &peer_id,
+                            "retry.bin",
+                            false,
+                            FileState::Paused,
+                            1024,
+                            4096,
+                            None,
+                            Some(FileError::RestartRequired),
+                        )),
+                    },
+                }],
+            };
+            let (shares, tasks) = match next_step {
+                1 => (vec![invalid_share], vec![old_paused.clone()]),
+                2 => (vec![invalid_share, failed_share], vec![old_paused.clone()]),
+                3 => {
+                    let mut updated_task = old_paused.clone();
+                    updated_task.error = Some(FileError::AccessRevoked);
+                    (vec![invalid_share, failed_share], vec![updated_task])
+                }
+                _ => return,
+            };
+            let mut next_files = shares::Snapshot::for_test(
+                true,
+                vec![peer_id.clone()],
+                shares,
+                tasks,
+                BTreeMap::new(),
+            );
+            next_files.sync_error_from(&snapshot.files);
+            snapshot.files = next_files;
+        });
+    });
+
+    ui.screen_region()
+}
+
+#[test]
+fn newer_share_failures_are_not_shadowed_by_older_paused_task_errors_in_ui() {
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(720.0)));
+    core.mount_root(&element::Root::of::<FilesErrorRecencyDuringRefresh>());
+    let initial = core.commit().expect("initial error recency mounted");
+
+    assert!(initial.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "最近文件错误：暂时联系不到接收设备。")
+    }));
+    assert!(initial.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "最近错误：暂时联系不到接收设备。")
+    }));
+
+    // Tick 1: new grouped share InvalidSource overrides older paused task error in both surfaces.
+    core.run_component_tasks();
+    clock.advance_to(clock.now() + Duration::from_secs(1));
+    core.run_component_tasks();
+    let tick1 = core.commit().expect("tick 1 applied");
+    assert!(tick1.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "最近文件错误：源文件不可读 · unreadable source")
+    }));
+    assert!(tick1.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "最近错误：源文件不可读 · unreadable source")
+    }));
+
+    // Tick 2: newer grouped share RestartRequired overrides both older task and earlier share errors.
+    clock.advance_to(clock.now() + Duration::from_secs(1));
+    core.run_component_tasks();
+    let tick2 = core.commit().expect("tick 2 applied");
+    assert!(tick2.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "最近文件错误：接收端已清理半文件。请从头发送。")
+    }));
+    assert!(tick2.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "最近错误：接收端已清理半文件。请从头发送。")
+    }));
+
+    // Tick 3: older task changes to a newer error (AccessRevoked) and now takes precedence.
+    clock.advance_to(clock.now() + Duration::from_secs(1));
+    core.run_component_tasks();
+    let tick3 = core.commit().expect("tick 3 applied");
+    assert!(tick3.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "最近文件错误：文件访问权限已撤销")
+    }));
+    assert!(tick3.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "最近错误：文件访问权限已撤销")
+    }));
 }

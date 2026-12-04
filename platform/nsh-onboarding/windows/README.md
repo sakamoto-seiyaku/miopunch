@@ -35,6 +35,15 @@ Also test multi-selection and a directory containing an empty subdirectory.
 explorer.exe "shell:AppsFolder\<AppUserModelId>"
 ```
 
+To hand off files or directories to an isolated `--data-dir <dir>` host without
+touching the default profile's `\\.\pipe\MioCube.Share.<SID>` pipe, invoke the
+same executable with a profile-scoped `--share` command (which uses
+`\\.\pipe\MioCube.Share.<SID>.<profile>`):
+
+```powershell
+& .\MioCube-Onboarding.exe --data-dir 'C:\path\to\profile-dir' --share 'C:\path\to\file.pdf' 'C:\path\to\folder'
+```
+
 To remove this user's sharing and Explorer registration:
 
 ```powershell

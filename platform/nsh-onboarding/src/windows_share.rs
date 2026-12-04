@@ -18,16 +18,33 @@ use windows::{
     core::{HSTRING, Interface},
 };
 
-#[path = "windows_share_ipc.rs"]
-mod ipc;
+use crate::{launch::LaunchConfig, windows_share_ipc as ipc};
 
 static RESERVED_RECEIVER: Mutex<Option<ipc::Server>> = Mutex::new(None);
 
-/// Reserve the one local share receiver before NSH decides whether this launch
-/// is its UI owner or a second instance. Returns true after handling a share in
-/// an existing host; that activation process must exit without entering NSH.
-pub fn prepare_launch(host_only: bool) -> Result<bool, String> {
-    match ipc::Server::create() {
+/// Reserve the local share receiver for the active profile before NSH decides
+/// whether this launch is its UI owner or a second instance. Returns true after
+/// handing off a share to the running host; that process must exit without
+/// entering NSH.
+pub fn prepare_launch(launch: &LaunchConfig) -> Result<bool, String> {
+    let profile_name = launch.profile_name();
+    let data_dir = launch.profile.as_ref().map(|profile| profile.path.as_path());
+    let host_only = launch.host_only || launch.profile.is_some();
+    if !launch.share_paths.is_empty() {
+        let paths = normalize_share_paths(&launch.share_paths)?;
+        let request = ipc::Request { paths };
+        let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+        ipc::submit_for_profile(
+            &request,
+            profile_name,
+            Some(ipc::HostLaunch {
+                executable: executable.as_path(),
+                data_dir,
+            }),
+        )?;
+        return Ok(true);
+    }
+    match ipc::Server::create_for_profile(profile_name) {
         Ok(server) => {
             *RESERVED_RECEIVER
                 .lock()
@@ -61,6 +78,20 @@ pub fn prepare_launch(host_only: bool) -> Result<bool, String> {
         }
         Err(error) => Err(error.to_string()),
     }
+}
+
+fn normalize_share_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("无法读取当前工作目录：{e}"))?;
+    Ok(paths
+        .iter()
+        .map(|path| {
+            if path.is_absolute() {
+                path.clone()
+            } else {
+                cwd.join(path)
+            }
+        })
+        .collect())
 }
 
 pub struct IncomingSelection {

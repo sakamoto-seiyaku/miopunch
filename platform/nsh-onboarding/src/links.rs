@@ -291,6 +291,31 @@ impl Snapshot {
             latest_error,
         }
     }
+
+    pub(crate) fn peer_route_label(&self, peer_id: &str, devices: &[node::Device]) -> String {
+        let Ok(peer) = peer_id.parse::<EndpointId>() else {
+            return "当前无连接".to_owned();
+        };
+        let Some(link) = self
+            .current
+            .as_ref()
+            .and_then(|current| current.peers.iter().find(|row| row.peer == peer))
+        else {
+            return "当前无连接".to_owned();
+        };
+        let Some(session) = &link.session else {
+            return "当前无连接".to_owned();
+        };
+        let selected = session.paths.iter().find(|path| path.selected);
+        let route = selected.map_or_else(
+            || "未选中路径".to_owned(),
+            |path| path_label(path, devices),
+        );
+        match selected.and_then(|path| path.quality.rtt_us) {
+            Some(us) => format!("{route} {}", format_rtt_us(us)),
+            None => route,
+        }
+    }
 }
 
 pub(crate) struct Controller {
