@@ -227,9 +227,9 @@ impl AdmissionGate {
         guests: Vec<([u8; 32], u64)>,
         denied: HashSet<[u8; 32]>,
     ) {
-        assert!(matches!(
+        assert!(crate::clipboard::CLIPBOARD_ALPNS.contains(&alpn) || matches!(
             alpn,
-            crate::file_transfer::FILE_ALPN | crate::clipboard::CLIPBOARD_ALPN
+            crate::file_transfer::FILE_ALPN
                 | crate::forwarding::TCP_ALPN | crate::forwarding::UDP_ALPN | crate::web::WEB_ALPN
                 | crate::terminal::TERMINAL_ALPN
         ));

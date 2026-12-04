@@ -119,6 +119,7 @@ bench = false
 [[bin]]
 name = "miopunch_demo"
 path = "../../src/bin/miopunch_demo.rs"
+required-features = ["rtc-probe"]
 test = false
 bench = false
 

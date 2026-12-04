@@ -1,3 +1,7 @@
+// The browser host uses the JavaScript runtime and the WASM adapter of the
+// shared SDK. Native workspace checks must not compile it as a native host.
+#![cfg(target_arch = "wasm32")]
+
 #[path = "../../src/business_channel.rs"]
 mod business_channel;
 #[path = "../../src/connection_budget.rs"]

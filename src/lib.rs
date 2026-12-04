@@ -74,6 +74,10 @@ mod native_desktop_input;
 mod windows_desktop_input;
 #[cfg(windows)]
 mod windows_file_drag;
+#[cfg(target_os = "windows")]
+mod windows_clipboard_com;
+#[cfg(target_os = "windows")]
+mod clipboard_file_reader;
 mod native_admission_rotation;
 mod native_member_links;
 mod native_member_services;
@@ -133,8 +137,12 @@ mod native_files;
 mod client_contact;
 pub mod client_invitation;
 pub mod clipboard;
+#[cfg(not(target_arch = "wasm32"))]
+mod clipboard_files;
 pub mod invitation_pairing;
 mod native_clipboard;
+#[cfg(all(test, not(target_os = "windows"), not(target_arch = "wasm32")))]
+mod windows_clipboard_html;
 pub mod native_pairing;
 pub mod recovery_card;
 #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]

@@ -25,7 +25,10 @@ class FormatsRunner(BrowserRunner):
             assert browser.call("request_join", False) == "Complete"
             browser.call("grant_clipboard")
             browser.call("enable_clipboard", ok=False)
-            assert browser.call("clipboard_status")["capability"]["formats"] == []
+            clipboard = browser.call("clipboard_status")
+            assert clipboard["capability"]["formats"] == []
+            assert clipboard["current_formats"] == []
+            assert clipboard["served"] == clipboard["rendered"] == clipboard["body_bytes"] == 0
             browser.call("copy_owned_png")
             self.until(lambda: browser_desktop.read() is None, "owned image has no text target")
             image = subprocess.run(
@@ -36,6 +39,11 @@ class FormatsRunner(BrowserRunner):
             browser_desktop.copy("")
             assert browser_desktop.read() == ""
             assert native_desktop.read() == "M117 owned native format baseline"
+            # Local image/text clipboard operations do not make unsupported
+            # browser relay formats appear in status or transfer a body.
+            after = browser.call("clipboard_status")
+            assert after["current_formats"] == []
+            assert after["served"] == after["rendered"] == after["body_bytes"] == 0
             self.record("formats", "independent_system_formats", {"image_has_no_text": True,
                         "png_target_contains_expected_dimensions": True,
                         "empty_text_target_exists": True, "other_selection_unchanged": True})

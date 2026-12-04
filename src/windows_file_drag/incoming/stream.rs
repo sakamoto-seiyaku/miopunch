@@ -1,5 +1,8 @@
 use super::{ApartmentLifetime, SaveDrop};
-use crate::native_client::ClientError;
+use crate::{
+    native_client::ClientError,
+    windows_clipboard_com::{copy_chunk, copy_stream_to, stream_stat, write_if_present},
+};
 use std::{
     ffi::c_void,
     fs::{self, File},
@@ -10,16 +13,15 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            E_OUTOFMEMORY, E_POINTER, S_FALSE, S_OK, STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION,
-            STG_E_MEDIUMFULL, STG_E_READFAULT, STG_E_SEEKERROR,
+            E_POINTER, S_FALSE, S_OK, STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION, STG_E_READFAULT,
+            STG_E_SEEKERROR,
         },
         System::Com::{
-            CoTaskMemAlloc, ISequentialStream_Impl, IStream, IStream_Impl, LOCKTYPE, STATFLAG,
-            STATFLAG_NONAME, STATSTG, STGC, STGM_READ, STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR,
-            STREAM_SEEK_END, STREAM_SEEK_SET,
+            ISequentialStream_Impl, IStream, IStream_Impl, LOCKTYPE, STATFLAG, STATSTG, STGC,
+            STREAM_SEEK, STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET,
         },
     },
-    core::{HRESULT, PWSTR, Ref, Result, implement},
+    core::{HRESULT, Ref, Result, implement},
 };
 
 pub(super) struct StagedFile {
@@ -80,7 +82,7 @@ struct FileStream {
 
 impl ISequentialStream_Impl for FileStream_Impl {
     fn Read(&self, buffer: *mut c_void, count: u32, read: *mut u32) -> HRESULT {
-        write_if_present(read, 0);
+        unsafe { write_if_present(read, 0) };
         if count == 0 {
             return S_OK;
         }
@@ -98,26 +100,22 @@ impl ISequentialStream_Impl for FileStream_Impl {
                 Ok(0) => break,
                 Ok(length) => {
                     unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            chunk.as_ptr(),
-                            buffer.cast::<u8>().add(total as usize),
-                            length,
-                        );
+                        copy_chunk(&chunk[..length], buffer, total as usize);
                     }
                     total += length as u32;
                 }
                 Err(_) => {
-                    write_if_present(read, total);
+                    unsafe { write_if_present(read, total) };
                     return STG_E_READFAULT;
                 }
             }
         }
-        write_if_present(read, total);
+        unsafe { write_if_present(read, total) };
         if total == count { S_OK } else { S_FALSE }
     }
 
     fn Write(&self, _: *const c_void, _: u32, written: *mut u32) -> HRESULT {
-        write_if_present(written, 0);
+        unsafe { write_if_present(written, 0) };
         STG_E_ACCESSDENIED
     }
 }
@@ -136,7 +134,7 @@ impl IStream_Impl for FileStream_Impl {
             .unwrap()
             .seek(from)
             .map_err(|error| windows::core::Error::new(STG_E_SEEKERROR, error.to_string()))?;
-        write_if_present(position, at);
+        unsafe { write_if_present(position, at) };
         Ok(())
     }
 
@@ -151,37 +149,14 @@ impl IStream_Impl for FileStream_Impl {
         read: *mut u64,
         written: *mut u64,
     ) -> Result<()> {
-        write_if_present(read, 0);
-        write_if_present(written, 0);
         let destination = destination.as_ref().ok_or(E_POINTER)?;
-        let mut chunk = [0u8; 64 * 1024];
-        let mut total_read = 0;
-        let mut total_written = 0;
-        while total_read < count {
-            let limit = (count - total_read).min(chunk.len() as u64) as usize;
-            let length = self
-                .file
-                .lock()
-                .unwrap()
-                .read(&mut chunk[..limit])
-                .map_err(read_error)?;
-            if length == 0 {
-                break;
-            }
-            total_read += length as u64;
-            write_if_present(read, total_read);
-            let mut copied = 0;
-            let result = unsafe {
-                destination.Write(chunk.as_ptr().cast(), length as u32, Some(&mut copied))
-            };
-            total_written += u64::from(copied);
-            write_if_present(written, total_written);
-            result.ok()?;
-            if copied as usize != length {
-                return Err(STG_E_MEDIUMFULL.into());
-            }
+        unsafe {
+            copy_stream_to(destination, count, read, written, |chunk| {
+                let mut got = 0;
+                let hr = self.Read(chunk.as_mut_ptr().cast(), chunk.len() as u32, &mut got);
+                (hr, got)
+            })
         }
-        Ok(())
     }
 
     fn Commit(&self, _: &STGC) -> Result<()> {
@@ -211,27 +186,7 @@ impl IStream_Impl for FileStream_Impl {
             .metadata()
             .map_err(read_error)?
             .len();
-        let name = if *flags == STATFLAG_NONAME {
-            PWSTR::null()
-        } else {
-            let name: Vec<u16> = self.staged.name.encode_utf16().chain([0]).collect();
-            let ptr = unsafe { CoTaskMemAlloc(size_of_val(name.as_slice())) }.cast::<u16>();
-            if ptr.is_null() {
-                return Err(E_OUTOFMEMORY.into());
-            }
-            unsafe { core::ptr::copy_nonoverlapping(name.as_ptr(), ptr, name.len()) };
-            PWSTR(ptr)
-        };
-        unsafe {
-            output.write(STATSTG {
-                pwcsName: name,
-                r#type: STGTY_STREAM.0 as u32,
-                cbSize: size,
-                grfMode: STGM_READ,
-                ..Default::default()
-            });
-        }
-        Ok(())
+        unsafe { stream_stat(output, *flags, size, &self.staged.name) }
     }
 
     fn Clone(&self) -> Result<IStream> {
@@ -248,12 +203,6 @@ impl IStream_Impl for FileStream_Impl {
             staged: self.staged.clone(),
         }
         .into())
-    }
-}
-
-fn write_if_present<T>(pointer: *mut T, value: T) {
-    if !pointer.is_null() {
-        unsafe { pointer.write(value) };
     }
 }
 

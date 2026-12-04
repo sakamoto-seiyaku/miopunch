@@ -333,8 +333,9 @@ impl NativeClientRuntime {
         for protocol in [crate::forwarding::Protocol::Tcp, crate::forwarding::Protocol::Udp] {
             node.admission_gate().register_protocol(protocol.alpn(), ProtocolScope::Member);
         }
-        node.admission_gate()
-            .register_protocol(crate::clipboard::CLIPBOARD_ALPN, ProtocolScope::Member);
+        for alpn in crate::clipboard::CLIPBOARD_ALPNS {
+            node.admission_gate().register_protocol(alpn, ProtocolScope::Member);
+        }
         node.admission_gate()
             .register_protocol(crate::file_transfer::FILE_ALPN, ProtocolScope::Member);
         node.admission_gate()
@@ -407,8 +408,11 @@ impl NativeClientRuntime {
             services.apply(&node, &files, change).await?;
         }
         let access = services.access(&node).await?;
-        let clipboard =
-            crate::native_clipboard::NativeClipboard::new(node.admission_gate().clone(), node.node_key.verifying_key());
+        let clipboard = crate::native_clipboard::NativeClipboard::new(
+            node.admission_gate().clone(),
+            node.node_key.verifying_key(),
+            files.clone(),
+        );
         let web = crate::native_web::NativeWeb::new(node.admission_gate().clone(), service_handles.clone());
         let terminal = crate::native_terminal::NativeTerminal::new(
             node.admission_gate().clone(),
@@ -440,7 +444,7 @@ impl NativeClientRuntime {
             crate::terminal::TERMINAL_ALPN.to_vec(),
             crate::forwarding::TCP_ALPN.to_vec(),
             crate::forwarding::UDP_ALPN.to_vec(),
-            crate::clipboard::CLIPBOARD_ALPN.to_vec(),
+
             crate::file_transfer::FILE_ALPN.to_vec(),
             crate::service_policy::POLICY_ALPN.to_vec(),
             crate::device_operation::DEVICE_ALPN.to_vec(),
@@ -450,7 +454,7 @@ impl NativeClientRuntime {
             crate::device_protocol::REMOVAL_ALPN.to_vec(),
             crate::management_recovery::MANAGEMENT_RECOVERY_ALPN.to_vec(),
             crate::service_policy::GUEST_ALPN.to_vec(),
-        ]);
+        ].into_iter().chain(crate::clipboard::CLIPBOARD_ALPNS.map(<[u8]>::to_vec)).collect());
         drop(node);
         let node = shared_node;
         let cancel = CancellationToken::new();
@@ -586,7 +590,6 @@ impl NativeClientRuntime {
                             if handlers.len() >= 16 { incoming.refuse(); continue; }
                             let node = node.clone();
                             let resources = resources.clone();
-                            let gate = gate.clone();
                             let recovery_saved = recovery_saved.clone();
                             let replacement_ready = replacement_ready.clone();
                             let files = files.clone();
@@ -639,7 +642,7 @@ impl NativeClientRuntime {
                                     }
                                     return;
                                 }
-                                if alpn == crate::clipboard::CLIPBOARD_ALPN {
+                                if crate::clipboard::CLIPBOARD_ALPNS.contains(&alpn.as_slice()) {
                                     if let Ok(Ok(connection)) = tokio::time::timeout_at(deadline, accepting).await {
                                         let _ = clipboard.receive(connection.into()).await;
                                     }

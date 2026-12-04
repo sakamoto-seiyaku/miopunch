@@ -38,7 +38,6 @@ pub(crate) fn record_error(raw: impl AsRef<str>) -> Option<DiagnosticError> {
 /// Keeps the existing sequence number when an unchanged error persists across
 /// periodic refreshes, allocates a newer sequence when a new/changed error
 /// appears, and clears to `None` when the error resolves.
-#[cfg(any(windows, test))]
 pub(crate) fn sync_error(
     prev: Option<&DiagnosticError>,
     raw: Option<String>,

@@ -153,7 +153,11 @@ impl ResourceEndpoint {
             .member_fusion
             .as_ref()
             .expect("native client member owner");
-        let alpn = service.legacy_alpn();
+        let alpn = if service == MemberService::Clipboard {
+            crate::clipboard::CLIPBOARD_ALPNS[0]
+        } else {
+            service.legacy_alpn()
+        };
         let deadline = Instant::now() + crate::connection_budget::DEFAULT;
         tokio::time::timeout_at(deadline, async {
             if !matches!(service, MemberService::DesktopInput | MemberService::DesktopStream)
@@ -310,6 +314,15 @@ impl ServiceTransport {
 
     pub(crate) fn is_member(&self) -> bool {
         matches!(self, Self::Member(_))
+    }
+
+    pub(crate) fn clipboard_transport_version(&self) -> crate::clipboard::WireVersion {
+        use crate::clipboard::{VERSION_V1, VERSION_V2, WireVersion};
+        match self {
+            Self::Legacy(connection) if connection.alpn() == VERSION_V1.as_bytes() => WireVersion::Text,
+            Self::Legacy(connection) if connection.alpn() == VERSION_V2.as_bytes() => WireVersion::Rich,
+            _ => WireVersion::Files, // Also negotiated by Hello on fused and historical /2 carriers.
+        }
     }
 
     pub(crate) fn member_connection(&self) -> Option<MemberConnection> {
@@ -503,6 +516,14 @@ impl ServiceTransport {
             Self::Member(stream) => {
                 let _ = stream.control.stopped().await;
             }
+        }
+    }
+
+    /// Legacy refusals keep the connection alive briefly so the peer can read
+    /// the reply, but cannot occupy an operation slot beyond its deadline.
+    pub(crate) async fn drain_legacy_before(&self, deadline: tokio::time::Instant) {
+        if let Self::Legacy(connection) = self {
+            let _ = tokio::time::timeout_at(deadline, connection.closed()).await;
         }
     }
 

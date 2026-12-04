@@ -150,7 +150,6 @@ impl SessionPurpose {
             MEMBER_ALPN
             | crate::member_service::FUSED_MEMBER_ALPN
             | crate::file_transfer::FILE_ALPN
-            | crate::clipboard::CLIPBOARD_ALPN
             | crate::forwarding::TCP_ALPN
             | crate::forwarding::UDP_ALPN
             | crate::web::WEB_ALPN
@@ -158,6 +157,7 @@ impl SessionPurpose {
             | crate::service_policy::POLICY_ALPN
             | crate::device_operation::DEVICE_ALPN
             | crate::credential_custody::CUSTODY_ALPN => Some(Self::MemberBusiness),
+            other if crate::clipboard::CLIPBOARD_ALPNS.contains(&other) => Some(Self::MemberBusiness),
             ADMISSION_REQUEST_ALPN | PRECODE_REQUEST_ALPN | ADMISSION_RECEIPT_ALPN => {
                 Some(Self::AdmissionRequest)
             }
@@ -1024,6 +1024,11 @@ impl ConnectionCoordinator {
             .with_caller_deadline(attempt.deadline)
             .with_attempt_cancellation(attempt.cancellation.clone())
             .with_diagnostic_dial(log.local_id, phase.id());
+        if wire_alpn == crate::clipboard::CLIPBOARD_ALPNS[0] {
+            options = options.with_additional_alpns(
+                crate::clipboard::CLIPBOARD_ALPNS[1..].iter().map(|alpn| alpn.to_vec()).collect(),
+            );
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(context) = &self.migration {
             options = options.with_application_context(context.clone());

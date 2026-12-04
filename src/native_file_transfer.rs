@@ -13,6 +13,7 @@ use iroh::EndpointAddr;
 use p2panda_core::Hash;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
@@ -35,7 +36,7 @@ use crate::{
 mod journal;
 mod share;
 mod tree;
-mod tree_fs;
+pub(crate) mod tree_fs;
 use tree::{Outgoing, Root, TreeSink};
 pub use share::{FileShareItem, FileShareItemOutcome, FileShareStatus, OwnedFileSelection};
 
@@ -727,6 +728,7 @@ pub(crate) struct NativeFiles {
     local_invitation: Option<Hash>,
     access: Mutex<Option<crate::service_policy::ServiceAccess>>,
     directory: Mutex<Option<ReceiveDirectory>>,
+    clipboard_reads: Mutex<CancellationToken>,
     destinations: Mutex<BTreeMap<String, Arc<SelectedDestination>>>,
     partials: tokio::sync::Mutex<BTreeMap<String, Partial>>,
     pub tasks: FileTasks,
@@ -801,6 +803,7 @@ impl NativeFiles {
             local_invitation,
             access: Mutex::new(None),
             directory: Mutex::new(None),
+            clipboard_reads: Mutex::new(CancellationToken::new()),
             destinations: Default::default(),
             partials: Default::default(),
             tasks,
@@ -936,6 +939,7 @@ impl NativeFiles {
     fn deactivate(&self) {
         let mut directory = self.directory.lock().unwrap();
         directory.take();
+        std::mem::take(&mut *self.clipboard_reads.lock().unwrap()).cancel();
         for target in std::mem::take(&mut *self.destinations.lock().unwrap()).into_values() {
             target.cancel.cancel();
         }
@@ -987,14 +991,25 @@ impl NativeFiles {
     }
 
     pub fn enabled(&self) -> bool {
-        self.directory.lock().unwrap().is_some()
-            && self.access.lock().unwrap().as_ref().is_some_and(|access| {
-                !access.member(access.local)
-                    || access
-                        .ledger
-                        .declaration(access.local, crate::service_policy::Service::Files)
-                        .is_some_and(|declaration| declaration.capable && declaration.enabled)
-            })
+        self.directory.lock().unwrap().is_some() && self.provider_declared_enabled()
+    }
+
+    /// Take the live Files authority for a clipboard body read. Deactivation
+    /// invalidates the returned token before another enable can take effect.
+    pub(crate) fn clipboard_read_authority(&self) -> Option<CancellationToken> {
+        let directory = self.directory.lock().unwrap();
+        (directory.is_some() && self.provider_declared_enabled())
+            .then(|| self.clipboard_reads.lock().unwrap().clone())
+    }
+
+    fn provider_declared_enabled(&self) -> bool {
+        self.access.lock().unwrap().as_ref().is_some_and(|access| {
+            !access.member(access.local)
+                || access
+                    .ledger
+                    .declaration(access.local, crate::service_policy::Service::Files)
+                    .is_some_and(|declaration| declaration.capable && declaration.enabled)
+        })
     }
 
     pub(crate) fn track_job(&self, job: tokio::task::JoinHandle<()>) {

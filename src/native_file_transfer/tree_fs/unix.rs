@@ -2,7 +2,7 @@ use super::component;
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use std::{fs::File, io};
 
-pub(in super::super) fn names(dir: &File) -> io::Result<Vec<String>> {
+pub(crate) fn names(dir: &File) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in fs::Dir::read_from(dir)? {
         let entry = entry?;
@@ -17,7 +17,7 @@ pub(in super::super) fn names(dir: &File) -> io::Result<Vec<String>> {
     names.sort();
     Ok(names)
 }
-pub(in super::super) fn open_child(dir: &File, name: &str) -> io::Result<File> {
+pub(crate) fn open_child(dir: &File, name: &str) -> io::Result<File> {
     Ok(fs::openat(
         dir,
         component(name)?,

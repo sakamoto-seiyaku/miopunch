@@ -1,9 +1,11 @@
 //! The native relay's system boundary for delayed clipboard representations.
 use crate::{
     clipboard::{self, ClipboardCapability, ClipboardError, EntryRef, Format, HostRevision},
-    service_policy::ServiceAccess,
+    service_policy::{Service, ServiceAccess},
 };
 use p2panda_core::VerifyingKey;
+#[cfg(not(target_os = "windows"))]
+use std::path::PathBuf;
 use std::{
     sync::{Arc, Mutex},
     time::Instant,
@@ -22,6 +24,9 @@ pub(crate) struct PeerPermit {
     pub peer: VerifyingKey,
     access: Mutex<Option<Arc<ServiceAccess>>>,
     pub cancel: CancellationToken,
+    file_cancel: Mutex<CancellationToken>,
+    source_cancel: Mutex<CancellationToken>,
+    source_file_cancel: Mutex<CancellationToken>,
     pub refresh: CurrentQueries,
 }
 
@@ -53,10 +58,26 @@ impl CurrentQueries {
 
 impl PeerPermit {
     pub fn new(peer: VerifyingKey, access: Arc<ServiceAccess>) -> Self {
+        let cancel = CancellationToken::new();
+        let file_cancel = cancel.child_token();
+        let source_cancel = cancel.child_token();
+        let source_file_cancel = source_cancel.child_token();
+        if !access.permits_service(Service::Files, peer) {
+            file_cancel.cancel();
+        }
+        if !source_allows(&access, peer, Service::Clipboard) {
+            source_cancel.cancel();
+        }
+        if !source_allows(&access, peer, Service::Files) {
+            source_file_cancel.cancel();
+        }
         Self {
             peer,
             access: Mutex::new(Some(access)),
-            cancel: CancellationToken::new(),
+            cancel,
+            file_cancel: Mutex::new(file_cancel),
+            source_cancel: Mutex::new(source_cancel),
+            source_file_cancel: Mutex::new(source_file_cancel),
             refresh: CurrentQueries::default(),
         }
     }
@@ -65,10 +86,26 @@ impl PeerPermit {
         let mut saved = self.access.lock().unwrap();
         if saved.is_some() && clipboard::permitted(access, self.peer) {
             *saved = Some(access.clone());
+            update_token(
+                &self.file_cancel,
+                &self.cancel,
+                access.permits_service(Service::Files, self.peer),
+            );
+            let source = update_token(
+                &self.source_cancel,
+                &self.cancel,
+                source_allows(access, self.peer, Service::Clipboard),
+            );
+            update_token(
+                &self.source_file_cancel,
+                &source,
+                source_allows(access, self.peer, Service::Files),
+            );
             true
         } else {
             saved.take();
             self.cancel.cancel();
+            self.file_cancel.lock().unwrap().cancel();
             false
         }
     }
@@ -76,6 +113,34 @@ impl PeerPermit {
     pub fn revoke(&self) {
         self.access.lock().unwrap().take();
         self.cancel.cancel();
+        self.file_cancel.lock().unwrap().cancel();
+    }
+
+    pub fn file_cancel_token(&self) -> CancellationToken {
+        self.file_cancel.lock().unwrap().clone()
+    }
+
+    pub fn apply_source<T>(
+        &self,
+        require_files: bool,
+        effect: impl FnOnce() -> Result<T, ClipboardError>,
+    ) -> Result<T, ClipboardError> {
+        let saved = self.access.lock().unwrap();
+        let access = saved.as_ref().ok_or(ClipboardError::Denied)?;
+        if !clipboard::permitted(access, self.peer)
+            || !source_allows(access, self.peer, Service::Clipboard)
+        {
+            return Err(ClipboardError::Denied);
+        }
+        if require_files {
+            if !source_permits(access, self.peer, Service::Files) {
+                return Err(ClipboardError::FilesDenied);
+            }
+            if source_disabled(access, self.peer, Service::Files) {
+                return Err(ClipboardError::FilesDisabled);
+            }
+        }
+        effect()
     }
 
     pub fn apply<T>(
@@ -91,8 +156,63 @@ impl PeerPermit {
         }
         effect()
     }
+
+    pub fn apply_files<T>(
+        &self,
+        effect: impl FnOnce() -> Result<T, ClipboardError>,
+    ) -> Result<T, ClipboardError> {
+        let access = self.access.lock().unwrap();
+        let Some(access) = access.as_ref() else {
+            return Err(ClipboardError::Denied);
+        };
+        if !clipboard::permitted(access, self.peer) {
+            return Err(ClipboardError::Denied);
+        }
+        if !access.permits_service(Service::Files, self.peer) {
+            return Err(ClipboardError::FilesDenied);
+        }
+        effect()
+    }
 }
 
+pub(crate) fn source_allows(access: &ServiceAccess, source: VerifyingKey, service: Service) -> bool {
+    !source_disabled(access, source, service) && source_permits(access, source, service)
+}
+
+fn source_disabled(access: &ServiceAccess, source: VerifyingKey, service: Service) -> bool {
+    // Older peers, or peers whose declarations have not synced yet, can
+    // still give the authoritative answer on the wire.
+    access
+        .ledger
+        .declaration(source, service)
+        .is_some_and(|declaration| !declaration.enabled)
+}
+
+fn source_permits(access: &ServiceAccess, source: VerifyingKey, service: Service) -> bool {
+    access.ledger.allows(
+        source,
+        service,
+        access.local,
+        &access.auth,
+        crate::service_policy::now(),
+    )
+}
+
+fn update_token(
+    saved: &Mutex<CancellationToken>,
+    parent: &CancellationToken,
+    allowed: bool,
+) -> CancellationToken {
+    let mut token = saved.lock().unwrap();
+    if allowed && token.is_cancelled() {
+        *token = parent.child_token();
+    } else if !allowed {
+        token.cancel();
+    }
+    token.clone()
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) struct SourceRead {
     pub revision: HostRevision,
     pub format: Format,
@@ -113,24 +233,50 @@ impl SourceRead {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct PasteLease {
+    pub ended: CancellationToken,
+    pub aborted: CancellationToken,
+}
+
+impl PasteLease {
+    #[cfg(any(target_os = "windows", test))]
+    pub fn new() -> Self {
+        let aborted = CancellationToken::new();
+        Self {
+            ended: aborted.child_token(),
+            aborted,
+        }
+    }
+}
+
 pub(crate) struct DelayedEntry {
     pub key: EntryRef,
     permit: Arc<PeerPermit>,
     deadline: Mutex<Instant>,
+    paste: Mutex<Option<PasteLease>>,
+    source_cancel: CancellationToken,
+    retired: CancellationToken,
     pub cancel: CancellationToken,
 }
 
 impl DelayedEntry {
     pub fn new(key: EntryRef, deadline: Instant, permit: Arc<PeerPermit>) -> Self {
-        let cancel = permit.cancel.child_token();
+        let source_cancel = permit.source_cancel.lock().unwrap().clone();
+        let retired = source_cancel.child_token();
+        let cancel = retired.child_token();
         Self {
             key,
             permit,
+            source_cancel,
             deadline: Mutex::new(deadline),
+            paste: Mutex::new(None),
+            retired,
             cancel,
         }
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn deadline(&self) -> Instant {
         *self.deadline.lock().unwrap()
     }
@@ -140,16 +286,29 @@ impl DelayedEntry {
         *saved = (*saved).min(deadline);
     }
 
-    pub fn retire(&self) {
+    /// Clipboard replacement stops new pastes, not a paste already underway.
+    pub fn detach(&self) {
         let _effect = self.deadline.lock().unwrap();
         self.cancel.cancel();
+    }
+
+    pub fn retire(&self) {
+        let _effect = self.deadline.lock().unwrap();
+        self.retired.cancel();
+        if let Some(paste) = self.paste.lock().unwrap().take() {
+            paste.aborted.cancel();
+        }
+    }
+
+    pub fn retired(&self) -> CancellationToken {
+        self.retired.clone()
     }
 
     pub fn apply<T>(
         &self,
         effect: impl FnOnce() -> Result<T, ClipboardError>,
     ) -> Result<T, ClipboardError> {
-        self.permit.apply(|| {
+        self.permit.apply_source(false, || {
             let deadline = self.deadline.lock().unwrap();
             if self.cancel.is_cancelled() || Instant::now() >= *deadline {
                 return Err(ClipboardError::Gone);
@@ -157,13 +316,174 @@ impl DelayedEntry {
             effect()
         })
     }
+
+    pub fn apply_retained<T>(
+        &self,
+        effect: impl FnOnce() -> Result<T, ClipboardError>,
+    ) -> Result<T, ClipboardError> {
+        self.with_live_selection(|deadline| {
+            let paste = self.paste.lock().unwrap();
+            let committed = paste
+                .as_ref()
+                .is_some_and(|lease| !lease.ended.is_cancelled());
+            if !committed && (self.cancel.is_cancelled() || Instant::now() >= deadline) {
+                return Err(ClipboardError::Gone);
+            }
+            effect()
+        })
+    }
+
+    fn with_live_selection<T>(
+        &self,
+        effect: impl FnOnce(Instant) -> Result<T, ClipboardError>,
+    ) -> Result<T, ClipboardError> {
+        self.permit.apply_source(false, || {
+            let deadline = self.deadline.lock().unwrap();
+            if self.source_cancel.is_cancelled() {
+                return Err(ClipboardError::Denied);
+            }
+            if self.retired.is_cancelled() {
+                return Err(ClipboardError::Gone);
+            }
+            effect(*deadline)
+        })
+    }
+
+    pub fn set_paste(&self, lease: PasteLease) {
+        let mut paste = self.paste.lock().unwrap();
+        if self.retired.is_cancelled() || lease.ended.is_cancelled() {
+            lease.aborted.cancel();
+        } else if let Some(previous) = paste.replace(lease) {
+            // A successful prior paste may still be sending its verified receipt.
+            if !previous.ended.is_cancelled() {
+                previous.aborted.cancel();
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    pub fn start_file(
+        self: &Arc<Self>,
+        paste: Option<&PasteLease>,
+    ) -> Result<FileAccess, ClipboardError> {
+        let file_cancel = self.permit.source_file_cancel.lock().unwrap().clone();
+        let access = self.with_live_selection(|deadline| {
+            match paste {
+                Some(lease) if lease.ended.is_cancelled() => return Err(ClipboardError::Gone),
+                None if self.cancel.is_cancelled() || Instant::now() >= deadline => {
+                    return Err(ClipboardError::Gone);
+                }
+                _ => {}
+            }
+            Ok(FileAccess {
+                entry: self.clone(),
+                deadline: Instant::now() + clipboard::PASTE_TIMEOUT,
+                file_cancel,
+                paste: paste.map(|lease| lease.aborted.clone()),
+                failure: Mutex::new(None),
+                aborted: CancellationToken::new(),
+            })
+        })?;
+        access.check()?;
+        Ok(access)
+    }
+
+    pub fn permit_cancel(&self) -> CancellationToken {
+        self.source_cancel.clone()
+    }
 }
 
-pub(crate) struct RenderRequest {
+pub(crate) struct FileAccess {
     pub entry: Arc<DelayedEntry>,
-    pub format: Format,
     pub deadline: Instant,
-    pub reply: oneshot::Sender<Result<Vec<u8>, ClipboardError>>,
+    file_cancel: CancellationToken,
+    paste: Option<CancellationToken>,
+    failure: Mutex<Option<ClipboardError>>,
+    aborted: CancellationToken,
+}
+
+impl FileAccess {
+    pub fn check(&self) -> Result<(), ClipboardError> {
+        self.apply(|| ())
+    }
+
+    pub async fn interrupted(&self) -> ClipboardError {
+        tokio::select! {
+            _ = self.entry.retired.cancelled() => {},
+            _ = self.file_cancel.cancelled() => {},
+            _ = async {
+                match &self.paste {
+                    Some(paste) => paste.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => {},
+            _ = self.aborted.cancelled() => {},
+        }
+        self.check().expect_err("interrupted clipboard stream")
+    }
+
+    pub fn fail(&self, error: ClipboardError) {
+        *self.failure.lock().unwrap() = Some(error);
+        self.aborted.cancel();
+    }
+
+    pub fn apply<T>(&self, effect: impl FnOnce() -> T) -> Result<T, ClipboardError> {
+        self.entry.permit.apply_source(true, || {
+            let _retirement = self.entry.deadline.lock().unwrap();
+            let failure = self.failure.lock().unwrap();
+            if self.entry.source_cancel.is_cancelled() {
+                Err(ClipboardError::Denied)
+            } else if self.file_cancel.is_cancelled() {
+                Err(ClipboardError::FilesDenied)
+            } else if let Some(error) = *failure {
+                Err(error)
+            } else if self.entry.retired.is_cancelled()
+                || self
+                    .paste
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+                || Instant::now() >= self.deadline
+            {
+                Err(ClipboardError::Gone)
+            } else {
+                Ok(effect())
+            }
+        })
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) enum FileChunk {
+    Data(Vec<u8>),
+    Eof,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) enum RenderRequest {
+    Format {
+        entry: Arc<DelayedEntry>,
+        format: Format,
+        retained: bool,
+        deadline: Instant,
+        reply: oneshot::Sender<Result<Vec<u8>, ClipboardError>>,
+    },
+    CheckSelection {
+        entry: Arc<DelayedEntry>,
+        reply: oneshot::Sender<Result<(), ClipboardError>>,
+    },
+    BeginPaste {
+        entry: Arc<DelayedEntry>,
+        lease: PasteLease,
+        reply: oneshot::Sender<Result<(), ClipboardError>>,
+    },
+    FileStream {
+        access: Arc<FileAccess>,
+        index: u32,
+        expected_size: u64,
+        chunks: mpsc::Sender<FileChunk>,
+        cancel: CancellationToken,
+        verified: oneshot::Receiver<()>,
+    },
 }
 
 #[cfg(target_os = "windows")]
@@ -172,9 +492,9 @@ mod windows;
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{RelayHost, capability, current_capability};
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(test)))]
 pub(crate) struct RelayHost;
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(test)))]
 impl RelayHost {
     pub fn start(
         _: mpsc::Sender<RenderRequest>,
@@ -196,6 +516,10 @@ impl RelayHost {
         Err(ClipboardError::Unsupported)
     }
 
+    pub async fn read_file_roots(&self, _: HostRevision) -> Result<Vec<PathBuf>, ClipboardError> {
+        Err(ClipboardError::Unsupported)
+    }
+
     pub async fn install_delayed(
         &self,
         _: Arc<DelayedEntry>,
@@ -209,7 +533,320 @@ impl RelayHost {
         Vec::new()
     }
 
+    pub fn clear_retired(&self) {}
+
     pub async fn close(&self) {}
+}
+
+#[cfg(all(not(target_os = "windows"), test))]
+pub(crate) use test_host::{RelayHost, TestClipboardController, with_test_host};
+
+#[cfg(all(not(target_os = "windows"), test))]
+mod test_host {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct Inner {
+        snapshot: Snapshot,
+        payloads: HashMap<Format, Vec<u8>>,
+        file_roots: Vec<PathBuf>,
+        installed: Option<(Arc<DelayedEntry>, Vec<Format>)>,
+        requests: mpsc::Sender<RenderRequest>,
+        changes: watch::Sender<Snapshot>,
+        rendered: Arc<dyn Fn(Result<(), ClipboardError>) + Send + Sync>,
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct TestClipboardController {
+        inner: Arc<Mutex<Inner>>,
+    }
+
+    impl TestClipboardController {
+        pub fn set_local(&self, payloads: Vec<(Format, Vec<u8>)>) {
+            let mut inner = self.inner.lock().unwrap();
+            inner.installed = None;
+            inner.file_roots.clear();
+            inner.payloads.clear();
+            let mut formats = Vec::with_capacity(payloads.len());
+            for (format, data) in payloads {
+                formats.push(format);
+                inner.payloads.insert(format, data);
+            }
+            inner.snapshot = Snapshot {
+                revision: HostRevision(inner.snapshot.revision.0 + 1),
+                formats,
+                owned: false,
+            };
+            let snapshot = inner.snapshot.clone();
+            inner.changes.send_replace(snapshot);
+        }
+
+        pub fn set_local_files(&self, roots: Vec<PathBuf>) {
+            let mut inner = self.inner.lock().unwrap();
+            inner.installed = None;
+            inner.payloads.clear();
+            inner.file_roots = roots;
+            inner.snapshot = Snapshot {
+                revision: HostRevision(inner.snapshot.revision.0 + 1),
+                formats: vec![Format::FileSelection],
+                owned: false,
+            };
+            let snapshot = inner.snapshot.clone();
+            inner.changes.send_replace(snapshot);
+        }
+
+        pub fn installed_entry(&self) -> Option<(Arc<DelayedEntry>, Vec<Format>)> {
+            self.inner.lock().unwrap().installed.clone()
+        }
+
+        pub async fn render_format(
+            &self,
+            entry: Arc<DelayedEntry>,
+            format: Format,
+            retained: bool,
+        ) -> Result<Vec<u8>, ClipboardError> {
+            let (requests, rendered) = {
+                let inner = self.inner.lock().unwrap();
+                (inner.requests.clone(), inner.rendered.clone())
+            };
+            let (reply, rx) = oneshot::channel();
+            requests
+                .send(RenderRequest::Format {
+                    entry,
+                    format,
+                    retained,
+                    deadline: Instant::now() + clipboard::OPERATION_TIMEOUT,
+                    reply,
+                })
+                .await
+                .map_err(|_| ClipboardError::Stopped)?;
+            let result = rx.await.map_err(|_| ClipboardError::Stopped)?;
+            if format != Format::FileSelection {
+                rendered(result.as_ref().map(|_| ()).map_err(|e| *e));
+            }
+            result
+        }
+
+        pub async fn check_selection(
+            &self,
+            entry: Arc<DelayedEntry>,
+        ) -> Result<(), ClipboardError> {
+            let requests = self.inner.lock().unwrap().requests.clone();
+            let (reply, result) = oneshot::channel();
+            requests
+                .send(RenderRequest::CheckSelection { entry, reply })
+                .await
+                .map_err(|_| ClipboardError::Stopped)?;
+            result.await.map_err(|_| ClipboardError::Stopped)?
+        }
+
+        pub async fn start_paste(
+            &self,
+            entry: Arc<DelayedEntry>,
+        ) -> Result<(PasteLease, tokio_util::sync::DropGuard), ClipboardError> {
+            let requests = self.inner.lock().unwrap().requests.clone();
+            let lease = PasteLease::new();
+            let guard = lease.aborted.clone().drop_guard();
+            let (reply, result) = oneshot::channel();
+            requests
+                .send(RenderRequest::BeginPaste {
+                    entry,
+                    lease: lease.clone(),
+                    reply,
+                })
+                .await
+                .map_err(|_| ClipboardError::Stopped)?;
+            result.await.map_err(|_| ClipboardError::Stopped)??;
+            Ok((lease, guard))
+        }
+
+        pub async fn open_file_stream(
+            &self,
+            entry: Arc<DelayedEntry>,
+            index: u32,
+            expected_size: u64,
+        ) -> Result<
+            (
+                mpsc::Receiver<FileChunk>,
+                oneshot::Sender<()>,
+                tokio_util::sync::DropGuard,
+                Arc<FileAccess>,
+            ),
+            ClipboardError,
+        > {
+            let (requests, rendered) = {
+                let inner = self.inner.lock().unwrap();
+                (inner.requests.clone(), inner.rendered.clone())
+            };
+            let (chunks, rx) = mpsc::channel(2);
+            let (ack, verified) = oneshot::channel();
+            let cancel = CancellationToken::new();
+            let guard = cancel.clone().drop_guard();
+            let paste = entry
+                .paste
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|lease| !lease.ended.is_cancelled())
+                .cloned();
+            let access = Arc::new(
+                entry
+                    .start_file(paste.as_ref())
+                    .inspect_err(|error| rendered(Err(*error)))?,
+            );
+            requests
+                .send(RenderRequest::FileStream {
+                    access: access.clone(),
+                    index,
+                    expected_size,
+                    chunks,
+                    cancel,
+                    verified,
+                })
+                .await
+                .map_err(|_| ClipboardError::Stopped)?;
+            Ok((rx, ack, guard, access))
+        }
+    }
+
+    static NEXT_TEST_HOST: Mutex<Vec<oneshot::Sender<TestClipboardController>>> =
+        Mutex::new(Vec::new());
+
+    pub(crate) fn with_test_host() -> oneshot::Receiver<TestClipboardController> {
+        let (tx, rx) = oneshot::channel();
+        NEXT_TEST_HOST.lock().unwrap().push(tx);
+        rx
+    }
+
+    pub(crate) struct RelayHost {
+        inner: Arc<Mutex<Inner>>,
+    }
+
+    impl RelayHost {
+        pub fn start(
+            requests: mpsc::Sender<RenderRequest>,
+            _wake: Arc<tokio::sync::Notify>,
+            rendered: Arc<dyn Fn(Result<(), ClipboardError>) + Send + Sync>,
+        ) -> Result<(Arc<Self>, watch::Receiver<Snapshot>), ClipboardError> {
+            let waiter = {
+                let mut queue = NEXT_TEST_HOST.lock().unwrap();
+                if queue.is_empty() {
+                    return Err(ClipboardError::Unsupported);
+                }
+                queue.remove(0)
+            };
+            let snapshot = Snapshot {
+                revision: HostRevision(0),
+                formats: Vec::new(),
+                owned: false,
+            };
+            let (changes, observer) = watch::channel(snapshot.clone());
+            let inner = Arc::new(Mutex::new(Inner {
+                snapshot,
+                payloads: HashMap::new(),
+                file_roots: Vec::new(),
+                installed: None,
+                requests,
+                changes,
+                rendered,
+            }));
+            let _ = waiter.send(TestClipboardController {
+                inner: inner.clone(),
+            });
+            Ok((Arc::new(Self { inner }), observer))
+        }
+
+        pub fn observed(&self) -> Snapshot {
+            self.inner.lock().unwrap().snapshot.clone()
+        }
+
+        pub fn still_current(&self, revision: HostRevision) -> bool {
+            self.inner.lock().unwrap().snapshot.revision == revision
+        }
+
+        pub async fn read_if_current(
+            &self,
+            request: SourceRead,
+        ) -> Result<Vec<u8>, ClipboardError> {
+            request.permit.apply(|| {
+                if request.cancel.is_cancelled() {
+                    return Err(ClipboardError::Gone);
+                }
+                let inner = self.inner.lock().unwrap();
+                if inner.snapshot.revision != request.revision || inner.snapshot.owned {
+                    return Err(ClipboardError::SnapshotChanged);
+                }
+                inner
+                    .payloads
+                    .get(&request.format)
+                    .cloned()
+                    .ok_or(ClipboardError::Gone)
+            })
+        }
+
+        pub async fn read_file_roots(
+            &self,
+            revision: HostRevision,
+        ) -> Result<Vec<PathBuf>, ClipboardError> {
+            let inner = self.inner.lock().unwrap();
+            if inner.snapshot.revision != revision || inner.snapshot.owned {
+                return Err(ClipboardError::SnapshotChanged);
+            }
+            if inner.file_roots.is_empty() {
+                return Err(ClipboardError::Gone);
+            }
+            Ok(inner.file_roots.clone())
+        }
+
+        pub async fn install_delayed(
+            &self,
+            entry: Arc<DelayedEntry>,
+            expected: HostRevision,
+            formats: Vec<Format>,
+        ) -> Result<(), ClipboardError> {
+            entry.apply(|| Ok(()))?;
+            let mut inner = self.inner.lock().unwrap();
+            if inner.snapshot.revision != expected {
+                return Err(ClipboardError::SnapshotChanged);
+            }
+            inner.snapshot.owned = true;
+            inner.snapshot.formats = formats.clone();
+            inner.installed = Some((entry, formats));
+            Ok(())
+        }
+
+        pub fn formats(&self) -> Vec<Format> {
+            vec![
+                Format::PlainUtf8,
+                Format::HtmlFragment,
+                Format::ImagePng,
+                Format::FileSelection,
+            ]
+        }
+
+        pub fn clear_retired(&self) {
+            let candidate = self.inner.lock().unwrap().installed.clone();
+            if let Some((entry, _)) = candidate
+                && entry.apply(|| Ok(())).is_err()
+            {
+                let mut inner = self.inner.lock().unwrap();
+                if inner
+                    .installed
+                    .as_ref()
+                    .is_some_and(|(current, _)| Arc::ptr_eq(current, &entry))
+                {
+                    inner.installed = None;
+                }
+            }
+        }
+
+        pub async fn close(&self) {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some((entry, _)) = inner.installed.take() {
+                entry.retire();
+            }
+        }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]

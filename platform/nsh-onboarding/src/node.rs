@@ -644,7 +644,10 @@ impl Controller {
         state.display_name = status.display_name;
         state.has_device_alias = status.has_device_alias;
         state.stage = stage;
-        state.clipboard = clipboard;
+        state.clipboard = clipboard.map(|mut next| {
+            next.sync_error_from(state.clipboard.as_ref());
+            next
+        });
         #[cfg(any(windows, test))]
         {
             files.sync_error_from(&state.files);

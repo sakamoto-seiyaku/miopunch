@@ -3,17 +3,32 @@ use super::*;
 use crate::clipboard::{
     HtmlFragment, MAX_HTML_BYTES, MAX_PNG_BYTES, MAX_TEXT_BYTES, OPERATION_TIMEOUT,
 };
+use ::windows::{
+    Win32::{
+        Foundation::{S_FALSE, S_OK},
+        System::{
+            Com::IDataObject,
+            Ole::{OleInitialize, OleSetClipboard, OleUninitialize},
+        },
+        UI::Shell::{DragQueryFileW, HDROP, IDataObjectAsyncCapability},
+    },
+    core::Interface,
+};
 use std::{
     cell::{Cell, RefCell},
-    ffi::c_void,
+    ffi::{OsString, c_void},
+    os::windows::ffi::OsStringExt,
+    path::PathBuf,
     ptr::null_mut,
     sync::mpsc::{Receiver, SyncSender, sync_channel},
-    thread::{self, JoinHandle},
+    thread,
     time::Duration,
 };
 
 type Handle = *mut c_void;
 
+#[path = "windows_clipboard_files.rs"]
+mod files;
 #[path = "windows_clipboard_html.rs"]
 mod html;
 #[path = "windows_clipboard_image.rs"]
@@ -48,6 +63,20 @@ struct Message {
     lparam: isize,
     time: u32,
     point: [i32; 2],
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    #[link_name = "OleIsCurrentClipboard"]
+    fn ole_is_current_clipboard_raw(data: *mut c_void) -> i32;
+}
+
+fn ole_is_current_clipboard(data: &IDataObject) -> Option<bool> {
+    match unsafe { ole_is_current_clipboard_raw(data.as_raw()) } {
+        hr if hr == S_OK.0 => Some(true),
+        hr if hr == S_FALSE.0 => Some(false),
+        _ => None,
+    }
 }
 
 #[link(name = "user32")]
@@ -88,13 +117,13 @@ unsafe extern "system" {
     fn AddClipboardFormatListener(window: Handle) -> i32;
     fn RemoveClipboardFormatListener(window: Handle) -> i32;
     fn GetClipboardOwner() -> Handle;
+    fn GetOpenClipboardWindow() -> Handle;
     fn GetClipboardSequenceNumber() -> u32;
     fn OpenClipboard(window: Handle) -> i32;
     fn CloseClipboard() -> i32;
     fn EmptyClipboard() -> i32;
     fn IsClipboardFormatAvailable(format: u32) -> i32;
     fn RegisterClipboardFormatW(name: *const u16) -> u32;
-    fn EnumClipboardFormats(format: u32) -> u32;
     fn GetClipboardData(format: u32) -> Handle;
     fn SetClipboardData(format: u32, data: Handle) -> Handle;
 }
@@ -113,6 +142,7 @@ unsafe extern "system" {
 
 const WM_POWERBROADCAST: u32 = 0x218;
 const UNICODE_TEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
 const DIB: u32 = 8;
 const DIB_V5: u32 = 17;
 const WM_DESTROY: u32 = 0x0002;
@@ -123,14 +153,19 @@ const WM_RENDERALLFORMATS: u32 = 0x0306;
 const WM_DESTROYCLIPBOARD: u32 = 0x0307;
 const WM_CLIPBOARDUPDATE: u32 = 0x031d;
 const WM_RELAY_COMMAND: u32 = 0x8000;
+const WM_RELAY_CLEAR: u32 = 0x8001;
 
 struct ClipboardGuard;
 impl ClipboardGuard {
+    fn try_open(window: Handle) -> Option<Self> {
+        (unsafe { OpenClipboard(window) } != 0).then(|| Self)
+    }
+
     fn open(window: Handle) -> Result<Self, ClipboardError> {
         interactive()?;
         for _ in 0..10 {
-            if unsafe { OpenClipboard(window) } != 0 {
-                return Ok(Self);
+            if let Some(guard) = Self::try_open(window) {
+                return Ok(guard);
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -144,29 +179,22 @@ impl Drop for ClipboardGuard {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct Identity {
-    owner: usize,
-    sequence: u32,
-}
-
-fn identity() -> Identity {
-    unsafe {
-        Identity {
-            owner: GetClipboardOwner() as usize,
-            sequence: GetClipboardSequenceNumber(),
-        }
-    }
+fn sequence() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
 }
 
 #[derive(Clone)]
 struct Observation {
     snapshot: Snapshot,
-    identity: Identity,
+    sequence: u32,
 }
 
 enum Command {
     Read(SourceRead, oneshot::Sender<Result<Vec<u8>, ClipboardError>>),
+    ReadFileRoots(
+        HostRevision,
+        oneshot::Sender<Result<Vec<PathBuf>, ClipboardError>>,
+    ),
     Install(
         Arc<DelayedEntry>,
         HostRevision,
@@ -178,6 +206,7 @@ enum Command {
 #[derive(Clone, Copy)]
 struct FormatIds {
     html: u32,
+    rtf: u32,
     png: u32,
 }
 
@@ -185,6 +214,9 @@ impl FormatIds {
     fn register() -> Self {
         Self {
             html: unsafe { RegisterClipboardFormatW(::windows::core::w!("HTML Format").as_ptr()) },
+            rtf: unsafe {
+                RegisterClipboardFormatW(::windows::core::w!("Rich Text Format").as_ptr())
+            },
             png: unsafe { RegisterClipboardFormatW(::windows::core::w!("PNG").as_ptr()) },
         }
     }
@@ -195,10 +227,16 @@ impl FormatIds {
             formats.push(Format::HtmlFragment);
         }
         formats.push(Format::ImagePng);
+        formats.push(Format::FileSelection);
         formats
     }
 
     fn observed(self) -> Vec<Format> {
+        if available(CF_HDROP) {
+            // Explorer file selections are announced as virtual files only; do not
+            // also publish raw local paths if a file manager populated CF_UNICODETEXT.
+            return vec![Format::FileSelection];
+        }
         let mut formats = Vec::new();
         if available(self.html) {
             formats.push(Format::HtmlFragment);
@@ -215,6 +253,7 @@ impl FormatIds {
     fn render_slots(self, formats: &[Format]) -> Vec<(u32, Format)> {
         [
             (self.html, Format::HtmlFragment),
+            (self.rtf, Format::HtmlFragment),
             (self.png, Format::ImagePng),
             (DIB_V5, Format::ImagePng),
             (UNICODE_TEXT, Format::PlainUtf8),
@@ -225,11 +264,17 @@ impl FormatIds {
     }
 }
 
+#[derive(Clone, Default)]
+struct RenderCache {
+    html: Option<Arc<Vec<u8>>>,
+    image: Option<Arc<image::PngAndDib>>,
+}
+
 struct Installed {
     entry: Arc<DelayedEntry>,
     pending: Vec<(u32, Format)>,
-    materialized: bool,
-    image: Option<Arc<image::PngAndDib>>,
+    cache: RenderCache,
+    ole_data: Option<(IDataObject, usize)>,
 }
 
 struct Window {
@@ -240,7 +285,9 @@ struct Window {
     observed: Arc<Mutex<Observation>>,
     formats: FormatIds,
     installed: RefCell<Option<Installed>>,
-    reader_rendered: Cell<Option<Identity>>,
+    reader_rendered: Cell<Option<u32>>,
+    closing: Cell<Option<Instant>>,
+    close_reported: Cell<bool>,
     tokio: tokio::runtime::Handle,
     rendered: Arc<dyn Fn(Result<(), ClipboardError>) + Send + Sync>,
 }
@@ -267,9 +314,14 @@ unsafe extern "system" fn window_proc(
             WM_RELAY_COMMAND => owner.commands(window),
             WM_RENDERFORMAT => owner.render(window, wparam as u32),
             WM_RENDERALLFORMATS => owner.render_all(window),
-            WM_DESTROYCLIPBOARD => owner.lost_owner(),
-            WM_TIMER => owner.discard_retired(window),
-            WM_CLOSE => unsafe { PostQuitMessage(0) },
+            WM_DESTROYCLIPBOARD => owner.win32_owner_lost(),
+            WM_RELAY_CLEAR | WM_TIMER => owner.discard_retired(window),
+            WM_CLOSE => {
+                if owner.closing.get().is_none() {
+                    owner.closing.set(Some(Instant::now() + OPERATION_TIMEOUT));
+                }
+                owner.discard_retired(window);
+            }
             WM_DESTROY => unsafe { PostQuitMessage(0) },
             _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
         }
@@ -280,38 +332,60 @@ unsafe extern "system" fn window_proc(
 }
 
 impl Window {
-    fn observe(&self, window: Handle, identity: Identity) -> Snapshot {
+    fn ole_object(&self) -> Option<(IDataObject, usize)> {
+        self.installed
+            .borrow()
+            .as_ref()
+            .and_then(|item| item.ole_data.clone())
+    }
+
+    fn relay_owns(&self, window: Handle) -> bool {
+        let current_owner = unsafe { GetClipboardOwner() } as usize;
+        current_owner == window as usize
+            || self.ole_object().is_some_and(|(data, owner)| {
+                ole_is_current_clipboard(&data).unwrap_or(current_owner == owner)
+            })
+    }
+
+    fn observe(&self, window: Handle, sequence: u32) -> Snapshot {
+        let owned = self.relay_owns(window);
+        let formats = self.formats.observed();
         let mut observed = self.observed.lock().unwrap();
         let snapshot = Snapshot {
             revision: HostRevision(observed.snapshot.revision.0.wrapping_add(1)),
-            formats: self.formats.observed(),
-            owned: identity.owner == window as usize,
+            formats,
+            owned,
         };
         *observed = Observation {
             snapshot: snapshot.clone(),
-            identity,
+            sequence,
         };
         snapshot
     }
 
     fn clipboard_changed(&self, window: Handle) {
-        let current = identity();
-        if current.owner == window as usize {
+        let current = sequence();
+        if self.relay_owns(window) {
             let mut observed = self.observed.lock().unwrap();
-            observed.identity = current;
+            observed.sequence = current;
             return;
         }
         if self.reader_rendered.take() == Some(current) {
             return;
         }
-        self.lost_owner();
+        if self
+            .ole_object()
+            .is_none_or(|(data, _)| ole_is_current_clipboard(&data) == Some(false))
+        {
+            self.detach_installed();
+        }
         let snapshot = self.observe(window, current);
         self.changes.send_replace(snapshot);
     }
 
     fn check_revision(&self, revision: HostRevision) -> Result<Snapshot, ClipboardError> {
         let observed = self.observed.lock().unwrap();
-        if observed.snapshot.revision != revision || observed.identity != identity() {
+        if observed.snapshot.revision != revision || observed.sequence != sequence() {
             return Err(ClipboardError::SnapshotChanged);
         }
         Ok(observed.snapshot.clone())
@@ -327,7 +401,7 @@ impl Window {
         if expected.owned || !expected.formats.contains(&request.format) {
             return Err(ClipboardError::Gone);
         }
-        let before = identity();
+        let before = sequence();
         // A delayed source app may block inside GetClipboardData. Start the
         // read under current authority, then release the permit before Win32.
         request.authorize()?;
@@ -339,12 +413,33 @@ impl Window {
                 |bytes| html::parse(bytes).map(|fragment| fragment.to_wire()),
             ),
             Format::ImagePng => read_image(self.formats.png),
+            Format::FileSelection => Err(ClipboardError::Unsupported),
         };
-        let after = identity();
+        let after = sequence();
         // GetClipboardData may ask the original application to materialize an
         // advertised format. The reader owns this transaction across both checks.
         if after != before {
-            self.observed.lock().unwrap().identity = after;
+            self.observed.lock().unwrap().sequence = after;
+            self.reader_rendered.set(Some(after));
+        }
+        result
+    }
+
+    fn read_file_roots(
+        &self,
+        window: Handle,
+        revision: HostRevision,
+    ) -> Result<Vec<PathBuf>, ClipboardError> {
+        let _guard = ClipboardGuard::open(window)?;
+        let expected = self.check_revision(revision)?;
+        if expected.owned || !expected.formats.contains(&Format::FileSelection) {
+            return Err(ClipboardError::Gone);
+        }
+        let before = sequence();
+        let result = read_hdrop();
+        let after = sequence();
+        if after != before {
+            self.observed.lock().unwrap().sequence = after;
             self.reader_rendered.set(Some(after));
         }
         result
@@ -357,36 +452,94 @@ impl Window {
         expected: HostRevision,
         formats: Vec<Format>,
     ) -> Result<(), ClipboardError> {
-        let _guard = ClipboardGuard::open(window)?;
-        self.check_revision(expected)?;
-        let pending = self.formats.render_slots(&formats);
-        delayed.apply(|| {
-            if unsafe { EmptyClipboard() } == 0 {
+        let installed_sequence = if formats.contains(&Format::FileSelection) {
+            interactive()?;
+            let data_object = files::create(
+                delayed.clone(),
+                self.requests.clone(),
+                self.tokio.clone(),
+                self.rendered.clone(),
+            )
+            .map_err(|_| ClipboardError::Write)?;
+            let capability = data_object
+                .cast::<IDataObjectAsyncCapability>()
+                .map_err(|_| ClipboardError::Write)?;
+            unsafe { capability.SetAsyncMode(true) }.map_err(|_| ClipboardError::Write)?;
+            // OLE opens the clipboard itself; Win32 has no conditional OLE
+            // setter. Do all preparation first and check the revision while
+            // the clipboard is locked, immediately before handing it to OLE.
+            let guard = ClipboardGuard::open(window)?;
+            delayed.apply(|| Ok(()))?;
+            self.check_revision(expected)?;
+            let previous_sequence = sequence();
+            drop(guard);
+            if sequence() != previous_sequence {
+                return Err(ClipboardError::SnapshotChanged);
+            }
+            // OLE can reenter WM_DESTROYCLIPBOARD. Hold no entry or window
+            // state lock across this call.
+            let installed = unsafe { OleSetClipboard(&data_object) }.is_ok();
+            let installed_sequence = sequence();
+            let ole_owner = unsafe { GetClipboardOwner() } as usize;
+            let current = ole_is_current_clipboard(&data_object);
+            if !installed && current != Some(true) {
                 return Err(ClipboardError::Write);
             }
-            for (format, _) in &pending {
-                unsafe { SetClipboardData(*format, null_mut()) };
+            self.detach_installed();
+            self.installed.replace(Some(Installed {
+                entry: delayed.clone(),
+                pending: Vec::new(),
+                cache: RenderCache::default(),
+                ole_data: Some((data_object, ole_owner)),
+            }));
+            if !installed || current != Some(true) {
+                delayed.retire();
+                self.discard_retired(window);
+                return Err(ClipboardError::Write);
             }
-            let current = identity();
-            let mut observed = self.observed.lock().unwrap();
-            observed.snapshot.owned = current.owner == window as usize;
-            observed.snapshot.formats = formats;
-            observed.identity = current;
-            if !observed.snapshot.owned || pending.iter().any(|(format, _)| !available(*format)) {
-                drop(observed);
-                if current.owner == window as usize {
-                    unsafe { EmptyClipboard() };
+            installed_sequence
+        } else {
+            let _guard = ClipboardGuard::open(window)?;
+            self.check_revision(expected)?;
+            let pending = self.formats.render_slots(&formats);
+            delayed.apply(|| {
+                if unsafe { EmptyClipboard() } == 0 {
+                    return Err(ClipboardError::Write);
                 }
-                return Err(ClipboardError::Write);
-            }
-            Ok(())
-        })?;
-        self.installed.replace(Some(Installed {
-            entry: delayed,
-            pending,
-            materialized: false,
-            image: None,
-        }));
+                for (format, _) in &pending {
+                    unsafe { SetClipboardData(*format, null_mut()) };
+                }
+                if unsafe { GetClipboardOwner() } != window
+                    || pending.iter().any(|(format, _)| !available(*format))
+                {
+                    if unsafe { GetClipboardOwner() } == window {
+                        unsafe { EmptyClipboard() };
+                    }
+                    return Err(ClipboardError::Write);
+                }
+                Ok(())
+            })?;
+            self.detach_installed();
+            self.installed.replace(Some(Installed {
+                entry: delayed.clone(),
+                pending,
+                cache: RenderCache::default(),
+                ole_data: None,
+            }));
+            sequence()
+        };
+        if let Err(error) = delayed.apply(|| Ok(())) {
+            self.discard_retired(window);
+            return Err(error);
+        }
+        if !self.relay_owns(window) {
+            self.detach_installed();
+            return Err(ClipboardError::SnapshotChanged);
+        }
+        let mut observed = self.observed.lock().unwrap();
+        observed.snapshot.owned = true;
+        observed.snapshot.formats = formats;
+        observed.sequence = installed_sequence;
         Ok(())
     }
 
@@ -395,6 +548,9 @@ impl Window {
             match command {
                 Command::Read(request, reply) if !reply.is_closed() => {
                     let _ = reply.send(self.read_if_current(window, request));
+                }
+                Command::ReadFileRoots(revision, reply) if !reply.is_closed() => {
+                    let _ = reply.send(self.read_file_roots(window, revision));
                 }
                 Command::Install(entry, expected, formats, reply) if !reply.is_closed() => {
                     let _ = reply.send(self.install(window, entry, expected, formats));
@@ -405,28 +561,31 @@ impl Window {
     }
 
     fn render(&self, window: Handle, id: u32) {
-        let Some((entry, format, cached_image)) =
-            self.installed.borrow().as_ref().and_then(|installed| {
-                let format = installed.pending.iter().find(|(slot, _)| *slot == id)?.1;
-                Some((installed.entry.clone(), format, installed.image.clone()))
-            })
-        else {
+        let Some((entry, format, cache)) = self.installed.borrow().as_ref().and_then(|installed| {
+            let format = installed.pending.iter().find(|(slot, _)| *slot == id)?.1;
+            Some((installed.entry.clone(), format, installed.cache.clone()))
+        }) else {
             return;
         };
-        let result = self.render_entry(window, &entry, id, format, cached_image);
+        let result = self.render_entry(window, &entry, id, format, cache);
         match &result {
-            Ok(image) => {
-                if let Some(installed) = self.installed.borrow_mut().as_mut() {
+            Ok(cache) => {
+                if let Some(installed) = self.installed.borrow_mut().as_mut()
+                    && Arc::ptr_eq(&installed.entry, &entry)
+                {
                     installed.pending.retain(|(slot, _)| *slot != id);
-                    installed.materialized = true;
-                    if format == Format::ImagePng {
-                        installed.image = installed
-                            .pending
-                            .iter()
-                            .any(|(_, format)| *format == Format::ImagePng)
-                            .then(|| image.clone())
-                            .flatten();
-                    }
+                    installed.cache.html = installed
+                        .pending
+                        .iter()
+                        .any(|(_, format)| *format == Format::HtmlFragment)
+                        .then(|| cache.html.clone())
+                        .flatten();
+                    installed.cache.image = installed
+                        .pending
+                        .iter()
+                        .any(|(_, format)| *format == Format::ImagePng)
+                        .then(|| cache.image.clone())
+                        .flatten();
                 }
             }
             Err(
@@ -446,10 +605,12 @@ impl Window {
         entry: &Arc<DelayedEntry>,
         id: u32,
         format: Format,
-        cached_image: Option<Arc<image::PngAndDib>>,
-    ) -> Result<Option<Arc<image::PngAndDib>>, ClipboardError> {
+        mut cache: RenderCache,
+    ) -> Result<RenderCache, ClipboardError> {
         entry.apply(|| Ok(()))?;
-        let mut image = None;
+        if format == Format::ImagePng && cache.image.is_none() {
+            cache.image = Some(Arc::new(image::decode(self.fetch(entry, format)?)?));
+        }
         let data = match format {
             Format::PlainUtf8 => {
                 let body = self.fetch(entry, format)?;
@@ -461,95 +622,175 @@ impl Window {
                 bytes
             }
             Format::HtmlFragment => {
-                let body = self.fetch(entry, format)?;
-                html::encode(&HtmlFragment::from_wire(&body)?)
+                if cache.html.is_none() {
+                    cache.html = Some(Arc::new(self.fetch(entry, format)?));
+                }
+                let body = cache.html.as_ref().unwrap();
+                let fragment = HtmlFragment::from_wire(body)?;
+                if id == self.formats.rtf {
+                    html::encode_rtf(&fragment)?
+                } else {
+                    html::encode(&fragment)
+                }
             }
-            Format::ImagePng => {
-                image = Some(match cached_image {
-                    Some(image) => image,
-                    None => Arc::new(image::decode(self.fetch(entry, format)?)?),
-                });
-                Vec::new()
-            }
+            Format::ImagePng => Vec::new(),
+            Format::FileSelection => return Err(ClipboardError::Unsupported),
         };
+        let bytes = match (&cache.image, format) {
+            (Some(image), Format::ImagePng) if id == DIB_V5 => &image.dib,
+            (Some(image), Format::ImagePng) => &image.png,
+            _ => &data,
+        };
+        // The requester already holds the clipboard during WM_RENDERFORMAT.
         entry.apply(|| {
             if unsafe { GetClipboardOwner() } != window {
                 return Err(ClipboardError::Gone);
             }
-            let bytes = match &image {
-                Some(image) if id == DIB_V5 => &image.dib,
-                Some(image) => &image.png,
-                None => &data,
-            };
-            // The requester already holds the clipboard during WM_RENDERFORMAT.
             write_global(id, bytes)
         })?;
-        Ok(image)
+        Ok(cache)
     }
 
     fn fetch(&self, entry: &Arc<DelayedEntry>, format: Format) -> Result<Vec<u8>, ClipboardError> {
         let deadline = entry.deadline().min(Instant::now() + OPERATION_TIMEOUT);
         let (reply, result) = oneshot::channel();
         self.requests
-            .try_send(RenderRequest {
+            .try_send(RenderRequest::Format {
                 entry: entry.clone(),
                 format,
+                retained: false,
                 deadline,
                 reply,
             })
             .map_err(|_| ClipboardError::Busy)?;
-        self.tokio.block_on(async {
+        let cancel = entry.cancel.clone();
+        crate::windows_clipboard_com::wait_pumping(&self.tokio, deadline, async move {
             tokio::select! {
                 biased;
-                _ = entry.cancel.cancelled() => Err(ClipboardError::Gone),
-                answer = tokio::time::timeout_at(deadline.into(), result) => {
-                    answer.map_err(|_| ClipboardError::Transport)?
-                        .map_err(|_| ClipboardError::Stopped)?
-                },
+                _ = cancel.cancelled() => Err(ClipboardError::Gone),
+                answer = result => answer.map_err(|_| ClipboardError::Stopped)?,
             }
         })
+        .map_err(|_| ClipboardError::Transport)?
     }
 
-    fn lost_owner(&self) {
+    fn win32_owner_lost(&self) {
+        if self
+            .installed
+            .borrow()
+            .as_ref()
+            .is_some_and(|item| item.ole_data.is_none())
+        {
+            self.detach_installed();
+        }
+    }
+
+    fn detach_installed(&self) {
+        if let Some(installed) = self.installed.take() {
+            installed.entry.detach();
+        }
+    }
+
+    fn retire_installed(&self) {
         if let Some(installed) = self.installed.take() {
             installed.entry.retire();
         }
     }
 
+    // Drop tracking only after clearing the exact installed object, or after
+    // confirming another process owns the clipboard. Retain failures for the timer.
     fn discard_retired(&self, window: Handle) {
-        let Some((entry, materialized)) = self
+        let closing = self.closing.get();
+        let candidate = self
             .installed
             .borrow()
             .as_ref()
-            .map(|installed| (installed.entry.clone(), installed.materialized))
-        else {
-            return;
-        };
-        if entry.apply(|| Ok(())).is_ok() {
-            return;
-        }
-        if materialized {
-            self.lost_owner();
-        } else if let Ok(_guard) = ClipboardGuard::open(window)
-            && unsafe { GetClipboardOwner() } == window
+            .map(|installed| (installed.entry.clone(), installed.ole_data.clone()));
+        if let Some((entry, data)) = candidate
+            && (closing.is_some() || entry.apply(|| Ok(())).is_err())
         {
-            unsafe { EmptyClipboard() };
+            let cleared = if let Some((data, ole_owner)) = data {
+                clear_ole(&data, ole_owner as Handle)
+            } else if let Some(_guard) = ClipboardGuard::try_open(window) {
+                // Check ownership under OpenClipboard, not before it.
+                unsafe { GetClipboardOwner() != window || EmptyClipboard() != 0 }
+            } else {
+                false
+            };
+            if cleared
+                && self
+                    .installed
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|installed| Arc::ptr_eq(&installed.entry, &entry))
+            {
+                if closing.is_some() {
+                    self.retire_installed();
+                } else {
+                    self.detach_installed();
+                }
+            }
+        }
+        if let Some(deadline) = closing {
+            if self.installed.borrow().is_none() {
+                unsafe { PostQuitMessage(0) };
+            } else if Instant::now() >= deadline && !self.close_reported.replace(true) {
+                // A third party may still have the clipboard locked. Report
+                // the delay but keep the owner and its retry timer alive.
+                (self.rendered)(Err(ClipboardError::Write));
+            }
         }
     }
 
-    fn render_all(&self, window: Handle) {
-        let Ok(_guard) = ClipboardGuard::open(window) else {
-            return;
-        };
-        if unsafe { GetClipboardOwner() } == window {
-            // Windows discards unrendered formats when the owner is destroyed.
-            // Any previously materialized format is already owned by the OS.
-            self.lost_owner();
+    fn render_all(&self, _window: Handle) {
+        // Never render additional remote data while the OS destroys the owner.
+    }
+}
+
+fn clear_ole(data: &IDataObject, ole_owner: Handle) -> bool {
+    if ole_is_current_clipboard(data) == Some(false) {
+        return true;
+    }
+    // OLE uses a hidden owner window on this STA. Open with that same
+    // window so a different application cannot copy between check and clear.
+    let Some(_guard) = ClipboardGuard::try_open(ole_owner) else {
+        return false;
+    };
+    match ole_is_current_clipboard(data) {
+        Some(false) => true,
+        Some(true) if unsafe { GetClipboardOwner() } == ole_owner => {
+            if unsafe { OleSetClipboard(None) }.is_ok() {
+                return true;
+            }
+            // If OLE cannot reopen a clipboard which we still hold, perform
+            // the guarded clear directly. WM_DESTROYCLIPBOARD retires OLE's
+            // object just as it does when a different application copies.
+            if unsafe { GetOpenClipboardWindow() == ole_owner && GetClipboardOwner() == ole_owner }
+                && ole_is_current_clipboard(data) == Some(true)
+            {
+                unsafe { EmptyClipboard() };
+            }
+            ole_is_current_clipboard(data) == Some(false)
         }
+        _ => false,
+    }
+}
+
+struct OleGuard;
+impl Drop for OleGuard {
+    fn drop(&mut self) {
+        unsafe { OleUninitialize() };
     }
 }
 
 fn pump(owner: &Window, startup: SyncSender<Result<usize, ClipboardError>>) {
+    let _ole = match unsafe { OleInitialize(None) } {
+        Ok(()) => OleGuard,
+        Err(_) => {
+            let _ = startup.send(Err(ClipboardError::Unavailable));
+            return;
+        }
+    };
     let result = (|| {
         interactive()?;
         let class: Vec<_> = "MioCubeClipboardRelay\0".encode_utf16().collect();
@@ -599,7 +840,7 @@ fn pump(owner: &Window, startup: SyncSender<Result<usize, ClipboardError>>) {
             }
             owner
                 .changes
-                .send_replace(owner.observe(window, identity()));
+                .send_replace(owner.observe(window, sequence()));
             Ok(window)
         })();
         if ready.is_err() {
@@ -618,6 +859,7 @@ fn pump(owner: &Window, startup: SyncSender<Result<usize, ClipboardError>>) {
             unsafe { DispatchMessageW(message.as_ptr()) };
         }
     }
+    owner.retire_installed();
     unsafe {
         RemoveClipboardFormatListener(window);
         DestroyWindow(window);
@@ -630,7 +872,7 @@ pub(crate) struct RelayHost {
     commands: SyncSender<Command>,
     observed: Arc<Mutex<Observation>>,
     formats: FormatIds,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    finished: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
 impl RelayHost {
@@ -648,25 +890,36 @@ impl RelayHost {
         let (commands, receiver) = sync_channel(16);
         let observed = Arc::new(Mutex::new(Observation {
             snapshot,
-            identity: identity(),
+            sequence: sequence(),
         }));
         let formats = FormatIds::register();
-        let owner = Window {
-            commands: receiver,
-            wake,
-            requests,
-            changes,
-            observed: observed.clone(),
-            formats,
-            installed: RefCell::new(None),
-            reader_rendered: Cell::new(None),
-            tokio: tokio::runtime::Handle::current(),
-            rendered,
-        };
+        let thread_observed = observed.clone();
+        let tokio = tokio::runtime::Handle::current();
         let (ready, startup) = sync_channel(1);
+        let (done, finished) = oneshot::channel();
         let thread = thread::Builder::new()
             .name("miocube-clipboard".into())
-            .spawn(move || pump(&owner, ready))
+            .spawn(move || {
+                // COM interfaces are STA-local and never enter the Send closure.
+                pump(
+                    &Window {
+                        commands: receiver,
+                        wake,
+                        requests,
+                        changes,
+                        observed: thread_observed,
+                        formats,
+                        installed: RefCell::new(None),
+                        reader_rendered: Cell::new(None),
+                        closing: Cell::new(None),
+                        close_reported: Cell::new(false),
+                        tokio,
+                        rendered,
+                    },
+                    ready,
+                );
+                let _ = done.send(());
+            })
             .map_err(|_| ClipboardError::Unavailable)?;
         match startup.recv().unwrap_or(Err(ClipboardError::Unavailable)) {
             Ok(window) => Ok((
@@ -675,7 +928,7 @@ impl RelayHost {
                     commands,
                     observed,
                     formats,
-                    thread: Mutex::new(Some(thread)),
+                    finished: Mutex::new(Some(finished)),
                 }),
                 observer,
             )),
@@ -698,7 +951,7 @@ impl RelayHost {
         let current = self.observed.lock().unwrap();
         !current.snapshot.owned
             && current.snapshot.revision == revision
-            && current.identity == identity()
+            && current.sequence == sequence()
     }
 
     fn post(&self, command: Command) -> Result<(), ClipboardError> {
@@ -717,6 +970,15 @@ impl RelayHost {
         result.await.map_err(|_| ClipboardError::Stopped)?
     }
 
+    pub async fn read_file_roots(
+        &self,
+        revision: HostRevision,
+    ) -> Result<Vec<PathBuf>, ClipboardError> {
+        let (reply, result) = oneshot::channel();
+        self.post(Command::ReadFileRoots(revision, reply))?;
+        result.await.map_err(|_| ClipboardError::Stopped)?
+    }
+
     pub async fn install_delayed(
         &self,
         entry: Arc<DelayedEntry>,
@@ -728,18 +990,25 @@ impl RelayHost {
         result.await.map_err(|_| ClipboardError::Stopped)?
     }
 
+    pub fn clear_retired(&self) {
+        unsafe { PostMessageW(self.window as Handle, WM_RELAY_CLEAR, 0, 0) };
+    }
+
     pub async fn close(&self) {
-        let thread = self.thread.lock().unwrap().take();
-        if let Some(thread) = thread {
+        let finished = self.finished.lock().unwrap().take();
+        if let Some(finished) = finished {
             unsafe { PostMessageW(self.window as Handle, WM_CLOSE, 0, 0) };
-            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+            // Do not block client shutdown on another program releasing its
+            // clipboard lock. The retired STA owns cleanup until it succeeds.
+            let _ =
+                tokio::time::timeout(OPERATION_TIMEOUT + Duration::from_secs(1), finished).await;
         }
     }
 }
 
 impl Drop for RelayHost {
     fn drop(&mut self) {
-        if self.thread.get_mut().unwrap().is_some() {
+        if self.finished.get_mut().unwrap().is_some() {
             unsafe { PostMessageW(self.window as Handle, WM_CLOSE, 0, 0) };
         }
     }
@@ -909,24 +1178,8 @@ fn read_global<T>(
 }
 
 fn read_image(png: u32) -> Result<Vec<u8>, ClipboardError> {
-    // Explicit formats precede synthesized conversions in the Win32 order.
-    let mut ordered = Vec::new();
-    let mut id = 0;
-    loop {
-        id = unsafe { EnumClipboardFormats(id) };
-        if id == 0 {
-            break;
-        }
-        if id == png || id == DIB || id == DIB_V5 {
-            ordered.push(id);
-        }
-    }
-    // Prefer the explicit PNG, which can carry transparency absent in a DIB.
-    if let Some(index) = ordered.iter().position(|format| *format == png) {
-        ordered[..=index].rotate_right(1);
-    }
     let mut last_error = ClipboardError::Unsupported;
-    for id in ordered {
+    for id in [png, DIB_V5, DIB].into_iter().filter(|id| available(*id)) {
         let body = if id == png {
             read_global(id, MAX_PNG_BYTES, image::read_png)
         } else {
@@ -938,4 +1191,42 @@ fn read_image(png: u32) -> Result<Vec<u8>, ClipboardError> {
         }
     }
     Err(last_error)
+}
+
+fn read_hdrop() -> Result<Vec<PathBuf>, ClipboardError> {
+    if !available(CF_HDROP) {
+        return Err(ClipboardError::Gone);
+    }
+    unsafe {
+        let handle = GetClipboardData(CF_HDROP);
+        if handle.is_null() {
+            return Err(ClipboardError::Read);
+        }
+        let hdrop = HDROP(handle);
+        let count = DragQueryFileW(hdrop, u32::MAX, None);
+        if count == 0 {
+            return Err(ClipboardError::Gone);
+        }
+        if count as usize > crate::clipboard::MAX_FILE_SELECTION_ENTRIES {
+            return Err(ClipboardError::RepresentationTooLarge);
+        }
+        let mut paths = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let len = DragQueryFileW(hdrop, index, None);
+            if len == 0 {
+                return Err(ClipboardError::Read);
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            let written = DragQueryFileW(hdrop, index, Some(&mut buf));
+            if written == 0 {
+                return Err(ClipboardError::Read);
+            }
+            let path = PathBuf::from(OsString::from_wide(&buf[..written as usize]));
+            if !path.is_absolute() {
+                return Err(ClipboardError::SourceUnavailable);
+            }
+            paths.push(path);
+        }
+        Ok(paths)
+    }
 }

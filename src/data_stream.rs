@@ -110,6 +110,20 @@ impl DataStream {
         self.recv.read_chunk_or_end().await
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn read_chunk_without_timeout(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.recv.read_chunk_without_timeout().await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn wait_until_sent(&self) -> io::Result<()> {
+        match &self.send.0 {
+            Writer::Quic(stream) if stream.stopped().await.map_err(transport)?.is_some() =>
+                Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
+            _ => Ok(()),
+        }
+    }
+
     /// Independent read/write ownership permits duplex consumers to await a
     /// read while writing, without introducing a runtime queue between them.
     pub fn split(self) -> (DataWriter, DataReader) {

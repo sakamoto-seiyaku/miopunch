@@ -6,7 +6,7 @@ use std::{
 };
 
 use miopunch_native_probe::{
-    clipboard::{ClipboardCapability, ClipboardStatus},
+    clipboard::{ClipboardCapability, ClipboardStatus, Format},
     file_transfer::{FileError, FileState, FileTaskStatus},
     native_client::{
         FileShareItem, FileShareItemOutcome, FileShareStatus, MemberAcquisition, MemberLink,
@@ -231,6 +231,8 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                 body_bytes: 512,
                 rendered: 1,
                 failed: 0,
+                current_formats: vec![Format::PlainUtf8],
+                last_error: None,
             },
         )),
         ..Default::default()
@@ -1411,4 +1413,301 @@ fn newer_share_failures_are_not_shadowed_by_older_paused_task_errors_in_ui() {
     assert!(tick3.items.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text == "最近错误：文件访问权限已撤销")
     }));
+}
+
+static CLIPBOARD_WORKER: OnceLock<Worker> = OnceLock::new();
+static CLIPBOARD_ACTIONS: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Action>>> =
+    Mutex::new(None);
+
+#[test]
+fn repeated_clipboard_failure_becomes_latest_only_when_the_count_changes() {
+    let clipboard_error = "剪贴板传输中断或超时";
+    let file_error = "文件访问权限已撤销";
+    let panel = |failed| {
+        clipboard::Panel::from_test_status(ClipboardStatus {
+            capability: ClipboardCapability::available("windows"),
+            enabled: true,
+            current_formats: vec![],
+            announced: 0,
+            received: 0,
+            installed: 0,
+            served: 0,
+            body_bytes: 0,
+            rendered: 0,
+            failed,
+            last_error: Some(clipboard_error.into()),
+        })
+    };
+    let mut snapshot = Snapshot {
+        clipboard: Some(panel(1)),
+        ..Default::default()
+    };
+    let latest = |snapshot: &Snapshot| diagnostics::Summary::from_snapshot(snapshot).last_error;
+    assert_eq!(latest(&snapshot).as_deref(), Some(clipboard_error));
+
+    snapshot.files = shares::Snapshot::for_test(
+        true,
+        vec!["peer".into()],
+        vec![],
+        vec![make_file_task(
+            "revoked",
+            "send",
+            "peer",
+            "file.txt",
+            false,
+            FileState::Paused,
+            0,
+            1,
+            None,
+            Some(FileError::AccessRevoked),
+        )],
+        BTreeMap::new(),
+    );
+    assert_eq!(latest(&snapshot).as_deref(), Some(file_error));
+
+    let mut unchanged = panel(1);
+    unchanged.sync_error_from(snapshot.clipboard.as_ref());
+    snapshot.clipboard = Some(unchanged);
+    assert_eq!(latest(&snapshot).as_deref(), Some(file_error));
+
+    let mut repeated = panel(2);
+    repeated.sync_error_from(snapshot.clipboard.as_ref());
+    snapshot.clipboard = Some(repeated);
+    assert_eq!(latest(&snapshot).as_deref(), Some(clipboard_error));
+}
+
+#[component]
+fn ClipboardDuringRefresh() -> impl IntoElement {
+    let peer_id = "2222222222222222222222222222222222222222222222222222222222222222".to_string();
+    let initial = Snapshot {
+        stage: Stage::Ready,
+        devices: vec![
+            node::Device {
+                id: "1111111111111111111111111111111111111111111111111111111111111111".into(),
+                display_name: Some("win11".into()),
+                own: true,
+                administrator: true,
+            },
+            node::Device {
+                id: peer_id.clone(),
+                display_name: Some("u22sz".into()),
+                own: false,
+                administrator: false,
+            },
+        ],
+        administrator: true,
+        clipboard: Some(clipboard::Panel::from_test_status_with_peers(
+            ClipboardStatus {
+                capability: ClipboardCapability::available("windows"),
+                enabled: true,
+                announced: 1,
+                received: 1,
+                installed: 1,
+                served: 0,
+                body_bytes: 0,
+                rendered: 0,
+                failed: 0,
+                current_formats: vec![Format::PlainUtf8],
+                last_error: None,
+            },
+            vec![(peer_id.clone(), true)],
+        )),
+        ..Default::default()
+    };
+    let worker = CLIPBOARD_WORKER.get_or_init(|| {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        *CLIPBOARD_ACTIONS.lock().expect("clipboard action receiver") = Some(receiver);
+        Worker {
+            sender,
+            state: Arc::new(Mutex::new(Snapshot::default())),
+        }
+    });
+    let ui = Ui {
+        worker,
+        owner: Owner::current(),
+        state: signal(initial),
+        draft: signal(String::new()),
+        initial_alias: signal(String::new()),
+        alias_edit: signal(None),
+        message: signal(String::new()),
+        tab: signal(Tab::Clipboard),
+        confirmation: signal(None),
+        #[cfg(windows)]
+        desktop_input: desktop_input::Panel::new(),
+        links: links::Panel::new(),
+        #[cfg(target_os = "android")]
+        recovery_exported: signal(false),
+    };
+
+    let tick = std::cell::Cell::new(0u8);
+    let peer_for_tick = peer_id;
+    set_interval(Duration::from_secs(1), move || {
+        let next_tick = tick.get().saturating_add(1);
+        tick.set(next_tick);
+        ui.state.update(|snapshot| {
+            let previous = snapshot.clipboard.as_ref();
+            let mut next = match next_tick {
+                1 => clipboard::Panel::from_test_status_with_peers(
+                    ClipboardStatus {
+                        capability: ClipboardCapability::available("windows"),
+                        enabled: true,
+                        announced: 2,
+                        received: 2,
+                        installed: 2,
+                        served: 1,
+                        body_bytes: 2048,
+                        rendered: 1,
+                        failed: 1,
+                        current_formats: vec![
+                            Format::HtmlFragment,
+                            Format::PlainUtf8,
+                            Format::FileSelection,
+                        ],
+                        last_error: Some(
+                            "clipboard fetch failed token=TOPSECRET miopunch://invite/LEAK".into(),
+                        ),
+                    },
+                    vec![(peer_for_tick.clone(), true)],
+                ),
+                _ => clipboard::Panel::from_test_status_with_peers(
+                    ClipboardStatus {
+                        capability: ClipboardCapability::available("windows"),
+                        enabled: false,
+                        announced: 2,
+                        received: 2,
+                        installed: 2,
+                        served: 1,
+                        body_bytes: 2048,
+                        rendered: 1,
+                        failed: 1,
+                        current_formats: vec![Format::FileSelection],
+                        last_error: None,
+                    },
+                    vec![(peer_for_tick.clone(), false)],
+                ),
+            };
+            next.sync_error_from(previous);
+            snapshot.clipboard = Some(next);
+        });
+    });
+
+    ui.screen_region()
+}
+
+#[test]
+fn clipboard_panel_refreshes_counters_formats_and_errors_without_destroying_controls() {
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(720.0)));
+    core.mount_root(&element::Root::of::<ClipboardDuringRefresh>());
+    let initial = core.commit().expect("clipboard screen mounted");
+
+    let toggle_btn = find_press_node(&initial.items, "关闭剪贴板接力");
+    let peer_btn = find_press_node(&initial.items, "禁止 u22sz");
+    let copy_btn = find_press_node(&initial.items, "复制诊断摘要");
+    let clipboard_tab = find_press_node(&initial.items, "剪贴板");
+    let preserved = [toggle_btn, peer_btn, copy_btn, clipboard_tab];
+
+    assert!(initial.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "当前格式：纯文本")
+    }));
+    assert!(initial.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "公告 1 · 接收 1 · 安装 1 · 供数 0 · 正文 0 B · 呈现 0 · 失败 0")
+    }));
+
+    // Click peer access toggle before refresh: emits ClipboardAccess(..., false).
+    assert!(core.component_event(peer_btn, EventKind::Press, &EventPayload::None));
+    {
+        let mut rx_guard = CLIPBOARD_ACTIONS
+            .lock()
+            .expect("clipboard action receiver");
+        let rx = rx_guard.as_mut().expect("receiver present");
+        let action = rx.try_recv().expect("ClipboardAccess action emitted");
+        assert!(matches!(action, Action::ClipboardAccess(_, false)));
+    }
+
+    // Tick 1: updated formats, all 7 counters, and redacted last_error appear without deleting controls.
+    core.run_component_tasks();
+    clock.advance_to(clock.now() + Duration::from_secs(1));
+    core.run_component_tasks();
+    let tick1 = core.commit().expect("tick 1 applied");
+    assert!(
+        !tick1
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Delete { id } if preserved.contains(id))),
+        "clipboard counter/error refresh deleted unchanged controls"
+    );
+    assert!(tick1.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "当前格式：HTML 片段 · 纯文本 · 文件选区")
+    }));
+    let counter_id = tick1.items.iter().find_map(|item| match item {
+        MountItem::Text { id, text, .. }
+            if text.text == "公告 2 · 接收 2 · 安装 2 · 供数 1 · 正文 2.0 KiB · 呈现 1 · 失败 1" =>
+        {
+            Some(*id)
+        }
+        _ => None,
+    }).expect("cumulative clipboard counters");
+    assert!(tick1.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text.contains("剪贴板 开(公2/收2/装2/供1/呈1/败1) · 格式：HTML 片段 · 纯文本 · 文件选区"))
+    }));
+    let error_texts: Vec<&str> = tick1
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::Text { text, .. } if text.text.starts_with("最近错误：") => {
+                Some(text.text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        error_texts.len() >= 2,
+        "expected both diagnostic strip and clipboard panel error texts, got {error_texts:?}"
+    );
+    for text in error_texts {
+        assert!(text.contains("clipboard fetch failed"));
+        assert!(!text.contains("TOPSECRET"));
+        assert!(!text.contains("LEAK"));
+        assert!(text.contains("token=[已隐藏]"));
+        assert!(text.contains("[已隐藏链接]"));
+    }
+
+    // Tick 2: disabling relay hides stale formats, not the cumulative counters.
+    // The peer permission and its existing control can still be updated.
+    clock.advance_to(clock.now() + Duration::from_secs(1));
+    core.run_component_tasks();
+    let tick2 = core.commit().expect("tick 2 applied");
+    assert!(
+        !tick2
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Delete { id } if preserved.contains(id))),
+        "peer toggle refresh deleted unchanged controls"
+    );
+    assert!(tick2.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "当前格式：无")
+    }));
+    assert!(tick2.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text.contains("剪贴板 关(公2/收2/装2/供1/呈1/败1) · 格式：无"))
+    }));
+    assert!(!tick2.items.iter().any(|item| match item {
+        MountItem::Delete { id } => *id == counter_id,
+        MountItem::Text { id, text, .. } => *id == counter_id
+            && text.text != "公告 2 · 接收 2 · 安装 2 · 供数 1 · 正文 2.0 KiB · 呈现 1 · 失败 1",
+        _ => false,
+    }));
+    assert!(tick2.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "允许 u22sz")
+    }));
+    assert!(core.component_event(peer_btn, EventKind::Press, &EventPayload::None));
+    {
+        let mut rx_guard = CLIPBOARD_ACTIONS
+            .lock()
+            .expect("clipboard action receiver");
+        let rx = rx_guard.as_mut().expect("receiver present");
+        let action = rx.try_recv().expect("second ClipboardAccess action emitted");
+        assert!(matches!(action, Action::ClipboardAccess(_, true)));
+    }
 }

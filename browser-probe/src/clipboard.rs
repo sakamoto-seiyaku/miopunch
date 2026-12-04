@@ -97,6 +97,10 @@ impl BrowserClipboard {
         n0_future::time::timeout(OPERATION_TIMEOUT, async {
             let mut stream = connection.stream(false).await.map_err(error)?;
             let hello = clipboard::read_hello(&mut stream).await;
+            let version = hello
+                .as_ref()
+                .map(clipboard::WireVersion::negotiate)
+                .unwrap_or(clipboard::WireVersion::Text);
             let authority = hello.and_then(|_| {
                 let allowed = VerifyingKey::from_bytes(connection.remote_id().as_bytes())
                     .ok()
@@ -115,7 +119,7 @@ impl BrowserClipboard {
                     ClipboardError::Denied
                 })
             });
-            let reason = clipboard::write_ready(&mut stream, authority, &[]).await;
+            let reason = clipboard::write_ready(&mut stream, authority, &[], version).await;
             stream.finish().map_err(error)?;
             // Keep the legacy transport until the requesting client reads the refusal.
             if let Some(connection) = connection.legacy() {

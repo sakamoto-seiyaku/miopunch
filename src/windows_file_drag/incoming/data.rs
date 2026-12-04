@@ -1,5 +1,10 @@
 use super::{ApartmentLifetime, SaveDrop, stream::StagedFile};
-use crate::native_file_transfer::{DragFile, DragSelection};
+use crate::{
+    native_file_transfer::DragSelection,
+    windows_clipboard_com::{
+        descriptor_medium, file_descriptor, fixed_medium, register, shell_text, validate_format,
+    },
+};
 use std::{
     mem::ManuallyDrop,
     sync::{Arc, Mutex, OnceLock},
@@ -7,9 +12,8 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            DATA_S_SAMEFORMATETC, DV_E_DVASPECT, DV_E_DVTARGETDEVICE, DV_E_FORMATETC, DV_E_LINDEX,
-            DV_E_TYMED, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, OLE_E_ADVISENOTSUPPORTED, S_OK,
-            STG_E_ACCESSDENIED, STG_E_READFAULT,
+            DATA_S_SAMEFORMATETC, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED, E_NOTIMPL, E_POINTER,
+            OLE_E_ADVISENOTSUPPORTED, S_OK, STG_E_ACCESSDENIED, STG_E_READFAULT,
         },
         System::{
             Com::{
@@ -17,19 +21,17 @@ use windows::{
                 IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0,
                 TYMED_HGLOBAL, TYMED_ISTREAM,
             },
-            DataExchange::RegisterClipboardFormatW,
-            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
+            Memory::{GlobalLock, GlobalSize, GlobalUnlock},
             Ole::{DROPEFFECT_COPY, ReleaseStgMedium},
         },
         UI::Shell::{
             CFSTR_DROPDESCRIPTION, CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, CFSTR_INDRAGLOOP,
             CFSTR_LOGICALPERFORMEDDROPEFFECT, CFSTR_PASTESUCCEEDED, CFSTR_PERFORMEDDROPEFFECT,
-            CFSTR_PREFERREDDROPEFFECT, DROPDESCRIPTION, DROPIMAGE_COPY, FD_ATTRIBUTES, FD_FILESIZE,
-            FD_UNICODE, FILEDESCRIPTORW, FILEGROUPDESCRIPTORW, IDataObjectAsyncCapability,
-            IDataObjectAsyncCapability_Impl, SHCreateStdEnumFmtEtc,
+            CFSTR_PREFERREDDROPEFFECT, DROPDESCRIPTION, DROPIMAGE_COPY, FILEDESCRIPTORW,
+            IDataObjectAsyncCapability, IDataObjectAsyncCapability_Impl, SHCreateStdEnumFmtEtc,
         },
     },
-    core::{BOOL, HRESULT, PCWSTR, Ref, Result, implement},
+    core::{BOOL, HRESULT, Ref, Result, implement},
 };
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -104,13 +106,6 @@ struct Formats {
 
 impl Formats {
     fn register() -> Result<Self> {
-        fn register(name: PCWSTR) -> Result<u16> {
-            let id = unsafe { RegisterClipboardFormatW(name) };
-            if id == 0 {
-                return Err(windows::core::Error::from_thread());
-            }
-            Ok(id as u16)
-        }
         Ok(Self {
             descriptor: register(CFSTR_FILEDESCRIPTORW)?,
             description: register(CFSTR_DROPDESCRIPTION)?,
@@ -146,7 +141,12 @@ pub(super) fn create(
     };
     Ok(DragData {
         formats: Formats::register()?,
-        descriptors: selection.items.iter().map(descriptor).collect(),
+        // Only top-level items are advertised here. Files owns the entire tree.
+        descriptors: selection
+            .items
+            .iter()
+            .map(|file| file_descriptor(&file.name, file.tree_entries.is_some(), file.size))
+            .collect(),
         description: Mutex::new(DROPDESCRIPTION {
             r#type: DROPIMAGE_COPY,
             szMessage: shell_text("复制 %1"),
@@ -158,32 +158,6 @@ pub(super) fn create(
         lifetime,
     }
     .into())
-}
-
-fn descriptor(file: &DragFile) -> FILEDESCRIPTORW {
-    // Only top-level items are advertised. Files owns the complete selection,
-    // including every nested file and empty directory.
-    let directory = file.tree_entries.is_some();
-    let mut value = FILEDESCRIPTORW {
-        dwFlags: (FD_ATTRIBUTES.0 | FD_UNICODE.0) as u32,
-        dwFileAttributes: if directory { 0x10 } else { 0x80 },
-        cFileName: shell_text(&file.name),
-        ..Default::default()
-    };
-    if !directory {
-        value.dwFlags |= FD_FILESIZE.0 as u32;
-        value.nFileSizeHigh = (file.size >> 32) as u32;
-        value.nFileSizeLow = file.size as u32;
-    }
-    value
-}
-
-fn shell_text(text: &str) -> [u16; 260] {
-    let mut value = [0; 260];
-    for (dst, src) in value[..259].iter_mut().zip(text.encode_utf16()) {
-        *dst = src;
-    }
-    value
 }
 
 struct Attachment {
@@ -228,18 +202,9 @@ impl DragData {
         })
     }
 
-    fn validate(&self, format: *const FORMATETC, query: bool) -> Result<&FORMATETC> {
-        let format = unsafe { format.as_ref() }.ok_or(E_POINTER)?;
+    fn validate(&self, format: FORMATETC, query: bool) -> Result<FORMATETC> {
         let offered = self.format(format.cfFormat)?;
-        if !format.ptd.is_null() {
-            return Err(DV_E_DVTARGETDEVICE.into());
-        }
-        if format.dwAspect != offered.dwAspect {
-            return Err(DV_E_DVASPECT.into());
-        }
-        if format.tymed & offered.tymed == 0 {
-            return Err(DV_E_TYMED.into());
-        }
+        validate_format(&format, offered.tymed)?;
         if format.lindex != offered.lindex && !(query && offered.lindex == 0 && format.lindex == -1)
         {
             return Err(DV_E_LINDEX.into());
@@ -277,24 +242,12 @@ impl DragData {
 
 impl IDataObject_Impl for DragData_Impl {
     fn GetData(&self, format: *const FORMATETC) -> Result<STGMEDIUM> {
-        let format = self.validate(format, false)?;
+        let format = self.validate(unsafe { format.as_ref() }.copied().ok_or(E_POINTER)?, false)?;
         let id = format.cfFormat;
         if id == self.formats.contents {
             self.contents(self.attachment.as_ref().ok_or(DV_E_FORMATETC)?)
         } else if id == self.formats.descriptor {
-            let offset = core::mem::offset_of!(FILEGROUPDESCRIPTORW, fgd);
-            global_medium(
-                offset + core::mem::size_of_val(self.descriptors.as_slice()),
-                |ptr| unsafe {
-                    ptr.cast::<u32>()
-                        .write_unaligned(self.descriptors.len() as u32);
-                    core::ptr::copy_nonoverlapping(
-                        self.descriptors.as_ptr().cast::<u8>(),
-                        ptr.add(offset),
-                        core::mem::size_of_val(self.descriptors.as_slice()),
-                    );
-                },
-            )
+            descriptor_medium(&self.descriptors)
         } else if id == self.formats.description {
             fixed_medium(*self.description.lock().unwrap())
         } else if id == self.formats.in_drag_loop {
@@ -307,6 +260,9 @@ impl IDataObject_Impl for DragData_Impl {
     }
 
     fn QueryGetData(&self, format: *const FORMATETC) -> HRESULT {
+        let Some(format) = (unsafe { format.as_ref() }).copied() else {
+            return E_POINTER;
+        };
         match self.validate(format, true) {
             Ok(_) => S_OK,
             Err(error) => error.code(),
@@ -432,31 +388,6 @@ impl IDataObjectAsyncCapability_Impl for DragData_Impl {
         state.phase = Phase::Closed;
         eprintln!("desktop OLE extraction returned {result:?}, effect {effect}");
         Ok(())
-    }
-}
-
-fn fixed_medium<T: Copy>(value: T) -> Result<STGMEDIUM> {
-    global_medium(size_of::<T>(), |ptr| unsafe {
-        ptr.cast::<T>().write_unaligned(value)
-    })
-}
-
-fn global_medium(size: usize, initialize: impl FnOnce(*mut u8)) -> Result<STGMEDIUM> {
-    unsafe {
-        let memory = GlobalAlloc(GMEM_MOVEABLE, size)?;
-        let mut medium = STGMEDIUM {
-            tymed: TYMED_HGLOBAL.0 as u32,
-            u: STGMEDIUM_0 { hGlobal: memory },
-            ..Default::default()
-        };
-        let ptr = GlobalLock(memory).cast::<u8>();
-        if ptr.is_null() {
-            ReleaseStgMedium(&mut medium);
-            return Err(E_OUTOFMEMORY.into());
-        }
-        initialize(ptr);
-        let _ = GlobalUnlock(memory);
-        Ok(medium)
     }
 }
 

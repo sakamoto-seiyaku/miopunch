@@ -8,13 +8,30 @@ use std::{
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub(super) use unix::*;
+pub(crate) use unix::*;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(super) use windows::*;
+pub(crate) use windows::*;
 
-pub(super) fn component(name: &str) -> io::Result<&str> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FileVersion {
+    pub size: u64,
+    modified: std::time::SystemTime,
+    identity: super::FileIdentity,
+}
+
+impl FileVersion {
+    pub fn from_handle(file: &File, metadata: &Metadata) -> io::Result<Self> {
+        Ok(Self {
+            size: metadata.len(),
+            modified: metadata.modified()?,
+            identity: super::file_identity(file)?,
+        })
+    }
+}
+
+pub(crate) fn component(name: &str) -> io::Result<&str> {
     if super::native_basename(name) {
         Ok(name)
     } else {
@@ -25,7 +42,7 @@ pub(super) fn component(name: &str) -> io::Result<&str> {
     }
 }
 
-pub(super) fn check_object(metadata: &Metadata) -> io::Result<()> {
+pub(crate) fn check_object(metadata: &Metadata) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -43,7 +60,7 @@ pub(super) fn check_object(metadata: &Metadata) -> io::Result<()> {
     }
 }
 
-pub(super) fn open_root(path: &Path, writable: bool) -> io::Result<File> {
+pub(crate) fn open_root(path: &Path, writable: bool) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]

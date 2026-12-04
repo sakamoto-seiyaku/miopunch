@@ -1923,6 +1923,11 @@ impl ResourceEndpoint {
             };
         }
         let mut options = iroh::endpoint::ConnectOptions::new().with_caller_deadline(deadline);
+        if alpn == crate::clipboard::CLIPBOARD_ALPNS[0] {
+            options = options.with_additional_alpns(
+                crate::clipboard::CLIPBOARD_ALPNS[1..].iter().map(|alpn| alpn.to_vec()).collect(),
+            );
+        }
         if let Some(context) = migration {
             options = options.with_application_context(context);
         }

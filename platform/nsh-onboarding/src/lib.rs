@@ -364,19 +364,7 @@ impl Ui {
                     data.with(|(input, devices)| self.desktop_input.render(self, input, devices))
                 })
             }
-            Tab::Clipboard => {
-                let data = computed(move || {
-                    self.state
-                        .with(|state| (state.clipboard.clone(), state.devices.clone()))
-                });
-                dynamic(move || {
-                    let (panel, devices) = data.get();
-                    panel.map_or_else(
-                        || text("剪贴板状态暂不可用。").into_element(),
-                        |panel| panel.view(self, &devices),
-                    )
-                })
-            }
+            Tab::Clipboard => clipboard::panel(self),
             #[cfg(any(windows, test))]
             Tab::Links => self.links.render(self),
         }

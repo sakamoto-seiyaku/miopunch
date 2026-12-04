@@ -63,9 +63,22 @@ fn child(parent: &File, name: &str, access: u32, disposition: u32, kind: u32) ->
     })?;
     Ok(unsafe { File::from_raw_handle(handle) })
 }
-pub(in super::super) fn open_child(parent: &File, name: &str) -> io::Result<File> {
+pub(crate) fn open_child(parent: &File, name: &str) -> io::Result<File> {
     child(parent, name, GENERIC_READ, nt::FILE_OPEN, 0)
 }
+/// Hold a read-only share of the same file for the duration of a clipboard
+/// body read. Windows may defer last-write timestamps until writers close.
+pub(crate) fn open_clipboard_reader(file: &File) -> io::Result<File> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    let handle = unsafe {
+        ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0)
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
 pub(in super::super) fn open_staging(parent: &File, name: &str) -> io::Result<File> {
     child(parent, name, GENERIC_READ | GENERIC_WRITE | DELETE, nt::FILE_OPEN, nt::FILE_DIRECTORY_FILE)
 }
@@ -92,7 +105,7 @@ pub(in super::super) fn create_file(parent: &File, name: &str) -> io::Result<Fil
         nt::FILE_NON_DIRECTORY_FILE,
     )
 }
-pub(in super::super) fn names(dir: &File) -> io::Result<Vec<String>> {
+pub(crate) fn names(dir: &File) -> io::Result<Vec<String>> {
     let mut buf = vec![0u64; 4096];
     let mut class = FileFullDirectoryRestartInfo;
     let mut names = Vec::new();
@@ -120,26 +133,25 @@ pub(in super::super) fn names(dir: &File) -> io::Result<Vec<String>> {
             if at % 8 != 0 || at + size_of::<FILE_FULL_DIR_INFO>() > capacity {
                 return Err(io::Error::other("invalid directory record"));
             }
-            let record = unsafe {
-                &*buf
-                    .as_ptr()
-                    .cast::<u8>()
-                    .add(at)
-                    .cast::<FILE_FULL_DIR_INFO>()
-            };
-            let len = record.FileNameLength as usize;
+            // Derive the trailing UTF-16 pointer from the full allocation, not
+            // from a reference to the one-element FileName field.
+            let record = unsafe { buf.as_ptr().cast::<u8>().add(at).cast::<FILE_FULL_DIR_INFO>() };
+            let len = unsafe { ptr::addr_of!((*record).FileNameLength).read() } as usize;
             if len % 2 != 0 || at + offset_of!(FILE_FULL_DIR_INFO, FileName) + len > capacity {
                 return Err(io::Error::other("invalid directory name"));
             }
-            let wide = unsafe { std::slice::from_raw_parts(record.FileName.as_ptr(), len / 2) };
+            let wide = unsafe {
+                std::slice::from_raw_parts(ptr::addr_of!((*record).FileName).cast::<u16>(), len / 2)
+            };
             let name = String::from_utf16(wide).map_err(io::Error::other)?;
             if name != "." && name != ".." {
                 names.push(component(&name)?.to_owned())
             }
-            if record.NextEntryOffset == 0 {
+            let next = unsafe { ptr::addr_of!((*record).NextEntryOffset).read() };
+            if next == 0 {
                 break;
             }
-            at += record.NextEntryOffset as usize;
+            at += next as usize;
         }
     }
     names.sort();
