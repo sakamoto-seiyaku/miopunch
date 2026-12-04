@@ -27,6 +27,7 @@
 - [文件任务、保存与手动继续](services/files.md)
 - [剪贴板接力](services/clipboard.md)
 - [桌面键鼠与跨屏拖放](services/input.md)
+- [桌面串流与窗口远控](services/stream.md)
 - [TCP 与 UDP 端口转发](services/forwarding.md)
 - [应用内访问内网 Web](services/web.md)
 - [远程终端与保留的工作区](services/terminal.md)

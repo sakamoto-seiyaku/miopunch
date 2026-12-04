@@ -20,7 +20,7 @@ Windows、Linux 桌面和 Android 使用 Longbridge Native Shell（NSH）原生�
 
 ## 已有验证与交付边界
 
-Windows [NSH 宿主实测](../../evidence/mio207-nsh-host-ownership-2026-11-29/README.md)已覆盖关窗保持节点所有权、同实例重开和托盘退出；登录自启仍须由产品宿主验收。[Windows 协作实测](../../evidence/mio207-windows-status-2026-11-30.md)记录各文件、剪贴板和键鼠场景的资格。Pixel 6a 上的 NSH v0.6.1 原型验证了原生界面、ANSI 显示和中文输入回显；真实终端、Android 产品宿主的后台、锁屏、界面重建与重启恢复仍各需对应实机证据。现有 [Tauri 桌面验证宿主](../../../platform/desktop/README.md)与[浏览器节点入口](../../../platform/browser/README.md)的证据只适用于各自的实际入口；Linux 桌面 NSH 和浏览器 NSH Web 的正式交付另验。
+Windows [NSH 宿主实测](../../evidence/mio207-nsh-host-ownership-2026-11-29/README.md)已覆盖关窗保持节点所有权、同实例重开和托盘退出；登录自启仍须由产品宿主验收。[Windows 协作实测](../../evidence/mio207-windows-status-2026-11-30.md)记录各文件、剪贴板和键鼠场景的资格。Pixel 6a 上的 NSH v0.6.1 原型验证了原生界面、ANSI 显示和中文输入回显；真实终端、Android 产品宿主的后台、锁屏、界面重建与重启恢复仍各需对应实机证据。[浏览器节点入口](../../../platform/browser/README.md)的证据只适用于其实际入口；早期 Tauri 验证宿主已退役移除（见 [ADR 0018](../../adr/0018-shared-vue-ui-with-tauri-shells.md)），Linux 桌面 NSH 和浏览器 NSH Web 的正式交付另验。
 
 ## 名称与状态观察
 

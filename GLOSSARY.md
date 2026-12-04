@@ -62,6 +62,7 @@
 - **Service-access policy** grants or limits actual access.
 - **Clipboard relay** advertises the source’s current entry for retrieval by authorized participants.
 - **File task** tracks a transfer to a particular recipient.
+- **Desktop stream session** is a live view and input-control attachment to a peer’s desktop, distinct from a recoverable business channel and from edge-crossing desktop input.
 - **Remote shell session** is the remote workspace, distinct from its current terminal attachment.
 - **Product ping** is a request to the peer’s ping service.
 - **Link information** is the local view of members, sessions and their paths.
