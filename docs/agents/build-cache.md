@@ -56,22 +56,40 @@ transforms an owned deployment copy and removes it after its runtime owner ends.
 
 Build from the repository root with `--locked`; add `--offline` when the
 dependencies are available locally. Keep the committed toolchain, profiles and
-stable linker paths. Run through the shared cache entry point:
+stable linker paths. Routine checks, tests, Windows NSH builds and pre-commit
+gates run through the shared cache entry points (omitting `--output` rotates the
+3 newest receipts inside `.artifacts/receipts/` rather than cluttering `/tmp`):
 
 ```sh
-rtk proxy python3 scripts/cargo_cache.py run --output /tmp/my-build-receipt -- \
-  build --locked --offline --features rtc-probe --lib --jobs 2
+# Fast inner-loop incremental checks (1-5s):
+rtk proxy python3 scripts/cargo_cache.py quick
+rtk proxy python3 scripts/cargo_cache.py quick --nsh
+rtk proxy python3 scripts/cargo_cache.py quick --win
+rtk proxy python3 scripts/cargo_cache.py quick --wasm
 
-rtk proxy python3 scripts/cargo_cache.py run --output /tmp/my-test-build-receipt -- \
-  test --locked --offline -p miopunch-native-probe --test admission_completion --no-run --jobs 2
+# Batched tests or explicit Cargo commands:
+rtk proxy python3 scripts/cargo_cache.py run -- \
+  test --locked --offline -p miopunch-native-probe --lib --test admission_completion --jobs 2
+
+# Windows MioCube-Onboarding.exe via host mingw-w64 + lld (no Docker required):
+rtk proxy python3 scripts/build_nsh_windows.py --debug
+rtk proxy python3 scripts/build_nsh_windows.py --release
+
+# Pre-commit full check matrix:
+rtk proxy python3 scripts/cargo_cache.py gate --with-windows
 ```
 
-The entry point serializes compilation, checks free space and cache size, and
-records Cargo's actual `fresh`/rebuilt artifact counts and raw logs. Its defaults
-require 10 GiB free and bound the shared cache to 80 GiB before starting another
-build. Host Linux ELF linking routes through `scripts/linux-mold-linker.sh` (`mold`
-when installed, falling back to `cc`) without modifying `RUSTFLAGS` or splitting
-crate fingerprints. If either threshold is hit, inspect usage first. Only with explicit
+The entry point serializes compilation, checks free space and cache size,
+automatically bounds linked executables per profile to the 3 newest outputs
+(while preserving all executables emitted in the current invocation and active
+`.rlib`/`.rmeta` dependencies), and records Cargo's actual `fresh`/rebuilt
+artifact counts and raw logs. Its defaults require 10 GiB free and bound the
+shared cache to 80 GiB before starting another build. Host Linux ELF linking
+routes through `scripts/linux-mold-linker.sh` (`mold` when installed, falling
+back to `cc`), and Windows PE/COFF cross-linking routes through
+`scripts/windows-lld-linker.sh` (`x86_64-w64-mingw32-gcc -fuse-ld=lld` on the
+host, without Docker) without modifying `RUSTFLAGS` or splitting crate
+fingerprints. If either threshold is hit, inspect usage first. Only with explicit
 approval, set `MIOPUNCH_MAX_CACHE_GIB` in the command or
 shell environment to override the cache limit for all shared-lease builders.
 For `cargo_cache.py run`, an explicit `--max-cache-gib` takes precedence. The

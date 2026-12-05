@@ -15,13 +15,29 @@ repository, commands and existing technical identifiers.
 - **Issue tracker:** Use the [Plane guide](docs/agents/issue-tracker.md) to find
   the story and acceptance criteria, split tickets or check dependencies.
   For triage, use the [project labels](docs/agents/triage-labels.md).
-- **Rust builds and artifacts:** Before building, pinning, reusing or cleaning
-  Rust artifacts, read the [build and cache rules](docs/agents/build-cache.md).
+- **Rust builds and artifacts:** Read the [build and cache rules](docs/agents/build-cache.md)
+  before changing build scripts or artifact pinning. Routine checks, builds and
+  cache pruning MUST go through the repository scripts below.
 
 Research suggestions are not product decisions. Record new decisions explicitly.
 The Go/Android code, OpenSpec material and former local skills under
 `archive/legacy-go-openspec-2026-09-28/` are historical; their workflow,
 scripts and test gates do not apply by default.
+
+## 编译与缓存规范
+
+所有编译与产物统一收口在仓库 `target/`（上限 80 GiB）与 `.artifacts/`（上限 6 GiB，含 `tools/` 常驻工具与 `receipts/`、`runs/` 自动轮转）；默认已启用增量编译、Linux `mold` 链接与宿主机 Windows `mingw-w64 + lld` 交叉链接（无需 Docker），且可执行产物、运行目录与默认回执均自动最多保留最新 **3 份**。
+
+- **严禁裸调 `cargo`**，严禁在 `/tmp` 手搓构建脚本或堆放日常编译回执目录（省略 `--output` 时回执自动轮转写入 `.artifacts/receipts/`）。
+- **改码内循环（秒级窄检查）**：每轮修改只跑目标包检查，严禁每改一处跑全量 `--workspace --tests`：
+  - 核心库：`rtk proxy python3 scripts/cargo_cache.py quick`（可附 `-p <pkg>` / `--features <feat>`）
+  - NSH 桌面宿主：`rtk proxy python3 scripts/cargo_cache.py quick --nsh`（Windows 目标检查用 `--win`）
+  - 浏览器 WASM：`rtk proxy python3 scripts/cargo_cache.py quick --wasm`
+- **合并测试与 Windows 构建**：
+  - 同特性的单测与多个集成测试合并为单次调用：`rtk proxy python3 scripts/cargo_cache.py run -- test --locked --offline --lib --test <t1> --test <t2>`
+  - Windows `MioCube-Onboarding.exe` 构建统一走：`rtk proxy python3 scripts/build_nsh_windows.py [--check | --debug | --release]`
+- **终验门禁与缓存维护**：提交前跑一次全门禁 `rtk proxy python3 scripts/cargo_cache.py gate --with-windows`；查看或主动瘦身用 `cargo_cache.py inspect` / `cargo_cache.py prune`。
+- **防指纹乒乓**：共享单一 `target/` 禁止源码树或路径依赖不一致的多个 worktree 交替跑 `cargo`；并行仅用于只读预研、无编译编码与只读双审，编译测试在同一工作树合并执行。
 
 ## 实施与验证
 
@@ -31,4 +47,3 @@ scripts and test gates do not apply by default.
 - 代码与断言同审；先核实前置及真实失败，区分产品、测试、环境问题；沿用原操作和核心断言验证修复，不盲重试或弱化验收。
 - 按目标、不变量及关联路径收齐同类问题后批量修复。第 3 轮未解或累计等待 1800 秒，先到即扩查共享模块、全部入口、正负场景与真实运行；按稳定类别累计，换名或入口不清零，并行双审算一轮。
 - 主线程调度、汇总、验收；代理核对差异后自行完成授权检查、构建和脚本小修。复用有效证据；无行为改动不重建、不重启全审；仅实质设计缺口交用户决策。
-- 共享单一 `target/` 禁止源码树或路径依赖不一致的多个 worktree 交替跑 `cargo`（防止指纹乒乓引发全链重编）：并行用于预研、无编译编码与只读双审；编译测试在同一工作树合并多 `--test` 目标单次执行。

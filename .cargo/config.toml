@@ -14,3 +14,8 @@ incremental = true
 # Link host Linux binaries and test executables with mold without changing crate RUSTFLAGS.
 [target.x86_64-unknown-linux-gnu]
 linker = "scripts/linux-mold-linker.sh"
+
+# Link Windows PE/COFF binaries on the host via MinGW + lld without Docker.
+[target.x86_64-pc-windows-gnu]
+linker = "scripts/windows-lld-linker.sh"
+ar = "x86_64-w64-mingw32-ar"

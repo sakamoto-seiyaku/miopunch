@@ -3,7 +3,7 @@
 
 Inputs are a JSON mapping of repository-relative paths to SHA256, captured by
 the caller before the batch. Every listed input must still match before Cargo.
-Windows uses the existing image and stable, image-identified compiler wrappers.
+Windows cross-builds use the host mingw-w64 + lld toolchain directly.
 """
 import argparse
 import hashlib
@@ -22,7 +22,6 @@ import zipfile
 from cargo_cache import ROOT, build_environment, cache_lease, cargo_command, disk_state
 from pin_artifact import pin_artifact
 
-IMAGE = "sha256:af5de852d8a8ae263b8eaa6278aea87c3fedc9030d7eb51a0d1b2613c9ce4c4f"
 RUSTC_VERSION = "rustc 1.98.1 "
 
 
@@ -106,43 +105,13 @@ def capture_depfiles(artifacts, output, expected, top):
     return {"depfiles": depfiles, "selectedRepositoryInputs": selected}
 
 
-def compiler_container(name, target):
-    """Return the matching shared compiler, or start a container owned by this build."""
-    user = f"{os.getuid()}:{os.getgid()}"
-    mounts = {
-        ROOT: False,
-        target: True,
-        Path.home() / ".cargo/registry": False,
-        Path.home() / ".rustup/toolchains/stable-x86_64-unknown-linux-gnu": False,
-        Path("/tmp"): True,
-    }
-    docker = ["rtk", "proxy", "docker"]
-    existing = subprocess.check_output(
-        [*docker, "container", "ls", "--all", "--filter", f"name=^/{name}$",
-         "--format", "{{.ID}}"], text=True).splitlines()
-    if existing:
-        details = subprocess.check_output(
-            [*docker, "container", "inspect", name, "--format",
-             "{{.Id}}\n{{.Image}}\n{{.State.Status}}\n{{.Config.User}}\n"
-             "{{.HostConfig.NetworkMode}}\n{{json .Config.Cmd}}\n{{json .Mounts}}"],
-            text=True).splitlines()
-        identity, image, state, actual_user, network, command, actual_mounts = details
-        expected = {(str(path), str(path), writable) for path, writable in mounts.items()}
-        rows = json.loads(actual_mounts)
-        observed = {(row["Source"], row["Destination"], row["RW"])
-                    for row in rows if row["Type"] == "bind"}
-        if (len(existing) != 1 or not identity.startswith(existing[0])
-                or (image, state, actual_user, network) != (IMAGE, "running", user, "none")
-                or json.loads(command) != ["sleep", "infinity"]
-                or len(rows) != len(expected) or observed != expected):
-            raise RuntimeError(f"existing Windows compiler {name} has a different runtime configuration")
-        return identity, None
-
-    launch = [*docker, "run", "--rm", "-d", "--name", name, "--network", "none", "--user", user]
-    for path, writable in mounts.items():
-        launch.extend(["-v", f"{path}:{path}" + ("" if writable else ":ro")])
-    launch.extend(["-w", str(ROOT), IMAGE, "sleep", "infinity"])
-    return subprocess.check_output(launch, text=True).strip(), launch
+def require_mingw_toolchain():
+    missing = [
+        tool for tool in ("x86_64-w64-mingw32-gcc", "x86_64-w64-mingw32-ar", "x86_64-w64-mingw32-windres")
+        if shutil.which(tool) is None
+    ]
+    if missing:
+        raise RuntimeError("missing host mingw-w64 tools: " + ", ".join(missing))
 
 
 def main():
@@ -180,7 +149,6 @@ def main():
             archive.add(ROOT / path_name, arcname=path_name)
     target = ROOT / "target"
     environment = build_environment(target)
-    container = None
     report = {"platform": args.platform, "binary": name, "profile": "dev", "features": [],
               "toolchain": toolchain,
               "exit": None}
@@ -191,34 +159,15 @@ def main():
             arguments = ["build", "--locked", "--offline", *selection, "--jobs", "2"]
             binary = target / "debug" / artifact
             if args.platform == "windows":
-                actual = subprocess.check_output(["rtk", "proxy", "docker", "image", "inspect",
-                    "miopunch-desktop-compiler:bookworm", "--format", "{{.Id}}"], text=True).strip()
-                if actual != IMAGE:
-                    raise RuntimeError("Windows compiler image changed")
-                tools = target / ".miopunch-toolchains" / "windows" / IMAGE.removeprefix("sha256:")
-                tools.mkdir(parents=True, exist_ok=True)
-                container_name = "miopunch-client-compiler-" + IMAGE[7:19]
-                identity, launch = compiler_container(container_name, target)
-                report["compilerContainer"] = identity
-                report["compilerContainerReused"] = launch is None
-                if launch is not None:
-                    container = identity
-                    report["compilerContainerCommand"] = launch
-                for tool in ["gcc", "ar", "dlltool"]:
-                    path = tools / ("x86_64-w64-mingw32-" + tool)
-                    content = "#!/bin/sh\nexec rtk proxy docker exec -i -w \"$PWD\" " + shlex.quote(container_name) + " " + path.name + ' "$@"\n'
-                    if path.exists() and path.read_text() != content:
-                        raise RuntimeError("stable compiler wrapper changed")
-                    if not path.exists():
-                        path.write_text(content)
-                        path.chmod(0o700)
-                environment.update(CC_x86_64_pc_windows_gnu=str(tools / "x86_64-w64-mingw32-gcc"),
-                    AR_x86_64_pc_windows_gnu=str(tools / "x86_64-w64-mingw32-ar"),
-                    CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=str(tools / "x86_64-w64-mingw32-gcc"))
-                environment["PATH"] = str(tools) + os.pathsep + environment["PATH"]
+                require_mingw_toolchain()
+                environment.update(
+                    CC_x86_64_pc_windows_gnu="x86_64-w64-mingw32-gcc",
+                    AR_x86_64_pc_windows_gnu="x86_64-w64-mingw32-ar",
+                    RC_x86_64_pc_windows_gnu="x86_64-w64-mingw32-windres",
+                )
                 arguments += ["--target", "x86_64-pc-windows-gnu"]
                 binary = target / "x86_64-pc-windows-gnu/debug" / artifact.with_suffix(".exe")
-                report["compilerImage"] = IMAGE
+                report["compilerToolchain"] = "host-mingw-w64"
             command = cargo_command(arguments, target)
             report["command"] = command
             started = time.monotonic()
@@ -266,9 +215,6 @@ def main():
                                         "sha256": hashlib.sha256(library.read_bytes()).hexdigest()}
             report["diskAfter"] = disk_state(target)
     finally:
-        if container:
-            report["compilerCleanupExit"] = subprocess.run(["rtk", "proxy", "docker", "stop", "--time", "10", container],
-                stdout=subprocess.DEVNULL).returncode
         (args.output / "build.json").write_text(json.dumps(report, indent=2, default=str) + "\n")
     print(json.dumps(report, indent=2, default=str))
 

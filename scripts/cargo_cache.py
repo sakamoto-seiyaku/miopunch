@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reuse one Cargo cache, bound its disk use, and report actual cache hits."""
+"""Unified Cargo cache, fast incremental checks, bounded receipts, and artifact pruning."""
 import argparse
 from contextlib import contextmanager
 import fcntl
@@ -13,9 +13,11 @@ import time
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+ARTIFACTS = ROOT / ".artifacts"
 GIB = 1024 ** 3
 MIN_FREE = 10 * GIB
 MAX_CACHE = 80 * GIB
+DEFAULT_KEEP_VERSIONS = 3
 
 
 class CacheError(RuntimeError):
@@ -43,19 +45,72 @@ def build_environment(target, environment=None):
     if flags:
         raise CacheError("compiler flag/wrapper overrides split the cache: " + ", ".join(sorted(flags)))
     result.update(CARGO_TARGET_DIR=str(target), CARGO_INCREMENTAL="1")
+    result.setdefault("CC_x86_64_pc_windows_gnu", "x86_64-w64-mingw32-gcc")
+    result.setdefault("AR_x86_64_pc_windows_gnu", "x86_64-w64-mingw32-ar")
+    result.setdefault("RC_x86_64_pc_windows_gnu", "x86_64-w64-mingw32-windres")
     return result
 
 
-def disk_state(target):
+def directory_bytes(path):
+    path = Path(path)
+    if not path.exists():
+        return 0
+    return int(subprocess.check_output(["rtk", "proxy", "du", "-s", "-B1", str(path.resolve())], text=True).split()[0])
+
+
+def disk_state(target, artifacts=None):
     target = target.resolve()
     existing = target
     while not existing.exists():
         existing = existing.parent
     free = shutil.disk_usage(existing).free
-    size = 0
-    if target.exists():
-        size = int(subprocess.check_output(["rtk", "proxy", "du", "-s", "-B1", str(target)], text=True).split()[0])
-    return {"freeBytes": free, "cacheBytes": size}
+    size = directory_bytes(target) if target.exists() else 0
+    state = {"freeBytes": free, "cacheBytes": size}
+    if artifacts is not None:
+        art = Path(artifacts)
+        art_bytes = directory_bytes(art) if art.exists() else 0
+        tools_bytes = directory_bytes(art / "tools") if (art / "tools").exists() else 0
+        state.update(artifactsBytes=art_bytes, toolsBytes=tools_bytes, totalManagedBytes=size + art_bytes)
+    return state
+
+
+def allocate_receipt_directory(label="run", artifacts=ARTIFACTS, keep=DEFAULT_KEEP_VERSIONS):
+    """Allocate a rotating receipt slot under .artifacts/receipts/ and keep at most `keep` newest."""
+    receipts_root = Path(artifacts) / "receipts"
+    receipts_root.mkdir(parents=True, exist_ok=True)
+    lock_file = Path(artifacts) / ".receipts.lock"
+    with lock_file.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        stamp = f"{int(time.time() * 1000)}-{os.getpid()}-{label}"
+        chosen = receipts_root / stamp
+        suffix = 0
+        while chosen.exists():
+            suffix += 1
+            chosen = receipts_root / f"{stamp}-{suffix}"
+        existing = sorted(
+            (p for p in receipts_root.iterdir() if p.is_dir()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for stale in existing[max(0, keep - 1):]:
+            shutil.rmtree(stale, ignore_errors=True)
+        return chosen
+
+
+def prune_receipts(artifacts=ARTIFACTS, keep=DEFAULT_KEEP_VERSIONS):
+    receipts_root = Path(artifacts) / "receipts"
+    if not receipts_root.is_dir():
+        return 0
+    removed = 0
+    existing = sorted(
+        (p for p in receipts_root.iterdir() if p.is_dir()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for stale in existing[max(0, keep):]:
+        shutil.rmtree(stale, ignore_errors=True)
+        removed += 1
+    return removed
 
 
 @contextmanager
@@ -109,6 +164,55 @@ def active_compilers(root):
     return found
 
 
+def profile_directories(target):
+    profiles = [target / p for p in ("debug", "release")]
+    for entry in sorted(target.iterdir()) if target.exists() else ():
+        if entry.is_dir() and not entry.is_symlink() and not entry.name.startswith("."):
+            if entry.name not in ("debug", "release"):
+                profiles.extend([entry / "debug", entry / "release"])
+    return [prof for prof in profiles if (prof / "deps").is_dir() and not prof.is_symlink()]
+
+
+def bound_profile_executables(target, keep_versions=DEFAULT_KEEP_VERSIONS, protected_paths=()):
+    """Keep at most `keep_versions` linked executables per profile while preserving current outputs."""
+    protected = {Path(p).resolve() for p in protected_paths if p}
+    removed = 0
+    for prof in profile_directories(target):
+        deps = prof / "deps"
+        top_execs = []
+        for p in prof.iterdir():
+            if p.is_file() and not p.is_symlink():
+                st = p.lstat()
+                if p.suffix in (".exe", ".wasm") or (p.suffix == "" and (st.st_mode & 0o111) and not p.name.startswith(".")):
+                    top_execs.append((st.st_mtime, p))
+        top_execs.sort(reverse=True)
+        for _, p in top_execs[keep_versions:]:
+            if p.resolve() in protected:
+                continue
+            p.unlink(missing_ok=True)
+            (prof / f"{p.name}.d").unlink(missing_ok=True)
+            (prof / f"{p.stem}.d").unlink(missing_ok=True)
+            (prof / f"{p.stem}.pdb").unlink(missing_ok=True)
+            removed += 1
+        exec_items = []
+        for p in deps.iterdir():
+            if not p.is_file() or p.is_symlink() or p.suffix in (".d", ".pdb", ".o", ".rcgu.o"):
+                continue
+            st = p.lstat()
+            if (p.suffix == ".exe") or (p.suffix == "" and bool(st.st_mode & 0o111)):
+                exec_items.append((st.st_mtime, p))
+        exec_items.sort(reverse=True)
+        for _, p in exec_items[keep_versions:]:
+            if p.resolve() in protected:
+                continue
+            stem = p.stem
+            p.unlink(missing_ok=True)
+            (deps / f"{stem}.d").unlink(missing_ok=True)
+            (deps / f"{stem}.pdb").unlink(missing_ok=True)
+            removed += 1
+    return removed
+
+
 def cleanup_incremental(target, root=ROOT):
     target.mkdir(parents=True, exist_ok=True)
     with (target / ".miopunch-build.lock").open("a") as lock:
@@ -123,8 +227,8 @@ def cleanup_incremental(target, root=ROOT):
         return {"removedIncrementalCaches": removed, "diskAfter": disk_state(target)}
 
 
-def prune_stale_outputs(target, root=ROOT, keep_versions=3):
-    """Bound compiled binaries and old hashed crate versions while preserving active fingerprints."""
+def prune_stale_outputs(target, root=ROOT, keep_versions=DEFAULT_KEEP_VERSIONS, artifacts=None):
+    """Bound compiled binaries, old hashed crate versions, receipts, and artifact runs."""
     if keep_versions < 1:
         raise CacheError("keep_versions must be at least 1")
     target.mkdir(parents=True, exist_ok=True)
@@ -133,17 +237,10 @@ def prune_stale_outputs(target, root=ROOT, keep_versions=3):
         if active_compilers(root):
             raise CacheError("wait for this repository's Cargo/rustc processes to end before pruning caches")
         now = time.time()
-        before = disk_state(target)
-        profiles = [target / p for p in ("debug", "release")]
-        for entry in sorted(target.iterdir()):
-            if entry.is_dir() and not entry.is_symlink() and not entry.name.startswith("."):
-                if entry.name not in ("debug", "release"):
-                    profiles.extend([entry / "debug", entry / "release"])
-        removed_files = 0
-        for prof in profiles:
+        before = disk_state(target, artifacts=artifacts)
+        removed_files = bound_profile_executables(target, keep_versions=keep_versions)
+        for prof in profile_directories(target):
             deps = prof / "deps"
-            if not deps.is_dir() or prof.is_symlink():
-                continue
             protected_hashes = set()
             fp_dir = prof / ".fingerprint"
             if fp_dir.is_dir():
@@ -153,38 +250,15 @@ def prune_stale_outputs(target, root=ROOT, keep_versions=3):
                         mtime = ts.stat().st_mtime if ts.exists() else fp.stat().st_mtime
                         if (now - mtime) <= 48 * 3600 and "-" in fp.name:
                             protected_hashes.add(fp.name.rsplit("-", 1)[1])
-            top_execs = []
-            for p in prof.iterdir():
-                if p.is_file() and not p.is_symlink():
-                    st = p.lstat()
-                    if p.suffix in (".exe", ".wasm") or (p.suffix == "" and (st.st_mode & 0o111) and not p.name.startswith(".")):
-                        top_execs.append((st.st_mtime, p))
-            top_execs.sort(reverse=True)
-            for _, p in top_execs[keep_versions:]:
-                p.unlink(missing_ok=True)
-                (prof / f"{p.name}.d").unlink(missing_ok=True)
-                (prof / f"{p.stem}.d").unlink(missing_ok=True)
-                (prof / f"{p.stem}.pdb").unlink(missing_ok=True)
-                removed_files += 1
-            exec_items = []
             lib_families = {}
             for p in deps.iterdir():
                 if not p.is_file() or p.is_symlink() or p.suffix in (".d", ".pdb", ".o", ".rcgu.o"):
                     continue
                 st = p.lstat()
                 is_exec = (p.suffix == ".exe") or (p.suffix == "" and bool(st.st_mode & 0o111))
-                if is_exec:
-                    exec_items.append((st.st_mtime, p))
-                else:
+                if not is_exec:
                     prefix = p.stem.rsplit("-", 1)[0] if "-" in p.stem else p.stem
                     lib_families.setdefault((prefix, p.suffix), []).append((st.st_mtime, p))
-            exec_items.sort(reverse=True)
-            for _, p in exec_items[keep_versions:]:
-                stem = p.stem
-                p.unlink(missing_ok=True)
-                (deps / f"{stem}.d").unlink(missing_ok=True)
-                (deps / f"{stem}.pdb").unlink(missing_ok=True)
-                removed_files += 1
             for items in lib_families.values():
                 items.sort(reverse=True)
                 for idx, (_, p) in enumerate(items):
@@ -204,8 +278,17 @@ def prune_stale_outputs(target, root=ROOT, keep_versions=3):
                     items.sort(reverse=True)
                     for _, d in items[keep_versions:]:
                         shutil.rmtree(d, ignore_errors=True)
-        after = disk_state(target)
-        return {"removedFiles": removed_files, "diskBefore": before, "diskAfter": after}
+        artifact_gc = None
+        if artifacts is not None:
+            from pin_artifact import prune_runs
+            removed_receipts = prune_receipts(artifacts, keep=keep_versions)
+            artifact_gc = prune_runs(store=artifacts, keep_runs=keep_versions)
+            artifact_gc["removedReceipts"] = removed_receipts
+        after = disk_state(target, artifacts=artifacts)
+        report = {"removedFiles": removed_files, "diskBefore": before, "diskAfter": after}
+        if artifact_gc is not None:
+            report["artifactsPruned"] = artifact_gc
+        return report
 
 
 def select_packages(arguments):
@@ -227,7 +310,6 @@ def select_packages(arguments):
                 packages.add("miopunch-native-probe")
         for package in sorted(packages):
             arguments[1:1] = ["--package", package]
-    # Before the split these flags also configured the auxiliary binaries.
     selected_packages = {arguments[i + 1] for i, a in enumerate(arguments[:-1]) if a in ("--package", "-p")}
     selected_packages.update(a.split("=", 1)[1] for a in arguments if a.startswith("--package="))
     if ("--workspace" in options or {"miopunch-native-probe", "miopunch-native-tools"} <= selected_packages) and manifest.is_file():
@@ -273,9 +355,12 @@ def cargo_command(arguments, target):
     return ["rtk", "proxy", "cargo", *arguments]
 
 
-def run_cargo(arguments, target, output, min_free=MIN_FREE, max_cache=None, isolation_reason=None):
+def run_cargo(arguments, target, output=None, min_free=MIN_FREE, max_cache=None, isolation_reason=None, label="run"):
     command = cargo_command(arguments, target)
     environment = build_environment(target)
+    if output is None:
+        output = allocate_receipt_directory(label=label)
+    output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
     report = {"command": command, "targetDirectory": str(target), "isolationReason": isolation_reason,
               "incremental": True, "exit": None}
@@ -287,6 +372,7 @@ def run_cargo(arguments, target, output, min_free=MIN_FREE, max_cache=None, isol
                 result = subprocess.run(command, cwd=ROOT, env=environment, stdout=stdout, stderr=stderr)
             report.update(exit=result.returncode, cargoSeconds=time.monotonic() - started)
             artifacts = []
+            emitted_executables = []
             for line in (output / "cargo.jsonl").read_text().splitlines():
                 try:
                     entry = json.loads(line)
@@ -294,6 +380,10 @@ def run_cargo(arguments, target, output, min_free=MIN_FREE, max_cache=None, isol
                     continue
                 if entry.get("reason") == "compiler-artifact":
                     artifacts.append(entry)
+                    if entry.get("executable"):
+                        emitted_executables.append(entry["executable"])
+            if command[3] in ("build", "test", "rustc"):
+                bound_profile_executables(target, keep_versions=DEFAULT_KEEP_VERSIONS, protected_paths=emitted_executables)
             report.update(freshArtifacts=sum(entry["fresh"] is True for entry in artifacts),
                           rebuiltArtifacts=sum(entry["fresh"] is False for entry in artifacts),
                           rebuiltTargets=[{"package": entry["package_id"], "target": entry["target"]["name"]}
@@ -308,20 +398,81 @@ def run_cargo(arguments, target, output, min_free=MIN_FREE, max_cache=None, isol
     return report["exit"] if report["exit"] is not None else 1
 
 
+def quick_arguments(args):
+    extra = args.extra[1:] if args.extra[:1] == ["--"] else list(args.extra)
+    if any(flag == "--workspace" for flag in extra):
+        raise CacheError("quick is for narrow inner-loop checks; use `gate` for full workspace verification")
+    if args.nsh:
+        base = ["check", "--locked", "--offline", "--manifest-path", "platform/nsh-onboarding/Cargo.toml"]
+        return base + (extra if extra else ["--lib"])
+    if args.win:
+        base = ["check", "--locked", "--offline", "--manifest-path", "platform/nsh-onboarding/Cargo.toml",
+                "--target", "x86_64-pc-windows-gnu"]
+        return base + (extra if extra else ["--bins", "--lib"])
+    if args.wasm:
+        base = ["check", "--locked", "--offline", "--manifest-path", "browser-probe/Cargo.toml",
+                "--target", "wasm32-unknown-unknown"]
+        return base + extra
+    base = ["check", "--locked", "--offline"]
+    if args.package:
+        for pkg in args.package:
+            base.extend(["-p", pkg])
+    if args.features:
+        base.extend(["--features", args.features])
+    return base + (extra if extra else ["--lib"])
+
+
+def run_gate(target, with_windows=False):
+    steps = [
+        ("workspace", ["check", "--locked", "--offline", "--workspace", "--tests"]),
+        ("rtc-probe", ["check", "--locked", "--offline", "-p", "miopunch-native-probe", "-p", "miopunch-native-tools",
+                       "--features", "rtc-probe", "--tests"]),
+        ("nsh-host", ["check", "--locked", "--offline", "--manifest-path", "platform/nsh-onboarding/Cargo.toml",
+                      "--lib", "--bins"]),
+        ("browser-wasm", ["check", "--locked", "--offline", "--manifest-path", "browser-probe/Cargo.toml",
+                          "--target", "wasm32-unknown-unknown"]),
+    ]
+    if with_windows:
+        steps.append(("windows-nsh", ["check", "--locked", "--offline", "--manifest-path",
+                                      "platform/nsh-onboarding/Cargo.toml", "--target", "x86_64-pc-windows-gnu",
+                                      "--bins", "--lib"]))
+    for name, cargo_args in steps:
+        code = run_cargo(cargo_args, target, output=None, label=f"gate-{name}")
+        if code != 0:
+            return code
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target-dir", type=Path)
     parser.add_argument("--isolation-reason")
     sub = parser.add_subparsers(dest="action", required=True)
-    run = sub.add_parser("run")
-    run.add_argument("--output", type=Path, required=True)
+
+    run = sub.add_parser("run", help="run cargo build/check/test/rustc under the shared cache lease")
+    run.add_argument("--output", type=Path, help="optional receipt directory (defaults to rotating .artifacts/receipts/)")
     run.add_argument("--min-free-gib", type=float, default=MIN_FREE / GIB)
     run.add_argument("--max-cache-gib", type=float, help="override MIOPUNCH_MAX_CACHE_GIB (default: 80 GiB)")
     run.add_argument("cargo", nargs=argparse.REMAINDER)
-    sub.add_parser("inspect")
-    sub.add_parser("cleanup-incremental")
-    prune = sub.add_parser("prune")
-    prune.add_argument("--keep-versions", type=int, default=3)
+
+    quick = sub.add_parser("quick", help="fast inner-loop incremental cargo check on a single target")
+    scope = quick.add_mutually_exclusive_group()
+    scope.add_argument("--nsh", action="store_true", help="check platform/nsh-onboarding (--lib by default)")
+    scope.add_argument("--win", action="store_true", help="check Windows x64 NSH host (--bins --lib)")
+    scope.add_argument("--wasm", action="store_true", help="check browser-probe for wasm32-unknown-unknown")
+    quick.add_argument("-p", "--package", action="append", help="check specific workspace package(s)")
+    quick.add_argument("--features", help="comma/space-separated feature list")
+    quick.add_argument("--output", type=Path, help="optional receipt directory")
+    quick.add_argument("extra", nargs=argparse.REMAINDER)
+
+    gate = sub.add_parser("gate", help="run the full pre-commit verification check matrix")
+    gate.add_argument("--with-windows", action="store_true", help="also check Windows x64 NSH target")
+
+    sub.add_parser("inspect", help="report free disk, Cargo target/ size, and .artifacts/ size")
+    sub.add_parser("cleanup-incremental", help="remove incremental IR directories when idle")
+    prune = sub.add_parser("prune", help="bound executables, stale crate hashes, receipts, and artifact runs")
+    prune.add_argument("--keep-versions", type=int, default=DEFAULT_KEEP_VERSIONS)
+
     args = parser.parse_args()
     try:
         target = target_directory(requested=args.target_dir, isolation_reason=args.isolation_reason)
@@ -330,12 +481,19 @@ def main():
                 parser.error("disk limits must be nonnegative/free and positive/cache")
             arguments = args.cargo[1:] if args.cargo[:1] == ["--"] else args.cargo
             max_cache = None if args.max_cache_gib is None else int(args.max_cache_gib * GIB)
-            return run_cargo(arguments, target, args.output.resolve(), int(args.min_free_gib * GIB),
-                             max_cache, args.isolation_reason)
+            out = args.output.resolve() if args.output is not None else None
+            return run_cargo(arguments, target, out, int(args.min_free_gib * GIB), max_cache, args.isolation_reason)
+        if args.action == "quick":
+            out = args.output.resolve() if args.output is not None else None
+            return run_cargo(quick_arguments(args), target, out, label="quick")
+        if args.action == "gate":
+            return run_gate(target, with_windows=args.with_windows)
         if args.action == "prune":
-            report = prune_stale_outputs(target, keep_versions=args.keep_versions)
+            report = prune_stale_outputs(target, keep_versions=args.keep_versions, artifacts=ARTIFACTS)
+        elif args.action == "inspect":
+            report = disk_state(target, artifacts=ARTIFACTS)
         else:
-            report = disk_state(target) if args.action == "inspect" else cleanup_incremental(target)
+            report = cleanup_incremental(target)
         print(json.dumps(report, indent=2))
         return 0
     except (CacheError, OSError) as error:

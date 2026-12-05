@@ -144,6 +144,55 @@ class CargoCacheTests(unittest.TestCase):
             self.assertFalse((deps / 'mytest-v0').exists())
             self.assertTrue((deps / 'mytest-v3').exists())
 
+    def test_rotating_receipts_keep_at_most_three_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            artifacts = Path(directory) / '.artifacts'
+            created = []
+            for idx in range(5):
+                slot = cache.allocate_receipt_directory(f'check-{idx}', artifacts=artifacts, keep=3)
+                slot.mkdir(parents=True, exist_ok=False)
+                (slot / 'receipt.json').write_text('{}')
+                os.utime(slot, (3000 + idx, 3000 + idx))
+                created.append(slot.name)
+            cache.prune_receipts(artifacts=artifacts, keep=3)
+            remaining = sorted(p.name for p in (artifacts / 'receipts').iterdir())
+            self.assertEqual(remaining, sorted(created[-3:]))
+
+    def test_bound_profile_executables_protects_current_batch_outputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / 'target'
+            deps = target / 'debug/deps'
+            deps.mkdir(parents=True)
+            batch = []
+            for idx in range(5):
+                exe = deps / f'suite-{idx}'
+                exe.write_bytes(b'bin')
+                exe.chmod(0o755)
+                os.utime(exe, (1000 + idx, 1000 + idx))
+                if idx < 4:
+                    batch.append(exe)
+            stale = deps / 'older-suite-0'
+            stale.write_bytes(b'old')
+            stale.chmod(0o755)
+            os.utime(stale, (500, 500))
+            cache.bound_profile_executables(target, keep_versions=3, protected_paths=batch)
+            for exe in batch:
+                self.assertTrue(exe.exists())
+            self.assertFalse(stale.exists())
+
+    def test_quick_arguments_target_narrow_scopes_and_reject_workspace(self):
+        parser = argparse_quick = cache.argparse.Namespace(
+            nsh=False, win=False, wasm=False, package=None, features=None, extra=[]
+        )
+        self.assertEqual(cache.quick_arguments(parser), ['check', '--locked', '--offline', '--lib'])
+        argparse_quick.nsh = True
+        self.assertIn('platform/nsh-onboarding/Cargo.toml', cache.quick_arguments(argparse_quick))
+        argparse_quick.nsh, argparse_quick.win = False, True
+        self.assertIn('x86_64-pc-windows-gnu', cache.quick_arguments(argparse_quick))
+        argparse_quick.win, argparse_quick.extra = False, ['--workspace']
+        with self.assertRaises(cache.CacheError):
+            cache.quick_arguments(argparse_quick)
+
 
 if __name__ == '__main__':
     unittest.main()
