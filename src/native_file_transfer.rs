@@ -22,7 +22,7 @@ use tokio::{
 use crate::{
     business_channel::ChannelContext,
     channel_stream::MemberPair,
-    data_stream::{CHUNK_BYTES, DataStream},
+    data_stream::CHUNK_BYTES,
     file_transfer::{
         self, ACTIVE_TASKS, FileError, FileFuture, FileOffer, FileReceipt, FileRequest, FileScope, FileSink,
         FileSource, FileTaskStatus, FileTasks, FileUpload, NameUnits, PartialFile, ReceiveCheckpoint, Reply,
@@ -74,7 +74,7 @@ impl FileSelection {
         Ok(Self {
             name,
             size,
-            source: NativeSource { file, size },
+            source: NativeSource::new(file, size),
             path,
         })
     }
@@ -92,6 +92,17 @@ impl FileSelection {
 pub(crate) struct NativeSource {
     file: File,
     size: u64,
+    cursor: Option<u64>,
+}
+
+impl NativeSource {
+    pub(crate) fn new(file: File, size: u64) -> Self {
+        Self {
+            file,
+            size,
+            cursor: None,
+        }
+    }
 }
 
 impl FileSource for NativeSource {
@@ -108,15 +119,19 @@ impl FileSource for NativeSource {
             {
                 return Err(FileError::SourceFailed);
             }
-            self.file
-                .seek(io::SeekFrom::Start(offset))
-                .await
-                .map_err(|_| FileError::SourceFailed)?;
+            if self.cursor != Some(offset) {
+                self.cursor = None;
+                self.file
+                    .seek(io::SeekFrom::Start(offset))
+                    .await
+                    .map_err(|_| FileError::SourceFailed)?;
+            }
             let mut bytes = vec![0; length];
-            self.file
-                .read_exact(&mut bytes)
-                .await
-                .map_err(|_| FileError::SourceFailed)?;
+            if self.file.read_exact(&mut bytes).await.is_err() {
+                self.cursor = None;
+                return Err(FileError::SourceFailed);
+            }
+            self.cursor = Some(offset + length as u64);
             Ok(bytes)
         })
     }
@@ -167,7 +182,7 @@ async fn verify_prefix(file: File, offset: u64, prefix: &str) -> Result<(), File
     if file.metadata().await.map_err(|_| FileError::SaveFailed)?.len() != offset {
         return Err(FileError::UnknownTask);
     }
-    let digest = file_transfer::source_digest(&mut NativeSource { file, size: offset }, offset)
+    let digest = file_transfer::source_digest(&mut NativeSource::new(file, offset), offset)
         .await.map_err(|_| FileError::SaveFailed)?;
     if digest != prefix {
         return Err(FileError::UnknownTask);
@@ -180,7 +195,7 @@ async fn reopen_prefix(file: File, offset: u64, prefix: &str) -> Result<(File, S
     if length < offset {
         return Err(FileError::UnknownTask);
     }
-    let mut source = NativeSource { file, size: length };
+    let mut source = NativeSource::new(file, length);
     let hash = file_transfer::source_hash(&mut source, offset).await.map_err(|_| FileError::SaveFailed)?;
     if hex::encode(hash.clone().finalize()) != prefix {
         return Err(FileError::UnknownTask);
@@ -193,6 +208,7 @@ async fn reopen_prefix(file: File, offset: u64, prefix: &str) -> Result<(File, S
 
 struct NativeSink {
     file: Option<File>,
+    cursor: Option<u64>,
     identity: FileIdentity,
     directory: PathBuf,
     temporary: Option<PathBuf>,
@@ -227,6 +243,7 @@ impl NativeSink {
         let max_name = native_name_limit(&file);
         let mut sink = Self {
             file: Some(file),
+            cursor: None,
             identity,
             directory: directory.to_owned(),
             temporary: Some(temporary),
@@ -257,7 +274,7 @@ impl NativeSink {
         let directory = path.parent().ok_or(FileError::SaveFailed)?.to_owned();
         let max_name = native_name_limit(&file).map_err(|_| FileError::SaveFailed)?;
         Ok((Self {
-            file: Some(file), identity, directory, temporary: Some(path),
+            file: Some(file), cursor: None, identity, directory, temporary: Some(path),
             basename: checkpoint.identity.offer.name.clone(), max_name, saved: None, retained: true,
         }, hash))
     }
@@ -449,12 +466,18 @@ impl FileSink for NativeSink {
     fn write(&mut self, offset: u64, bytes: Vec<u8>) -> FileFuture<'_, ()> {
         Box::pin(async move {
             let file = self.file.as_mut().ok_or(FileError::SaveFailed)?;
-            file.seek(io::SeekFrom::Start(offset))
-                .await
-                .map_err(|_| FileError::SaveFailed)?;
-            file.write_all(&bytes)
-                .await
-                .map_err(|_| FileError::SaveFailed)
+            if self.cursor != Some(offset) {
+                self.cursor = None;
+                file.seek(io::SeekFrom::Start(offset))
+                    .await
+                    .map_err(|_| FileError::SaveFailed)?;
+            }
+            if file.write_all(&bytes).await.is_err() {
+                self.cursor = None;
+                return Err(FileError::SaveFailed);
+            }
+            self.cursor = Some(offset + bytes.len() as u64);
+            Ok(())
         })
     }
     fn checkpoint(&mut self, offset: u64) -> FileFuture<'_, ()> {
@@ -716,7 +739,7 @@ impl Drop for DestinationBinding {
 impl<S: FileSource + Send> FileUpload for Outgoing<S> {
     fn transfer<'a>(
         &'a mut self,
-        mut stream: DataStream,
+        mut stream: file_transfer::FileStream,
         offer: &'a FileOffer,
         progress: &'a mut SendProgress<'_>,
     ) -> FileFuture<'a, FileReceipt, SendError> {
@@ -1490,12 +1513,42 @@ impl NativeFiles {
         resources: Arc<ResourceEndpoint>,
         address: EndpointAddr,
     ) -> Result<DataStream, FileError> {
-        if !self.member_pair(&address.id.to_string()) {
+        let peer = address.id.to_string();
+        if !self.member_pair(&peer) {
             return Err(FileError::Rejected);
         }
-        let (_, stream) = self.open_file_for(resources, address,
-            n0_future::time::Instant::now() + crate::connection_budget::DEFAULT,
-            Purpose::Transfer, FileScope::New).await?;
+        self.authorize_file_contact(&peer, Purpose::Transfer)?;
+        let deadline = n0_future::time::Instant::now() + crate::connection_budget::DEFAULT;
+        let contact = resources
+            .dial_service(address.clone(), MemberService::FileChannel)
+            .await
+            .map_err(file_contact_error)?;
+        let initial = contact
+            .channel(MemberService::FileChannel, None)
+            .await
+            .map_err(file_contact_error)?;
+        let owner = self.clone();
+        let (_, stream) = channel::open_framed(
+            initial,
+            self.channel_budget.clone(),
+            deadline,
+            Purpose::Transfer,
+            move |at, previous| {
+                let resources = resources.clone();
+                let address = address.clone();
+                let owner = owner.clone();
+                let peer = peer.clone();
+                async move {
+                    owner
+                        .authorize_file_contact(&peer, Purpose::Transfer)
+                        .map_err(|_| FileError::AccessRevoked)?;
+                    resources
+                        .reconnect_channel(address, MemberService::FileChannel, at, &previous)
+                        .await
+                }
+            },
+        )
+        .await?;
         Ok(stream)
     }
 
@@ -1511,7 +1564,7 @@ impl NativeFiles {
     async fn open_file_for(
         self: &Arc<Self>, resources: Arc<ResourceEndpoint>, address: EndpointAddr,
         deadline: n0_future::time::Instant, purpose: Purpose, scope: FileScope,
-    ) -> Result<(SendStream<FileFlow<ServiceTransport>>, DataStream), FileError> {
+    ) -> Result<(SendStream<FileFlow<ServiceTransport>>, file_transfer::FileStream), FileError> {
         let peer = address.id.to_string();
         self.authorize_file_contact(&peer, purpose)?;
         let (flow, stream, guest_grant) = if self.member_pair(&peer) {
@@ -1540,7 +1593,11 @@ impl NativeFiles {
             let guest_grant = file_transfer::open_guest_files(
                 &mut stream, self.local_invitation, scope, |grant| self.permits_guest_files(&peer, grant),
             ).await?;
-            (FileFlow::Scoped(connection), stream, Some(guest_grant))
+            (
+                FileFlow::Scoped(connection),
+                file_transfer::FileStream::from_data(stream),
+                Some(guest_grant),
+            )
         };
         Ok((SendStream::new(flow, guest_grant, |flow| {
             if let FileFlow::Scoped(connection) = flow {
@@ -1742,7 +1799,15 @@ impl NativeFiles {
             match file_transfer::accept_guest_files(
                 &mut stream, self.local_invitation, |grant| self.permits_guest_files(&peer, grant),
             ).await {
-                Ok(grant) => self.receive_operation(peer, FileFlow::Scoped(connection), stream, Some(grant)).await,
+                Ok(grant) => {
+                    self.receive_operation(
+                        peer,
+                        FileFlow::Scoped(connection),
+                        file_transfer::FileStream::from_data(stream),
+                        Some(grant),
+                    )
+                    .await
+                }
                 Err(reason) => Self::abort_receiver(&connection, reason),
             }
         }
@@ -1761,7 +1826,7 @@ impl NativeFiles {
         self: &Arc<Self>,
         peer: String,
         connection: FileFlow<ServiceTransport>,
-        mut stream: DataStream,
+        mut stream: file_transfer::FileStream,
         guest_grant: Option<Hash>,
     ) {
         let request = match stream.read_control::<FileRequest>().await {

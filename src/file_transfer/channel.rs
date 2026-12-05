@@ -11,25 +11,62 @@ use std::{
     time::Duration,
 };
 
+use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 use iroh::EndpointId;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use n0_future::time::{Instant, timeout};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     business_channel::{
-        self, BusinessChannel, ChannelContext, ChannelClass, ChannelError, ChannelFailure,
-        ChannelTransport, OpenBusy, OpenReceiptLost, RecoveryExpired,
+        self, BusinessChannel, ChannelClass, ChannelContext, ChannelError, ChannelFailure,
+        ChannelReader, ChannelTransport, ChannelWriter, OpenBusy, OpenReceiptLost,
+        RecoveryExpired,
     },
     channel_stream::{ChannelStream, REPLACE_CARRIER},
-    data_stream::DataStream,
+    data_stream::{CHUNK_BYTES, DataReader, DataStream, DataWriter, decode_control},
     forwarding::{ChannelOrigin, ChannelReady, ChannelRequest},
 };
 
 use super::{FileError, FileTransport, stop_error};
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Direct raw-stream body chunk size on a member `BusinessChannel` (256 KiB).
+pub(crate) const FILE_BODY_CHUNK_BYTES: usize = 256 * 1024;
+const STREAM_IDLE: Duration = Duration::from_secs(60);
+const RECOVERY_IDLE_MARGIN: Duration = Duration::from_secs(15);
+const CONTROL_BYTES: usize = 4096;
+
+/// Ensure direct-channel IO idle timeout always exceeds the channel recovery
+/// window so a transient disconnect within `recovery_ms` never trips an early
+/// application timeout.
+fn channel_idle_timeout(budget: &ChannelContext) -> Duration {
+    let recovery = Duration::from_millis(budget.policy.recovery_ms);
+    STREAM_IDLE.max(recovery.saturating_add(RECOVERY_IDLE_MARGIN))
+}
+
+pub(crate) fn default_body_mode(purpose: Purpose) -> BodyMode {
+    match purpose {
+        Purpose::Transfer => BodyMode::RawStream,
+        Purpose::CheckSender => BodyMode::Framed,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BodyMode {
+    #[default]
+    Framed,
+    RawStream,
+}
+
+impl BodyMode {
+    fn is_framed(&self) -> bool {
+        *self == Self::Framed
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Purpose {
     #[default]
@@ -49,6 +86,338 @@ pub(crate) struct Open {
     request: ChannelRequest,
     #[serde(default, skip_serializing_if = "Purpose::is_transfer")]
     purpose: Purpose,
+    #[serde(default, skip_serializing_if = "BodyMode::is_framed")]
+    body: BodyMode,
+}
+
+#[derive(Default)]
+struct PendingRecord {
+    length: [u8; 4],
+    length_read: usize,
+    bytes: Option<Vec<u8>>,
+    bytes_read: usize,
+}
+
+enum WriterInner {
+    Data(DataWriter),
+    Channel(ChannelWriter),
+}
+
+enum ReaderInner {
+    Data(DataReader),
+    Channel(ChannelReader, PendingRecord),
+}
+
+/// Application stream for file transfers: either a scoped/legacy `DataStream`
+/// or direct `ChannelWriter`/`ChannelReader` handles backed by `BusinessChannel`
+/// without an intermediate `DuplexStream` or 64 KiB body framing layer.
+pub(crate) struct FileStream {
+    writer: FileWriter,
+    reader: FileReader,
+}
+
+pub(crate) struct FileWriter {
+    inner: WriterInner,
+    body: BodyMode,
+    idle_timeout: Duration,
+}
+
+pub(crate) struct FileReader {
+    inner: ReaderInner,
+    body: BodyMode,
+    idle_timeout: Duration,
+}
+
+impl FileStream {
+    pub(crate) fn from_data(stream: DataStream) -> Self {
+        let (writer, reader) = stream.split();
+        Self {
+            writer: FileWriter {
+                inner: WriterInner::Data(writer),
+                body: BodyMode::Framed,
+                idle_timeout: STREAM_IDLE,
+            },
+            reader: FileReader {
+                inner: ReaderInner::Data(reader),
+                body: BodyMode::Framed,
+                idle_timeout: STREAM_IDLE,
+            },
+        }
+    }
+
+    pub(crate) fn from_channel(
+        writer: ChannelWriter,
+        reader: ChannelReader,
+        body: BodyMode,
+        idle_timeout: Duration,
+    ) -> Self {
+        Self {
+            writer: FileWriter {
+                inner: WriterInner::Channel(writer),
+                body,
+                idle_timeout,
+            },
+            reader: FileReader {
+                inner: ReaderInner::Channel(reader, PendingRecord::default()),
+                body,
+                idle_timeout,
+            },
+        }
+    }
+
+    pub(crate) fn body_mode(&self) -> BodyMode {
+        self.writer.body
+    }
+
+    pub(crate) fn split(self) -> (FileWriter, FileReader) {
+        (self.writer, self.reader)
+    }
+
+    pub(crate) async fn write_control<T: Serialize>(&mut self, value: &T) -> io::Result<()> {
+        self.writer.write_control(value).await
+    }
+
+    pub(crate) async fn write_body_chunk(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+        self.writer.write_body_chunk(bytes).await
+    }
+
+    pub(crate) async fn write_body_end(&mut self) -> io::Result<()> {
+        self.writer.write_body_end().await
+    }
+
+    pub(crate) fn finish(&mut self) -> io::Result<()> {
+        self.writer.finish()
+    }
+
+    pub(crate) async fn read_control<T: DeserializeOwned>(&mut self) -> io::Result<T> {
+        self.reader.read_control().await
+    }
+
+    pub(crate) async fn read_body_chunk(&mut self, max_bytes: usize) -> io::Result<Vec<u8>> {
+        self.reader.read_body_chunk(max_bytes).await
+    }
+
+    pub(crate) async fn read_body_end(&mut self) -> io::Result<()> {
+        self.reader.read_body_end().await
+    }
+}
+
+fn encode_framed_bytes(payload: &[u8]) -> Bytes {
+    let mut buf = BytesMut::with_capacity(4 + payload.len());
+    buf.put_u32(payload.len() as u32);
+    buf.extend_from_slice(payload);
+    buf.freeze()
+}
+
+impl FileWriter {
+    pub(crate) fn body_mode(&self) -> BodyMode {
+        self.body
+    }
+
+    pub(crate) async fn write_control<T: Serialize>(&mut self, value: &T) -> io::Result<()> {
+        match &mut self.inner {
+            WriterInner::Data(writer) => writer.write_control(value).await,
+            WriterInner::Channel(writer) => {
+                let bytes = serde_json::to_vec(value)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                if bytes.len() > CONTROL_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "control record exceeds limit",
+                    ));
+                }
+                timeout(
+                    self.idle_timeout,
+                    writer.write_bytes(encode_framed_bytes(&bytes)),
+                )
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+            }
+        }
+    }
+
+    pub(crate) async fn write_body_chunk(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+        match (&mut self.inner, self.body) {
+            (WriterInner::Channel(writer), BodyMode::RawStream) => {
+                if bytes.is_empty() {
+                    return Ok(());
+                }
+                timeout(self.idle_timeout, writer.write_bytes(Bytes::from(bytes)))
+                    .await
+                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+            }
+            (WriterInner::Channel(writer), BodyMode::Framed) => {
+                if bytes.len() > CHUNK_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "record exceeds chunk size",
+                    ));
+                }
+                timeout(
+                    self.idle_timeout,
+                    writer.write_bytes(encode_framed_bytes(&bytes)),
+                )
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+            }
+            (WriterInner::Data(writer), _) => writer.write_chunk(&bytes).await,
+        }
+    }
+
+    pub(crate) async fn write_body_end(&mut self) -> io::Result<()> {
+        match (&mut self.inner, self.body) {
+            (WriterInner::Channel(_), BodyMode::RawStream) => Ok(()),
+            (WriterInner::Channel(writer), BodyMode::Framed) => {
+                timeout(
+                    self.idle_timeout,
+                    writer.write_bytes(encode_framed_bytes(&[])),
+                )
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+            }
+            (WriterInner::Data(writer), _) => writer.write_chunk(&[]).await,
+        }
+    }
+
+    pub(crate) fn finish(&mut self) -> io::Result<()> {
+        match &mut self.inner {
+            WriterInner::Data(writer) => writer.finish(),
+            WriterInner::Channel(writer) => writer.finish(),
+        }
+    }
+}
+
+async fn read_channel_frame_without_timeout(
+    reader: &mut ChannelReader,
+    pending: &mut PendingRecord,
+    limit: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    while pending.length_read < 4 {
+        let count = reader.read(&mut pending.length[pending.length_read..]).await?;
+        if count == 0 {
+            return if pending.length_read == 0 {
+                Ok(None)
+            } else {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            };
+        }
+        pending.length_read += count;
+    }
+    let length = u32::from_be_bytes(pending.length) as usize;
+    if length > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "record exceeds frame limit",
+        ));
+    }
+    let bytes = pending.bytes.get_or_insert_with(|| vec![0; length]);
+    while pending.bytes_read < length {
+        let count = reader.read(&mut bytes[pending.bytes_read..]).await?;
+        if count == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        pending.bytes_read += count;
+    }
+    let bytes = pending.bytes.take().expect("frame allocated");
+    pending.length_read = 0;
+    pending.bytes_read = 0;
+    Ok(Some(bytes))
+}
+
+impl FileReader {
+    pub(crate) async fn read_control<T: DeserializeOwned>(&mut self) -> io::Result<T> {
+        match &mut self.inner {
+            ReaderInner::Data(reader) => reader.read_control().await,
+            ReaderInner::Channel(reader, pending) => {
+                let bytes = timeout(
+                    self.idle_timeout,
+                    read_channel_frame_without_timeout(reader, pending, CONTROL_BYTES),
+                )
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??
+                .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+                decode_control(&bytes)
+            }
+        }
+    }
+
+    pub(crate) async fn read_control_without_timeout<T: DeserializeOwned>(
+        &mut self,
+    ) -> io::Result<Option<T>> {
+        let record = match &mut self.inner {
+            ReaderInner::Data(reader) => reader.read_chunk_without_timeout().await?,
+            ReaderInner::Channel(reader, pending) => {
+                read_channel_frame_without_timeout(reader, pending, CONTROL_BYTES).await?
+            }
+        };
+        record.map(|bytes| decode_control(&bytes)).transpose()
+    }
+
+    pub(crate) async fn read_body_chunk(&mut self, max_bytes: usize) -> io::Result<Vec<u8>> {
+        match (&mut self.inner, self.body) {
+            (ReaderInner::Channel(reader, _), BodyMode::RawStream) => {
+                let Some(bytes) = timeout(self.idle_timeout, reader.read_ready(max_bytes))
+                    .await
+                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??
+                else {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                };
+                Ok(bytes)
+            }
+            (ReaderInner::Channel(reader, pending), BodyMode::Framed) => {
+                timeout(
+                    self.idle_timeout,
+                    read_channel_frame_without_timeout(reader, pending, CHUNK_BYTES),
+                )
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??
+                .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
+            }
+            (ReaderInner::Data(reader), _) => reader.read_chunk().await,
+        }
+    }
+
+    pub(crate) async fn read_body_end(&mut self) -> io::Result<()> {
+        match (&mut self.inner, self.body) {
+            (ReaderInner::Channel(reader, _), BodyMode::RawStream) => {
+                match timeout(self.idle_timeout, reader.read_ready(1)).await {
+                    Ok(Ok(None)) => Ok(()),
+                    Ok(Ok(Some(_))) => Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected trailing bytes after raw body",
+                    )),
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut)),
+                }
+            }
+            (ReaderInner::Channel(reader, pending), BodyMode::Framed) => {
+                let bytes = timeout(
+                    self.idle_timeout,
+                    read_channel_frame_without_timeout(reader, pending, CHUNK_BYTES),
+                )
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??
+                .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+                if !bytes.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "expected end-of-body record",
+                    ));
+                }
+                Ok(())
+            }
+            (ReaderInner::Data(reader), _) => {
+                let bytes = reader.read_chunk().await?;
+                if !bytes.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "expected end-of-body record",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 
@@ -107,7 +476,7 @@ pub(crate) struct Active<T> {
     current: Mutex<T>,
     id: String,
     replacements: AtomicU64,
-    channel: BusinessChannel,
+    channel: Arc<BusinessChannel>,
     ended: watch::Sender<Option<End>>,
     // Serializes replacement with local stop so a revoked transport cannot be
     // installed during the interval between a check and switching carriers.
@@ -132,10 +501,10 @@ impl<T: FileTransport> Active<T> {
             current: Mutex::new(transport),
             id,
             replacements: AtomicU64::new(0),
-            channel: match purpose {
+            channel: Arc::new(match purpose {
                 Purpose::Transfer => BusinessChannel::file_transfer(budget),
                 Purpose::CheckSender => BusinessChannel::new(budget, ChannelClass::File),
-            },
+            }),
             ended,
             stopped: Mutex::new(None),
             cancel: CancellationToken::new(),
@@ -258,9 +627,33 @@ impl<T: FileTransport> FileTransport for FileFlow<T> {
     }
 }
 
-/// The two halves of the application record stream keep their identities while
+/// The two halves of the application stream keep their identities while
 /// this task replaces carriers. Only the reserved control stream carries Open.
 pub(crate) async fn open<T, F, Reconnect>(
+    carrier: Carrier<T>,
+    budget: Arc<ChannelContext>,
+    deadline: Instant,
+    purpose: Purpose,
+    reconnect: Reconnect,
+) -> Result<(FileFlow<T>, FileStream), FileError>
+where
+    T: FileTransport + ChannelTransport,
+    F: Future<Output = Result<Carrier<T>, ChannelFailure>> + Locality + 'static,
+    Reconnect: FnMut(Instant, ChannelRequest) -> F + Locality + 'static,
+{
+    open_with_body(
+        carrier,
+        budget,
+        deadline,
+        purpose,
+        default_body_mode(purpose),
+        reconnect,
+    )
+    .await
+}
+
+#[cfg(feature = "nat-lab-test-hooks")]
+pub(crate) async fn open_framed<T, F, Reconnect>(
     (mut transport, mut stream, mut request): Carrier<T>,
     budget: Arc<ChannelContext>,
     deadline: Instant,
@@ -272,8 +665,19 @@ where
     F: Future<Output = Result<Carrier<T>, ChannelFailure>> + Locality + 'static,
     Reconnect: FnMut(Instant, ChannelRequest) -> F + Locality + 'static,
 {
+    let body = BodyMode::Framed;
     let pair = loop {
-        match stream.open_file(&Open { request: request.clone(), purpose }, Some(deadline)).await {
+        match stream
+            .open_file(
+                &Open {
+                    request: request.clone(),
+                    purpose,
+                    body,
+                },
+                Some(deadline),
+            )
+            .await
+        {
             Ok(pair) => break pair,
             Err(error) if error.is::<OpenReceiptLost>() && failure(&error).is_none() => {
                 (transport, stream, request) = reconnect(deadline, request)
@@ -284,7 +688,7 @@ where
         }
     };
     let active = Active::new(transport.clone(), budget, request.id.clone(), purpose);
-    let (application, read, write) = DataStream::local(crate::data_stream::CHUNK_BYTES);
+    let (application, read, write) = DataStream::local(CHUNK_BYTES);
     let runner = active.clone();
     spawn(async move {
         let active = runner;
@@ -316,7 +720,17 @@ where
                         Err(_) => return Err(RecoveryExpired.into()),
                     };
                     request = next_request;
-                    match incoming.open_file(&Open { request: request.clone(), purpose }, Some(at)).await {
+                    match incoming
+                        .open_file(
+                            &Open {
+                                request: request.clone(),
+                                purpose,
+                                body,
+                            },
+                            Some(at),
+                        )
+                        .await
+                    {
                         Ok(incoming) => {
                             active.attach(next.clone())?;
                             (transport, pair) = (next, incoming);
@@ -331,6 +745,107 @@ where
         };
         let outcome = tokio::select! {
             outcome = active.channel.run(read, write, network) => outcome,
+            _ = active.cancel.cancelled() => Err(active.stop_reason()),
+        };
+        active.complete(outcome);
+    });
+    Ok((FileFlow::Member(active), application))
+}
+
+async fn open_with_body<T, F, Reconnect>(
+    (mut transport, mut stream, mut request): Carrier<T>,
+    budget: Arc<ChannelContext>,
+    deadline: Instant,
+    purpose: Purpose,
+    body: BodyMode,
+    mut reconnect: Reconnect,
+) -> Result<(FileFlow<T>, FileStream), FileError>
+where
+    T: FileTransport + ChannelTransport,
+    F: Future<Output = Result<Carrier<T>, ChannelFailure>> + Locality + 'static,
+    Reconnect: FnMut(Instant, ChannelRequest) -> F + Locality + 'static,
+{
+    let pair = loop {
+        match stream
+            .open_file(
+                &Open {
+                    request: request.clone(),
+                    purpose,
+                    body,
+                },
+                Some(deadline),
+            )
+            .await
+        {
+            Ok(pair) => break pair,
+            Err(error) if error.is::<OpenReceiptLost>() && failure(&error).is_none() => {
+                (transport, stream, request) = reconnect(deadline, request)
+                    .await
+                    .map_err(|error| failure(&error).unwrap_or(FileError::Interrupted))?;
+            }
+            Err(error) => return Err(failure(&error).unwrap_or(FileError::Interrupted)),
+        }
+    };
+    let idle_timeout = channel_idle_timeout(&budget);
+    let active = Active::new(transport.clone(), budget, request.id.clone(), purpose);
+    let (writer, reader) = BusinessChannel::direct_io(active.channel.clone());
+    let application = FileStream::from_channel(writer, reader, body, idle_timeout);
+    let runner = active.clone();
+    spawn(async move {
+        let active = runner;
+        let mut pair = pair;
+        let network = async {
+            loop {
+                match active
+                    .channel
+                    .carry(pair, &Physical(transport.clone()))
+                    .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(ChannelError::Business(error)) => return Err(error.into()),
+                    Err(ChannelError::RecoveryExpired) => return Err(RecoveryExpired.into()),
+                    Err(ChannelError::NetworkInterrupted) => {}
+                }
+                let at = active.channel.begin_recovery();
+                if active.block_replacement.load(Ordering::Acquire) {
+                    n0_future::time::sleep(remaining(at)).await;
+                    return Err(RecoveryExpired.into());
+                }
+                loop {
+                    let result = timeout(remaining(at), reconnect(at, request))
+                        .await
+                        .map_err(|_| RecoveryExpired)?;
+                    let (next, incoming, next_request) = match result {
+                        Ok(next) => next,
+                        Err(error) if failure(&error).is_some() => return Err(error),
+                        Err(_) => return Err(RecoveryExpired.into()),
+                    };
+                    request = next_request;
+                    match incoming
+                        .open_file(
+                            &Open {
+                                request: request.clone(),
+                                purpose,
+                                body,
+                            },
+                            Some(at),
+                        )
+                        .await
+                    {
+                        Ok(incoming) => {
+                            active.attach(next.clone())?;
+                            (transport, pair) = (next, incoming);
+                            break;
+                        }
+                        Err(error) if failure(&error).is_some() => return Err(error),
+                        Err(error) if error.is::<OpenReceiptLost>() => continue,
+                        Err(_) => return Err(RecoveryExpired.into()),
+                    }
+                }
+            }
+        };
+        let outcome = tokio::select! {
+            outcome = active.channel.run_direct(network) => outcome,
             _ = active.cancel.cancelled() => Err(active.stop_reason()),
         };
         active.complete(outcome);
@@ -410,9 +925,14 @@ impl<T: FileTransport + ChannelTransport> FileChannels<T> {
         mut stream: ChannelStream,
         budget: Arc<ChannelContext>,
         authorize: impl Fn(Purpose, bool) -> Result<(), FileError>,
-        application: impl AsyncFnOnce(Purpose, FileFlow<T>, DataStream),
+        application: impl AsyncFnOnce(Purpose, FileFlow<T>, FileStream),
     ) {
-        let Ok(Open { request, purpose }) = stream.control.read_control::<Open>().await else {
+        let Ok(Open {
+            request,
+            purpose,
+            body,
+        }) = stream.control.read_control::<Open>().await
+        else {
             return;
         };
         if stream.attempt.matches(&request).is_err() {
@@ -424,6 +944,7 @@ impl<T: FileTransport + ChannelTransport> FileChannels<T> {
             return;
         }
         let key = (peer, request.id.clone());
+        let idle_timeout = channel_idle_timeout(&budget);
         match self.reserve(&key, origin, &request, purpose, &transport, budget) {
             Ok(Accept::Replace(slot)) => {
                 slot.send((transport, stream));
@@ -433,7 +954,8 @@ impl<T: FileTransport + ChannelTransport> FileChannels<T> {
                     channels: self.clone(),
                     key,
                 };
-                let (records, read, write) = DataStream::local(crate::data_stream::CHUNK_BYTES);
+                let (writer, reader) = BusinessChannel::direct_io(active.channel.clone());
+                let records = FileStream::from_channel(writer, reader, body, idle_timeout);
                 let drive = async {
                     let (mut transport, mut stream) = (transport, stream);
                     let network = async {
@@ -462,7 +984,7 @@ impl<T: FileTransport + ChannelTransport> FileChannels<T> {
                         }
                     };
                     let outcome = tokio::select! {
-                        outcome = active.channel.run(read, write, network) => outcome,
+                        outcome = active.channel.run_direct(network) => outcome,
                         _ = active.cancel.cancelled() => Err(active.stop_reason()),
                     };
                     active.complete(outcome);
@@ -536,4 +1058,90 @@ impl<T: FileTransport + ChannelTransport> FileChannels<T> {
 enum Accept<T> {
     Replace(mpsc::OwnedPermit<Incoming<T>>),
     New(Arc<Active<T>>, mpsc::Receiver<Incoming<T>>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_wire_format_defaults_legacy_body_to_framed_and_roundtrips_raw_stream() {
+        let req = ChannelRequest {
+            origin: ChannelOrigin {
+                connection: [7u8; 32],
+                stream: 1,
+            },
+            id: "0123456789abcdef0123456789abcdef".into(),
+            resume: false,
+            generation: 0,
+        };
+        let raw_open = Open {
+            request: req.clone(),
+            purpose: Purpose::Transfer,
+            body: BodyMode::RawStream,
+        };
+        let encoded = serde_json::to_vec(&raw_open).unwrap();
+        let decoded: Open = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.body, BodyMode::RawStream);
+        assert_eq!(decoded.purpose, Purpose::Transfer);
+
+        let framed_open = Open {
+            request: req,
+            purpose: Purpose::Transfer,
+            body: BodyMode::Framed,
+        };
+        let framed_json = serde_json::to_string(&framed_open).unwrap();
+        assert!(!framed_json.contains("\"body\""));
+        let legacy: Open = serde_json::from_str(&framed_json).unwrap();
+        assert_eq!(legacy.body, BodyMode::Framed);
+        assert_eq!(default_body_mode(Purpose::Transfer), BodyMode::RawStream);
+        assert_eq!(default_body_mode(Purpose::CheckSender), BodyMode::Framed);
+    }
+
+    #[test]
+    fn channel_idle_timeout_always_exceeds_recovery_window() {
+        let mut policy = crate::forwarding::ChannelPolicy::default();
+        policy.recovery_ms = 60_000;
+        let budget = ChannelContext::new(policy).unwrap();
+        assert!(channel_idle_timeout(&budget) > Duration::from_millis(60_000));
+
+        let mut short = crate::forwarding::ChannelPolicy::default();
+        short.recovery_ms = 1_500;
+        let short_budget = ChannelContext::new(short).unwrap();
+        assert_eq!(channel_idle_timeout(&short_budget), STREAM_IDLE);
+    }
+
+    #[tokio::test]
+    async fn raw_stream_read_body_end_accepts_clean_eof_and_rejects_trailing_bytes() {
+        let budget = ChannelContext::new(Default::default()).unwrap();
+
+        // Case 1: clean EOF after exact payload -> read_body_end returns Ok(()).
+        let clean = Arc::new(BusinessChannel::file_transfer(budget.clone()));
+        clean.test_push_received(Bytes::from_static(b"hello raw"), true);
+        let (writer, reader) = BusinessChannel::direct_io(clean);
+        let mut stream = FileStream::from_channel(writer, reader, BodyMode::RawStream, STREAM_IDLE);
+        assert_eq!(stream.body_mode(), BodyMode::RawStream);
+        let chunk = stream.read_body_chunk(9).await.unwrap();
+        assert_eq!(chunk, b"hello raw");
+        stream.read_body_end().await.unwrap();
+
+        // Case 2: 0-byte body with clean EOF -> read_body_end returns Ok(()).
+        let empty = Arc::new(BusinessChannel::file_transfer(budget.clone()));
+        empty.test_push_received(Bytes::new(), true);
+        let (writer, reader) = BusinessChannel::direct_io(empty);
+        let mut empty_stream =
+            FileStream::from_channel(writer, reader, BodyMode::RawStream, STREAM_IDLE);
+        empty_stream.read_body_end().await.unwrap();
+
+        // Case 3: trailing garbage byte after exact payload -> InvalidData (mapped to InvalidFile).
+        let trailing = Arc::new(BusinessChannel::file_transfer(budget));
+        trailing.test_push_received(Bytes::from_static(b"hello raw!"), true);
+        let (writer, reader) = BusinessChannel::direct_io(trailing);
+        let mut bad_stream =
+            FileStream::from_channel(writer, reader, BodyMode::RawStream, STREAM_IDLE);
+        let chunk = bad_stream.read_body_chunk(9).await.unwrap();
+        assert_eq!(chunk, b"hello raw");
+        let err = bad_stream.read_body_end().await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
 }

@@ -695,6 +695,7 @@ pub(crate) async fn receive(
                             }
                             MemberService::DesktopInput => { let _ = services.desktop_input.receive(stream, &desktop_datagrams).await; }
                             MemberService::DesktopStream => services.desktop_stream.receive(stream).await,
+                            MemberService::LinkThroughputChannel => services.link_probes.serve_channel(stream).await,
                             MemberService::Ping | MemberService::LinkThroughput => unreachable!("handled before service stream dispatch"),
                         }
                     });

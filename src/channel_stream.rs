@@ -129,6 +129,21 @@ impl ChannelStream {
         self.open(request, deadline, "original file channel ended", "file channel rejected").await
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn open_throughput(
+        self,
+        request: &impl serde::Serialize,
+        deadline: Option<n0_future::time::Instant>,
+    ) -> Result<Self, crate::business_channel::ChannelFailure> {
+        self.open(
+            request,
+            deadline,
+            "original throughput channel ended",
+            "throughput channel rejected",
+        )
+        .await
+    }
+
     async fn open(
         mut self,
         request: &impl serde::Serialize,
@@ -299,6 +314,7 @@ impl MemberPair {
             MemberService::TerminalChannel => b"miopunch-terminal-open",
             MemberService::TcpChannel => b"miopunch-forward-open",
             MemberService::FileChannel => b"miopunch-file-open",
+            MemberService::LinkThroughputChannel => b"miopunch-link-throughput-open",
             _ => return Err(io::ErrorKind::InvalidInput.into()),
         };
         let mut origin = [0; 32];

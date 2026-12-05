@@ -10,9 +10,9 @@ use miopunch_native_probe::{
     file_transfer::{FileError, FileState, FileTaskStatus},
     native_client::{
         FileShareItem, FileShareItemOutcome, FileShareStatus, LinkThroughputFailure,
-        LinkThroughputMode, LinkThroughputResult, MemberAcquisition, MemberLink,
-        MemberLinkPath, MemberLinkSession, MemberLinks, MemberPathKind, MemberPathQuality,
-        MemberPing, MemberPingFailure, MemberPingStage,
+        LinkThroughputMode, LinkThroughputResult, LinkThroughputSample, LinkThroughputStopReason,
+        MemberAcquisition, MemberLink, MemberLinkPath, MemberLinkSession, MemberLinks,
+        MemberPathKind, MemberPathQuality, MemberPing, MemberPingFailure, MemberPingStage,
     },
 };
 use nsh_core::{
@@ -266,8 +266,24 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
         #[cfg(target_os = "android")]
         recovery_exported: signal(false),
     };
+    let live_sample = LinkThroughputSample {
+        mode: LinkThroughputMode::Channel4,
+        streams: 4,
+        elapsed_ms: 1000,
+        interval_ms: 1000,
+        interval_bytes: 55_000_000,
+        total_bytes: 55_000_000,
+        mb_per_sec: 55.0,
+        mbps: 440.0,
+        avg_mb_per_sec: 55.0,
+        avg_mbps: 440.0,
+        path_kind: Some(MemberPathKind::Relay),
+        rtt: Some(Duration::from_micros(42_500)),
+        lost_packets_delta: 1,
+        path_switches: 0,
+    };
     let probe_result = LinkThroughputResult {
-        mode: LinkThroughputMode::QuicMulti,
+        mode: LinkThroughputMode::Channel4,
         streams: 4,
         bytes: 412_000_000,
         elapsed_ms: 5000,
@@ -275,7 +291,11 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
         mbps: 659.2,
         path_kind: Some(MemberPathKind::Direct),
         rtt: Some(Duration::from_millis(3)),
+        lost_packets_delta: 2,
+        path_switches: 1,
+        stop_reason: LinkThroughputStopReason::ManualStop,
         failure: None,
+        detail: None,
     };
     let step = signal(0u32);
     element::set_interval(Duration::from_secs(1), move || {
@@ -283,7 +303,18 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
         step.set(next_step);
         ui.state.update(|snapshot| match next_step {
             1 => {
-                assert!(snapshot.links.begin_throughput(network, peer, 1, LinkThroughputMode::QuicMulti));
+                assert!(snapshot.links.begin_throughput(
+                    network,
+                    peer,
+                    1,
+                    LinkThroughputMode::Channel4
+                ));
+                assert!(snapshot.links.update_throughput(
+                    network,
+                    peer,
+                    1,
+                    live_sample.clone()
+                ));
                 // Ping started -> round 1 completes over Relay path.
                 snapshot.links.set_test_ping_running(peer, 1);
                 let relay_links = MemberLinks {
@@ -373,7 +404,12 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                 assert!(snapshot.links.apply_ping_round(network, peer, 1, ping2, direct_links));
             }
             3 => {
-                assert!(snapshot.links.begin_throughput(network, peer, 2, LinkThroughputMode::TcpMulti));
+                assert!(snapshot.links.begin_throughput(
+                    network,
+                    peer,
+                    2,
+                    LinkThroughputMode::RawTcp4
+                ));
                 // Round 3 fails with a secret-tainted error; both Links tab and diagnostic strip must redact secrets.
                 let current = MemberLinks {
                     network,
@@ -431,13 +467,25 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                 snapshot.links.finish_throughput(network, peer, 2, probe_result.clone());
             }
             5 => {
-                assert!(snapshot.links.begin_throughput(network, peer, 3, LinkThroughputMode::TcpSingle));
-                snapshot.links.finish_throughput(network, peer, 3, LinkThroughputResult {
-                    mode: LinkThroughputMode::TcpSingle,
-                    streams: 1,
-                    failure: Some(LinkThroughputFailure::TcpUnreachable),
-                    ..probe_result.clone()
-                });
+                assert!(snapshot.links.begin_throughput(
+                    network,
+                    peer,
+                    3,
+                    LinkThroughputMode::RawTcp1
+                ));
+                snapshot.links.finish_throughput(
+                    network,
+                    peer,
+                    3,
+                    LinkThroughputResult {
+                        mode: LinkThroughputMode::RawTcp1,
+                        streams: 1,
+                        stop_reason: LinkThroughputStopReason::Failed,
+                        failure: Some(LinkThroughputFailure::TcpUnreachable),
+                        detail: Some("直连裸 TCP 端口不可达（192.0.2.10:4433: connection refused）".into()),
+                        ..probe_result.clone()
+                    },
+                );
             }
             _ => {}
         });
@@ -468,13 +516,13 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     let ping_btn = find_press_node(&initial.items, "Ping");
     let devices_tab = find_press_node(&initial.items, "设备");
     let clipboard_tab = find_press_node(&initial.items, "剪贴板");
-    let [tcp1, tcp4, udp1, udp4] = ["TCP 1流", "TCP 4流", "UDP 1流", "UDP 4流"]
+    let [ch1, ch4, tcp1, tcp4] = ["通道 1流", "通道 4流", "裸TCP 1流", "裸TCP 4流"]
         .map(|label| find_press_node(&initial.items, label));
-    let preserved = [copy_btn, relay_btn, ping_btn, devices_tab, clipboard_tab, tcp1, tcp4, udp1, udp4];
-    assert!(core.component_event(udp4, EventKind::Press, &EventPayload::None));
+    let preserved = [copy_btn, relay_btn, ping_btn, devices_tab, clipboard_tab, ch1, ch4, tcp1, tcp4];
+    assert!(core.component_event(ch4, EventKind::Press, &EventPayload::None));
     assert!(matches!(
         PING_ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap(),
-        Action::StartThroughput(_, _, LinkThroughputMode::QuicMulti)
+        Action::StartThroughput(_, _, LinkThroughputMode::Channel4)
     ));
 
 
@@ -492,7 +540,11 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     clock.advance_to(clock.now() + Duration::from_secs(1));
     core.run_component_tasks();
     let round1 = core.commit().expect("round 1 applied");
-    assert!(round1.items.iter().any(|item| matches!(item, MountItem::Text { text, .. } if text.text == "测速中(UDP 4流)…")));
+    assert!(round1.items.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. }
+            if text.text == "测速中(通道 4流)：55.0 MB/s (440.0 Mb/s) · 路径 中继 · RTT 42.5 ms · 丢包 +1 · 1s"
+    )));
     assert!(
         !round1
             .items
@@ -522,7 +574,11 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     clock.advance_to(clock.now() + Duration::from_secs(1));
     core.run_component_tasks();
     let round2 = core.commit().expect("round 2 applied");
-    assert!(round2.items.iter().any(|item| matches!(item, MountItem::Text { text, .. } if text.text == "测速(UDP 4流)：82.4 MB/s (659.2 Mb/s) · 5.0s · 412 MB")));
+    assert!(round2.items.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. }
+            if text.text == "测速(通道 4流)：82.4 MB/s (659.2 Mb/s) · 路径 直连 · RTT 3.0 ms · 丢包 +2 · 5.0s · 412 MB · 切路 1 次 · 已手动停止"
+    )));
     assert!(
         !round2.items.iter().any(|item| {
             matches!(item, MountItem::Delete { id } if preserved.contains(id) || *id == expand_btn)
@@ -543,7 +599,7 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     clock.advance_to(clock.now() + Duration::from_secs(1));
     core.run_component_tasks();
     let round3 = core.commit().expect("round 3 applied");
-    assert!(round3.items.iter().any(|item| matches!(item, MountItem::Text { text, .. } if text.text == "测速中(TCP 4流)…")));
+    assert!(round3.items.iter().any(|item| matches!(item, MountItem::Text { text, .. } if text.text == "测速中(裸TCP 4流)…")));
     let error_line = round3
         .items
         .iter()
@@ -585,7 +641,10 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
         PING_ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap(),
         Action::StopThroughput(_, _)
     ));
-    for expected in ["测速(TCP 4流)已停止", "测速(TCP 1流)失败：无法建立 TCP 直连；请检查对端防火墙和网络"] {
+    for expected in [
+        "测速(裸TCP 4流)已停止",
+        "测速(裸TCP 1流)失败：直连裸 TCP 端口不可达（192.0.2.10:4433: connection refused）",
+    ] {
         clock.advance_to(clock.now() + Duration::from_secs(1));
         core.run_component_tasks();
         let change = core.commit().expect("throughput changed");

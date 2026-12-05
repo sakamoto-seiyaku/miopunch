@@ -38,6 +38,7 @@ pub(crate) enum ChannelClass {
     Forwarding,
     File,
     Terminal,
+    Throughput,
 }
 impl ChannelClass {
     fn terminal_bytes(self, count: usize) -> usize {
@@ -46,6 +47,25 @@ impl ChannelClass {
 
     fn file_bytes(self, count: usize) -> usize {
         if self == Self::File { count } else { 0 }
+    }
+
+    fn throughput_bytes(self, count: usize) -> usize {
+        if self == Self::Throughput { count } else { 0 }
+    }
+
+    fn upload_batch_bytes(self) -> usize {
+        match self {
+            Self::File | Self::Throughput => 4 * CHUNK_BYTES,
+            Self::Forwarding | Self::Terminal => CHUNK_BYTES,
+        }
+    }
+
+    fn receive_handoff_bytes(self) -> usize {
+        match self {
+            Self::File => 4 * CHUNK_BYTES,
+            Self::Throughput => 8 * CHUNK_BYTES,
+            Self::Forwarding | Self::Terminal => CHUNK_BYTES,
+        }
     }
 }
 
@@ -56,8 +76,10 @@ struct Usage {
     receive: usize,
     terminal_send: usize,
     file_send: usize,
+    throughput_send: usize,
     terminal_receive: usize,
     file_receive: usize,
+    throughput_receive: usize,
     peak_send: usize,
     peak_receive: usize,
 }
@@ -90,10 +112,12 @@ impl ChannelContext {
             "receive_bytes": usage.receive,
             "terminal_send_bytes": usage.terminal_send,
             "terminal_receive_bytes": usage.terminal_receive,
-            "forwarding_send_bytes": usage.send - usage.terminal_send - usage.file_send,
-            "forwarding_receive_bytes": usage.receive - usage.terminal_receive - usage.file_receive,
+            "forwarding_send_bytes": usage.send - usage.terminal_send - usage.file_send - usage.throughput_send,
+            "forwarding_receive_bytes": usage.receive - usage.terminal_receive - usage.file_receive - usage.throughput_receive,
             "file_send_bytes": usage.file_send,
             "file_receive_bytes": usage.file_receive,
+            "throughput_send_bytes": usage.throughput_send,
+            "throughput_receive_bytes": usage.throughput_receive,
             "peak_send_bytes": usage.peak_send,
             "peak_receive_bytes": usage.peak_receive,
             "policy": self.policy
@@ -354,6 +378,49 @@ impl ByteQueue {
         }
     }
 
+    fn copy_and_advance(&mut self, dst: &mut [u8]) -> usize {
+        let mut copied = 0;
+        let max_bytes = dst.len().min(self.len);
+        while copied < max_bytes {
+            let front = self
+                .chunks
+                .front_mut()
+                .expect("byte queue length matches chunks");
+            let take = front.len().min(max_bytes - copied);
+            dst[copied..copied + take].copy_from_slice(&front[..take]);
+            copied += take;
+            self.len -= take;
+            if take < front.len() {
+                front.advance(take);
+                break;
+            }
+            self.chunks.pop_front();
+        }
+        copied
+    }
+
+    fn take_vec(&mut self, max_bytes: usize) -> Vec<u8> {
+        let take = max_bytes.min(self.len);
+        let mut out = Vec::with_capacity(take);
+        let mut remaining = take;
+        while remaining > 0 {
+            let front = self
+                .chunks
+                .front_mut()
+                .expect("byte queue length matches chunks");
+            let n = front.len().min(remaining);
+            out.extend_from_slice(&front[..n]);
+            remaining -= n;
+            self.len -= n;
+            if n < front.len() {
+                front.advance(n);
+                break;
+            }
+            self.chunks.pop_front();
+        }
+        out
+    }
+
     fn clone_from_offset(&self, mut offset: usize, out: &mut [Bytes], max_bytes: usize) -> usize {
         if offset >= self.len || out.is_empty() || max_bytes == 0 {
             return 0;
@@ -413,6 +480,9 @@ struct State {
     progress: Progress,
     progress_wake_at: u64,
     delivered_fin: bool,
+    carrier_closed: bool,
+    receive_aborted: bool,
+    send_aborted: bool,
     recovery_deadline: Option<n0_future::time::Instant>,
 }
 impl State {
@@ -463,6 +533,7 @@ enum UploadStep {
     AwaitLocalRead,
     Wrote,
     Finish,
+    Abort,
 }
 
 /// Stops local read-ahead even when an in-flight writer is cancelled.
@@ -481,9 +552,11 @@ impl Drop for BusinessChannel {
         usage.send -= state.pending.len();
         usage.terminal_send -= self.class.terminal_bytes(state.pending.len());
         usage.file_send -= self.class.file_bytes(state.pending.len());
+        usage.throughput_send -= self.class.throughput_bytes(state.pending.len());
         usage.receive -= state.received.len();
         usage.terminal_receive -= self.class.terminal_bytes(state.received.len());
         usage.file_receive -= self.class.file_bytes(state.received.len());
+        usage.throughput_receive -= self.class.throughput_bytes(state.received.len());
     }
 }
 
@@ -572,6 +645,7 @@ mod tests {
                 UploadStep::Finish => break,
                 UploadStep::Wrote => {}
                 UploadStep::AwaitLocalRead => panic!("all bytes are already buffered"),
+                UploadStep::Abort => panic!("channel was not aborted"),
             }
             if accepted == 0 && write.observed.len() > payload.len() / 3 {
                 accepted = write.observed.len() as u64 / 2;
@@ -858,6 +932,88 @@ impl BusinessChannel {
         outcome
     }
 
+    /// Create direct local read/write handles backed by this retained channel's
+    /// internal queues, without an intermediate `DuplexStream` hop.
+    pub(crate) fn direct_io(channel: Arc<Self>) -> (ChannelWriter, ChannelReader) {
+        (
+            ChannelWriter {
+                channel: channel.clone(),
+                finished: false,
+            },
+            ChannelReader { channel },
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_push_received(&self, bytes: Bytes, fin: bool) {
+        let count = bytes.len();
+        if count > 0 {
+            let mut usage = self.budget.usage.lock().unwrap();
+            usage.receive += count;
+            usage.terminal_receive += self.class.terminal_bytes(count);
+            usage.file_receive += self.class.file_bytes(count);
+            usage.throughput_receive += self.class.throughput_bytes(count);
+            usage.peak_receive = usage.peak_receive.max(usage.receive);
+        }
+        let mut state = self.state.lock().unwrap();
+        if count > 0 {
+            state.received.push(bytes);
+            state.progress.accepted += count as u64;
+        }
+        if fin {
+            state.progress.fin = true;
+        }
+        drop(state);
+        self.signals.deliver.notify_waiters();
+    }
+
+    /// Run only the network carrier future for a channel driven via `direct_io`.
+    /// On clean completion or `RecoveryExpired`, marks receive FIN so the reader
+    /// drains all accepted bytes in order before observing EOF.
+    pub(crate) async fn run_direct<F>(&self, network: F) -> Result<(), ChannelFailure>
+    where
+        F: Future<Output = Result<(), ChannelFailure>>,
+    {
+        struct DirectGuard<'a> {
+            channel: &'a BusinessChannel,
+            disarmed: bool,
+        }
+        impl Drop for DirectGuard<'_> {
+            fn drop(&mut self) {
+                if !self.disarmed {
+                    let mut state = self.channel.state.lock().unwrap();
+                    state.carrier_closed = true;
+                    state.receive_aborted = true;
+                    drop(state);
+                    self.channel.signals.read.notify_waiters();
+                    self.channel.signals.deliver.notify_waiters();
+                }
+            }
+        }
+        let mut guard = DirectGuard {
+            channel: self,
+            disarmed: false,
+        };
+        let outcome = network.await;
+        guard.disarmed = true;
+        {
+            let mut state = self.state.lock().unwrap();
+            state.carrier_closed = true;
+            if outcome.is_ok()
+                || outcome
+                    .as_ref()
+                    .is_err_and(|error| error.is::<RecoveryExpired>())
+            {
+                state.progress.fin = true;
+            } else {
+                state.receive_aborted = true;
+            }
+        }
+        self.signals.read.notify_waiters();
+        self.signals.deliver.notify_waiters();
+        outcome
+    }
+
     async fn read_local<R: AsyncRead + Unpin>(&self, read: &mut R) -> io::Result<()> {
         let mut slab = BytesMut::with_capacity(UPLOAD_SLAB_BYTES);
         loop {
@@ -902,6 +1058,7 @@ impl BusinessChannel {
                 usage.send += count;
                 usage.terminal_send += self.class.terminal_bytes(count);
                 usage.file_send += self.class.file_bytes(count);
+                usage.throughput_send += self.class.throughput_bytes(count);
                 usage.peak_send = usage.peak_send.max(usage.send);
                 Some(chunk)
             } else {
@@ -1161,6 +1318,7 @@ impl BusinessChannel {
             usage.send -= count;
             usage.terminal_send -= self.class.terminal_bytes(count);
             usage.file_send -= self.class.file_bytes(count);
+            usage.throughput_send -= self.class.throughput_bytes(count);
             drop(usage);
             self.signals.read.notify_waiters();
         }
@@ -1200,6 +1358,10 @@ impl BusinessChannel {
                     send.finish().map_err(|error| carrier_error(transport, error.into()))?;
                     return Ok(());
                 }
+                UploadStep::Abort => {
+                    let _ = send.reset(END_CHANNEL.into());
+                    return Err(ChannelError::Business(io::ErrorKind::ConnectionAborted.into()));
+                }
             }
         }
     }
@@ -1208,6 +1370,9 @@ impl BusinessChannel {
         let mut chunks: [Bytes; UPLOAD_BATCH_CHUNKS] = std::array::from_fn(|_| Bytes::new());
         let count = {
             let state = self.state.lock().unwrap();
+            if state.send_aborted {
+                return Ok(UploadStep::Abort);
+            }
             let offset = (state.sent - state.acknowledged) as usize;
             if offset == state.pending.len() {
                 return Ok(if state.local_fin {
@@ -1220,7 +1385,7 @@ impl BusinessChannel {
             // state.lock() is never held across an await or QUIC connection lock.
             state
                 .pending
-                .clone_from_offset(offset, &mut chunks, CHUNK_BYTES)
+                .clone_from_offset(offset, &mut chunks, self.class.upload_batch_bytes())
         };
         let written = sink.write_many(&mut chunks[..count]).await?;
         if written == 0 {
@@ -1246,7 +1411,9 @@ impl BusinessChannel {
                     state.progress.fin,
                     // Leave the rest in QUIC until the application makes room.
                     // Only this bounded handoff survives a carrier replacement.
-                    CHUNK_BYTES.saturating_sub(state.received.len()),
+                    self.class
+                        .receive_handoff_bytes()
+                        .saturating_sub(state.received.len()),
                 )
             };
             if fin {
@@ -1278,6 +1445,7 @@ impl BusinessChannel {
                 usage.receive += count;
                 usage.terminal_receive += self.class.terminal_bytes(count);
                 usage.file_receive += self.class.file_bytes(count);
+                usage.throughput_receive += self.class.throughput_bytes(count);
                 usage.peak_receive = usage.peak_receive.max(usage.receive);
             }
             let wake_progress = {
@@ -1536,6 +1704,7 @@ impl BusinessChannel {
                     usage.receive -= count;
                     usage.terminal_receive -= self.class.terminal_bytes(count);
                     usage.file_receive -= self.class.file_bytes(count);
+                    usage.throughput_receive -= self.class.throughput_bytes(count);
                 }
                 self.signals.download.notify_waiters();
             } else if fin {
@@ -1555,6 +1724,327 @@ impl BusinessChannel {
                 #[cfg(not(feature = "nat-lab-test-hooks"))]
                 notified.await;
             }
+        }
+    }
+}
+
+pub(crate) struct ChannelWriter {
+    channel: Arc<BusinessChannel>,
+    finished: bool,
+}
+
+impl ChannelWriter {
+    pub(crate) async fn write_bytes(&mut self, mut bytes: Bytes) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let notified = self.channel.signals.read.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let wrote = {
+                let mut state = self.channel.state.lock().unwrap();
+                if self.finished || state.local_fin || state.send_aborted || state.carrier_closed {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                if !state.uploading || state.end() != state.sent {
+                    0
+                } else {
+                    let available = state
+                        .replay_capacity
+                        .saturating_sub(state.pending.len())
+                        .min(self.channel.class.upload_batch_bytes());
+                    if available > 0 {
+                        let take = bytes.len().min(available);
+                        let piece = bytes.split_to(take);
+                        {
+                            let mut usage = self.channel.budget.usage.lock().unwrap();
+                            usage.send += take;
+                            usage.terminal_send += self.channel.class.terminal_bytes(take);
+                            usage.file_send += self.channel.class.file_bytes(take);
+                            usage.throughput_send += self.channel.class.throughput_bytes(take);
+                            usage.peak_send = usage.peak_send.max(usage.send);
+                        }
+                        state.pending.push(piece);
+                        take
+                    } else {
+                        0
+                    }
+                }
+            };
+            if wrote > 0 {
+                self.channel.signals.upload.notify_waiters();
+            } else {
+                notified.await;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(&mut self) -> io::Result<()> {
+        if !self.finished {
+            self.finished = true;
+            let mut state = self.channel.state.lock().unwrap();
+            if !state.local_fin {
+                state.local_fin = true;
+                drop(state);
+                self.channel.signals.upload.notify_waiters();
+            }
+        }
+        Ok(())
+    }
+
+    /// Explicitly abandon the send direction without forging a clean EOF.
+    /// Wakes `upload()` so the underlying carrier resets with `END_CHANNEL`
+    /// rather than sending a graceful FIN.
+    pub(crate) fn abort(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            let mut state = self.channel.state.lock().unwrap();
+            if !state.local_fin && !state.send_aborted {
+                state.send_aborted = true;
+                drop(state);
+                self.channel.signals.upload.notify_waiters();
+                self.channel.signals.read.notify_waiters();
+            }
+        }
+    }
+}
+
+impl Drop for ChannelWriter {
+    fn drop(&mut self) {
+        // Dropping without an explicit `finish()` abandons the send side so a
+        // cancelled or failed writer never impersonates a graceful EOF.
+        self.abort();
+    }
+}
+
+pub(crate) struct ChannelReader {
+    channel: Arc<BusinessChannel>,
+}
+
+impl ChannelReader {
+    fn release_receive_usage(&self, count: usize) {
+        let mut usage = self.channel.budget.usage.lock().unwrap();
+        usage.receive -= count;
+        usage.terminal_receive -= self.channel.class.terminal_bytes(count);
+        usage.file_receive -= self.channel.class.file_bytes(count);
+        usage.throughput_receive -= self.channel.class.throughput_bytes(count);
+    }
+
+    fn allowed_delivery(&self, state: &State) -> usize {
+        #[cfg(feature = "nat-lab-test-hooks")]
+        {
+            if !state.progress.fin {
+                let limit = self
+                    .channel
+                    .hooks
+                    .delivery_limit
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if limit > 0 {
+                    return limit.saturating_sub(state.progress.delivered) as usize;
+                }
+            }
+        }
+        #[cfg(not(feature = "nat-lab-test-hooks"))]
+        let _ = state;
+        usize::MAX
+    }
+
+    pub(crate) async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        #[cfg(feature = "nat-lab-test-hooks")]
+        let mut hook_updates = self.channel.budget.changed.subscribe();
+        loop {
+            #[cfg(feature = "nat-lab-test-hooks")]
+            hook_updates.borrow_and_update();
+
+            let notified = self.channel.signals.deliver.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            enum Step {
+                Read(usize),
+                Eof(bool),
+                Aborted,
+                Wait,
+            }
+            let step = {
+                let mut state = self.channel.state.lock().unwrap();
+                if !state.received.is_empty() {
+                    let limit = buf.len().min(self.allowed_delivery(&state));
+                    if limit > 0 {
+                        let copied = state.received.copy_and_advance(&mut buf[..limit]);
+                        state.progress.delivered += copied as u64;
+                        Step::Read(copied)
+                    } else {
+                        Step::Wait
+                    }
+                } else if state.progress.fin {
+                    let newly_done = !state.delivered_fin;
+                    state.delivered_fin = true;
+                    Step::Eof(newly_done)
+                } else if state.receive_aborted {
+                    Step::Aborted
+                } else {
+                    Step::Wait
+                }
+            };
+            match step {
+                Step::Read(count) => {
+                    self.release_receive_usage(count);
+                    self.channel.signals.download.notify_waiters();
+                    return Ok(count);
+                }
+                Step::Eof(newly_done) => {
+                    if newly_done {
+                        self.channel.signals.progress.notify_waiters();
+                    }
+                    return Ok(0);
+                }
+                Step::Aborted => return Err(io::ErrorKind::ConnectionAborted.into()),
+                Step::Wait => {
+                    #[cfg(feature = "nat-lab-test-hooks")]
+                    tokio::select! {
+                        _ = &mut notified => {}
+                        _ = hook_updates.changed() => {}
+                    }
+                    #[cfg(not(feature = "nat-lab-test-hooks"))]
+                    notified.await;
+                }
+            }
+        }
+    }
+
+    /// Return up to `max_bytes` currently ready in the channel's receive queue
+    /// without waiting to fill `max_bytes`. Returns `Ok(None)` on clean EOF.
+    pub(crate) async fn read_ready(&mut self, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+        if max_bytes == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        #[cfg(feature = "nat-lab-test-hooks")]
+        let mut hook_updates = self.channel.budget.changed.subscribe();
+        loop {
+            #[cfg(feature = "nat-lab-test-hooks")]
+            hook_updates.borrow_and_update();
+
+            let notified = self.channel.signals.deliver.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            enum Step {
+                Data(Vec<u8>),
+                Eof(bool),
+                Aborted,
+                Wait,
+            }
+            let step = {
+                let mut state = self.channel.state.lock().unwrap();
+                if !state.received.is_empty() {
+                    let limit = max_bytes.min(self.allowed_delivery(&state));
+                    if limit > 0 {
+                        let data = state.received.take_vec(limit);
+                        state.progress.delivered += data.len() as u64;
+                        Step::Data(data)
+                    } else {
+                        Step::Wait
+                    }
+                } else if state.progress.fin {
+                    let newly_done = !state.delivered_fin;
+                    state.delivered_fin = true;
+                    Step::Eof(newly_done)
+                } else if state.receive_aborted {
+                    Step::Aborted
+                } else {
+                    Step::Wait
+                }
+            };
+            match step {
+                Step::Data(data) => {
+                    self.release_receive_usage(data.len());
+                    self.channel.signals.download.notify_waiters();
+                    return Ok(Some(data));
+                }
+                Step::Eof(newly_done) => {
+                    if newly_done {
+                        self.channel.signals.progress.notify_waiters();
+                    }
+                    return Ok(None);
+                }
+                Step::Aborted => return Err(io::ErrorKind::ConnectionAborted.into()),
+                Step::Wait => {
+                    #[cfg(feature = "nat-lab-test-hooks")]
+                    tokio::select! {
+                        _ = &mut notified => {}
+                        _ = hook_updates.changed() => {}
+                    }
+                    #[cfg(not(feature = "nat-lab-test-hooks"))]
+                    notified.await;
+                }
+            }
+        }
+    }
+
+    /// Zero-copy drain for throughput sinks: discard up to `max_bytes` currently
+    /// ready in the receive queue and return the exact byte count discarded (`0` on EOF).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn discard_ready(&mut self, max_bytes: usize) -> io::Result<usize> {
+        if max_bytes == 0 {
+            return Ok(0);
+        }
+        loop {
+            let notified = self.channel.signals.deliver.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            enum Step {
+                Drained(usize),
+                Eof(bool),
+                Aborted,
+                Wait,
+            }
+            let step = {
+                let mut state = self.channel.state.lock().unwrap();
+                if !state.received.is_empty() {
+                    let take = max_bytes.min(state.received.len());
+                    state.received.advance(take);
+                    state.progress.delivered += take as u64;
+                    Step::Drained(take)
+                } else if state.progress.fin {
+                    let newly_done = !state.delivered_fin;
+                    state.delivered_fin = true;
+                    Step::Eof(newly_done)
+                } else if state.receive_aborted {
+                    Step::Aborted
+                } else {
+                    Step::Wait
+                }
+            };
+            match step {
+                Step::Drained(count) => {
+                    self.release_receive_usage(count);
+                    self.channel.signals.download.notify_waiters();
+                    return Ok(count);
+                }
+                Step::Eof(newly_done) => {
+                    if newly_done {
+                        self.channel.signals.progress.notify_waiters();
+                    }
+                    return Ok(0);
+                }
+                Step::Aborted => return Err(io::ErrorKind::ConnectionAborted.into()),
+                Step::Wait => notified.await,
+            }
+        }
+    }
+}
+
+impl Drop for ChannelReader {
+    fn drop(&mut self) {
+        let mut state = self.channel.state.lock().unwrap();
+        if state.progress.fin && state.received.is_empty() && !state.delivered_fin {
+            state.delivered_fin = true;
+            drop(state);
+            self.channel.signals.progress.notify_waiters();
         }
     }
 }

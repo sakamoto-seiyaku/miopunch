@@ -1,7 +1,7 @@
 use super::{tree_fs as fs, *};
-use crate::{
-    data_stream::DataStream,
-    file_transfer::{TreeEntry, TreeKind, UploadObserver, UploadProgress},
+use crate::file_transfer::{
+    BodyMode, FILE_BODY_CHUNK_BYTES, FileStream, TreeEntry, TreeKind, UploadObserver,
+    UploadProgress,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -54,10 +54,7 @@ impl Root {
         } else {
             Ok((
                 meta.len(),
-                Outgoing::File(NativeSource {
-                    file: File::from_std(file),
-                    size: meta.len(),
-                }),
+                Outgoing::File(NativeSource::new(File::from_std(file), meta.len())),
             ))
         }
     }
@@ -97,10 +94,7 @@ impl TreeSource {
                             size,
                             sha256: String::new(),
                         },
-                        Some(NativeSource {
-                            file: File::from_std(file),
-                            size,
-                        }),
+                        Some(NativeSource::new(File::from_std(file), size)),
                     )
                 };
                 tree.entries.push((
@@ -153,7 +147,7 @@ impl TreeSource {
     }
     pub async fn send(
         &mut self,
-        mut stream: DataStream,
+        mut stream: FileStream,
         offer: &FileOffer,
         progress: &mut impl UploadObserver,
     ) -> Result<FileReceipt, file_transfer::SendError> {
@@ -186,14 +180,21 @@ impl TreeSource {
         let resumed = bytes;
         progress.ready(resumed).await?;
         let (mut writer, mut reader) = stream.split();
+        let chunk_limit = match writer.body_mode() {
+            BodyMode::RawStream => FILE_BODY_CHUNK_BYTES,
+            BodyMode::Framed => CHUNK_BYTES,
+        };
         let send = async {
             for (entry, source) in &mut self.entries[(next - 1) as usize..] {
                 writer.write_control(entry).await.map_err(SendError::wire)?;
                 if let Some(source) = source {
                     while offset < source.size {
-                        let length = (source.size - offset).min(CHUNK_BYTES as u64) as usize;
+                        let length = (source.size - offset).min(chunk_limit as u64) as usize;
                         let block = source.read_at(offset, length).await?;
-                        writer.write_chunk(&block).await.map_err(SendError::wire)?;
+                        writer
+                            .write_body_chunk(block)
+                            .await
+                            .map_err(SendError::wire)?;
                         offset += length as u64;
                         bytes = bytes
                             .checked_add(length as u64)
@@ -208,20 +209,20 @@ impl TreeSource {
                 offset = 0;
             }
             progress.finishing().await?;
-            writer.write_chunk(&[]).await.map_err(SendError::wire)?;
+            writer.write_body_end().await.map_err(SendError::wire)?;
             writer.finish().map_err(SendError::wire)
         };
         // Observe an early rejection while writing: a receiver that rejected a
         // component will no longer drain the rest of a large tree.
         tokio::select! {
             biased;
-            result=send=>result?,
-            reply=reader.read_chunk_without_timeout()=> {
-                let record=reply.map_err(SendError::wire)?.ok_or(SendError::Unconfirmed(FileError::Interrupted))?;
-                return match crate::data_stream::decode_control::<Reply>(&record){
-                    Ok(Reply::Failed { reason }) => Err(SendError::reply(reason)),
+            result = send => result?,
+            reply = reader.read_control_without_timeout::<Reply>() => {
+                let reply = reply.map_err(SendError::wire)?.ok_or(SendError::Unconfirmed(FileError::Interrupted))?;
+                return match reply {
+                    Reply::Failed { reason } => Err(SendError::reply(reason)),
                     _ => Err(SendError::Unconfirmed(FileError::InvalidFile)),
-                }
+                };
             }
         }
         match reader.read_control().await.map_err(SendError::wire)? {
@@ -272,6 +273,7 @@ pub(super) struct TreeSink {
     destination: PathBuf,
     entries: Vec<CreatedEntry>,
     current: Option<File>,
+    current_cursor: Option<u64>,
     saved: bool,
     retained: bool,
     manifest: Option<journal::TreeManifest>,
@@ -299,6 +301,7 @@ impl TreeSink {
             destination: directory.join(name),
             entries: Vec::new(),
             current: None,
+            current_cursor: None,
             saved: false,
             retained: false,
             manifest: None,
@@ -327,7 +330,7 @@ impl TreeSink {
         let mut sink = Self {
             staging: Some(Staging { parent, root, name: name.into() }),
             destination: directory.join(&checkpoint.identity.offer.name),
-            entries: Vec::new(), current: None, saved: false, retained: true,
+            entries: Vec::new(), current: None, current_cursor: None, saved: false, retained: true,
             pending: if checkpoint.current_offset.is_none() { manifest.read(checkpoint.next_entry)? } else { None },
             manifest: Some(manifest),
         };
@@ -398,7 +401,7 @@ impl TreeSink {
         let mut sink = Self {
             staging: Some(Staging { parent, root, name: name.into() }),
             destination: directory.join(&checkpoint.identity.offer.name),
-            entries: Vec::new(), current: None, saved: false, retained: true, manifest: None, pending: None,
+            entries: Vec::new(), current: None, current_cursor: None, saved: false, retained: true, manifest: None, pending: None,
         };
         // Include the entry recorded before a crash between creation and checkpoint.
         // Only a positively identified manifest entry can be removed.
@@ -607,16 +610,25 @@ impl FileSink for TreeSink {
         }
         if !directory {
             self.current = Some(File::from_std(opened));
+            self.current_cursor = None;
         }
         Ok(())
     }
     fn write(&mut self, offset: u64, bytes: Vec<u8>) -> FileFuture<'_, ()> {
         Box::pin(async move {
             let file = self.current.as_mut().ok_or(FileError::InvalidFile)?;
-            file.seek(io::SeekFrom::Start(offset))
-                .await
-                .map_err(storage_error)?;
-            file.write_all(&bytes).await.map_err(storage_error)
+            if self.current_cursor != Some(offset) {
+                self.current_cursor = None;
+                file.seek(io::SeekFrom::Start(offset))
+                    .await
+                    .map_err(storage_error)?;
+            }
+            if let Err(error) = file.write_all(&bytes).await {
+                self.current_cursor = None;
+                return Err(storage_error(error));
+            }
+            self.current_cursor = Some(offset + bytes.len() as u64);
+            Ok(())
         })
     }
     fn finish_entry(&mut self) -> FileFuture<'_, ()> {
@@ -626,6 +638,7 @@ impl FileSink for TreeSink {
                 file.sync_all().await.map_err(storage_error)?;
             }
             self.current.take();
+            self.current_cursor = None;
             Ok(())
         })
     }
@@ -669,6 +682,7 @@ impl FileSink for TreeSink {
     fn discard(&mut self) -> FileFuture<'_, ()> {
         Box::pin(async move {
             if let Some(file) = self.current.take() {
+                self.current_cursor = None;
                 drop(file.into_std().await)
             }
             self.cleanup()

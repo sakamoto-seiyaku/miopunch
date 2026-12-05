@@ -48,7 +48,10 @@ pub use crate::native_files::FileReceiveFolder;
 pub use crate::device_name::DeviceAlias;
 pub use crate::{
     connection_coordinator::connection_diagnostic::LinkLog,
-    native_link_throughput::{LinkThroughputFailure, LinkThroughputMode, LinkThroughputResult},
+    native_link_throughput::{
+        LinkThroughputFailure, LinkThroughputMode, LinkThroughputResult, LinkThroughputSample,
+        LinkThroughputStopReason,
+    },
     native_member_links::{
         MemberLink, MemberLinkPath, MemberLinkSession, MemberLinks, MemberPathQuality, MemberPing,
         MemberPingFailure, MemberPingStage,
@@ -462,7 +465,9 @@ impl NativeClientRuntime {
         let cancel = CancellationToken::new();
         let rotation_confirmation = Arc::new(RotationConfirmation::default());
         let removal_commits = tokio_util::task::TaskTracker::new();
-        let link_probes = Arc::new(crate::native_link_throughput::Probes::default());
+        let link_probes = Arc::new(crate::native_link_throughput::Probes::new(
+            forwarding.channel_budget.clone(),
+        ));
         let listener = {
             let endpoint = resources.endpoint().clone();
             let resources = resources.clone();

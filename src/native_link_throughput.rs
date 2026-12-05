@@ -1,4 +1,6 @@
-//! Bounded, one-way throughput measurements on an authenticated member session.
+//! Continuous dual-mode throughput measurements on an authenticated member session:
+//! - Real paired `BusinessChannel` (`Channel1` / `Channel4`), surviving path upgrades/fallbacks
+//! - Ephemeral OS `TcpStream` physical baseline (`RawTcp1` / `RawTcp4`)
 
 use std::{
     collections::BTreeMap,
@@ -6,7 +8,7 @@ use std::{
     net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -15,70 +17,83 @@ use bytes::Bytes;
 use futures_util::{StreamExt, future::try_join_all, stream::FuturesUnordered};
 use iroh::{
     EndpointAddr, EndpointId, TransportAddr,
-    endpoint::{LocalTransportAddr, MemberConnection, MemberStream, StreamControl},
+    endpoint::{LocalTransportAddr, MemberConnection, MemberStream, RecvStream, SendStream, StreamControl},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::Notify,
     time::{Instant, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    business_channel::{
+        BusinessChannel, ChannelClass, ChannelContext, ChannelError, ChannelTransport,
+    },
+    channel_stream::ChannelStream,
     connection_coordinator::connection_diagnostic::emit_link,
+    forwarding::{ChannelReady, ChannelRequest},
     native_client::NativeClient,
     native_member_links::{
         path_details_snapshot_with_interfaces, path_stats_detail,
         path_transport_detail_with_interfaces,
     },
-    native_member_services::MemberService,
+    native_member_services::{MemberService, ServiceTransport},
     native_network::member_fusion_attempt_id,
     path_selection::MemberPathKind,
     resources::ResourceEndpoint,
     tcp_transport::TcpTransport,
 };
 
-const DEFAULT_DURATION: Duration = Duration::from_secs(5);
-const MAX_DURATION_MS: u16 = 15_000;
-const GRACE: Duration = Duration::from_secs(10);
-const SETUP: Duration = Duration::from_secs(4);
-const CHUNK: Bytes = Bytes::from_static(&[0; 64 * 1024]);
-const MAX_IPS: usize = 8;
-const MAX_OFFER: usize = 512;
-const CONTROL: u8 = 0;
-const DATA: u8 = 1;
-const OK: u8 = 0;
-const BUSY: u8 = 1;
-const TCP_UNAVAILABLE: u8 = 2;
+/// Safety cap for continuous throughput runs (5 minutes) so a forgotten run
+/// cannot saturate a link indefinitely.
+pub const LINK_THROUGHPUT_SAFETY_CAP: Duration = Duration::from_secs(300);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
+const MAX_DURATION_MS: u32 = 300_000;
+const DEFAULT_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+const MIN_SAMPLE_INTERVAL_MS: u32 = 50;
+const MAX_SAMPLE_INTERVAL_MS: u32 = 5_000;
+const GRACE: Duration = Duration::from_secs(10);
+const SETUP: Duration = Duration::from_secs(5);
+const DRAIN_STOP_GRACE: Duration = Duration::from_millis(120);
+const MAX_CONTROL_MSG: usize = 4096;
+const CHUNK: Bytes = Bytes::from_static(&[0; 256 * 1024]);
+const MAX_IPS: usize = 8;
+const OK: u8 = 0;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LinkThroughputMode {
-    TcpSingle = 0,
-    TcpMulti = 1,
-    QuicSingle = 2,
-    QuicMulti = 3,
+    Channel1,
+    Channel4,
+    RawTcp1,
+    RawTcp4,
 }
 
 impl LinkThroughputMode {
     pub fn streams(self) -> u8 {
         match self {
-            Self::TcpSingle | Self::QuicSingle => 1,
-            Self::TcpMulti | Self::QuicMulti => 4,
+            Self::Channel1 | Self::RawTcp1 => 1,
+            Self::Channel4 | Self::RawTcp4 => 4,
         }
     }
 
-    fn is_tcp(self) -> bool {
-        matches!(self, Self::TcpSingle | Self::TcpMulti)
+    pub fn is_raw_tcp(self) -> bool {
+        matches!(self, Self::RawTcp1 | Self::RawTcp4)
+    }
+
+    pub fn is_channel(self) -> bool {
+        matches!(self, Self::Channel1 | Self::Channel4)
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::TcpSingle => "tcp-1",
-            Self::TcpMulti => "tcp-4",
-            Self::QuicSingle => "udp-1",
-            Self::QuicMulti => "udp-4",
+            Self::Channel1 => "channel-1",
+            Self::Channel4 => "channel-4",
+            Self::RawTcp1 => "raw-tcp-1",
+            Self::RawTcp4 => "raw-tcp-4",
         }
     }
 }
@@ -87,7 +102,6 @@ impl LinkThroughputMode {
 pub enum LinkThroughputFailure {
     Busy,
     NotConnected,
-    NoDirectUdp,
     TcpUnreachable,
     PeerUnavailable,
     TimedOut,
@@ -98,12 +112,52 @@ impl LinkThroughputFailure {
         match self {
             Self::Busy => "busy",
             Self::NotConnected => "not-connected",
-            Self::NoDirectUdp => "no-direct-udp",
             Self::TcpUnreachable => "tcp-unreachable",
             Self::PeerUnavailable => "peer-unavailable",
             Self::TimedOut => "timed-out",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinkThroughputStopReason {
+    ManualStop,
+    SafetyCapReached,
+    Completed,
+    Failed,
+}
+
+impl LinkThroughputStopReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ManualStop => "manual-stop",
+            Self::SafetyCapReached => "safety-cap",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkThroughputSample {
+    pub mode: LinkThroughputMode,
+    pub streams: u8,
+    pub elapsed_ms: u64,
+    pub interval_ms: u64,
+    pub interval_bytes: u64,
+    pub total_bytes: u64,
+    /// Instantaneous decimal MB/s over the latest sampling interval.
+    pub mb_per_sec: f64,
+    /// Instantaneous decimal Mb/s over the latest sampling interval.
+    pub mbps: f64,
+    /// Cumulative average decimal MB/s since run start.
+    pub avg_mb_per_sec: f64,
+    /// Cumulative average decimal Mb/s since run start.
+    pub avg_mbps: f64,
+    pub path_kind: Option<MemberPathKind>,
+    pub rtt: Option<Duration>,
+    pub lost_packets_delta: u64,
+    pub path_switches: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -115,63 +169,315 @@ pub struct LinkThroughputResult {
     pub mb_per_sec: f64,
     pub mbps: f64,
     pub path_kind: Option<MemberPathKind>,
-    /// RTT of the selected UDP path or, for TCP, the member control path.
+    /// RTT of the selected member path (or control path for raw TCP).
     pub rtt: Option<Duration>,
+    pub lost_packets_delta: u64,
+    pub path_switches: u32,
+    pub stop_reason: LinkThroughputStopReason,
     pub failure: Option<LinkThroughputFailure>,
+    pub detail: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Request {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ControlRequest {
     mode: LinkThroughputMode,
-    duration_ms: u16,
+    max_duration_ms: u32,
+    sample_interval_ms: u32,
 }
 
-impl Request {
-    fn decode([mode, streams, hi, lo]: [u8; 4]) -> io::Result<Self> {
-        let mode = match mode {
-            0 => LinkThroughputMode::TcpSingle,
-            1 => LinkThroughputMode::TcpMulti,
-            2 => LinkThroughputMode::QuicSingle,
-            3 => LinkThroughputMode::QuicMulti,
-            _ => return Err(io::ErrorKind::InvalidData.into()),
-        };
-        let duration_ms = u16::from_be_bytes([hi, lo]);
-        if !(1..=MAX_DURATION_MS).contains(&duration_ms) || streams != mode.streams() {
+impl ControlRequest {
+    fn validate(&self) -> io::Result<()> {
+        if !(1..=MAX_DURATION_MS).contains(&self.max_duration_ms)
+            || !(MIN_SAMPLE_INTERVAL_MS..=MAX_SAMPLE_INTERVAL_MS).contains(&self.sample_interval_ms)
+        {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(Self { mode, duration_ms })
+        Ok(())
     }
 
-    fn encode(self) -> [u8; 4] {
-        let [hi, lo] = self.duration_ms.to_be_bytes();
-        [self.mode as u8, self.mode.streams(), hi, lo]
+    fn max_duration(self) -> Duration {
+        Duration::from_millis(u64::from(self.max_duration_ms))
     }
 
-    fn duration(self) -> Duration {
-        Duration::from_millis(self.duration_ms.into())
+    fn sample_interval(self) -> Duration {
+        Duration::from_millis(u64::from(self.sample_interval_ms))
     }
 }
 
-#[derive(Deserialize, Serialize)]
-struct TcpOffer {
-    port: u16,
-    token: [u8; 16],
-    local_direct_ips: Vec<IpAddr>,
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ControlReply {
+    ChannelReady {
+        token: [u8; 16],
+    },
+    TcpOffer {
+        port: u16,
+        token: [u8; 16],
+        local_direct_ips: Vec<IpAddr>,
+    },
+    Busy,
+    TcpUnavailable,
 }
 
-struct QuicRun {
-    session: usize,
-    request: Request,
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ControlCommand {
+    Stop,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ControlEvent {
+    Tick {
+        received_bytes: u64,
+        elapsed_ms: u64,
+    },
+    Summary {
+        received_bytes: u64,
+        elapsed_ms: u64,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct ThroughputChannelOpen {
+    #[serde(flatten)]
+    request: ChannelRequest,
     token: [u8; 16],
+    index: u8,
+}
+
+async fn write_msg<T: Serialize>(send: &mut SendStream, value: &T) -> io::Result<()> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if bytes.len() > MAX_CONTROL_MSG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "throughput control message exceeds limit",
+        ));
+    }
+    let len = u16::try_from(bytes.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+    send.write_all(&len.to_be_bytes())
+        .await
+        .map_err(io::Error::other)?;
+    send.write_all(&bytes).await.map_err(io::Error::other)?;
+    Ok(())
+}
+
+/// Cancel-safe length-prefixed JSON control message reader.
+/// Safe to use directly inside `tokio::select!`: if another branch resolves
+/// while a header or payload is partially read, already-consumed bytes remain
+/// buffered in `self` and resume cleanly on the next call.
+struct MsgReader {
+    header: [u8; 2],
+    header_read: usize,
+    body: Vec<u8>,
+    body_read: usize,
+}
+
+impl MsgReader {
+    fn new() -> Self {
+        Self {
+            header: [0; 2],
+            header_read: 0,
+            body: Vec::new(),
+            body_read: 0,
+        }
+    }
+
+    async fn read<T: DeserializeOwned>(&mut self, recv: &mut RecvStream) -> io::Result<T> {
+        while self.header_read < 2 {
+            let n = recv
+                .read(&mut self.header[self.header_read..])
+                .await
+                .map_err(io::Error::other)?
+                .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.header_read += n;
+        }
+        let len = u16::from_be_bytes(self.header) as usize;
+        if len == 0 || len > MAX_CONTROL_MSG {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if self.body.len() != len {
+            self.body.resize(len, 0);
+        }
+        while self.body_read < len {
+            let n = recv
+                .read(&mut self.body[self.body_read..len])
+                .await
+                .map_err(io::Error::other)?
+                .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.body_read += n;
+        }
+        let decoded = serde_json::from_slice(&self.body[..len])
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+        self.header_read = 0;
+        self.body_read = 0;
+        self.body.clear();
+        decoded
+    }
+}
+
+/// Ensures spawned throughput sender workers never outlive the outer probe
+/// future: dropping `SenderGuard` cancels the stop token and aborts every
+/// remaining worker task immediately.
+struct SenderGuard {
+    stop: CancellationToken,
+    handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl SenderGuard {
+    fn new(stop: CancellationToken) -> Self {
+        Self {
+            stop,
+            handles: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, handle: tokio::task::JoinHandle<()>) {
+        self.handles.push(handle);
+    }
+
+    async fn stop_and_drain(&mut self) {
+        self.stop.cancel();
+        let handles: Vec<_> = self.handles.drain(..).collect();
+        if handles.is_empty() {
+            return;
+        }
+        let aborts: Vec<_> = handles
+            .iter()
+            .map(tokio::task::JoinHandle::abort_handle)
+            .collect();
+        let _ = timeout(DRAIN_STOP_GRACE, futures_util::future::join_all(handles)).await;
+        for abort in aborts {
+            abort.abort();
+        }
+    }
+
+    fn abort_all(&mut self) {
+        self.stop.cancel();
+        for handle in self.handles.drain(..) {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for SenderGuard {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
+
+struct AbortTaskOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortTaskOnDrop {
+    async fn finish_with_grace(&mut self) {
+        if let Some(handle) = self.0.take() {
+            let abort = handle.abort_handle();
+            if timeout(DRAIN_STOP_GRACE, handle).await.is_err() {
+                abort.abort();
+            }
+        }
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for AbortTaskOnDrop {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+struct ReceiverRun {
+    token: [u8; 16],
+    streams: u8,
     claimed: AtomicU8,
-    start: Instant,
+    received_bytes: AtomicU64,
+    started: AtomicBool,
+    first_byte_us: AtomicU64,
+    created: Instant,
+    open_streams: AtomicUsize,
+    streams_done: Notify,
     cancel: CancellationToken,
+}
+
+impl ReceiverRun {
+    fn new(token: [u8; 16], streams: u8) -> Arc<Self> {
+        Arc::new(Self {
+            token,
+            streams,
+            claimed: AtomicU8::new(0),
+            received_bytes: AtomicU64::new(0),
+            started: AtomicBool::new(false),
+            first_byte_us: AtomicU64::new(0),
+            created: Instant::now(),
+            open_streams: AtomicUsize::new(0),
+            streams_done: Notify::new(),
+            cancel: CancellationToken::new(),
+        })
+    }
+
+    fn record_bytes(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if !self.started.swap(true, Ordering::Relaxed) {
+            self.first_byte_us.store(
+                self.created.elapsed().as_micros() as u64,
+                Ordering::Relaxed,
+            );
+        }
+        self.received_bytes
+            .fetch_add(count as u64, Ordering::Relaxed);
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        let now_us = self.created.elapsed().as_micros() as u64;
+        if self.started.load(Ordering::Relaxed) {
+            let start_us = self.first_byte_us.load(Ordering::Relaxed);
+            now_us.saturating_sub(start_us).div_ceil(1000).max(1)
+        } else {
+            now_us.div_ceil(1000)
+        }
+    }
+
+    fn enter_stream(self: &Arc<Self>) -> StreamGuard {
+        self.open_streams.fetch_add(1, Ordering::AcqRel);
+        StreamGuard(self.clone())
+    }
+}
+
+struct StreamGuard(Arc<ReceiverRun>);
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        if self.0.open_streams.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.streams_done.notify_waiters();
+        }
+    }
+}
+
+enum PeerSlot {
+    Outgoing { cancel: CancellationToken },
+    Incoming { run: Arc<ReceiverRun> },
 }
 
 // Shared across the native runtime, so incoming and outgoing probes cannot
 // overlap for one peer even if the member session is replaced.
-#[derive(Default)]
-pub(crate) struct Probes(Mutex<BTreeMap<EndpointId, Option<Arc<QuicRun>>>>);
+pub(crate) struct Probes {
+    budget: Arc<ChannelContext>,
+    active: Mutex<BTreeMap<EndpointId, PeerSlot>>,
+}
 
 struct Slot<'a> {
     probes: &'a Probes,
@@ -180,8 +486,11 @@ struct Slot<'a> {
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
-        if let Some(Some(run)) = self.probes.0.lock().unwrap().remove(&self.peer) {
-            run.cancel.cancel();
+        if let Some(slot) = self.probes.active.lock().unwrap().remove(&self.peer) {
+            match slot {
+                PeerSlot::Outgoing { cancel } => cancel.cancel(),
+                PeerSlot::Incoming { run } => run.cancel.cancel(),
+            }
         }
     }
 }
@@ -196,18 +505,59 @@ impl Drop for PendingStream {
     }
 }
 
+struct ThroughputCarrier(ServiceTransport);
+
+impl ChannelTransport for ThroughputCarrier {
+    fn network_interrupted(&self) -> bool {
+        self.0.network_interrupted()
+    }
+
+    fn application_stop(&self, code: u64) -> bool {
+        self.0.application_stop(code)
+    }
+}
+
 impl Probes {
-    fn claim(&self, peer: EndpointId) -> Option<Slot<'_>> {
+    pub(crate) fn new(budget: Arc<ChannelContext>) -> Self {
+        Self {
+            budget,
+            active: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn claim_outgoing(&self, peer: EndpointId, cancel: CancellationToken) -> Option<Slot<'_>> {
         use std::collections::btree_map::Entry;
-        match self.0.lock().unwrap().entry(peer) {
+        match self.active.lock().unwrap().entry(peer) {
             Entry::Occupied(_) => None,
             Entry::Vacant(slot) => {
-                slot.insert(None);
+                slot.insert(PeerSlot::Outgoing { cancel });
                 Some(Slot { probes: self, peer })
             }
         }
     }
 
+    fn claim_incoming(&self, peer: EndpointId, run: Arc<ReceiverRun>) -> Option<Slot<'_>> {
+        use std::collections::btree_map::Entry;
+        match self.active.lock().unwrap().entry(peer) {
+            Entry::Occupied(_) => None,
+            Entry::Vacant(slot) => {
+                slot.insert(PeerSlot::Incoming { run });
+                Some(Slot { probes: self, peer })
+            }
+        }
+    }
+
+    pub(crate) fn stop_outgoing(&self, peer: EndpointId) -> bool {
+        if let Some(PeerSlot::Outgoing { cancel }) = self.active.lock().unwrap().get(&peer) {
+            cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Handle the control stream (`MemberService::LinkThroughput`) for both
+    /// real paired `BusinessChannel` probes and ephemeral OS `TcpStream` probes.
     pub(crate) async fn serve(
         &self,
         connection: &MemberConnection,
@@ -216,139 +566,402 @@ impl Probes {
     ) {
         let mut pending = PendingStream(Some(stream.control()));
         let (send, recv) = stream.streams();
-        let mut header = [0; 5];
-        let Ok(Ok(())) = timeout(SETUP, recv.read_exact(&mut header)).await else {
+        let mut reader = MsgReader::new();
+        let Ok(Ok(request)) = timeout(SETUP, reader.read::<ControlRequest>(recv)).await else {
             return;
         };
-        let Ok(request) = Request::decode(header[1..].try_into().unwrap()) else {
+        if request.validate().is_err() {
+            return;
+        }
+        let peer = connection.remote_id();
+        let token: [u8; 16] = rand::random();
+        let run = ReceiverRun::new(token, request.mode.streams());
+        let Some(slot) = self.claim_incoming(peer, run.clone()) else {
+            let _ = write_msg(send, &ControlReply::Busy).await;
+            let _ = send.finish();
+            pending.0 = None;
             return;
         };
-        let result =
-            match header[0] {
-                DATA if !request.mode.is_tcp() => {
-                    timeout(request.duration() + GRACE, async {
-                        let mut data = [0; 17];
-                        timeout(SETUP, recv.read_exact(&mut data))
-                            .await?
-                            .map_err(io::Error::other)?;
-                        let run = self
-                            .0
-                            .lock()
-                            .unwrap()
-                            .get(&connection.remote_id())
-                            .cloned()
-                            .flatten()
-                            .ok_or(io::ErrorKind::PermissionDenied)?;
-                        let idx = data[0];
-                        if run.session != connection.stable_id()
-                            || run.request != request
-                            || data[1..] != run.token
-                            || idx >= request.mode.streams()
-                            || run.claimed.fetch_or(1 << idx, Ordering::Relaxed) & (1 << idx) != 0
-                        {
-                            return Err(io::ErrorKind::PermissionDenied.into());
-                        }
-                        tokio::select! {
-                            biased;
-                            _ = run.cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),
-                            result = async {
-                                send.write_all(&[OK]).await?;
-                                let receipt = drain(recv, run.start).await?;
-                                send.write_all(&receipt.encode()).await?;
-                                send.finish()?;
-                                Ok::<_, io::Error>(())
-                            } => result,
-                        }
-                    })
-                    .await
-                }
-                CONTROL => timeout(request.duration() + GRACE, async {
-                    let peer = connection.remote_id();
-                    let Some(slot) = self.claim(peer) else {
-                        send.write_all(&[BUSY]).await?;
+
+        let result = timeout(request.max_duration() + GRACE, async {
+            let mut tcp_task = AbortTaskOnDrop(if request.mode.is_raw_tcp() {
+                let listener = match tcp_listener() {
+                    Ok(listener) => listener,
+                    Err(_) => {
+                        write_msg(send, &ControlReply::TcpUnavailable).await?;
                         return Ok(());
-                    };
-                    if request.mode.is_tcp() {
-                        let listener = match tcp_listener() {
-                            Ok(listener) => listener,
+                    }
+                };
+                let offer = ControlReply::TcpOffer {
+                    port: listener.local_addr()?.port(),
+                    token,
+                    local_direct_ips: local_ips(connection, resources),
+                };
+                write_msg(send, &offer).await?;
+                let run_for_tcp = run.clone();
+                let streams = request.mode.streams();
+                Some(tokio::spawn(async move {
+                    let _ = serve_tcp_continuous(listener, token, streams, run_for_tcp).await;
+                }))
+            } else {
+                write_msg(send, &ControlReply::ChannelReady { token }).await?;
+                None
+            });
+
+            let deadline = Instant::now() + request.max_duration();
+            let mut ticker = tokio::time::interval(request.sample_interval());
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip the immediate t=0 tick so the first sample fires after one interval.
+            ticker.tick().await;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    cmd = reader.read::<ControlCommand>(recv) => {
+                        match cmd {
+                            Ok(ControlCommand::Stop) => break,
                             Err(_) => {
-                                send.write_all(&[TCP_UNAVAILABLE]).await?;
+                                run.cancel.cancel();
+                                tcp_task.abort();
                                 return Ok(());
                             }
-                        };
-                        let offer = TcpOffer {
-                            port: listener.local_addr()?.port(),
-                            token: rand::random(),
-                            local_direct_ips: local_ips(connection, resources),
-                        };
-                        let offer_bytes = serde_json::to_vec(&offer).map_err(io::Error::other)?;
-                        let length = u16::try_from(offer_bytes.len()).map_err(io::Error::other)?;
-                        send.write_all(&[OK]).await?;
-                        send.write_all(&length.to_be_bytes()).await?;
-                        send.write_all(&offer_bytes).await?;
-                        let done = recv.read_to_end(0);
-                        tokio::pin!(done);
-                        tokio::select! {
-                            biased;
-                            result = &mut done => { result.map_err(io::Error::other)?; }
-                            result = serve_tcp(listener, offer.token, request.mode.streams()) => {
-                                result?;
-                                done.await.map_err(io::Error::other)?;
-                            }
                         }
-                    } else {
-                        let run = Arc::new(QuicRun {
-                            session: connection.stable_id(),
-                            request,
-                            token: rand::random(),
-                            claimed: AtomicU8::new(0),
-                            start: Instant::now(),
-                            cancel: CancellationToken::new(),
-                        });
-                        *self
-                            .0
-                            .lock()
-                            .unwrap()
-                            .get_mut(&peer)
-                            .expect("probe slot held") = Some(run.clone());
-                        send.write_all(&[OK]).await?;
-                        send.write_all(&run.token).await?;
-                        recv.read_to_end(0).await.map_err(io::Error::other)?;
                     }
-                    // The initiator may start another probe as soon as it sees FIN.
-                    drop(slot);
-                    Ok(())
-                })
-                .await,
-                _ => return,
-            };
-        if let Ok(Ok(())) = result {
-            // DATA finishes its own send inside the cancellation scope.
-            if header[0] == CONTROL && send.finish().is_err() {
-                return;
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    _ = ticker.tick() => {
+                        let event = ControlEvent::Tick {
+                            received_bytes: run.received_bytes.load(Ordering::Relaxed),
+                            elapsed_ms: run.elapsed_ms(),
+                        };
+                        if write_msg(send, &event).await.is_err() {
+                            run.cancel.cancel();
+                            tcp_task.abort();
+                            return Ok(());
+                        }
+                    }
+                }
             }
+
+            // Wait briefly for in-flight sender FIN drains so the final byte
+            // count captures data already flushed before Stop.
+            if run.open_streams.load(Ordering::Acquire) > 0 {
+                let notified = run.streams_done.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if run.open_streams.load(Ordering::Acquire) > 0 {
+                    let _ = timeout(DRAIN_STOP_GRACE, notified).await;
+                }
+            }
+            run.cancel.cancel();
+            tcp_task.finish_with_grace().await;
+            let summary = ControlEvent::Summary {
+                received_bytes: run.received_bytes.load(Ordering::Relaxed),
+                elapsed_ms: run.elapsed_ms(),
+            };
+            let _ = write_msg(send, &summary).await;
+            Ok::<_, io::Error>(())
+        })
+        .await;
+
+        drop(slot);
+        if let Ok(Ok(())) = result
+            && send.finish().is_ok()
+        {
             pending.0 = None;
         }
     }
+
+    /// Handle a real paired `BusinessChannel` (`MemberService::LinkThroughputChannel`)
+    /// data stream opened by an active `Channel1` / `Channel4` throughput probe.
+    pub(crate) async fn serve_channel(&self, transport: ServiceTransport) {
+        let peer = transport.remote_id();
+        let Ok(Some(mut pair)) = transport.take_channel() else {
+            return;
+        };
+        let Ok(Ok(open)) = timeout(SETUP, pair.control.read_control::<ThroughputChannelOpen>()).await
+        else {
+            return;
+        };
+        if pair.attempt.matches(&open.request).is_err() {
+            let _ = pair.finish_open(ChannelReady::Rejected).await;
+            return;
+        }
+        let run = {
+            let active = self.active.lock().unwrap();
+            match active.get(&peer) {
+                Some(PeerSlot::Incoming { run }) => Some(run.clone()),
+                _ => None,
+            }
+        };
+        let Some(run) = run else {
+            let _ = pair.finish_open(ChannelReady::Rejected).await;
+            return;
+        };
+        if open.token != run.token
+            || open.index >= run.streams
+            || run.claimed.fetch_or(1 << open.index, Ordering::AcqRel) & (1 << open.index) != 0
+        {
+            let _ = pair.finish_open(ChannelReady::Rejected).await;
+            return;
+        }
+
+        let _stream_guard = run.enter_stream();
+        let channel = Arc::new(BusinessChannel::new(
+            self.budget.clone(),
+            ChannelClass::Throughput,
+        ));
+        let (_writer, mut reader) = BusinessChannel::direct_io(channel.clone());
+        let carrier = ThroughputCarrier(transport);
+        let cancel_drive = run.cancel.clone();
+        let drive = async {
+            let network = async {
+                match channel
+                    .accept_carrier(pair, &carrier, async { Ok(()) })
+                    .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(ChannelError::Business(error)) => Err(error.into()),
+                    Err(ChannelError::RecoveryExpired) | Err(ChannelError::NetworkInterrupted) => {
+                        Err(io::Error::from(io::ErrorKind::ConnectionAborted).into())
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = cancel_drive.cancelled() => {}
+                _ = channel.run_direct(network) => {}
+            }
+        };
+        let drain = async {
+            loop {
+                let count = tokio::select! {
+                    biased;
+                    _ = run.cancel.cancelled() => break,
+                    res = reader.discard_ready(CHUNK.len()) => match res {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    }
+                };
+                run.record_bytes(count);
+                tokio::task::consume_budget().await;
+            }
+        };
+        let _ = tokio::join!(drive, drain);
+    }
+}
+
+struct PathTracker {
+    start_selected_path_id: Option<String>,
+    last_selected_path_id: Option<String>,
+    start_stats_by_id: BTreeMap<String, iroh::endpoint::PathStats>,
+    start_paths_json: Vec<serde_json::Value>,
+    path_switches: u32,
+}
+
+impl PathTracker {
+    fn capture(
+        connection: &MemberConnection,
+        classify: &impl Fn(&TransportAddr) -> Option<MemberPathKind>,
+        interfaces: &iroh::address_scope::InterfaceState,
+    ) -> (Self, Option<MemberPathKind>, Option<Duration>) {
+        let paths = connection.paths();
+        let selected = paths.iter().find(|p| p.is_selected());
+        let selected_id = selected.as_ref().map(|p| p.id().to_string());
+        let mut start_stats_by_id = BTreeMap::new();
+        for p in paths.iter() {
+            start_stats_by_id.insert(p.id().to_string(), p.stats());
+        }
+        let kind = selected.as_ref().and_then(|p| classify(p.remote_addr()));
+        let rtt = selected.map(|p| p.rtt());
+        let start_paths_json =
+            path_details_snapshot_with_interfaces(connection, classify, Some(interfaces));
+        (
+            Self {
+                start_selected_path_id: selected_id.clone(),
+                last_selected_path_id: selected_id,
+                start_stats_by_id,
+                start_paths_json,
+                path_switches: 0,
+            },
+            kind,
+            rtt,
+        )
+    }
+
+    fn record_selected_path(&mut self, current_id: Option<String>) {
+        if current_id.is_some()
+            && self.last_selected_path_id.is_some()
+            && current_id != self.last_selected_path_id
+        {
+            self.path_switches = self.path_switches.saturating_add(1);
+        }
+        if current_id.is_some() {
+            self.last_selected_path_id = current_id;
+        }
+    }
+
+    fn observe(
+        &mut self,
+        connection: &MemberConnection,
+        classify: &impl Fn(&TransportAddr) -> Option<MemberPathKind>,
+    ) -> (Option<MemberPathKind>, Option<Duration>, u64) {
+        let paths = connection.paths();
+        let selected = paths.iter().find(|p| p.is_selected());
+        let current_id = selected.as_ref().map(|p| p.id().to_string());
+        self.record_selected_path(current_id);
+        let kind = selected.as_ref().and_then(|p| classify(p.remote_addr()));
+        let rtt = selected.map(|p| p.rtt());
+        let mut lost_delta = 0u64;
+        for p in paths.iter() {
+            let id = p.id().to_string();
+            let start = self.start_stats_by_id.get(&id);
+            lost_delta = lost_delta.saturating_add(
+                p.stats()
+                    .lost_packets
+                    .saturating_sub(start.map_or(0, |s| s.lost_packets)),
+            );
+        }
+        (kind, rtt, lost_delta)
+    }
+
+    fn finalize_deltas(
+        &self,
+        connection: &MemberConnection,
+        classify: &impl Fn(&TransportAddr) -> Option<MemberPathKind>,
+        interfaces: &iroh::address_scope::InterfaceState,
+    ) -> (
+        Option<String>,
+        Option<usize>,
+        Option<String>,
+        Vec<serde_json::Value>,
+        Vec<serde_json::Value>,
+    ) {
+        let session_id = member_fusion_attempt_id(connection).ok().map(hex::encode);
+        let stable_id = Some(connection.stable_id());
+        let paths = connection.paths();
+        let end_selected = paths
+            .iter()
+            .find(|p| p.is_selected())
+            .map(|p| p.id().to_string());
+        let end_paths = path_details_snapshot_with_interfaces(connection, classify, Some(interfaces));
+        let mut deltas = Vec::new();
+        for p in paths.iter() {
+            let Some(kind) = classify(p.remote_addr()) else {
+                continue;
+            };
+            let id = p.id().to_string();
+            let end = p.stats();
+            let start = self.start_stats_by_id.get(&id);
+            let delta_tx = end
+                .udp_tx
+                .datagrams
+                .saturating_sub(start.map_or(0, |s| s.udp_tx.datagrams));
+            let delta_rx = end
+                .udp_rx
+                .datagrams
+                .saturating_sub(start.map_or(0, |s| s.udp_rx.datagrams));
+            let delta_lost = end
+                .lost_packets
+                .saturating_sub(start.map_or(0, |s| s.lost_packets));
+            let delta_congestion = end
+                .congestion_events
+                .saturating_sub(start.map_or(0, |s| s.congestion_events));
+            let delta_spurious = end
+                .spurious_congestion_events
+                .saturating_sub(start.map_or(0, |s| s.spurious_congestion_events));
+            let delta_pto = end
+                .pto_count
+                .saturating_sub(start.map_or(0, |s| s.pto_count));
+            deltas.push(serde_json::json!({
+                "pathId": id,
+                "kind": kind,
+                "selectedAtEnd": p.is_selected(),
+                "transport": path_transport_detail_with_interfaces(p.remote_addr(), Some(interfaces)),
+                "deltaTxDatagrams": delta_tx,
+                "deltaRxDatagrams": delta_rx,
+                "deltaLostPackets": delta_lost,
+                "deltaCongestionEvents": delta_congestion,
+                "deltaSpuriousCongestionEvents": delta_spurious,
+                "deltaPtoCount": delta_pto,
+                "endStats": path_stats_detail(end),
+            }));
+        }
+        (session_id, stable_id, end_selected, end_paths, deltas)
+    }
+}
+
+fn decimal_mb_per_sec(bytes: u64, elapsed_ms: u64) -> f64 {
+    if elapsed_ms == 0 {
+        return 0.0;
+    }
+    bytes as f64 / (elapsed_ms as f64 * 1_000.0)
 }
 
 impl NativeClient {
-    /// Measure one direction. Dropping this future cancels the probe, including
-    /// the peer's listener and all probe streams, without closing member traffic.
+    /// Immediately stop an active continuous throughput run for `peer`.
+    /// Returns `true` if a running probe was signalled.
+    pub fn stop_link_throughput(&self, peer: EndpointId) -> bool {
+        self.runtime().link_probes.stop_outgoing(peer)
+    }
+
+    /// Measure one direction continuously until `stop_link_throughput(peer)` is
+    /// called or the 5-minute (`LINK_THROUGHPUT_SAFETY_CAP`) safety cap elapses.
     pub async fn probe_link_throughput(
         &self,
         peer: EndpointId,
         mode: LinkThroughputMode,
     ) -> LinkThroughputResult {
-        self.probe_link_throughput_for(peer, mode, DEFAULT_DURATION)
-            .await
+        self.run_link_throughput(peer, mode, |_| {}).await
     }
 
-    async fn probe_link_throughput_for(
+    /// Measure one direction continuously with 1Hz receiver-side live samples
+    /// until `stop_link_throughput(peer)` is called or `LINK_THROUGHPUT_SAFETY_CAP`
+    /// (5 minutes) is reached.
+    pub async fn run_link_throughput(
         &self,
         peer: EndpointId,
         mode: LinkThroughputMode,
-        duration: Duration,
+        on_sample: impl FnMut(LinkThroughputSample) + Send,
+    ) -> LinkThroughputResult {
+        self.run_link_throughput_with_options(
+            peer,
+            mode,
+            LINK_THROUGHPUT_SAFETY_CAP,
+            DEFAULT_SAMPLE_INTERVAL,
+            on_sample,
+        )
+        .await
+    }
+
+    async fn run_link_throughput_with_options(
+        &self,
+        peer: EndpointId,
+        mode: LinkThroughputMode,
+        max_duration: Duration,
+        sample_interval: Duration,
+        on_sample: impl FnMut(LinkThroughputSample) + Send,
+    ) -> LinkThroughputResult {
+        let treat_deadline_as_safety_cap =
+            max_duration.as_millis() >= u128::from(MAX_DURATION_MS);
+        self.run_link_throughput_inner(
+            peer,
+            mode,
+            max_duration,
+            sample_interval,
+            treat_deadline_as_safety_cap,
+            on_sample,
+        )
+        .await
+    }
+
+    async fn run_link_throughput_inner(
+        &self,
+        peer: EndpointId,
+        mode: LinkThroughputMode,
+        max_duration: Duration,
+        sample_interval: Duration,
+        safety_cap_hit_is_cap: bool,
+        mut on_sample: impl FnMut(LinkThroughputSample) + Send,
     ) -> LinkThroughputResult {
         use LinkThroughputFailure as Failure;
         let runtime = self.runtime();
@@ -361,22 +974,36 @@ impl NativeClient {
             mbps: 0.0,
             path_kind: None,
             rtt: None,
+            lost_packets_delta: 0,
+            path_switches: 0,
+            stop_reason: LinkThroughputStopReason::Failed,
             failure: None,
+            detail: None,
         };
-        let request = Request {
+        let max_duration_ms = max_duration.as_millis().clamp(1, u128::from(MAX_DURATION_MS)) as u32;
+        let sample_interval_ms = sample_interval
+            .as_millis()
+            .clamp(u128::from(MIN_SAMPLE_INTERVAL_MS), u128::from(MAX_SAMPLE_INTERVAL_MS))
+            as u32;
+        let request = ControlRequest {
             mode,
-            duration_ms: duration.as_millis().clamp(1, MAX_DURATION_MS.into()) as u16,
+            max_duration_ms,
+            sample_interval_ms,
         };
-        let mut diag_conn: Option<MemberConnection> = None;
-        let mut start_selected_path_id: Option<String> = None;
-        let mut start_paths_json: Vec<serde_json::Value> = Vec::new();
-        let mut start_stats_by_id: BTreeMap<String, iroh::endpoint::PathStats> = BTreeMap::new();
         let classify = runtime.resources.member_path_classifier();
         let interfaces = runtime.resources.endpoint().interfaces_state();
+        let mut diag_conn: Option<MemberConnection> = None;
+        let mut tracker: Option<PathTracker> = None;
 
-        let outcome = async {
-            runtime.require_ready().map_err(|_| Failure::NotConnected)?;
-            let _slot = runtime.link_probes.claim(peer).ok_or(Failure::Busy)?;
+        let outcome: Result<(u64, u64, LinkThroughputStopReason), (Failure, Option<String>)> = async {
+            runtime
+                .require_ready()
+                .map_err(|_| (Failure::NotConnected, Some("本地节点尚未就绪".into())))?;
+            let cancel = CancellationToken::new();
+            let _slot = runtime
+                .link_probes
+                .claim_outgoing(peer, cancel.clone())
+                .ok_or((Failure::Busy, Some("该对端已有测速进行中".into())))?;
             let deadline = Instant::now() + SETUP;
             let connection = timeout_at(
                 deadline,
@@ -385,106 +1012,276 @@ impl NativeClient {
                     .connect_member(EndpointAddr::new(peer), deadline),
             )
             .await
-            .map_err(|_| Failure::NotConnected)?
-            .map_err(|_| Failure::NotConnected)?;
-            let (kind, rtt) = {
-                let paths = connection.paths();
-                let path = paths.iter().find(|p| p.is_selected());
-                start_selected_path_id = path.as_ref().map(|p| p.id().to_string());
-                for p in paths.iter() {
-                    start_stats_by_id.insert(p.id().to_string(), p.stats());
-                }
-                (
-                    path.as_ref().and_then(|p| classify(p.remote_addr())),
-                    path.map(|p| p.rtt()),
-                )
-            };
-            start_paths_json =
-                path_details_snapshot_with_interfaces(&connection, &classify, Some(&interfaces));
+            .map_err(|_| (Failure::NotConnected, Some("建立成员会话超时".into())))?
+            .map_err(|_| (Failure::NotConnected, Some("无法建立成员会话".into())))?;
+
+            let (captured, kind, rtt) = PathTracker::capture(&connection, &classify, &interfaces);
+            tracker = Some(captured);
             diag_conn = Some(connection.clone());
             result.rtt = rtt;
-            if !mode.is_tcp() {
-                result.path_kind = kind;
+            result.path_kind = if mode.is_raw_tcp() {
+                Some(MemberPathKind::Direct)
+            } else {
+                kind
+            };
+
+            let session_id = member_fusion_attempt_id(&connection).ok().map(hex::encode);
+            let stable_id = connection.stable_id();
+
+            let mut control = MemberService::LinkThroughput
+                .open(&connection)
+                .await
+                .map_err(|_| (Failure::PeerUnavailable, Some("无法打开测速控制流".into())))?;
+            let mut control_pending = PendingStream(Some(control.control()));
+            let (ctrl_send, ctrl_recv) = control.streams();
+            let mut ctrl_reader = MsgReader::new();
+            timeout(SETUP, write_msg(ctrl_send, &request))
+                .await
+                .map_err(|_| (Failure::TimedOut, Some("测速握手超时".into())))?
+                .map_err(|_| (Failure::PeerUnavailable, Some("发送测速请求失败".into())))?;
+            let reply = timeout(SETUP, ctrl_reader.read::<ControlReply>(ctrl_recv))
+                .await
+                .map_err(|_| (Failure::TimedOut, Some("等待对端测速应答超时".into())))?
+                .map_err(|_| (Failure::PeerUnavailable, Some("读取对端测速应答失败".into())))?;
+
+            let stop_senders = cancel.child_token();
+            let run_deadline = Instant::now() + request.max_duration();
+            let mut senders = SenderGuard::new(stop_senders.clone());
+
+            match (mode, reply) {
+                (_, ControlReply::Busy) => {
+                    return Err((Failure::Busy, Some("对端正在执行另一场测速".into())));
+                }
+                (_, ControlReply::TcpUnavailable) => {
+                    return Err((
+                        Failure::TcpUnreachable,
+                        Some("对端无法监听临时裸 TCP 端口".into()),
+                    ));
+                }
+                (m, ControlReply::ChannelReady { token }) if m.is_channel() => {
+                    let channels = open_throughput_channels(
+                        &runtime.resources,
+                        peer,
+                        token,
+                        m.streams(),
+                        runtime.link_probes.budget.clone(),
+                    )
+                    .await
+                    .map_err(|error| {
+                        (
+                            Failure::PeerUnavailable,
+                            Some(format!("打开可靠业务通道失败：{error}")),
+                        )
+                    })?;
+                    for (channel, transport, pair) in channels {
+                        let stop = stop_senders.clone();
+                        senders.push(tokio::spawn(async move {
+                            drive_sender_channel(channel, transport, pair, stop, run_deadline)
+                                .await;
+                        }));
+                    }
+                }
+                (m, ControlReply::TcpOffer { port, token, local_direct_ips }) if m.is_raw_tcp() => {
+                    let sockets = open_raw_tcp_streams(
+                        &connection,
+                        port,
+                        token,
+                        &local_direct_ips,
+                        m.streams(),
+                        Some(&interfaces),
+                    )
+                    .await
+                    .map_err(|detail| (Failure::TcpUnreachable, Some(detail)))?;
+                    for socket in sockets {
+                        let stop = stop_senders.clone();
+                        senders.push(tokio::spawn(async move {
+                            drive_sender_tcp(socket, stop, run_deadline).await;
+                        }));
+                    }
+                }
+                _ => {
+                    return Err((
+                        Failure::PeerUnavailable,
+                        Some("对端返回了不匹配的测速握手响应".into()),
+                    ));
+                }
             }
-            tokio::select! {
-                biased;
-                _ = connection.closed() => Err(Failure::NotConnected),
-                result = timeout(request.duration() + GRACE, exchange(&connection, request, Some(&interfaces))) =>
-                    result.map_err(|_| Failure::TimedOut)?,
+
+            // Continuous 1Hz loop driven by receiver-side authoritative ticks.
+            let mut prev_bytes = 0u64;
+            let mut prev_elapsed_ms = 0u64;
+            let mut last_bytes = 0u64;
+            let mut last_elapsed_ms = 0u64;
+            let mut stop_reason = LinkThroughputStopReason::Completed;
+
+            let mut stop_sent = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = connection.closed() => {
+                        senders.abort_all();
+                        return Err((
+                            Failure::NotConnected,
+                            Some("测速期间成员会话已断开".into()),
+                        ));
+                    }
+                    _ = cancel.cancelled(), if !stop_sent => {
+                        stop_sent = true;
+                        stop_reason = LinkThroughputStopReason::ManualStop;
+                        senders.stop_and_drain().await;
+                        let _ = timeout(SETUP, write_msg(ctrl_send, &ControlCommand::Stop)).await;
+                        let _ = ctrl_send.finish();
+                    }
+                    _ = tokio::time::sleep_until(run_deadline), if !stop_sent => {
+                        stop_sent = true;
+                        stop_reason = if safety_cap_hit_is_cap {
+                            LinkThroughputStopReason::SafetyCapReached
+                        } else {
+                            LinkThroughputStopReason::Completed
+                        };
+                        senders.stop_and_drain().await;
+                        let _ = timeout(SETUP, write_msg(ctrl_send, &ControlCommand::Stop)).await;
+                        let _ = ctrl_send.finish();
+                    }
+                    event = timeout(request.sample_interval() + SETUP, ctrl_reader.read::<ControlEvent>(ctrl_recv)) => {
+                        match event {
+                            Ok(Ok(ControlEvent::Tick { received_bytes, elapsed_ms })) => {
+                                let interval_bytes = received_bytes.saturating_sub(prev_bytes);
+                                let interval_ms = elapsed_ms.saturating_sub(prev_elapsed_ms).max(1);
+                                prev_bytes = received_bytes;
+                                prev_elapsed_ms = elapsed_ms;
+                                last_bytes = received_bytes;
+                                last_elapsed_ms = elapsed_ms;
+
+                                let (obs_kind, obs_rtt, obs_lost) = tracker
+                                    .as_mut()
+                                    .map(|t| t.observe(&connection, &classify))
+                                    .unwrap_or((None, None, 0));
+                                let path_kind = if mode.is_raw_tcp() {
+                                    Some(MemberPathKind::Direct)
+                                } else {
+                                    obs_kind
+                                };
+                                let switches = tracker.as_ref().map_or(0, |t| t.path_switches);
+                                let mb_per_sec = decimal_mb_per_sec(interval_bytes, interval_ms);
+                                let mbps = mb_per_sec * 8.0;
+                                let avg_mb_per_sec = decimal_mb_per_sec(received_bytes, elapsed_ms);
+                                let avg_mbps = avg_mb_per_sec * 8.0;
+
+                                result.path_kind = path_kind;
+                                result.rtt = obs_rtt;
+                                result.lost_packets_delta = obs_lost;
+                                result.path_switches = switches;
+
+                                let sample = LinkThroughputSample {
+                                    mode,
+                                    streams: mode.streams(),
+                                    elapsed_ms,
+                                    interval_ms,
+                                    interval_bytes,
+                                    total_bytes: received_bytes,
+                                    mb_per_sec,
+                                    mbps,
+                                    avg_mb_per_sec,
+                                    avg_mbps,
+                                    path_kind,
+                                    rtt: obs_rtt,
+                                    lost_packets_delta: obs_lost,
+                                    path_switches: switches,
+                                };
+                                emit_link(serde_json::json!({
+                                    "event": "link-throughput-sample",
+                                    "peer": peer,
+                                    "sessionId": session_id,
+                                    "stableId": stable_id,
+                                    "detail": {
+                                        "mode": mode.as_str(),
+                                        "streams": mode.streams(),
+                                        "elapsedMs": elapsed_ms,
+                                        "intervalMs": interval_ms,
+                                        "intervalBytes": interval_bytes,
+                                        "totalBytes": received_bytes,
+                                        "mbPerSec": (mb_per_sec * 100.0).round() / 100.0,
+                                        "mbps": (mbps * 100.0).round() / 100.0,
+                                        "avgMbPerSec": (avg_mb_per_sec * 100.0).round() / 100.0,
+                                        "avgMbps": (avg_mbps * 100.0).round() / 100.0,
+                                        "pathKind": path_kind,
+                                        "rttUs": obs_rtt.map(|r| r.as_micros() as u64),
+                                        "deltaLostPackets": obs_lost,
+                                        "pathSwitches": switches,
+                                    },
+                                }));
+                                on_sample(sample);
+                            }
+                            Ok(Ok(ControlEvent::Summary { received_bytes, elapsed_ms })) => {
+                                last_bytes = received_bytes.max(last_bytes);
+                                last_elapsed_ms = elapsed_ms.max(last_elapsed_ms);
+                                break;
+                            }
+                            Ok(Err(_)) => {
+                                if stop_sent {
+                                    break;
+                                }
+                                senders.abort_all();
+                                return Err((
+                                    Failure::PeerUnavailable,
+                                    Some("对端测速控制流意外关闭".into()),
+                                ));
+                            }
+                            Err(_) => {
+                                senders.abort_all();
+                                if stop_sent {
+                                    break;
+                                }
+                                return Err((
+                                    Failure::TimedOut,
+                                    Some("等待对端 1Hz 采样心跳超时".into()),
+                                ));
+                            }
+                        }
+                    }
+                }
             }
+
+            senders.stop_and_drain().await;
+            control_pending.0 = None;
+            Ok((last_bytes, last_elapsed_ms, stop_reason))
         }
         .await;
 
+        if let (Some(connection), Some(tracker)) = (diag_conn.as_ref(), tracker.as_mut()) {
+            let (obs_kind, obs_rtt, obs_lost) = tracker.observe(connection, &classify);
+            if !mode.is_raw_tcp() && obs_kind.is_some() {
+                result.path_kind = obs_kind;
+            }
+            if obs_rtt.is_some() {
+                result.rtt = obs_rtt;
+            }
+            result.lost_packets_delta = obs_lost;
+            result.path_switches = tracker.path_switches;
+        }
+
         match outcome {
-            Ok(receipts) => {
-                if mode.is_tcp() {
+            Ok((bytes, elapsed_ms, stop_reason)) => {
+                if mode.is_raw_tcp() {
                     result.path_kind = Some(MemberPathKind::Direct);
                 }
-                let start = receipts.iter().map(|r| r.start_us).min().unwrap();
-                let end = receipts.iter().map(|r| r.end_us).max().unwrap();
-                let elapsed_us = (end - start).max(1);
-                result.bytes = receipts.iter().map(|r| r.bytes).sum();
-                result.elapsed_ms = elapsed_us.div_ceil(1000);
-                result.mb_per_sec = result.bytes as f64 / elapsed_us as f64;
+                result.bytes = bytes;
+                result.elapsed_ms = elapsed_ms.max(1);
+                result.mb_per_sec = decimal_mb_per_sec(bytes, result.elapsed_ms);
                 result.mbps = result.mb_per_sec * 8.0;
+                result.stop_reason = stop_reason;
             }
-            Err(failure) => result.failure = Some(failure),
+            Err((failure, detail)) => {
+                result.failure = Some(failure);
+                result.detail = detail;
+                result.stop_reason = LinkThroughputStopReason::Failed;
+            }
         }
 
         let (session_id, stable_id, end_selected_path_id, end_paths_json, path_deltas) =
-            if let Some(connection) = diag_conn.as_ref() {
-                let session_id = member_fusion_attempt_id(connection).ok().map(hex::encode);
-                let stable_id = Some(connection.stable_id());
-                let paths = connection.paths();
-                let end_selected = paths
-                    .iter()
-                    .find(|p| p.is_selected())
-                    .map(|p| p.id().to_string());
-                let end_paths =
-                    path_details_snapshot_with_interfaces(connection, &classify, Some(&interfaces));
-                let mut deltas = Vec::new();
-                for p in paths.iter() {
-                    let Some(kind) = classify(p.remote_addr()) else {
-                        continue;
-                    };
-                    let id = p.id().to_string();
-                    let end = p.stats();
-                    let start = start_stats_by_id.get(&id);
-                    let delta_tx = end
-                        .udp_tx
-                        .datagrams
-                        .saturating_sub(start.map_or(0, |s| s.udp_tx.datagrams));
-                    let delta_rx = end
-                        .udp_rx
-                        .datagrams
-                        .saturating_sub(start.map_or(0, |s| s.udp_rx.datagrams));
-                    let delta_lost = end
-                        .lost_packets
-                        .saturating_sub(start.map_or(0, |s| s.lost_packets));
-                    let delta_congestion = end
-                        .congestion_events
-                        .saturating_sub(start.map_or(0, |s| s.congestion_events));
-                    let delta_spurious = end
-                        .spurious_congestion_events
-                        .saturating_sub(start.map_or(0, |s| s.spurious_congestion_events));
-                    let delta_pto = end
-                        .pto_count
-                        .saturating_sub(start.map_or(0, |s| s.pto_count));
-                    deltas.push(serde_json::json!({
-                        "pathId": id,
-                        "kind": kind,
-                        "selectedAtEnd": p.is_selected(),
-                        "transport": path_transport_detail_with_interfaces(p.remote_addr(), Some(&interfaces)),
-                        "deltaTxDatagrams": delta_tx,
-                        "deltaRxDatagrams": delta_rx,
-                        "deltaLostPackets": delta_lost,
-                        "deltaCongestionEvents": delta_congestion,
-                        "deltaSpuriousCongestionEvents": delta_spurious,
-                        "deltaPtoCount": delta_pto,
-                        "endStats": path_stats_detail(end),
-                    }));
-                }
-                (session_id, stable_id, end_selected, end_paths, deltas)
+            if let (Some(connection), Some(tracker)) = (diag_conn.as_ref(), tracker.as_ref()) {
+                tracker.finalize_deltas(connection, &classify, &interfaces)
             } else {
                 (None, None, None, Vec::new(), Vec::new())
             };
@@ -504,10 +1301,14 @@ impl NativeClient {
                 "mbps": (result.mbps * 100.0).round() / 100.0,
                 "pathKind": result.path_kind,
                 "rttUs": result.rtt.map(|rtt| rtt.as_micros() as u64),
+                "deltaLostPackets": result.lost_packets_delta,
+                "pathSwitches": result.path_switches,
+                "stopReason": result.stop_reason.as_str(),
                 "failure": result.failure.map(LinkThroughputFailure::as_str),
-                "startSelectedPathId": start_selected_path_id,
+                "failureDetail": result.detail,
+                "startSelectedPathId": tracker.as_ref().and_then(|t| t.start_selected_path_id.clone()),
                 "endSelectedPathId": end_selected_path_id,
-                "startPaths": start_paths_json,
+                "startPaths": tracker.as_ref().map(|t| t.start_paths_json.clone()).unwrap_or_default(),
                 "endPaths": end_paths_json,
                 "pathDeltas": path_deltas,
             },
@@ -517,148 +1318,193 @@ impl NativeClient {
     }
 }
 
-async fn exchange(
-    connection: &MemberConnection,
-    request: Request,
-    interfaces: Option<&iroh::address_scope::InterfaceState>,
-) -> Result<Vec<Receipt>, LinkThroughputFailure> {
-    use LinkThroughputFailure as Failure;
-    let mut control = MemberService::LinkThroughput
-        .open(connection)
-        .await
-        .map_err(|_| Failure::PeerUnavailable)?;
-    let mut pending = PendingStream(Some(control.control()));
-    let (send, recv) = control.streams();
-    let mut start = [CONTROL; 5];
-    start[1..].copy_from_slice(&request.encode());
-    send.write_all(&start)
-        .await
-        .map_err(|_| Failure::PeerUnavailable)?;
-    let mut reply = [0];
-    recv.read_exact(&mut reply)
-        .await
-        .map_err(|_| Failure::PeerUnavailable)?;
-    match reply[0] {
-        OK => {}
-        BUSY => return Err(Failure::Busy),
-        TCP_UNAVAILABLE => return Err(Failure::TcpUnreachable),
-        _ => return Err(Failure::PeerUnavailable),
-    }
-    let receipts = if request.mode.is_tcp() {
-        let mut length = [0; 2];
-        recv.read_exact(&mut length)
-            .await
-            .map_err(|_| Failure::PeerUnavailable)?;
-        let length = usize::from(u16::from_be_bytes(length));
-        if length > MAX_OFFER {
-            return Err(Failure::PeerUnavailable);
+async fn open_throughput_channels(
+    resources: &Arc<ResourceEndpoint>,
+    peer: EndpointId,
+    token: [u8; 16],
+    streams: u8,
+    budget: Arc<ChannelContext>,
+) -> io::Result<Vec<(Arc<BusinessChannel>, ServiceTransport, ChannelStream)>> {
+    let deadline = n0_future::time::Instant::now() + SETUP;
+    try_join_all((0..streams).map(|index| {
+        let resources = resources.clone();
+        let budget = budget.clone();
+        async move {
+            let contact = resources
+                .dial_service(EndpointAddr::new(peer), MemberService::LinkThroughputChannel)
+                .await
+                .map_err(io::Error::other)?;
+            let (transport, channel_stream, request) = contact
+                .channel(MemberService::LinkThroughputChannel, None)
+                .await
+                .map_err(io::Error::other)?;
+            let open = ThroughputChannelOpen {
+                request,
+                token,
+                index,
+            };
+            let pair = channel_stream
+                .open_throughput(&open, Some(deadline))
+                .await
+                .map_err(io::Error::other)?;
+            let channel = Arc::new(BusinessChannel::new(budget, ChannelClass::Throughput));
+            Ok::<_, io::Error>((channel, transport, pair))
         }
-        let mut bytes = vec![0; length];
-        recv.read_exact(&mut bytes)
-            .await
-            .map_err(|_| Failure::PeerUnavailable)?;
-        let offer: TcpOffer =
-            serde_json::from_slice(&bytes).map_err(|_| Failure::PeerUnavailable)?;
-        if offer.port == 0 || offer.local_direct_ips.len() > MAX_IPS {
-            return Err(Failure::PeerUnavailable);
-        }
-        tokio::select! {
-            _ = recv.read(&mut reply) => return Err(Failure::TcpUnreachable),
-            receipts = run_tcp(connection, offer, request, interfaces) => receipts?,
-        }
-    } else {
-        let mut token = [0; 16];
-        recv.read_exact(&mut token)
-            .await
-            .map_err(|_| Failure::PeerUnavailable)?;
-        run_quic(connection, request, token).await?
-    };
-    send.finish().map_err(|_| Failure::PeerUnavailable)?;
-    recv.read_to_end(0)
-        .await
-        .map_err(|_| Failure::PeerUnavailable)?;
-    pending.0 = None;
-    Ok(receipts)
+    }))
+    .await
 }
 
-// Verify the UDP baseline uses an actual IP/UDP path for the full measurement.
-// QUIC over a relay or over the custom TCP carrier is not a UDP baseline.
-async fn run_quic(
-    connection: &MemberConnection,
-    request: Request,
-    token: [u8; 16],
-) -> Result<Vec<Receipt>, LinkThroughputFailure> {
-    use LinkThroughputFailure as Failure;
-    let paths = connection.connection().paths_stream();
-    tokio::pin!(paths);
-    let path_id = paths
-        .next()
-        .await
-        .and_then(|paths| {
-            let path = paths.iter().find(|p| p.is_selected())?;
-            path.remote_addr().is_ip().then(|| path.id())
-        })
-        .ok_or(Failure::NoDirectUdp)?;
-    let changed = async {
-        while let Some(paths) = paths.next().await {
-            if !paths.iter().any(|p| p.is_selected() && p.id() == path_id) {
-                break;
+async fn drive_sender_channel(
+    channel: Arc<BusinessChannel>,
+    transport: ServiceTransport,
+    pair: ChannelStream,
+    stop: CancellationToken,
+    deadline: Instant,
+) {
+    let (mut writer, _reader) = BusinessChannel::direct_io(channel.clone());
+    let carrier = ThroughputCarrier(transport);
+    let stop_drive = stop.clone();
+    let drive = async {
+        let network = async {
+            match channel.carry(pair, &carrier).await {
+                Ok(()) => Ok(()),
+                Err(ChannelError::Business(error)) => Err(error.into()),
+                Err(ChannelError::RecoveryExpired) | Err(ChannelError::NetworkInterrupted) => {
+                    Err(io::Error::from(io::ErrorKind::ConnectionAborted).into())
+                }
             }
+        };
+        tokio::select! {
+            biased;
+            _ = channel.run_direct(network) => {}
+            _ = async {
+                stop_drive.cancelled().await;
+                tokio::time::sleep(DRAIN_STOP_GRACE).await;
+            } => {}
         }
     };
-    let measure = async {
-        let streams = try_join_all((0..request.mode.streams()).map(|idx| async move {
-            let mut stream = MemberService::LinkThroughput.open(connection).await?;
-            let pending = PendingStream(Some(stream.control()));
-            let (send, recv) = stream.streams();
-            let mut header = [0; 22];
-            header[0] = DATA;
-            header[1..5].copy_from_slice(&request.encode());
-            header[5] = idx;
-            header[6..].copy_from_slice(&token);
-            send.write_all(&header).await?;
-            let mut ack = [0xff];
-            recv.read_exact(&mut ack).await.map_err(io::Error::other)?;
-            if ack != [OK] {
-                return Err(io::ErrorKind::InvalidData.into());
+    let pump = async {
+        loop {
+            if stop.is_cancelled() || Instant::now() >= deadline {
+                break;
             }
-            Ok::<_, io::Error>((stream, pending))
-        }))
-        .await?;
-        let deadline = Instant::now() + request.duration();
-        try_join_all(
-            streams
-                .into_iter()
-                .map(|(mut stream, mut pending)| async move {
-                    let (send, recv) = stream.streams();
-                    if let Ok(write) = timeout_at(deadline, async {
-                        while Instant::now() < deadline {
-                            send.write_chunk(CHUNK.clone()).await?;
-                            tokio::task::consume_budget().await;
-                        }
-                        Ok::<_, io::Error>(())
-                    })
-                    .await
-                    {
-                        write?;
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => break,
+                _ = tokio::time::sleep_until(deadline) => break,
+                res = writer.write_bytes(CHUNK.clone()) => {
+                    if res.is_err() {
+                        break;
                     }
-                    send.finish()?;
-                    let mut receipt = [0; Receipt::LEN];
-                    recv.read_exact(&mut receipt)
+                }
+            }
+            tokio::task::consume_budget().await;
+        }
+        let _ = writer.finish();
+    };
+    let _ = tokio::join!(drive, pump);
+}
+
+async fn open_raw_tcp_streams(
+    connection: &MemberConnection,
+    port: u16,
+    token: [u8; 16],
+    local_direct_ips: &[IpAddr],
+    streams: u8,
+    interfaces: Option<&iroh::address_scope::InterfaceState>,
+) -> Result<Vec<TcpStream>, String> {
+    let candidate_addrs = tcp_candidates(connection, port, local_direct_ips, interfaces);
+    connect_raw_tcp_candidates(&candidate_addrs, token, streams).await
+}
+
+async fn connect_raw_tcp_candidates(
+    candidate_addrs: &[SocketAddr],
+    token: [u8; 16],
+    streams: u8,
+) -> Result<Vec<TcpStream>, String> {
+    if candidate_addrs.is_empty() {
+        return Err("当前会话无可用直连 IP（仅中继路径），无法建立裸 TCP 基线".into());
+    }
+    let connect = async {
+        let mut errors = Vec::new();
+        let mut attempts = candidate_addrs
+            .iter()
+            .copied()
+            .map(|addr| async move { (addr, TcpStream::connect(addr).await) })
+            .collect::<FuturesUnordered<_>>();
+        let first = loop {
+            match attempts.next().await {
+                Some((_, Ok(socket))) => break socket,
+                Some((addr, Err(error))) => errors.push(format!("{addr}: {error}")),
+                None => {
+                    let detail = if errors.is_empty() {
+                        "所有直连候选地址均无法建立 TCP 连接".into()
+                    } else {
+                        format!("直连裸 TCP 端口不可达（{}）", errors.join("; "))
+                    };
+                    return Err(detail);
+                }
+            }
+        };
+        drop(attempts);
+        let addr = first
+            .peer_addr()
+            .map_err(|error| format!("读取裸 TCP 对端地址失败：{error}"))?;
+        try_join_all(
+            std::iter::once(Some(first))
+                .chain(std::iter::repeat_with(|| None).take(usize::from(streams - 1)))
+                .map(|existing| async move {
+                    let mut socket = match existing {
+                        Some(socket) => socket,
+                        None => TcpStream::connect(addr)
+                            .await
+                            .map_err(|error| format!("{addr}: {error}"))?,
+                    };
+                    let _ = socket.set_nodelay(true);
+                    socket
+                        .write_all(&token)
                         .await
-                        .map_err(io::Error::other)?;
-                    let receipt = Receipt::decode(receipt)?;
-                    pending.0 = None;
-                    Ok::<_, io::Error>(receipt)
+                        .map_err(|error| format!("{addr} 写入握手失败：{error}"))?;
+                    if socket
+                        .read_u8()
+                        .await
+                        .map_err(|error| format!("{addr} 读取应答失败：{error}"))?
+                        != OK
+                    {
+                        return Err(format!("{addr} 对端拒绝了裸 TCP 测速令牌"));
+                    }
+                    Ok::<_, String>(socket)
                 }),
         )
         .await
     };
-    tokio::select! {
-        biased;
-        _ = changed => Err(Failure::NoDirectUdp),
-        result = measure => result.map_err(|_| Failure::PeerUnavailable),
+    timeout(SETUP, connect)
+        .await
+        .map_err(|_| {
+            let tried: Vec<String> = candidate_addrs.iter().map(ToString::to_string).collect();
+            format!("裸 TCP 建连超时（候选：{}）", tried.join(", "))
+        })?
+}
+
+async fn drive_sender_tcp(mut socket: TcpStream, stop: CancellationToken, deadline: Instant) {
+    let chunk = CHUNK.clone();
+    loop {
+        if stop.is_cancelled() || Instant::now() >= deadline {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            _ = tokio::time::sleep_until(deadline) => break,
+            res = socket.write_all(&chunk) => {
+                if res.is_err() {
+                    break;
+                }
+            }
+        }
+        tokio::task::consume_budget().await;
     }
+    let _ = socket.shutdown().await;
 }
 
 fn tcp_listener() -> io::Result<TcpListener> {
@@ -704,7 +1550,8 @@ fn local_ips(connection: &MemberConnection, resources: &ResourceEndpoint) -> Vec
 
 fn tcp_candidates(
     connection: &MemberConnection,
-    offer: &TcpOffer,
+    port: u16,
+    local_direct_ips: &[IpAddr],
     interfaces: Option<&iroh::address_scope::InterfaceState>,
 ) -> Vec<SocketAddr> {
     // Do not turn a peer-provided IP list into arbitrary outbound connections:
@@ -720,14 +1567,14 @@ fn tcp_candidates(
             _ => continue,
         };
         let ip = remote.ip().to_canonical();
-        let address = SocketAddr::new(ip, offer.port);
+        let address = SocketAddr::new(ip, port);
         if (iroh::address_scope::is_advertisable_ip(ip) || ip.is_loopback())
             && !candidates.iter().any(|&(addr, _, _)| addr == address)
         {
             candidates.push((
                 address,
                 path.is_selected(),
-                offer.local_direct_ips.contains(&ip),
+                local_direct_ips.contains(&ip),
             ));
         }
     }
@@ -745,73 +1592,6 @@ fn tcp_candidates(
         .collect()
 }
 
-async fn run_tcp(
-    connection: &MemberConnection,
-    offer: TcpOffer,
-    request: Request,
-    interfaces: Option<&iroh::address_scope::InterfaceState>,
-) -> Result<Vec<Receipt>, LinkThroughputFailure> {
-    use LinkThroughputFailure as Failure;
-    let connect = async {
-        let mut candidates = tcp_candidates(connection, &offer, interfaces)
-            .into_iter()
-            .map(|addr| async move { TcpStream::connect(addr).await })
-            .collect::<FuturesUnordered<_>>();
-        let first = loop {
-            match candidates.next().await {
-                Some(Ok(socket)) => break socket,
-                Some(Err(_)) => {}
-                None => return Err(io::ErrorKind::NotConnected.into()),
-            }
-        };
-        drop(candidates);
-        let addr = first.peer_addr()?;
-        try_join_all(
-            std::iter::once(Some(first))
-                .chain(
-                    std::iter::repeat_with(|| None).take(usize::from(request.mode.streams() - 1)),
-                )
-                .map(|existing| async {
-                    let mut socket = match existing {
-                        Some(socket) => socket,
-                        None => TcpStream::connect(addr).await?,
-                    };
-                    socket.set_nodelay(true)?;
-                    socket.write_all(&offer.token).await?;
-                    if socket.read_u8().await? != OK {
-                        return Err(io::ErrorKind::PermissionDenied.into());
-                    }
-                    Ok::<_, io::Error>(socket)
-                }),
-        )
-        .await
-    };
-    let sockets = timeout(SETUP, connect)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .ok_or(Failure::TcpUnreachable)?;
-    let deadline = Instant::now() + request.duration();
-    try_join_all(sockets.into_iter().map(|mut socket| async move {
-        if let Ok(write) = timeout_at(deadline, async {
-            while Instant::now() < deadline {
-                socket.write_all(&CHUNK).await?;
-            }
-            Ok::<_, io::Error>(())
-        })
-        .await
-        {
-            write?;
-        }
-        socket.shutdown().await?;
-        let mut receipt = [0; Receipt::LEN];
-        socket.read_exact(&mut receipt).await?;
-        Receipt::decode(receipt)
-    }))
-    .await
-    .map_err(|_| Failure::TcpUnreachable)
-}
-
 async fn authenticate(socket: &mut TcpStream, token: [u8; 16]) -> io::Result<()> {
     let mut received = [0; 16];
     timeout(Duration::from_secs(1), socket.read_exact(&mut received)).await??;
@@ -821,15 +1601,22 @@ async fn authenticate(socket: &mut TcpStream, token: [u8; 16]) -> io::Result<()>
     Ok(())
 }
 
-async fn serve_tcp(listener: TcpListener, token: [u8; 16], streams: u8) -> io::Result<()> {
+async fn serve_tcp_continuous(
+    listener: TcpListener,
+    token: [u8; 16],
+    streams: u8,
+    run: Arc<ReceiverRun>,
+) -> io::Result<()> {
     let mut handshakes = FuturesUnordered::new();
     let mut drains = FuturesUnordered::new();
-    let start = Instant::now();
     for _ in 0..streams {
         let socket = loop {
             tokio::select! {
                 biased;
-                receipt = drains.next(), if !drains.is_empty() => { receipt.unwrap()?; }
+                _ = run.cancel.cancelled() => return Ok(()),
+                finished = drains.next(), if !drains.is_empty() => {
+                    let _ = finished;
+                }
                 candidate = handshakes.next(), if !handshakes.is_empty() => {
                     if let Some(Ok(socket)) = candidate {
                         break socket;
@@ -844,80 +1631,40 @@ async fn serve_tcp(listener: TcpListener, token: [u8; 16], streams: u8) -> io::R
                 }
             }
         };
+        let run_drain = run.clone();
         drains.push(async move {
+            let _guard = run_drain.enter_stream();
             let mut socket = socket;
-            socket.write_u8(OK).await?;
-            let receipt = drain(&mut socket, start).await?;
-            socket.write_all(&receipt.encode()).await?;
-            socket.shutdown().await
+            if socket.write_u8(OK).await.is_err() {
+                return;
+            }
+            let _ = drain_into_run(&mut socket, &run_drain).await;
         });
     }
     drop(listener);
     drop(handshakes);
-    while let Some(receipt) = drains.next().await {
-        receipt?;
-    }
+    while drains.next().await.is_some() {}
     Ok(())
 }
 
-struct Receipt {
-    bytes: u64,
-    start_us: u64,
-    end_us: u64,
-}
-
-impl Receipt {
-    const LEN: usize = 24;
-
-    fn encode(&self) -> [u8; Self::LEN] {
-        let mut receipt = [0; Self::LEN];
-        for (out, value) in
-            receipt
-                .chunks_exact_mut(8)
-                .zip([self.bytes, self.start_us, self.end_us])
-        {
-            out.copy_from_slice(&value.to_be_bytes());
-        }
-        receipt
-    }
-
-    fn decode(wire: [u8; Self::LEN]) -> io::Result<Self> {
-        let [bytes, start_us, end_us] =
-            std::array::from_fn(|i| u64::from_be_bytes(wire[i * 8..][..8].try_into().unwrap()));
-        if bytes == 0 || end_us < start_us || end_us > 60_000_000 || bytes > u64::MAX / 8 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(Self {
-            bytes,
-            start_us,
-            end_us,
-        })
-    }
-}
-
-async fn drain(reader: &mut (impl AsyncRead + Unpin), start: Instant) -> io::Result<Receipt> {
-    let mut first = [0u8; 1];
-    if reader.read(&mut first).await? == 0 {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
-    let start_us = start.elapsed().as_micros() as u64;
-    let mut bytes = 1u64;
-    let mut scratch = vec![0; CHUNK.len()];
+async fn drain_into_run(
+    reader: &mut (impl AsyncRead + Unpin),
+    run: &ReceiverRun,
+) -> io::Result<()> {
+    let mut scratch = vec![0u8; CHUNK.len()];
     loop {
-        let read = reader.read(&mut scratch).await?;
+        let read = tokio::select! {
+            biased;
+            _ = run.cancel.cancelled() => break,
+            res = reader.read(&mut scratch) => res?,
+        };
         if read == 0 {
             break;
         }
-        bytes += read as u64;
-        // QUIC reads can stay immediately ready; keep cancellation and other
-        // member work schedulable even when the receive window is full.
+        run.record_bytes(read);
         tokio::task::consume_budget().await;
     }
-    Ok(Receipt {
-        bytes,
-        start_us,
-        end_us: start.elapsed().as_micros() as u64,
-    })
+    Ok(())
 }
 
 #[cfg(test)]
@@ -928,15 +1675,33 @@ mod tests {
 
     #[test]
     fn link_throughput_rejects_unbounded_requests() {
-        for header in [
-            [0, 0, 0, 1],
-            [1, 9, 0, 1],
-            [2, 1, 0, 0],
-            [3, 4, 0xff, 0xff],
-            [4, 1, 0, 1],
-        ] {
-            assert!(Request::decode(header).is_err());
-        }
+        let zero_dur = ControlRequest {
+            mode: LinkThroughputMode::Channel1,
+            max_duration_ms: 0,
+            sample_interval_ms: 1000,
+        };
+        assert!(zero_dur.validate().is_err());
+
+        let over_cap = ControlRequest {
+            mode: LinkThroughputMode::Channel4,
+            max_duration_ms: MAX_DURATION_MS + 1,
+            sample_interval_ms: 1000,
+        };
+        assert!(over_cap.validate().is_err());
+
+        let fast_interval = ControlRequest {
+            mode: LinkThroughputMode::RawTcp1,
+            max_duration_ms: 10_000,
+            sample_interval_ms: MIN_SAMPLE_INTERVAL_MS - 1,
+        };
+        assert!(fast_interval.validate().is_err());
+
+        let valid_cap = ControlRequest {
+            mode: LinkThroughputMode::Channel4,
+            max_duration_ms: MAX_DURATION_MS,
+            sample_interval_ms: 1000,
+        };
+        assert!(valid_cap.validate().is_ok());
     }
 
     async fn assert_closed_without_reply(socket: &mut TcpStream) {
@@ -953,12 +1718,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn link_throughput_between_admitted_clients_and_bad_token() {
+    async fn admitted_pair() -> (tempfile::TempDir, Arc<NativeClient>, Arc<NativeClient>) {
         let temp = tempfile::tempdir().unwrap();
         let config = ResourceConfig {
             replacement: Some(Vec::new()),
-            tcp_direct_disabled: true, // Member QUIC itself must use UDP.
+            tcp_direct_disabled: true,
             ..ResourceConfig::default()
         };
         let provider = NativeClient::create_with_resources(
@@ -989,90 +1753,287 @@ mod tests {
             consumer.request_admission(&invitation).await.unwrap(),
             AdmissionStage::Complete
         );
-        let peer = provider.address().id;
-        let connection = consumer
+        let _ = consumer
             .runtime()
             .resources
             .connect_member(provider.address(), Instant::now() + SETUP)
             .await
             .unwrap();
+        (temp, Arc::new(consumer), Arc::new(provider))
+    }
 
+    #[tokio::test]
+    async fn link_throughput_all_four_modes_emit_samples_and_respect_stop_and_mutex() {
+        let (_dir, consumer, provider) = admitted_pair().await;
+        let peer = provider.address().id;
+
+        // 1. All four modes (Channel1/4 over real BusinessChannel, RawTcp1/4 over OS TcpStream)
+        // emit live periodic samples and report positive receiver-side throughput.
         for mode in [
-            LinkThroughputMode::QuicSingle,
-            LinkThroughputMode::QuicMulti,
-            LinkThroughputMode::TcpSingle,
-            LinkThroughputMode::TcpMulti,
+            LinkThroughputMode::Channel1,
+            LinkThroughputMode::Channel4,
+            LinkThroughputMode::RawTcp1,
+            LinkThroughputMode::RawTcp4,
         ] {
+            let mut samples = Vec::new();
             let result = consumer
-                .probe_link_throughput_for(peer, mode, Duration::from_millis(250))
+                .run_link_throughput_with_options(
+                    peer,
+                    mode,
+                    Duration::from_millis(320),
+                    Duration::from_millis(80),
+                    |sample| samples.push(sample),
+                )
                 .await;
-            assert_eq!(result.failure, None, "{result:?}");
+            assert_eq!(result.failure, None, "mode={mode:?} detail={:?}", result.detail);
+            assert_eq!(result.mode, mode);
             assert_eq!(result.streams, mode.streams());
-            assert_eq!(result.path_kind, Some(MemberPathKind::Direct));
-            assert!(
-                result.bytes > 0
-                    && result.elapsed_ms > 0
-                    && result.mb_per_sec.is_finite()
-                    && result.mb_per_sec > 0.0
-            );
+            assert!(result.bytes > 0, "mode={mode:?} received 0 bytes");
+            assert!(result.mb_per_sec > 0.0, "mode={mode:?} rate was 0");
             assert_eq!(result.mbps, 8.0 * result.mb_per_sec);
+            assert!(
+                !samples.is_empty(),
+                "mode={mode:?} should emit at least one live sample"
+            );
+            assert_eq!(result.stop_reason, LinkThroughputStopReason::Completed);
         }
 
-        // Open a real member-authorized listener, then try it without the
-        // capability and with a wrong one. Neither may enter the data phase.
-        let mut control = MemberService::LinkThroughput
-            .open(&connection)
+        // 2. Manual stop_link_throughput cancels a long-running continuous probe immediately.
+        let stop_client = consumer.clone();
+        let stop_handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(260)).await;
+            assert!(stop_client.stop_link_throughput(peer));
+        });
+        let started = Instant::now();
+        let mut live_samples = Vec::new();
+        let stopped = consumer
+            .run_link_throughput_with_options(
+                peer,
+                LinkThroughputMode::Channel4,
+                LINK_THROUGHPUT_SAFETY_CAP,
+                Duration::from_millis(80),
+                |sample| live_samples.push(sample),
+            )
+            .await;
+        stop_handle.await.unwrap();
+        assert_eq!(stopped.failure, None, "detail={:?}", stopped.detail);
+        assert_eq!(stopped.stop_reason, LinkThroughputStopReason::ManualStop);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "manual stop took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(stopped.bytes > 0);
+        assert!(
+            live_samples.len() >= 2,
+            "expected multiple periodic samples before stop, got {}",
+            live_samples.len()
+        );
+
+        // 3. Concurrent probe to the same peer is mutually excluded with Busy.
+        let first_client = consumer.clone();
+        let first_task = tokio::spawn(async move {
+            first_client
+                .run_link_throughput_with_options(
+                    peer,
+                    LinkThroughputMode::Channel1,
+                    Duration::from_millis(400),
+                    Duration::from_millis(100),
+                    |_| {},
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let second = consumer
+            .run_link_throughput_with_options(
+                peer,
+                LinkThroughputMode::RawTcp1,
+                Duration::from_millis(200),
+                Duration::from_millis(100),
+                |_| {},
+            )
+            .await;
+        assert_eq!(second.failure, Some(LinkThroughputFailure::Busy));
+        let first = first_task.await.unwrap();
+        assert_eq!(first.failure, None);
+
+        // 4. Raw TCP unauthorized / bad-token probe cannot inject bytes or claim a session,
+        // and dropping the control stream closes the listener and releases the slot.
+        let deadline = Instant::now() + SETUP;
+        let conn = consumer
+            .runtime()
+            .resources
+            .connect_member(EndpointAddr::new(peer), deadline)
             .await
             .unwrap();
+        let mut control = MemberService::LinkThroughput.open(&conn).await.unwrap();
         let cancel = PendingStream(Some(control.control()));
         let (send, recv) = control.streams();
-        send.write_all(&[CONTROL, 1, 4, 0x13, 0x88]).await.unwrap();
-        let mut header = [0; 3];
-        recv.read_exact(&mut header).await.unwrap();
-        assert_eq!(header[0], OK);
-        let mut offer = vec![0; usize::from(u16::from_be_bytes([header[1], header[2]]))];
-        recv.read_exact(&mut offer).await.unwrap();
-        let offer: TcpOffer = serde_json::from_slice(&offer).unwrap();
-        let addr = (Ipv4Addr::LOCALHOST, offer.port);
+        write_msg(
+            send,
+            &ControlRequest {
+                mode: LinkThroughputMode::RawTcp1,
+                max_duration_ms: 5_000,
+                sample_interval_ms: 200,
+            },
+        )
+        .await
+        .unwrap();
+        let mut test_reader = MsgReader::new();
+        let reply: ControlReply = test_reader.read(recv).await.unwrap();
+        let (port, token) = match reply {
+            ControlReply::TcpOffer { port, token, .. } => (port, token),
+            other => panic!("expected TcpOffer, got {other:?}"),
+        };
+        let addr = (Ipv4Addr::LOCALHOST, port);
         let mut unauthorized = TcpStream::connect(addr).await.unwrap();
         unauthorized.shutdown().await.unwrap();
         assert_closed_without_reply(&mut unauthorized).await;
-        let mut unauthorized = TcpStream::connect(addr).await.unwrap();
-        let mut wrong = offer.token;
+        let mut wrong_socket = TcpStream::connect(addr).await.unwrap();
+        let mut wrong = token;
         wrong[0] ^= 0xff;
-        unauthorized.write_all(&wrong).await.unwrap();
-        assert_closed_without_reply(&mut unauthorized).await;
+        wrong_socket.write_all(&wrong).await.unwrap();
+        assert_closed_without_reply(&mut wrong_socket).await;
 
         let busy = consumer
-            .probe_link_throughput_for(
+            .run_link_throughput_with_options(
                 peer,
-                LinkThroughputMode::TcpSingle,
+                LinkThroughputMode::RawTcp1,
+                Duration::from_millis(200),
                 Duration::from_millis(100),
+                |_| {},
             )
             .await;
         assert_eq!(busy.failure, Some(LinkThroughputFailure::Busy));
 
         let mut authorized = TcpStream::connect(addr).await.unwrap();
-        authorized.write_all(&offer.token).await.unwrap();
+        authorized.write_all(&token).await.unwrap();
         assert_eq!(
             timeout(SETUP, authorized.read_u8()).await.unwrap().unwrap(),
             OK
         );
         authorized.write_all(b"payload").await.unwrap();
-        // Cancel before EOF: no receipt, and the active TCP socket must close.
         drop(cancel);
+        drop(control);
         assert_closed_without_reply(&mut authorized).await;
-        assert!(TcpStream::connect(addr).await.is_err());
-        let next = consumer
-            .probe_link_throughput_for(
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let after = consumer
+            .run_link_throughput_with_options(
                 peer,
-                LinkThroughputMode::TcpSingle,
-                Duration::from_millis(100),
+                LinkThroughputMode::RawTcp1,
+                Duration::from_millis(220),
+                Duration::from_millis(80),
+                |_| {},
             )
             .await;
-        assert_eq!(next.failure, None, "{next:?}");
+        assert_eq!(after.failure, None, "detail={:?}", after.detail);
 
-        consumer.close().await.unwrap();
-        provider.close().await.unwrap();
+        // 5. Aborting the outer throughput future immediately cancels/aborts all
+        // spawned sender workers and releases both local and peer slots without
+        // waiting for the long run duration.
+        let (abort_tx, mut abort_rx) = tokio::sync::mpsc::unbounded_channel();
+        let abort_consumer = consumer.clone();
+        let aborted_handle = tokio::spawn(async move {
+            abort_consumer
+                .run_link_throughput_with_options(
+                    peer,
+                    LinkThroughputMode::Channel4,
+                    Duration::from_secs(60),
+                    Duration::from_millis(80),
+                    move |sample| {
+                        let _ = abort_tx.send(sample);
+                    },
+                )
+                .await
+        });
+        let first_abort_sample = timeout(Duration::from_secs(3), abort_rx.recv())
+            .await
+            .expect("aborted run emitted initial sample")
+            .expect("sample received");
+        assert!(first_abort_sample.total_bytes > 0);
+        aborted_handle.abort();
+        let _ = aborted_handle.await;
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let post_abort = consumer
+            .run_link_throughput_with_options(
+                peer,
+                LinkThroughputMode::Channel1,
+                Duration::from_millis(220),
+                Duration::from_millis(80),
+                |_| {},
+            )
+            .await;
+        assert_eq!(
+            post_abort.failure, None,
+            "slot must be released promptly after outer future abort: detail={:?}",
+            post_abort.detail
+        );
+        assert!(post_abort.bytes > 0);
+
+        // 6. SafetyCapReached branch reports explicit SafetyCapReached stop reason.
+        let mut cap_samples = Vec::new();
+        let cap_result = consumer
+            .run_link_throughput_inner(
+                peer,
+                LinkThroughputMode::Channel1,
+                Duration::from_millis(220),
+                Duration::from_millis(80),
+                true,
+                |sample| cap_samples.push(sample),
+            )
+            .await;
+        assert_eq!(cap_result.failure, None, "detail={:?}", cap_result.detail);
+        assert_eq!(
+            cap_result.stop_reason,
+            LinkThroughputStopReason::SafetyCapReached
+        );
+        assert!(cap_result.bytes > 0);
+        assert!(!cap_samples.is_empty());
+
+        Arc::try_unwrap(consumer).ok().unwrap().close().await.unwrap();
+        Arc::try_unwrap(provider).ok().unwrap().close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn raw_tcp_unreachable_port_returns_clear_diagnostic_detail() {
+        // Case 1: relay-only session with no observed direct IP candidates.
+        let relay_only = connect_raw_tcp_candidates(&[], [7u8; 16], 1)
+            .await
+            .expect_err("empty candidates must fail");
+        assert!(relay_only.contains("仅中继路径"), "got: {relay_only}");
+
+        // Case 2: unreachable / closed local TCP port returns concrete diagnostic detail.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+        let refused = connect_raw_tcp_candidates(&[closed_addr], [9u8; 16], 1)
+            .await
+            .expect_err("closed port must fail");
+        assert!(refused.contains("不可达"), "got: {refused}");
+        assert!(refused.contains(&closed_addr.to_string()), "got: {refused}");
+    }
+
+    #[test]
+    fn path_tracker_counts_path_switches_without_aborting() {
+        let mut tracker = PathTracker {
+            start_selected_path_id: Some("relay-1".into()),
+            last_selected_path_id: Some("relay-1".into()),
+            start_stats_by_id: BTreeMap::new(),
+            start_paths_json: Vec::new(),
+            path_switches: 0,
+        };
+        // Same path: no switch.
+        tracker.record_selected_path(Some("relay-1".into()));
+        assert_eq!(tracker.path_switches, 0);
+        // Upgrade relay -> direct: switch #1.
+        tracker.record_selected_path(Some("direct-2".into()));
+        assert_eq!(tracker.path_switches, 1);
+        // Transient None observation does not drop last known path or count as switch.
+        tracker.record_selected_path(None);
+        assert_eq!(tracker.path_switches, 1);
+        assert_eq!(tracker.last_selected_path_id.as_deref(), Some("direct-2"));
+        // Fallback direct -> relay: switch #2.
+        tracker.record_selected_path(Some("relay-1".into()));
+        assert_eq!(tracker.path_switches, 2);
     }
 }

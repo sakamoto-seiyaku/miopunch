@@ -11,8 +11,8 @@ use miopunch_native_probe::{
     management_auth::NetworkAnchor,
     native_client::{
         EndpointId, LinkLog, LinkThroughputFailure, LinkThroughputMode, LinkThroughputResult,
-        MemberAcquisition, MemberLink, MemberLinkPath, MemberLinks, MemberPathKind, MemberPing,
-        MemberPingStage, NativeClient,
+        LinkThroughputSample, LinkThroughputStopReason, MemberAcquisition, MemberLink,
+        MemberLinkPath, MemberLinks, MemberPathKind, MemberPing, MemberPingStage, NativeClient,
     },
 };
 use nsh_base::{button, theme};
@@ -51,9 +51,16 @@ struct Ping {
 
 #[derive(Clone, PartialEq)]
 enum Throughput {
-    Running { run_id: u64, mode: LinkThroughputMode },
+    Running {
+        run_id: u64,
+        mode: LinkThroughputMode,
+        latest: Option<LinkThroughputSample>,
+    },
     Finished(LinkThroughputResult),
-    Stopped(LinkThroughputMode),
+    Stopped {
+        mode: LinkThroughputMode,
+        latest: Option<LinkThroughputSample>,
+    },
 }
 
 impl Snapshot {
@@ -95,8 +102,38 @@ impl Snapshot {
         if !self.contains(network, peer) || self.throughput_running(peer) {
             return false;
         }
-        self.throughput.insert(peer, Throughput::Running { run_id, mode });
+        self.throughput.insert(
+            peer,
+            Throughput::Running {
+                run_id,
+                mode,
+                latest: None,
+            },
+        );
         true
+    }
+
+    pub(crate) fn update_throughput(
+        &mut self,
+        network: NetworkAnchor,
+        peer: EndpointId,
+        run_id: u64,
+        sample: LinkThroughputSample,
+    ) -> bool {
+        if !self.contains(network, peer) {
+            return false;
+        }
+        if let Some(Throughput::Running {
+            run_id: active_run,
+            latest,
+            ..
+        }) = self.throughput.get_mut(&peer)
+            && *active_run == run_id
+        {
+            *latest = Some(sample);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn finish_throughput(
@@ -113,9 +150,12 @@ impl Snapshot {
 
     pub(crate) fn cancel_throughput(&mut self, network: NetworkAnchor, peer: EndpointId) -> bool {
         if self.contains(network, peer)
-            && let Some(Throughput::Running { mode, .. }) = self.throughput.get(&peer)
+            && let Some(Throughput::Running { mode, latest, .. }) = self.throughput.get(&peer)
         {
-            self.throughput.insert(peer, Throughput::Stopped(*mode));
+            let mode = *mode;
+            let latest = latest.clone();
+            self.throughput
+                .insert(peer, Throughput::Stopped { mode, latest });
             return true;
         }
         false
@@ -380,7 +420,7 @@ pub(crate) struct Controller {
     log: Option<LinkLog>,
     tasks: JoinSet<()>,
     running: BTreeMap<EndpointId, (u64, AbortHandle)>,
-    throughput_tasks: BTreeMap<EndpointId, (u64, AbortHandle)>,
+    throughput_tasks: BTreeMap<EndpointId, (u64, Arc<NativeClient>, AbortHandle)>,
     next_run_id: u64,
 }
 
@@ -433,9 +473,10 @@ impl Controller {
             }
             active
         });
-        self.throughput_tasks.retain(|peer, (run_id, handle)| {
+        self.throughput_tasks.retain(|peer, (run_id, client, handle)| {
             let active = view.throughput_run_id(*peer) == Some(*run_id);
             if !active {
+                client.stop_link_throughput(*peer);
                 handle.abort();
             }
             active
@@ -564,14 +605,27 @@ impl Controller {
         {
             return;
         }
+        let task_client = client.clone();
+        let sample_view = view.clone();
         let task = self.tasks.spawn(async move {
-            let result = client.probe_link_throughput(peer, mode).await;
+            let result = task_client
+                .run_link_throughput(peer, mode, move |sample| {
+                    sample_view
+                        .lock()
+                        .expect("onboarding view state")
+                        .links
+                        .update_throughput(network, peer, run_id, sample);
+                })
+                .await;
             view.lock()
                 .expect("onboarding view state")
                 .links
                 .finish_throughput(network, peer, run_id, result);
         });
-        if let Some((_, previous)) = self.throughput_tasks.insert(peer, (run_id, task)) {
+        if let Some((_, prev_client, previous)) =
+            self.throughput_tasks.insert(peer, (run_id, client, task))
+        {
+            prev_client.stop_link_throughput(peer);
             previous.abort();
         }
     }
@@ -587,9 +641,11 @@ impl Controller {
             .expect("onboarding view state")
             .links
             .cancel_throughput(network, peer)
-            && let Some((_, task)) = self.throughput_tasks.remove(&peer)
+            && let Some((_, client, _task)) = self.throughput_tasks.remove(&peer)
         {
-            task.abort();
+            // Signal the probe's CancellationToken so sending halts immediately
+            // while the background task still writes its final summary to link-*.log.
+            client.stop_link_throughput(peer);
         }
     }
 
@@ -809,10 +865,10 @@ impl Panel {
             ));
 
         let actions = [
-            LinkThroughputMode::TcpSingle,
-            LinkThroughputMode::TcpMulti,
-            LinkThroughputMode::QuicSingle,
-            LinkThroughputMode::QuicMulti,
+            LinkThroughputMode::Channel1,
+            LinkThroughputMode::Channel4,
+            LinkThroughputMode::RawTcp1,
+            LinkThroughputMode::RawTcp4,
         ]
         .into_iter()
         .fold(actions, |actions, mode| {
@@ -933,34 +989,110 @@ fn peer_ping_line(state: &node::Snapshot, peer: EndpointId) -> String {
 
 fn throughput_label(mode: LinkThroughputMode) -> &'static str {
     match mode {
-        LinkThroughputMode::TcpSingle => "TCP 1流",
-        LinkThroughputMode::TcpMulti => "TCP 4流",
-        LinkThroughputMode::QuicSingle => "UDP 1流",
-        LinkThroughputMode::QuicMulti => "UDP 4流",
+        LinkThroughputMode::Channel1 => "通道 1流",
+        LinkThroughputMode::Channel4 => "通道 4流",
+        LinkThroughputMode::RawTcp1 => "裸TCP 1流",
+        LinkThroughputMode::RawTcp4 => "裸TCP 4流",
     }
+}
+
+fn throughput_path_tag(kind: Option<MemberPathKind>) -> &'static str {
+    match kind {
+        Some(MemberPathKind::Direct) => "直连",
+        Some(MemberPathKind::Relay) => "中继",
+        None => "待定",
+    }
+}
+
+fn format_sample_detail(sample: &LinkThroughputSample) -> String {
+    let path = throughput_path_tag(sample.path_kind);
+    let rtt = sample
+        .rtt
+        .map(|rtt| format!(" · RTT {}", format_rtt_us(rtt.as_micros() as u64)))
+        .unwrap_or_default();
+    let switches = if sample.path_switches > 0 {
+        format!(" · 切路 {} 次", sample.path_switches)
+    } else {
+        String::new()
+    };
+    format!(
+        "{:.1} MB/s ({:.1} Mb/s) · 路径 {path}{rtt} · 丢包 +{} · {:.0}s{switches}",
+        sample.mb_per_sec,
+        sample.mbps,
+        sample.lost_packets_delta,
+        sample.elapsed_ms as f64 / 1000.0,
+    )
 }
 
 fn throughput_line(state: &Snapshot, peer: EndpointId) -> String {
     use LinkThroughputFailure as Failure;
     match state.throughput.get(&peer) {
-        Some(Throughput::Running { mode, .. }) => format!("测速中({})…", throughput_label(*mode)),
-        Some(Throughput::Stopped(mode)) => format!("测速({})已停止", throughput_label(*mode)),
+        Some(Throughput::Running {
+            mode,
+            latest: None,
+            ..
+        }) => format!("测速中({})…", throughput_label(*mode)),
+        Some(Throughput::Running {
+            mode,
+            latest: Some(sample),
+            ..
+        }) => format!(
+            "测速中({})：{}",
+            throughput_label(*mode),
+            format_sample_detail(sample)
+        ),
+        Some(Throughput::Stopped { mode, latest: None }) => {
+            format!("测速({})已停止", throughput_label(*mode))
+        }
+        Some(Throughput::Stopped {
+            mode,
+            latest: Some(sample),
+        }) => format!(
+            "测速({})已停止 · {}",
+            throughput_label(*mode),
+            format_sample_detail(sample)
+        ),
         Some(Throughput::Finished(result)) => {
             let label = throughput_label(result.mode);
             if let Some(failure) = result.failure {
-                let reason = match failure {
-                    Failure::Busy => "此对端已有测速正在运行",
-                    Failure::NotConnected => "成员会话不可用或已断开",
-                    Failure::NoDirectUdp => "没有稳定的 UDP 直连路径，无法测速",
-                    Failure::TcpUnreachable => "无法建立 TCP 直连；请检查对端防火墙和网络",
-                    Failure::PeerUnavailable => "对端未响应测速；请确认两端均已更新",
-                    Failure::TimedOut => "等待测速结果超时",
-                };
+                let reason = result
+                    .detail
+                    .as_deref()
+                    .filter(|d| !d.trim().is_empty())
+                    .map(sanitize_diagnostic_text)
+                    .unwrap_or_else(|| {
+                        match failure {
+                            Failure::Busy => "此对端已有测速正在运行",
+                            Failure::NotConnected => "成员会话不可用或已断开",
+                            Failure::TcpUnreachable => "无法建立裸 TCP 直连；请检查对端防火墙和网络",
+                            Failure::PeerUnavailable => "对端未响应测速；请确认两端均已更新",
+                            Failure::TimedOut => "等待测速结果超时",
+                        }
+                        .to_owned()
+                    });
                 format!("测速({label})失败：{reason}")
             } else {
+                let path = throughput_path_tag(result.path_kind);
+                let rtt = result
+                    .rtt
+                    .map(|rtt| format!(" · RTT {}", format_rtt_us(rtt.as_micros() as u64)))
+                    .unwrap_or_default();
+                let switches = if result.path_switches > 0 {
+                    format!(" · 切路 {} 次", result.path_switches)
+                } else {
+                    String::new()
+                };
+                let stop_suffix = match result.stop_reason {
+                    LinkThroughputStopReason::SafetyCapReached => " · 达 5 分钟上限",
+                    LinkThroughputStopReason::ManualStop => " · 已手动停止",
+                    LinkThroughputStopReason::Completed | LinkThroughputStopReason::Failed => "",
+                };
                 format!(
-                    "测速({label})：{:.1} MB/s ({:.1} Mb/s) · {:.1}s · {:.0} MB",
-                    result.mb_per_sec, result.mbps, result.elapsed_ms as f64 / 1000.0,
+                    "测速({label})：{:.1} MB/s ({:.1} Mb/s) · 路径 {path}{rtt} · 丢包 +{} · {:.1}s · {:.0} MB{switches}{stop_suffix}",
+                    result.mb_per_sec,
+                    result.mbps,
+                    result.lost_packets_delta,
+                    result.elapsed_ms as f64 / 1000.0,
                     result.bytes as f64 / 1_000_000.0,
                 )
             }

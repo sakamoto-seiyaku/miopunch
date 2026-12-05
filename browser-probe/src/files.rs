@@ -92,7 +92,7 @@ impl FileSource for BrowserSource {
 impl FileUpload for BrowserSource {
     fn transfer<'a>(
         &'a mut self,
-        mut stream: DataStream,
+        mut stream: file_transfer::FileStream,
         offer: &'a FileOffer,
         progress: &'a mut SendProgress<'_>,
     ) -> FileFuture<'a, FileReceipt, SendError> {
@@ -759,7 +759,15 @@ impl BrowserFiles {
             match file_transfer::accept_guest_files(
                 &mut stream, self.local_file_invitation(), |grant| self.permits_guest_files(peer, grant),
             ).await {
-                Ok(grant) => self.receive_operation(peer.to_string(), FileFlow::Scoped(connection), stream, Some(grant)).await,
+                Ok(grant) => {
+                    self.receive_operation(
+                        peer.to_string(),
+                        FileFlow::Scoped(connection),
+                        file_transfer::FileStream::from_data(stream),
+                        Some(grant),
+                    )
+                    .await
+                }
                 Err(reason) => stop_receive_transport(&connection, reason),
             }
         }
@@ -836,7 +844,7 @@ impl BrowserFiles {
     }
 
     async fn receive_operation(
-        self: &Rc<Self>, peer: String, connection: FileFlow<Connection>, mut stream: DataStream,
+        self: &Rc<Self>, peer: String, connection: FileFlow<Connection>, mut stream: file_transfer::FileStream,
         guest_grant: Option<Hash>,
     ) {
         let request = match stream.read_control::<FileRequest>().await {
@@ -1445,7 +1453,7 @@ impl BrowserFiles {
     async fn open_file_for(
         &self, dialer: ServiceDialer, address: EndpointAddr, deadline: n0_future::time::Instant,
         cancel: tokio_util::sync::CancellationToken, purpose: Purpose, scope: FileScope,
-    ) -> Result<(SendStream<FileFlow<Connection>>, DataStream), FileError> {
+    ) -> Result<(SendStream<FileFlow<Connection>>, file_transfer::FileStream), FileError> {
         use crate::connection_coordinator::{ConnectError, ContactDialFailure};
         if !self.permits(address.id, purpose == Purpose::CheckSender) {
             return Err(FileError::AccessRevoked);
@@ -1472,7 +1480,11 @@ impl BrowserFiles {
             let grant = file_transfer::open_guest_files(
                 &mut stream, self.local_file_invitation(), scope, |grant| self.permits_guest_files(address.id, grant),
             ).await?;
-            (FileFlow::Scoped(connection), stream, Some(grant))
+            (
+                FileFlow::Scoped(connection),
+                file_transfer::FileStream::from_data(stream),
+                Some(grant),
+            )
         };
         Ok((SendStream::new(flow, guest_grant, |flow| {
             if let FileFlow::Scoped(connection) = flow {

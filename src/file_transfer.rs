@@ -359,8 +359,10 @@ enum SenderRetention {
     NotRetained,
 }
 
+pub(crate) use channel::{BodyMode, FILE_BODY_CHUNK_BYTES, FileStream};
+
 pub(crate) async fn answer_sender(
-    mut stream: DataStream,
+    mut stream: FileStream,
     retains: impl FnOnce(&str, Option<p2panda_core::Hash>) -> Option<bool>,
 ) {
     let Ok(FileFollowUp::CheckSender { task, guest_grant }) = stream.read_control::<FileFollowUp>().await else { return };
@@ -368,7 +370,7 @@ pub(crate) async fn answer_sender(
 }
 
 async fn write_sender_retention(
-    stream: &mut DataStream,
+    stream: &mut FileStream,
     task: String,
     guest_grant: Option<p2panda_core::Hash>,
     retains: impl FnOnce(&str, Option<p2panda_core::Hash>) -> Option<bool>,
@@ -389,7 +391,7 @@ pub(crate) async fn sender_released<T, Open>(
     open: impl FnOnce(Instant) -> Open,
 ) -> bool
 where
-    Open: Future<Output = Result<(SendStream<T>, DataStream), FileError>>,
+    Open: Future<Output = Result<(SendStream<T>, FileStream), FileError>>,
 {
     let probe = async {
         let (_owner, mut stream) = open(Instant::now() + budget).await?;
@@ -422,7 +424,7 @@ impl FileRequest {
     /// member pair. The existing scoped Files grant still gates this lookup.
     pub(crate) async fn transfer_or_check_sender(
         self,
-        stream: &mut DataStream,
+        stream: &mut FileStream,
         retains: impl FnOnce(&str, Option<p2panda_core::Hash>) -> Option<bool>,
     ) -> Option<Self> {
         match self {
@@ -445,7 +447,7 @@ impl FileRequest {
     /// Handle a lookup without entering the receive, approval or storage path.
     pub(crate) async fn transfer_or_answer(
         self,
-        stream: &mut DataStream,
+        stream: &mut FileStream,
         tasks: &FileTasks,
         peer: &str,
         permitted: bool,
@@ -522,7 +524,7 @@ pub(crate) async fn source_hash(source: &mut impl FileSource, size: u64) -> Resu
     let mut hash = Sha256::new();
     let mut offset = 0;
     loop {
-        let length = (size - offset).min(CHUNK_BYTES as u64) as usize;
+        let length = (size - offset).min(FILE_BODY_CHUNK_BYTES as u64) as usize;
         let bytes = source.read_at(offset, length).await?;
         if bytes.len() != length {
             return Err(FileError::SourceFailed);
@@ -842,7 +844,7 @@ impl SendProgress<'_> {
 pub(crate) trait FileUpload {
     fn transfer<'a>(
         &'a mut self,
-        stream: DataStream,
+        stream: FileStream,
         offer: &'a FileOffer,
         progress: &'a mut SendProgress<'_>,
     ) -> FileFuture<'a, FileReceipt, SendError>;
@@ -861,7 +863,7 @@ pub(crate) async fn run_send<T, Open>(
 ) -> Result<FileReceipt, FileError>
 where
     T: FileTransport,
-    Open: Future<Output = Result<(SendStream<T>, DataStream), FileError>>,
+    Open: Future<Output = Result<(SendStream<T>, FileStream), FileError>>,
 {
     offer.validate()?;
     let (owner, mut stream) = match timeout(budget, open(Instant::now() + budget)).await {
@@ -947,7 +949,7 @@ pub(crate) async fn lookup_result<T, Open>(
     deadline: Instant,
 ) -> ReceiveResult
 where
-    Open: Future<Output = Result<(SendStream<T>, DataStream), FileError>>,
+    Open: Future<Output = Result<(SendStream<T>, FileStream), FileError>>,
 {
     const LOOKUP_ATTEMPTS: usize = 3;
     const RETRY_INTERVAL: Duration = Duration::from_millis(250);
@@ -994,7 +996,7 @@ pub(crate) async fn check_saved_before_resume<T, Open>(
     mut open: impl FnMut(Instant) -> Open,
 ) -> ContinueFrom
 where
-    Open: Future<Output = Result<(SendStream<T>, DataStream), FileError>>,
+    Open: Future<Output = Result<(SendStream<T>, FileStream), FileError>>,
 {
     match lookup_result(&mut open, offer, Instant::now() + budget).await {
         ReceiveResult::Saved { receipt } => match checked_receipt(offer, receipt) {
@@ -1022,27 +1024,35 @@ pub async fn send_file(
 ) -> Result<FileReceipt, FileError> {
     offer.validate()?;
     stream.write_control(offer).await.map_err(wire)?;
-    struct Observe<F>(F);
-    impl<F: FnMut(u64, u64)> UploadObserver for Observe<F> {
-        fn ready(&mut self, offset: u64) -> FileFuture<'_, ()> {
-            (self.0)(offset, offset);
-            Box::pin(async { Ok(()) })
+    let mut offset = match stream.read_control::<Reply>().await.map_err(wire)? {
+        Reply::Ready { offset } if offset <= offer.size => offset,
+        Reply::Failed { reason } => return Err(reason),
+        Reply::Saved { receipt } => return checked_receipt(offer, receipt),
+        _ => return Err(FileError::InvalidFile),
+    };
+    let resumed = offset;
+    progress(offset, resumed);
+    while offset < offer.size {
+        let wanted = (offer.size - offset).min(CHUNK_BYTES as u64) as usize;
+        let bytes = source.read_at(offset, wanted).await?;
+        if bytes.len() != wanted {
+            return Err(FileError::SourceFailed);
         }
-        fn update(&mut self, update: UploadProgress) {
-            let UploadProgress::Bytes { sent, resumed } = update;
-            (self.0)(sent, resumed);
-        }
-        fn finishing(&mut self) -> FileFuture<'_, ()> { Box::pin(async { Ok(()) }) }
+        stream.write_chunk(&bytes).await.map_err(wire)?;
+        offset += bytes.len() as u64;
+        progress(offset, resumed);
     }
-    transfer_file(stream, offer, source, &mut Observe(&mut progress))
-        .await
-        .map_err(|error| match error {
-            SendError::Failed(reason) | SendError::Unconfirmed(reason) => reason,
-        })
+    stream.write_chunk(&[]).await.map_err(wire)?;
+    stream.finish().map_err(wire)?;
+    match stream.read_control::<Reply>().await.map_err(wire)? {
+        Reply::Saved { receipt } => checked_receipt(offer, receipt),
+        Reply::Failed { reason } => Err(reason),
+        _ => Err(FileError::InvalidFile),
+    }
 }
 
 pub(crate) async fn transfer_file(
-    stream: &mut DataStream,
+    stream: &mut FileStream,
     offer: &FileOffer,
     source: &mut impl FileSource,
     progress: &mut impl UploadObserver,
@@ -1053,27 +1063,40 @@ pub(crate) async fn transfer_file(
         .map_err(SendError::wire)?
     {
         Reply::Ready { offset } if offset <= offer.size => offset,
-        Reply::Failed { reason } => return Err(SendError::reply(reason)),
-        Reply::Saved { receipt } => return SendError::receipt(offer, receipt),
+        Reply::Failed { reason } => {
+            let _ = stream.finish();
+            return Err(SendError::reply(reason));
+        }
+        Reply::Saved { receipt } => {
+            let _ = stream.finish();
+            return SendError::receipt(offer, receipt);
+        }
         _ => return Err(SendError::Unconfirmed(FileError::InvalidFile)),
     };
     let resumed = offset;
     progress.ready(offset).await?;
+    let chunk_limit = match stream.body_mode() {
+        BodyMode::RawStream => FILE_BODY_CHUNK_BYTES,
+        BodyMode::Framed => CHUNK_BYTES,
+    };
     while offset < offer.size {
-        let wanted = (offer.size - offset).min(CHUNK_BYTES as u64) as usize;
+        let wanted = (offer.size - offset).min(chunk_limit as u64) as usize;
         let bytes = source.read_at(offset, wanted).await?;
         if bytes.len() != wanted {
             return Err(FileError::SourceFailed.into());
         }
-        stream.write_chunk(&bytes).await.map_err(SendError::wire)?;
-        offset += bytes.len() as u64;
+        stream
+            .write_body_chunk(bytes)
+            .await
+            .map_err(SendError::wire)?;
+        offset += wanted as u64;
         progress.update(UploadProgress::Bytes {
             sent: offset,
             resumed,
         });
     }
     progress.finishing().await?;
-    stream.write_chunk(&[]).await.map_err(SendError::wire)?;
+    stream.write_body_end().await.map_err(SendError::wire)?;
     stream.finish().map_err(SendError::wire)?;
     match stream
         .read_control::<Reply>()
@@ -1104,7 +1127,7 @@ pub(crate) fn checked_receipt(
 /// Common receive owner: both platform adapters use these exact cancellation,
 /// interruption, committed-receipt and cleanup-before-terminal transitions.
 pub(crate) async fn run_receive<S: FileSink>(
-    stream: &mut DataStream,
+    stream: &mut FileStream,
     partial: &mut PartialFile<S>,
     tasks: &FileTasks,
     connection: &impl FileTransport,
@@ -1328,9 +1351,52 @@ pub(crate) async fn reject_owned_partial<S: FileSink>(
 pub async fn receive_file<S: FileSink>(
     stream: &mut DataStream,
     partial: &mut PartialFile<S>,
-    progress: impl FnMut(u64, bool),
+    mut progress: impl FnMut(u64, bool),
 ) -> Result<FileReceipt, FileError> {
-    let receipt = save_file(stream, partial, None, progress).await?;
+    let receipt = if let Some(receipt) = &partial.receipt {
+        receipt.clone()
+    } else {
+        stream
+            .write_control(&Reply::Ready {
+                offset: partial.offset,
+            })
+            .await
+            .map_err(wire)?;
+        loop {
+            let bytes = stream.read_chunk().await.map_err(wire)?;
+            if bytes.is_empty() {
+                break;
+            }
+            let end = partial
+                .offset
+                .checked_add(bytes.len() as u64)
+                .ok_or(FileError::InvalidFile)?;
+            if end > partial.offer.size {
+                return Err(FileError::InvalidFile);
+            }
+            let mut hash = partial.hash.clone();
+            hash.update(&bytes);
+            partial.sink.write(partial.offset, bytes).await?;
+            partial.hash = hash;
+            partial.offset = end;
+            progress(end, false);
+        }
+        if partial.offset != partial.offer.size
+            || hex::encode(partial.hash.clone().finalize()) != partial.offer.sha256
+        {
+            return Err(FileError::IntegrityMismatch);
+        }
+        progress(partial.offset, true);
+        let saved_name = partial.sink.save().await?;
+        let receipt = FileReceipt {
+            id: partial.offer.id.clone(),
+            size: partial.offset,
+            sha256: partial.offer.sha256.clone(),
+            saved_name,
+        };
+        partial.receipt = Some(receipt.clone());
+        receipt
+    };
     stream
         .write_control(&Reply::Saved {
             receipt: receipt.clone(),
@@ -1342,7 +1408,7 @@ pub async fn receive_file<S: FileSink>(
 }
 
 async fn save_file<S: FileSink>(
-    stream: &mut DataStream,
+    stream: &mut FileStream,
     partial: &mut PartialFile<S>,
     tasks: Option<&FileTasks>,
     mut progress: impl FnMut(u64, bool),
@@ -1374,7 +1440,7 @@ async fn save_file<S: FileSink>(
 }
 
 async fn receive_plain<S: FileSink>(
-    stream: &mut DataStream,
+    stream: &mut FileStream,
     partial: &mut PartialFile<S>,
     tasks: Option<&FileTasks>,
     mut progress: impl FnMut(u64, bool),
@@ -1385,27 +1451,56 @@ async fn receive_plain<S: FileSink>(
         })
         .await
         .map_err(wire)?;
-    loop {
-        let bytes = stream.read_chunk().await.map_err(wire)?;
-        if bytes.is_empty() {
-            break;
+    match stream.body_mode() {
+        BodyMode::RawStream => {
+            while partial.offset < partial.offer.size {
+                let remaining = (partial.offer.size - partial.offset)
+                    .min(FILE_BODY_CHUNK_BYTES as u64) as usize;
+                let bytes = stream.read_body_chunk(remaining).await.map_err(wire)?;
+                if bytes.is_empty() {
+                    return Err(FileError::Interrupted);
+                }
+                let end = partial
+                    .offset
+                    .checked_add(bytes.len() as u64)
+                    .ok_or(FileError::InvalidFile)?;
+                if end > partial.offer.size {
+                    return Err(FileError::InvalidFile);
+                }
+                // Hash only a successfully saved chunk. Failed writes are terminal;
+                // a transport interruption retains this exact sink and prefix hash.
+                let mut hash = partial.hash.clone();
+                hash.update(&bytes);
+                partial.sink.write(partial.offset, bytes).await?;
+                partial.hash = hash;
+                partial.offset = end;
+                partial.persist_progress(tasks, false).await?;
+                progress(end, false);
+            }
+            stream.read_body_end().await.map_err(wire)?;
         }
-        let end = partial
-            .offset
-            .checked_add(bytes.len() as u64)
-            .ok_or(FileError::InvalidFile)?;
-        if end > partial.offer.size {
-            return Err(FileError::InvalidFile);
-        }
-        // Hash only a successfully saved chunk. Failed writes are terminal;
-        // a transport interruption retains this exact sink and prefix hash.
-        let mut hash = partial.hash.clone();
-        hash.update(&bytes);
-        partial.sink.write(partial.offset, bytes).await?;
-        partial.hash = hash;
-        partial.offset = end;
-        partial.persist_progress(tasks, false).await?;
-        progress(end, false);
+        BodyMode::Framed => loop {
+            let bytes = stream.read_body_chunk(CHUNK_BYTES).await.map_err(wire)?;
+            if bytes.is_empty() {
+                break;
+            }
+            let end = partial
+                .offset
+                .checked_add(bytes.len() as u64)
+                .ok_or(FileError::InvalidFile)?;
+            if end > partial.offer.size {
+                return Err(FileError::InvalidFile);
+            }
+            // Hash only a successfully saved chunk. Failed writes are terminal;
+            // a transport interruption retains this exact sink and prefix hash.
+            let mut hash = partial.hash.clone();
+            hash.update(&bytes);
+            partial.sink.write(partial.offset, bytes).await?;
+            partial.hash = hash;
+            partial.offset = end;
+            partial.persist_progress(tasks, false).await?;
+            progress(end, false);
+        },
     }
     if partial.offset != partial.offer.size
         || hex::encode(partial.hash.clone().finalize()) != partial.offer.sha256
@@ -1418,7 +1513,7 @@ async fn receive_plain<S: FileSink>(
 // A root owns one FileTasks slot. A member is identified by (root task, entry id).
 // Only the final root receipt denotes publication in the user's directory.
 async fn receive_tree<S: FileSink>(
-    stream: &mut DataStream,
+    stream: &mut FileStream,
     partial: &mut PartialFile<S>,
     count: u64,
     tasks: Option<&FileTasks>,
@@ -1435,6 +1530,10 @@ async fn receive_tree<S: FileSink>(
         })
         .await
         .map_err(wire)?;
+    let chunk_limit = match stream.body_mode() {
+        BodyMode::RawStream => FILE_BODY_CHUNK_BYTES,
+        BodyMode::Framed => CHUNK_BYTES,
+    };
     while partial.next_entry <= count {
         let entry: TreeEntry = stream.read_control().await.map_err(wire)?;
         if entry.id != partial.next_entry || entry.parent >= entry.id || !is_basename(&entry.name) {
@@ -1465,7 +1564,8 @@ async fn receive_tree<S: FileSink>(
             }
         };
         while offset < size {
-            let bytes = stream.read_chunk().await.map_err(wire)?;
+            let max_bytes = (size - offset).min(chunk_limit as u64) as usize;
+            let bytes = stream.read_body_chunk(max_bytes).await.map_err(wire)?;
             if bytes.is_empty() || bytes.len() as u64 > size - offset {
                 return Err(FileError::InvalidFile);
             }
@@ -1491,8 +1591,8 @@ async fn receive_tree<S: FileSink>(
             .ok_or(FileError::InvalidFile)?;
         partial.persist_progress(tasks, true).await?;
     }
-    if !stream.read_chunk().await.map_err(wire)?.is_empty() || partial.offset != partial.offer.size
-    {
+    stream.read_body_end().await.map_err(wire)?;
+    if partial.offset != partial.offer.size {
         return Err(FileError::InvalidFile);
     }
     if !partial.offer.sha256.is_empty()

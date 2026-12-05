@@ -47,6 +47,7 @@ pub(crate) enum MemberService {
     FileChannel = 10,
     DesktopStream = 11,
     LinkThroughput = 12,
+    LinkThroughputChannel = 13,
 }
 
 impl MemberService {
@@ -102,6 +103,7 @@ impl MemberService {
             10 => Some(Self::FileChannel),
             11 => Some(Self::DesktopStream),
             12 => Some(Self::LinkThroughput),
+            13 => Some(Self::LinkThroughputChannel),
             _ => Self::ALL.into_iter().find(|service| *service as u8 == tag),
         }
     }
@@ -117,13 +119,28 @@ impl MemberService {
     }
 
     pub(crate) fn paired(self) -> bool {
-        matches!(self, Self::TerminalChannel | Self::TcpChannel | Self::FileChannel)
+        matches!(
+            self,
+            Self::TerminalChannel
+                | Self::TcpChannel
+                | Self::FileChannel
+                | Self::LinkThroughputChannel
+        )
     }
 
     pub(crate) fn send_priority(self) -> i32 {
         match self {
             Self::Ping | Self::Terminal | Self::DesktopInput | Self::TerminalChannel => 1,
-            Self::Files | Self::Clipboard | Self::TcpForward | Self::UdpForward | Self::Web | Self::TcpChannel | Self::FileChannel | Self::DesktopStream | Self::LinkThroughput => 0,
+            Self::Files
+            | Self::Clipboard
+            | Self::TcpForward
+            | Self::UdpForward
+            | Self::Web
+            | Self::TcpChannel
+            | Self::FileChannel
+            | Self::DesktopStream
+            | Self::LinkThroughput
+            | Self::LinkThroughputChannel => 0,
         }
     }
 
@@ -148,7 +165,7 @@ impl MemberService {
             Self::UdpForward => crate::forwarding::UDP_ALPN,
             Self::Web => crate::web::WEB_ALPN,
             Self::DesktopInput => b"miopunch/desktop-input/1",
-            Self::LinkThroughput => b"miopunch/link-throughput/1",
+            Self::LinkThroughput | Self::LinkThroughputChannel => b"miopunch/link-throughput/1",
             Self::DesktopStream => b"miopunch/desktop-stream-experiment/1",
         }
     }
