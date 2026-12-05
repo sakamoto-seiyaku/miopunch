@@ -10,10 +10,12 @@ use std::{
 use miopunch_native_probe::{
     management_auth::NetworkAnchor,
     native_client::{
-        EndpointId, LinkLog, MemberAcquisition, MemberLink, MemberLinkPath, MemberLinks,
-        MemberPathKind, MemberPing, MemberPingStage, NativeClient,
+        EndpointId, LinkLog, LinkThroughputFailure, LinkThroughputMode, LinkThroughputResult,
+        MemberAcquisition, MemberLink, MemberLinkPath, MemberLinks, MemberPathKind, MemberPing,
+        MemberPingStage, NativeClient,
     },
 };
+use nsh_base::{button, theme};
 use nsh_core::{
     element::{AnyElement, each, when},
     prelude::*,
@@ -35,6 +37,7 @@ use crate::{
 pub(crate) struct Snapshot {
     current: Option<MemberLinks>,
     pings: BTreeMap<EndpointId, Ping>,
+    throughput: BTreeMap<EndpointId, Throughput>,
     log_path: Option<PathBuf>,
     log_error: Option<DiagnosticError>,
 }
@@ -46,14 +49,20 @@ struct Ping {
     error_seq: Option<u64>,
 }
 
+#[derive(Clone, PartialEq)]
+enum Throughput {
+    Running { run_id: u64, mode: LinkThroughputMode },
+    Finished(LinkThroughputResult),
+    Stopped(LinkThroughputMode),
+}
+
 impl Snapshot {
     #[cfg(test)]
     pub(crate) fn from_test_parts(current: Option<MemberLinks>, log_path: Option<PathBuf>) -> Self {
         Self {
             current,
-            pings: BTreeMap::new(),
             log_path,
-            log_error: None,
+            ..Default::default()
         }
     }
 
@@ -76,6 +85,53 @@ impl Snapshot {
         }
     }
 
+    pub(crate) fn begin_throughput(
+        &mut self,
+        network: NetworkAnchor,
+        peer: EndpointId,
+        run_id: u64,
+        mode: LinkThroughputMode,
+    ) -> bool {
+        if !self.contains(network, peer) || self.throughput_running(peer) {
+            return false;
+        }
+        self.throughput.insert(peer, Throughput::Running { run_id, mode });
+        true
+    }
+
+    pub(crate) fn finish_throughput(
+        &mut self,
+        network: NetworkAnchor,
+        peer: EndpointId,
+        run_id: u64,
+        result: LinkThroughputResult,
+    ) {
+        if self.contains(network, peer) && self.throughput_run_id(peer) == Some(run_id) {
+            self.throughput.insert(peer, Throughput::Finished(result));
+        }
+    }
+
+    pub(crate) fn cancel_throughput(&mut self, network: NetworkAnchor, peer: EndpointId) -> bool {
+        if self.contains(network, peer)
+            && let Some(Throughput::Running { mode, .. }) = self.throughput.get(&peer)
+        {
+            self.throughput.insert(peer, Throughput::Stopped(*mode));
+            return true;
+        }
+        false
+    }
+
+    fn throughput_run_id(&self, peer: EndpointId) -> Option<u64> {
+        match self.throughput.get(&peer) {
+            Some(Throughput::Running { run_id, .. }) => Some(*run_id),
+            _ => None,
+        }
+    }
+
+    fn throughput_running(&self, peer: EndpointId) -> bool {
+        self.throughput_run_id(peer).is_some()
+    }
+
     pub(crate) fn has_log(&self) -> bool {
         self.log_path.is_some()
     }
@@ -95,12 +151,13 @@ impl Snapshot {
         links.peers.iter().find(|row| row.peer == peer)
     }
 
-    fn retain_current_pings(&mut self) {
-        self.pings.retain(|peer, _| {
-            self.current
-                .as_ref()
-                .is_some_and(|current| current.peers.iter().any(|row| &row.peer == peer))
-        });
+    fn retain_current_probes(&mut self) {
+        let current = &self.current;
+        let present = |peer: &EndpointId| {
+            current.as_ref().is_some_and(|links| links.peers.iter().any(|row| row.peer == *peer))
+        };
+        self.pings.retain(|peer, _| present(peer));
+        self.throughput.retain(|peer, _| present(peer));
     }
 
     pub(crate) fn refresh(&mut self, current: Option<MemberLinks>, log_error: Option<String>) {
@@ -108,9 +165,10 @@ impl Snapshot {
             != current.as_ref().map(|links| links.network)
         {
             self.pings.clear();
+            self.throughput.clear();
         }
         self.current = current;
-        self.retain_current_pings();
+        self.retain_current_probes();
         if log_error.is_some() {
             self.log_error = diagnostics::sync_error(self.log_error.as_ref(), log_error);
         }
@@ -139,7 +197,7 @@ impl Snapshot {
             return false;
         }
         self.current = Some(current);
-        self.retain_current_pings();
+        self.retain_current_probes();
         let Some(ping) = self
             .pings
             .get_mut(&peer)
@@ -322,6 +380,7 @@ pub(crate) struct Controller {
     log: Option<LinkLog>,
     tasks: JoinSet<()>,
     running: BTreeMap<EndpointId, (u64, AbortHandle)>,
+    throughput_tasks: BTreeMap<EndpointId, (u64, AbortHandle)>,
     next_run_id: u64,
 }
 
@@ -342,6 +401,7 @@ impl Controller {
             log,
             tasks: JoinSet::new(),
             running: BTreeMap::new(),
+            throughput_tasks: BTreeMap::new(),
             next_run_id: 0,
         }
     }
@@ -352,6 +412,7 @@ impl Controller {
             log: None,
             tasks: JoinSet::new(),
             running: BTreeMap::new(),
+            throughput_tasks: BTreeMap::new(),
             next_run_id: 0,
         }
     }
@@ -367,6 +428,13 @@ impl Controller {
                 .pings
                 .get(peer)
                 .is_some_and(|ping| ping.active_run == Some(*run_id));
+            if !active {
+                handle.abort();
+            }
+            active
+        });
+        self.throughput_tasks.retain(|peer, (run_id, handle)| {
+            let active = view.throughput_run_id(*peer) == Some(*run_id);
             if !active {
                 handle.abort();
             }
@@ -478,10 +546,58 @@ impl Controller {
         }
     }
 
+    pub(crate) fn start_throughput(
+        &mut self,
+        client: Arc<NativeClient>,
+        view: Arc<Mutex<node::Snapshot>>,
+        network: NetworkAnchor,
+        peer: EndpointId,
+        mode: LinkThroughputMode,
+    ) {
+        self.next_run_id = self.next_run_id.wrapping_add(1);
+        let run_id = self.next_run_id;
+        if !view
+            .lock()
+            .expect("onboarding view state")
+            .links
+            .begin_throughput(network, peer, run_id, mode)
+        {
+            return;
+        }
+        let task = self.tasks.spawn(async move {
+            let result = client.probe_link_throughput(peer, mode).await;
+            view.lock()
+                .expect("onboarding view state")
+                .links
+                .finish_throughput(network, peer, run_id, result);
+        });
+        if let Some((_, previous)) = self.throughput_tasks.insert(peer, (run_id, task)) {
+            previous.abort();
+        }
+    }
+
+    pub(crate) fn stop_throughput(
+        &mut self,
+        view: &Mutex<node::Snapshot>,
+        network: NetworkAnchor,
+        peer: EndpointId,
+    ) {
+        if view
+            .lock()
+            .expect("onboarding view state")
+            .links
+            .cancel_throughput(network, peer)
+            && let Some((_, task)) = self.throughput_tasks.remove(&peer)
+        {
+            task.abort();
+        }
+    }
+
     #[cfg(windows)]
-    pub(crate) async fn stop_pings(&mut self) {
+    pub(crate) async fn stop_probes(&mut self) {
         self.tasks.shutdown().await;
         self.running.clear();
+        self.throughput_tasks.clear();
     }
 
     #[cfg(windows)]
@@ -654,6 +770,10 @@ impl Panel {
             })
         });
 
+        let probing = computed(move || ui.state.with(|state| state.links.throughput_running(peer)));
+        let has_probe_line =
+            computed(move || ui.state.with(|state| state.links.throughput.contains_key(&peer)));
+
         let actions = view()
             .flex_row()
             .flex_wrap()
@@ -688,6 +808,32 @@ impl Panel {
                 },
             ));
 
+        let actions = [
+            LinkThroughputMode::TcpSingle,
+            LinkThroughputMode::TcpMulti,
+            LinkThroughputMode::QuicSingle,
+            LinkThroughputMode::QuicMulti,
+        ]
+        .into_iter()
+        .fold(actions, |actions, mode| {
+            actions.child(
+                button()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.0))
+                    .bg(move || theme().secondary)
+                    .active(|style| style.opacity(0.75))
+                    .disabled(move || probing.get())
+                    .disabled_style(|style| style.opacity(0.5))
+                    .on_press(move || ui.send(node::Action::StartThroughput(network, peer, mode)))
+                    .child(text(throughput_label(mode)).text_color(move || theme().foreground)),
+            )
+        })
+        .child(when(
+            move || probing.get(),
+            move || control("停止测速", move || ui.send(node::Action::StopThroughput(network, peer))),
+        ));
+
         view()
             .gap_2()
             .child(text(move || {
@@ -714,6 +860,10 @@ impl Panel {
             .child(when(
                 move || has_ping_line.get(),
                 move || text(move || ui.state.with(|state| peer_ping_line(state, peer))),
+            ))
+            .child(when(
+                move || has_probe_line.get(),
+                move || text(move || ui.state.with(|state| throughput_line(&state.links, peer))),
             ))
             .into_element()
     }
@@ -778,6 +928,44 @@ fn peer_ping_line(state: &node::Snapshot, peer: EndpointId) -> String {
             ..
         }) => "Ping 进行中…".into(),
         _ => String::new(),
+    }
+}
+
+fn throughput_label(mode: LinkThroughputMode) -> &'static str {
+    match mode {
+        LinkThroughputMode::TcpSingle => "TCP 1流",
+        LinkThroughputMode::TcpMulti => "TCP 4流",
+        LinkThroughputMode::QuicSingle => "UDP 1流",
+        LinkThroughputMode::QuicMulti => "UDP 4流",
+    }
+}
+
+fn throughput_line(state: &Snapshot, peer: EndpointId) -> String {
+    use LinkThroughputFailure as Failure;
+    match state.throughput.get(&peer) {
+        Some(Throughput::Running { mode, .. }) => format!("测速中({})…", throughput_label(*mode)),
+        Some(Throughput::Stopped(mode)) => format!("测速({})已停止", throughput_label(*mode)),
+        Some(Throughput::Finished(result)) => {
+            let label = throughput_label(result.mode);
+            if let Some(failure) = result.failure {
+                let reason = match failure {
+                    Failure::Busy => "此对端已有测速正在运行",
+                    Failure::NotConnected => "成员会话不可用或已断开",
+                    Failure::NoDirectUdp => "没有稳定的 UDP 直连路径，无法测速",
+                    Failure::TcpUnreachable => "无法建立 TCP 直连；请检查对端防火墙和网络",
+                    Failure::PeerUnavailable => "对端未响应测速；请确认两端均已更新",
+                    Failure::TimedOut => "等待测速结果超时",
+                };
+                format!("测速({label})失败：{reason}")
+            } else {
+                format!(
+                    "测速({label})：{:.1} MB/s ({:.1} Mb/s) · {:.1}s · {:.0} MB",
+                    result.mb_per_sec, result.mbps, result.elapsed_ms as f64 / 1000.0,
+                    result.bytes as f64 / 1_000_000.0,
+                )
+            }
+        }
+        None => String::new(),
     }
 }
 

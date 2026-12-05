@@ -23,7 +23,7 @@ needless_pass_by_ref_mut = "warn"
 nat-lab-test-hooks = ["iroh/miopunch-test-hooks"]
 replica-test-hooks = []
 member-signaling-test-hooks = []
-rtc-probe = ["dep:webrtc", "dep:async-trait", "dep:bytes"]
+rtc-probe = ["dep:webrtc", "dep:async-trait"]
 
 [workspace.dependencies]
 blake3 = "1.8.5"
@@ -100,6 +100,7 @@ socket2.workspace = true
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite"] }
 thiserror.workspace = true
 tokio = { version = "1.52.3", features = ["full"] }
+tracing.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "=0.21.1"
@@ -114,7 +115,7 @@ iroh-relay = { version = "=1.2.0", features = ["server", "test-utils"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 webrtc = { version = "=0.21.0", default-features = false, features = ["runtime-tokio", "crypto-ring"], optional = true }
 async-trait = { version = "0.1.89", optional = true }
-bytes = { version = "1.12.0", optional = true }
+bytes = "1.12.0"
 iroh-mdns-address-lookup = "=0.5.0"
 iroh-relay = { version = "=1.2.0", features = ["server"] }
 rcgen.workspace = true

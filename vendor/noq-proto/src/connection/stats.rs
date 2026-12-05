@@ -223,6 +223,8 @@ impl std::fmt::Debug for FrameStats {
 pub struct PathStats {
     /// Current best estimate of this connection's latency (round-trip-time).
     pub rtt: Duration,
+    /// Minimum measured round-trip-time on this path, if at least one ACK sample was observed.
+    pub min_rtt: Option<Duration>,
     /// Probe timeout for application data before backoff.
     pub probe_timeout: Duration,
     /// Current count of actual PTO expirations. Network changes may reset it.

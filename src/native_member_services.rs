@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use futures_util::StreamExt;
 use iroh::{
     EndpointAddr, EndpointId,
@@ -16,7 +17,7 @@ use iroh::{
     },
 };
 use serde_json::{Value, json};
-use tokio::{task::JoinSet, time::Instant};
+use tokio::{sync::broadcast, task::JoinSet, time::Instant};
 
 use crate::{
     channel_stream::{Attempt, ChannelStream, MemberPair, Pairings},
@@ -27,6 +28,27 @@ use crate::{
 };
 
 pub(crate) use crate::member_service::MemberService;
+
+pub(crate) const DESKTOP_INPUT_DATAGRAM: [u8; 2] = *b"DI";
+
+#[cfg(any(windows, test))]
+pub(crate) struct ServiceDatagramSender(MemberConnection);
+
+#[cfg(any(windows, test))]
+impl ServiceDatagramSender {
+    pub(crate) fn send(&self, bytes: &[u8]) -> io::Result<()> {
+        let connection = self.0.connection();
+        if !connection
+            .max_datagram_size()
+            .is_some_and(|max| bytes.len() <= max)
+        {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        connection
+            .send_datagram(Bytes::copy_from_slice(bytes))
+            .map_err(io::Error::other)
+    }
+}
 
 /// Serialize connection setup for a single peer, including dedicated-ALPN
 /// fallback. Once a stream has opened it no longer holds the dial queue.
@@ -332,6 +354,12 @@ impl ServiceTransport {
         }
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) fn datagram_sender(&self, size: usize) -> Option<ServiceDatagramSender> {
+        let member = self.member_connection()?;
+        (member.connection().max_datagram_size()? >= size).then_some(ServiceDatagramSender(member))
+    }
+
     pub(crate) fn network_interrupted(&self) -> bool {
         let reason = match self {
             Self::Legacy(connection) => connection.close_reason(),
@@ -556,6 +584,8 @@ impl crate::file_transfer::FileTransport for ServiceTransport {
 
 #[derive(Clone)]
 pub(crate) struct MemberServices {
+    pub(crate) link_probes: Arc<crate::native_link_throughput::Probes>,
+    pub(crate) resources: Arc<ResourceEndpoint>,
     pub(crate) member_contacts: Option<Arc<crate::member_contacts::MemberContacts>>,
     pub(crate) member_relay: crate::member_relay_provider::MemberRelayProvider,
     pub(crate) relay_budget: Duration,
@@ -591,6 +621,14 @@ pub(crate) async fn receive(
             }
         }
     };
+    let (desktop_datagrams, _) = broadcast::channel::<Bytes>(64);
+    let datagrams = async {
+        while let Ok(packet) = connection.connection().read_datagram().await {
+            if packet.starts_with(&DESKTOP_INPUT_DATAGRAM) {
+                let _ = desktop_datagrams.send(packet);
+            }
+        }
+    };
     let business = async {
         let mut handlers = JoinSet::new();
         let pairs = Arc::new(Pairings::default());
@@ -603,6 +641,7 @@ pub(crate) async fn receive(
                     let connection = connection.clone();
                     let services = services.clone();
                     let pairs = pairs.clone();
+                    let desktop_datagrams = desktop_datagrams.clone();
                     handlers.spawn(async move {
                         let budget = Duration::from_secs(60);
                         let opening = tokio::time::Instant::now();
@@ -628,6 +667,10 @@ pub(crate) async fn receive(
                             let _ = crate::member_service::serve_ping(stream, Duration::from_secs(5)).await;
                             return;
                         }
+                        if let MemberService::LinkThroughput = service {
+                            services.link_probes.serve(&connection, &services.resources, stream).await;
+                            return;
+                        }
                         let stream = if service.paired() {
                             let Ok(Ok(Some(pair))) = tokio::time::timeout(
                                 budget.saturating_sub(opening.elapsed()),
@@ -650,9 +693,9 @@ pub(crate) async fn receive(
                             MemberService::Clipboard => {
                                 let _ = services.clipboard.receive(stream).await;
                             }
-                            MemberService::DesktopInput => { let _ = services.desktop_input.receive(stream).await; }
+                            MemberService::DesktopInput => { let _ = services.desktop_input.receive(stream, &desktop_datagrams).await; }
                             MemberService::DesktopStream => services.desktop_stream.receive(stream).await,
-                            MemberService::Ping => unreachable!("handled before service stream dispatch"),
+                            MemberService::Ping | MemberService::LinkThroughput => unreachable!("handled before service stream dispatch"),
                         }
                     });
                 }
@@ -662,7 +705,7 @@ pub(crate) async fn receive(
     // Connection closure wakes business before the remote actor publishes its
     // final path statistics. Let the existing event stream finish naturally.
     let clipboard = services.clipboard.member_connected(connection.remote_id());
-    tokio::join!(business, learning, clipboard, relay_paths);
+    tokio::join!(business, learning, clipboard, relay_paths, datagrams);
 }
 
 pub(crate) fn path_status(connection: &MemberConnection) -> Value {

@@ -79,6 +79,7 @@ mod windows_clipboard_com;
 #[cfg(target_os = "windows")]
 mod clipboard_file_reader;
 mod native_admission_rotation;
+mod native_link_throughput;
 mod native_member_links;
 mod native_member_services;
 pub mod client_commands;

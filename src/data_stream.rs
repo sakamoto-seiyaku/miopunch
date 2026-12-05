@@ -175,20 +175,16 @@ impl DataWriter {
                 "record too large",
             ));
         }
-        {
-            let length = (bytes.len() as u32).to_be_bytes();
-            match &mut self.0 {
-                Writer::Quic(stream) => {
-                    stream.write_all(&length).await?;
-                    stream.write_all(bytes).await.map_err(Into::into)
-                }
-                Writer::Local(Some(stream)) => {
-                    use tokio::io::AsyncWriteExt;
-                    stream.write_all(&length).await?;
-                    stream.write_all(bytes).await
-                }
-                Writer::Local(None) => Err(io::ErrorKind::BrokenPipe.into()),
+        let mut frame = Vec::with_capacity(4 + bytes.len());
+        frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        frame.extend_from_slice(bytes);
+        match &mut self.0 {
+            Writer::Quic(stream) => stream.write_all(&frame).await.map_err(Into::into),
+            Writer::Local(Some(stream)) => {
+                use tokio::io::AsyncWriteExt;
+                stream.write_all(&frame).await
             }
+            Writer::Local(None) => Err(io::ErrorKind::BrokenPipe.into()),
         }
     }
 

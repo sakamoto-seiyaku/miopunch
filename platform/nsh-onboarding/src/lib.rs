@@ -4,6 +4,7 @@ mod desktop_input;
 #[cfg(any(windows, test))]
 mod desktop_stream;
 mod diagnostics;
+pub use diagnostics::sanitize_diagnostic_text;
 #[cfg(any(windows, test))]
 mod file_picker;
 #[cfg(any(windows, test))]

@@ -75,6 +75,7 @@ impl Rect {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn clamp(self, point: Point) -> Point {
         Point::new(
             point.x.clamp(self.left, self.right - 1),

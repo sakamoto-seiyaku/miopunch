@@ -141,7 +141,9 @@ impl ViewState {
                     .filter(|reason| {
                         matches!(
                             reason,
-                            DesktopInputEndReason::AckTimeout | DesktopInputEndReason::Disconnected
+                            DesktopInputEndReason::AckTimeout
+                                | DesktopInputEndReason::Disconnected
+                                | DesktopInputEndReason::MotionBlocked
                         )
                     })
                     .map(|reason| end_text(reason).into())
@@ -183,6 +185,15 @@ impl ViewState {
         } else {
             format!("待命 · {} 台对端就绪", self.input.standby.len())
         }
+    }
+
+    fn layout_text(&self) -> Option<String> {
+        let (revision, _) = self.input.layout_version?;
+        Some(match self.input.layout_pending_peers {
+            Some(0) => format!("布局 v{revision} · 已同步"),
+            Some(pending) => format!("布局 v{revision} · {pending} 台待同步"),
+            None => format!("布局 v{revision}"),
+        })
     }
 
     fn stream_suspension_text(&self, devices: &[node::Device]) -> Option<String> {
@@ -251,6 +262,7 @@ struct LayoutDraft {
 #[derive(Clone, Copy, PartialEq)]
 struct LayoutDrag {
     index: usize,
+    node: [u8; 32],
     start: [f32; 2],
     delta: [f32; 2],
 }
@@ -408,6 +420,9 @@ impl Panel {
                 ui.state.with(|s| s.desktop_input.control_text(&s.devices))
             }))
             .child(dynamic(move || {
+                ui.state.with(|s| s.desktop_input.layout_text().map(text))
+            }))
+            .child(dynamic(move || {
                 ui.state
                     .with(|s| s.desktop_input.stream_suspension_text(&s.devices).map(text))
             }))
@@ -541,7 +556,7 @@ impl Panel {
             ))
             .child(dynamic(move || {
                 let draft = self.draft.get()?;
-                Some(self.layout_editor(ui, draft))
+                Some(self.layout_editor(ui, draft, local.get().as_deref()))
             }))
             .child(when(
                 move || !editing.get() && active.with(Option::is_some),
@@ -619,7 +634,7 @@ impl Panel {
             .into_element()
     }
 
-    fn layout_editor(self, ui: Ui, draft: LayoutDraft) -> AnyElement {
+    fn layout_editor(self, ui: Ui, draft: LayoutDraft, local: Option<&str>) -> AnyElement {
         let mut panel = view().gap_2();
         let tiles: Vec<_> = draft.placements.iter().filter_map(placement_rect).collect();
         let Some(bounds) = Rect::bounds(&tiles) else {
@@ -637,7 +652,9 @@ impl Panel {
             .w_full()
             .h(px(height))
             .rounded(px(8.0))
-            .bg(move || theme().muted)
+            .bg(AdaptiveColor::rgb(0xf4f5f7, 0x101216))
+            .border_1()
+            .border_color(move || theme().border)
             .on_layout(move |bounds: &Bounds<Points>| {
                 if bounds.size.width.0 >= 80.0
                     && self.canvas_width.get_untracked() != bounds.size.width.0
@@ -653,6 +670,18 @@ impl Panel {
                 continue;
             };
             let id = placement.node.to_string();
+            let node = *placement.node.as_bytes();
+            let (fill, stroke) = if local == Some(id.as_str()) {
+                (
+                    AdaptiveColor::rgb(0xd3eeea, 0x1b4240),
+                    AdaptiveColor::rgb(0x40867d, 0x62b6aa),
+                )
+            } else {
+                (
+                    AdaptiveColor::rgb(0xe1e6ee, 0x303b4b),
+                    AdaptiveColor::rgb(0x75869f, 0x8092ac),
+                )
+            };
             let x = left + (tile.left - bounds.left) as f32 * scale;
             let y = top + (tile.top - bounds.top) as f32 * scale;
             let mut tile = view()
@@ -663,14 +692,14 @@ impl Panel {
                     px(x + self
                         .drag
                         .get()
-                        .filter(|drag| drag.index == index)
+                        .filter(|drag| drag.index == index && drag.node == node)
                         .map_or(0.0, |drag| drag.delta[0]))
                 })
                 .top(move || {
                     px(y + self
                         .drag
                         .get()
-                        .filter(|drag| drag.index == index)
+                        .filter(|drag| drag.index == index && drag.node == node)
                         .map_or(0.0, |drag| drag.delta[1]))
                 })
                 .items_center()
@@ -692,13 +721,17 @@ impl Panel {
                 .on_responder_grant(move |event: &ResponderEvent| {
                     self.drag.set(Some(LayoutDrag {
                         index,
+                        node,
                         start: [event.page.x.0, event.page.y.0],
                         delta: [0.0; 2],
                     }));
                 })
                 .on_responder_move(move |event: &ResponderEvent| {
                     self.drag.update(|drag| {
-                        if let Some(drag) = drag {
+                        if let Some(drag) = drag
+                            .as_mut()
+                            .filter(|drag| drag.index == index && drag.node == node)
+                        {
                             drag.delta = [
                                 event.page.x.0 - drag.start[0],
                                 event.page.y.0 - drag.start[1],
@@ -707,21 +740,47 @@ impl Panel {
                     });
                 })
                 .on_responder_release(move |event: &ResponderEvent| {
-                    if let Some(drag) = self.drag.get_untracked() {
-                        let dx = ((event.page.x.0 - drag.start[0]) / scale).round() as i32;
-                        let dy = ((event.page.y.0 - drag.start[1]) / scale).round() as i32;
+                    let Some(drag) = self
+                        .drag
+                        .get_untracked()
+                        .filter(|drag| drag.index == index && drag.node == node)
+                    else {
+                        return;
+                    };
+                    let dx = ((event.page.x.0 - drag.start[0]) / scale).round() as i32;
+                    let dy = ((event.page.y.0 - drag.start[1]) / scale).round() as i32;
+                    // Rebuilding the canvas can replace this listener's region.
+                    // Commit the drop on the UI executor after touch dispatch.
+                    spawn(async move {
+                        if self.drag.get_untracked() != Some(drag) {
+                            return;
+                        }
+                        self.drag.set(None);
                         self.draft.update(|draft| {
-                            if let Some(draft) = draft {
-                                let point = &mut draft.placements[drag.index].offset;
-                                point.x = point.x.saturating_add(dx).clamp(-1_000_000, 1_000_000);
-                                point.y = point.y.saturating_add(dy).clamp(-1_000_000, 1_000_000);
-                                snap(&mut draft.placements, drag.index, (10.0 / scale) as i32);
-                            }
+                            let Some(draft) = draft else { return };
+                            let Some(placement) = draft
+                                .placements
+                                .get_mut(drag.index)
+                                .filter(|p| p.node.as_bytes() == &drag.node)
+                            else {
+                                return;
+                            };
+                            let point = &mut placement.offset;
+                            point.x = point.x.saturating_add(dx).clamp(-1_000_000, 1_000_000);
+                            point.y = point.y.saturating_add(dy).clamp(-1_000_000, 1_000_000);
+                            snap(&mut draft.placements, drag.index, (10.0 / scale) as i32);
                         });
-                    }
-                    self.drag.set(None);
+                    });
                 })
-                .on_responder_terminate(move |_: &ResponderEvent| self.drag.set(None));
+                .on_responder_terminate(move |_: &ResponderEvent| {
+                    if self
+                        .drag
+                        .get_untracked()
+                        .is_some_and(|drag| drag.index == index && drag.node == node)
+                    {
+                        self.drag.set(None);
+                    }
+                });
             for screen in &placement.monitors {
                 tile = tile.child(
                     view()
@@ -730,8 +789,10 @@ impl Panel {
                         .top(px((screen.top - desktop.top) as f32 * scale))
                         .w(px((screen.right - screen.left) as f32 * scale))
                         .h(px((screen.bottom - screen.top) as f32 * scale))
-                        .rounded(px(6.0))
-                        .bg(move || theme().secondary)
+                        .rounded(px(2.0))
+                        .bg(fill)
+                        .border_1()
+                        .border_color(stroke)
                         .pointer_events(PointerEvents::None),
                 );
             }
@@ -754,12 +815,12 @@ impl Panel {
                             .top(px(top + (seam.top - bounds.top) as f32 * scale - 1.0))
                             .w(px(width))
                             .h(px(height))
-                            .bg(move || theme().foreground)
+                            .bg(AdaptiveColor::rgb(0x806000, 0xffd27a))
                             .opacity(move || {
                                 if self.drag.get().is_some() {
                                     0.0_f32
                                 } else {
-                                    0.7_f32
+                                    1.0_f32
                                 }
                             })
                             .pointer_events(PointerEvents::None),
@@ -952,6 +1013,7 @@ fn end_text(reason: DesktopInputEndReason) -> &'static str {
         Suspended => "设备进入睡眠",
         DesktopStream => "已让出键鼠给桌面串流",
         DisplayChanged => "屏幕配置已更改",
+        MotionBlocked => "鼠标输入持续受阻，已自动归还键鼠（受控端可能打开了管理员窗口）",
         AckTimeout => "输入确认超时",
         Disconnected => "输入连接中断",
         PeerReleased => "对端已归还键鼠",

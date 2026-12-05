@@ -250,7 +250,7 @@ impl Summary {
 /// Strips capability URIs, key/token pairs (both inline `k=v`/`k:v` and
 /// whitespace-separated `k: v`, `k = v`, `Authorization: Bearer v`), and opaque
 /// credential blobs and absolute local paths from diagnostic text.
-pub(crate) fn sanitize_diagnostic_text(raw: &str) -> String {
+pub fn sanitize_diagnostic_text(raw: &str) -> String {
     let parts: Vec<&str> = raw.split_whitespace().collect();
     let mut out = Vec::with_capacity(parts.len());
     let mut index = 0;

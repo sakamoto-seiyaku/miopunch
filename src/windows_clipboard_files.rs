@@ -2,6 +2,7 @@
 use crate::{
     clipboard::{
         ClipboardError, FileSelectionEntry, FileSelectionManifest, Format, OPERATION_TIMEOUT,
+        warn_file_failure,
     },
     clipboard_file_reader::ClipboardFileReader,
     system_clipboard::{DelayedEntry, FileAccess, FileChunk, PasteLease, RenderRequest},
@@ -139,17 +140,24 @@ impl ClipboardFileData {
     }
 
     fn fetch_manifest(&self) -> Result<Arc<FileSelectionManifest>> {
-        self.entry.apply_retained(|| Ok(())).map_err(map_error)?;
+        let failed = |error| log_file_error("fetch_manifest", error);
+        self.entry.apply_retained(|| Ok(())).map_err(failed)?;
         // CoWait pumps COM. A reentrant probe must not wait on its own fetch.
         let mut manifest = self
             .manifest
             .try_lock()
-            .map_err(|_| map_error(ClipboardError::Busy))?;
+            .map_err(|_| failed(ClipboardError::Busy))?;
         if let Some(cached) = manifest.as_ref().cloned() {
             drop(manifest);
             // The provider may already have revoked access even when our
             // local ledger still allows this entry.
-            check_selection(&self.entry, &self.requests, &self.tokio)?;
+            check_selection(&self.entry, &self.requests, &self.tokio).inspect_err(|error| {
+                warn_file_failure!(
+                    "fetch_manifest",
+                    variant = "check_selection",
+                    hresult = error.code().0 as u32
+                );
+            })?;
             return Ok(cached);
         }
         let deadline = Instant::now() + OPERATION_TIMEOUT;
@@ -162,7 +170,7 @@ impl ClipboardFileData {
                 deadline,
                 reply,
             })
-            .map_err(|_| map_error(ClipboardError::Busy))?;
+            .map_err(|_| failed(ClipboardError::Busy))?;
         let revoke = self.entry.permit_cancel();
         let body = wait_pumping(&self.tokio, deadline, async move {
             tokio::select! {
@@ -171,14 +179,14 @@ impl ClipboardFileData {
                 reply = result => reply.map_err(|_| ClipboardError::Stopped)?,
             }
         })?
-        .map_err(map_error)?;
-        let decoded = Arc::new(FileSelectionManifest::from_wire(&body).map_err(map_error)?);
+        .map_err(failed)?;
+        let decoded = Arc::new(FileSelectionManifest::from_wire(&body).map_err(failed)?);
         self.entry
             .apply_retained(|| {
                 *manifest = Some(decoded.clone());
                 Ok(decoded)
             })
-            .map_err(map_error)
+            .map_err(failed)
     }
 
     fn file_info(&self, index: i32) -> Result<(u32, FileSelectionEntry)> {
@@ -249,7 +257,7 @@ impl ClipboardFileData {
             state: Mutex::new(StreamState {
                 reader: ClipboardFileReader::new(item.size),
                 transfer: None,
-                failed: false,
+                failure: None,
             }),
         }
         .into();
@@ -384,7 +392,8 @@ impl IDataObjectAsyncCapability_Impl for ClipboardFileData_Impl {
     }
 
     fn StartOperation(&self, _: Ref<IBindCtx>) -> Result<()> {
-        self.entry.apply(|| Ok(())).map_err(map_error)?;
+        let failed = |error| log_file_error("StartOperation", error);
+        self.entry.apply(|| Ok(())).map_err(failed)?;
         let deadline = self
             .entry
             .deadline()
@@ -395,7 +404,7 @@ impl IDataObjectAsyncCapability_Impl for ClipboardFileData_Impl {
             // EndOperation has no operation identifier. Even an aborted
             // successful StartOperation owns the slot until its matching End.
             if state.operation.is_some() {
-                return Err(map_error(ClipboardError::Busy));
+                return Err(failed(ClipboardError::Busy));
             }
             state.operation = Some(AsyncOperation {
                 lease: lease.clone(),
@@ -411,7 +420,7 @@ impl IDataObjectAsyncCapability_Impl for ClipboardFileData_Impl {
                     lease: lease.clone(),
                     reply,
                 })
-                .map_err(|_| map_error(ClipboardError::Busy))?;
+                .map_err(|_| failed(ClipboardError::Busy))?;
             let pending = lease.ended.clone();
             wait_pumping(&self.tokio, deadline, async move {
                 tokio::select! {
@@ -420,14 +429,14 @@ impl IDataObjectAsyncCapability_Impl for ClipboardFileData_Impl {
                     _ = pending.cancelled() => Err(ClipboardError::Gone),
                 }
             })?
-            .map_err(map_error)
+            .map_err(failed)
         };
         {
             let started = begin();
             let mut state = self.async_state.lock().unwrap();
             let started = started.and_then(|()| {
                 if lease.ended.is_cancelled() {
-                    Err(map_error(ClipboardError::Gone))
+                    Err(failed(ClipboardError::Gone))
                 } else {
                     Ok(())
                 }
@@ -480,7 +489,7 @@ impl IDataObjectAsyncCapability_Impl for ClipboardFileData_Impl {
 struct StreamState {
     reader: ClipboardFileReader,
     transfer: Option<Transfer>,
-    failed: bool,
+    failure: Option<HRESULT>,
 }
 
 impl StreamState {
@@ -512,28 +521,42 @@ impl Drop for Transfer {
 
 impl Transfer {
     fn next(&mut self, runtime: &tokio::runtime::Handle) -> io::Result<Option<Vec<u8>>> {
-        let mut chunks = self.chunks.take().ok_or(io::ErrorKind::UnexpectedEof)?;
-        let access = self.access.clone();
-        let (queue, chunk) = wait_pumping(
-            runtime,
-            access.deadline.min(Instant::now() + STREAM_IDLE),
-            async move {
-                let chunk = tokio::select! {
-                    biased;
-                    error = access.interrupted() => Err(error),
-                    chunk = chunks.recv() => Ok(chunk),
-                };
-                (chunks, chunk)
-            },
-        )
-        .map_err(io::Error::other)?;
-        self.chunks = Some(queue);
-        self.access.check().map_err(io::Error::other)?;
-        match chunk.map_err(io::Error::other)? {
-            Some(FileChunk::Data(chunk)) => Ok(Some(chunk)),
-            Some(FileChunk::Eof) => Ok(None),
-            None => Err(io::ErrorKind::UnexpectedEof.into()),
-        }
+        let mut next = || -> io::Result<_> {
+            let mut chunks = self.chunks.take().ok_or(io::ErrorKind::UnexpectedEof)?;
+            let access = self.access.clone();
+            let (queue, chunk) = wait_pumping(
+                runtime,
+                access.deadline.min(Instant::now() + STREAM_IDLE),
+                async move {
+                    let chunk = tokio::select! {
+                        biased;
+                        error = access.interrupted() => Err(error),
+                        chunk = chunks.recv() => Ok(chunk),
+                    };
+                    (chunks, chunk)
+                },
+            )
+            .map_err(io::Error::other)?;
+            self.chunks = Some(queue);
+            self.access.check().map_err(io::Error::other)?;
+            match chunk.map_err(io::Error::other)? {
+                Some(FileChunk::Data(chunk)) => Ok(Some(chunk)),
+                Some(FileChunk::Eof) => Ok(None),
+                None => Err(io::ErrorKind::UnexpectedEof.into()),
+            }
+        };
+        next().inspect_err(|error| {
+            let kind = format!("{:?}", error.kind());
+            let clipboard_error = error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<ClipboardError>());
+            let variant = clipboard_error.map(ToString::to_string);
+            warn_file_failure!(
+                "Transfer::next",
+                io_kind = kind.as_str(),
+                clipboard_error = variant.as_deref().unwrap_or("")
+            );
+        })
     }
 }
 
@@ -555,7 +578,16 @@ impl ClipboardFileStream {
         let access = Arc::new(
             self.entry
                 .start_file(self.paste.as_ref())
-                .inspect_err(|error| (self.rendered)(Err(*error)))?,
+                .inspect_err(|error| {
+                    warn_file_failure!(
+                        "start",
+                        variant = "access",
+                        clipboard_error = error.to_string().as_str(),
+                        index = self.index,
+                        size = self.size
+                    );
+                    (self.rendered)(Err(*error));
+                })?,
         );
         let cancel = CancellationToken::new();
         let (chunks, queue) = mpsc::channel(2);
@@ -569,7 +601,16 @@ impl ClipboardFileStream {
                 cancel: cancel.clone(),
                 verified: ack,
             })
-            .map_err(|_| ClipboardError::Busy)?;
+            .map_err(|_| {
+                warn_file_failure!(
+                    "start",
+                    variant = "request_queue",
+                    clipboard_error = "Busy",
+                    index = self.index,
+                    size = self.size
+                );
+                ClipboardError::Busy
+            })?;
         Ok(Transfer {
             access,
             cancel,
@@ -593,8 +634,8 @@ impl ClipboardFileStream {
         if buffer.is_null() {
             return E_POINTER;
         }
-        if state.failed {
-            return STG_E_READFAULT;
+        if let Some(failure) = state.failure {
+            return failure;
         }
         if state.reader.at_eof() {
             return S_FALSE;
@@ -630,10 +671,27 @@ impl ClipboardFileStream {
             Ok(())
         })();
         unsafe { write_if_present(read, total) };
-        if result.is_err() {
-            state.failed = true;
+        if let Err(error) = result {
+            let clipboard_error = error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<ClipboardError>());
+            let hresult = clipboard_error
+                .copied()
+                .map_or(STG_E_READFAULT, map_hresult);
+            let kind = format!("{:?}", error.kind());
+            let variant = clipboard_error.map(ToString::to_string);
+            warn_file_failure!(
+                "read_into",
+                io_kind = kind.as_str(),
+                clipboard_error = variant.as_deref().unwrap_or(""),
+                hresult = hresult.0 as u32,
+                index = self.index,
+                size = self.size,
+                total = total
+            );
+            state.failure = Some(hresult);
             state.transfer.take();
-            STG_E_READFAULT
+            hresult
         } else if total == count {
             S_OK
         } else {
@@ -646,11 +704,25 @@ impl ISequentialStream_Impl for ClipboardFileStream_Impl {
     fn Read(&self, buffer: *mut c_void, count: u32, read: *mut u32) -> HRESULT {
         let Ok(mut state) = self.state.try_lock() else {
             unsafe { write_if_present(read, 0) };
+            warn_file_failure!(
+                "Read",
+                variant = "stream_lock",
+                hresult = STG_E_READFAULT.0 as u32,
+                index = self.index,
+                size = self.size
+            );
             return STG_E_READFAULT;
         };
         let result = unsafe { self.read_into(&mut state, buffer, count, read) };
         if result.is_ok() {
             state.acknowledge();
+        } else {
+            warn_file_failure!(
+                "Read",
+                hresult = result.0 as u32,
+                index = self.index,
+                size = self.size
+            );
         }
         result
     }
@@ -698,6 +770,13 @@ impl IStream_Impl for ClipboardFileStream_Impl {
                 write_if_present(read, 0);
                 write_if_present(written, 0);
             }
+            warn_file_failure!(
+                "CopyTo",
+                variant = "stream_lock",
+                hresult = STG_E_READFAULT.0 as u32,
+                index = self.index,
+                size = self.size
+            );
             return Err(STG_E_READFAULT.into());
         };
         let result = unsafe {
@@ -712,12 +791,20 @@ impl IStream_Impl for ClipboardFileStream_Impl {
                 (hr, got)
             })
         };
+        if let Err(error) = &result {
+            warn_file_failure!(
+                "CopyTo",
+                hresult = error.code().0 as u32,
+                index = self.index,
+                size = self.size
+            );
+        }
         if result.is_ok() {
             state.acknowledge();
         } else if let Some(mut transfer) = state.transfer.take() {
             // A read error already removed its transfer. Here the destination
             // rejected a write, so let the relay record it before dropping the receipt.
-            state.failed = true;
+            state.failure = Some(STG_E_READFAULT);
             if transfer.verified.is_some() {
                 transfer.access.fail(ClipboardError::Write);
                 transfer.verified.take();
@@ -795,6 +882,16 @@ fn map_hresult(error: ClipboardError) -> HRESULT {
 
 fn map_error(error: ClipboardError) -> windows::core::Error {
     windows::core::Error::new(map_hresult(error), error.diagnostic_summary())
+}
+
+fn log_file_error(operation: &'static str, error: ClipboardError) -> windows::core::Error {
+    let mapped = map_error(error);
+    warn_file_failure!(
+        operation,
+        clipboard_error = error.to_string().as_str(),
+        hresult = mapped.code().0 as u32
+    );
+    mapped
 }
 
 fn temporary_backing() -> io::Result<std::fs::File> {

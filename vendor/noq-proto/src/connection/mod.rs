@@ -3146,6 +3146,7 @@ impl Connection {
         let path = self.paths.get(&path_id)?;
         let mut stats = self.path_stats.get(path_id).unwrap_or_default();
         stats.rtt = path.data.rtt.get();
+        stats.min_rtt = path.data.rtt.min_measured();
         stats.probe_timeout = self.pto(SpaceKind::Data, path_id);
         stats.pto_count = path.data.pto_count;
         stats.acknowledgment = path.data.acknowledgment;
@@ -7262,6 +7263,7 @@ impl Connection {
         // ACK_FREQUENCY
         if !scheduling_info.is_abandoned
             && scheduling_info.may_send_data
+            && frame::AckFrequency::SIZE_BOUND <= builder.frame_space_remaining()
             && mem::replace(&mut space.pending.ack_frequency, false)
         {
             let sequence_number = self.ack_frequency.next_sequence_number();
@@ -8096,6 +8098,50 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn path_mtu(&self, path_id: PathId) -> u16 {
         self.path_data(path_id).current_mtu()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ack_frequency_test_delay(&mut self, delay: Duration) {
+        Arc::make_mut(&mut self.config)
+            .ack_frequency_config
+            .as_mut()
+            .unwrap()
+            .max_ack_delay(Some(delay));
+    }
+
+    /// Constrain a single 1-RTT transmit to exactly the size of its pending ACK.
+    #[cfg(test)]
+    pub(crate) fn transmit_with_only_ack_space(
+        &mut self,
+        now: Instant,
+        buf: &mut Vec<u8>,
+    ) -> Transmit {
+        let path = PathId::ZERO;
+        assert!(!self.is_multipath_negotiated());
+        let pns = self.spaces[SpaceId::Data].for_path(path);
+        pns.pending_acks.set_immediate_ack_required();
+        assert!(pns.pending_acks.can_send());
+        let delay = pns.pending_acks.ack_delay(now).as_micros() as u64
+            >> TransportParameters::default().ack_delay_exponent.into_inner();
+        use crate::coding::Encodable as _;
+        let mut ack = Vec::new();
+        frame::Ack::encoder(
+            delay,
+            pns.pending_acks.ranges(),
+            self.receiving_ecn.then_some(&pns.ecn_counters),
+        )
+        .encode(&mut ack);
+        let pn = pns.peek_tx_number();
+        let packet_size = u16::try_from(self.predict_1rtt_overhead(pn, path) + ack.len()).unwrap();
+
+        let mtud = mem::replace(
+            &mut self.path_data_mut(path).mtud,
+            mtud::MtuDiscovery::disabled(packet_size, packet_size),
+        );
+        let transmit = self.poll_transmit(now, NonZeroUsize::MIN, buf).unwrap();
+        self.path_data_mut(path).mtud = mtud;
+        assert_eq!(transmit.size, usize::from(packet_size));
+        transmit
     }
 
     /// Triggers path validation on all paths

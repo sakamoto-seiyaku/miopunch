@@ -25,12 +25,26 @@ use crate::{
     service_policy::{Service, ServiceAccess, now},
 };
 
+mod motion;
+mod perf;
+
+#[cfg(any(windows, test))]
+use crate::native_member_services::ServiceDatagramSender;
+#[cfg(any(windows, test))]
+use motion::{DATAGRAM_BYTES, MotionTx};
+use motion::{DatagramInbox, MotionFence, MotionRx};
+
+fn disabled(value: &bool) -> bool {
+    !value
+}
+
 const WRITE_BUDGET: Duration = Duration::from_secs(1);
 const SERVICE: Service = Service::DesktopInput;
 const GRANT_INTERVAL: Duration = Duration::from_millis(200);
 const INPUT_FRESHNESS: Duration = Duration::from_millis(600);
 const FOCUS_TIMEOUT: Duration = Duration::from_secs(2);
 const STANDBY_INTERVAL: Duration = Duration::from_secs(1);
+const MOTION_STALL_WINDOW: Duration = Duration::from_millis(150);
 const ESCAPE_KEY: PhysicalKey = PhysicalKey {
     page: 7,
     usage: 0x29,
@@ -69,6 +83,52 @@ impl InputGrants {
     }
 }
 
+struct MotionStall {
+    at: Point,
+    since: Instant,
+    last: Instant,
+    batches: u32,
+    distance: u64,
+}
+
+impl MotionStall {
+    fn observe(stall: &mut Option<Self>, at: Point, delta: Point, now: Instant) -> bool {
+        if stall.as_ref().is_some_and(|previous| {
+            previous.at != at || now.duration_since(previous.last) > MOTION_STALL_WINDOW
+        }) {
+            *stall = None;
+        }
+        let stall = stall.get_or_insert(Self {
+            at,
+            since: now,
+            last: now,
+            batches: 0,
+            distance: 0,
+        });
+        stall.last = now;
+        stall.batches += 1;
+        stall.distance += u64::from(delta.x.unsigned_abs()) + u64::from(delta.y.unsigned_abs());
+        let elapsed = now.duration_since(stall.since);
+        if stall.batches < 4 || stall.distance < 48 || elapsed < MOTION_STALL_WINDOW {
+            return false;
+        }
+        let elapsed_ms = elapsed.as_millis() as u64;
+        tracing::warn!(
+            stuck_batches = stall.batches,
+            stuck_distance = stall.distance,
+            elapsed_ms,
+            "desktop_input_motion_blocked"
+        );
+        crate::connection_coordinator::connection_diagnostic::emit_link(serde_json::json!({
+            "event": "desktop_input_motion_blocked",
+            "stuck_batches": stall.batches,
+            "stuck_distance": stall.distance,
+            "elapsed_ms": elapsed_ms,
+        }));
+        true
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DesktopInputStatus {
     pub capable: bool,
@@ -81,6 +141,8 @@ pub struct DesktopInputStatus {
     pub drag: DesktopDragStatus,
     pub arrangement: Option<Arrangement>,
     pub layout_version: Option<DesktopLayoutVersion>,
+    /// Peers still awaiting confirmation of a layout authored here.
+    pub layout_pending_peers: Option<usize>,
     pub controlling: Option<VerifyingKey>,
     pub controlled_by: Option<VerifyingKey>,
     pub permitted_members: BTreeSet<VerifyingKey>,
@@ -100,6 +162,7 @@ pub enum DesktopInputEndReason {
     Suspended,
     DesktopStream,
     DisplayChanged,
+    MotionBlocked,
     AckTimeout,
     Disconnected,
     PeerReleased,
@@ -194,12 +257,15 @@ impl Approach {
 struct EntryGeometry {
     layout: (u64, VerifyingKey),
     approach: Approach,
+    #[serde(default, skip_serializing_if = "disabled")]
+    motion_datagrams: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 enum Request {
     Describe,
     DescribeLayout,
+    DescribeLayoutRevision,
     Arrange(SavedLayout),
     HoldDroppedFile {
         id: String,
@@ -242,13 +308,17 @@ enum Reply {
     Holding,
     Monitors(Vec<Rect>),
     LayoutMonitors(Vec<Rect>),
+    LayoutRevision(u64),
     Arranged,
+    LayoutTooOld(u64),
     DropFinished(Result<crate::file_transfer::FileReceipt, crate::file_transfer::FileError>),
     Accepted {
         gesture: u64,
         focus: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         monitors: Option<Vec<Rect>>,
+        #[serde(default, skip_serializing_if = "disabled")]
+        motion_datagrams: bool,
     },
     Rejected,
     Declined(DesktopInputIssue),
@@ -270,6 +340,9 @@ enum Event {
     Aborted {
         focus: u64,
         issue: DesktopInputIssue,
+        // Older receivers of this event still release on PermissionDenied.
+        #[serde(default, skip_serializing_if = "disabled")]
+        motion_blocked: bool,
     },
     Grant {
         focus: u64,
@@ -281,6 +354,8 @@ enum Event {
         grant: u64,
         sequence: u64,
         held: HeldInput,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        motion_epoch: Option<u16>,
     },
     Ack {
         focus: u64,
@@ -291,6 +366,8 @@ enum Event {
         grant: u64,
         sequence: u64,
         input: Input,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        motion_fence: Option<MotionFence>,
     },
     Edge {
         focus: u64,
@@ -411,22 +488,6 @@ struct CaptureQueueState {
 impl CaptureQueue {
     pub(crate) fn push(&self, event: Capture) -> bool {
         let mut state = self.state.lock().unwrap();
-        if let Capture::Event {
-            generation,
-            captured_at,
-            input: Input::Motion(delta),
-        } = &event
-            && let Some(Capture::Event {
-                generation: previous,
-                captured_at: first,
-                input: Input::Motion(total),
-            }) = state.events.back_mut()
-            && generation == previous
-            && captured_at.saturating_duration_since(*first) <= Duration::from_millis(8)
-        {
-            *total = total.translated(*delta);
-            return true;
-        }
         if state.events.len() == 256 {
             if event.is_motion() {
                 return true;
@@ -451,12 +512,35 @@ impl CaptureQueue {
 
     async fn recv(&self) -> Capture {
         loop {
-            let ready = self.ready.notified();
+            let notified = self.ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(event) = self.state.lock().unwrap().events.pop_front() {
                 return event;
             }
-            ready.await;
+            notified.await;
         }
+    }
+
+    // Drain only the events already queued behind the first motion. Leave
+    // discrete input and other capture generations at the front for recv().
+    fn drain_motion(&self, generation: u64, mut delta: Point) -> (Point, u64) {
+        let mut state = self.state.lock().unwrap();
+        let mut merged = 0;
+        while let Some(Capture::Event {
+            generation: next,
+            input: Input::Motion(queued),
+            ..
+        }) = state.events.front()
+        {
+            if *next != generation {
+                break;
+            }
+            delta = delta.translated(*queued);
+            state.events.pop_front();
+            merged += 1;
+        }
+        (delta, merged)
     }
 
     #[cfg(any(windows, test))]
@@ -517,7 +601,9 @@ pub(crate) trait DesktopHost: Send + Sync {
     fn held_input(&self) -> (Instant, HeldInput);
     fn receive_route(&self, generation: u64, cancellation: FocusStop) -> bool;
     fn resume_local(&self, generation: u64);
+    /// Absolute placement for entering or returning focus, not captured motion.
     fn place(&self, point: Point) -> io::Result<()>;
+    /// Motion carries relative hardware deltas; the host applies its pointer policy.
     fn inject(&self, event: Input) -> io::Result<()>;
     fn release(&self, event: Input);
 }
@@ -630,6 +716,8 @@ struct State {
     inbound_standby: BTreeMap<VerifyingKey, CancellationToken>,
     drops_in_progress: usize,
     displays: BTreeMap<VerifyingKey, Vec<Rect>>,
+    observed_layout_revision: u64,
+    layout_acks: BTreeSet<VerifyingKey>,
     handoff_issue: Option<(VerifyingKey, DesktopInputIssue)>,
 }
 
@@ -706,6 +794,8 @@ impl NativeDesktopInput {
                 inbound_standby: BTreeMap::new(),
                 drops_in_progress: 0,
                 displays: BTreeMap::new(),
+                observed_layout_revision: 0,
+                layout_acks: BTreeSet::new(),
                 handoff_issue: None,
             }),
             stop: CancellationToken::new(),
@@ -757,6 +847,23 @@ impl NativeDesktopInput {
                 .as_ref()
                 .map(|layout| layout.arrangement.clone()),
             layout_version: state.settings.layout.as_ref().map(SavedLayout::version),
+            layout_pending_peers: state.access.as_ref().and_then(|access| {
+                let layout = state
+                    .settings
+                    .layout
+                    .as_ref()
+                    .filter(|l| l.author == access.local)?;
+                Some(
+                    layout
+                        .arrangement
+                        .placements()
+                        .iter()
+                        .filter(|p| {
+                            member_pair(access, p.node) && !state.layout_acks.contains(&p.node)
+                        })
+                        .count(),
+                )
+            }),
             controlling: focus
                 .filter(|focus| focus.direction == Direction::Outgoing)
                 .map(|focus| focus.peer),
@@ -792,7 +899,10 @@ impl NativeDesktopInput {
                     if state.focus.as_ref().is_some_and(|focus| focus.peer == peer) {
                         Self::end_focus(&mut state, DesktopInputEndReason::DesktopStream);
                     }
-                    if state.handoff_issue.is_some_and(|(target, _)| target == peer) {
+                    if state
+                        .handoff_issue
+                        .is_some_and(|(target, _)| target == peer)
+                    {
                         state.handoff_issue = None;
                     }
                     // The warm links remain ready when the window closes.
@@ -911,6 +1021,11 @@ impl NativeDesktopInput {
 
     fn save(&self, state: &mut State, settings: Settings) -> Result<(), ClientError> {
         crate::native_files::write_private_atomic(&self.path, &serde_json::to_vec(&settings)?)?;
+        if state.settings.layout.as_ref().map(SavedLayout::version)
+            != settings.layout.as_ref().map(SavedLayout::version)
+        {
+            state.layout_acks.clear();
+        }
         state.settings = settings;
         state.handoff_issue = None;
         Ok(())
@@ -1079,20 +1194,41 @@ impl NativeDesktopInput {
         {
             return Err("屏幕布局需要包含本机和当前网络的设备。".into());
         }
-        if arrangement.placements().len() > 2 {
-            let compatibility = futures_util::future::join_all(
-                arrangement
-                    .placements()
-                    .iter()
-                    .filter(|p| p.node != access.local)
-                    .map(|p| describe_display(resources, p.node, true, false)),
-            )
-            .await;
-            if compatibility.into_iter().any(|result| result.is_err()) {
-                return Err("保存多设备布局前，请让布局内的设备上线并升级 MioCube。".into());
+        let peers = || {
+            arrangement
+                .placements()
+                .iter()
+                .filter(|p| p.node != access.local)
+        };
+        // Ask the proposed participants, independent of who is in their
+        // existing arrangements. Old or offline peers need not answer for a
+        // two-device layout to be saved locally.
+        let revisions = futures_util::future::join_all(peers().map(|p| async move {
+            tokio::time::timeout(FOCUS_TIMEOUT, read_layout_revision(resources, p.node))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        }));
+        let compatibility = async {
+            if arrangement.placements().len() <= 2 {
+                return true;
             }
+            futures_util::future::join_all(
+                peers().map(|p| describe_display(resources, p.node, true, false)),
+            )
+            .await
+            .into_iter()
+            .all(|response| response.is_ok())
+        };
+        let (revisions, compatible) = tokio::join!(revisions, compatibility);
+        if !compatible {
+            return Err("保存多设备布局前，请让布局内的设备上线并升级 MioCube。".into());
         }
         let mut state = self.state.lock().unwrap();
+        state.observed_layout_revision = revisions
+            .into_iter()
+            .flatten()
+            .fold(state.observed_layout_revision, u64::max);
         let access = state
             .access
             .as_ref()
@@ -1112,6 +1248,7 @@ impl NativeDesktopInput {
             .layout
             .as_ref()
             .map_or(0, |layout| layout.revision)
+            .max(state.observed_layout_revision)
             .checked_add(1)
             .ok_or("desktop arrangement revision exhausted")?;
         let settings = Settings {
@@ -1131,12 +1268,12 @@ impl NativeDesktopInput {
         &self,
         peer: VerifyingKey,
         mut layout: SavedLayout,
-    ) -> Result<(), ClientError> {
+    ) -> Result<Reply, ClientError> {
         let mut state = self.state.lock().unwrap();
         let access = state
             .access
             .as_ref()
-            .filter(|access| member_pair(access, peer))
+            .filter(|access| state.host.is_some() && member_pair(access, peer))
             .ok_or("desktop arrangement requires membership")?;
         if layout.author != peer
             || layout.revision == 0
@@ -1151,13 +1288,19 @@ impl NativeDesktopInput {
             return Err("invalid desktop arrangement author or participants".into());
         }
         layout.arrangement = Arrangement::new(layout.arrangement.placements().to_vec())?;
-        if state
-            .settings
-            .layout
-            .as_ref()
-            .is_some_and(|current| current.version() >= layout.version())
+        if let Some(current) = &state.settings.layout
+            && current.version() >= layout.version()
         {
-            return Ok(());
+            // A lost acknowledgment can make an exact duplicate arrive.
+            return Ok(
+                if current.version() == layout.version()
+                    && current.arrangement == layout.arrangement
+                {
+                    Reply::Arranged
+                } else {
+                    Reply::LayoutTooOld(current.revision)
+                },
+            );
         }
         let settings = Settings {
             enabled: state.settings.enabled,
@@ -1165,17 +1308,16 @@ impl NativeDesktopInput {
         };
         self.save(&mut state, settings)?;
         Self::end_focus(&mut state, DesktopInputEndReason::LayoutChanged);
-        Ok(())
+        Ok(Reply::Arranged)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     async fn maintain_layout(
         self: Arc<Self>,
         runtime: std::sync::Weak<crate::native_client::NativeClientRuntime>,
     ) {
         let mut tick = tokio::time::interval(Duration::from_secs(3));
         let mut layout_version = None;
-        let mut arranged = BTreeSet::new();
         let mut policy_version = None;
         let mut synchronized = BTreeSet::new();
         loop {
@@ -1207,15 +1349,20 @@ impl NativeDesktopInput {
                             .map(|value| value.revision),
                         access.ledger.rule(access.local, SERVICE).revision,
                     );
-                    Some((access.local, layout, peers, policy))
+                    Some((
+                        access.local,
+                        layout,
+                        peers,
+                        policy,
+                        state.layout_acks.clone(),
+                    ))
                 })
             };
-            let Some((local, layout, peers, policy)) = context else {
+            let Some((local, layout, peers, policy, acknowledged)) = context else {
                 continue;
             };
             if layout_version != Some(layout.version()) {
                 layout_version = Some(layout.version());
-                arranged.clear();
                 synchronized.clear();
             }
             if policy_version != Some(policy) {
@@ -1226,22 +1373,31 @@ impl NativeDesktopInput {
                 let Some(runtime) = runtime.upgrade() else {
                     return;
                 };
-                if layout.author == local && !arranged.contains(&peer) {
+                if layout.author == local && !acknowledged.contains(&peer) {
                     let deliver = async {
                         let mut session = connect(&runtime.resources, peer).await?;
                         session
                             .write_control(&Request::Arrange(layout.clone()))
                             .await?;
-                        Ok::<_, ClientError>(matches!(
-                            session.read_control().await?,
-                            Reply::Arranged
-                        ))
+                        Ok::<_, ClientError>(session.read_control::<Reply>().await?)
                     };
                     tokio::select! {
                         _ = self.stop.cancelled() => return,
                         delivered = tokio::time::timeout(Duration::from_secs(4), deliver) => {
-                            if matches!(delivered, Ok(Ok(true))) {
-                                arranged.insert(peer);
+                            if let Ok(Ok(reply)) = delivered {
+                                let mut state = self.state.lock().unwrap();
+                                match reply {
+                                    Reply::LayoutTooOld(revision) => {
+                                        state.observed_layout_revision =
+                                            state.observed_layout_revision.max(revision);
+                                    }
+                                    Reply::Arranged if state.settings.layout.as_ref()
+                                        .is_some_and(|current| current.version() == layout.version()) =>
+                                    {
+                                        state.layout_acks.insert(peer);
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                     }
@@ -1595,6 +1751,7 @@ impl NativeDesktopInput {
     pub(crate) async fn receive(
         self: &Arc<Self>,
         transport: ServiceTransport,
+        datagrams: &tokio::sync::broadcast::Sender<bytes::Bytes>,
     ) -> Result<(), ClientError> {
         if !transport.is_member() {
             return Err("desktop input requires a member stream".into());
@@ -1692,7 +1849,8 @@ impl NativeDesktopInput {
                             .await??;
                         loop {
                             let ping = tokio::time::timeout(
-                                STANDBY_INTERVAL + FOCUS_TIMEOUT, stream.read_control::<()>(),
+                                STANDBY_INTERVAL + FOCUS_TIMEOUT,
+                                stream.read_control::<()>(),
                             )
                             .await;
                             if !matches!(ping, Ok(Ok(())))
@@ -1727,13 +1885,26 @@ impl NativeDesktopInput {
                 }
                 _ => Reply::Rejected,
             },
-            Request::Arrange(layout) => {
-                if !self.capability().0 || self.accept_layout(peer, layout).is_err() {
-                    Reply::Rejected
+            Request::DescribeLayoutRevision => {
+                let state = self.state.lock().unwrap();
+                if state.host.is_some()
+                    && state
+                        .access
+                        .as_ref()
+                        .is_some_and(|access| member_pair(access, peer))
+                {
+                    Reply::LayoutRevision(
+                        state
+                            .settings
+                            .layout
+                            .as_ref()
+                            .map_or(0, |layout| layout.revision),
+                    )
                 } else {
-                    Reply::Arranged
+                    Reply::Rejected
                 }
             }
+            Request::Arrange(layout) => self.accept_layout(peer, layout).unwrap_or(Reply::Rejected),
             Request::Enter {
                 gesture,
                 edge,
@@ -1741,9 +1912,20 @@ impl NativeDesktopInput {
                 file,
                 geometry,
             } => {
+                let inbox = geometry
+                    .as_ref()
+                    .is_some_and(|entry| entry.motion_datagrams)
+                    .then(|| datagrams.subscribe());
                 let selection = file.map(|file| DragSelection { items: vec![file] });
                 return self
-                    .enter(peer, stream, gesture, (edge, position), geometry, selection)
+                    .enter(
+                        peer,
+                        (stream, inbox),
+                        gesture,
+                        (edge, position),
+                        geometry,
+                        selection,
+                    )
                     .await;
             }
             Request::EnterSelection {
@@ -1758,10 +1940,14 @@ impl NativeDesktopInput {
                     read_selection(&mut stream, metadata_bytes),
                 )
                 .await??;
+                let inbox = geometry
+                    .as_ref()
+                    .is_some_and(|entry| entry.motion_datagrams)
+                    .then(|| datagrams.subscribe());
                 return self
                     .enter(
                         peer,
-                        stream,
+                        (stream, inbox),
                         gesture,
                         (edge, position),
                         geometry,
@@ -1778,7 +1964,7 @@ impl NativeDesktopInput {
     async fn enter(
         self: &Arc<Self>,
         peer: VerifyingKey,
-        mut stream: DataStream,
+        (mut stream, inbox): (DataStream, Option<DatagramInbox>),
         gesture: u64,
         (edge, position): (Edge, Option<EdgePosition>),
         geometry: Option<EntryGeometry>,
@@ -1835,7 +2021,7 @@ impl NativeDesktopInput {
                 let stop = lease.stop.clone();
                 let result = lease
                     .receive(
-                        stream,
+                        (stream, inbox),
                         gesture,
                         landing,
                         geometry.map(|entry| entry.approach),
@@ -1997,14 +2183,24 @@ async fn connect(
     resources: &ResourceEndpoint,
     peer: VerifyingKey,
 ) -> Result<DataStream, ClientError> {
+    Ok(connect_transport(resources, peer)
+        .await?
+        .stream(true)
+        .await?)
+}
+
+async fn connect_transport(
+    resources: &ResourceEndpoint,
+    peer: VerifyingKey,
+) -> Result<ServiceTransport, ClientError> {
     let address = member_address(peer)?;
-    let stream = resources
+    let transport = resources
         .connect_service(address, MemberService::DesktopInput)
         .await?;
-    if !stream.is_member() {
+    if !transport.is_member() {
         return Err("desktop input requires a member stream".into());
     }
-    Ok(stream.stream(true).await?)
+    Ok(transport)
 }
 
 fn member_address(peer: VerifyingKey) -> Result<EndpointAddr, ClientError> {
@@ -2022,6 +2218,20 @@ fn neighbours<'a>(
             && layout.shares_side(approach.desktop, placement.node, approach.edge))
         .then_some(placement.node)
     })
+}
+
+async fn read_layout_revision(
+    resources: &ResourceEndpoint,
+    peer: VerifyingKey,
+) -> Result<u64, ClientError> {
+    let mut stream = connect(resources, peer).await?;
+    stream
+        .write_control(&Request::DescribeLayoutRevision)
+        .await?;
+    match stream.read_control().await? {
+        Reply::LayoutRevision(revision) => Ok(revision),
+        _ => Err(DesktopInputIssue::Unavailable.into()),
+    }
 }
 
 async fn describe_display(
@@ -2116,6 +2326,7 @@ struct PreparedFocus {
     focus: u64,
     arrangement: Arrangement,
     modern: bool,
+    datagrams: Option<ServiceDatagramSender>,
 }
 
 #[cfg(any(windows, test))]
@@ -2136,7 +2347,9 @@ async fn prepare_focus(
         .and_then(|_| approach.crossing(&layout.arrangement))
         .filter(|crossing| crossing.target == peer);
     let edge = approach.edge.opposite();
-    let mut stream = connect(resources, peer).await?;
+    let transport = connect_transport(resources, peer).await?;
+    let datagrams = transport.datagram_sender(DATAGRAM_BYTES);
+    let mut stream = transport.stream(true).await?;
     let exchange = async {
         write_entry(
             &mut stream,
@@ -2146,6 +2359,7 @@ async fn prepare_focus(
             Some(EntryGeometry {
                 layout: layout.version(),
                 approach: approach.clone(),
+                motion_datagrams: datagrams.is_some(),
             }),
             selection,
         )
@@ -2155,12 +2369,14 @@ async fn prepare_focus(
                 gesture: confirmed,
                 focus,
                 monitors,
-            } if confirmed == gesture => Ok::<_, ClientError>((focus, monitors)),
+                motion_datagrams,
+            } if confirmed == gesture => Ok::<_, ClientError>((focus, monitors, motion_datagrams)),
             Reply::Declined(issue) => Err(issue.into()),
             _ => Err(Unavailable.into()),
         }
     };
-    let (focus, monitors) = tokio::time::timeout(FOCUS_TIMEOUT, exchange).await??;
+    let (focus, monitors, motion_datagrams) =
+        tokio::time::timeout(FOCUS_TIMEOUT, exchange).await??;
     let modern = monitors.is_some();
     let arrangement = match monitors {
         Some(monitors) => approach
@@ -2183,6 +2399,7 @@ async fn prepare_focus(
         focus,
         arrangement,
         modern,
+        datagrams: datagrams.filter(|_| motion_datagrams),
     })
 }
 
@@ -2367,6 +2584,7 @@ impl Lease {
             mut focus,
             arrangement,
             modern,
+            datagrams,
         } = prepared;
         let Some(point) = self.current_edge(&approach)? else {
             return Ok(());
@@ -2390,11 +2608,16 @@ impl Lease {
             }
         }
         self.arrangement = arrangement;
-        let mut sequence = 1;
+        let mut motion = MotionTx::new(datagrams);
         let mut paused = false;
         let mut snapshot_at = None;
         let mut grant = 0;
         let mut confirmed = Instant::now();
+        let watchdog = tokio::time::sleep_until((confirmed + FOCUS_TIMEOUT).into());
+        tokio::pin!(watchdog);
+        let mut report =
+            tokio::time::interval_at(tokio::time::Instant::now() + perf::INTERVAL, perf::INTERVAL);
+        report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut boundary: Option<Approach> = None;
         let owner = self.owner.clone();
         let host = self.host.clone();
@@ -2415,15 +2638,25 @@ impl Lease {
             let next = tokio::select! {
                 biased;
                 _ = self.stop.token.cancelled() => break,
-                _ = tokio::time::sleep_until((confirmed + FOCUS_TIMEOUT).into()) => {
+                _ = &mut watchdog => {
                     self.stop.end(DesktopInputEndReason::AckTimeout);
                     break;
                 },
+                _ = report.tick() => {
+                    motion.tick();
+                    continue;
+                },
                 event = read(&mut recv) => {
                     let event = event?;
-                    if let Event::Aborted { focus: aborted, issue } = event
+                    if let Event::Aborted { focus: aborted, issue, motion_blocked } = event
                         && aborted == focus
                     {
+                        if motion_blocked && issue == DesktopInputIssue::PermissionDenied {
+                            self.stop.end(DesktopInputEndReason::MotionBlocked);
+                            self.finish();
+                            send.finish()?;
+                            return Ok(());
+                        }
                         return Err(issue.into());
                     }
                     if let Event::Grant { focus: target, grant: next, resync } = event
@@ -2434,13 +2667,16 @@ impl Lease {
                             snapshot_at = Some(at);
                             held.dragging &= file.is_some();
                             if !held.dragging && file.take().is_some() { self.set_dragging(false); }
+                            if !paused { motion.perf.paused_count += 1; }
                             paused = false;
-                            Event::Resume { focus, grant: next, sequence, held }
+                            Event::Resume { focus, grant: next, sequence: motion.sequence,
+                                held, motion_epoch: motion.resume() }
                         } else {
                             Event::Ack { focus, grant: next }
                         };
-                        write(&mut send, &reply, &self.stop.token).await?;
+                        motion.write(&mut send, &reply, &self.stop.token).await?;
                         confirmed = Instant::now();
+                        watchdog.as_mut().reset((confirmed + FOCUS_TIMEOUT).into());
                         grant = next;
                         continue;
                     }
@@ -2506,6 +2742,9 @@ impl Lease {
                     } else {
                         None
                     };
+                    if !paused && confirmed.elapsed() < INPUT_FRESHNESS {
+                        motion.flush_fence(&mut send, (focus, grant), &self.stop.token).await?;
+                    }
                     let Some(point) = ask_yield(
                         &mut send, &mut recv, focus, next.peer, at.edge, monitors.clone(), &self.stop.token,
                     ).await? else { continue };
@@ -2533,7 +2772,10 @@ impl Lease {
                         self.arrangement = next.arrangement;
                         write(&mut pending.send, &Event::Commit { focus: pending.focus, point }, &self.stop.token).await?;
                         (send, recv, focus) = (pending.send, pending.recv, pending.focus);
-                        (sequence, paused, snapshot_at, grant, confirmed) = (1, false, None, 0, Instant::now());
+                        motion = MotionTx::new(pending.datagrams);
+                        report.reset();
+                        (paused, snapshot_at, grant, confirmed) = (false, None, 0, Instant::now());
+                        watchdog.as_mut().reset((confirmed + FOCUS_TIMEOUT).into());
                         boundary = None;
                         continue;
                     }
@@ -2547,11 +2789,10 @@ impl Lease {
                 event = captured.recv() => event,
             };
             match next {
-                Capture::Event {
-                    generation,
-                    captured_at,
-                    input,
-                } if generation == self.generation => {
+                Capture::Event { generation, captured_at, input } if generation == self.generation => {
+                    if matches!(input, Input::Motion(_)) {
+                        motion.perf.raw_events += 1;
+                    }
                     if snapshot_at.is_some_and(|at| captured_at <= at) {
                         continue;
                     }
@@ -2559,7 +2800,17 @@ impl Lease {
                         || captured_at.elapsed() >= INPUT_FRESHNESS
                         || confirmed.elapsed() >= INPUT_FRESHNESS
                     {
+                        if !paused {
+                            motion.perf.paused_count += 1;
+                        }
                         paused = true;
+                        continue;
+                    }
+                    if let Input::Motion(delta) = input {
+                        let (delta, merged) = captured.drain_motion(generation, delta);
+                        motion.perf.raw_events += merged;
+                        motion.perf.coalesced_events += merged;
+                        motion.send_motion(&mut send, (focus, grant), delta, &self.stop.token).await?;
                         continue;
                     }
                     if file.is_some()
@@ -2605,31 +2856,32 @@ impl Lease {
                     } else {
                         None
                     };
-                    let result = write(
-                        &mut send,
-                        &Event::Ordered {
-                            focus,
-                            grant,
-                            sequence,
-                            input,
-                        },
-                        &self.stop.token,
-                    )
-                    .await;
+                    let result = motion
+                        .discrete(&mut send, (focus, grant), input, &self.stop.token)
+                        .await;
                     if result.is_err()
                         && let Some(id) = released
                     {
                         self.owner.state.lock().unwrap().released.remove(&id);
                     }
                     result?;
-                    sequence = sequence
-                        .checked_add(1)
-                        .ok_or("desktop input sequence exhausted")?;
                 }
                 _ => {}
             }
         }
+        let flush = !paused
+            && confirmed.elapsed() < INPUT_FRESHNESS
+            && !matches!(
+                self.stop.reason(),
+                Some(DesktopInputEndReason::Returned | DesktopInputEndReason::PeerReleased)
+            );
         self.finish();
+        if flush {
+            let _ = motion
+                .flush_fence(&mut send, (focus, grant), &self.owner.stop)
+                .await;
+        }
+        drop(motion);
         notify_leave(&mut send, focus).await;
         Ok(())
     }
@@ -2647,7 +2899,7 @@ impl Lease {
 
     async fn receive(
         self,
-        mut stream: DataStream,
+        (mut stream, inbox): (DataStream, Option<DatagramInbox>),
         gesture: u64,
         landing: Point,
         mut approach: Option<Approach>,
@@ -2667,6 +2919,7 @@ impl Lease {
                 gesture,
                 focus,
                 monitors: approach.as_ref().map(|_| monitors.clone()),
+                motion_datagrams: inbox.is_some(),
             })
             .await?;
         let (mut send, mut recv) = stream.split();
@@ -2809,6 +3062,7 @@ impl Lease {
                     &Event::Aborted {
                         focus,
                         issue: handoff_issue(&error),
+                        motion_blocked: false,
                     },
                     &self.stop.token,
                 )
@@ -2831,9 +3085,17 @@ impl Lease {
         }
         let mut sequence = 1;
         let mut confirmed = Instant::now();
+        let watchdog = tokio::time::sleep_until((confirmed + FOCUS_TIMEOUT).into());
+        tokio::pin!(watchdog);
+        let mut report =
+            tokio::time::interval_at(tokio::time::Instant::now() + perf::INTERVAL, perf::INTERVAL);
+        report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut perf = perf::Rx::new(inbox.is_some());
+        let mut motion = inbox.map(MotionRx::new);
         let mut grants = InputGrants::new(confirmed, round_trip);
         let mut paused = false;
         let mut suppressed = HeldInput::default();
+        let mut stall = None;
         let mut boundary: Option<Approach> = None;
         #[cfg(any(windows, test))]
         let mut released_drag: Option<Box<dyn IncomingDrag>> = None;
@@ -2841,12 +3103,16 @@ impl Lease {
             tokio::time::interval_at((confirmed + GRANT_INTERVAL).into(), GRANT_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let event = tokio::select! {
+            let incoming = tokio::select! {
                 biased;
                 _ = self.stop.token.cancelled() => break,
-                _ = tokio::time::sleep_until((confirmed + FOCUS_TIMEOUT).into()) => {
+                _ = &mut watchdog => {
                     self.stop.end(DesktopInputEndReason::AckTimeout);
                     break;
+                },
+                _ = report.tick() => {
+                    perf.tick();
+                    continue;
                 },
                 _ = tick.tick() => {
                     let grant = grants.issue(Instant::now());
@@ -2854,254 +3120,317 @@ impl Lease {
                     write(&mut send, &Event::Grant { focus, grant, resync: paused }, &self.stop.token).await?;
                     continue;
                 }
-                received = read(&mut recv) => received?,
+                received = read(&mut recv) => Ok(received?),
+                delta = async { motion.as_mut().unwrap().receive(focus, &mut perf).await }, if motion.is_some() => Err(delta),
             };
-            match event {
-                Event::Yield {
-                    focus: leaving,
-                    target,
-                    edge,
-                    monitors,
-                } if can_switch && leaving == focus => {
-                    let pressed = self.pressed();
-                    let point = if boundary
-                        .as_ref()
-                        .is_some_and(|candidate| candidate.edge == edge)
-                        && pressed.keys.is_empty()
-                        && pressed.buttons.is_empty()
-                        && suppressed.keys.is_empty()
-                        && suppressed.buttons.is_empty()
-                    {
-                        let at = self.host.cursor()?;
-                        let proposed = Approach {
-                            desktop: self.local,
-                            edge,
-                            point: at,
-                            monitors: self.host.monitors()?,
-                        };
-                        self.arrangement
-                            .desktop(self.local)
-                            .filter(|local| local.monitors == proposed.monitors)
-                            .and_then(|_| {
-                                proposed.project(&self.layout.arrangement, target, monitors)
-                            })
-                            .map(|_| at)
-                    } else {
-                        None
-                    };
-                    if point.is_some() {
-                        self.release();
-                        self.host.resume_local(self.generation);
-                    }
-                    write(
-                        &mut send,
-                        &Event::Released { focus, point },
-                        &self.stop.token,
-                    )
-                    .await?;
-                    if point.is_some() {
-                        self.stop.end(DesktopInputEndReason::Returned);
-                        self.finish();
-                        send.finish()?;
-                        return Ok(());
-                    }
+            let (input, delta) = match incoming {
+                Err(None) => {
+                    motion = None;
+                    perf.transport = "stream";
+                    continue;
                 }
-                Event::Resume {
-                    focus: target,
-                    grant,
-                    sequence: next,
-                    held,
-                } if target == focus => {
-                    if next < sequence || !grants.fresh(grant, Instant::now()) {
-                        continue;
-                    }
-                    let pressed = self.pressed();
-                    for release in held.releases(&pressed.keys, &pressed.buttons) {
-                        self.inject(release)?;
-                    }
-                    #[cfg(any(windows, test))]
-                    if !held.dragging && drag.take().is_some() {
-                        self.set_dragging(false);
-                    }
-                    suppressed.keys = held.keys.difference(&pressed.keys).copied().collect();
-                    suppressed.buttons =
-                        held.buttons.difference(&pressed.buttons).copied().collect();
-                    confirmed = Instant::now();
-                    sequence = next;
-                    paused = false;
-                }
-                Event::Ack {
-                    focus: target,
-                    grant,
-                } if target == focus => {
-                    if !paused && grants.fresh(grant, Instant::now()) {
-                        confirmed = Instant::now();
-                    }
-                }
-                Event::Ordered {
-                    focus: target,
-                    grant,
-                    sequence: received,
-                    input,
-                } if target == focus => {
-                    // Never inject a click, keystroke or drop retained by a stalled stream.
-                    if paused || !grants.fresh(grant, Instant::now()) {
+                Err(Some(delta)) => {
+                    if paused || confirmed.elapsed() >= grants.valid_for {
                         paused = true;
                         continue;
                     }
-                    if received < sequence {
-                        continue;
-                    }
-                    if received != sequence {
-                        return Err("desktop input sequence has a gap".into());
-                    }
-                    sequence = sequence
-                        .checked_add(1)
-                        .ok_or("desktop input sequence exhausted")?;
-                    if suppressed.suppress(input) {
-                        continue;
-                    }
-                    #[cfg(any(windows, test))]
-                    if let Some(incoming) = &mut drag {
-                        match input {
-                            Input::Button {
-                                button: Button::Left,
-                                down: false,
-                            } => {
-                                if let Ok(at) = self.host.cursor() {
-                                    incoming.release(at, &self.stop);
-                                    released_drag = drag.take();
-                                } else {
-                                    self.owner.state.lock().unwrap().drop_error =
-                                        Some("File drop failed".into());
-                                    drag.take();
-                                }
-                                self.set_dragging(false);
-                                continue;
-                            }
-                            Input::Key {
-                                key: ESCAPE_KEY,
-                                down: true,
-                            } => {
-                                self.stop.end(DesktopInputEndReason::Escape);
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let Input::Motion(delta) = input {
-                        // OLE still needs the actual pointer at the latched position.
-                        #[cfg(any(windows, test))]
-                        if let Some(released) = &released_drag {
-                            if released.release_pending() {
-                                continue;
-                            }
-                            released_drag = None;
-                        }
-                        let cursor = self.host.cursor()?;
-                        let monitors = &self
-                            .arrangement
-                            .desktop(self.local)
-                            .ok_or(DesktopInputIssue::LayoutChanged)?
-                            .monitors;
-                        let attempted =
-                            leaving_edge(monitors, cursor, delta).map(|(edge, _, _)| edge);
-                        let (key_held, button_held) = self.move_pointer(cursor, delta)?;
-                        #[cfg(any(windows, test))]
-                        let dragging_file = drag.is_some();
-                        #[cfg(not(any(windows, test)))]
-                        let dragging_file = false;
-                        let can_cross =
-                            dragging_file || (!button_held && suppressed.buttons.is_empty());
-                        if let Some(edge) = attempted
-                            && can_cross
-                            && !can_switch
-                            && let Some(crossing) = self.arrangement.crossing(
-                                self.local,
-                                self.host.cursor()?,
-                                edge.outward(2),
-                            )
-                            && crossing.target == self.peer
-                        {
-                            #[cfg(any(windows, test))]
-                            drop(drag.take());
-                            self.release();
-                            self.stop.end(DesktopInputEndReason::Returned);
-                            write(
-                                &mut send,
-                                &Event::Edge {
-                                    focus,
-                                    edge: crossing.edge,
-                                    position: crossing.position,
-                                },
-                                &self.owner.stop,
-                            )
-                            .await?;
-                            break;
-                        }
-                        if can_switch {
-                            let at = self.host.cursor()?;
-                            let current = attempted
-                                .or_else(|| boundary.as_ref().map(|previous| previous.edge))
-                                .filter(|edge| {
-                                    can_cross
-                                        && !key_held
-                                        && suppressed.keys.is_empty()
-                                        && leaving_edge(monitors, at, edge.outward(2)).is_some()
-                                })
-                                .map(|edge| Approach {
-                                    desktop: self.local,
-                                    edge,
-                                    point: at,
-                                    monitors: monitors.clone(),
-                                })
-                                .filter(|approach| {
-                                    neighbours(&self.layout.arrangement, approach)
-                                        .next()
-                                        .is_some()
-                                });
-                            if boundary != current {
-                                write(
-                                    &mut send,
-                                    &Event::Boundary {
-                                        focus,
-                                        approach: current.clone(),
-                                    },
-                                    &self.stop.token,
-                                )
-                                .await?;
-                                boundary = current;
-                            }
-                        }
-                    } else {
-                        self.inject(input)?;
-                        if can_switch
-                            && matches!(
-                                input,
-                                Input::Key { down: true, .. } | Input::Button { down: true, .. }
-                            )
-                            && boundary.take().is_some()
-                        {
-                            write(
-                                &mut send,
-                                &Event::Boundary {
-                                    focus,
-                                    approach: None,
-                                },
-                                &self.stop.token,
-                            )
-                            .await?;
-                        }
-                    }
+                    (None, delta)
                 }
-                Event::Leave { focus: target } if target == focus => {
-                    self.stop.end(DesktopInputEndReason::PeerReleased);
+                Ok(event) => match event {
+                    Event::Yield {
+                        focus: leaving,
+                        target,
+                        edge,
+                        monitors,
+                    } if can_switch && leaving == focus => {
+                        let pressed = self.pressed();
+                        let point = if boundary
+                            .as_ref()
+                            .is_some_and(|candidate| candidate.edge == edge)
+                            && pressed.keys.is_empty()
+                            && pressed.buttons.is_empty()
+                            && suppressed.keys.is_empty()
+                            && suppressed.buttons.is_empty()
+                        {
+                            let at = self.host.cursor()?;
+                            let proposed = Approach {
+                                desktop: self.local,
+                                edge,
+                                point: at,
+                                monitors: self.host.monitors()?,
+                            };
+                            self.arrangement
+                                .desktop(self.local)
+                                .filter(|local| local.monitors == proposed.monitors)
+                                .and_then(|_| {
+                                    proposed.project(&self.layout.arrangement, target, monitors)
+                                })
+                                .map(|_| at)
+                        } else {
+                            None
+                        };
+                        if point.is_some() {
+                            self.release();
+                            self.host.resume_local(self.generation);
+                        }
+                        write(
+                            &mut send,
+                            &Event::Released { focus, point },
+                            &self.stop.token,
+                        )
+                        .await?;
+                        if point.is_some() {
+                            self.stop.end(DesktopInputEndReason::Returned);
+                            self.finish();
+                            send.finish()?;
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    Event::Resume {
+                        focus: target,
+                        grant,
+                        sequence: next,
+                        held,
+                        motion_epoch,
+                    } if target == focus => {
+                        if next < sequence || !grants.fresh(grant, Instant::now()) {
+                            continue;
+                        }
+                        stall = None;
+                        if let (Some(motion), Some(epoch)) = (&mut motion, motion_epoch) {
+                            motion.resume(epoch);
+                        }
+                        let pressed = self.pressed();
+                        for release in held.releases(&pressed.keys, &pressed.buttons) {
+                            self.inject(release)?;
+                        }
+                        #[cfg(any(windows, test))]
+                        if !held.dragging && drag.take().is_some() {
+                            self.set_dragging(false);
+                        }
+                        suppressed.keys = held.keys.difference(&pressed.keys).copied().collect();
+                        suppressed.buttons =
+                            held.buttons.difference(&pressed.buttons).copied().collect();
+                        confirmed = Instant::now();
+                        watchdog.as_mut().reset((confirmed + FOCUS_TIMEOUT).into());
+                        sequence = next;
+                        paused = false;
+                        continue;
+                    }
+                    Event::Ack {
+                        focus: target,
+                        grant,
+                    } if target == focus => {
+                        if !paused && grants.fresh(grant, Instant::now()) {
+                            confirmed = Instant::now();
+                            watchdog.as_mut().reset((confirmed + FOCUS_TIMEOUT).into());
+                        }
+                        continue;
+                    }
+                    Event::Ordered {
+                        focus: target,
+                        grant,
+                        sequence: received,
+                        input,
+                        motion_fence,
+                    } if target == focus => {
+                        // Never inject a click, keystroke or drop retained by a stalled stream.
+                        if paused || !grants.fresh(grant, Instant::now()) {
+                            paused = true;
+                            continue;
+                        }
+                        if received < sequence {
+                            continue;
+                        }
+                        if received != sequence {
+                            return Err("desktop input sequence has a gap".into());
+                        }
+                        sequence = sequence
+                            .checked_add(1)
+                            .ok_or("desktop input sequence exhausted")?;
+                        let recovered = match motion_fence {
+                            Some(fence) => motion
+                                .as_mut()
+                                .ok_or("unnegotiated desktop motion fence")?
+                                .reconcile(fence)?,
+                            None => Point::default(),
+                        };
+                        if motion_fence.is_some_and(|fence| fence.stream_only) {
+                            motion = None;
+                            perf.transport = "stream";
+                        }
+                        if let Input::Motion(delta) = input {
+                            perf.stream_motion(motion_fence.is_none());
+                            (None, recovered.translated(delta))
+                        } else {
+                            if recovered != Point::default() {
+                                perf.stream_motion(false);
+                            }
+                            (Some(input), recovered)
+                        }
+                    }
+                    Event::Leave { focus: target } if target == focus => {
+                        self.stop.end(DesktopInputEndReason::PeerReleased);
+                        break;
+                    }
+                    _ => return Err("invalid desktop input focus event".into()),
+                },
+            };
+            // OLE still needs the actual pointer at the latched position, but
+            // a reliable input sharing a motion fence must still be handled.
+            #[cfg(any(windows, test))]
+            let delta = if released_drag.as_ref().is_some_and(|drag| drag.release_pending()) {
+                stall = None;
+                Point::default()
+            } else {
+                released_drag = None;
+                delta
+            };
+            if delta != Point::default() {
+                let (before, at, attempted, key_held, button_held) =
+                    self.move_pointer(monitors, delta, &mut perf)?;
+                let step = Point::new(delta.x.signum(), delta.y.signum());
+                if input.is_some()
+                    || before != at
+                    || attempted.is_some()
+                    || !monitors
+                        .iter()
+                        .any(|monitor| monitor.contains(before.translated(step)))
+                {
+                    stall = None;
+                } else if MotionStall::observe(&mut stall, at, delta, Instant::now()) {
+                    self.stop.end(DesktopInputEndReason::MotionBlocked);
+                    self.finish();
+                    write(
+                        &mut send,
+                        &Event::Aborted {
+                            focus,
+                            issue: DesktopInputIssue::PermissionDenied,
+                            motion_blocked: true,
+                        },
+                        &self.owner.stop,
+                    )
+                    .await?;
+                    send.finish()?;
+                    return Ok(());
+                }
+                #[cfg(any(windows, test))]
+                let dragging_file = drag.is_some();
+                #[cfg(not(any(windows, test)))]
+                let dragging_file = false;
+                let can_cross = dragging_file || (!button_held && suppressed.buttons.is_empty());
+                if let Some(edge) = attempted
+                    && can_cross
+                    && !can_switch
+                    && let Some(crossing) =
+                        self.arrangement.crossing(self.local, at, edge.outward(1))
+                    && crossing.target == self.peer
+                {
+                    #[cfg(any(windows, test))]
+                    drop(drag.take());
+                    self.release();
+                    self.stop.end(DesktopInputEndReason::Returned);
+                    write(
+                        &mut send,
+                        &Event::Edge {
+                            focus,
+                            edge: crossing.edge,
+                            position: crossing.position,
+                        },
+                        &self.owner.stop,
+                    )
+                    .await?;
                     break;
                 }
-                _ => return Err("invalid desktop input focus event".into()),
+                if can_switch {
+                    let current = attempted
+                        .or_else(|| boundary.as_ref().map(|previous| previous.edge))
+                        .filter(|edge| {
+                            can_cross
+                                && !key_held
+                                && suppressed.keys.is_empty()
+                                && leaving_edge(monitors, at, edge.outward(1))
+                                    .is_some_and(|(actual, _, _)| actual == *edge)
+                        })
+                        .map(|edge| Approach {
+                            desktop: self.local,
+                            edge,
+                            point: at,
+                            monitors: monitors.clone(),
+                        })
+                        .filter(|approach| {
+                            neighbours(&self.layout.arrangement, approach)
+                                .next()
+                                .is_some()
+                        });
+                    if boundary != current {
+                        write(
+                            &mut send,
+                            &Event::Boundary {
+                                focus,
+                                approach: current.clone(),
+                            },
+                            &self.stop.token,
+                        )
+                        .await?;
+                        boundary = current;
+                    }
+                }
+            } else if input.is_some() {
+                stall = None;
+            }
+            if let Some(input) = input.filter(|input| !suppressed.suppress(*input)) {
+                #[cfg(any(windows, test))]
+                if let Some(incoming) = &mut drag {
+                    match input {
+                        Input::Button {
+                            button: Button::Left,
+                            down: false,
+                        } => {
+                            if let Ok(at) = self.host.cursor() {
+                                incoming.release(at, &self.stop);
+                                released_drag = drag.take();
+                            } else {
+                                self.owner.state.lock().unwrap().drop_error =
+                                    Some("File drop failed".into());
+                                drag.take();
+                            }
+                            self.set_dragging(false);
+                            continue;
+                        }
+                        Input::Key {
+                            key: ESCAPE_KEY,
+                            down: true,
+                        } => {
+                            self.stop.end(DesktopInputEndReason::Escape);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                self.inject(input)?;
+                if can_switch
+                    && matches!(
+                        input,
+                        Input::Key { down: true, .. } | Input::Button { down: true, .. }
+                    )
+                    && boundary.take().is_some()
+                {
+                    write(
+                        &mut send,
+                        &Event::Boundary {
+                            focus,
+                            approach: None,
+                        },
+                        &self.stop.token,
+                    )
+                    .await?;
+                }
             }
         }
         self.finish();
+        drop(perf);
         notify_leave(&mut send, focus).await;
         Ok(())
     }
@@ -3115,29 +3444,32 @@ impl Lease {
         Ok(self.host.place(at)?)
     }
 
-    fn move_pointer(&self, cursor: Point, delta: Point) -> Result<(bool, bool), ClientError> {
-        let state = self.owner.state.lock().unwrap();
+    fn move_pointer(
+        &self,
+        monitors: &[Rect],
+        delta: Point,
+        perf: &mut perf::Rx,
+    ) -> Result<(Point, Point, Option<Edge>, bool, bool), ClientError> {
+        let before = self.host.cursor()?;
+        // Only injection must be serialized with release. Cursor queries and
+        // edge detection need not hold up the desktop-input state lock.
+        let (key_held, button_held, started) = {
+            let state = self.owner.state.lock().unwrap();
+            if self.stop.token.is_cancelled() {
+                return Err("desktop control ended".into());
+            }
+            let pressed = &state.focus.as_ref().expect("focus owned by lease").pressed;
+            let started = Instant::now();
+            self.host.inject(Input::Motion(delta))?;
+            (!pressed.keys.is_empty(), !pressed.buttons.is_empty(), started)
+        };
+        perf.injected(started);
+        let after = self.host.cursor()?;
         if self.stop.token.is_cancelled() {
             return Err("desktop control ended".into());
         }
-        let monitors = &self
-            .arrangement
-            .desktop(self.local)
-            .expect("active local placement")
-            .monitors;
-        let next = cursor.translated(delta);
-        let at = if monitors.iter().any(|screen| screen.contains(next)) {
-            next
-        } else {
-            monitors
-                .iter()
-                .find(|screen| screen.contains(cursor))
-                .ok_or(DesktopInputIssue::DisplayChanged)?
-                .clamp(next)
-        };
-        self.host.place(at)?;
-        let pressed = &state.focus.as_ref().expect("focus owned by lease").pressed;
-        Ok((!pressed.keys.is_empty(), !pressed.buttons.is_empty()))
+        let edge = relative_edge(monitors, before, after, delta);
+        Ok((before, after, edge, key_held, button_held))
     }
 
     fn inject(&self, input: Input) -> Result<(), ClientError> {
@@ -3226,6 +3558,28 @@ impl Drop for Lease {
     }
 }
 
+fn relative_edge(monitors: &[Rect], before: Point, after: Point, delta: Point) -> Option<Edge> {
+    // The projected raw delta can select a corner, but native pointer speed
+    // determines whether Windows actually reached it. Probe one pixel beyond
+    // the observed cursor to distinguish an outer seam from a local monitor.
+    let at_edge = |edge: Edge| {
+        leaving_edge(monitors, after, edge.outward(1)).is_some_and(|(actual, _, _)| actual == edge)
+    };
+    leaving_edge(monitors, before, delta)
+        .map(|(edge, _, _)| edge)
+        .filter(|&edge| at_edge(edge))
+        .or_else(|| {
+            [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom]
+                .into_iter()
+                .find(|&edge| {
+                    let step = edge.outward(1);
+                    (step.x != 0 && step.x == delta.x.signum()
+                        || step.y != 0 && step.y == delta.y.signum())
+                        && at_edge(edge)
+                })
+        })
+}
+
 async fn notify_leave(send: &mut DataWriter, focus: u64) {
     let _ = tokio::time::timeout(WRITE_BUDGET, send.write_control(&Event::Leave { focus })).await;
     let _ = send.finish();
@@ -3266,7 +3620,8 @@ impl NativeClient {
         let runtime = self.runtime();
         runtime.require_ready()?;
         runtime.desktop_input.install(&runtime)?;
-        let _writer = crate::native_services::NativeServices::lock_policy_writer(&runtime.services).await;
+        let _writer =
+            crate::native_services::NativeServices::lock_policy_writer(&runtime.services).await;
         let node = runtime.node.lock().await;
         let mut service = runtime.services.lock().await;
         service
@@ -3321,7 +3676,8 @@ impl NativeClient {
     pub async fn set_desktop_input_enabled(&self, enabled: bool) -> Result<(), ClientError> {
         let runtime = self.runtime();
         runtime.require_ready()?;
-        let _writer = crate::native_services::NativeServices::lock_policy_writer(&runtime.services).await;
+        let _writer =
+            crate::native_services::NativeServices::lock_policy_writer(&runtime.services).await;
         let node = runtime.node.lock().await;
         let mut service = runtime.services.lock().await;
         let access = service.access_shared(&node)?;
@@ -3358,7 +3714,8 @@ impl NativeClient {
     ) -> Result<(), ClientError> {
         let runtime = self.runtime();
         runtime.require_ready()?;
-        let _writer = crate::native_services::NativeServices::lock_policy_writer(&runtime.services).await;
+        let _writer =
+            crate::native_services::NativeServices::lock_policy_writer(&runtime.services).await;
         let node = runtime.node.lock().await;
         let mut services = runtime.services.lock().await;
         let access = services.access_shared(&node)?;

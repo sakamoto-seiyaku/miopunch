@@ -3418,6 +3418,43 @@ fn setup_ack_frequency_test(max_ack_delay: Duration) -> (Pair, ConnectionHandle,
     (pair, client_ch, server_ch)
 }
 
+#[test]
+fn ack_frequency_waits_for_room_after_ack() {
+    let latency = Duration::from_millis(10);
+    let (mut pair, client_ch, server_ch) = setup_ack_frequency_test(Duration::from_millis(200));
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive_server();
+    pair.time += latency;
+    let now = pair.time;
+    pair.client.drive_incoming(now);
+    let mut events = pair.client.conn_events.remove(&client_ch).unwrap();
+
+    let client = pair.client_conn_mut(client_ch);
+    for event in events.drain(..) {
+        client.handle_event(event);
+    }
+    // Change the requested delay so the next poll schedules an ACK_FREQUENCY update.
+    client.set_ack_frequency_test_delay(Duration::from_millis(5));
+
+    let before = client.stats().frame_tx;
+    let mut buf = Vec::new();
+    let first = client.transmit_with_only_ack_space(now, &mut buf);
+    assert_eq!(client.stats().frame_tx.acks, before.acks + 1);
+    assert_eq!(client.stats().frame_tx.ack_frequency, before.ack_frequency);
+
+    let first_bytes = Bytes::from(mem::take(&mut buf));
+    let second = client.poll_transmit(now, NonZeroUsize::MIN, &mut buf).unwrap();
+    assert_eq!(client.stats().frame_tx.ack_frequency, before.ack_frequency + 1);
+
+    let received = pair.server_conn_mut(server_ch).stats().frame_rx;
+    pair.client.outbound.push_back((first, first_bytes));
+    pair.client.outbound.push_back((second, Bytes::from(buf)));
+    pair.drive();
+    let after = pair.server_conn_mut(server_ch).stats().frame_rx;
+    assert_eq!(after.acks, received.acks + 1);
+    assert_eq!(after.ack_frequency, received.ack_frequency + 1);
+}
+
 /// Verify that max ACK delay is counted from the first ACK-eliciting packet
 #[test]
 fn ack_frequency_ack_delayed_from_first_of_flight() {

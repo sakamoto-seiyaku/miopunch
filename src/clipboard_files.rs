@@ -2,14 +2,14 @@
 use crate::{
     clipboard::{
         ClipboardError, FileSelectionEntry, FileSelectionManifest, MAX_FILE_SELECTION_ENTRIES,
-        MAX_FILE_SELECTION_PATH_UTF16,
+        MAX_FILE_SELECTION_PATH_UTF16, warn_file_failure,
     },
     native_file_transfer::tree_fs,
 };
 use std::{
     collections::VecDeque,
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -93,7 +93,7 @@ impl PinnedFile {
         #[cfg(windows)]
         let file = {
             let handle = tree_fs::open_clipboard_reader(&self.handle.lock().unwrap())
-                .map_err(|_| ClipboardError::SourceUnavailable)?;
+                .map_err(|error| source_unavailable("open_stream", self.size(), error))?;
             Self {
                 handle: Arc::new(Mutex::new(handle)),
                 version: self.version,
@@ -109,10 +109,16 @@ impl PinnedFile {
         let handle = self.handle.lock().unwrap();
         let metadata = handle
             .metadata()
-            .map_err(|_| ClipboardError::SourceUnavailable)?;
+            .map_err(|error| source_unavailable("validate_version", self.size(), error))?;
         let version = tree_fs::FileVersion::from_handle(&handle, &metadata)
-            .map_err(|_| ClipboardError::SourceUnavailable)?;
+            .map_err(|error| source_unavailable("validate_version", self.size(), error))?;
         if version != self.version {
+            warn_file_failure!(
+                "validate_version",
+                variant = "version_changed",
+                clipboard_error = "SourceUnavailable",
+                size = self.size()
+            );
             return Err(ClipboardError::SourceUnavailable);
         }
         Ok(())
@@ -124,8 +130,31 @@ impl PinnedFile {
         handle
             .seek(SeekFrom::Start(offset))
             .and_then(|_| handle.read(buffer))
-            .map_err(|_| ClipboardError::SourceUnavailable)
+            .map_err(|error| source_unavailable("read_at", self.size(), error))
     }
+}
+
+fn source_unavailable(operation: &'static str, size: u64, error: io::Error) -> ClipboardError {
+    let kind = format!("{:?}", error.kind());
+    #[cfg(windows)]
+    if let Some(code) = error.raw_os_error() {
+        let hresult = windows::core::HRESULT::from_win32(code as u32).0 as u32;
+        warn_file_failure!(
+            operation,
+            clipboard_error = "SourceUnavailable",
+            io_kind = kind.as_str(),
+            hresult = hresult,
+            size = size
+        );
+        return ClipboardError::SourceUnavailable;
+    }
+    warn_file_failure!(
+        operation,
+        clipboard_error = "SourceUnavailable",
+        io_kind = kind.as_str(),
+        size = size
+    );
+    ClipboardError::SourceUnavailable
 }
 
 impl ScannedSelection {

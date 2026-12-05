@@ -2132,6 +2132,9 @@ pub(crate) struct AckFrequency {
 }
 
 impl AckFrequency {
+    /// Worst-case encoded size: 2-byte frame type (`0xaf`) + four 8-byte `VarInt`s.
+    pub(crate) const SIZE_BOUND: usize = 2 + 8 + 8 + 8 + 8;
+
     const fn get_type(&self) -> FrameType {
         FrameType::AckFrequency
     }

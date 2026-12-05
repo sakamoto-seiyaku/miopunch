@@ -9,7 +9,9 @@ use miopunch_native_probe::{
 };
 use p2panda_auth::Access;
 #[cfg(any(windows, test))]
-use miopunch_native_probe::{management_auth::NetworkAnchor, native_client::EndpointId};
+use miopunch_native_probe::{
+    management_auth::NetworkAnchor, native_client::{EndpointId, LinkThroughputMode},
+};
 use std::{
     net::Ipv4Addr,
     path::PathBuf,
@@ -109,6 +111,10 @@ pub enum Action {
     StartPing(NetworkAnchor, EndpointId),
     #[cfg(any(windows, test))]
     StopPing(NetworkAnchor, EndpointId),
+    #[cfg(any(windows, test))]
+    StartThroughput(NetworkAnchor, EndpointId, LinkThroughputMode),
+    #[cfg(any(windows, test))]
+    StopThroughput(NetworkAnchor, EndpointId),
     #[cfg(any(windows, test))]
     MemberDataRelayEnabled(bool),
     #[cfg(windows)]
@@ -360,6 +366,13 @@ impl Controller {
             #[cfg(any(windows, test))]
             Action::StopPing(network, peer) => self.links.stop_ping(&self.state, network, peer),
             #[cfg(any(windows, test))]
+            Action::StartThroughput(network, peer, mode) => {
+                let client = self.client.clone().ok_or("节点尚未打开")?;
+                self.links.start_throughput(client, self.state.clone(), network, peer, mode);
+            }
+            #[cfg(any(windows, test))]
+            Action::StopThroughput(network, peer) => self.links.stop_throughput(&self.state, network, peer),
+            #[cfg(any(windows, test))]
             Action::MemberDataRelayEnabled(enabled) => {
                 self.client()?.set_member_data_relay_enabled(enabled).await?;
             }
@@ -511,7 +524,7 @@ impl Controller {
     #[cfg(windows)]
     async fn close(&mut self) -> Result<(), ClientError> {
         self.desktop_stream.close().await;
-        self.links.stop_pings().await;
+        self.links.stop_probes().await;
         if let Some(sync) = self.sync_job.take() {
             sync.abort();
             let _ = sync.await;

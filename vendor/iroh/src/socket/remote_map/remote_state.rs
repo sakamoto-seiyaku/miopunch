@@ -310,6 +310,7 @@ struct MemberPaths {
     direct_split: DirectSplit,
     response_deadlines: FxHashMap<SocketAddr, Instant>,
     network_changed_at: FxHashMap<PathId, Instant>,
+    network_change_generation: u64,
     new_path_probes: FxHashMap<PathId, (Instant, noq::PathProbe)>,
 }
 
@@ -333,6 +334,7 @@ impl MemberPaths {
             direct_split: DirectSplit::default(),
             response_deadlines: FxHashMap::default(),
             network_changed_at: FxHashMap::default(),
+            network_change_generation: 0,
             new_path_probes: FxHashMap::default(),
         }
     }
@@ -1812,6 +1814,8 @@ impl RemoteStateActor {
                             }
                         }
                     }
+                    member.network_change_generation =
+                        member.network_change_generation.wrapping_add(1);
                     member.new_path_probes.retain(|id, _| !affected_paths.contains(id));
                 }
             }
@@ -3865,6 +3869,17 @@ impl<'a> PathSelectionContext<'a> {
         matches!(&self.source, PathsSource::Connection(state) if state.member_paths.is_some())
     }
 
+    /// Monotonic generation bumped whenever an access-network change affects this member connection.
+    pub fn member_network_generation(&self) -> u64 {
+        match &self.source {
+            PathsSource::Connection(state) => state
+                .member_paths
+                .as_ref()
+                .map_or(0, |member| member.network_change_generation),
+            _ => 0,
+        }
+    }
+
     /// Select using iroh's biased RTT and hysteresis, with optional application
     /// transport tiers. A lower tier number takes precedence.
     pub fn select_biased_rtt(
@@ -4074,6 +4089,12 @@ impl<'a> PathSelectionData<'a> {
         }
     }
 
+    /// Stable `(connection_id, path_id)` key for stateful path selectors.
+    pub fn member_path_key(&self) -> Option<(usize, u32)> {
+        self.original_id()
+            .map(|(conn_id, path_id)| (conn_id, path_id.as_u32()))
+    }
+
     fn live(
         network_path: &'a transports::PathBinding,
         path_id: PathId,
@@ -4217,6 +4238,15 @@ impl PathSelection {
         ));
         if let StatsSource::Live { path_id, conn } = &path.source {
             self.original = Some((conn.stable_id(), *path_id));
+        }
+    }
+
+    /// Appends a qualified direct path to the member stream-distribution set.
+    pub fn push_stream_path(&mut self, path: &PathSelectionData<'_>) {
+        if let Some(id) = path.original_id()
+            && !self.stream_paths.contains(&id)
+        {
+            self.stream_paths.push(id);
         }
     }
 

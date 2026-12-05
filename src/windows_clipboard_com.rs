@@ -1,4 +1,5 @@
 //! Shared Windows Shell data-object and read-only stream conventions.
+use crate::clipboard::warn_file_failure;
 use std::ffi::c_void;
 use windows::{
     Win32::{
@@ -16,7 +17,8 @@ use windows::{
             Ole::ReleaseStgMedium,
         },
         UI::Shell::{
-            FD_ATTRIBUTES, FD_FILESIZE, FD_UNICODE, FILEDESCRIPTORW, FILEGROUPDESCRIPTORW,
+            FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI, FD_UNICODE, FILEDESCRIPTORW,
+            FILEGROUPDESCRIPTORW,
         },
     },
     core::{HRESULT, PCWSTR, PWSTR, Result},
@@ -46,7 +48,7 @@ pub(crate) fn shell_text(text: &str) -> [u16; 260] {
 
 pub(crate) fn file_descriptor(path: &str, directory: bool, size: u64) -> FILEDESCRIPTORW {
     let mut value = FILEDESCRIPTORW {
-        dwFlags: (FD_ATTRIBUTES.0 | FD_UNICODE.0) as u32,
+        dwFlags: (FD_ATTRIBUTES.0 | FD_PROGRESSUI.0 | FD_UNICODE.0) as u32,
         dwFileAttributes: if directory { 0x10 } else { 0x80 },
         cFileName: shell_text(path),
         ..Default::default()
@@ -57,6 +59,20 @@ pub(crate) fn file_descriptor(path: &str, directory: bool, size: u64) -> FILEDES
         value.nFileSizeLow = size as u32;
     }
     value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtual_file_descriptors_request_explorer_copy_progress() {
+        for directory in [false, true] {
+            let descriptor = file_descriptor("example", directory, 0x1_0000_0002);
+            assert_ne!(descriptor.dwFlags & FD_PROGRESSUI.0 as u32, 0);
+            assert_eq!(descriptor.dwFlags & FD_FILESIZE.0 as u32 != 0, !directory);
+        }
+    }
 }
 
 pub(crate) fn validate_format(format: &FORMATETC, tymed: u32) -> Result<()> {
@@ -209,7 +225,13 @@ pub(crate) fn wait_pumping<T: Send + 'static>(
 
     let raw = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
     if raw.is_null() {
-        return Err(windows::core::Error::from_thread());
+        let error = windows::core::Error::from_thread();
+        warn_file_failure!(
+            "wait_pumping",
+            variant = "create_event",
+            hresult = error.code().0 as u32
+        );
+        return Err(error);
     }
     let event = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw) });
     let signal = event.clone();
@@ -225,9 +247,24 @@ pub(crate) fn wait_pumping<T: Send + 'static>(
         .min(u128::from(u32::MAX - 1)) as u32;
     if let Err(error) = unsafe { CoWaitForMultipleHandles(0, milliseconds, &[HANDLE(raw)]) } {
         task.abort();
+        warn_file_failure!(
+            "wait_pumping",
+            variant = "co_wait",
+            hresult = error.code().0 as u32
+        );
         return Err(error);
     }
-    receiver
-        .try_recv()
-        .map_err(|_| windows::core::Error::from(windows::Win32::Foundation::STG_E_READFAULT))
+    receiver.try_recv().map_err(|error| {
+        let variant = match error {
+            mpsc::TryRecvError::Empty => "empty",
+            mpsc::TryRecvError::Disconnected => "disconnected",
+        };
+        let hresult = windows::Win32::Foundation::STG_E_READFAULT;
+        warn_file_failure!(
+            "wait_pumping",
+            variant = variant,
+            hresult = hresult.0 as u32
+        );
+        windows::core::Error::from(hresult)
+    })
 }

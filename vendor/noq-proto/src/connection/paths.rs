@@ -84,7 +84,7 @@ impl PathId {
     }
 
     /// Get the underlying u32
-    pub(crate) fn as_u32(&self) -> u32 {
+    pub fn as_u32(&self) -> u32 {
         self.0
     }
 }
@@ -876,6 +876,11 @@ impl RttEstimator {
     /// Minimum RTT registered so far for this estimator.
     pub fn min(&self) -> Duration {
         self.min
+    }
+
+    /// Minimum RTT registered so far once at least one real RTT sample has been measured.
+    pub fn min_measured(&self) -> Option<Duration> {
+        self.smoothed.map(|_| self.min)
     }
 
     /// PTO computed as described in RFC9002#6.2.1.

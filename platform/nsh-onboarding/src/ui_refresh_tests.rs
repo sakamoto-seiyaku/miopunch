@@ -9,7 +9,8 @@ use miopunch_native_probe::{
     clipboard::{ClipboardCapability, ClipboardStatus, Format},
     file_transfer::{FileError, FileState, FileTaskStatus},
     native_client::{
-        FileShareItem, FileShareItemOutcome, FileShareStatus, MemberAcquisition, MemberLink,
+        FileShareItem, FileShareItemOutcome, FileShareStatus, LinkThroughputFailure,
+        LinkThroughputMode, LinkThroughputResult, MemberAcquisition, MemberLink,
         MemberLinkPath, MemberLinkSession, MemberLinks, MemberPathKind, MemberPathQuality,
         MemberPing, MemberPingFailure, MemberPingStage,
     },
@@ -265,12 +266,24 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
         #[cfg(target_os = "android")]
         recovery_exported: signal(false),
     };
+    let probe_result = LinkThroughputResult {
+        mode: LinkThroughputMode::QuicMulti,
+        streams: 4,
+        bytes: 412_000_000,
+        elapsed_ms: 5000,
+        mb_per_sec: 82.4,
+        mbps: 659.2,
+        path_kind: Some(MemberPathKind::Direct),
+        rtt: Some(Duration::from_millis(3)),
+        failure: None,
+    };
     let step = signal(0u32);
     element::set_interval(Duration::from_secs(1), move || {
         let next_step = step.get() + 1;
         step.set(next_step);
         ui.state.update(|snapshot| match next_step {
             1 => {
+                assert!(snapshot.links.begin_throughput(network, peer, 1, LinkThroughputMode::QuicMulti));
                 // Ping started -> round 1 completes over Relay path.
                 snapshot.links.set_test_ping_running(peer, 1);
                 let relay_links = MemberLinks {
@@ -309,6 +322,7 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                 assert!(snapshot.links.apply_ping_round(network, peer, 1, ping1, relay_links));
             }
             2 => {
+                snapshot.links.finish_throughput(network, peer, 1, probe_result.clone());
                 // Round 2 upgrades to Direct path and updates RTT synchronously.
                 let direct_links = MemberLinks {
                     network,
@@ -356,6 +370,7 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                 assert!(snapshot.links.apply_ping_round(network, peer, 1, ping2, direct_links));
             }
             3 => {
+                assert!(snapshot.links.begin_throughput(network, peer, 2, LinkThroughputMode::TcpMulti));
                 // Round 3 fails with a secret-tainted error; both Links tab and diagnostic strip must redact secrets.
                 let current = MemberLinks {
                     network,
@@ -405,6 +420,20 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                 };
                 assert!(snapshot.links.apply_ping_round(network, peer, 1, ping3, current));
             }
+            4 => {
+                assert!(snapshot.links.cancel_throughput(network, peer));
+                // A completion queued just before Stop must not replace the stopped state.
+                snapshot.links.finish_throughput(network, peer, 2, probe_result.clone());
+            }
+            5 => {
+                assert!(snapshot.links.begin_throughput(network, peer, 3, LinkThroughputMode::TcpSingle));
+                snapshot.links.finish_throughput(network, peer, 3, LinkThroughputResult {
+                    mode: LinkThroughputMode::TcpSingle,
+                    streams: 1,
+                    failure: Some(LinkThroughputFailure::TcpUnreachable),
+                    ..probe_result.clone()
+                });
+            }
             _ => {}
         });
     });
@@ -422,7 +451,7 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
 }
 
 #[test]
-fn manual_ping_updates_links_and_cross_tab_diagnostic_strip_without_destroying_controls() {
+fn ping_and_throughput_refresh_links_without_remounting_controls() {
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
     let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(720.0)));
@@ -434,7 +463,15 @@ fn manual_ping_updates_links_and_cross_tab_diagnostic_strip_without_destroying_c
     let ping_btn = find_press_node(&initial.items, "Ping");
     let devices_tab = find_press_node(&initial.items, "设备");
     let clipboard_tab = find_press_node(&initial.items, "剪贴板");
-    let preserved = [copy_btn, relay_btn, ping_btn, devices_tab, clipboard_tab];
+    let [tcp1, tcp4, udp1, udp4] = ["TCP 1流", "TCP 4流", "UDP 1流", "UDP 4流"]
+        .map(|label| find_press_node(&initial.items, label));
+    let preserved = [copy_btn, relay_btn, ping_btn, devices_tab, clipboard_tab, tcp1, tcp4, udp1, udp4];
+    assert!(core.component_event(udp4, EventKind::Press, &EventPayload::None));
+    assert!(matches!(
+        PING_ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap(),
+        Action::StartThroughput(_, _, LinkThroughputMode::QuicMulti)
+    ));
+
 
     // Clicking Ping emits StartPing action for the peer.
     assert!(core.component_event(ping_btn, EventKind::Press, &EventPayload::None));
@@ -450,6 +487,7 @@ fn manual_ping_updates_links_and_cross_tab_diagnostic_strip_without_destroying_c
     clock.advance_to(clock.now() + Duration::from_secs(1));
     core.run_component_tasks();
     let round1 = core.commit().expect("round 1 applied");
+    assert!(round1.items.iter().any(|item| matches!(item, MountItem::Text { text, .. } if text.text == "测速中(UDP 4流)…")));
     assert!(
         !round1
             .items
@@ -479,6 +517,7 @@ fn manual_ping_updates_links_and_cross_tab_diagnostic_strip_without_destroying_c
     clock.advance_to(clock.now() + Duration::from_secs(1));
     core.run_component_tasks();
     let round2 = core.commit().expect("round 2 applied");
+    assert!(round2.items.iter().any(|item| matches!(item, MountItem::Text { text, .. } if text.text == "测速(UDP 4流)：82.4 MB/s (659.2 Mb/s) · 5.0s · 412 MB")));
     assert!(
         !round2.items.iter().any(|item| {
             matches!(item, MountItem::Delete { id } if preserved.contains(id) || *id == expand_btn)
@@ -499,6 +538,7 @@ fn manual_ping_updates_links_and_cross_tab_diagnostic_strip_without_destroying_c
     clock.advance_to(clock.now() + Duration::from_secs(1));
     core.run_component_tasks();
     let round3 = core.commit().expect("round 3 applied");
+    assert!(round3.items.iter().any(|item| matches!(item, MountItem::Text { text, .. } if text.text == "测速中(TCP 4流)…")));
     let error_line = round3
         .items
         .iter()
@@ -532,6 +572,20 @@ fn manual_ping_updates_links_and_cross_tab_diagnostic_strip_without_destroying_c
         let rx = rx_guard.as_mut().expect("receiver present");
         let action = rx.try_recv().expect("StopPing action emitted");
         assert!(matches!(action, Action::StopPing(_, _)));
+    }
+
+    let stop = find_press_node(&round3.items, "停止测速");
+    assert!(core.component_event(stop, EventKind::Press, &EventPayload::None));
+    assert!(matches!(
+        PING_ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap(),
+        Action::StopThroughput(_, _)
+    ));
+    for expected in ["测速(TCP 4流)已停止", "测速(TCP 1流)失败：无法建立 TCP 直连；请检查对端防火墙和网络"] {
+        clock.advance_to(clock.now() + Duration::from_secs(1));
+        core.run_component_tasks();
+        let change = core.commit().expect("throughput changed");
+        assert!(change.items.iter().any(|item| matches!(item, MountItem::Text { text, .. } if text.text == expected)));
+        assert!(!change.items.iter().any(|item| matches!(item, MountItem::Delete { id } if preserved.contains(id))));
     }
 
     // Switch to Devices and Clipboard tabs: diagnostic strip stays mounted without deleting copy_btn.
@@ -1760,9 +1814,16 @@ fn clipboard_panel_refreshes_counters_formats_and_errors_without_destroying_cont
 }
 
 static INPUT_ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+static LAYOUT_ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+
+#[derive(Clone, PartialEq, Props)]
+struct DesktopInputFixture {
+    #[prop(default)]
+    layout_drag: bool,
+}
 
 #[component]
-fn DesktopInputDuringRefresh() -> impl IntoElement {
+fn DesktopInputDuringRefresh(props: DesktopInputFixture) -> impl IntoElement {
     use miopunch_native_probe::desktop_input::{
         Arrangement, DesktopDragStatus, DesktopInputEndReason, DesktopInputStatus, Placement,
         Point, Rect,
@@ -1775,13 +1836,19 @@ fn DesktopInputDuringRefresh() -> impl IntoElement {
     ];
     let [here, left, right] = ids.map(|id| id.parse().unwrap());
     let monitors = vec![Rect::new(0, 0, 1600, 900)];
+    let local_monitors = if props.layout_drag {
+        vec![Rect::new(0, 0, 3840, 2160), Rect::new(3840, 0, 6400, 1440)]
+    } else {
+        monitors.clone()
+    };
+    let right_x = Rect::bounds(&local_monitors).unwrap().right;
     let arrangement = Arrangement::new(
-        [(here, 0), (left, -1600), (right, 1600)]
+        [(here, 0), (left, -1600), (right, right_x)]
             .into_iter()
             .map(|(node, x)| Placement {
                 node,
                 offset: Point::new(x, 0),
-                monitors: monitors.clone(),
+                monitors: if node == here { local_monitors.clone() } else { monitors.clone() },
             })
             .collect(),
     )
@@ -1792,7 +1859,9 @@ fn DesktopInputDuringRefresh() -> impl IntoElement {
         available: true,
         standby: [left, right].into(),
         arrangement: Some(arrangement),
-        display_sizes: [(here, monitors)].into(),
+        layout_version: Some((1, here)),
+        layout_pending_peers: Some(2),
+        display_sizes: [(here, local_monitors)].into(),
         ..Default::default()
     };
     let initial = Snapshot {
@@ -1812,10 +1881,16 @@ fn DesktopInputDuringRefresh() -> impl IntoElement {
         ..Default::default()
     };
     static WORKER: OnceLock<Worker> = OnceLock::new();
+    static LAYOUT_WORKER: OnceLock<Worker> = OnceLock::new();
+    let (worker, actions) = if props.layout_drag {
+        (&LAYOUT_WORKER, &LAYOUT_ACTIONS)
+    } else {
+        (&WORKER, &INPUT_ACTIONS)
+    };
     let ui = Ui {
-        worker: WORKER.get_or_init(|| {
+        worker: worker.get_or_init(|| {
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-            *INPUT_ACTIONS.lock().unwrap() = Some(receiver);
+            *actions.lock().unwrap() = Some(receiver);
             Worker {
                 sender,
                 state: Arc::new(Mutex::new(Snapshot::default())),
@@ -1877,7 +1952,9 @@ fn desktop_input_refresh_keeps_selection_offset_and_force_reclaim_live_across_ta
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
     let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(760.0)));
-    core.mount_root(&element::Root::of::<DesktopInputDuringRefresh>());
+    core.mount_root(&element::Root::new::<DesktopInputDuringRefresh>(|| DesktopInputFixture {
+        layout_drag: false,
+    }));
     let initial = core.commit().expect("DesktopInput mounted");
     let [peer, right, force, edit, clipboard, copy, desktop_input] = [
         "右方设备",
@@ -2012,4 +2089,86 @@ fn desktop_input_refresh_keeps_selection_offset_and_force_reclaim_live_across_ta
         ));
         assert_eq!(suspension_removed, ready == 2);
     }
+}
+
+#[test]
+fn desktop_input_layout_drag_releases_and_saves_the_moved_tile() {
+    use nsh_core::{PointerType, ROOT_ID, TouchEvent, TouchPhase, TouchPoint};
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(950.0)));
+    core.mount_root(&element::Root::new::<DesktopInputDuringRefresh>(|| DesktopInputFixture {
+        layout_drag: true,
+    }));
+    let initial = core.commit().expect("DesktopInput mounted");
+    assert!(initial.items.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text == "布局 v1 · 2 台待同步"
+    )));
+    let edit = find_press_node(&initial.items, "编辑屏幕摆放");
+    assert!(core.component_event(edit, EventKind::Press, &EventPayload::None));
+    let editor = core.commit().expect("layout editor mounted");
+    let remote = editor.items.iter().find_map(|item| match item {
+        MountItem::Text { id, text, .. } if text.text == "右方设备" => Some(*id),
+        _ => None,
+    }).expect("right-hand tile label");
+    let tile = editor.items.iter().find_map(|item| match item {
+        MountItem::Insert { parent, child, .. } if *child == remote => Some(*parent),
+        _ => None,
+    }).expect("right-hand tile");
+    assert!(editor.items.iter().any(|item| matches!(
+        item, MountItem::Events { id, events } if *id == tile && events.contains(EventKind::Touch)
+    )));
+
+    for (phase, dx, dy, timestamp) in [
+        (TouchPhase::Start, 0.0, 0.0, 0.0),
+        (TouchPhase::Move, 4.0, 0.0, 0.016),
+        (TouchPhase::Move, 40.0, 12.0, 0.032),
+        (TouchPhase::End, 60.0, 24.0, 0.048),
+    ] {
+        let payload = EventPayload::Touch(Box::new(TouchEvent {
+            phase,
+            timestamp,
+            modifiers: Default::default(),
+            activated: None,
+            points: vec![TouchPoint {
+                id: 1,
+                target: tile,
+                path: if phase == TouchPhase::Start { vec![tile] } else { Vec::new() },
+                page: point(px(500.0 + dx), px(350.0 + dy)),
+                location: point(px(20.0 + dx), px(20.0 + dy)),
+                changed: true,
+                pointer_type: PointerType::Mouse,
+                pressure: TouchPoint::default_pressure(phase, true),
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+            }],
+        }));
+        core.component_event(ROOT_ID, EventKind::Touch, &payload);
+    }
+    core.run_component_tasks();
+    let released = core.commit().expect("release updated the layout");
+    let save = find_all_press_nodes(&released.items, "保存布局")
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| find_press_node(&editor.items, "保存布局"));
+    assert!(core.component_event(save, EventKind::Press, &EventPayload::None));
+    let mut actions = LAYOUT_ACTIONS.lock().unwrap();
+    let Action::DesktopInput(desktop_input::Action::Save { placements, version, .. }) =
+        actions.as_mut().unwrap().try_recv().expect("save after dragging")
+    else {
+        panic!("layout was not submitted");
+    };
+    let [here, left, right] = placements.iter().fold([None; 3], |mut devices, p| {
+        let index = match p.node.to_string().as_str() {
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a" => 0,
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c" => 1,
+            _ => 2,
+        };
+        devices[index] = Some(p);
+        devices
+    }).map(Option::unwrap);
+    assert_eq!(version, Some((1, here.node)));
+    assert_eq!(here.monitors.len(), 2);
+    assert_eq!((here.offset.x, here.offset.y), (0, 0));
+    assert_eq!((left.offset.x, left.offset.y), (-1600, 0));
+    assert!(right.offset.x > 6400 && right.offset.y > 0, "{right:?}");
 }

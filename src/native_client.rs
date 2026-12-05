@@ -48,6 +48,7 @@ pub use crate::native_files::FileReceiveFolder;
 pub use crate::device_name::DeviceAlias;
 pub use crate::{
     connection_coordinator::connection_diagnostic::LinkLog,
+    native_link_throughput::{LinkThroughputFailure, LinkThroughputMode, LinkThroughputResult},
     native_member_links::{
         MemberLink, MemberLinkPath, MemberLinkSession, MemberLinks, MemberPathQuality, MemberPing,
         MemberPingFailure, MemberPingStage,
@@ -133,6 +134,7 @@ pub struct NativeClient {
 /// The services bound to one native network.
 pub(crate) struct NativeClientRuntime {
     pub(crate) service_handles: Arc<AtomicU64>,
+    pub(crate) link_probes: Arc<crate::native_link_throughput::Probes>,
     pub(crate) node: Arc<Mutex<NativeNetwork>>,
     pub(crate) resources: Arc<ResourceEndpoint>,
     pub(crate) files: Arc<crate::native_file_transfer::NativeFiles>,
@@ -460,6 +462,7 @@ impl NativeClientRuntime {
         let cancel = CancellationToken::new();
         let rotation_confirmation = Arc::new(RotationConfirmation::default());
         let removal_commits = tokio_util::task::TaskTracker::new();
+        let link_probes = Arc::new(crate::native_link_throughput::Probes::default());
         let listener = {
             let endpoint = resources.endpoint().clone();
             let resources = resources.clone();
@@ -481,6 +484,8 @@ impl NativeClientRuntime {
                 web: web.clone(), clipboard: clipboard.clone(), node: node.clone(), policies: services.clone(),
                 desktop_input: desktop_input.clone(),
                 desktop_stream: desktop_stream.clone(),
+                link_probes: link_probes.clone(),
+                resources: resources.clone(),
                 member_contacts: member_contacts.clone(),
                 member_relay: resources.member_relay.as_ref().expect("native member relay").clone(),
                 relay_budget: Duration::from_millis(resources.maintenance_policy().contact_timeout_ms),
@@ -796,6 +801,7 @@ impl NativeClientRuntime {
             _desktop_input_owner: crate::native_desktop_input::DesktopInputOwner(desktop_input.clone()),
             desktop_input,
             desktop_stream,
+            link_probes,
             cancel,
             _drop_cancel: drop_cancel,
             listener: Mutex::new(Some(listener)),

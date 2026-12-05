@@ -293,7 +293,10 @@ impl NativeClipboard {
             .clone())
     }
 
-    async fn current_access(&self, session: &Session) -> Result<Arc<ServiceAccess>, ClipboardError> {
+    async fn current_access(
+        &self,
+        session: &Session,
+    ) -> Result<Arc<ServiceAccess>, ClipboardError> {
         if session.cancel.is_cancelled() {
             return Err(ClipboardError::Stopped);
         }
@@ -1048,6 +1051,12 @@ impl NativeClipboard {
         let (file, file_cancel) = match opened {
             Ok(opened) => opened,
             Err(error) => {
+                clipboard::warn_file_failure!(
+                    "serve_fetch_file",
+                    variant = "open",
+                    clipboard_error = error.to_string().as_str(),
+                    index = index
+                );
                 self.state.lock().unwrap().record_failure(error);
                 let _ = tokio::time::timeout(OPERATION_TIMEOUT, async {
                     clipboard::send(stream, &Reply::from(error)).await?;
@@ -1059,16 +1068,16 @@ impl NativeClipboard {
         };
 
         let permit_file_cancel = permit.file_cancel_token();
+        let size = file.size();
+        let mut sent = 0u64;
         let stream_result = async {
             authorize()?;
-            let size = file.size();
             tokio::time::timeout(
                 FILE_CHUNK_TIMEOUT,
                 clipboard::send(stream, &Reply::FileStream { size }),
             )
             .await
             .map_err(|_| ClipboardError::Transport)??;
-            let mut sent = 0u64;
             let mut buf = vec![0u8; CHUNK_BYTES];
             while sent < size {
                 authorize()?;
@@ -1134,6 +1143,14 @@ impl NativeClipboard {
                 Ok(())
             }
             Err(error) => {
+                clipboard::warn_file_failure!(
+                    "serve_fetch_file",
+                    variant = "stream",
+                    clipboard_error = error.to_string().as_str(),
+                    index = index,
+                    size = size,
+                    total = sent
+                );
                 stream.cancel();
                 self.state.lock().unwrap().record_failure(error);
                 Err(error)
@@ -1518,6 +1535,10 @@ impl NativeClipboard {
         let (connection, mut stream) = match outcome {
             Ok(value) => value,
             Err(error) => {
+                clipboard::warn_file_failure!(
+                    "begin_paste",
+                    clipboard_error = error.to_string().as_str()
+                );
                 self.state.lock().unwrap().record_failure(error);
                 let _ = reply.send(Err(error));
                 return;
@@ -1562,6 +1583,8 @@ impl NativeClipboard {
         cancel: CancellationToken,
         verified: tokio::sync::oneshot::Receiver<()>,
     ) {
+        let mut received = 0u64;
+        let mut stage = "open";
         let outcome = async {
             let (connection, mut stream, size) = tokio::time::timeout(OPERATION_TIMEOUT, async {
                 access.check()?;
@@ -1590,7 +1613,7 @@ impl NativeClipboard {
             })
             .await
             .map_err(|_| ClipboardError::Transport)??;
-            let mut received = 0u64;
+            stage = "body";
             while received < size {
                 access.check()?;
                 let chunk = tokio::time::timeout(FILE_CHUNK_TIMEOUT, stream.read_chunk())
@@ -1608,6 +1631,7 @@ impl NativeClipboard {
                     .map_err(|_| ClipboardError::Transport)?
                     .map_err(|_| ClipboardError::Stopped)?;
             }
+            stage = "end";
             tokio::time::timeout(FILE_CHUNK_TIMEOUT, clipboard::expect_end(&mut stream))
                 .await
                 .map_err(|_| ClipboardError::Transport)??;
@@ -1616,6 +1640,7 @@ impl NativeClipboard {
                 .await
                 .map_err(|_| ClipboardError::Transport)?
                 .map_err(|_| ClipboardError::Stopped)?;
+            stage = "verify";
             // A clean server FIN alone is not a successful application read.
             tokio::time::timeout(FILE_CHUNK_TIMEOUT, verified)
                 .await
@@ -1649,6 +1674,14 @@ impl NativeClipboard {
         match result {
             Ok(()) => self.state.lock().unwrap().status.rendered += 1,
             Err(error) => {
+                clipboard::warn_file_failure!(
+                    "stream_file",
+                    variant = stage,
+                    clipboard_error = error.to_string().as_str(),
+                    index = index,
+                    size = expected_size,
+                    total = received
+                );
                 // Fence already queued or spooled bytes before dropping the producer.
                 access.fail(error);
                 self.state.lock().unwrap().record_failure(error);
@@ -1910,7 +1943,9 @@ mod tests {
                 .unwrap()
                 .local
                 .offer(Instant::now())
-                .is_some_and(|offer| offer.entry != previous.key.version && offer.formats == [format])
+                .is_some_and(|offer| {
+                    offer.entry != previous.key.version && offer.formats == [format]
+                })
         })
         .await;
         let fresh = source
@@ -1925,7 +1960,10 @@ mod tests {
         // Check a fresh Current query and the receiver's Changed admission gate.
         target.member_connected(pair.source.address().id).await;
         let session = target.session().unwrap();
-        let permit = target.authority(&session, previous.key.source).await.unwrap();
+        let permit = target
+            .authority(&session, previous.key.source)
+            .await
+            .unwrap();
         assert!(matches!(
             target.reserve_remote(&session, &permit, fresh.entry, None),
             Err(ClipboardError::Denied)
@@ -2146,7 +2184,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(entry.apply_retained(|| Ok(())), Err(ClipboardError::Denied));
-        assert!(matches!(entry.start_file(None), Err(ClipboardError::Denied)));
+        assert!(matches!(
+            entry.start_file(None),
+            Err(ClipboardError::Denied)
+        ));
         assert!(pair.target_host.installed_entry().is_none());
         assert!(read_status(&pair.target).await.current_formats.is_empty());
         let fresh = selection.path().join("fresh.bin");
@@ -2497,8 +2538,10 @@ mod tests {
         assert_eq!(denied, ClipboardError::Denied);
         assert!(read_status(&pair.target).await.current_formats.is_empty());
         assert_fresh_copy_not_installed(&pair, &plain_entry, Format::PlainUtf8, || {
-            pair.source_host
-                .set_local(vec![(Format::PlainUtf8, b"fresh after revocation".to_vec())]);
+            pair.source_host.set_local(vec![(
+                Format::PlainUtf8,
+                b"fresh after revocation".to_vec(),
+            )]);
         })
         .await;
         wait_until(Duration::from_secs(5), || async {
@@ -2578,7 +2621,8 @@ impl NativeClient {
         // The startup observation is just a baseline. Do not read or publish it.
         changes.borrow_and_update();
         {
-            let _writer = crate::native_services::NativeServices::lock_policy_writer(&runtime.services).await;
+            let _writer =
+                crate::native_services::NativeServices::lock_policy_writer(&runtime.services).await;
             let node = runtime.node.lock().await;
             if let Err(error) = runtime
                 .services
@@ -2628,7 +2672,8 @@ impl NativeClientRuntime {
         self.clipboard.stop_now();
         let _setup = self.clipboard.setup.lock().await;
         self.clipboard.close_locked().await;
-        let _writer = crate::native_services::NativeServices::lock_policy_writer(&self.services).await;
+        let _writer =
+            crate::native_services::NativeServices::lock_policy_writer(&self.services).await;
         let node = self.node.lock().await;
         self.services
             .lock()

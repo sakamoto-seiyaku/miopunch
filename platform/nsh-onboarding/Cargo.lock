@@ -2716,6 +2716,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "bytes",
  "futures-channel",
  "futures-util",
  "hex",
@@ -2757,6 +2758,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tokio-websockets",
+ "tracing",
  "url",
  "webpki-roots",
  "windows",

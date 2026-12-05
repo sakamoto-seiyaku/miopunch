@@ -1,6 +1,6 @@
 //! Local member session snapshots and the diagnostic receipt for a product Ping.
 
-use std::{error::Error, time::Duration};
+use std::{error::Error, net::IpAddr, time::Duration};
 
 use futures_util::StreamExt;
 use iroh::{
@@ -394,6 +394,7 @@ pub(crate) async fn observe_session(
         }));
     };
     let paths = data_paths(connection, &classify);
+    let path_details = path_details_snapshot(connection, &classify);
     let mut selected = paths
         .iter()
         .find(|path| path.selected)
@@ -402,7 +403,10 @@ pub(crate) async fn observe_session(
         "member-session",
         "established",
         json!({
-            "initialPathKind": classify(connection.initial_data_path()), "paths": paths,
+            "initialPathKind": classify(connection.initial_data_path()),
+            "initialPathTransport": path_transport_detail(connection.initial_data_path()),
+            "paths": paths,
+            "pathDetails": path_details,
         }),
     );
 
@@ -412,8 +416,15 @@ pub(crate) async fn observe_session(
                 id, remote_addr, ..
             } => {
                 if let Some(kind) = classify(&remote_addr) {
-                    let quality = connection.paths().get(id).map(|path| path.stats().into());
-                    report_path(&report, "opened", id.to_string(), kind, quality);
+                    let stats = connection.paths().get(id).map(|path| path.stats());
+                    report_path(
+                        &report,
+                        "opened",
+                        id.to_string(),
+                        kind,
+                        &remote_addr,
+                        stats,
+                    );
                 }
             }
             PathEvent::Closed {
@@ -429,7 +440,8 @@ pub(crate) async fn observe_session(
                         "closed",
                         path.clone(),
                         kind,
-                        Some((*last_stats).into()),
+                        &remote_addr,
+                        Some(*last_stats),
                     );
                     if selected.as_ref() == Some(&path) {
                         report(
@@ -445,16 +457,19 @@ pub(crate) async fn observe_session(
             } => {
                 if let Some(kind) = classify(&remote_addr) {
                     let paths = connection.paths();
-                    let quality = paths
-                        .get(id)
-                        .map(|path: Path<'_>| MemberPathQuality::from(path.stats()));
+                    let stats = paths.get(id).map(|path: Path<'_>| path.stats());
+                    let quality = stats.map(MemberPathQuality::from);
                     let path = id.to_string();
                     report(
                         "member-path",
                         "selected",
                         json!({
-                            "fromPathId": selected.replace(path.clone()), "pathId": path,
-                            "kind": kind, "quality": quality,
+                            "fromPathId": selected.replace(path.clone()),
+                            "pathId": path,
+                            "kind": kind,
+                            "transport": path_transport_detail(&remote_addr),
+                            "quality": quality,
+                            "stats": stats.map(path_stats_detail),
                         }),
                     );
                 }
@@ -496,11 +511,133 @@ fn report_path(
     result: &str,
     id: String,
     kind: MemberPathKind,
-    quality: Option<MemberPathQuality>,
+    remote_addr: &TransportAddr,
+    stats: Option<PathStats>,
 ) {
     report(
         "member-path",
         result,
-        json!({"pathId": id, "kind": kind, "quality": quality}),
+        json!({
+            "pathId": id,
+            "kind": kind,
+            "transport": path_transport_detail(remote_addr),
+            "quality": stats.map(MemberPathQuality::from),
+            "stats": stats.map(path_stats_detail),
+        }),
     );
+}
+
+fn ip_family(ip: IpAddr) -> &'static str {
+    match ip {
+        IpAddr::V4(_) => "ipv4",
+        IpAddr::V6(_) => "ipv6",
+    }
+}
+
+fn ip_scope(ip: IpAddr) -> &'static str {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback() {
+                "loopback"
+            } else if v4.is_link_local() {
+                "link-local"
+            } else if v4.is_private() {
+                "private"
+            } else {
+                "public"
+            }
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ip_scope(IpAddr::V4(v4));
+            }
+            if v6.is_loopback() {
+                "loopback"
+            } else if v6.is_unicast_link_local() {
+                "link-local"
+            } else if v6.is_unique_local() {
+                "ula"
+            } else {
+                "public"
+            }
+        }
+    }
+}
+
+pub(crate) fn path_transport_detail(address: &TransportAddr) -> Value {
+    match address {
+        TransportAddr::Ip(sa) => json!({
+            "transport": "udp",
+            "ipFamily": ip_family(sa.ip()),
+            "ipScope": ip_scope(sa.ip()),
+            "port": sa.port(),
+        }),
+        TransportAddr::Relay(_) => json!({
+            "transport": "iroh-relay",
+        }),
+        TransportAddr::Custom(addr) => {
+            if addr.id() == crate::tcp_transport::DATA_TRANSPORT_ID {
+                if let Ok(sa) = crate::tcp_transport::TcpTransport::socket_addr(addr) {
+                    return json!({
+                        "transport": "tcp",
+                        "ipFamily": ip_family(sa.ip()),
+                        "ipScope": ip_scope(sa.ip()),
+                        "port": sa.port(),
+                    });
+                }
+                return json!({ "transport": "tcp" });
+            }
+            if addr.id() == crate::member_transport::DATA_TRANSPORT_ID {
+                return json!({
+                    "transport": "member-relay",
+                    "relayVia": crate::shared_member_relay::relay_via(addr),
+                });
+            }
+            #[cfg(feature = "rtc-probe")]
+            if addr.id() == crate::rtc_transport::TRANSPORT_ID {
+                return json!({ "transport": "rtc" });
+            }
+            json!({
+                "transport": "custom",
+                "transportId": addr.id(),
+            })
+        }
+        _ => json!({ "transport": "other" }),
+    }
+}
+
+pub(crate) fn path_stats_detail(stats: PathStats) -> Value {
+    json!({
+        "rttUs": stats.acknowledgment.map(|_| stats.rtt.as_micros() as u64),
+        "minRttUs": stats.min_rtt.map(|rtt| rtt.as_micros() as u64),
+        "lostPackets": stats.lost_packets,
+        "txDatagrams": stats.udp_tx.datagrams,
+        "rxDatagrams": stats.udp_rx.datagrams,
+        "cwndBytes": stats.cwnd,
+        "congestionEvents": stats.congestion_events,
+        "spuriousCongestionEvents": stats.spurious_congestion_events,
+        "ptoCount": stats.pto_count,
+        "currentMtu": stats.current_mtu,
+    })
+}
+
+pub(crate) fn path_details_snapshot(
+    connection: &MemberConnection,
+    classify: &impl Fn(&TransportAddr) -> Option<MemberPathKind>,
+) -> Vec<Value> {
+    connection
+        .paths()
+        .iter()
+        .filter_map(|path| {
+            classify(path.remote_addr()).map(|kind| {
+                json!({
+                    "pathId": path.id().to_string(),
+                    "kind": kind,
+                    "selected": path.is_selected(),
+                    "transport": path_transport_detail(path.remote_addr()),
+                    "stats": path_stats_detail(path.stats()),
+                })
+            })
+        })
+        .collect()
 }

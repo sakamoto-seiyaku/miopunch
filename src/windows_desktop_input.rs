@@ -5,6 +5,7 @@ use std::{
     collections::BTreeSet,
     io,
     mem::{size_of, zeroed},
+    panic::{AssertUnwindSafe, catch_unwind},
     ptr::{null, null_mut},
     sync::{
         Arc, Mutex,
@@ -30,7 +31,10 @@ use windows_sys::Win32::{
             CloseDesktop, DESKTOP_READOBJECTS, GetProcessWindowStation, GetThreadDesktop,
             GetUserObjectInformationW, OpenInputDesktop, UOI_FLAGS, UOI_NAME, USEROBJECTFLAGS,
         },
-        Threading::{GetCurrentProcessId, GetCurrentThreadId},
+        Threading::{
+            GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
+            THREAD_PRIORITY_HIGHEST,
+        },
     },
     UI::{
         HiDpi::{
@@ -181,7 +185,7 @@ impl WindowsInput {
                     }
                 }
                 state.alive.store(false, Ordering::Release);
-                let mut router = state.router.lock().unwrap();
+                let mut router = state.router.lock().unwrap_or_else(|e| e.into_inner());
                 router.stop_incoming(End::Closed);
                 if let Some(route) = router.route.take() {
                     route.cancel.end(End::Closed);
@@ -235,7 +239,11 @@ impl DesktopHost for WindowsInput {
     }
 
     fn monitor_snapshot(&self) -> Arc<[Rect]> {
-        self.hook.monitors.lock().unwrap().clone()
+        self.hook
+            .monitors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn cursor(&self) -> io::Result<Point> {
@@ -244,14 +252,18 @@ impl DesktopHost for WindowsInput {
     }
 
     fn capture(&self, enabled: bool) {
-        self.hook.router.lock().unwrap().enabled = enabled;
+        self.hook
+            .router
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enabled = enabled;
         if !enabled {
             self.hook.clear_drag_edge();
         }
     }
 
     fn arm_drag_edge(&self, cursor: Point, delta: Point) {
-        let mut point = self.hook.edge.lock().unwrap();
+        let mut point = self.hook.edge.lock().unwrap_or_else(|e| e.into_inner());
         if point.as_ref().is_some_and(|(at, _)| *at == cursor) {
             return;
         }
@@ -262,12 +274,17 @@ impl DesktopHost for WindowsInput {
     }
 
     fn route(&self, generation: u64, cancel: FocusStop, dragging: bool) -> bool {
-        if !self.hook.pending_release.lock().unwrap().is_empty()
+        if !self
+            .hook
+            .pending_release
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
             || (!dragging && mouse_buttons_down())
         {
             return false;
         }
-        let mut router = self.hook.router.lock().unwrap();
+        let mut router = self.hook.router.lock().unwrap_or_else(|e| e.into_inner());
         let held = if dragging {
             router.local_holds.len() == 1
                 && router.local_holds.contains(&Press::Button(Button::Left))
@@ -284,7 +301,7 @@ impl DesktopHost for WindowsInput {
     }
 
     fn held_input(&self) -> (std::time::Instant, HeldInput) {
-        let router = self.hook.router.lock().unwrap();
+        let router = self.hook.router.lock().unwrap_or_else(|e| e.into_inner());
         let mut held = HeldInput {
             dragging: router.drag_routed,
             ..HeldInput::default()
@@ -303,10 +320,16 @@ impl DesktopHost for WindowsInput {
     }
 
     fn receive_route(&self, generation: u64, cancel: FocusStop) -> bool {
-        if !self.hook.pending_release.lock().unwrap().is_empty() {
+        if !self
+            .hook
+            .pending_release
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
             return false;
         }
-        let mut router = self.hook.router.lock().unwrap();
+        let mut router = self.hook.router.lock().unwrap_or_else(|e| e.into_inner());
         if !router.enabled || !router.local_holds.is_empty() || !router.remote_holds.is_empty() {
             return false;
         }
@@ -315,7 +338,7 @@ impl DesktopHost for WindowsInput {
     }
 
     fn resume_local(&self, generation: u64) {
-        let mut router = self.hook.router.lock().unwrap();
+        let mut router = self.hook.router.lock().unwrap_or_else(|e| e.into_inner());
         if router
             .route
             .as_ref()
@@ -346,12 +369,23 @@ impl DesktopHost for WindowsInput {
         if !self.interactive() {
             return Err(io::Error::other("input desktop is unavailable"));
         }
-        inject_event(self.hook.marker, event)
+        // SendInput cannot identify UIPI failures. For relative moves let the
+        // receive lease judge progress from the cursor, even if insertion failed.
+        let result = inject_event(self.hook.marker, event);
+        if matches!(event, Input::Motion(_)) {
+            Ok(())
+        } else {
+            result
+        }
     }
 
     fn release(&self, event: Input) {
         if self.inject(event).is_err() {
-            self.hook.pending_release.lock().unwrap().push(event);
+            self.hook
+                .pending_release
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(event);
             unsafe {
                 PostMessageW(self.window as HWND, WM_RETRY_RELEASE, 0, 0);
             }
@@ -394,10 +428,7 @@ pub(crate) fn inject_event(marker: usize, event: Input) -> io::Result<()> {
             };
             send_mouse(marker, flags, i32::from(delta) as u32, 0, 0)
         }
-        Input::Motion(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "motion requires a desktop point",
-        )),
+        Input::Motion(delta) => send_mouse(marker, MOUSEEVENTF_MOVE, 0, delta.x, delta.y),
     }
 }
 
@@ -424,6 +455,11 @@ struct HookRegistration {
 
 impl HookRegistration {
     fn start(state: Arc<HookState>) -> io::Result<Self> {
+        // Keep low-level hooks responsive when other threads saturate the CPU.
+        // Scheduling policy may disallow the change; the hooks still work.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        }
         CALLBACK.with(|slot| slot.set(state).ok());
         let mut hooks = Self {
             mouse: null_mut(),
@@ -550,7 +586,7 @@ fn keyboard_input(state: &HookState, event: &KBDLLHOOKSTRUCT, message: u32) -> b
             }
     };
     let Some(key) = physical_key(scan) else {
-        let router = state.router.lock().unwrap();
+        let router = state.router.lock().unwrap_or_else(|e| e.into_inner());
         router.stop_incoming(End::LocalInput);
         return router.active().is_some();
     };
@@ -580,7 +616,7 @@ fn mouse_input(state: &HookState, event: &MSLLHOOKSTRUCT, message: u32) -> bool 
             });
         }
         WM_MOUSEMOVE => {
-            let mut router = state.router.lock().unwrap();
+            let mut router = state.router.lock().unwrap_or_else(|e| e.into_inner());
             router.stop_incoming(End::LocalInput);
             if router.active().is_some() {
                 return true;
@@ -627,7 +663,7 @@ impl HookState {
     }
 
     fn forward(&self, input: Input) -> bool {
-        let router = self.router.lock().unwrap();
+        let router = self.router.lock().unwrap_or_else(|e| e.into_inner());
         router.stop_incoming(End::LocalInput);
         if let Some(route) = router.active() {
             self.send(route, input);
@@ -637,7 +673,13 @@ impl HookState {
     }
 
     fn clear_drag_edge(&self) {
-        if self.edge.lock().unwrap().take().is_some() {
+        if self
+            .edge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .is_some()
+        {
             unsafe {
                 PostMessageW(
                     self.message_window.load(Ordering::Acquire) as HWND,
@@ -650,7 +692,7 @@ impl HookState {
     }
 
     fn press(&self, press: Press, down: bool, input: Input) -> bool {
-        let mut router = self.router.lock().unwrap();
+        let mut router = self.router.lock().unwrap_or_else(|e| e.into_inner());
         router.stop_incoming(End::LocalInput);
         let key = |usage| Press::Key(PhysicalKey { page: 7, usage });
         if down
@@ -705,7 +747,7 @@ impl HookState {
         if delta == Point::default() {
             return;
         }
-        let router = self.router.lock().unwrap();
+        let router = self.router.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(route) = router.active() {
             self.send(route, Input::Motion(delta));
         } else if router.enabled
@@ -728,13 +770,13 @@ fn refresh_displays(state: &HookState) {
     let Ok(monitors) = monitor_rects() else {
         return;
     };
-    let mut snapshot = state.monitors.lock().unwrap();
+    let mut snapshot = state.monitors.lock().unwrap_or_else(|e| e.into_inner());
     if snapshot.as_ref() == monitors {
         return;
     }
     *snapshot = monitors.into();
     drop(snapshot);
-    let mut router = state.router.lock().unwrap();
+    let mut router = state.router.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(route) = router.route.take() {
         route.cancel.end(End::DisplayChanged);
     }
@@ -744,17 +786,31 @@ fn refresh_displays(state: &HookState) {
     state.clear_drag_edge();
 }
 
+fn catch_callback<T>(callback: impl FnOnce() -> T) -> Option<T> {
+    match catch_unwind(AssertUnwindSafe(callback)) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            // The panic hook already recorded it. A custom panic payload's
+            // destructor could itself panic, so don't run it on the FFI stack.
+            std::mem::forget(payload);
+            None
+        }
+    }
+}
+
 unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32
-        && CALLBACK.with(|slot| {
-            slot.get().is_some_and(|state| {
-                keyboard_input(
-                    state,
-                    unsafe { &*(data as *const KBDLLHOOKSTRUCT) },
-                    message as u32,
-                )
+        && catch_callback(|| {
+            CALLBACK.with(|slot| {
+                slot.get().is_some_and(|state| {
+                    keyboard_input(
+                        state,
+                        unsafe { &*(data as *const KBDLLHOOKSTRUCT) },
+                        message as u32,
+                    )
+                })
             })
-        })
+        }) == Some(true)
     {
         return 1;
     }
@@ -763,15 +819,17 @@ unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LPARAM
 
 unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32
-        && CALLBACK.with(|slot| {
-            slot.get().is_some_and(|state| {
-                mouse_input(
-                    state,
-                    unsafe { &*(data as *const MSLLHOOKSTRUCT) },
-                    message as u32,
-                )
+        && catch_callback(|| {
+            CALLBACK.with(|slot| {
+                slot.get().is_some_and(|state| {
+                    mouse_input(
+                        state,
+                        unsafe { &*(data as *const MSLLHOOKSTRUCT) },
+                        message as u32,
+                    )
+                })
             })
-        })
+        }) == Some(true)
     {
         return 1;
     }
@@ -788,6 +846,17 @@ unsafe extern "system" fn raw_window(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    catch_callback(|| raw_window_message(window, message, wparam, lparam))
+        .flatten()
+        .unwrap_or_else(|| unsafe { DefWindowProcW(window, message, wparam, lparam) })
+}
+
+fn raw_window_message(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
     if message == WM_DISPLAYCHANGE
         || message == WM_DEVICECHANGE
         || (message == WM_POWERBROADCAST && wparam as u32 == PBT_APMRESUMEAUTOMATIC)
@@ -815,7 +884,7 @@ unsafe extern "system" fn raw_window(
     {
         CALLBACK.with(|slot| {
             if let Some(state) = slot.get() {
-                let mut router = state.router.lock().unwrap();
+                let mut router = state.router.lock().unwrap_or_else(|e| e.into_inner());
                 let reason = if message == WM_POWERBROADCAST {
                     End::Suspended
                 } else {
@@ -835,16 +904,16 @@ unsafe extern "system" fn raw_window(
                 state.clear_drag_edge();
             }
         });
-        return 1;
+        return Some(1);
     }
     if message == WM_DRAG_EDGE {
         CALLBACK.with(|slot| {
             if let Some(state) = slot.get() {
-                let edge = *state.edge.lock().unwrap();
+                let edge = *state.edge.lock().unwrap_or_else(|e| e.into_inner());
                 crate::windows_file_drag::update_edge(edge, state.events.clone());
             }
         });
-        return 0;
+        return Some(0);
     }
     if message == WM_INPUT {
         let mut raw = RAWINPUT::default();
@@ -877,15 +946,17 @@ unsafe extern "system" fn raw_window(
                             (SM_CXSCREEN, SM_CYSCREEN)
                         };
                         let pixel = |value: i32, metric| {
-                            (i64::from(value) * i64::from(unsafe { GetSystemMetrics(metric) } - 1)
-                                / 65535) as i32
+                            let extent = unsafe { GetSystemMetrics(metric) }.saturating_sub(1);
+                            (i64::from(value) * i64::from(extent) / 65535)
+                                .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                                as i32
                         };
                         let at = Point::new(pixel(position.x, width), pixel(position.y, height));
                         let device = raw.header.hDevice as usize;
                         state
                             .router
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(|e| e.into_inner())
                             .last_absolute
                             .replace((device, virtual_desktop, at))
                             .filter(|(prior, screen, _)| {
@@ -909,7 +980,10 @@ unsafe extern "system" fn raw_window(
             if let Some(state) = slot.get()
                 && interactive()
             {
-                let mut pending = state.pending_release.lock().unwrap();
+                let mut pending = state
+                    .pending_release
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 pending.retain(|event| inject_event(state.marker, *event).is_err());
                 if pending.is_empty() {
                     unsafe {
@@ -919,7 +993,8 @@ unsafe extern "system" fn raw_window(
             }
         });
     }
-    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+    // WM_INPUT in particular still needs default processing for OS cleanup.
+    None
 }
 
 fn send_mouse(marker: usize, flags: u32, data: u32, dx: i32, dy: i32) -> io::Result<()> {
@@ -1011,10 +1086,13 @@ unsafe extern "system" fn collect_monitor(
     rect: *mut RECT,
     data: LPARAM,
 ) -> i32 {
-    let target = unsafe { &mut *(data as *mut Vec<Rect>) };
-    let rect = unsafe { &*rect };
-    target.push(Rect::new(rect.left, rect.top, rect.right, rect.bottom));
-    1
+    catch_callback(|| {
+        let target = unsafe { &mut *(data as *mut Vec<Rect>) };
+        let rect = unsafe { &*rect };
+        target.push(Rect::new(rect.left, rect.top, rect.right, rect.bottom));
+        1
+    })
+    .unwrap_or(0)
 }
 
 pub(crate) fn interactive() -> bool {

@@ -36,6 +36,24 @@ const LEGACY_HELLO_VERSION: u32 = 2;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const PASTE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
+// Onboarding writes the link log even when no tracing subscriber is installed.
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! warn_file_failure {
+    ($operation:expr, $($field:ident = $value:expr),+ $(,)?) => {{
+        tracing::warn!(operation = $operation, $($field = $value,)+ "clipboard_file_failure");
+        use $crate::connection_coordinator::connection_diagnostic;
+        if connection_diagnostic::link_log_enabled() {
+            connection_diagnostic::emit_link(serde_json::json!({
+                "event": "clipboard_file_failure", "operation": $operation,
+                $(stringify!($field): $value,)+
+            }));
+        }
+    }};
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use warn_file_failure;
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ClipboardCapability {
     pub backend: String,
