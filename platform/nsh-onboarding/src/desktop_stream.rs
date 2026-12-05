@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use miopunch_native_probe::{
-    desktop_stream_experiment::{Codec, StreamIssue, ViewerPhase, ViewerStatus},
+    desktop_stream_experiment::{Codec, EncoderBackend, StreamIssue, ViewerPhase, ViewerStatus},
     native_client::MemberPathKind,
 };
 use nsh_core::{
@@ -27,6 +27,7 @@ pub struct ViewState {
     allowed: BTreeSet<String>,
     viewer: Option<String>,
     encoder: Option<Codec>,
+    encoder_backend: Option<EncoderBackend>,
     host_route: Option<MemberPathKind>,
     viewing: Option<String>,
     open_requests: u64,
@@ -37,6 +38,10 @@ pub struct ViewState {
 impl ViewState {
     fn open(&self) -> bool {
         self.viewing.is_some()
+    }
+
+    fn host_encoder_name(&self) -> Option<&'static str> {
+        Some(self.encoder_backend?.implementation_name(self.encoder?))
     }
 
     fn media_line(&self) -> String {
@@ -52,8 +57,10 @@ impl ViewState {
         if let Some(codec) = self.playback.codec {
             line.push_str(&format!(" · {}", codec.label()));
         }
-        if let Some(codec) = self.playback.encoder {
-            line.push_str(&format!(" · 编码 {}", codec.hardware_encoder_name()));
+        if let Some(encoder) = self.playback.encoder_name() {
+            line.push_str(&format!(" · 编码 {encoder}"));
+        } else if let Some(codec) = self.playback.encoder {
+            line.push_str(&format!(" · 编码 {}", codec.label()));
         }
         if let Some(codec) = self.playback.decoder {
             line.push_str(&format!(" · 解码 {}", codec.hardware_decoder_name()));
@@ -79,8 +86,11 @@ impl ViewState {
     }
 
     pub(crate) fn diagnostic(&self) -> ServiceDiagnostic {
-        let mut active = match self.encoder {
-            Some(codec) => format!("被控 1/1 · 编码 {}", codec.hardware_encoder_name()),
+        let mut active = match self.host_encoder_name() {
+            Some(encoder) => format!("被控 1/1 · 编码 {encoder}"),
+            None if self.encoder.is_some() => {
+                format!("被控 1/1 · 编码 {}", self.encoder.unwrap().label())
+            }
             None if self.viewer.is_some() => "被控 1/1 · 正在准备".into(),
             None if !self.allowed.is_empty() => {
                 format!("允许 {} 台设备 · 被控 0/1", self.allowed.len())
@@ -455,6 +465,7 @@ mod windows {
                     .collect(),
                 viewer: host.viewer.map(|peer| peer.to_string()),
                 encoder: host.encoder,
+                encoder_backend: host.encoder_backend,
                 host_route: host.route,
                 viewing: self.running.as_ref().map(|running| running.peer.clone()),
                 open_requests: self.open_requests,
@@ -555,10 +566,12 @@ mod tests {
                     stream.viewing = Some(state.devices[0].id.clone());
                     stream.viewer = Some(state.devices[0].id.clone());
                     stream.encoder = Some(Codec::Av1);
+                    stream.encoder_backend = Some(EncoderBackend::Nvenc);
                     stream.playback = ViewerStatus {
                         phase: ViewerPhase::Live,
                         codec: Some(Codec::Hevc),
                         encoder: Some(Codec::Hevc),
+                        encoder_backend: Some(EncoderBackend::Qsv),
                         decoder: Some(Codec::Hevc),
                         fps: 57,
                         kbps: 1200,
@@ -647,7 +660,12 @@ mod tests {
                 .items
                 .iter()
                 .any(|item| matches!(item, MountItem::Command { command, .. }
-            if format!("{command:?}").contains("解码 hevc/d3d11va")))
+            if {
+                let text = format!("{command:?}");
+                text.contains("解码 hevc/d3d11va")
+                    && text.contains("编码 av1_nvenc")
+                    && text.contains("编码 hevc_qsv")
+            }))
         );
         let mut actions = ACTIONS.lock().unwrap();
         let actions = actions.as_mut().unwrap();

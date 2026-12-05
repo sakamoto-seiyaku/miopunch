@@ -91,12 +91,76 @@ pub struct EncoderParameters {
     pub gop: i32,
 }
 
+/// PCI vendor IDs for supported hardware video encoder backends.
+pub const VENDOR_AMD: u32 = 0x1002;
+pub const VENDOR_NVIDIA: u32 = 0x10DE;
+pub const VENDOR_INTEL: u32 = 0x8086;
+
+/// Supported physical GPU hardware encoder vendors. Software encoders are
+/// intentionally excluded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HardwareVendor {
+    Amd,
+    Nvidia,
+    Intel,
+}
+
+impl HardwareVendor {
+    pub fn from_vendor_id(vendor_id: u32) -> Option<Self> {
+        match vendor_id {
+            VENDOR_AMD => Some(Self::Amd),
+            VENDOR_NVIDIA => Some(Self::Nvidia),
+            VENDOR_INTEL => Some(Self::Intel),
+            _ => None,
+        }
+    }
+
+    pub fn vendor_id(self) -> u32 {
+        match self {
+            Self::Amd => VENDOR_AMD,
+            Self::Nvidia => VENDOR_NVIDIA,
+            Self::Intel => VENDOR_INTEL,
+        }
+    }
+
+    pub fn encoder_name(self, codec: Codec) -> &'static str {
+        match (self, codec) {
+            (Self::Amd, Codec::H264) => "h264_amf",
+            (Self::Amd, Codec::Hevc) => "hevc_amf",
+            (Self::Amd, Codec::Av1) => "av1_amf",
+            (Self::Nvidia, Codec::H264) => "h264_nvenc",
+            (Self::Nvidia, Codec::Hevc) => "hevc_nvenc",
+            (Self::Nvidia, Codec::Av1) => "av1_nvenc",
+            (Self::Intel, Codec::H264) => "h264_qsv",
+            (Self::Intel, Codec::Hevc) => "hevc_qsv",
+            (Self::Intel, Codec::Av1) => "av1_qsv",
+        }
+    }
+
+    pub fn from_encoder_name(codec: Codec, name: &str) -> Option<Self> {
+        [Self::Amd, Self::Nvidia, Self::Intel]
+            .into_iter()
+            .find(|vendor| vendor.encoder_name(codec) == name)
+    }
+}
+
 /// One enumerated candidate, not a successful hardware-session assertion.
 #[derive(Clone, Debug)]
 pub struct CodecCandidate {
     pub codec: Codec,
     pub adapter_luid: i64,
     pub name: String,
+}
+
+/// One multi-vendor physical GPU encoder candidate, used for both same-adapter
+/// zero-copy selection and cross-adapter virtual-display / hybrid-GPU routing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HardwareEncoderCandidate {
+    pub codec: Codec,
+    pub adapter_luid: i64,
+    pub vendor_id: u32,
+    pub name: String,
+    pub is_software_adapter: bool,
 }
 
 /// The extracted VRAM qualification boundary: only a candidate for the exact
@@ -114,6 +178,57 @@ pub fn select_texture_codec(
     candidates
         .iter()
         .find(|candidate| candidate.codec == codec && candidate.adapter_luid == adapter_luid)
+}
+
+/// Verify that an opened encoder session represents a genuine physical GPU
+/// hardware implementation for the requested codec (AMD AMF, NVIDIA NVENC, or
+/// Intel QSV). Software encoders and unknown/zero adapters are always rejected.
+pub fn qualify_encoder_session(
+    codec: Codec,
+    vendor_id: u32,
+    adapter_luid: i64,
+    implementation: &str,
+) -> Option<HardwareVendor> {
+    if adapter_luid == 0 {
+        return None;
+    }
+    let vendor = HardwareVendor::from_vendor_id(vendor_id)?;
+    (vendor.encoder_name(codec) == implementation).then_some(vendor)
+}
+
+/// Select the best hardware encoder candidate for a capture adapter:
+/// 1. Prefer a verified hardware encoder on the exact capture adapter LUID
+///    (zero-copy same-device path).
+/// 2. Otherwise allow a verified physical GPU hardware encoder on another
+///    adapter (cross-adapter staging for virtual displays such as Parsec/Zako/
+///    Microsoft Basic, or hybrid-GPU systems where only another GPU supports
+///    the requested codec).
+/// 3. Never select a software adapter, unknown vendor, or software encoder.
+pub fn select_hardware_encoder(
+    candidates: &[HardwareEncoderCandidate],
+    codec: Codec,
+    capture_adapter_luid: i64,
+) -> Option<&HardwareEncoderCandidate> {
+    let qualified = |candidate: &&HardwareEncoderCandidate| {
+        !candidate.is_software_adapter
+            && candidate.codec == codec
+            && qualify_encoder_session(
+                codec,
+                candidate.vendor_id,
+                candidate.adapter_luid,
+                &candidate.name,
+            )
+            .is_some()
+    };
+    if capture_adapter_luid != 0 {
+        if let Some(same_adapter) = candidates
+            .iter()
+            .find(|candidate| qualified(candidate) && candidate.adapter_luid == capture_adapter_luid)
+        {
+            return Some(same_adapter);
+        }
+    }
+    candidates.iter().find(qualified)
 }
 
 /// RustDesk's desktop hardware bitrate multiplier. AV1 extends the non-H.264
@@ -224,5 +339,116 @@ mod tests {
         assert!(select_texture_codec(&candidates, Codec::H264, 42).is_none());
         assert!(select_texture_codec(&candidates, Codec::Av1, 17).is_none());
         assert!(select_texture_codec(&candidates, Codec::Av1, 0).is_none());
+    }
+
+    #[test]
+    fn multi_vendor_hardware_encoder_mapping_covers_amd_nvidia_and_intel() {
+        for (vendor_id, vendor, names) in [
+            (
+                VENDOR_AMD,
+                HardwareVendor::Amd,
+                ("h264_amf", "hevc_amf", "av1_amf"),
+            ),
+            (
+                VENDOR_NVIDIA,
+                HardwareVendor::Nvidia,
+                ("h264_nvenc", "hevc_nvenc", "av1_nvenc"),
+            ),
+            (
+                VENDOR_INTEL,
+                HardwareVendor::Intel,
+                ("h264_qsv", "hevc_qsv", "av1_qsv"),
+            ),
+        ] {
+            assert_eq!(HardwareVendor::from_vendor_id(vendor_id), Some(vendor));
+            assert_eq!(vendor.encoder_name(Codec::H264), names.0);
+            assert_eq!(vendor.encoder_name(Codec::Hevc), names.1);
+            assert_eq!(vendor.encoder_name(Codec::Av1), names.2);
+            assert_eq!(
+                qualify_encoder_session(Codec::H264, vendor_id, 100, names.0),
+                Some(vendor)
+            );
+            assert_eq!(
+                qualify_encoder_session(Codec::Hevc, vendor_id, 100, names.1),
+                Some(vendor)
+            );
+            assert_eq!(
+                qualify_encoder_session(Codec::Av1, vendor_id, 100, names.2),
+                Some(vendor)
+            );
+        }
+        assert_eq!(HardwareVendor::from_vendor_id(0x1414), None);
+        assert_eq!(
+            qualify_encoder_session(Codec::H264, VENDOR_NVIDIA, 100, "h264_amf"),
+            None
+        );
+        assert_eq!(
+            qualify_encoder_session(Codec::H264, VENDOR_NVIDIA, 100, "libx264"),
+            None
+        );
+        assert_eq!(
+            qualify_encoder_session(Codec::Av1, VENDOR_INTEL, 0, "av1_qsv"),
+            None
+        );
+    }
+
+    #[test]
+    fn virtual_display_and_hybrid_gpu_route_to_physical_encoder_without_software_fallback() {
+        let candidates = [
+            HardwareEncoderCandidate {
+                codec: Codec::H264,
+                adapter_luid: 99,
+                vendor_id: 0x1414,
+                name: "libx264".into(),
+                is_software_adapter: true,
+            },
+            HardwareEncoderCandidate {
+                codec: Codec::H264,
+                adapter_luid: 10,
+                vendor_id: VENDOR_INTEL,
+                name: "h264_qsv".into(),
+                is_software_adapter: false,
+            },
+            HardwareEncoderCandidate {
+                codec: Codec::H264,
+                adapter_luid: 20,
+                vendor_id: VENDOR_NVIDIA,
+                name: "h264_nvenc".into(),
+                is_software_adapter: false,
+            },
+            HardwareEncoderCandidate {
+                codec: Codec::Av1,
+                adapter_luid: 20,
+                vendor_id: VENDOR_NVIDIA,
+                name: "av1_nvenc".into(),
+                is_software_adapter: false,
+            },
+        ];
+
+        // Same-adapter preference when capture runs on Intel iGPU for H.264.
+        let intel_same = select_hardware_encoder(&candidates, Codec::H264, 10).unwrap();
+        assert_eq!(intel_same.adapter_luid, 10);
+        assert_eq!(intel_same.name, "h264_qsv");
+
+        // Hybrid laptop: Intel iGPU (LUID 10) lacks AV1, so route cross-adapter to NVIDIA (LUID 20).
+        let hybrid_av1 = select_hardware_encoder(&candidates, Codec::Av1, 10).unwrap();
+        assert_eq!(hybrid_av1.adapter_luid, 20);
+        assert_eq!(hybrid_av1.name, "av1_nvenc");
+
+        // Virtual display (Parsec/Zako/Microsoft Basic, LUID 777): skip software adapter and pick physical HW GPU.
+        let virtual_h264 = select_hardware_encoder(&candidates, Codec::H264, 777).unwrap();
+        assert_eq!(virtual_h264.adapter_luid, 10);
+        assert_eq!(virtual_h264.name, "h264_qsv");
+
+        // Unsupported codec (HEVC absent from all physical GPUs): NEVER fall back to software.
+        let sw_only = [HardwareEncoderCandidate {
+            codec: Codec::Hevc,
+            adapter_luid: 20,
+            vendor_id: VENDOR_NVIDIA,
+            name: "libx265".into(),
+            is_software_adapter: false,
+        }];
+        assert!(select_hardware_encoder(&sw_only, Codec::Hevc, 20).is_none());
+        assert!(select_hardware_encoder(&candidates, Codec::Hevc, 777).is_none());
     }
 }

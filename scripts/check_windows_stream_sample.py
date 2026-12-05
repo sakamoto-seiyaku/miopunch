@@ -15,7 +15,12 @@ import sys
 
 
 DECODERS = {"h264": "h264", "hevc": "hevc", "av1": "libdav1d"}
-SOFTWARE_CODEC = re.compile(r"software|libx26[45]|libaom|dav1d|openh264|msmpeg|cpu|\bsw\b")
+SOFTWARE_CODEC = re.compile(r"software|libx26[45]|libaom|libsvt|dav1d|openh264|msmpeg|cpu|\bsw\b")
+HARDWARE_ENCODERS = {
+    "h264": {"h264_amf", "h264_nvenc", "h264_qsv"},
+    "hevc": {"hevc_amf", "hevc_nvenc", "hevc_qsv"},
+    "av1": {"av1_amf", "av1_nvenc", "av1_qsv"},
+}
 MAX_PACKET = 4 * 1024 * 1024
 MAX_SAMPLE = 8 * 1024 * 1024
 MAX_PACKETS = 90
@@ -131,7 +136,7 @@ def decode(codec, data, sizes, dimensions, on_first_frame=None):
         free_context(c.byref(context))
 
 
-def check_hardware(evidence):
+def check_hardware(evidence, codec=None):
     if not isinstance(evidence, dict):
         raise ValueError("missing Windows hardware evidence")
     for flag, role in (("hardware_encode", "encoder"), ("hardware_decode", "decoder")):
@@ -143,6 +148,11 @@ def check_hardware(evidence):
         # Underscores and slashes delimit implementation suffixes such as sw.
         if SOFTWARE_CODEC.search(name.lower().replace("_", " ")):
             raise ValueError(f"software {role} is not valid Windows hardware evidence: {name!r}")
+    if codec in HARDWARE_ENCODERS and evidence["encoder"] not in HARDWARE_ENCODERS[codec]:
+        raise ValueError(
+            f"unsupported hardware encoder {evidence['encoder']!r} for {codec}; "
+            f"expected one of {sorted(HARDWARE_ENCODERS[codec])}"
+        )
     return {key: evidence[key] for key in ("encoder", "decoder", "hardware_encode", "hardware_decode")}
 
 
@@ -155,7 +165,7 @@ def check_sample(directory, codec, dimensions, minimum, on_first_frame=None, *, 
         raise ValueError("unsupported received sample format")
     if index.get("codec") != codec:
         raise ValueError(f"index reports {index.get('codec')!r}; expected {codec}")
-    hardware = check_hardware(index if evidence is None else evidence)
+    hardware = check_hardware(index if evidence is None else evidence, codec=codec)
     sizes = index.get("packet_lengths")
     if not isinstance(sizes, list) or not 1 <= len(sizes) <= MAX_PACKETS or not all(
         type(size) is int and 0 < size <= MAX_PACKET for size in sizes

@@ -18,6 +18,39 @@ pub enum Codec {
     Av1 = 3,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum EncoderBackend {
+    Amf = 1,
+    Nvenc = 2,
+    Qsv = 3,
+}
+
+impl EncoderBackend {
+    pub fn from_wire(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::Amf),
+            2 => Some(Self::Nvenc),
+            3 => Some(Self::Qsv),
+            _ => None,
+        }
+    }
+
+    pub fn implementation_name(self, codec: Codec) -> &'static str {
+        match (self, codec) {
+            (Self::Amf, Codec::H264) => "h264_amf",
+            (Self::Amf, Codec::Hevc) => "hevc_amf",
+            (Self::Amf, Codec::Av1) => "av1_amf",
+            (Self::Nvenc, Codec::H264) => "h264_nvenc",
+            (Self::Nvenc, Codec::Hevc) => "hevc_nvenc",
+            (Self::Nvenc, Codec::Av1) => "av1_nvenc",
+            (Self::Qsv, Codec::H264) => "h264_qsv",
+            (Self::Qsv, Codec::Hevc) => "hevc_qsv",
+            (Self::Qsv, Codec::Av1) => "av1_qsv",
+        }
+    }
+}
+
 impl Codec {
     pub fn label(self) -> &'static str {
         match self {
@@ -28,11 +61,13 @@ impl Codec {
     }
 
     pub fn hardware_encoder_name(self) -> &'static str {
-        match self {
-            Self::H264 => "h264_amf",
-            Self::Hevc => "hevc_amf",
-            Self::Av1 => "av1_amf",
-        }
+        EncoderBackend::Amf.implementation_name(self)
+    }
+
+    pub fn hardware_encoder_backend(self, implementation: &str) -> Option<EncoderBackend> {
+        [EncoderBackend::Amf, EncoderBackend::Nvenc, EncoderBackend::Qsv]
+            .into_iter()
+            .find(|backend| backend.implementation_name(self) == implementation)
     }
 
     pub fn hardware_decoder_name(self) -> &'static str {
@@ -71,24 +106,28 @@ pub(crate) async fn read_request(
     Ok((version, codec))
 }
 
-// Only registered hardware implementations may advertise readiness. A byte
-// stream alone cannot attest what hardware a remote peer actually ran.
-pub(crate) fn hardware_ready(codec: Codec, implementation: &str) -> io::Result<[u8; 3]> {
-    if implementation != codec.hardware_encoder_name() {
-        return Err(invalid(
-            "desktop encoder is not the requested hardware implementation",
-        ));
-    }
-    Ok([1, codec as u8, 1]) // Backend 1: AMD AMF encoding of D3D11 textures.
+// Only registered hardware implementations (AMF, NVENC, QSV) may advertise
+// readiness. Software encoders are rejected. A byte stream alone cannot attest
+// what hardware a remote peer actually ran.
+pub(crate) fn hardware_ready(
+    codec: Codec,
+    implementation: &str,
+) -> io::Result<([u8; 3], EncoderBackend)> {
+    let backend = codec.hardware_encoder_backend(implementation).ok_or_else(|| {
+        invalid("desktop encoder is not a supported hardware implementation")
+    })?;
+    Ok(([1, codec as u8, backend as u8], backend))
 }
 
-pub(crate) fn validate_ready(codec: Codec, header: [u8; 3]) -> io::Result<()> {
-    if header != [1, codec as u8, 1] {
+pub(crate) fn validate_ready(codec: Codec, header: [u8; 3]) -> io::Result<EncoderBackend> {
+    if header[0] != 1 || header[1] != codec as u8 {
         return Err(invalid(
             "desktop stream announced a different codec or a non-hardware encoder",
         ));
     }
-    Ok(())
+    EncoderBackend::from_wire(header[2]).ok_or_else(|| {
+        invalid("desktop stream announced a different codec or a non-hardware encoder")
+    })
 }
 
 #[cfg(any(windows, test))]
@@ -289,11 +328,29 @@ mod tests {
 
     #[test]
     fn desktop_stream_validates_hardware_codec_and_first_random_access_unit() {
-        let header = hardware_ready(Codec::Av1, "av1_amf").unwrap();
-        assert!(validate_ready(Codec::Av1, header).is_ok());
+        for (codec, name, expected_backend) in [
+            (Codec::H264, "h264_amf", EncoderBackend::Amf),
+            (Codec::Hevc, "hevc_amf", EncoderBackend::Amf),
+            (Codec::Av1, "av1_amf", EncoderBackend::Amf),
+            (Codec::H264, "h264_nvenc", EncoderBackend::Nvenc),
+            (Codec::Hevc, "hevc_nvenc", EncoderBackend::Nvenc),
+            (Codec::Av1, "av1_nvenc", EncoderBackend::Nvenc),
+            (Codec::H264, "h264_qsv", EncoderBackend::Qsv),
+            (Codec::Hevc, "hevc_qsv", EncoderBackend::Qsv),
+            (Codec::Av1, "av1_qsv", EncoderBackend::Qsv),
+        ] {
+            let (header, backend) = hardware_ready(codec, name).unwrap();
+            assert_eq!(backend, expected_backend);
+            assert_eq!(validate_ready(codec, header).unwrap(), expected_backend);
+            assert_eq!(backend.implementation_name(codec), name);
+        }
+        let (header, _) = hardware_ready(Codec::Av1, "av1_amf").unwrap();
         assert!(validate_ready(Codec::Hevc, header).is_err());
         assert!(validate_ready(Codec::Av1, [1, Codec::Av1 as u8, 0]).is_err());
-        assert!(hardware_ready(Codec::H264, "libx264").is_err());
+        assert!(validate_ready(Codec::Av1, [1, Codec::Av1 as u8, 4]).is_err());
+        for rejected in ["libx264", "libx265", "libaom-av1", "libsvtav1", "libopenh264", "hevc_nvenc"] {
+            assert!(hardware_ready(Codec::H264, rejected).is_err());
+        }
         assert!(validate_decoder(Codec::Av1, Codec::Av1, "av1/d3d11va", "d3d11/nv12").is_ok());
         assert!(validate_decoder(Codec::Av1, Codec::Av1, "av1/d3d11va", "yuv420p").is_err());
         assert!(validate_decoder(Codec::Av1, Codec::Av1, "libdav1d", "d3d11").is_err());

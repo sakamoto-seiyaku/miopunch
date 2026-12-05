@@ -5,8 +5,8 @@
 //! the fixed LGPL shared SDK. No FFmpeg command-line process is involved.
 
 use crate::{
-    AdapterInfo, BackendPacket, CapturedFrame, Codec, CodecCandidate, DesktopCapture,
-    EncoderParameters, select_texture_codec,
+    AdapterInfo, BackendPacket, CapturedFrame, Codec, DesktopCapture, EncoderParameters,
+    qualify_encoder_session,
 };
 use std::{
     ffi::{CStr, c_char, c_void},
@@ -154,24 +154,29 @@ impl HwBackend {
         };
         let pointer = NonNull::new(pointer).ok_or_else(|| error.into_error())?;
         let info = raw.into_public(parameters.codec);
-        // Qualify the independently introspected backend device, not a candidate
-        // fabricated from the requested capture adapter's name or index.
-        let candidates = [CodecCandidate {
-            codec: info.codec,
-            adapter_luid: info.adapter.luid,
-            name: info.implementation.clone(),
-        }];
-        if select_texture_codec(&candidates, parameters.codec, capture.info().adapter.luid)
-            .is_none()
+        // Qualify the independently introspected physical GPU backend (AMD AMF,
+        // NVIDIA NVENC, or Intel QSV). Cross-adapter sessions (e.g. virtual
+        // display capture -> physical GPU encode) are valid as long as the
+        // encoder itself runs on a genuine physical hardware vendor with the
+        // matching hardware encoder implementation.
+        if qualify_encoder_session(
+            parameters.codec,
+            info.adapter.vendor_id,
+            info.adapter.luid,
+            &info.implementation,
+        )
+        .is_none()
         {
             unsafe { (self.library.api().encoder_close)(pointer.as_ptr()) };
-            return Err(io::Error::other(
-                "hardware encoder did not qualify for the capture adapter LUID",
-            ));
+            return Err(io::Error::other(format!(
+                "hardware encoder '{}' on vendor 0x{:04x} (LUID {}) did not qualify as a physical hardware encoder",
+                info.implementation, info.adapter.vendor_id, info.adapter.luid
+            )));
         }
         Ok(HwEncoder {
             library: self.library.clone(),
             pointer,
+            capture_adapter_luid: capture.info().adapter.luid,
             info,
             _thread: PhantomData,
         })
@@ -203,6 +208,7 @@ impl HwBackend {
 pub struct HwEncoder {
     library: Arc<Library>,
     pointer: NonNull<c_void>,
+    capture_adapter_luid: i64,
     info: HardwareSessionInfo,
     _thread: PhantomData<Rc<()>>,
 }
@@ -218,7 +224,7 @@ impl HwEncoder {
         pts_ms: i64,
         force_keyframe: bool,
     ) -> io::Result<Vec<BackendPacket>> {
-        if frame.info().adapter.luid != self.info.adapter.luid {
+        if frame.info().adapter.luid != self.capture_adapter_luid {
             return Err(io::Error::other(
                 "capture frame is from another adapter LUID",
             ));

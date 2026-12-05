@@ -287,3 +287,123 @@ async fn desktop_stream_product_rules_and_fresh_epochs_on_admitted_member_nodes(
     viewer.close().await.unwrap();
     host.close().await.unwrap();
 }
+
+struct NamedEncoderHost {
+    implementation: Arc<Mutex<&'static str>>,
+    released: mpsc::UnboundedSender<()>,
+}
+
+struct NotifyDrop(mpsc::UnboundedSender<()>);
+impl Drop for NotifyDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+impl DesktopStreamHost for NamedEncoderHost {
+    fn serve(
+        &self,
+        codec: Codec,
+        session: HostSession,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        let implementation = *self.implementation.lock().unwrap();
+        let released = self.released.clone();
+        Box::pin(async move {
+            let _drop = NotifyDrop(released);
+            let (send, source) = mpsc::channel(1);
+            let data = match codec {
+                Codec::Av1 => vec![0x0a, 1, 4, 0x32, 1, 0x10],
+                Codec::H264 => vec![0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 1],
+                Codec::Hevc => vec![
+                    0, 0, 1, 0x40, 1, 1, 0, 0, 1, 0x42, 1, 1, 0, 0, 1, 0x44, 1, 1, 0, 0, 1, 0x28,
+                    1, 1,
+                ],
+            };
+            send.send(Frame {
+                sequence: 1,
+                capture_us: 0,
+                random_access: true,
+                data,
+            })
+            .await
+            .unwrap();
+            session
+                .serve_hardware_frames(implementation, source, |_| Ok(()))
+                .await
+        })
+    }
+}
+
+#[tokio::test]
+async fn desktop_stream_accepts_amf_nvenc_qsv_and_rejects_software_encoders() {
+    let root = tempfile::tempdir().unwrap();
+    let config: ResourceConfig = serde_json::from_value(serde_json::json!({
+        "defaults": {"revision": 2, "resources": []}, "replacement": [],
+        "disabled": [], "disabled_uses": ["Observation", "Lookup", "Signaling", "DataRelay"],
+        "lan_discovery": "Disabled", "port_mapping": "Disabled"
+    }))
+    .unwrap();
+    let host = NativeClient::create_with_resources(
+        root.path().join("host"),
+        Ipv4Addr::LOCALHOST,
+        config.clone(),
+    )
+    .await
+    .unwrap();
+    host.export_recovery_card(None).await.unwrap();
+    host.acknowledge_recovery_saved().await.unwrap();
+    let viewer = admit(&host, &root.path().join("viewer"), config).await;
+    let viewer_key = VerifyingKey::from_bytes(viewer.address().id.as_bytes()).unwrap();
+    let implementation = Arc::new(Mutex::new("h264_nvenc"));
+    let (released_tx, mut released_rx) = mpsc::unbounded_channel();
+    host.set_desktop_stream_access(
+        viewer_key,
+        Some(Arc::new(NamedEncoderHost {
+            implementation: implementation.clone(),
+            released: released_tx,
+        })),
+    )
+    .await
+    .unwrap();
+
+    for (codec, name, expected_backend) in [
+        (Codec::H264, "h264_nvenc", EncoderBackend::Nvenc),
+        (Codec::Hevc, "hevc_qsv", EncoderBackend::Qsv),
+        (Codec::Av1, "av1_amf", EncoderBackend::Amf),
+    ] {
+        *implementation.lock().unwrap() = name;
+        let mut live = viewer
+            .open_desktop_stream(host.address().id, codec)
+            .await
+            .unwrap();
+        assert_eq!(live.encoder_backend(), Some(expected_backend));
+        let status = host.desktop_stream_status();
+        assert_eq!(status.encoder, Some(codec));
+        assert_eq!(status.encoder_backend, Some(expected_backend));
+        assert_eq!(status.encoder_name(), Some(name));
+        let (video, _input) = live.parts();
+        let frame = video.next().await.unwrap();
+        assert!(frame.random_access);
+        drop(live);
+        tokio::time::timeout(Duration::from_secs(8), released_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    // Software encoder must never advertise readiness.
+    *implementation.lock().unwrap() = "libx264";
+    assert!(
+        viewer
+            .open_desktop_stream(host.address().id, Codec::H264)
+            .await
+            .is_err()
+    );
+    tokio::time::timeout(Duration::from_secs(8), released_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    viewer.close().await.unwrap();
+    host.close().await.unwrap();
+}

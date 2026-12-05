@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::path_selection::MemberPathKind;
 
-use super::{Codec, StreamIssue, ViewerPhase, ViewerStatus};
+use super::{Codec, EncoderBackend, StreamIssue, ViewerPhase, ViewerStatus};
 
 #[derive(Default)]
 struct Playback {
@@ -61,10 +61,11 @@ impl PlaybackStatus {
         state.presented.clear();
     }
 
-    pub(super) fn ready(&self, codec: Codec) {
+    pub(super) fn ready(&self, codec: Codec, backend: Option<EncoderBackend>) {
         let mut state = self.0.lock().unwrap();
         state.status.phase = ViewerPhase::WaitingForKeyframe;
         state.status.encoder = Some(codec);
+        state.status.encoder_backend = backend;
     }
 
     pub(super) fn decoder(&self, codec: Codec, stop: &CancellationToken) {

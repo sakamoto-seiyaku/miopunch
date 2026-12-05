@@ -19,4 +19,8 @@ mod media;
 pub use media::{BackendPacket, Codec, EncodedAccessUnit, EncodedVideo, map_encoded_video};
 
 mod config;
-pub use config::{CodecCandidate, EncoderConfig, EncoderParameters, select_texture_codec};
+pub use config::{
+    CodecCandidate, EncoderConfig, EncoderParameters, HardwareEncoderCandidate, HardwareVendor,
+    VENDOR_AMD, VENDOR_INTEL, VENDOR_NVIDIA, qualify_encoder_session, select_hardware_encoder,
+    select_texture_codec,
+};

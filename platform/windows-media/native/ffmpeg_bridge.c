@@ -5,6 +5,7 @@
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <d3d10.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <stdarg.h>
@@ -27,14 +28,35 @@
 
 #include "ffmpeg_bridge.h"
 
+#define MIO_VENDOR_AMD    0x1002u
+#define MIO_VENDOR_NVIDIA 0x10DEu
+#define MIO_VENDOR_INTEL  0x8086u
+#define MIO_MAX_ADAPTERS  16
+#define MIO_QSV_POOL_SIZE 16
+
+typedef enum {
+    MIO_HW_VENDOR_NONE = 0,
+    MIO_HW_VENDOR_AMD = 1,
+    MIO_HW_VENDOR_NVIDIA = 2,
+    MIO_HW_VENDOR_INTEL = 3,
+} MioHwVendor;
+
 typedef struct MioEncoder {
     AVCodecContext *codec;
     AVBufferRef *device;
     AVBufferRef *frames;
+    AVBufferRef *qsv_device;
+    AVBufferRef *qsv_frames;
     ID3D11VideoDevice *video_device;
     ID3D11VideoContext *video_context;
     ID3D11VideoProcessorEnumerator *processor_enum;
     ID3D11VideoProcessor *processor;
+    ID3D11Device *capture_device;
+    ID3D11DeviceContext *capture_context;
+    ID3D11Texture2D *capture_staging;
+    ID3D11Texture2D *upload_texture;
+    int cross_adapter;
+    MioHwVendor vendor;
     uint32_t input_width;
     uint32_t input_height;
     uint64_t submitted;
@@ -53,6 +75,11 @@ typedef struct MioPacketIdentity {
     int64_t pts_ms;
 } MioPacketIdentity;
 
+typedef struct PhysicalAdapterEntry {
+    IDXGIAdapter1 *adapter;
+    DXGI_ADAPTER_DESC1 desc;
+} PhysicalAdapterEntry;
+
 static int fail(char *error, size_t size, const char *format, ...)
 {
     va_list arguments;
@@ -60,6 +87,24 @@ static int fail(char *error, size_t size, const char *format, ...)
     vsnprintf(error, size, format, arguments);
     va_end(arguments);
     return -1;
+}
+
+static void append_note(char *buffer, size_t size, const char *format, ...)
+{
+    if (!buffer || size == 0) return;
+    size_t used = strlen(buffer);
+    if (used + 1 >= size) return;
+    if (used > 0) {
+        int sep = snprintf(buffer + used, size - used, "; ");
+        if (sep < 0) return;
+        used += (size_t)sep;
+        if (used + 1 >= size) return;
+    }
+    va_list arguments;
+    va_start(arguments, format);
+    vsnprintf(buffer + used, size - used, format, arguments);
+    va_end(arguments);
+    buffer[size - 1] = '\0';
 }
 
 static int fail_av(char *error, size_t size, const char *operation, int code)
@@ -74,6 +119,31 @@ static int fail_hr(char *error, size_t size, const char *operation, HRESULT hr)
     return fail(error, size, "%s: HRESULT 0x%08lx", operation, (unsigned long)hr);
 }
 
+static int64_t luid_to_i64(LUID luid)
+{
+    return ((int64_t)luid.HighPart << 32) | (int64_t)(uint32_t)luid.LowPart;
+}
+
+static MioHwVendor vendor_from_id(uint32_t vendor_id)
+{
+    switch (vendor_id) {
+    case MIO_VENDOR_AMD: return MIO_HW_VENDOR_AMD;
+    case MIO_VENDOR_NVIDIA: return MIO_HW_VENDOR_NVIDIA;
+    case MIO_VENDOR_INTEL: return MIO_HW_VENDOR_INTEL;
+    default: return MIO_HW_VENDOR_NONE;
+    }
+}
+
+static const char *codec_label(int codec)
+{
+    switch (codec) {
+    case 0: return "H.264";
+    case 1: return "HEVC";
+    case 2: return "AV1";
+    default: return "unknown";
+    }
+}
+
 static enum AVCodecID codec_id(int codec)
 {
     switch (codec) {
@@ -84,13 +154,33 @@ static enum AVCodecID codec_id(int codec)
     }
 }
 
-static const char *encoder_name(int codec)
+static const char *encoder_name(MioHwVendor vendor, int codec)
 {
-    switch (codec) {
-    case 0: return "h264_amf";
-    case 1: return "hevc_amf";
-    case 2: return "av1_amf";
-    default: return NULL;
+    switch (vendor) {
+    case MIO_HW_VENDOR_AMD:
+        switch (codec) {
+        case 0: return "h264_amf";
+        case 1: return "hevc_amf";
+        case 2: return "av1_amf";
+        default: return NULL;
+        }
+    case MIO_HW_VENDOR_NVIDIA:
+        switch (codec) {
+        case 0: return "h264_nvenc";
+        case 1: return "hevc_nvenc";
+        case 2: return "av1_nvenc";
+        default: return NULL;
+        }
+    case MIO_HW_VENDOR_INTEL:
+        switch (codec) {
+        case 0: return "h264_qsv";
+        case 1: return "hevc_qsv";
+        case 2: return "av1_qsv";
+        default: return NULL;
+        }
+    case MIO_HW_VENDOR_NONE:
+    default:
+        return NULL;
     }
 }
 
@@ -122,13 +212,22 @@ int mio_ffmpeg_validate(char *error, size_t size)
     return 0;
 }
 
-static int describe_device(ID3D11Device *device, MioSessionInfo *info,
-                           char *error, size_t size)
+static void enable_d3d11_multithread(ID3D11Device *device)
+{
+    ID3D10Multithread *multithread = NULL;
+    if (SUCCEEDED(ID3D11Device_QueryInterface(device, &IID_ID3D10Multithread, (void **)&multithread)) &&
+        multithread) {
+        multithread->lpVtbl->SetMultithreadProtected(multithread, TRUE);
+        multithread->lpVtbl->Release(multithread);
+    }
+}
+
+static int inspect_device_desc(ID3D11Device *device, DXGI_ADAPTER_DESC1 *desc,
+                               char *error, size_t size)
 {
     IDXGIDevice *dxgi_device = NULL;
     IDXGIAdapter *adapter = NULL;
     IDXGIAdapter1 *adapter1 = NULL;
-    DXGI_ADAPTER_DESC1 desc;
     HRESULT hr = ID3D11Device_QueryInterface(device, &IID_IDXGIDevice, (void **)&dxgi_device);
     if (FAILED(hr)) return fail_hr(error, size, "D3D11 QueryInterface IDXGIDevice", hr);
     hr = IDXGIDevice_GetAdapter(dxgi_device, &adapter);
@@ -137,17 +236,31 @@ static int describe_device(ID3D11Device *device, MioSessionInfo *info,
     hr = IDXGIAdapter_QueryInterface(adapter, &IID_IDXGIAdapter1, (void **)&adapter1);
     IDXGIAdapter_Release(adapter);
     if (FAILED(hr)) return fail_hr(error, size, "DXGI QueryInterface IDXGIAdapter1", hr);
-    hr = IDXGIAdapter1_GetDesc1(adapter1, &desc);
+    memset(desc, 0, sizeof(*desc));
+    hr = IDXGIAdapter1_GetDesc1(adapter1, desc);
     IDXGIAdapter1_Release(adapter1);
     if (FAILED(hr)) return fail_hr(error, size, "DXGI GetDesc1", hr);
-    if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
-        return fail(error, size, "a software D3D11 adapter is forbidden");
-    info->adapter_luid = ((int64_t)desc.AdapterLuid.HighPart << 32) | desc.AdapterLuid.LowPart;
-    info->vendor_id = desc.VendorId;
-    info->device_id = desc.DeviceId;
-    WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, info->adapter_name,
+    return 0;
+}
+
+static void fill_adapter_info(MioSessionInfo *info, const DXGI_ADAPTER_DESC1 *desc)
+{
+    info->adapter_luid = luid_to_i64(desc->AdapterLuid);
+    info->vendor_id = desc->VendorId;
+    info->device_id = desc->DeviceId;
+    WideCharToMultiByte(CP_UTF8, 0, desc->Description, -1, info->adapter_name,
                         sizeof(info->adapter_name), NULL, NULL);
     snprintf(info->ffmpeg_version, sizeof(info->ffmpeg_version), "%s", av_version_info());
+}
+
+static int describe_device(ID3D11Device *device, MioSessionInfo *info,
+                           char *error, size_t size)
+{
+    DXGI_ADAPTER_DESC1 desc;
+    if (inspect_device_desc(device, &desc, error, size) < 0) return -1;
+    if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
+        return fail(error, size, "a software D3D11 adapter is forbidden");
+    fill_adapter_info(info, &desc);
     return 0;
 }
 
@@ -157,6 +270,7 @@ static AVBufferRef *wrap_device(ID3D11Device *device, char *error, size_t size)
     if (!reference) { fail(error, size, "allocate D3D11VA device context"); return NULL; }
     AVHWDeviceContext *context = (AVHWDeviceContext *)reference->data;
     AVD3D11VADeviceContext *d3d = context->hwctx;
+    enable_d3d11_multithread(device);
     ID3D11Device_AddRef(device);
     d3d->device = device;
     int result = av_hwdevice_ctx_init(reference);
@@ -172,6 +286,87 @@ static AVD3D11VADeviceContext *device_context(AVBufferRef *reference)
 {
     AVHWDeviceContext *context = (AVHWDeviceContext *)reference->data;
     return context->hwctx;
+}
+
+static ID3D11Device *create_hardware_d3d11_device(IDXGIAdapter1 *adapter, char *error, size_t size)
+{
+    static const D3D_FEATURE_LEVEL levels_11_1[] = {
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+    };
+    static const D3D_FEATURE_LEVEL levels_11_0[] = {
+        D3D_FEATURE_LEVEL_11_0,
+    };
+    UINT flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    ID3D11Device *device = NULL;
+    HRESULT hr = D3D11CreateDevice((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL,
+        flags, levels_11_1, 2, D3D11_SDK_VERSION, &device, NULL, NULL);
+    if (FAILED(hr)) {
+        hr = D3D11CreateDevice((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL,
+            flags, levels_11_0, 1, D3D11_SDK_VERSION, &device, NULL, NULL);
+    }
+    if (FAILED(hr) || !device) {
+        fail_hr(error, size, "create physical hardware D3D11 device", hr);
+        return NULL;
+    }
+    return device;
+}
+
+static size_t collect_physical_hw_adapters(PhysicalAdapterEntry *entries, size_t max_entries,
+                                           int skip_luid_valid, int64_t skip_luid,
+                                           int require_encoder_vendor)
+{
+    IDXGIFactory1 *factory = NULL;
+    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory)) || !factory)
+        return 0;
+
+    size_t count = 0;
+    for (UINT index = 0; count < max_entries; index++) {
+        IDXGIAdapter1 *adapter = NULL;
+        HRESULT hr = IDXGIFactory1_EnumAdapters1(factory, index, &adapter);
+        if (hr == DXGI_ERROR_NOT_FOUND || FAILED(hr) || !adapter) break;
+        DXGI_ADAPTER_DESC1 desc;
+        memset(&desc, 0, sizeof(desc));
+        if (FAILED(IDXGIAdapter1_GetDesc1(adapter, &desc))) {
+            IDXGIAdapter1_Release(adapter);
+            continue;
+        }
+        int64_t luid = luid_to_i64(desc.AdapterLuid);
+        int known_vendor = vendor_from_id(desc.VendorId) != MIO_HW_VENDOR_NONE;
+        if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
+            (require_encoder_vendor && !known_vendor) ||
+            (!require_encoder_vendor && !known_vendor && desc.DedicatedVideoMemory == 0) ||
+            (skip_luid_valid && luid == skip_luid)) {
+            IDXGIAdapter1_Release(adapter);
+            continue;
+        }
+        entries[count].adapter = adapter;
+        entries[count].desc = desc;
+        count++;
+    }
+    IDXGIFactory1_Release(factory);
+
+    // Prefer discrete GPUs (larger dedicated VRAM) first when routing cross-adapter.
+    for (size_t i = 0; i < count; i++) {
+        for (size_t j = i + 1; j < count; j++) {
+            if (entries[j].desc.DedicatedVideoMemory > entries[i].desc.DedicatedVideoMemory) {
+                PhysicalAdapterEntry tmp = entries[i];
+                entries[i] = entries[j];
+                entries[j] = tmp;
+            }
+        }
+    }
+    return count;
+}
+
+static void release_physical_hw_adapters(PhysicalAdapterEntry *entries, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (entries[i].adapter) {
+            IDXGIAdapter1_Release(entries[i].adapter);
+            entries[i].adapter = NULL;
+        }
+    }
 }
 
 static int create_processor(MioEncoder *encoder, uint32_t fps, char *error, size_t size)
@@ -233,37 +428,162 @@ static int create_processor(MioEncoder *encoder, uint32_t fps, char *error, size
     return 0;
 }
 
+static int ensure_cross_adapter_surfaces(MioEncoder *encoder, ID3D11Device *capture_dev,
+                                         ID3D11Device *encoder_dev, char *error, size_t size)
+{
+    if (encoder->capture_device != capture_dev || !encoder->capture_staging) {
+        if (encoder->capture_staging) {
+            ID3D11Texture2D_Release(encoder->capture_staging);
+            encoder->capture_staging = NULL;
+        }
+        if (encoder->capture_context) {
+            ID3D11DeviceContext_Release(encoder->capture_context);
+            encoder->capture_context = NULL;
+        }
+        if (encoder->capture_device) {
+            ID3D11Device_Release(encoder->capture_device);
+            encoder->capture_device = NULL;
+        }
+
+        D3D11_TEXTURE2D_DESC staging_desc = {0};
+        staging_desc.Width = encoder->input_width;
+        staging_desc.Height = encoder->input_height;
+        staging_desc.MipLevels = 1;
+        staging_desc.ArraySize = 1;
+        staging_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        staging_desc.SampleDesc.Count = 1;
+        staging_desc.Usage = D3D11_USAGE_STAGING;
+        staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+        HRESULT hr = ID3D11Device_CreateTexture2D(
+            capture_dev, &staging_desc, NULL, &encoder->capture_staging);
+        if (FAILED(hr) || !encoder->capture_staging)
+            return fail_hr(error, size, "create cross-adapter capture staging texture", hr);
+        ID3D11Device_AddRef(capture_dev);
+        encoder->capture_device = capture_dev;
+        ID3D11Device_GetImmediateContext(capture_dev, &encoder->capture_context);
+    }
+
+    if (!encoder->upload_texture) {
+        D3D11_TEXTURE2D_DESC upload_desc = {0};
+        upload_desc.Width = encoder->input_width;
+        upload_desc.Height = encoder->input_height;
+        upload_desc.MipLevels = 1;
+        upload_desc.ArraySize = 1;
+        upload_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        upload_desc.SampleDesc.Count = 1;
+        upload_desc.Usage = D3D11_USAGE_DEFAULT;
+        upload_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+        HRESULT hr = ID3D11Device_CreateTexture2D(
+            encoder_dev, &upload_desc, NULL, &encoder->upload_texture);
+        if (FAILED(hr) || !encoder->upload_texture)
+            return fail_hr(error, size, "create cross-adapter encoder upload texture", hr);
+    }
+    return 0;
+}
+
 static int convert_texture(MioEncoder *encoder, ID3D11Texture2D *source,
                            AVFrame *frame, char *error, size_t size)
 {
     AVD3D11VADeviceContext *d3d = device_context(encoder->device);
-    ID3D11Device *actual = NULL;
-    ID3D11Texture2D_GetDevice(source, &actual);
-    int same_device = actual == d3d->device;
-    if (actual) ID3D11Device_Release(actual);
-    if (!same_device) return fail(error, size, "capture texture belongs to another D3D11 device");
     D3D11_TEXTURE2D_DESC source_desc;
     ID3D11Texture2D_GetDesc(source, &source_desc);
     if (source_desc.Width != encoder->input_width || source_desc.Height != encoder->input_height ||
         source_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM)
         return fail(error, size, "capture texture geometry or format changed; reopen encoder");
+
+    ID3D11Device *actual = NULL;
+    ID3D11Texture2D_GetDevice(source, &actual);
+    int same_device = actual == d3d->device;
+    if (!same_device && !encoder->cross_adapter) {
+        if (actual) ID3D11Device_Release(actual);
+        return fail(error, size, "capture texture belongs to another D3D11 device");
+    }
+
+    ID3D11Texture2D *vp_source = source;
+    if (!same_device) {
+        if (!actual)
+            return fail(error, size, "capture texture has no owning D3D11 device");
+        if (ensure_cross_adapter_surfaces(encoder, actual, d3d->device, error, size) < 0) {
+            ID3D11Device_Release(actual);
+            return -1;
+        }
+        ID3D11DeviceContext_CopyResource(
+            encoder->capture_context,
+            (ID3D11Resource *)encoder->capture_staging,
+            (ID3D11Resource *)source);
+
+        D3D11_MAPPED_SUBRESOURCE mapped = {0};
+        HRESULT map_hr = ID3D11DeviceContext_Map(
+            encoder->capture_context,
+            (ID3D11Resource *)encoder->capture_staging,
+            0,
+            D3D11_MAP_READ,
+            0,
+            &mapped);
+        size_t row_bytes = (size_t)encoder->input_width * 4u;
+        if (FAILED(map_hr)) {
+            ID3D11Device_Release(actual);
+            return fail_hr(error, size, "map cross-adapter capture staging texture", map_hr);
+        }
+        if (!mapped.pData || (size_t)mapped.RowPitch < row_bytes) {
+            ID3D11DeviceContext_Unmap(
+                encoder->capture_context, (ID3D11Resource *)encoder->capture_staging, 0);
+            ID3D11Device_Release(actual);
+            return fail(
+                error, size, "invalid staging row pitch (%u < %zu)", mapped.RowPitch, row_bytes);
+        }
+
+        d3d->lock(d3d->lock_ctx);
+        ID3D11DeviceContext_UpdateSubresource(
+            d3d->device_context,
+            (ID3D11Resource *)encoder->upload_texture,
+            0,
+            NULL,
+            mapped.pData,
+            mapped.RowPitch,
+            0);
+        d3d->unlock(d3d->lock_ctx);
+
+        ID3D11DeviceContext_Unmap(
+            encoder->capture_context, (ID3D11Resource *)encoder->capture_staging, 0);
+        vp_source = encoder->upload_texture;
+    }
+    if (actual) ID3D11Device_Release(actual);
+
     int result = av_hwframe_get_buffer(encoder->frames, frame, 0);
     if (result < 0) return fail_av(error, size, "allocate encoder-owned D3D11 NV12 frame", result);
+
+    ID3D11Texture2D *dst_texture = (ID3D11Texture2D *)frame->data[0];
+    D3D11_TEXTURE2D_DESC dst_desc;
+    ID3D11Texture2D_GetDesc(dst_texture, &dst_desc);
+
     ID3D11VideoProcessorInputView *input_view = NULL;
     ID3D11VideoProcessorOutputView *output_view = NULL;
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input = {0};
     input.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
     HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorInputView(encoder->video_device,
-        (ID3D11Resource *)source, encoder->processor_enum, &input, &input_view);
+        (ID3D11Resource *)vp_source, encoder->processor_enum, &input, &input_view);
     if (FAILED(hr)) return fail_hr(error, size, "create desktop GPU input view", hr);
+
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC output = {0};
-    output.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    if (dst_desc.ArraySize > 1) {
+        output.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
+        output.Texture2DArray.MipSlice = 0;
+        output.Texture2DArray.FirstArraySlice = (UINT)(intptr_t)frame->data[1];
+        output.Texture2DArray.ArraySize = 1;
+    } else {
+        output.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        output.Texture2D.MipSlice = 0;
+    }
     hr = ID3D11VideoDevice_CreateVideoProcessorOutputView(encoder->video_device,
-        (ID3D11Resource *)frame->data[0], encoder->processor_enum, &output, &output_view);
+        (ID3D11Resource *)dst_texture, encoder->processor_enum, &output, &output_view);
     if (FAILED(hr)) {
         ID3D11VideoProcessorInputView_Release(input_view);
         return fail_hr(error, size, "create NV12 GPU output view", hr);
     }
+
     D3D11_VIDEO_PROCESSOR_STREAM stream = {0};
     stream.Enable = TRUE;
     stream.pInputSurface = input_view;
@@ -277,29 +597,92 @@ static int convert_texture(MioEncoder *encoder, ID3D11Texture2D *source,
     return 0;
 }
 
-void *mio_encoder_open(void *device, int codec, uint32_t input_width, uint32_t input_height,
+static void configure_encoder_options(MioHwVendor vendor, int codec,
+                                      MioSessionInfo *info, AVDictionary **options)
+{
+    switch (vendor) {
+    case MIO_HW_VENDOR_AMD:
+        av_dict_set(options, "usage", "ultralowlatency", 0);
+        av_dict_set(options, "rc", "cbr", 0);
+        av_dict_set(options, "async_depth", "1", 0);
+        av_dict_set(options, "bf", "0", 0);
+        av_dict_set(options, "forced_idr", "1", 0);
+        if (codec == 2) {
+            av_dict_set(options, "align", "1080p", 0);
+            av_dict_set(options, "header_insertion_mode", "frame", 0);
+            snprintf(info->alignment, sizeof(info->alignment), "1080p");
+        } else if (codec == 1) {
+            av_dict_set(options, "header_insertion_mode", "idr", 0);
+        }
+        break;
+    case MIO_HW_VENDOR_NVIDIA:
+        // Verified against FFmpeg 8.1 (avcodec-62.dll) for h264_nvenc, hevc_nvenc,
+        // and av1_nvenc. Leaving AV_CODEC_FLAG_GLOBAL_HEADER unset emits inline
+        // SPS/PPS/VPS (H.264/HEVC) and sequence header OBUs (AV1) on keyframes.
+        av_dict_set(options, "preset", "p1", 0);
+        av_dict_set(options, "tune", "ull", 0);
+        av_dict_set(options, "rc", "cbr", 0);
+        av_dict_set(options, "multipass", "disabled", 0);
+        av_dict_set(options, "zerolatency", "1", 0);
+        av_dict_set(options, "delay", "0", 0);
+        av_dict_set(options, "rc-lookahead", "0", 0);
+        av_dict_set(options, "bf", "0", 0);
+        av_dict_set(options, "forced-idr", "1", 0);
+        break;
+    case MIO_HW_VENDOR_INTEL:
+        // Verified against FFmpeg 8.1 (avcodec-62.dll) for h264_qsv, hevc_qsv,
+        // and av1_qsv. bit_rate == rc_max_rate selects CBR; unset
+        // AV_CODEC_FLAG_GLOBAL_HEADER keeps parameter sets / sequence headers inline.
+        av_dict_set(options, "preset", "veryfast", 0);
+        av_dict_set(options, "async_depth", "1", 0);
+        av_dict_set(options, "bf", "0", 0);
+        av_dict_set(options, "forced_idr", "1", 0);
+        if (codec == 0 || codec == 1) {
+            av_dict_set(options, "idr_interval", "0", 0);
+        }
+        if (codec == 0) {
+            av_dict_set(options, "repeat_pps", "1", 0);
+        }
+        break;
+    case MIO_HW_VENDOR_NONE:
+    default:
+        break;
+    }
+}
+
+static MioEncoder *open_encoder_on_device(ID3D11Device *device, const DXGI_ADAPTER_DESC1 *desc,
+    int cross_adapter, int codec, uint32_t input_width, uint32_t input_height,
     uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps, int32_t gop,
     MioSessionInfo *info, char *error, size_t size)
 {
+    MioHwVendor vendor = vendor_from_id(desc->VendorId);
+    const char *impl_name = encoder_name(vendor, codec);
+    if (!impl_name) {
+        fail(error, size, "unsupported hardware encoder vendor 0x%04x for %s",
+             desc->VendorId, codec_label(codec));
+        return NULL;
+    }
+    const AVCodec *implementation = avcodec_find_encoder_by_name(impl_name);
+    if (!implementation || implementation->id != codec_id(codec)) {
+        fail(error, size, "fixed FFmpeg build has no requested hardware encoder %s", impl_name);
+        return NULL;
+    }
+
     MioEncoder *encoder = av_mallocz(sizeof(*encoder));
     AVDictionary *options = NULL;
     if (!encoder) { fail(error, size, "allocate encoder"); return NULL; }
+    encoder->cross_adapter = cross_adapter;
+    encoder->vendor = vendor;
     encoder->info.codec = codec;
     encoder->input_width = input_width;
     encoder->input_height = input_height;
     encoder->info.visible_width = width;
     encoder->info.visible_height = height;
     encoder->info.coded_width = width;
-    encoder->info.coded_height = height + (codec == 2 && width == 1920 && height == 1080 ? 2 : 0);
-    if (describe_device(device, &encoder->info, error, size) < 0) goto failed;
-    if (encoder->info.vendor_id != 0x1002) {
-        fail(error, size, "the selected AMF backend requires the physical AMD capture adapter");
-        goto failed;
-    }
-    const AVCodec *implementation = avcodec_find_encoder_by_name(encoder_name(codec));
-    if (!implementation || implementation->id != codec_id(codec)) {
-        fail(error, size, "fixed FFmpeg build has no requested AMF encoder"); goto failed;
-    }
+    encoder->info.coded_height = height +
+        (vendor == MIO_HW_VENDOR_AMD && codec == 2 && width == 1920 && height == 1080 ? 2 : 0);
+    fill_adapter_info(&encoder->info, desc);
+
     encoder->device = wrap_device(device, error, size);
     if (!encoder->device) goto failed;
     encoder->frames = av_hwframe_ctx_alloc(encoder->device);
@@ -309,13 +692,30 @@ void *mio_encoder_open(void *device, int codec, uint32_t input_width, uint32_t i
     frames->sw_format = AV_PIX_FMT_NV12;
     frames->width = width;
     frames->height = height;
-    frames->initial_pool_size = 0;
+    frames->initial_pool_size = (vendor == MIO_HW_VENDOR_INTEL) ? MIO_QSV_POOL_SIZE : 0;
     ((AVD3D11VAFramesContext *)frames->hwctx)->BindFlags = D3D11_BIND_RENDER_TARGET;
     int result = av_hwframe_ctx_init(encoder->frames);
     if (result < 0) { fail_av(error, size, "initialize D3D11 NV12 frame context", result); goto failed; }
+
     if (create_processor(encoder, fps, error, size) < 0) goto failed;
+
+    if (vendor == MIO_HW_VENDOR_INTEL) {
+        result = av_hwdevice_ctx_create_derived(
+            &encoder->qsv_device, AV_HWDEVICE_TYPE_QSV, encoder->device, 0);
+        if (result < 0) {
+            fail_av(error, size, "derive Intel QSV hardware device from D3D11", result);
+            goto failed;
+        }
+        result = av_hwframe_ctx_create_derived(
+            &encoder->qsv_frames, AV_PIX_FMT_QSV, encoder->qsv_device, encoder->frames, 0);
+        if (result < 0) {
+            fail_av(error, size, "derive Intel QSV hardware frame context from D3D11", result);
+            goto failed;
+        }
+    }
+
     encoder->codec = avcodec_alloc_context3(implementation);
-    if (!encoder->codec) { fail(error, size, "allocate AMF codec context"); goto failed; }
+    if (!encoder->codec) { fail(error, size, "allocate hardware encoder codec context"); goto failed; }
     AVCodecContext *context = encoder->codec;
     context->width = width;
     context->height = height;
@@ -325,39 +725,129 @@ void *mio_encoder_open(void *device, int codec, uint32_t input_width, uint32_t i
     context->rc_max_rate = context->bit_rate;
     context->gop_size = gop;
     context->max_b_frames = 0;
-    context->pix_fmt = AV_PIX_FMT_D3D11;
-    context->hw_frames_ctx = av_buffer_ref(encoder->frames);
-    context->hw_device_ctx = av_buffer_ref(encoder->device);
     context->flags |= AV_CODEC_FLAG_LOW_DELAY;
     context->color_range = AVCOL_RANGE_MPEG;
     context->colorspace = AVCOL_SPC_BT709;
     context->color_primaries = AVCOL_PRI_BT709;
     context->color_trc = AVCOL_TRC_BT709;
-    av_dict_set(&options, "usage", "ultralowlatency", 0);
-    av_dict_set(&options, "rc", "cbr", 0);
-    av_dict_set(&options, "async_depth", "1", 0);
-    av_dict_set(&options, "bf", "0", 0);
-    av_dict_set(&options, "forced_idr", "1", 0);
-    if (codec == 2) {
-        av_dict_set(&options, "align", "1080p", 0);
-        av_dict_set(&options, "header_insertion_mode", "frame", 0);
-        snprintf(encoder->info.alignment, sizeof(encoder->info.alignment), "1080p");
-    } else if (codec == 1) {
-        av_dict_set(&options, "header_insertion_mode", "idr", 0);
+
+    const char *hw_format = "d3d11/nv12";
+    if (vendor == MIO_HW_VENDOR_INTEL) {
+        context->pix_fmt = AV_PIX_FMT_QSV;
+        context->hw_frames_ctx = av_buffer_ref(encoder->qsv_frames);
+        context->hw_device_ctx = av_buffer_ref(encoder->qsv_device);
+        hw_format = "qsv/nv12";
+    } else {
+        context->pix_fmt = AV_PIX_FMT_D3D11;
+        context->hw_frames_ctx = av_buffer_ref(encoder->frames);
+        context->hw_device_ctx = av_buffer_ref(encoder->device);
     }
+    if (!context->hw_frames_ctx || !context->hw_device_ctx) {
+        fail(error, size, "reference hardware encoder contexts");
+        goto failed;
+    }
+
+    configure_encoder_options(vendor, codec, &encoder->info, &options);
     result = avcodec_open2(context, implementation, &options);
-    if (result < 0) { fail_av(error, size, "open hardware AMF encoder", result); goto failed; }
+    if (result < 0) {
+        fail_av(error, size, impl_name, result);
+        goto failed;
+    }
     if (av_dict_count(options)) {
-        fail(error, size, "FFmpeg left a required AMF option unconsumed"); goto failed;
+        const AVDictionaryEntry *entry = av_dict_get(options, "", NULL, AV_DICT_IGNORE_SUFFIX);
+        fail(error, size, "FFmpeg left a required %s option unconsumed: %s",
+             impl_name, entry ? entry->key : "?");
+        goto failed;
     }
     av_dict_free(&options);
     snprintf(encoder->info.implementation, sizeof(encoder->info.implementation), "%s", implementation->name);
-    snprintf(encoder->info.hardware_format, sizeof(encoder->info.hardware_format), "d3d11/nv12");
+    snprintf(encoder->info.hardware_format, sizeof(encoder->info.hardware_format), "%s", hw_format);
     *info = encoder->info;
     return encoder;
 failed:
     av_dict_free(&options);
     mio_encoder_close(encoder);
+    return NULL;
+}
+
+void *mio_encoder_open(void *device, int codec, uint32_t input_width, uint32_t input_height,
+    uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps, int32_t gop,
+    MioSessionInfo *info, char *error, size_t size)
+{
+    if (!device) { fail(error, size, "missing capture D3D11 device"); return NULL; }
+    if (codec_id(codec) == AV_CODEC_ID_NONE) { fail(error, size, "unsupported codec %d", codec); return NULL; }
+    if (input_width == 0 || input_height == 0 || width == 0 || height == 0 || fps == 0) {
+        fail(error, size, "invalid encoder dimensions or fps");
+        return NULL;
+    }
+
+    ID3D11Device *capture_dev = (ID3D11Device *)device;
+    DXGI_ADAPTER_DESC1 cap_desc;
+    if (inspect_device_desc(capture_dev, &cap_desc, error, size) < 0)
+        return NULL;
+
+    char cap_name[128] = {0};
+    WideCharToMultiByte(CP_UTF8, 0, cap_desc.Description, -1, cap_name, sizeof(cap_name), NULL, NULL);
+
+    char attempts[768] = {0};
+    int tried_capture = 0;
+    int64_t capture_luid = luid_to_i64(cap_desc.AdapterLuid);
+
+    // Preferred path: capture adapter itself is a physical AMD/NVIDIA/Intel GPU (zero-copy).
+    if (!(cap_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+        vendor_from_id(cap_desc.VendorId) != MIO_HW_VENDOR_NONE) {
+        tried_capture = 1;
+        char local_err[256] = {0};
+        MioEncoder *encoder = open_encoder_on_device(
+            capture_dev, &cap_desc, 0, codec, input_width, input_height,
+            width, height, fps, bitrate_kbps, gop, info, local_err, sizeof(local_err));
+        if (encoder) return encoder;
+        append_note(attempts, sizeof(attempts), "%s (0x%04x, %s): %s",
+                    cap_name, cap_desc.VendorId,
+                    encoder_name(vendor_from_id(cap_desc.VendorId), codec), local_err);
+    }
+
+    // Cross-adapter path: capture runs on a virtual/non-encoder adapter (e.g.
+    // Parsec/Zako/Microsoft Basic) or an adapter lacking the requested HW codec.
+    // Never fall back to software encoding.
+    PhysicalAdapterEntry candidates[MIO_MAX_ADAPTERS];
+    size_t count = collect_physical_hw_adapters(
+        candidates, MIO_MAX_ADAPTERS, tried_capture, capture_luid, 1);
+    for (size_t i = 0; i < count; i++) {
+        char cand_name[128] = {0};
+        WideCharToMultiByte(CP_UTF8, 0, candidates[i].desc.Description, -1,
+                            cand_name, sizeof(cand_name), NULL, NULL);
+        char local_err[256] = {0};
+        ID3D11Device *cand_dev = create_hardware_d3d11_device(
+            candidates[i].adapter, local_err, sizeof(local_err));
+        if (!cand_dev) {
+            append_note(attempts, sizeof(attempts), "%s (0x%04x): %s",
+                        cand_name, candidates[i].desc.VendorId, local_err);
+            continue;
+        }
+        MioEncoder *encoder = open_encoder_on_device(
+            cand_dev, &candidates[i].desc, 1, codec, input_width, input_height,
+            width, height, fps, bitrate_kbps, gop, info, local_err, sizeof(local_err));
+        ID3D11Device_Release(cand_dev);
+        if (encoder) {
+            release_physical_hw_adapters(candidates, count);
+            return encoder;
+        }
+        append_note(attempts, sizeof(attempts), "%s (0x%04x, %s): %s",
+                    cand_name, candidates[i].desc.VendorId,
+                    encoder_name(vendor_from_id(candidates[i].desc.VendorId), codec), local_err);
+    }
+    release_physical_hw_adapters(candidates, count);
+
+    if (attempts[0] != '\0') {
+        fail(error, size, "no supported hardware encoder for %s (software encoding is disabled): %s",
+             codec_label(codec), attempts);
+    } else {
+        fail(error, size,
+             "no physical hardware GPU encoder adapter (NVIDIA/AMD/Intel) found for %s "
+             "(capture adapter: %s, vendor 0x%04x); software encoding is disabled",
+             codec_label(codec), cap_name, cap_desc.VendorId);
+    }
     return NULL;
 }
 
@@ -370,18 +860,61 @@ int mio_encoder_send(void *opaque, void *texture, int64_t pts_ms,
     if (convert_texture(encoder, texture, frame, error, size) < 0) {
         av_frame_free(&frame); return -1;
     }
+    int is_key = force_keyframe || encoder->submitted == 0 ||
+        (encoder->codec->gop_size > 0 &&
+         encoder->submitted % (uint64_t)encoder->codec->gop_size == 0);
+
     frame->pts = pts_ms;
     frame->time_base = (AVRational){1, 1000};
     frame->color_range = AVCOL_RANGE_MPEG;
     frame->colorspace = AVCOL_SPC_BT709;
     frame->color_primaries = AVCOL_PRI_BT709;
     frame->color_trc = AVCOL_TRC_BT709;
-    if (force_keyframe || encoder->submitted % encoder->codec->gop_size == 0)
+    if (is_key) {
         frame->pict_type = AV_PICTURE_TYPE_I;
-    int result = avcodec_send_frame(encoder->codec, frame);
-    av_frame_free(&frame);
+        frame->flags |= AV_FRAME_FLAG_KEY;
+    }
+
+    int result;
+    if (encoder->qsv_frames) {
+        AVFrame *qsv_frame = av_frame_alloc();
+        if (!qsv_frame) {
+            av_frame_free(&frame);
+            return fail(error, size, "allocate QSV encoder frame");
+        }
+        qsv_frame->format = AV_PIX_FMT_QSV;
+        qsv_frame->hw_frames_ctx = av_buffer_ref(encoder->qsv_frames);
+        if (!qsv_frame->hw_frames_ctx) {
+            av_frame_free(&qsv_frame);
+            av_frame_free(&frame);
+            return fail(error, size, "reference QSV hardware frame context");
+        }
+        result = av_hwframe_map(qsv_frame, frame, AV_HWFRAME_MAP_READ);
+        if (result < 0) {
+            av_frame_free(&qsv_frame);
+            av_frame_free(&frame);
+            return fail_av(error, size, "map D3D11 frame to Intel QSV surface", result);
+        }
+        qsv_frame->pts = pts_ms;
+        qsv_frame->time_base = (AVRational){1, 1000};
+        qsv_frame->color_range = AVCOL_RANGE_MPEG;
+        qsv_frame->colorspace = AVCOL_SPC_BT709;
+        qsv_frame->color_primaries = AVCOL_PRI_BT709;
+        qsv_frame->color_trc = AVCOL_TRC_BT709;
+        if (is_key) {
+            qsv_frame->pict_type = AV_PICTURE_TYPE_I;
+            qsv_frame->flags |= AV_FRAME_FLAG_KEY;
+        }
+        result = avcodec_send_frame(encoder->codec, qsv_frame);
+        av_frame_free(&qsv_frame);
+        av_frame_free(&frame);
+    } else {
+        result = avcodec_send_frame(encoder->codec, frame);
+        av_frame_free(&frame);
+    }
+
     if (result == AVERROR(EAGAIN)) return 1;
-    if (result < 0) return fail_av(error, size, "submit D3D11 hardware frame", result);
+    if (result < 0) return fail_av(error, size, "submit hardware frame to encoder", result);
     encoder->submitted++;
     return 0;
 }
@@ -414,6 +947,12 @@ void mio_encoder_close(void *opaque)
     if (encoder->processor_enum) ID3D11VideoProcessorEnumerator_Release(encoder->processor_enum);
     if (encoder->video_context) ID3D11VideoContext_Release(encoder->video_context);
     if (encoder->video_device) ID3D11VideoDevice_Release(encoder->video_device);
+    if (encoder->upload_texture) ID3D11Texture2D_Release(encoder->upload_texture);
+    if (encoder->capture_staging) ID3D11Texture2D_Release(encoder->capture_staging);
+    if (encoder->capture_context) ID3D11DeviceContext_Release(encoder->capture_context);
+    if (encoder->capture_device) ID3D11Device_Release(encoder->capture_device);
+    av_buffer_unref(&encoder->qsv_frames);
+    av_buffer_unref(&encoder->qsv_device);
     av_buffer_unref(&encoder->frames);
     av_buffer_unref(&encoder->device);
     av_free(encoder);
@@ -430,28 +969,21 @@ static enum AVPixelFormat hardware_only_format(AVCodecContext *context,
 
 static ID3D11Device *local_hardware_device(char *error, size_t size)
 {
-    IDXGIFactory1 *factory = NULL;
-    HRESULT hr = CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory);
-    if (FAILED(hr)) { fail_hr(error, size, "create decoder DXGI factory", hr); return NULL; }
+    PhysicalAdapterEntry candidates[MIO_MAX_ADAPTERS];
+    size_t count = collect_physical_hw_adapters(candidates, MIO_MAX_ADAPTERS, 0, 0, 0);
     ID3D11Device *device = NULL;
-    for (UINT index = 0; ; index++) {
-        IDXGIAdapter1 *adapter = NULL;
-        hr = IDXGIFactory1_EnumAdapters1(factory, index, &adapter);
-        if (hr == DXGI_ERROR_NOT_FOUND) break;
-        if (FAILED(hr)) { fail_hr(error, size, "enumerate local decoder adapter", hr); break; }
-        DXGI_ADAPTER_DESC1 desc;
-        hr = IDXGIAdapter1_GetDesc1(adapter, &desc);
-        if (FAILED(hr)) { IDXGIAdapter1_Release(adapter); fail_hr(error, size, "describe decoder adapter", hr); break; }
-        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) { IDXGIAdapter1_Release(adapter); continue; }
-        hr = D3D11CreateDevice((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL,
-            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            NULL, 0, D3D11_SDK_VERSION, &device, NULL, NULL);
-        IDXGIAdapter1_Release(adapter);
-        if (FAILED(hr)) fail_hr(error, size, "create physical decoder D3D11 device", hr);
-        break;
+    char last_err[256] = {0};
+    for (size_t i = 0; i < count; i++) {
+        device = create_hardware_d3d11_device(candidates[i].adapter, last_err, sizeof(last_err));
+        if (device) break;
     }
-    IDXGIFactory1_Release(factory);
-    if (!device && !error[0]) fail(error, size, "no physical decoder adapter");
+    release_physical_hw_adapters(candidates, count);
+    if (!device) {
+        if (last_err[0] != '\0')
+            fail(error, size, "%s", last_err);
+        else
+            fail(error, size, "no physical decoder adapter");
+    }
     return device;
 }
 

@@ -58,8 +58,12 @@ pub struct DisplayInfo {
 
 /// Desktop Duplication on a physical D3D11 adapter. Create and use on one thread.
 ///
-/// This extraction supports a single unrotated SDR display. Failures are returned
-/// to the session owner: there is no GDI, WARP, software, or HDR fallback.
+/// This extraction supports a single unrotated SDR display. Capture prefers a
+/// physical D3D11 display adapter and only duplicates from a software-flagged
+/// virtual display adapter when no physical primary output exists, so the
+/// hardware bridge can stage frames onto a physical GPU encoder. There is no
+/// GDI, WARP, software-encoding, or HDR fallback; failures are returned to the
+/// session owner.
 /// An access-loss error requires opening a fresh capture after the desktop returns.
 pub struct DesktopCapture {
     device: ID3D11Device,
@@ -75,6 +79,22 @@ impl DesktopCapture {
     pub fn primary() -> io::Result<Self> {
         // RustDesk Displays::new/read_and_invalidate enumerate adapters and
         // outputs; selecting the output containing (0,0) preserves primary choice.
+        // Prefer a physical non-software display adapter first; only if the primary
+        // output lives exclusively on a software-flagged virtual display adapter
+        // (e.g. Microsoft Basic / virtual display driver) do we duplicate from it
+        // and stage frames onto a physical hardware GPU for encoding.
+        for allow_software_capture in [false, true] {
+            if let Some(capture) = Self::find_primary(allow_software_capture)? {
+                return Ok(capture);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no primary desktop output",
+        ))
+    }
+
+    fn find_primary(allow_software_capture: bool) -> io::Result<Option<Self>> {
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(capture_error)?;
             let mut adapter_index = 0;
@@ -86,7 +106,8 @@ impl DesktopCapture {
                 };
                 adapter_index += 1;
                 let adapter_desc = adapter.GetDesc1().map_err(capture_error)?;
-                if adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                let is_software = adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+                if is_software != allow_software_capture {
                     continue;
                 }
                 let mut output_index = 0;
@@ -139,14 +160,12 @@ impl DesktopCapture {
                             device_id: adapter_desc.DeviceId,
                         },
                     };
-                    return Self::open(adapter, output.cast().map_err(capture_error)?, info);
+                    return Self::open(adapter, output.cast().map_err(capture_error)?, info)
+                        .map(Some);
                 }
             }
         }
-        Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "no hardware primary desktop output",
-        ))
+        Ok(None)
     }
 
     fn open(
@@ -157,9 +176,12 @@ impl DesktopCapture {
         let mut device = None;
         let mut context = None;
         // RustDesk Capturer::new: use the output's adapter and UNKNOWN driver,
-        // never the software rasterizer. windows-rs owns the COM references.
+        // never the software rasterizer. Virtual display adapters may not expose
+        // D3D11_CREATE_DEVICE_VIDEO_SUPPORT; fall back to BGRA_SUPPORT for capture
+        // only when the capture adapter is not a hardware encoder vendor, because
+        // encoding will stage onto a physical GPU.
         unsafe {
-            D3D11CreateDevice(
+            let created = D3D11CreateDevice(
                 &adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
@@ -169,8 +191,26 @@ impl DesktopCapture {
                 Some(&mut device),
                 None,
                 Some(&mut context),
-            )
-            .map_err(capture_error)?;
+            );
+            if let Err(err) = created {
+                if crate::HardwareVendor::from_vendor_id(info.adapter.vendor_id).is_some() {
+                    return Err(capture_error(err));
+                }
+                device = None;
+                context = None;
+                D3D11CreateDevice(
+                    &adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+                .map_err(capture_error)?;
+            }
             let device = device.ok_or_else(|| io::Error::other("D3D11 returned no device"))?;
             let context = context.ok_or_else(|| io::Error::other("D3D11 returned no context"))?;
             let duplication = output.DuplicateOutput(&device).map_err(capture_error)?;

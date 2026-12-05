@@ -206,7 +206,7 @@ async fn play<D: WindowsVideoDecoder + 'static>(
             }
         };
         if product {
-            status.ready(codec);
+            status.ready(codec, viewer.encoder_backend());
         }
         let evidence = evidence_directory
             .map(|directory| attempt_directory(directory, generation))

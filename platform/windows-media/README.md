@@ -1,9 +1,11 @@
 # Windows media for the MioCube streaming experiment
 
 Capture a real Windows desktop through the extracted RustDesk DXGI layer, then
-use the same-process FFmpeg hardware bridge. The current sending backend is
-AMD AMF; receiving requires a physical D3D11 hardware decoder. Unsupported
-hardware and missing runtime files fail explicitly.
+use the same-process FFmpeg hardware bridge. Sending supports multi-vendor
+physical GPU hardware encoders (AMD AMF, NVIDIA NVENC, Intel QSV) with
+cross-adapter staging for virtual displays; receiving requires a physical D3D11
+hardware decoder. Unsupported hardware and missing runtime files fail explicitly
+with zero software encoding or decoding fallback.
 
 ```rust,ignore
 let backend = HwBackend::load(runtime_dir)?;
@@ -30,8 +32,11 @@ if let Some(frame) = capture.next_frame(Duration::from_millis(100))? {
 Create, use and drop each capture, encoder and decoder on its own worker thread.
 Their mutable sessions are deliberately not transferable between threads.
 The capture texture is converted/scaled to an encoder-owned NV12 texture by the
-D3D11 video processor, on the **exact capture adapter LUID**. Readback and BGRA
-conversion happen only after the decoder has returned a verified D3D11 frame.
+D3D11 video processor on the capture adapter directly (zero-copy when the
+capture adapter is a supported physical GPU), or staged onto a physical GPU
+encoder when capturing from a virtual/non-encoder adapter or hybrid display.
+Readback and BGRA conversion happen only after the decoder has returned a
+verified D3D11 frame.
 
 `encoder.info()`, `decoder.info()` and each decoded image's `hardware` fields
 report the actual local implementation, adapter and hardware frame dimensions.

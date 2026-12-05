@@ -27,7 +27,7 @@ use crate::{
     service_policy::{Service, ServiceAccess, ServiceAction, ServiceRule},
 };
 
-pub use crate::desktop_stream_wire::{Codec, Frame};
+pub use crate::desktop_stream_wire::{Codec, EncoderBackend, Frame};
 
 #[cfg(windows)]
 mod playback_status;
@@ -152,6 +152,7 @@ pub struct ViewerStatus {
     pub phase: ViewerPhase,
     pub codec: Option<Codec>,
     pub encoder: Option<Codec>,
+    pub encoder_backend: Option<EncoderBackend>,
     pub decoder: Option<Codec>,
     pub fps: usize,
     pub kbps: usize,
@@ -162,14 +163,27 @@ pub struct ViewerStatus {
     pub last_issue_at: Option<IssueTime>,
 }
 
+impl ViewerStatus {
+    pub fn encoder_name(&self) -> Option<&'static str> {
+        Some(self.encoder_backend?.implementation_name(self.encoder?))
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DesktopStreamStatus {
     pub allowed: BTreeSet<VerifyingKey>,
     pub viewer: Option<VerifyingKey>,
     pub encoder: Option<Codec>,
+    pub encoder_backend: Option<EncoderBackend>,
     pub route: Option<MemberPathKind>,
     pub last_issue: Option<StreamIssue>,
     pub last_issue_at: Option<IssueTime>,
+}
+
+impl DesktopStreamStatus {
+    pub fn encoder_name(&self) -> Option<&'static str> {
+        Some(self.encoder_backend?.implementation_name(self.encoder?))
+    }
 }
 
 fn remote_stream_error(error: io::Error) -> io::Error {
@@ -281,7 +295,7 @@ pub struct HostSession {
     cancel: CancellationToken,
     version: Version,
     codec: Codec,
-    encoder: Arc<Mutex<Option<Codec>>>,
+    encoder: Arc<Mutex<Option<(Codec, Option<EncoderBackend>)>>>,
     #[cfg(windows)]
     lease: Arc<SessionLease>,
 }
@@ -301,14 +315,17 @@ impl HostSession {
         mut self,
         implementation: Option<&str>,
     ) -> io::Result<(HostVideo, HostInput)> {
-        if self.version == Version::Session {
-            let header = wire::hardware_ready(self.codec, implementation.unwrap_or_default())?;
+        let backend = if self.version == Version::Session {
+            let (header, backend) =
+                wire::hardware_ready(self.codec, implementation.unwrap_or_default())?;
             self.video.send.write_all(&header).await?;
+            Some(backend)
         } else {
             self.video.send.write_all(&[1]).await?;
-        }
+            implementation.and_then(|name| self.codec.hardware_encoder_backend(name))
+        };
         if implementation.is_some() {
-            *self.encoder.lock().unwrap() = Some(self.codec);
+            *self.encoder.lock().unwrap() = Some((self.codec, backend));
         }
         Ok((self.video, self.input))
     }
@@ -492,10 +509,15 @@ pub struct Viewer {
     video: ViewerVideo,
     input: ViewerInput,
     transport: ServiceTransport,
+    encoder_backend: Option<EncoderBackend>,
 }
 impl Viewer {
     pub fn parts(&mut self) -> (&mut ViewerVideo, &mut ViewerInput) {
         (&mut self.video, &mut self.input)
+    }
+
+    pub fn encoder_backend(&self) -> Option<EncoderBackend> {
+        self.encoder_backend
     }
 }
 
@@ -595,7 +617,7 @@ struct Active {
     peer: VerifyingKey,
     transport: ServiceTransport,
     cancel: CancellationToken,
-    encoder: Arc<Mutex<Option<Codec>>>,
+    encoder: Arc<Mutex<Option<(Codec, Option<EncoderBackend>)>>>,
 }
 
 impl Active {
@@ -642,6 +664,10 @@ impl Provider {
         classify: impl Fn(&iroh::TransportAddr) -> Option<MemberPathKind>,
     ) -> DesktopStreamStatus {
         let state = self.state.lock().unwrap();
+        let active_encoder = state
+            .active
+            .as_ref()
+            .and_then(|active| *active.encoder.lock().unwrap());
         DesktopStreamStatus {
             allowed: state
                 .access
@@ -658,10 +684,8 @@ impl Provider {
                 })
                 .unwrap_or_default(),
             viewer: state.active.as_ref().map(|active| active.peer),
-            encoder: state
-                .active
-                .as_ref()
-                .and_then(|active| *active.encoder.lock().unwrap()),
+            encoder: active_encoder.map(|(codec, _)| codec),
+            encoder_backend: active_encoder.and_then(|(_, backend)| backend),
             route: state
                 .active
                 .as_ref()
@@ -713,7 +737,7 @@ impl Provider {
         (
             InstalledHost,
             CancellationToken,
-            Arc<Mutex<Option<Codec>>>,
+            Arc<Mutex<Option<(Codec, Option<EncoderBackend>)>>>,
             Arc<SessionLease>,
         ),
         u32,
@@ -1061,6 +1085,7 @@ impl NativeClient {
             },
             input: ViewerInput { send },
             transport,
+            encoder_backend: None,
         };
         tokio::time::timeout(OPEN_TIMEOUT, async {
             wire::write_request(&mut viewer.input.send, version, codec)
@@ -1071,7 +1096,7 @@ impl NativeClient {
                 AsyncReadExt::read_exact(&mut viewer.video.recv, &mut header)
                     .await
                     .map_err(remote_stream_error)?;
-                wire::validate_ready(codec, header)?;
+                viewer.encoder_backend = Some(wire::validate_ready(codec, header)?);
             } else if viewer
                 .video
                 .recv

@@ -29,7 +29,7 @@ directory nor its declared ancestor supplies a separate LICENSE file.
 | `src/capture.rs` | Adapted from [`libs/scrap/src/dxgi/mod.rs`](https://github.com/rustdesk/rustdesk/blob/e78e6ab0eeff817f3d429bb238ca72c8975c8210/libs/scrap/src/dxgi/mod.rs): `Capturer::new`, `get_texture`, `ohgodwhat`, `release_frame`, `Displays`, `Display`, and HRESULT mapping. Replaced winapi raw COM ownership with windows-rs 0.62.2; selected the physical primary display; exposed a borrowed texture; reused a staging texture; packed readback rows; made release explicit. Removed product logging, configuration, message/UI types, GDI fallback, HDR/tone mapping, rotation and non-Windows code. |
 | `src/config.rs` | Extracted [`common/codec.rs`](https://github.com/rustdesk/rustdesk/blob/e78e6ab0eeff817f3d429bb238ca72c8975c8210/libs/scrap/src/common/codec.rs) `base_bitrate`, [`common/hwcodec.rs`](https://github.com/rustdesk/rustdesk/blob/e78e6ab0eeff817f3d429bb238ca72c8975c8210/libs/scrap/src/common/hwcodec.rs) `HwRamEncoder::new` / `calc_bitrate`, and [`common/vram.rs`](https://github.com/rustdesk/rustdesk/blob/e78e6ab0eeff817f3d429bb238ca72c8975c8210/libs/scrap/src/common/vram.rs) LUID qualification. Preserved the resolution curve, desktop hardware multipliers, maximum-GOP option and exact-adapter/codec selection. Removed configuration/IPC/global-peer state and every independent hwcodec type. The experiment explicitly selects 60 FPS and a one-second GOP; AV1 uses the existing HEVC/non-H.264 bitrate branch. |
 | `src/media.rs` | Extracted [`libs/scrap/src/common/hwcodec.rs`](https://github.com/rustdesk/rustdesk/blob/e78e6ab0eeff817f3d429bb238ca72c8975c8210/libs/scrap/src/common/hwcodec.rs), `HwRamEncoder::encode_to_message`: retained packet order, owned bytes, PTS and `key == 1` mapping; replaced product protobuf with plain types and added an AV1 tag. This maps backend output but does not implement a codec. |
-| `src/backend.rs`, `native/ffmpeg_bridge.c`, `native/ffmpeg_bridge.h` | New connection code against the fixed FFmpeg public C API and Windows SDK. Uses the extracted `EncoderParameters`, exact adapter-LUID qualification and `BackendPacket`; no independent hwcodec implementation or private ABI is copied. GPU conversion, AMF sessions, hardware-only D3D11 decoding and packet identity propagation are new code. |
+| `src/backend.rs`, `native/ffmpeg_bridge.c`, `native/ffmpeg_bridge.h` | New connection code against the fixed FFmpeg public C API and Windows SDK. Uses the extracted `EncoderParameters`, physical GPU qualification (`qualify_encoder_session`), and `BackendPacket`; no independent hwcodec implementation or private ABI is copied. GPU conversion, multi-vendor hardware encoding (AMD AMF, NVIDIA NVENC, Intel QSV), virtual-display cross-adapter staging, hardware-only D3D11 decoding, and packet identity propagation are new code. |
 | `examples/desktop_codec_probe.rs` | New real-desktop near-backend acceptance entry through the extracted capture/configuration/packet path; retains actual samples, BMP readbacks and hardware metadata. |
 | `tools/desktop_probe_controller.ps1`, `tools/run_desktop_probe.py` | New LAPTOP-only test orchestration. Uses the repository's existing low-privilege `Schedule.Service` interactive-token pattern, an owned full-screen WPF scene and `CreateNoWindow` codec probes. No Windows runtime or service is installed. |
 | `src/lib.rs`, `Cargo.toml`, `examples/capture_probe.rs` | New MioCube crate entry, dependency declaration and independent desktop readback diagnostic. No RustDesk connection, ID service or UI dependency. |
@@ -76,11 +76,14 @@ GOP 60 explicitly; `keyframe_interval = None` retains the upstream `i32::MAX`
 GOP behavior. The backend must use constant bitrate and the returned units are
 kilobits per second. There is no global RustDesk quality or IPC configuration.
 
-`select_texture_codec()` retains scrap's adapter LUID boundary: only a candidate
-with the requested codec and exact nonzero capture adapter LUID qualifies.
-A capability entry is still only a candidate; actual hardware-session creation
-and hardware-frame evidence must establish support. No cross-adapter or software
-candidate is selected on failure.
+`select_texture_codec()` retains scrap's exact-adapter LUID boundary for
+zero-copy VRAM surfaces, while `qualify_encoder_session()` validates the
+independently introspected physical GPU backend across AMD (`0x1002`), NVIDIA
+(`0x10DE`), and Intel (`0x8086`) — permitting cross-adapter staging onto a
+physical GPU when desktop capture runs on a virtual display or an adapter
+lacking the requested codec. A capability entry is still only a candidate;
+actual hardware-session creation and hardware-frame evidence must establish
+support. No software encoder or software adapter is ever selected on failure.
 
 ## Hardware codec dependency boundary
 
@@ -121,19 +124,27 @@ codec subprocess. The four redistributed runtime DLLs are `avcodec-62.dll`,
 The external DLLs remain replaceable alongside the independently built bridge.
 
 All three codecs pass through the same extracted RustDesk parameter and packet
-adapter. The bridge selects `h264_amf`, `hevc_amf` or `av1_amf`, with constant
-bitrate, no B frames, `LOW_DELAY`, `async_depth=1`, forced random-access support
-and in-band parameter/sequence headers. AV1 explicitly selects `align=1080p`;
-it does not rely on AMF's unsupported unrestricted alignment default.
+adapter. The bridge selects vendor-native hardware encoders by PCI vendor ID:
+AMD AMF (`h264_amf`, `hevc_amf`, `av1_amf`), NVIDIA NVENC (`h264_nvenc`,
+`hevc_nvenc`, `av1_nvenc`), and Intel QSV (`h264_qsv`, `hevc_qsv`, `av1_qsv`),
+configured for ultra-low-latency constant bitrate, zero B frames, `LOW_DELAY`,
+forced IDR/keyframe support, and in-band parameter/sequence headers. AMD AV1
+explicitly selects `align=1080p` rather than AMF's unsupported unrestricted
+alignment default; Intel QSV derives an `AV_HWDEVICE_TYPE_QSV` /
+`AV_PIX_FMT_QSV` context from a fixed D3D11 NV12 array pool and maps frames via
+`av_hwframe_map`.
 
 The public API basis is FFmpeg's fixed
 [`avcodec.h`](https://github.com/FFmpeg/FFmpeg/blob/945159fc5b/libavcodec/avcodec.h),
 [`hwcontext_d3d11va.h`](https://github.com/FFmpeg/FFmpeg/blob/945159fc5b/libavutil/hwcontext_d3d11va.h),
-[`amfenc.c`](https://github.com/FFmpeg/FFmpeg/blob/945159fc5b/libavcodec/amfenc.c)
-and [`amfenc_av1.c`](https://github.com/FFmpeg/FFmpeg/blob/945159fc5b/libavcodec/amfenc_av1.c).
+[`amfenc.c`](https://github.com/FFmpeg/FFmpeg/blob/945159fc5b/libavcodec/amfenc.c),
+[`amfenc_av1.c`](https://github.com/FFmpeg/FFmpeg/blob/945159fc5b/libavcodec/amfenc_av1.c),
+[`nvenc.c`](https://github.com/FFmpeg/FFmpeg/blob/945159fc5b/libavcodec/nvenc.c),
+and [`qsvenc.c`](https://github.com/FFmpeg/FFmpeg/blob/945159fc5b/libavcodec/qsvenc.c).
 Their code remains in the shared FFmpeg dependency, rather than being copied
 into this bridge. The encoder converts captured BGRA to its own D3D11/NV12
-frames with Windows' GPU video processor. The decoder's `get_format` callback
+frames with Windows' GPU video processor (staging across devices when capture
+runs on a virtual or non-encoder adapter). The decoder's `get_format` callback
 accepts only D3D11 hardware frames, checks their actual device ownership before
 readback, and uses `AV_CODEC_FLAG_COPY_OPAQUE` to preserve each access unit's
 sequence and presentation time. No software codec candidate is accepted.

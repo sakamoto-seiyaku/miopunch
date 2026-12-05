@@ -104,10 +104,13 @@ where
                     )
                 })?;
                 let implementation = encoder.hardware_session().implementation.clone();
-                if encoder.hardware_session().hardware_frame_format != "d3d11/nv12" {
+                if !matches!(
+                    encoder.hardware_session().hardware_frame_format.as_str(),
+                    "d3d11/nv12" | "qsv/nv12"
+                ) {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
-                        "desktop encoder has no D3D11 NV12 input",
+                        "desktop encoder has no hardware NV12 input",
                     ));
                 }
                 let display = desktop.info();
