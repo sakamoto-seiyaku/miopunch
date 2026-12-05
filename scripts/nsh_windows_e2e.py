@@ -7,17 +7,26 @@ UIAutomation, Win32 OLE/STA clipboard, `--share` IPC handoff, and structured
 `link-*.log` / `panic-*.log` verification.
 
 Scenarios:
-- `link`      : direct path health, live Ping rounds, and continuous `通道 1流`
-                throughput probe with manual `停止测速`.
-- `clipboard` : plain-text relay + zero-spool virtual file paste (`OleGetClipboard`
+- `link`      : direct path health, live Ping rounds, and continuous throughput
+                probes across `--link-modes` (`channel-1`, `channel-4`, `raw-tcp-1`,
+                `raw-tcp-4`) with manual `停止测速`.
+- `clipboard` : plain-text relay + 4x4 RGBA PNG image relay + `HTML Format`
+                (`CF_HTML`) relay + zero-spool virtual file paste (`OleGetClipboard`
                 -> `IDataObjectAsyncCapability::StartOperation` -> `IStream::CopyTo`)
-                with bit-exact SHA-256 and `%TEMP%\\MioCube-Clipboard-*.tmp` check.
-- `files`     : real `--data-dir <profile> --share <dir>` handoff -> send to peer
-                -> verify received directory tree & SHA-256 on disk.
-- `input`     : DesktopInput tab status, peer monitor geometry sync, and sanitized
-                diagnostic summary clipboard copy check.
-- `stream`    : DesktopStream host allow -> viewer hardware decode (`d3d11va` / FPS /
-                kbps) -> verify same-peer `已因桌面串流暂停` -> clean viewer close.
+                + peer revocation stop-leak & clean re-allow check.
+- `files`     : real `--data-dir <profile> --share <dir>` multi-file + nested empty
+                subdir handoff -> UI directory-tree & completed task action checks
+                (`打开文件夹` / `打开文件` / `打开所在目录`) -> duplicate-name
+                collision safety check (`name.txt` -> `name (2).txt`).
+- `input`     : DesktopInput tab status, peer monitor geometry sync, layout save sync
+                (`编辑屏幕摆放` -> `保存布局`), one-click force-reclaim presence
+                (`一键强制释放／归还键鼠`), and sanitized diagnostic summary check.
+- `stream`    : host display wake (`SetThreadExecutionState` + 1px relative move)
+                -> DesktopStream host allow -> per-codec viewer hardware decode
+                (`--stream-codecs`, e.g. `h264,hevc,av1` + `d3d11va` / FPS / kbps /
+                latency) -> optional `--stream-fullscreen` (`F11` + `Ctrl+Alt+~`)
+                -> same-peer `已因桌面串流暂停` & restoration -> supports
+                `--stream-host {initiator,peer,both}`.
 """
 
 from __future__ import annotations
@@ -64,6 +73,586 @@ CORE_SCENARIOS = ("link", "clipboard", "files", "input")
 DEFAULT_KEEP_RUNS = 3
 SECRET_PATTERNS = ("token=", "secret=", "private_key", "Bearer ", "sk-")
 
+LINK_MODE_BUTTONS: dict[str, str] = {
+    "channel-1": "通道 1流",
+    "channel-4": "通道 4流",
+    "raw-tcp-1": "裸TCP 1流",
+    "raw-tcp-4": "裸TCP 4流",
+}
+
+STREAM_CODEC_META: dict[str, dict[str, str]] = {
+    "h264": {"button": "H.264", "encoderPrefix": "h264_", "decoder": "h264/d3d11va"},
+    "hevc": {"button": "HEVC", "encoderPrefix": "hevc_", "decoder": "hevc/d3d11va"},
+    "av1": {"button": "AV1", "encoderPrefix": "av1_", "decoder": "av1/d3d11va"},
+}
+
+RGBA_PNG_CORNERS: dict[str, tuple[int, int, int, int, int, int]] = {
+    # key: (x, y, r, g, b, a) — includes non-255 alpha values to verify lossless RGBA relay
+    "topLeft": (0, 0, 255, 16, 32, 128),
+    "topRight": (3, 0, 16, 224, 48, 192),
+    "bottomLeft": (0, 3, 24, 64, 240, 64),
+    "bottomRight": (3, 3, 240, 200, 16, 255),
+}
+
+DESKTOP_INPUT_FORCE_RECLAIM_LABEL = "一键强制释放／归还键鼠"
+DESKTOP_INPUT_ERROR_MARKERS = (
+    "最近错误：",
+    "无法启动键鼠共享",
+    "键鼠设置未更新",
+    "文件投放失败",
+)
+
+
+def parse_link_modes(raw: str) -> list[str]:
+    selected: list[str] = []
+    for part in raw.split(","):
+        name = part.strip().lower()
+        if not name:
+            continue
+        if name not in LINK_MODE_BUTTONS:
+            raise ValueError(
+                f"unknown link mode {name!r}; expected one of: {', '.join(LINK_MODE_BUTTONS)}"
+            )
+        if name not in selected:
+            selected.append(name)
+    if not selected:
+        raise ValueError("at least one link mode must be selected")
+    return selected
+
+
+def parse_stream_codecs(raw: str) -> list[str]:
+    aliases = {"h.264": "h264", "h265": "hevc"}
+    selected: list[str] = []
+    for part in raw.split(","):
+        name = aliases.get(part.strip().lower(), part.strip().lower())
+        if not name:
+            continue
+        if name not in STREAM_CODEC_META:
+            raise ValueError(
+                f"unknown stream codec {name!r}; expected one of: {', '.join(STREAM_CODEC_META)}"
+            )
+        if name not in selected:
+            selected.append(name)
+    if not selected:
+        raise ValueError("at least one stream codec must be selected")
+    return selected
+
+
+def build_cf_html_payload(fragment: str) -> str:
+    """Build a Win32 CF_HTML (`HTML Format`) payload with exact UTF-8 byte offsets."""
+    header_template = (
+        "Version:1.0\r\n"
+        "StartHTML:0000000000\r\n"
+        "EndHTML:0000000000\r\n"
+        "StartFragment:0000000000\r\n"
+        "EndFragment:0000000000\r\n"
+    )
+    prefix = "<html><body><!--StartFragment-->"
+    suffix = "<!--EndFragment--></body></html>"
+    begin_html = len(header_template.encode("utf-8"))
+    start_fragment = begin_html + len(prefix.encode("utf-8"))
+    end_fragment = start_fragment + len(fragment.encode("utf-8"))
+    end_html = end_fragment + len(suffix.encode("utf-8"))
+    header = (
+        f"Version:1.0\r\n"
+        f"StartHTML:{begin_html:010d}\r\n"
+        f"EndHTML:{end_html:010d}\r\n"
+        f"StartFragment:{start_fragment:010d}\r\n"
+        f"EndFragment:{end_fragment:010d}\r\n"
+    )
+    return f"{header}{prefix}{fragment}{suffix}"
+
+
+def build_set_rgba_png_clipboard_ps() -> str:
+    """PowerShell STA script: create a 4x4 RGBA PNG with known corner pixels and place it on the clipboard."""
+    pixel_lines = []
+    for x, y, r, g, b, a in RGBA_PNG_CORNERS.values():
+        pixel_lines.append(
+            f"    $bmp.SetPixel({x}, {y}, [System.Drawing.Color]::FromArgb({a}, {r}, {g}, {b}))"
+        )
+    pixels_block = "\n".join(pixel_lines)
+    return (
+        "Add-Type -AssemblyName System.Windows.Forms\n"
+        "Add-Type -AssemblyName System.Drawing\n"
+        "$bmp = New-Object System.Drawing.Bitmap(4, 4, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)\n"
+        "$ms = New-Object System.IO.MemoryStream\n"
+        "try {\n"
+        "    for ($y = 0; $y -lt 4; $y++) {\n"
+        "        for ($x = 0; $x -lt 4; $x++) {\n"
+        "            $bmp.SetPixel($x, $y, [System.Drawing.Color]::FromArgb(160, 80, 120, 160))\n"
+        "        }\n"
+        "    }\n"
+        f"{pixels_block}\n"
+        "    $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)\n"
+        "    $bytes = $ms.ToArray()\n"
+        "    $ms.Position = 0\n"
+        "    $do = New-Object System.Windows.Forms.DataObject\n"
+        "    $do.SetData('PNG', $false, $ms)\n"
+        "    [System.Windows.Forms.Clipboard]::SetDataObject($do, $true, 10, 100)\n"
+        "    $sha = [BitConverter]::ToString(([Security.Cryptography.SHA256]::Create()).ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()\n"
+        "    [ordered]@{ ok = $true; width = 4; height = 4; bytes = $bytes.Length; sha256 = $sha } | ConvertTo-Json -Compress\n"
+        "} finally {\n"
+        "    $ms.Dispose()\n"
+        "    $bmp.Dispose()\n"
+        "}\n"
+    )
+
+
+def build_read_png_clipboard_ps() -> str:
+    """PowerShell STA script: read 'PNG' clipboard data and decode 4x4 RGBA corner pixels."""
+    return r"""
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$hasPng = [System.Windows.Forms.Clipboard]::ContainsData('PNG')
+if (-not $hasPng) {
+    [ordered]@{ hasPng = $false } | ConvertTo-Json -Compress
+    exit 0
+}
+$raw = [System.Windows.Forms.Clipboard]::GetData('PNG')
+$bytes = $null
+if ($raw -is [System.IO.MemoryStream]) {
+    $bytes = $raw.ToArray()
+    $raw.Dispose()
+} elseif ($raw -is [byte[]]) {
+    $bytes = $raw
+}
+if (-not $bytes -or $bytes.Length -lt 8) {
+    [ordered]@{ hasPng = $true; bytes = 0; pngMagic = $false } | ConvertTo-Json -Compress
+    exit 0
+}
+$pngMagic = ($bytes[0] -eq 0x89 -and $bytes[1] -eq 0x50 -and $bytes[2] -eq 0x4E -and $bytes[3] -eq 0x47)
+$inMs = New-Object System.IO.MemoryStream(,$bytes)
+try {
+    $img = [System.Drawing.Bitmap]::FromStream($inMs)
+    try {
+        $bmp = [System.Drawing.Bitmap]$img
+        $corners = [ordered]@{}
+        if ($bmp.Width -ge 4 -and $bmp.Height -ge 4) {
+            $tl = $bmp.GetPixel(0, 0)
+            $tr = $bmp.GetPixel(3, 0)
+            $bl = $bmp.GetPixel(0, 3)
+            $br = $bmp.GetPixel(3, 3)
+            $corners = [ordered]@{
+                topLeft     = [ordered]@{ r = [int]$tl.R; g = [int]$tl.G; b = [int]$tl.B; a = [int]$tl.A }
+                topRight    = [ordered]@{ r = [int]$tr.R; g = [int]$tr.G; b = [int]$tr.B; a = [int]$tr.A }
+                bottomLeft  = [ordered]@{ r = [int]$bl.R; g = [int]$bl.G; b = [int]$bl.B; a = [int]$bl.A }
+                bottomRight = [ordered]@{ r = [int]$br.R; g = [int]$br.G; b = [int]$br.B; a = [int]$br.A }
+            }
+        }
+        $sha = [BitConverter]::ToString(([Security.Cryptography.SHA256]::Create()).ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+        [ordered]@{
+            hasPng = $true
+            pngMagic = $pngMagic
+            bytes = $bytes.Length
+            width = $bmp.Width
+            height = $bmp.Height
+            sha256 = $sha
+            corners = $corners
+        } | ConvertTo-Json -Depth 5 -Compress
+    } finally {
+        $img.Dispose()
+    }
+} finally {
+    $inMs.Dispose()
+}
+"""
+
+
+def verify_rgba_png_result(info: dict) -> bool:
+    if not info.get("hasPng") or not info.get("pngMagic"):
+        return False
+    if int(info.get("width") or 0) != 4 or int(info.get("height") or 0) != 4:
+        return False
+    corners = info.get("corners") or {}
+    for key, (_x, _y, r, g, b, a) in RGBA_PNG_CORNERS.items():
+        pixel = corners.get(key)
+        if not isinstance(pixel, dict):
+            return False
+        if (
+            int(pixel.get("r", -1)) != r
+            or int(pixel.get("g", -1)) != g
+            or int(pixel.get("b", -1)) != b
+            or int(pixel.get("a", -1)) != a
+        ):
+            return False
+    return True
+
+
+def build_set_html_clipboard_ps(html_payload: str, plain_text: str) -> str:
+    """PowerShell STA script: set both 'HTML Format' (CF_HTML) and plain Unicode text on clipboard."""
+    return (
+        "Add-Type -AssemblyName System.Windows.Forms\n"
+        f"$cfHtml = {ps_quote(html_payload)}\n"
+        f"$plain = {ps_quote(plain_text)}\n"
+        "$htmlBytes = [byte[]]([System.Text.Encoding]::UTF8.GetBytes($cfHtml) + [byte]0)\n"
+        "$ms = New-Object System.IO.MemoryStream(,$htmlBytes)\n"
+        "try {\n"
+        "    $do = New-Object System.Windows.Forms.DataObject\n"
+        "    $do.SetData('HTML Format', $false, $ms)\n"
+        "    $do.SetData([System.Windows.Forms.DataFormats]::UnicodeText, $true, $plain)\n"
+        "    [System.Windows.Forms.Clipboard]::SetDataObject($do, $true, 10, 100)\n"
+        "    [ordered]@{ ok = $true; htmlBytes = $htmlBytes.Length; plain = $plain } | ConvertTo-Json -Compress\n"
+        "} finally {\n"
+        "    $ms.Dispose()\n"
+        "}\n"
+    )
+
+
+def build_read_html_clipboard_ps() -> str:
+    """PowerShell STA script: read 'HTML Format' (CF_HTML) and plain text from clipboard."""
+    return r"""
+Add-Type -AssemblyName System.Windows.Forms
+$hasHtml = [System.Windows.Forms.Clipboard]::ContainsData('HTML Format')
+$html = ''
+if ($hasHtml) {
+    $raw = [System.Windows.Forms.Clipboard]::GetData('HTML Format')
+    if ($raw -is [System.IO.MemoryStream]) {
+        $bytes = $raw.ToArray()
+        $raw.Dispose()
+        $html = [System.Text.Encoding]::UTF8.GetString($bytes).TrimEnd([char]0)
+    } elseif ($raw -is [byte[]]) {
+        $html = [System.Text.Encoding]::UTF8.GetString($raw).TrimEnd([char]0)
+    } elseif ($raw -is [string]) {
+        $html = $raw.TrimEnd([char]0)
+    }
+}
+$plain = ''
+if ([System.Windows.Forms.Clipboard]::ContainsText()) {
+    $plain = [System.Windows.Forms.Clipboard]::GetText()
+}
+[ordered]@{ hasHtml = $hasHtml; html = $html; plain = $plain } | ConvertTo-Json -Compress
+"""
+
+
+def build_display_wake_ps() -> str:
+    """PowerShell Session-1 script: wake display via SetThreadExecutionState + 1px relative mouse move."""
+    return r"""
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+public static class MioDisplayWake {
+    private const uint ES_SYSTEM_REQUIRED = 0x00000001;
+    private const uint ES_DISPLAY_REQUIRED = 0x00000002;
+    private const uint MOUSEEVENTF_MOVE = 0x0001;
+
+    [DllImport("kernel32.dll")]
+    private static extern uint SetThreadExecutionState(uint esFlags);
+
+    [DllImport("user32.dll")]
+    private static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
+
+    public static uint Wake() {
+        uint prev = SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        mouse_event(MOUSEEVENTF_MOVE, 1, 0, 0, UIntPtr.Zero);
+        Thread.Sleep(50);
+        mouse_event(MOUSEEVENTF_MOVE, unchecked((uint)-1), 0, 0, UIntPtr.Zero);
+        return prev;
+    }
+}
+"@ -ErrorAction SilentlyContinue
+$prev = [MioDisplayWake]::Wake()
+[ordered]@{ ok = $true; prevExecutionState = [int64]$prev } | ConvertTo-Json -Compress
+"""
+
+
+def build_stream_fullscreen_ps(window_contains: str = "桌面串流") -> str:
+    """PowerShell Session-1 script: toggle F11 fullscreen, trigger Ctrl+Alt+~, and restore viewer window."""
+    template = r"""
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public static class MioStreamFullscreen {
+    public const uint INPUT_KEYBOARD = 1;
+    public const uint KEYEVENTF_KEYUP = 0x0002;
+    public const ushort VK_CONTROL = 0x11;
+    public const ushort VK_MENU = 0x12;
+    public const ushort VK_F11 = 0x7A;
+    public const ushort VK_OEM_3 = 0xC0;
+    public const uint WM_KEYDOWN = 0x0100;
+    public const uint WM_KEYUP = 0x0101;
+    public const int SW_RESTORE = 9;
+    public const int GWL_STYLE = -16;
+    public const uint WS_POPUP = 0x80000000;
+    public const uint WS_CAPTION = 0x00C00000;
+    public const uint MONITOR_DEFAULTTONEAREST = 2;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MONITORINFO {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MOUSEINPUT {
+        public int dx, dy;
+        public uint mouseData, dwFlags, time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct KEYBDINPUT {
+        public ushort wVk, wScan;
+        public uint dwFlags, time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct HARDWAREINPUT {
+        public uint uMsg;
+        public ushort wParamL, wParamH;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    public struct INPUTUNION {
+        [FieldOffset(0)] public MOUSEINPUT mi;
+        [FieldOffset(0)] public KEYBDINPUT ki;
+        [FieldOffset(0)] public HARDWAREINPUT hi;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct INPUT {
+        public uint type;
+        public INPUTUNION u;
+    }
+
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll")] public static extern int GetWindowTextLengthW(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+    [DllImport("user32.dll")] public static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFO lpmi);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+    [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLong")] public static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtr")] public static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
+
+    public static long GetStyle(IntPtr hwnd) {
+        return IntPtr.Size == 8 ? GetWindowLongPtr64(hwnd, GWL_STYLE).ToInt64() : GetWindowLong32(hwnd, GWL_STYLE);
+    }
+
+    public static bool IsPopupStyle(long style) {
+        return ((unchecked((uint)style) & WS_POPUP) != 0);
+    }
+
+    public static bool HasCaptionStyle(long style) {
+        return ((unchecked((uint)style) & WS_CAPTION) != 0);
+    }
+
+    public static IntPtr FindWindowByTitle(string needle, out string matchedTitle) {
+        IntPtr found = IntPtr.Zero;
+        string bestTitle = "";
+        EnumWindows((hwnd, lparam) => {
+            if (!IsWindowVisible(hwnd)) return true;
+            int len = GetWindowTextLengthW(hwnd);
+            if (len <= 0) return true;
+            var sb = new StringBuilder(len + 1);
+            GetWindowTextW(hwnd, sb, sb.Capacity);
+            string title = sb.ToString();
+            if (title.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0) {
+                if (found == IntPtr.Zero || title.IndexOf("MioCube", StringComparison.OrdinalIgnoreCase) >= 0) {
+                    found = hwnd;
+                    bestTitle = title;
+                }
+            }
+            return true;
+        }, IntPtr.Zero);
+        matchedTitle = bestTitle;
+        return found;
+    }
+
+    private static INPUT KeyEvent(ushort vk, bool keyUp) {
+        var inp = new INPUT { type = INPUT_KEYBOARD };
+        inp.u.ki.wVk = vk;
+        inp.u.ki.dwFlags = keyUp ? KEYEVENTF_KEYUP : 0;
+        return inp;
+    }
+
+    public static void FocusWindow(IntPtr hwnd) {
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+        BringWindowToTop(hwnd);
+        Thread.Sleep(120);
+    }
+
+    public static void SendF11(IntPtr hwnd) {
+        FocusWindow(hwnd);
+        var inputs = new[] { KeyEvent(VK_F11, false), KeyEvent(VK_F11, true) };
+        uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+        if (sent == 0) {
+            PostF11Fallback(hwnd);
+        }
+    }
+
+    public static void PostF11Fallback(IntPtr hwnd) {
+        PostMessageW(hwnd, WM_KEYDOWN, new IntPtr((int)VK_F11), IntPtr.Zero);
+        Thread.Sleep(40);
+        PostMessageW(hwnd, WM_KEYUP, new IntPtr((int)VK_F11), new IntPtr(unchecked((int)0xC0000001)));
+    }
+
+    public static uint SendCtrlAltGrave(IntPtr hwnd) {
+        FocusWindow(hwnd);
+        try {
+            var down = new[] {
+                KeyEvent(VK_CONTROL, false),
+                KeyEvent(VK_MENU, false),
+                KeyEvent(VK_OEM_3, false)
+            };
+            uint sentDown = SendInput((uint)down.Length, down, Marshal.SizeOf(typeof(INPUT)));
+            Thread.Sleep(80);
+            return sentDown;
+        } finally {
+            var up = new[] {
+                KeyEvent(VK_OEM_3, true),
+                KeyEvent(VK_MENU, true),
+                KeyEvent(VK_CONTROL, true)
+            };
+            SendInput((uint)up.Length, up, Marshal.SizeOf(typeof(INPUT)));
+        }
+    }
+
+    public static bool CoversMonitor(RECT r, RECT m) {
+        return r.Left <= m.Left + 2 && r.Top <= m.Top + 2 && r.Right >= m.Right - 2 && r.Bottom >= m.Bottom - 2;
+    }
+}
+"@ -ErrorAction SilentlyContinue
+
+$needle = __WINDOW_CONTAINS__
+$title = ''
+$hwnd = [MioStreamFullscreen]::FindWindowByTitle($needle, [ref]$title)
+if ($hwnd -eq [IntPtr]::Zero) {
+    throw "stream viewer window matching '$needle' not found"
+}
+$mon = New-Object MioStreamFullscreen+MONITORINFO
+$mon.cbSize = [Runtime.InteropServices.Marshal]::SizeOf($mon)
+$hMon = [MioStreamFullscreen]::MonitorFromWindow($hwnd, [MioStreamFullscreen]::MONITOR_DEFAULTTONEAREST)
+[void][MioStreamFullscreen]::GetMonitorInfoW($hMon, [ref]$mon)
+$before = New-Object MioStreamFullscreen+RECT
+[void][MioStreamFullscreen]::GetWindowRect($hwnd, [ref]$before)
+$styleBefore = [MioStreamFullscreen]::GetStyle($hwnd)
+
+[MioStreamFullscreen]::SendF11($hwnd)
+Start-Sleep -Milliseconds 450
+$afterF11 = New-Object MioStreamFullscreen+RECT
+[void][MioStreamFullscreen]::GetWindowRect($hwnd, [ref]$afterF11)
+$entered = [MioStreamFullscreen]::CoversMonitor($afterF11, $mon.rcMonitor)
+if (-not $entered) {
+    [MioStreamFullscreen]::PostF11Fallback($hwnd)
+    Start-Sleep -Milliseconds 450
+    [void][MioStreamFullscreen]::GetWindowRect($hwnd, [ref]$afterF11)
+    $entered = [MioStreamFullscreen]::CoversMonitor($afterF11, $mon.rcMonitor)
+}
+$styleFullscreen = [MioStreamFullscreen]::GetStyle($hwnd)
+
+$hotkeySent = [MioStreamFullscreen]::SendCtrlAltGrave($hwnd)
+Start-Sleep -Milliseconds 350
+$aliveAfterHotkey = [MioStreamFullscreen]::IsWindow($hwnd)
+
+[MioStreamFullscreen]::SendF11($hwnd)
+Start-Sleep -Milliseconds 450
+$afterExit = New-Object MioStreamFullscreen+RECT
+[void][MioStreamFullscreen]::GetWindowRect($hwnd, [ref]$afterExit)
+$styleAfterExit = [MioStreamFullscreen]::GetStyle($hwnd)
+$exited = (-not [MioStreamFullscreen]::CoversMonitor($afterExit, $mon.rcMonitor)) -or [MioStreamFullscreen]::HasCaptionStyle($styleAfterExit)
+if (-not $exited -and [MioStreamFullscreen]::IsWindow($hwnd)) {
+    [MioStreamFullscreen]::PostF11Fallback($hwnd)
+    Start-Sleep -Milliseconds 450
+    [void][MioStreamFullscreen]::GetWindowRect($hwnd, [ref]$afterExit)
+    $styleAfterExit = [MioStreamFullscreen]::GetStyle($hwnd)
+    $exited = (-not [MioStreamFullscreen]::CoversMonitor($afterExit, $mon.rcMonitor)) -or [MioStreamFullscreen]::HasCaptionStyle($styleAfterExit)
+}
+
+function RectToObj($r) {
+    [ordered]@{ left = $r.Left; top = $r.Top; right = $r.Right; bottom = $r.Bottom; width = ($r.Right - $r.Left); height = ($r.Bottom - $r.Top) }
+}
+[ordered]@{
+    title = $title
+    monitorRect = (RectToObj $mon.rcMonitor)
+    beforeRect = (RectToObj $before)
+    fullscreenRect = (RectToObj $afterF11)
+    afterExitRect = (RectToObj $afterExit)
+    fullscreenEntered = [bool]$entered
+    fullscreenPopupStyle = [bool]([MioStreamFullscreen]::IsPopupStyle($styleFullscreen))
+    ctrlAltGraveSent = [int]$hotkeySent
+    aliveAfterHotkey = [bool]$aliveAfterHotkey
+    fullscreenExited = [bool]$exited
+    styleBefore = [int64]$styleBefore
+    styleAfterExit = [int64]$styleAfterExit
+} | ConvertTo-Json -Depth 5 -Compress
+"""
+    return template.replace("__WINDOW_CONTAINS__", ps_quote(window_contains))
+
+
+def parse_stream_media_line(line: str) -> dict | None:
+    """Parse viewer media status line into structured FPS / kbps / latency / encoder / decoder metrics."""
+    if not line or "FPS" not in line or "kbps" not in line:
+        return None
+    fps_m = re.search(r"(\d+(?:\.\d+)?)\s*FPS", line, re.IGNORECASE)
+    kbps_m = re.search(r"(\d+(?:\.\d+)?)\s*kbps", line, re.IGNORECASE)
+    if not fps_m or not kbps_m:
+        return None
+    dec_ms_m = re.search(r"(?:解码及绘制|延迟)\s*(\d+(?:\.\d+)?)\s*ms", line)
+    rtt_m = re.search(r"RTT\s*(\d+(?:\.\d+)?)\s*ms", line, re.IGNORECASE)
+    enc_m = re.search(r"编码\s+([A-Za-z0-9_./-]+)", line)
+    dec_m = re.search(r"解码\s+([A-Za-z0-9_./-]+)", line)
+    fps = float(fps_m.group(1))
+    kbps = float(kbps_m.group(1))
+    decode_ms = float(dec_ms_m.group(1)) if dec_ms_m else None
+    rtt_ms = float(rtt_m.group(1)) if rtt_m else None
+    return {
+        "statusLine": line,
+        "fps": int(fps) if fps.is_integer() else fps,
+        "kbps": int(kbps) if kbps.is_integer() else kbps,
+        "latencyMs": (
+            (int(decode_ms) if decode_ms.is_integer() else decode_ms)
+            if decode_ms is not None
+            else (int(rtt_ms) if (rtt_ms is not None and rtt_ms.is_integer()) else rtt_ms)
+        ),
+        "rttMs": (int(rtt_ms) if (rtt_ms is not None and rtt_ms.is_integer()) else rtt_ms),
+        "encoder": enc_m.group(1) if enc_m else None,
+        "decoder": dec_m.group(1) if dec_m else None,
+    }
+
+
+def matches_stream_codec(line: str, codec: str) -> bool:
+    meta = STREAM_CODEC_META.get(codec.lower())
+    if not meta or not line:
+        return False
+    low = line.lower()
+    return (
+        "fps" in low
+        and "kbps" in low
+        and meta["encoderPrefix"] in low
+        and "d3d11va" in low
+    )
+
+
+def find_peer_action_button(texts: list[str], prefix: str, peer_name: str) -> str | None:
+    """Find a peer-scoped button such as '禁止 <peer>' or '允许 <peer>' in UI texts."""
+    target = peer_name.lower()
+    for text in texts:
+        if text.startswith(prefix) and target in text.lower():
+            return text
+    matches = [text for text in texts if text.startswith(prefix)]
+    return matches[0] if len(matches) == 1 else None
+
 
 def parse_scenarios(raw: str) -> list[str]:
     selected: list[str] = []
@@ -95,12 +684,12 @@ def allocate_run_dir(runs_root: Path | None = None, *, keep: int = DEFAULT_KEEP_
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_dir = root / f"win-e2e-{stamp}-{uuid.uuid4().hex[:6]}"
     run_dir.mkdir(parents=True, exist_ok=False)
-    existing = sorted(
-        (p for p in root.iterdir() if p.is_dir() and p.name.startswith("win-e2e-")),
-        key=lambda p: p.stat().st_mtime,
+    others = sorted(
+        (p for p in root.iterdir() if p.is_dir() and p.name.startswith("win-e2e-") and p != run_dir),
+        key=lambda p: p.stat().st_mtime_ns,
         reverse=True,
     )
-    for stale in existing[max(1, keep) :]:
+    for stale in others[max(0, max(1, keep) - 1) :]:
         shutil.rmtree(stale, ignore_errors=True)
     return run_dir
 
@@ -163,8 +752,16 @@ def _read_clipboard_text(binding: HostBinding) -> str:
     ps = r"""
 Add-Type -AssemblyName System.Windows.Forms
 $txt = ''
-if ([System.Windows.Forms.Clipboard]::ContainsText()) {
-    $txt = [System.Windows.Forms.Clipboard]::GetText()
+try {
+    if ([System.Windows.Forms.Clipboard]::ContainsText()) {
+        $txt = [System.Windows.Forms.Clipboard]::GetText()
+    }
+} catch {
+    $locked = @(Get-Process -Name LogonUI -ErrorAction SilentlyContinue).Count -gt 0
+    if ($locked) {
+        throw "Desktop is locked (LogonUI active); Windows denies OpenClipboard on locked desktops: $($_.Exception.Message)"
+    }
+    throw
 }
 [ordered]@{ text = $txt } | ConvertTo-Json -Compress
 """
@@ -179,8 +776,10 @@ def run_link_scenario(
     run_dir: Path,
     *,
     screenshots: bool,
+    link_modes: list[str] | None = None,
 ) -> dict:
     peer_name = names[peer.target.name]
+    modes = link_modes or ["channel-1"]
     ui_click(initiator.target, text="链路信息")
     dump0 = ui_dump(initiator.target)
     anchor = _find_anchor(dump0, peer_name)
@@ -221,85 +820,110 @@ def run_link_scenario(
     if not ping_line:
         raise RuntimeError(f"Ping did not record a successful round on {initiator.target.name}")
 
-    # 2. Continuous `通道 1流` throughput probe + manual `停止测速`
-    before_logs = fetch_logs(
-        initiator.target,
-        data_dir=initiator.data_dir,
-        kind="link",
-        tail=200,
-        event_filter="link-throughput",
-    )
-    before_count = len(before_logs.get("lines") or [])
-
-    ui_click(initiator.target, text="通道 1流", after_text=anchor, after_exact=bool(anchor))
-    try:
-        time.sleep(5.5)
-        shot_probe = _maybe_shot(screenshots, initiator, run_dir, "link-throughput.png")
-    finally:
-        ui_click(initiator.target, text="停止测速", after_text=anchor, after_exact=bool(anchor))
-
-    tp_record = None
-    deadline = time.monotonic() + 15.0
-    while time.monotonic() < deadline:
-        time.sleep(1.0)
-        after_logs = fetch_logs(
+    # 2. Continuous throughput probe(s) + manual `停止测速`
+    throughputs: list[dict] = []
+    shot_list: list[str] = [s for s in (shot_ping,) if s]
+    for idx, mode in enumerate(modes):
+        button_label = LINK_MODE_BUTTONS[mode]
+        before_logs = fetch_logs(
             initiator.target,
             data_dir=initiator.data_dir,
             kind="link",
-            tail=200,
-            event_filter="link-throughput",
+            tail=50,
+            event_filter='"event":"link-throughput"',
         )
-        lines = after_logs.get("lines") or []
-        if len(lines) > before_count:
-            for raw in reversed(lines[before_count:]):
+        before_max_ts = 0
+        for raw in before_logs.get("lines") or []:
+            try:
+                obj = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("event") == "link-throughput":
+                before_max_ts = max(before_max_ts, int(obj.get("unixMs") or 0))
+
+        ui_click(initiator.target, text=button_label, after_text=anchor, after_exact=bool(anchor))
+        shot_probe = None
+        try:
+            time.sleep(5.5)
+            shot_name = "link-throughput.png" if len(modes) == 1 else f"link-throughput-{mode}.png"
+            shot_probe = _maybe_shot(screenshots, initiator, run_dir, shot_name)
+        finally:
+            ui_click(initiator.target, text="停止测速", after_text=anchor, after_exact=bool(anchor))
+        if shot_probe:
+            shot_list.append(shot_probe)
+
+        tp_record = None
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            time.sleep(1.0)
+            after_logs = fetch_logs(
+                initiator.target,
+                data_dir=initiator.data_dir,
+                kind="link",
+                tail=50,
+                event_filter='"event":"link-throughput"',
+            )
+            lines = after_logs.get("lines") or []
+            for raw in reversed(lines):
                 try:
                     obj = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
-                if obj.get("event") == "link-throughput":
+                if obj.get("event") == "link-throughput" and int(obj.get("unixMs") or 0) > before_max_ts:
                     tp_record = obj
                     break
             if tp_record is not None:
                 break
 
-    if tp_record is None:
-        raise RuntimeError("link-throughput log event not recorded after stopping 通道 1流")
-    detail = tp_record.get("detail") or {}
-    mbps = float(detail.get("mbps") or 0.0)
-    elapsed_ms = int(detail.get("elapsedMs") or 0)
-    path_switches = int(detail.get("pathSwitches") or 0)
-    if mbps <= 0.0:
-        raise RuntimeError(f"channel-1 throughput reported non-positive mbps: {detail}")
-    selected_path = detail.get("selectedPath")
-    if selected_path is None:
-        for ep in detail.get("endPaths") or []:
-            if ep.get("selected"):
-                selected_path = ep.get("pathId")
-                break
+        if tp_record is None:
+            raise RuntimeError(f"link-throughput log event not recorded after stopping {button_label}")
+        detail = tp_record.get("detail") or {}
+        mbps = float(detail.get("mbps") or 0.0)
+        elapsed_ms = int(detail.get("elapsedMs") or 0)
+        path_switches = int(detail.get("pathSwitches") or 0)
+        if mbps <= 0.0:
+            raise RuntimeError(f"{mode} throughput reported non-positive mbps: {detail}")
+        selected_path = detail.get("selectedPath")
+        if selected_path is None:
+            for ep in detail.get("endPaths") or []:
+                if ep.get("selected"):
+                    selected_path = ep.get("pathId")
+                    break
+        throughputs.append(
+            {
+                "requestedMode": mode,
+                "button": button_label,
+                "mode": detail.get("mode"),
+                "mbps": round(mbps, 2),
+                "elapsedMs": elapsed_ms,
+                "pathSwitches": path_switches,
+                "selectedPath": selected_path,
+                "result": tp_record.get("result"),
+            }
+        )
+        if idx + 1 < len(modes):
+            time.sleep(0.8)
+
     return {
         "ok": True,
         "peerAnchor": anchor,
         "pingLine": ping_line,
-        "throughput": {
-            "mode": detail.get("mode"),
-            "mbps": round(mbps, 2),
-            "elapsedMs": elapsed_ms,
-            "pathSwitches": path_switches,
-            "selectedPath": selected_path,
-            "result": tp_record.get("result"),
-        },
-        "screenshots": [s for s in (shot_ping, shot_probe) if s],
+        "throughput": throughputs[0],
+        "throughputs": throughputs,
+        "screenshots": shot_list,
     }
 
 
 def run_clipboard_scenario(
     initiator: HostBinding,
     peer: HostBinding,
+    names: dict[str, str],
     run_dir: Path,
     *,
     file_mb: int,
     screenshots: bool,
 ) -> dict:
+    peer_name = names[peer.target.name]
     toggled = {
         initiator.target.name: {
             "clipboard": _ensure_toggle_on(initiator, tab="剪贴板", enable_button="开启剪贴板接力"),
@@ -312,7 +936,14 @@ def run_clipboard_scenario(
     }
     ui_click(initiator.target, text="剪贴板")
     ui_click(peer.target, text="剪贴板")
-    time.sleep(1.0)
+    time.sleep(0.8)
+
+    # Ensure peer is initially allowed on initiator's clipboard tab before running relay checks.
+    init_clip_dump = ui_dump(initiator.target)
+    pre_allow_btn = find_peer_action_button(init_clip_dump.get("texts") or [], "允许 ", peer_name)
+    if pre_allow_btn:
+        ui_click(initiator.target, text=pre_allow_btn)
+        time.sleep(0.8)
 
     # 1. Plain-text relay
     nonce = f"miocube-e2e-text-{uuid.uuid4().hex[:12]}"
@@ -329,7 +960,11 @@ for ($i = 0; $i -lt 10; $i++) {{
         Start-Sleep -Milliseconds 120
     }}
 }}
-if (-not $ok) {{ throw 'Clipboard.SetText failed after retries' }}
+if (-not $ok) {{
+    $locked = @(Get-Process -Name LogonUI -ErrorAction SilentlyContinue).Count -gt 0
+    if ($locked) {{ throw 'Desktop is locked (LogonUI active); Windows denies OpenClipboard on locked desktops' }}
+    throw 'Clipboard.SetText failed after retries'
+}}
 [ordered]@{{ ok = $true; text = $txt }} | ConvertTo-Json -Compress
 """
     parse_exec_ps_json(
@@ -347,7 +982,61 @@ if (-not $ok) {{ throw 'Clipboard.SetText failed after retries' }}
     if received_text != nonce:
         raise RuntimeError(f"clipboard text relay mismatch: expected {nonce!r}, got {received_text!r}")
 
-    # 2. Zero-spool virtual file paste (`CF_HDROP` -> `OleGetClipboard` + `IStream::CopyTo`)
+    # 2. 4x4 RGBA PNG image relay (verifying lossless corners including non-255 alpha)
+    png_src = parse_exec_ps_json(
+        exec_ps_on_host(initiator.target, build_set_rgba_png_clipboard_ps(), session1=True, sta=True, timeout=30),
+        initiator.target.name,
+    )
+    png_recv: dict = {}
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        png_recv = parse_exec_ps_json(
+            exec_ps_on_host(peer.target, build_read_png_clipboard_ps(), session1=True, sta=True, timeout=30),
+            peer.target.name,
+        )
+        if verify_rgba_png_result(png_recv):
+            break
+        time.sleep(0.5)
+    if not verify_rgba_png_result(png_recv):
+        raise RuntimeError(f"clipboard RGBA PNG relay mismatch: src={png_src}, recv={png_recv}")
+
+    # 3. HTML (`HTML Format` / CF_HTML) + plain text relay
+    html_token = f"miocube-e2e-html-{uuid.uuid4().hex[:10]}"
+    html_fragment = f"<p><b>{html_token}</b> <i>alpha</i></p>"
+    html_plain = f"{html_token} alpha"
+    cf_html_payload = build_cf_html_payload(html_fragment)
+    parse_exec_ps_json(
+        exec_ps_on_host(
+            initiator.target,
+            build_set_html_clipboard_ps(cf_html_payload, html_plain),
+            session1=True,
+            sta=True,
+            timeout=30,
+        ),
+        initiator.target.name,
+    )
+    html_recv: dict = {}
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        html_recv = parse_exec_ps_json(
+            exec_ps_on_host(peer.target, build_read_html_clipboard_ps(), session1=True, sta=True, timeout=30),
+            peer.target.name,
+        )
+        if (
+            html_recv.get("hasHtml")
+            and html_fragment in str(html_recv.get("html") or "")
+            and str(html_recv.get("plain") or "") == html_plain
+        ):
+            break
+        time.sleep(0.5)
+    if (
+        not html_recv.get("hasHtml")
+        or html_fragment not in str(html_recv.get("html") or "")
+        or str(html_recv.get("plain") or "") != html_plain
+    ):
+        raise RuntimeError(f"clipboard CF_HTML relay mismatch: expected fragment={html_fragment!r}, got {html_recv!r}")
+
+    # 4. Zero-spool virtual file paste (`CF_HDROP` -> `OleGetClipboard` + `IStream::CopyTo`)
     tag = f"miocube-e2e-clip-{uuid.uuid4().hex[:8]}"
     size_bytes = max(1, int(file_mb)) * 1024 * 1024
     prep_file_ps = f"""
@@ -562,9 +1251,6 @@ $mbps = if ($sw.Elapsed.TotalSeconds -gt 0) {{ ($copied / 1MB) / $sw.Elapsed.Tot
         except Exception:
             pass
 
-    shot_init = _maybe_shot(screenshots, initiator, run_dir, "clipboard-initiator.png")
-    shot_peer = _maybe_shot(screenshots, peer, run_dir, "clipboard-peer.png")
-
     if paste_info["sha256"] != src_info["sha256"]:
         raise RuntimeError(f"clipboard file SHA-256 mismatch: {paste_info['sha256']} != {src_info['sha256']}")
     if paste_info.get("spoolsDuringPaste") or paste_info.get("spoolsAfterPaste"):
@@ -573,10 +1259,90 @@ $mbps = if ($sw.Elapsed.TotalSeconds -gt 0) {{ ($copied / 1MB) / $sw.Elapsed.Tot
             f"during={paste_info.get('spoolsDuringPaste')}, after={paste_info.get('spoolsAfterPaste')}"
         )
 
+    # 5. Revocation stop-leak check (`禁止 <peer>` -> secret not relayed -> re-allow `允许 <peer>`)
+    ui_click(initiator.target, text="剪贴板")
+    time.sleep(0.4)
+    revoke_dump = ui_dump(initiator.target)
+    revoke_btn = find_peer_action_button(revoke_dump.get("texts") or [], "禁止 ", peer_name)
+    if not revoke_btn:
+        raise RuntimeError(
+            f"clipboard peer revoke button '禁止 <{peer_name}>' not found on {initiator.target.name}"
+        )
+
+    revoked_secret = f"miocube-e2e-revoked-{uuid.uuid4().hex[:12]}"
+    leaked_secret = True
+    allow_btn = None
+    reallowed = False
+    revoked_clicked = False
+    try:
+        ui_click(initiator.target, text=revoke_btn)
+        revoked_clicked = True
+        time.sleep(0.8)
+
+        set_secret_ps = f"""
+Add-Type -AssemblyName System.Windows.Forms
+$txt = {ps_quote(revoked_secret)}
+$ok = $false
+for ($i = 0; $i -lt 10; $i++) {{
+    try {{
+        [System.Windows.Forms.Clipboard]::SetText($txt)
+        $ok = $true
+        break
+    }} catch {{
+        Start-Sleep -Milliseconds 120
+    }}
+}}
+if (-not $ok) {{ throw 'Clipboard.SetText(revoked_secret) failed after retries' }}
+[ordered]@{{ ok = $true }} | ConvertTo-Json -Compress
+"""
+        parse_exec_ps_json(
+            exec_ps_on_host(initiator.target, set_secret_ps, session1=True, sta=True, timeout=30),
+            initiator.target.name,
+        )
+        time.sleep(1.8)
+        peer_after_revoke = _read_clipboard_text(peer)
+        leaked_secret = revoked_secret in peer_after_revoke
+    finally:
+        if revoked_clicked:
+            try:
+                ui_click(initiator.target, text="剪贴板")
+                time.sleep(0.3)
+                after_dump = ui_dump(initiator.target)
+                allow_btn = find_peer_action_button(after_dump.get("texts") or [], "允许 ", peer_name)
+                if allow_btn:
+                    ui_click(initiator.target, text=allow_btn)
+                    time.sleep(0.8)
+                    verify_dump = ui_dump(initiator.target)
+                    reallowed = bool(
+                        find_peer_action_button(verify_dump.get("texts") or [], "禁止 ", peer_name)
+                    )
+            except Exception:
+                reallowed = False
+
+    shot_init = _maybe_shot(screenshots, initiator, run_dir, "clipboard-initiator.png")
+    shot_peer = _maybe_shot(screenshots, peer, run_dir, "clipboard-peer.png")
+
+    if leaked_secret:
+        raise RuntimeError(f"clipboard revocation leaked secret {revoked_secret!r} to peer {peer.target.name}")
+    if not reallowed:
+        raise RuntimeError(f"clipboard peer {peer_name!r} was not cleanly re-allowed after revocation check")
+
     return {
         "ok": True,
         "toggledOn": toggled,
         "textRelay": {"nonce": nonce, "matched": True},
+        "rgbaPngRelay": {
+            "width": png_recv.get("width"),
+            "height": png_recv.get("height"),
+            "bytes": png_recv.get("bytes"),
+            "cornersMatched": True,
+            "sha256": png_recv.get("sha256"),
+        },
+        "htmlRelay": {
+            "token": html_token,
+            "fragmentMatched": True,
+            "plainMatched": True,
+        },
         "virtualFilePaste": {
             "bytes": paste_info["copiedBytes"],
             "seconds": paste_info["seconds"],
@@ -585,6 +1351,12 @@ $mbps = if ($sw.Elapsed.TotalSeconds -gt 0) {{ ($copied / 1MB) / $sw.Elapsed.Tot
             "sha256": paste_info["sha256"],
             "spoolsDuringPaste": paste_info["spoolsDuringPaste"],
             "spoolsAfterPaste": paste_info["spoolsAfterPaste"],
+        },
+        "revocation": {
+            "revokedButton": revoke_btn,
+            "reallowedButton": allow_btn,
+            "leakedSecret": leaked_secret,
+            "reallowed": reallowed,
         },
         "screenshots": [s for s in (shot_init, shot_peer) if s],
     }
@@ -604,6 +1376,22 @@ def _detect_peer_receive_dir(peer: HostBinding) -> str:
         timeout=20,
     )
     return str(res["dir"])
+
+
+def _click_send_to_peer(initiator: HostBinding, peer_name: str, *, timeout: float = 15.0) -> str:
+    send_label = f"发送给 {peer_name}"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        dump = ui_dump(initiator.target)
+        hit = next(
+            (t for t in dump.get("texts") or [] if t.startswith("发送给 ") and peer_name.lower() in t.lower()),
+            None,
+        )
+        if hit:
+            ui_click(initiator.target, text=hit)
+            return hit
+        time.sleep(0.6)
+    raise RuntimeError(f"button matching {send_label!r} did not appear after --share handoff")
 
 
 def run_files_scenario(
@@ -631,10 +1419,12 @@ def run_files_scenario(
     )
     data_expr = ps_quote(initiator.data_dir) if initiator.data_dir else "$null"
 
+    # 1. Multi-file + subdir + nested empty subdir (`sub/empty_nested`) transfer
     stage_and_share_ps = f"""
 $root = Join-Path $env:LOCALAPPDATA ('Temp\\' + {ps_quote(tag)})
 $sub = Join-Path $root 'sub'
-New-Item -ItemType Directory -Force -Path $sub | Out-Null
+$emptyNested = Join-Path $sub 'empty_nested'
+New-Item -ItemType Directory -Force -Path $emptyNested | Out-Null
 $notePath = Join-Path $sub 'note.txt'
 [IO.File]::WriteAllText($notePath, {ps_quote(note_text)}, (New-Object Text.UTF8Encoding($false)))
 $binPath = Join-Path $root 'payload.bin'
@@ -677,22 +1467,9 @@ $proc = Start-Process -FilePath $exe -ArgumentList $argsList -WorkingDirectory $
     if int(src_info.get("shareExit") or 0) != 0:
         raise RuntimeError(f"--share handoff exited with {src_info['shareExit']}")
 
-    # Wait for `"发送给 <peer>"` button on initiator UI and click it.
-    send_label = f"发送给 {peer_name}"
-    clicked_send = None
-    deadline = time.monotonic() + 15.0
-    while time.monotonic() < deadline:
-        dump = ui_dump(initiator.target)
-        hit = next((t for t in dump.get("texts") or [] if t.startswith("发送给 ") and peer_name.lower() in t.lower()), None)
-        if hit:
-            ui_click(initiator.target, text=hit)
-            clicked_send = hit
-            break
-        time.sleep(0.6)
-    if not clicked_send:
-        raise RuntimeError(f"button matching {send_label!r} did not appear after --share handoff")
+    clicked_send = _click_send_to_peer(initiator, peer_name)
 
-    # Wait for received folder + exact SHA-256 on peer disk.
+    # Wait for received folder + exact SHA-256 + nested empty subdir on peer disk.
     verify_ps = f"""
 $recvRoot = {ps_quote(receive_dir)}
 $folderName = {ps_quote(tag)}
@@ -721,29 +1498,181 @@ if (-not $foundDir) {{ throw "received folder $folderName did not complete insid
 Start-Sleep -Milliseconds 600
 $binSha = (Get-FileHash -LiteralPath (Join-Path $foundDir 'payload.bin') -Algorithm SHA256).Hash.ToLowerInvariant()
 $noteSha = (Get-FileHash -LiteralPath (Join-Path $foundDir 'sub\\note.txt') -Algorithm SHA256).Hash.ToLowerInvariant()
-Remove-Item -LiteralPath $foundDir -Recurse -Force -ErrorAction SilentlyContinue
+$emptyDir = Join-Path $foundDir 'sub\\empty_nested'
+$emptyExists = Test-Path -LiteralPath $emptyDir -PathType Container
+$emptyChildCount = if ($emptyExists) {{ @(Get-ChildItem -LiteralPath $emptyDir -Force -ErrorAction SilentlyContinue).Count }} else {{ -1 }}
 [ordered]@{{
     receivedDir = $foundDir
     binSha = $binSha
     noteSha = $noteSha
+    emptySubdirExists = [bool]$emptyExists
+    emptySubdirChildCount = [int]$emptyChildCount
 }} | ConvertTo-Json -Compress
 """
     started = time.monotonic()
+    recv_info: dict = {}
+    dir_ui_tree_seen = False
+    dir_open_folder_seen = False
+    dir_open_parent_seen = False
     try:
         recv_info = run_powershell_json(peer.target, verify_ps, timeout=80)
+        # Verify directory-tree completion & task actions in peer UI before removing folder.
+        ui_click(peer.target, text="分享文件")
+        time.sleep(0.6)
+        peer_dir_dump = ui_dump(peer.target)
+        peer_dir_texts = peer_dir_dump.get("texts") or []
+        dir_ui_tree_seen = any(tag.lower() in t.lower() for t in peer_dir_texts)
+        dir_open_folder_seen = any(t == "打开文件夹" for t in peer_dir_texts)
+        dir_open_parent_seen = any(t == "打开所在目录" for t in peer_dir_texts)
     finally:
-        cleanup_ps = f"Remove-Item -LiteralPath {ps_quote(src_info['dir'])} -Recurse -Force -ErrorAction SilentlyContinue; '[ok]'"
+        cleanup_src_ps = f"Remove-Item -LiteralPath {ps_quote(src_info['dir'])} -Recurse -Force -ErrorAction SilentlyContinue; '[ok]'"
         try:
-            exec_ps_on_host(initiator.target, cleanup_ps, session1=False, sta=False, timeout=20)
+            exec_ps_on_host(initiator.target, cleanup_src_ps, session1=False, sta=False, timeout=20)
         except Exception:
             pass
+        if recv_info.get("receivedDir"):
+            cleanup_recv_ps = (
+                f"Remove-Item -LiteralPath {ps_quote(recv_info['receivedDir'])} -Recurse -Force -ErrorAction SilentlyContinue; '[ok]'"
+            )
+            try:
+                exec_ps_on_host(peer.target, cleanup_recv_ps, session1=False, sta=False, timeout=20)
+            except Exception:
+                pass
     elapsed = round(time.monotonic() - started, 2)
+
+    if recv_info["binSha"] != src_info["binSha"] or recv_info["noteSha"] != src_info["noteSha"]:
+        raise RuntimeError(f"files SHA-256 mismatch: src={src_info}, recv={recv_info}")
+    if not recv_info.get("emptySubdirExists") or int(recv_info.get("emptySubdirChildCount", -1)) != 0:
+        raise RuntimeError(f"nested empty subdir was not preserved cleanly: {recv_info}")
+    if not dir_ui_tree_seen or not dir_open_folder_seen or not dir_open_parent_seen:
+        raise RuntimeError(
+            f"peer UI did not show completed directory task actions: "
+            f"tree={dir_ui_tree_seen}, 打开文件夹={dir_open_folder_seen}, 打开所在目录={dir_open_parent_seen}"
+        )
+
+    # 2. Duplicate-name collision safety + single-file task actions (`打开文件` + `打开所在目录`)
+    dup_stem = f"miocube-e2e-dup-{uuid.uuid4().hex[:8]}"
+    dup_filename = f"{dup_stem}.txt"
+    dup_collision_filename = f"{dup_stem} (2).txt"
+    dup_body_v1 = f"miocube-dup-v1-{uuid.uuid4().hex}"
+    dup_body_v2 = f"miocube-dup-v2-{uuid.uuid4().hex}"
+
+    def _stage_and_share_single(body: str) -> dict:
+        ps = f"""
+$dir = Join-Path $env:LOCALAPPDATA ('Temp\\' + {ps_quote(dup_stem + '-src')})
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+$filePath = Join-Path $dir {ps_quote(dup_filename)}
+[IO.File]::WriteAllText($filePath, {ps_quote(body)}, (New-Object Text.UTF8Encoding($false)))
+$sha = (Get-FileHash -LiteralPath $filePath -Algorithm SHA256).Hash.ToLowerInvariant()
+$installDir = {install_expr}
+$exe = Join-Path $installDir 'MioCube-Onboarding.exe'
+$argsList = @()
+$dataDir = {data_expr}
+if ($dataDir) {{ $argsList += @('--data-dir', $dataDir) }}
+$argsList += @('--share', $filePath)
+$proc = Start-Process -FilePath $exe -ArgumentList $argsList -WorkingDirectory $installDir -PassThru -Wait
+[ordered]@{{ dir = $dir; filePath = $filePath; sha256 = $sha; shareExit = $proc.ExitCode }} | ConvertTo-Json -Compress
+"""
+        info = parse_exec_ps_json(
+            exec_ps_on_host(initiator.target, ps, session1=True, sta=True, timeout=45),
+            initiator.target.name,
+        )
+        if int(info.get("shareExit") or 0) != 0:
+            raise RuntimeError(f"single-file --share exited with {info['shareExit']}")
+        return info
+
+    dup_src_dir = None
+    dup_v1_info: dict = {}
+    dup_v2_info: dict = {}
+    dup_peer_check: dict = {}
+    file_open_seen = False
+    file_open_parent_seen = False
+    collision_ui_arrow_seen = False
+    try:
+        dup_v1_info = _stage_and_share_single(dup_body_v1)
+        dup_src_dir = dup_v1_info.get("dir")
+        _click_send_to_peer(initiator, peer_name)
+        wait_v1_ps = f"""
+$target = Join-Path {ps_quote(receive_dir)} {ps_quote(dup_filename)}
+$deadline = [Diagnostics.Stopwatch]::StartNew()
+while ($deadline.Elapsed.TotalSeconds -lt 30) {{
+    if (Test-Path -LiteralPath $target -PathType Leaf) {{ break }}
+    Start-Sleep -Milliseconds 300
+}}
+if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {{ throw "first duplicate test file $target did not arrive" }}
+Start-Sleep -Milliseconds 300
+$sha = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+[ordered]@{{ path = $target; sha256 = $sha }} | ConvertTo-Json -Compress
+"""
+        first_recv = run_powershell_json(peer.target, wait_v1_ps, timeout=45)
+        if first_recv["sha256"] != dup_v1_info["sha256"]:
+            raise RuntimeError(f"first single-file SHA-256 mismatch: {first_recv} != {dup_v1_info}")
+
+        # Second send with identical basename -> must save safely as `<stem> (2).txt` without clobbering v1!
+        dup_v2_info = _stage_and_share_single(dup_body_v2)
+        _click_send_to_peer(initiator, peer_name)
+        wait_v2_ps = f"""
+$p1 = Join-Path {ps_quote(receive_dir)} {ps_quote(dup_filename)}
+$p2 = Join-Path {ps_quote(receive_dir)} {ps_quote(dup_collision_filename)}
+$deadline = [Diagnostics.Stopwatch]::StartNew()
+while ($deadline.Elapsed.TotalSeconds -lt 30) {{
+    if (Test-Path -LiteralPath $p2 -PathType Leaf) {{ break }}
+    Start-Sleep -Milliseconds 300
+}}
+if (-not (Test-Path -LiteralPath $p2 -PathType Leaf)) {{ throw "collision-renamed file $p2 did not arrive" }}
+Start-Sleep -Milliseconds 300
+$sha1 = (Get-FileHash -LiteralPath $p1 -Algorithm SHA256).Hash.ToLowerInvariant()
+$sha2 = (Get-FileHash -LiteralPath $p2 -Algorithm SHA256).Hash.ToLowerInvariant()
+[ordered]@{{ firstPath = $p1; firstSha = $sha1; secondPath = $p2; secondSha = $sha2 }} | ConvertTo-Json -Compress
+"""
+        dup_peer_check = run_powershell_json(peer.target, wait_v2_ps, timeout=45)
+
+        ui_click(peer.target, text="分享文件")
+        time.sleep(0.5)
+        peer_file_dump = ui_dump(peer.target)
+        peer_file_texts = peer_file_dump.get("texts") or []
+        file_open_seen = any(t == "打开文件" for t in peer_file_texts)
+        file_open_parent_seen = any(t == "打开所在目录" for t in peer_file_texts)
+
+        init_file_dump = ui_dump(initiator.target)
+        init_file_texts = init_file_dump.get("texts") or []
+        collision_ui_arrow_seen = any(
+            dup_filename in t and dup_collision_filename in t and "→" in t for t in init_file_texts
+        )
+    finally:
+        if dup_src_dir:
+            try:
+                exec_ps_on_host(
+                    initiator.target,
+                    f"Remove-Item -LiteralPath {ps_quote(dup_src_dir)} -Recurse -Force -ErrorAction SilentlyContinue; '[ok]'",
+                    session1=False,
+                    sta=False,
+                    timeout=20,
+                )
+            except Exception:
+                pass
+        cleanup_dups_ps = (
+            f"Remove-Item -LiteralPath (Join-Path {ps_quote(receive_dir)} {ps_quote(dup_filename)}) -Force -ErrorAction SilentlyContinue; "
+            f"Remove-Item -LiteralPath (Join-Path {ps_quote(receive_dir)} {ps_quote(dup_collision_filename)}) -Force -ErrorAction SilentlyContinue; "
+            "'[ok]'"
+        )
+        try:
+            exec_ps_on_host(peer.target, cleanup_dups_ps, session1=False, sta=False, timeout=20)
+        except Exception:
+            pass
 
     shot_init = _maybe_shot(screenshots, initiator, run_dir, "files-initiator.png")
     shot_peer = _maybe_shot(screenshots, peer, run_dir, "files-peer.png")
 
-    if recv_info["binSha"] != src_info["binSha"] or recv_info["noteSha"] != src_info["noteSha"]:
-        raise RuntimeError(f"files SHA-256 mismatch: src={src_info}, recv={recv_info}")
+    if dup_peer_check.get("firstSha") != dup_v1_info.get("sha256"):
+        raise RuntimeError(f"duplicate-name collision overwrote first file: {dup_peer_check}")
+    if dup_peer_check.get("secondSha") != dup_v2_info.get("sha256"):
+        raise RuntimeError(f"collision-renamed file SHA-256 mismatch: {dup_peer_check}")
+    if not file_open_seen or not file_open_parent_seen:
+        raise RuntimeError(
+            f"peer UI did not show completed single-file actions: "
+            f"打开文件={file_open_seen}, 打开所在目录={file_open_parent_seen}"
+        )
 
     return {
         "ok": True,
@@ -753,8 +1682,38 @@ Remove-Item -LiteralPath $foundDir -Recurse -Force -ErrorAction SilentlyContinue
         "elapsedSeconds": elapsed,
         "binShaMatch": True,
         "noteShaMatch": True,
+        "emptySubdirPreserved": True,
+        "directoryUi": {
+            "treeVisible": dir_ui_tree_seen,
+            "openFolderAction": dir_open_folder_seen,
+            "openParentAction": dir_open_parent_seen,
+        },
+        "duplicateCollision": {
+            "originalName": dup_filename,
+            "renamedName": dup_collision_filename,
+            "firstPreserved": True,
+            "secondShaMatch": True,
+            "openFileAction": file_open_seen,
+            "openParentAction": file_open_parent_seen,
+            "senderRenameArrowSeen": collision_ui_arrow_seen,
+        },
         "screenshots": [s for s in (shot_init, shot_peer) if s],
     }
+
+
+def _find_desktop_input_errors(texts: list[str]) -> list[str]:
+    errors: list[str] = []
+    for t in texts:
+        stripped = t.strip()
+        if stripped in ("最近错误：无", "最近错误: 无", "最近错误:无", "最近错误："):
+            continue
+        if any(marker in stripped for marker in DESKTOP_INPUT_ERROR_MARKERS):
+            errors.append(t)
+    return errors
+
+
+def _find_monitor_layout_lines(texts: list[str]) -> list[str]:
+    return [t for t in texts if "像素" in t and "台显示器" in t]
 
 
 def run_input_scenario(
@@ -780,6 +1739,53 @@ def run_input_scenario(
     init_sees_peer = any(peer_name.lower() in t.lower() for t in init_texts)
     peer_sees_init = any(init_name.lower() in t.lower() for t in peer_texts)
 
+    # Check one-click force-reclaim button presence (`一键强制释放／归还键鼠`)
+    init_force_reclaim = any(
+        DESKTOP_INPUT_FORCE_RECLAIM_LABEL in t or "归还键鼠" in t for t in init_texts
+    )
+    peer_force_reclaim = any(
+        DESKTOP_INPUT_FORCE_RECLAIM_LABEL in t or "归还键鼠" in t for t in peer_texts
+    )
+
+    # Layout save sync check (`编辑屏幕摆放` -> `保存布局`)
+    opened_editor = False
+    clicked_save = False
+    try:
+        if any(t == "保存布局" for t in init_texts):
+            ui_click(initiator.target, text="保存布局")
+            clicked_save = True
+        elif any(t == "编辑屏幕摆放" for t in init_texts):
+            ui_click(initiator.target, text="编辑屏幕摆放")
+            opened_editor = True
+            time.sleep(0.6)
+            edit_dump = ui_dump(initiator.target)
+            if any(t == "保存布局" for t in edit_dump.get("texts") or []):
+                ui_click(initiator.target, text="保存布局")
+                clicked_save = True
+        if clicked_save:
+            time.sleep(1.2)
+    finally:
+        if opened_editor and not clicked_save:
+            try:
+                ui_click(initiator.target, text="取消编辑")
+            except Exception:
+                pass
+
+    d_init_after = ui_dump(initiator.target)
+    d_peer_after = ui_dump(peer.target)
+    init_after_texts = d_init_after.get("texts") or []
+    peer_after_texts = d_peer_after.get("texts") or []
+    init_after_sees_peer = any(peer_name.lower() in t.lower() for t in init_after_texts)
+    peer_after_sees_init = any(init_name.lower() in t.lower() for t in peer_after_texts)
+    init_errors_before = set(_find_desktop_input_errors(init_texts))
+    peer_errors_before = set(_find_desktop_input_errors(peer_texts))
+    init_errors = [e for e in _find_desktop_input_errors(init_after_texts) if e not in init_errors_before]
+    peer_errors = [e for e in _find_desktop_input_errors(peer_after_texts) if e not in peer_errors_before]
+    init_monitors = _find_monitor_layout_lines(init_after_texts)
+    peer_monitors = _find_monitor_layout_lines(peer_after_texts)
+    init_layout_line = next((t for t in init_after_texts if t.startswith("布局 v")), None)
+    peer_layout_line = next((t for t in peer_after_texts if t.startswith("布局 v")), None)
+
     ui_click(initiator.target, text="复制诊断摘要")
     time.sleep(0.4)
     summary_text = _read_clipboard_text(initiator)
@@ -788,9 +1794,23 @@ def run_input_scenario(
         raise RuntimeError("复制诊断摘要 produced empty clipboard text")
     if leaked:
         raise RuntimeError(f"diagnostic summary leaked sensitive token patterns: {leaked}")
-    if not init_sees_peer or not peer_sees_init:
+    if not init_sees_peer or not peer_sees_init or not init_after_sees_peer or not peer_after_sees_init:
         raise RuntimeError(
-            f"DesktopInput tab did not show paired device names (init_sees_peer={init_sees_peer}, peer_sees_init={peer_sees_init})"
+            f"DesktopInput tab did not show paired device names "
+            f"(before={init_sees_peer}/{peer_sees_init}, after={init_after_sees_peer}/{peer_after_sees_init})"
+        )
+    if init_errors or peer_errors:
+        raise RuntimeError(
+            f"DesktopInput reported errors after layout save sync: init={init_errors}, peer={peer_errors}"
+        )
+    if not init_force_reclaim or not peer_force_reclaim:
+        raise RuntimeError(
+            f"DesktopInput force-reclaim control ({DESKTOP_INPUT_FORCE_RECLAIM_LABEL}) missing: "
+            f"init={init_force_reclaim}, peer={peer_force_reclaim}"
+        )
+    if not init_monitors or not peer_monitors:
+        raise RuntimeError(
+            f"DesktopInput monitor geometry missing after layout save: init={init_monitors}, peer={peer_monitors}"
         )
 
     shot_init = _maybe_shot(screenshots, initiator, run_dir, "input-initiator.png")
@@ -798,8 +1818,22 @@ def run_input_scenario(
     return {
         "ok": True,
         "toggledOn": toggled,
-        "initSeesPeer": init_sees_peer,
-        "peerSeesInit": peer_sees_init,
+        "initSeesPeer": init_after_sees_peer,
+        "peerSeesInit": peer_after_sees_init,
+        "forceReclaimControl": {
+            "label": DESKTOP_INPUT_FORCE_RECLAIM_LABEL,
+            "initiator": init_force_reclaim,
+            "peer": peer_force_reclaim,
+        },
+        "layoutSaveSync": {
+            "openedEditor": opened_editor,
+            "clickedSave": clicked_save,
+            "initLayoutStatus": init_layout_line,
+            "peerLayoutStatus": peer_layout_line,
+            "initMonitorLayouts": init_monitors,
+            "peerMonitorLayouts": peer_monitors,
+            "errors": [],
+        },
         "diagnosticSummaryChars": len(summary_text),
         "diagnosticSecretLeaks": leaked,
         "screenshots": [s for s in (shot_init, shot_peer) if s],
@@ -813,11 +1847,21 @@ def run_stream_scenario(
     run_dir: Path,
     *,
     screenshots: bool,
+    stream_codecs: list[str] | None = None,
+    stream_fullscreen: bool = False,
+    shot_prefix: str = "stream",
 ) -> dict:
     init_name = names[initiator.target.name]
     peer_name = names[peer.target.name]
+    codecs = stream_codecs or ["h264"]
 
     # Host = initiator, Viewer = peer
+    # Wake host display before opening viewer so static/DPMS-off screens emit DXGI frames immediately.
+    wake_info = parse_exec_ps_json(
+        exec_ps_on_host(initiator.target, build_display_wake_ps(), session1=True, sta=False, timeout=25),
+        initiator.target.name,
+    )
+
     ui_click(initiator.target, text="桌面串流")
     host_dump = ui_dump(initiator.target)
     host_anchor = _find_anchor(host_dump, peer_name)
@@ -831,11 +1875,11 @@ def run_stream_scenario(
         pass
 
     viewer_opened = False
-    media_line = None
+    codec_results: list[dict] = []
+    fullscreen_info: dict | None = None
     suspended_seen = False
     restored_seen = False
-    shot_control = None
-    shot_viewer = None
+    shot_list: list[str] = []
     try:
         ui_click(peer.target, text="桌面串流")
         v_dump = ui_dump(peer.target)
@@ -855,34 +1899,99 @@ def run_stream_scenario(
             if candidate:
                 ui_click(peer.target, text=candidate, after_text="观看端", after_exact=True)
                 time.sleep(0.5)
-        # Prefer H.264 for fastest universal hardware lock
-        try:
-            ui_click(peer.target, text="H.264", after_text="观看端", after_exact=True)
-            time.sleep(0.3)
-        except RuntimeError:
-            pass
+
+        first_button = STREAM_CODEC_META[codecs[0]]["button"]
+        v_dump_pre = ui_dump(peer.target)
+        if not any(t == f"{first_button} · 已选" for t in v_dump_pre.get("texts") or []):
+            try:
+                ui_click(peer.target, text=first_button, after_text="观看端", after_exact=True)
+                time.sleep(0.3)
+            except RuntimeError:
+                pass
+
         ui_click(peer.target, text="打开观看窗口", after_text="观看端", after_exact=True)
         viewer_opened = True
 
-        deadline = time.monotonic() + 25.0
-        while time.monotonic() < deadline:
-            time.sleep(1.5)
-            d = ui_dump(peer.target)
-            for t in d.get("texts") or []:
-                if "FPS" in t and "kbps" in t:
-                    media_line = t
+        for idx, codec in enumerate(codecs):
+            meta = STREAM_CODEC_META[codec]
+            btn_label = meta["button"]
+            if idx > 0:
+                cur_dump = ui_dump(peer.target)
+                if not any(t == f"{btn_label} · 已选" for t in cur_dump.get("texts") or []):
+                    ui_click(peer.target, text=btn_label, after_text="观看端", after_exact=True)
+                    time.sleep(0.5)
+
+            wait_seconds = 15.0 if idx == 0 else 12.0
+            matched_line = None
+            deadline = time.monotonic() + wait_seconds
+            while time.monotonic() < deadline:
+                time.sleep(1.2)
+                d = ui_dump(peer.target)
+                for t in d.get("texts") or []:
+                    if matches_stream_codec(t, codec):
+                        matched_line = t
+                        break
+                if matched_line:
                     break
-            if media_line:
-                break
-        if not media_line:
-            raise RuntimeError("desktop stream viewer did not report active FPS/kbps media metrics within 25s")
-        shot_control = _maybe_shot(screenshots, peer, run_dir, "stream-control.png")
-        try:
-            shot_viewer = _maybe_shot(
-                screenshots, peer, run_dir, "stream-viewer.png", window_contains="桌面串流"
+            if not matched_line:
+                raise RuntimeError(
+                    f"desktop stream viewer did not report {codec} ({meta['encoderPrefix']}* + d3d11va + FPS/kbps) "
+                    f"within {int(wait_seconds)}s"
+                )
+            parsed = parse_stream_media_line(matched_line)
+            if not parsed:
+                raise RuntimeError(f"failed to parse desktop stream status line: {matched_line!r}")
+
+            codec_shots: list[str] = []
+            ctrl_shot = _maybe_shot(screenshots, peer, run_dir, f"{shot_prefix}-{codec}-control.png")
+            if ctrl_shot:
+                codec_shots.append(ctrl_shot)
+                shot_list.append(ctrl_shot)
+            try:
+                view_shot = _maybe_shot(
+                    screenshots,
+                    peer,
+                    run_dir,
+                    f"{shot_prefix}-{codec}-viewer.png",
+                    window_contains="桌面串流",
+                )
+                if view_shot:
+                    codec_shots.append(view_shot)
+                    shot_list.append(view_shot)
+            except Exception:
+                pass
+
+            codec_results.append(
+                {
+                    "codec": codec,
+                    "statusLine": parsed["statusLine"],
+                    "fps": parsed["fps"],
+                    "kbps": parsed["kbps"],
+                    "latencyMs": parsed["latencyMs"],
+                    "rttMs": parsed["rttMs"],
+                    "encoder": parsed["encoder"],
+                    "decoder": parsed["decoder"],
+                    "screenshots": codec_shots,
+                }
             )
-        except Exception:
-            shot_viewer = None
+
+        if stream_fullscreen:
+            fullscreen_info = parse_exec_ps_json(
+                exec_ps_on_host(
+                    peer.target,
+                    build_stream_fullscreen_ps("桌面串流"),
+                    session1=True,
+                    sta=True,
+                    timeout=35,
+                ),
+                peer.target.name,
+            )
+            if not fullscreen_info.get("fullscreenEntered"):
+                raise RuntimeError(f"stream viewer did not enter fullscreen on F11: {fullscreen_info}")
+            if not fullscreen_info.get("aliveAfterHotkey"):
+                raise RuntimeError(f"stream viewer closed unexpectedly after Ctrl+Alt+~: {fullscreen_info}")
+            if not fullscreen_info.get("fullscreenExited"):
+                raise RuntimeError(f"stream viewer did not restore cleanly after exiting fullscreen: {fullscreen_info}")
 
         # Verify same-peer DesktopInput auto-suspension while viewer is open
         ui_click(peer.target, text="键鼠共享")
@@ -918,18 +2027,23 @@ def run_stream_scenario(
         raise RuntimeError(
             f"DesktopInput arbitration mismatch during stream: suspended={suspended_seen}, restored={restored_seen}"
         )
-    return {
+    result = {
         "ok": True,
         "streamHost": initiator.target.name,
         "streamViewer": peer.target.name,
-        "mediaLine": media_line,
+        "displayWake": wake_info,
+        "mediaLine": codec_results[-1]["statusLine"],
+        "codecs": codec_results,
         "desktopInputSuspended": suspended_seen,
         "desktopInputRestored": restored_seen,
-        "screenshots": [s for s in (shot_control, shot_viewer) if s],
+        "screenshots": shot_list,
     }
+    if fullscreen_info is not None:
+        result["fullscreen"] = fullscreen_info
+    return result
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pair", help="named host/profile pair from .artifacts/tools/windows-pairs.json")
     parser.add_argument("--hosts", help="comma-separated two hosts (first=initiator, second=peer)")
@@ -949,16 +2063,37 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--screenshots", action="store_true", help="capture Session-1 window screenshots into run dir")
     parser.add_argument("--reverse", action="store_true", help="swap initiator and peer order")
     parser.add_argument(
+        "--link-modes",
+        default="channel-1",
+        help="comma-separated link throughput modes to benchmark (default: channel-1; valid: channel-1,channel-4,raw-tcp-1,raw-tcp-4)",
+    )
+    parser.add_argument(
         "--stream-host",
-        choices=("initiator", "peer"),
+        choices=("initiator", "peer", "both"),
         default="initiator",
-        help="which side acts as desktop stream host (default: initiator; use 'peer' when peer has AMF hardware encoder)",
+        help="which side acts as desktop stream host: initiator, peer, or both (default: initiator)",
+    )
+    parser.add_argument(
+        "--stream-codecs",
+        default="h264",
+        help="comma-separated codecs to verify in stream scenario (default: h264; valid: h264,hevc,av1)",
+    )
+    parser.add_argument(
+        "--stream-fullscreen",
+        action="store_true",
+        help="exercise F11 fullscreen entry, Ctrl+Alt+~ control-bar hotkey, and clean windowed restore",
     )
     parser.add_argument("--wait-direct", type=int, default=25, help="seconds to wait for direct path convergence")
     parser.add_argument("--keep-runs", type=int, default=DEFAULT_KEEP_RUNS, help=argparse.SUPPRESS)
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
 
     scenarios = parse_scenarios(args.scenario)
+    link_modes = parse_link_modes(args.link_modes)
+    stream_codecs = parse_stream_codecs(args.stream_codecs)
     bindings = resolve_bindings(pair=args.pair, hosts=args.hosts, pairs_file=args.pairs_file)
     if len(bindings) != 2:
         raise SystemExit(f"nsh_windows_e2e.py requires exactly 2 hosts, got {len(bindings)}")
@@ -972,6 +2107,10 @@ def main(argv: list[str] | None = None) -> int:
         "initiator": initiator.target.name,
         "peer": peer.target.name,
         "scenarios": scenarios,
+        "linkModes": link_modes,
+        "streamHost": args.stream_host,
+        "streamCodecs": stream_codecs,
+        "streamFullscreen": bool(args.stream_fullscreen),
         "results": {},
         "ok": False,
     }
@@ -1023,17 +2162,86 @@ def main(argv: list[str] | None = None) -> int:
         t0 = time.monotonic()
         try:
             if name == "link":
-                res = run_link_scenario(initiator, peer, names, run_dir, screenshots=args.screenshots)
+                res = run_link_scenario(
+                    initiator,
+                    peer,
+                    names,
+                    run_dir,
+                    screenshots=args.screenshots,
+                    link_modes=link_modes,
+                )
             elif name == "clipboard":
-                res = run_clipboard_scenario(initiator, peer, run_dir, file_mb=args.file_mb, screenshots=args.screenshots)
+                res = run_clipboard_scenario(
+                    initiator,
+                    peer,
+                    names,
+                    run_dir,
+                    file_mb=args.file_mb,
+                    screenshots=args.screenshots,
+                )
             elif name == "files":
-                res = run_files_scenario(initiator, peer, names, run_dir, file_mb=args.file_mb, screenshots=args.screenshots)
+                res = run_files_scenario(
+                    initiator,
+                    peer,
+                    names,
+                    run_dir,
+                    file_mb=args.file_mb,
+                    screenshots=args.screenshots,
+                )
             elif name == "input":
                 res = run_input_scenario(initiator, peer, names, run_dir, screenshots=args.screenshots)
+            elif args.stream_host == "both":
+                runs: list[dict] = []
+                directions = [
+                    ("initiator", initiator, peer),
+                    ("peer", peer, initiator),
+                ]
+                for role, s_host, s_viewer in directions:
+                    rt0 = time.monotonic()
+                    try:
+                        sub = run_stream_scenario(
+                            s_host,
+                            s_viewer,
+                            names,
+                            run_dir,
+                            screenshots=args.screenshots,
+                            stream_codecs=stream_codecs,
+                            stream_fullscreen=args.stream_fullscreen,
+                            shot_prefix=f"stream-{role}-host",
+                        )
+                        sub["role"] = role
+                        sub["seconds"] = round(time.monotonic() - rt0, 2)
+                        runs.append(sub)
+                    except Exception as sub_exc:
+                        runs.append(
+                            {
+                                "ok": False,
+                                "role": role,
+                                "streamHost": s_host.target.name,
+                                "streamViewer": s_viewer.target.name,
+                                "seconds": round(time.monotonic() - rt0, 2),
+                                "error": str(sub_exc),
+                            }
+                        )
+                res = {
+                    "ok": all(bool(r.get("ok")) for r in runs),
+                    "mode": "both",
+                    "runs": runs,
+                }
             else:
                 stream_host, stream_viewer = (peer, initiator) if args.stream_host == "peer" else (initiator, peer)
-                res = run_stream_scenario(stream_host, stream_viewer, names, run_dir, screenshots=args.screenshots)
+                res = run_stream_scenario(
+                    stream_host,
+                    stream_viewer,
+                    names,
+                    run_dir,
+                    screenshots=args.screenshots,
+                    stream_codecs=stream_codecs,
+                    stream_fullscreen=args.stream_fullscreen,
+                )
             res["seconds"] = round(time.monotonic() - t0, 2)
+            if not res.get("ok", True):
+                all_ok = False
             report["results"][name] = res
         except Exception as exc:
             all_ok = False

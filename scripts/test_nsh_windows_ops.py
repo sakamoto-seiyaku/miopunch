@@ -124,6 +124,161 @@ class NshWindowsOpsTests(unittest.TestCase):
         }
         self.assertEqual(e2e._find_anchor(stream_dump, "LAPTOP"), "LAPTOP · 562d9f1a0c10")
 
+    def test_e2e_cli_flags_link_modes_stream_codecs_fullscreen_and_both(self):
+        parser = e2e.build_parser()
+        defaults = parser.parse_args(["--pair", "main-laptop"])
+        self.assertEqual(defaults.link_modes, "channel-1")
+        self.assertEqual(defaults.stream_host, "initiator")
+        self.assertEqual(defaults.stream_codecs, "h264")
+        self.assertFalse(defaults.stream_fullscreen)
+
+        parsed = parser.parse_args(
+            [
+                "--pair",
+                "main-laptop",
+                "--scenario",
+                "all",
+                "--link-modes",
+                "channel-1,channel-4,raw-tcp-1",
+                "--stream-host",
+                "both",
+                "--stream-codecs",
+                "h264,hevc,av1",
+                "--stream-fullscreen",
+            ]
+        )
+        self.assertEqual(e2e.parse_link_modes(parsed.link_modes), ["channel-1", "channel-4", "raw-tcp-1"])
+        self.assertEqual(parsed.stream_host, "both")
+        self.assertEqual(e2e.parse_stream_codecs(parsed.stream_codecs), ["h264", "hevc", "av1"])
+        self.assertTrue(parsed.stream_fullscreen)
+
+    def test_parse_link_modes_and_stream_codecs_validation(self):
+        self.assertEqual(
+            e2e.parse_link_modes("channel-1, raw-tcp-4, channel-1"),
+            ["channel-1", "raw-tcp-4"],
+        )
+        with self.assertRaises(ValueError):
+            e2e.parse_link_modes("bad-mode")
+        with self.assertRaises(ValueError):
+            e2e.parse_link_modes(" , ")
+
+        self.assertEqual(e2e.parse_stream_codecs("H.264, h265, AV1, h264"), ["h264", "hevc", "av1"])
+        with self.assertRaises(ValueError):
+            e2e.parse_stream_codecs("vp9")
+        with self.assertRaises(ValueError):
+            e2e.parse_stream_codecs("")
+
+    def test_cf_html_payload_byte_offsets_and_ps_builders(self):
+        fragment = "<p><b>miocube-测试</b> <i>alpha</i></p>"
+        payload = e2e.build_cf_html_payload(fragment)
+        raw = payload.encode("utf-8")
+        headers = {}
+        for line in payload.split("\r\n")[:5]:
+            key, val = line.split(":", 1)
+            headers[key] = val
+        start_html = int(headers["StartHTML"])
+        end_html = int(headers["EndHTML"])
+        start_frag = int(headers["StartFragment"])
+        end_frag = int(headers["EndFragment"])
+        self.assertEqual(raw[start_frag:end_frag].decode("utf-8"), fragment)
+        self.assertTrue(raw[start_html:end_html].decode("utf-8").startswith("<html><body><!--StartFragment-->"))
+        self.assertTrue(raw[start_html:end_html].decode("utf-8").endswith("<!--EndFragment--></body></html>"))
+
+        set_html_ps = e2e.build_set_html_clipboard_ps(payload, "miocube-测试 alpha")
+        self.assertIn("HTML Format", set_html_ps)
+        self.assertIn("SetDataObject($do, $true, 10, 100)", set_html_ps)
+        read_html_ps = e2e.build_read_html_clipboard_ps()
+        self.assertIn("ContainsData('HTML Format')", read_html_ps)
+        self.assertIn("GetData('HTML Format')", read_html_ps)
+
+    def test_rgba_png_clipboard_builders_and_verifier(self):
+        set_ps = e2e.build_set_rgba_png_clipboard_ps()
+        self.assertIn("Format32bppArgb", set_ps)
+        self.assertIn("SetData('PNG', $false, $ms)", set_ps)
+        self.assertIn("SetDataObject($do, $true, 10, 100)", set_ps)
+        read_ps = e2e.build_read_png_clipboard_ps()
+        self.assertIn("Clipboard]::GetData('PNG')", read_ps)
+        self.assertIn("GetPixel(0, 0)", read_ps)
+
+        good = {
+            "hasPng": True,
+            "pngMagic": True,
+            "width": 4,
+            "height": 4,
+            "corners": {
+                name: {"r": r, "g": g, "b": b, "a": a}
+                for name, (_x, _y, r, g, b, a) in e2e.RGBA_PNG_CORNERS.items()
+            },
+        }
+        self.assertTrue(e2e.verify_rgba_png_result(good))
+
+        bad_alpha = json.loads(json.dumps(good))
+        bad_alpha["corners"]["topLeft"]["a"] = 255
+        self.assertFalse(e2e.verify_rgba_png_result(bad_alpha))
+
+        bad_size = json.loads(json.dumps(good))
+        bad_size["width"] = 8
+        self.assertFalse(e2e.verify_rgba_png_result(bad_size))
+
+    def test_display_wake_and_fullscreen_ps_builders(self):
+        wake_ps = e2e.build_display_wake_ps()
+        self.assertIn("SetThreadExecutionState", wake_ps)
+        self.assertIn("ES_DISPLAY_REQUIRED", wake_ps)
+        self.assertIn("ES_SYSTEM_REQUIRED", wake_ps)
+        self.assertIn("mouse_event", wake_ps)
+        self.assertIn("MOUSEEVENTF_MOVE", wake_ps)
+
+        fs_ps = e2e.build_stream_fullscreen_ps("MioCube — 桌面串流")
+        self.assertIn("SetForegroundWindow", fs_ps)
+        self.assertIn("SendInput", fs_ps)
+        self.assertIn("VK_F11 = 0x7A", fs_ps)
+        self.assertIn("VK_CONTROL = 0x11", fs_ps)
+        self.assertIn("VK_MENU = 0x12", fs_ps)
+        self.assertIn("VK_OEM_3 = 0xC0", fs_ps)
+        self.assertIn("MioCube — 桌面串流", fs_ps)
+        self.assertIn("CoversMonitor", fs_ps)
+
+    def test_stream_media_line_parsing_and_codec_matching(self):
+        line_h264 = "实时观看 · H.264 · 编码 h264_nvenc · 解码 h264/d3d11va · 60 FPS · 4512 kbps · 解码及绘制 2 ms · 直连 · RTT 1 ms"
+        self.assertTrue(e2e.matches_stream_codec(line_h264, "h264"))
+        self.assertFalse(e2e.matches_stream_codec(line_h264, "hevc"))
+        parsed = e2e.parse_stream_media_line(line_h264)
+        self.assertEqual(parsed["fps"], 60)
+        self.assertEqual(parsed["kbps"], 4512)
+        self.assertEqual(parsed["latencyMs"], 2)
+        self.assertEqual(parsed["rttMs"], 1)
+        self.assertEqual(parsed["encoder"], "h264_nvenc")
+        self.assertEqual(parsed["decoder"], "h264/d3d11va")
+
+        line_hevc = "实时观看 · HEVC · 编码 hevc_amf · 解码 hevc/d3d11va · 59.5 FPS · 3100 kbps · 解码及绘制 3.5 ms · 直连 · RTT 2 ms"
+        self.assertTrue(e2e.matches_stream_codec(line_hevc, "hevc"))
+        parsed_hevc = e2e.parse_stream_media_line(line_hevc)
+        self.assertEqual(parsed_hevc["fps"], 59.5)
+        self.assertEqual(parsed_hevc["latencyMs"], 3.5)
+
+        line_av1 = "实时观看 · AV1 · 编码 av1_nvenc · 解码 av1/d3d11va · 60 FPS · 2800 kbps · 解码及绘制 4 ms · 直连 · RTT 1 ms"
+        self.assertTrue(e2e.matches_stream_codec(line_av1, "av1"))
+
+        line_sw = "实时观看 · H.264 · 编码 h264_nvenc · 解码 h264/sw · 60 FPS · 4512 kbps · 解码及绘制 2 ms"
+        self.assertFalse(e2e.matches_stream_codec(line_sw, "h264"))
+
+    def test_find_peer_action_button_matches_exact_peer_or_single_fallback(self):
+        texts = ["剪贴板已开启", "禁止 LAPTOP", "允许 U22SZ"]
+        self.assertEqual(e2e.find_peer_action_button(texts, "禁止 ", "LAPTOP"), "禁止 LAPTOP")
+        self.assertEqual(e2e.find_peer_action_button(texts, "允许 ", "u22sz"), "允许 U22SZ")
+        self.assertEqual(e2e.find_peer_action_button(["禁止 DESKTOP-X"], "禁止 ", "OTHER"), "禁止 DESKTOP-X")
+        self.assertIsNone(e2e.find_peer_action_button(["禁止 A", "禁止 B"], "禁止 ", "OTHER"))
+
+    def test_find_desktop_input_errors_ignores_no_error_placeholder(self):
+        self.assertEqual(
+            e2e._find_desktop_input_errors(["布局 v3", "最近错误：无", "最近错误: 无"]),
+            [],
+        )
+        self.assertEqual(
+            e2e._find_desktop_input_errors(["最近错误：无", "最近错误：布局同步失败"]),
+            ["最近错误：布局同步失败"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

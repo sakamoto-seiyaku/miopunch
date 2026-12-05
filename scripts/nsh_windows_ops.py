@@ -259,7 +259,7 @@ def run_powershell(
             "-o",
             "ServerAliveInterval=10",
             "-o",
-            "ServerAliveCountMax=2",
+            "ServerAliveCountMax=4",
             target.ssh_host,
             "powershell.exe",
             *ps_args,

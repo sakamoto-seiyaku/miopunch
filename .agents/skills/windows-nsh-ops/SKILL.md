@@ -89,17 +89,36 @@ SSH hosts (`laptop`, `u22sz`) with prefix-matchable command shapes.
 
 8. **Run reusable dual-machine E2E feature debugging scenarios (`BypassSandbox: true`)**:
    ```sh
-   rtk proxy python3 scripts/nsh_windows_e2e.py --pair main-laptop --scenario all --stream-host peer --file-mb 16 --screenshots
-   # Single-feature iteration (optionally chained with deploy/restart, or --reverse to swap direction):
+   # Full bidirectional suite (multi-mode link + advanced clipboard/files/input + dual-direction multi-codec stream + fullscreen):
+   rtk proxy python3 scripts/nsh_windows_e2e.py --pair main-laptop --scenario all \
+     --link-modes channel-1,channel-4,raw-tcp-1 \
+     --stream-host both --stream-codecs h264,hevc,av1 --stream-fullscreen \
+     --file-mb 16 --screenshots
+   # Single-feature iteration (optionally chained with --deploy/--restart, or --reverse to swap direction):
    rtk proxy python3 scripts/nsh_windows_e2e.py --pair main-laptop --deploy --release --scenario clipboard --file-mb 64
    ```
    Supported `--scenario` values: `link`, `clipboard`, `files`, `input`, `stream`,
    `core` (`link,clipboard,files,input`), `all` (`core + stream`), or comma-separated
-   subsets. Pass `--stream-host peer` when the peer owns the AMD AMF hardware
-   encoder (`platform/windows-media/native/ffmpeg_bridge.c` currently encodes via
-   `*_amf`, while decoding uses generic `d3d11va` on AMD/NVIDIA/Intel). Results,
-   logs, and screenshots automatically rotate inside `.artifacts/runs/win-e2e-*`
-   (latest 3 kept).
+   subsets:
+   - `link`: Ping + continuous throughput probes across `--link-modes` (default
+     `channel-1`; valid: `channel-1`, `channel-4`, `raw-tcp-1`, `raw-tcp-4`).
+   - `clipboard`: plain text, lossless 4x4 RGBA PNG, `HTML Format` (`CF_HTML`),
+     zero-spool COM virtual file paste (`--file-mb`), and peer revocation
+     (`禁止 <peer>` stop-leak check + clean `允许 <peer>` restore).
+   - `files`: `--share` multi-file + nested empty subdir SHA-256 & UI action check
+     (`打开文件夹` / `打开所在目录`), plus duplicate-name collision safety
+     (`name.txt` -> `name (2).txt`, `打开文件` / `打开所在目录`).
+   - `input`: bidirectional visibility, one-click force-reclaim control
+     (`一键强制释放／归还键鼠`), layout save sync (`编辑屏幕摆放` -> `保存布局`),
+     and sanitized diagnostic summary (`0` secret leaks).
+   - `stream`: host display wake (`SetThreadExecutionState` + 1px relative move),
+     per-codec hardware encode/decode checks via `--stream-codecs` (default `h264`;
+     valid: `h264,hevc,av1`), optional `--stream-fullscreen` (`F11` fullscreen +
+     `Ctrl+Alt+~` hotkey + clean windowed restore), `DesktopInput` auto-suspend &
+     restore, and `--stream-host {initiator,peer,both}` (`both` exercises NVENC/AMF
+     in both directions).
+   Results, logs, and screenshots automatically rotate inside
+   `.artifacts/runs/win-e2e-*` (latest 3 kept).
 
 9. **Run ad-hoc UIAutomation / Clipboard / OLE COM PowerShell (`BypassSandbox: true`)**:
    ```sh
