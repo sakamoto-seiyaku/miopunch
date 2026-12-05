@@ -176,7 +176,7 @@ impl BiasedRttPathSelector {
             let key = (
                 tier(network_path).unwrap_or(bias.transport_type as u8),
                 (rtt.as_nanos() as i128).saturating_add(bias.rtt_bias),
-                tcp.is_none(),
+                tcp.is_some(),
             );
 
             if ctx.is_member_fusion()

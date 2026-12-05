@@ -123,6 +123,90 @@ fn path_status() -> TestResult {
 }
 
 #[test]
+fn path_status_explicit_initial_available_announces_once_and_is_idempotent() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+
+    // PathId::ZERO starts as Available locally, but has not been explicitly announced yet.
+    // The first explicit set_path_status(Available) must transmit PATH_STATUS_AVAILABLE.
+    let prev = pair.set_path_status(Client, PathId::ZERO, PathStatus::Available)?;
+    assert_eq!(prev, PathStatus::Available);
+    pair.drive();
+
+    assert_eq!(
+        pair.remote_path_status(Server, PathId::ZERO),
+        Some(PathStatus::Available)
+    );
+    assert_eq!(pair.stats(Client).frame_tx.path_status_available, 1);
+    assert_eq!(pair.stats(Server).frame_rx.path_status_available, 1);
+
+    // Repeating set_path_status(Available) after announcement must be idempotent.
+    let prev2 = pair.set_path_status(Client, PathId::ZERO, PathStatus::Available)?;
+    assert_eq!(prev2, PathStatus::Available);
+    pair.drive();
+    assert_eq!(pair.stats(Client).frame_tx.path_status_available, 1);
+    assert_eq!(pair.stats(Server).frame_rx.path_status_available, 1);
+    Ok(())
+}
+
+#[test]
+fn evicting_business_path_releases_bound_stream_to_healthy_path() -> TestResult {
+    let _guard = subscribe();
+    let (mut pair, alt_path) = backup_ack_pair();
+    pair.set_path_status(Client, alt_path, PathStatus::Available)?;
+    pair.set_path_status(Server, alt_path, PathStatus::Available)?;
+    pair.drive();
+
+    // Put both paths in business_paths, open two streams so the second binds onto alt_path.
+    pair.conn_mut(Client)
+        .set_business_paths(Some(PathId::ZERO), &[PathId::ZERO, alt_path]);
+    let s1 = pair.conn_mut(Client).streams().open(Dir::Uni).expect("open s1");
+    let s2 = pair.conn_mut(Client).streams().open(Dir::Uni).expect("open s2");
+    pair.conn_mut(Client)
+        .send_stream(s1)
+        .write(b"first-stream")
+        .unwrap();
+    pair.conn_mut(Client)
+        .send_stream(s2)
+        .write(b"second-before-evict")
+        .unwrap();
+    pair.drive_client();
+
+    // Evict alt_path from business_paths (e.g. degraded/backed off) and write more on s2.
+    pair.conn_mut(Client)
+        .set_business_paths(Some(PathId::ZERO), &[PathId::ZERO]);
+    pair.conn_mut(Client)
+        .send_stream(s2)
+        .write(b"-after-evict")
+        .unwrap();
+    pair.conn_mut(Client).send_stream(s1).finish().unwrap();
+    pair.conn_mut(Client).send_stream(s2).finish().unwrap();
+    pair.drive();
+
+    // Server must receive full data on both streams without s2 stalling on evicted alt_path.
+    let mut received = Vec::new();
+    while let Some(stream) = pair.conn_mut(Server).streams().accept(Dir::Uni) {
+        let mut recv = pair.conn_mut(Server).recv_stream(stream);
+        let mut chunks = recv.read(true).unwrap();
+        let mut buf = Vec::new();
+        while let Some(chunk) = chunks.next(usize::MAX).unwrap() {
+            buf.extend_from_slice(&chunk.bytes);
+        }
+        chunks.finalize();
+        received.push(buf);
+    }
+    received.sort();
+    assert_eq!(
+        received,
+        vec![
+            b"first-stream".to_vec(),
+            b"second-before-evict-after-evict".to_vec()
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn path_close_last_path() {
     let _guard = subscribe();
     let mut pair = ConnPair::builder().enable_multipath().connect();

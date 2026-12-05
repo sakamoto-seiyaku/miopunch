@@ -24,7 +24,6 @@ pub(super) struct RoutingDecision {
 /// Tracks qualification independently of the RTT samples used for allocation.
 #[derive(Debug, Default)]
 pub(super) struct DirectSplit {
-    single: Option<PathId>,
     pending: Option<PendingSplit>,
 }
 
@@ -38,50 +37,75 @@ struct PendingSplit {
 impl DirectSplit {
     fn update(
         &mut self,
-        qualified: &[PathId],
+        selected: Option<PathId>,
         comparable: &[PathId],
         sending_direct: bool,
         concurrent: bool,
         (now, interval): (Instant, Duration),
         conn: &noq::Connection,
     ) -> Option<(PathId, PathId)> {
-        if let [only] = qualified {
-            self.single = Some(*only);
+        self.update_with(
+            selected,
+            comparable,
+            sending_direct,
+            concurrent,
+            (now, interval),
+            |id| conn.business_on_path(id),
+            |id, since| {
+                conn.path_stats(id)
+                    .and_then(|stats| stats.acknowledgment)
+                    .is_some_and(|ack| Instant::from(ack.sent_at) > since)
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn update_with(
+        &mut self,
+        selected: Option<PathId>,
+        comparable: &[PathId],
+        sending_direct: bool,
+        concurrent: bool,
+        (now, interval): (Instant, Duration),
+        business_on_path: impl Fn(PathId) -> bool,
+        has_ack_after: impl Fn(PathId, Instant) -> bool,
+    ) -> Option<(PathId, PathId)> {
+        if !sending_direct || !concurrent || comparable.len() < 2 {
             self.pending = None;
             return None;
         }
-        let original = self.single.take();
-        if !sending_direct || !concurrent || qualified.len() < 2 {
-            self.pending = None;
-            return None;
+        if let Some(pending) = &self.pending {
+            let still_valid = comparable.contains(&pending.original)
+                && comparable.contains(&pending.spare)
+                && !business_on_path(pending.spare);
+            if !still_valid {
+                self.pending = None;
+            }
         }
-        if let Some(original) = original
-            && qualified.len() == 2
-            && qualified.contains(&original)
-        {
-            let spare = qualified.iter().copied().find(|id| *id != original)
-                .expect("two distinct direct paths");
-            self.pending = Some(PendingSplit { original, spare, comparable_since: None });
+        if self.pending.is_none() {
+            let original = selected
+                .filter(|id| comparable.contains(id) && business_on_path(*id))
+                .or_else(|| comparable.iter().copied().find(|id| business_on_path(*id)))
+                .or_else(|| selected.filter(|id| comparable.contains(id)))
+                .unwrap_or(comparable[0]);
+            let spare = comparable
+                .iter()
+                .copied()
+                .find(|id| *id != original && !business_on_path(*id))?;
+            self.pending = Some(PendingSplit {
+                original,
+                spare,
+                comparable_since: None,
+            });
         }
         let pending = self.pending.as_mut()?;
         let pair = [pending.original, pending.spare];
-        if !pair.iter().all(|id| qualified.contains(id)) {
-            self.pending = None;
-            return None;
-        }
-        if !pair.iter().all(|id| comparable.contains(id)) {
-            pending.comparable_since = None;
-            return None;
-        }
 
         // Initial RTT may still reflect validation or another ACK return
         // path. Confirm comparable scores on new traffic on both bindings.
         let since = *pending.comparable_since.get_or_insert(now);
-        if now.duration_since(since) >= interval
-            && pair.iter().all(|id| {
-                conn.path_stats(*id).and_then(|stats| stats.acknowledgment)
-                    .is_some_and(|ack| Instant::from(ack.sent_at) > since)
-            })
+        if now.saturating_duration_since(since) >= interval
+            && pair.iter().all(|id| has_ack_after(*id, since))
         {
             self.pending = None;
             return Some((pair[0], pair[1]));
@@ -120,6 +144,7 @@ impl ConnectionRouting {
         peer_selected: Option<&transports::PathBinding>,
         selector: Option<&Arc<dyn ConnectionPathSelector>>,
         interfaces: Option<&netwatch::interfaces::State>,
+        local_reflexive_ips: Option<&BTreeSet<IpAddr>>,
         now: Instant,
         health_interval: Option<Duration>,
         reevaluation_interval: Option<Duration>,
@@ -149,6 +174,7 @@ impl ConnectionRouting {
             conn_state,
             health_interval.map(|interval| (now, interval)),
             interfaces,
+            local_reflexive_ips,
         );
         if let Some(member) = &conn_state.member_paths
             && let Some(health) = &member.policy.direct_health
@@ -262,15 +288,17 @@ impl ConnectionRouting {
                     business_paths.clear();
                 }
                 let split = member.direct_split.update(
-                    &ready,
+                    selected_for_conn,
                     &business_paths,
                     sending_direct,
                     concurrent,
                     (now, health_interval.expect("member reevaluation interval")),
                     conn,
                 );
-                let origin = split.map(|(original, _)| original)
-                    .or_else(|| member.direct_split.pending.as_ref().map(|pending| pending.original));
+                let origin = split
+                    .map(|(original, _)| original)
+                    .or_else(|| member.direct_split.pending.as_ref().map(|pending| pending.original))
+                    .or(selected_for_conn);
                 (origin, split)
             } else {
                 (None, None)
@@ -439,5 +467,110 @@ impl RoutingDecision {
             }
             state.path_state.record_selected(selected_for_conn);
         }
+    }
+}
+
+#[cfg(test)]
+mod direct_split_tests {
+    use super::*;
+
+    #[test]
+    fn triggers_from_zero_to_two_expands_top_k_and_shrinks_on_degradation() {
+        let mut split = DirectSplit::default();
+        let t0 = Instant::now();
+        let interval = Duration::from_millis(500);
+        let p0 = PathId::from(0u32);
+        let p1 = PathId::from(1u32);
+        let p2 = PathId::from(2u32);
+
+        // 0 -> 2 direct paths appear simultaneously (never went through len == 1):
+        // must immediately start pending split (p0 -> p1).
+        let occupied_p0 = |id: PathId| id == p0;
+        let fresh_ack = |_id: PathId, _since: Instant| true;
+        assert_eq!(
+            split.update_with(Some(p0), &[p0, p1], true, true, (t0, interval), occupied_p0, fresh_ack),
+            None
+        );
+        assert_eq!(
+            split.update_with(
+                Some(p0),
+                &[p0, p1],
+                true,
+                true,
+                (t0 + Duration::from_millis(400), interval),
+                occupied_p0,
+                fresh_ack,
+            ),
+            None
+        );
+        assert_eq!(
+            split.update_with(
+                Some(p0),
+                &[p0, p1],
+                true,
+                true,
+                (t0 + interval, interval),
+                occupied_p0,
+                fresh_ack,
+            ),
+            Some((p0, p1))
+        );
+
+        // 2 -> 3 paths (p0 and p1 now occupied, p2 joins Top-K): picks idle p2 as next spare.
+        let occupied_p0_p1 = |id: PathId| id == p0 || id == p1;
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(
+            split.update_with(
+                Some(p0),
+                &[p0, p1, p2],
+                true,
+                true,
+                (t1, interval),
+                occupied_p0_p1,
+                fresh_ack,
+            ),
+            None
+        );
+        // p2 degrades and leaves comparable before interval finishes -> pending resets.
+        assert_eq!(
+            split.update_with(
+                Some(p0),
+                &[p0, p1],
+                true,
+                true,
+                (t1 + Duration::from_millis(200), interval),
+                occupied_p0_p1,
+                fresh_ack,
+            ),
+            None
+        );
+        assert!(split.pending.is_none());
+
+        // When p2 returns later, it starts a fresh interval and splits once confirmed.
+        let t2 = t1 + Duration::from_secs(1);
+        assert_eq!(
+            split.update_with(
+                Some(p0),
+                &[p0, p1, p2],
+                true,
+                true,
+                (t2, interval),
+                occupied_p0_p1,
+                fresh_ack,
+            ),
+            None
+        );
+        assert_eq!(
+            split.update_with(
+                Some(p0),
+                &[p0, p1, p2],
+                true,
+                true,
+                (t2 + interval, interval),
+                occupied_p0_p1,
+                fresh_ack,
+            ),
+            Some((p0, p2))
+        );
     }
 }

@@ -1525,6 +1525,8 @@ impl RemoteStateActor {
                 path_state: path_state_sender,
                 paths: Default::default(),
                 suspect_paths: Default::default(),
+                remote_path_status: Default::default(),
+                remote_status_seq: 0,
                 pending_stream_handoff: None,
                 has_been_direct: false,
                 purpose: if restricted {
@@ -2520,7 +2522,13 @@ impl RemoteStateActor {
                 self.select_path();
                 self.update_member_udp(conn_id, false);
             }
-            NoqPathEvent::RemoteStatus { .. } | NoqPathEvent::ObservedAddr { .. } => {
+            NoqPathEvent::RemoteStatus { id, status, .. } => {
+                conn_state.record_remote_status(id, status);
+                if conn_state.member_paths.is_some() {
+                    self.select_path();
+                }
+            }
+            NoqPathEvent::ObservedAddr { .. } => {
                 // Nothing to do for these events.
             }
             _ => {
@@ -2614,6 +2622,13 @@ impl RemoteStateActor {
     #[instrument(skip_all)]
     fn select_path(&mut self) {
         self.retire_unavailable_custom_paths();
+        if self.state.connection_path_selector.is_some() {
+            // An explicit connection-scoped selector owns path routing; do not run
+            // the legacy peer-aggregate PathSelector alongside it.
+            self.state.selected_path = None;
+            self.apply_selected_path();
+            return;
+        }
         let interfaces = self.state.interfaces_snapshot();
         let current_path = self.state.selected_path.as_ref();
         let selected_addr = {
@@ -2655,6 +2670,21 @@ impl RemoteStateActor {
     fn apply_selected_path(&mut self) {
         let now = Instant::now();
         let interfaces = self.state.interfaces_snapshot();
+        let local_reflexive_ips: BTreeSet<IpAddr> = self
+            .state
+            .local_direct_addrs
+            .peek()
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.typ,
+                    crate::socket::DirectAddrType::Qad
+                        | crate::socket::DirectAddrType::Portmapped
+                        | crate::socket::DirectAddrType::Qad4LocalPort
+                )
+            })
+            .map(|d| d.addr.ip().to_canonical())
+            .collect();
         let health_interval = self
             .state
             .reevaluation_interval
@@ -2670,9 +2700,9 @@ impl RemoteStateActor {
             // Share only a qualified ordinary data candidate. A restricted
             // exchange must keep its own paths while it negotiates admission.
             if conn_state.purpose == ConnectionPurpose::Ordinary
+                && conn_state.member_paths.is_none()
                 && let Some(selected) = self.state.selected_path.clone()
                 && conn_state.may_select(&selected)
-                && !(conn_state.member_paths.is_some() && selected.is_ip())
                 && !conn_state.requires_path_ack(&selected)
             {
                 let _ = self
@@ -2685,6 +2715,7 @@ impl RemoteStateActor {
                 self.state.selected_path.as_ref(),
                 self.state.connection_path_selector.as_ref(),
                 interfaces.as_ref(),
+                Some(&local_reflexive_ips),
                 now,
                 health_interval,
                 self.state.reevaluation_interval,
@@ -2764,15 +2795,17 @@ impl RemoteStateActor {
                     continue;
                 }
 
-                // Set path status: The selected path becomes Available, all other paths
-                // become Backup.
-                let status = if routing.is_selected(conn_state, *path_id, path_fourtuple) {
-                    PathStatus::Available
-                } else {
-                    PathStatus::Backup
-                };
-                if path.set_status(status).is_ok() && status == PathStatus::Available {
-                    activated = true;
+                // Set path status once a primary path is selected: the selected path
+                // becomes Available and all other paths become Backup.
+                if selected_for_conn.is_some() {
+                    let status = if routing.is_selected(conn_state, *path_id, path_fourtuple) {
+                        PathStatus::Available
+                    } else {
+                        PathStatus::Backup
+                    };
+                    if path.set_status(status).is_ok() && status == PathStatus::Available {
+                        activated = true;
+                    }
                 }
             }
 
@@ -3033,13 +3066,18 @@ impl State {
             %network_path,
         );
         conn_state.add_open_path(network_path.clone(), path.id(), &self.metrics);
+        if !conn_state.remote_path_status.contains_key(&path.id())
+            && let Some(remote_status) = path.remote_status()
+        {
+            conn_state.record_remote_status(path.id(), remote_status);
+        }
         if network_path.is_relay()
             && let Err(e) = path.set_max_idle_timeout(Some(RELAY_PATH_MAX_IDLE_TIMEOUT))
         {
             debug!(?e, "failed to set relay path idle timeout");
         }
 
-        if conn_state.member_paths.is_none() {
+        if conn_state.member_paths.is_none() && self.connection_path_selector.is_none() {
             self.set_path_status(conn_id, path, &network_path);
         }
         // A traversal pool socket is owned by this connection. Its remote
@@ -3553,6 +3591,8 @@ struct ConnectionState {
     /// received from the peer on the path.
     paths: FxHashMap<PathId, transports::PathBinding>,
     suspect_paths: FxHashMap<PathId, SuspectPath>,
+    remote_path_status: FxHashMap<PathId, (PathStatus, u64)>,
+    remote_status_seq: u64,
     pending_stream_handoff: Option<PathId>,
     /// Whether this connection has ever had a direct path.
     ///
@@ -3962,6 +4002,13 @@ impl ConnectionState {
         }
     }
 
+    /// Records a peer-announced [`PathStatus`] with a monotonic local sequence number.
+    fn record_remote_status(&mut self, path_id: PathId, status: PathStatus) {
+        self.remote_status_seq = self.remote_status_seq.saturating_add(1);
+        self.remote_path_status
+            .insert(path_id, (status, self.remote_status_seq));
+    }
+
     /// Removes a path from this connection.
     fn remove_path(
         &mut self,
@@ -3970,6 +4017,7 @@ impl ConnectionState {
     ) -> Option<transports::PathBinding> {
         let addr = self.paths.remove(path_id)?;
         self.suspect_paths.remove(path_id);
+        self.remote_path_status.remove(path_id);
         if let Some(member) = &mut self.member_paths {
             member.new_path_probes.remove(path_id);
             member.network_changed_at.remove(path_id);
@@ -3990,6 +4038,7 @@ pub struct PathSelectionContext<'a> {
     source: PathsSource<'a>,
     health_window: Option<(Instant, Duration)>,
     interfaces: Option<&'a netwatch::interfaces::State>,
+    local_reflexive_ips: Option<&'a BTreeSet<IpAddr>>,
 }
 
 /// Either a reference to live connection state, or a synthesized list of paths
@@ -4017,6 +4066,7 @@ impl<'a> PathSelectionContext<'a> {
             source: PathsSource::Live(connections),
             health_window: None,
             interfaces,
+            local_reflexive_ips: None,
         }
     }
 
@@ -4025,12 +4075,14 @@ impl<'a> PathSelectionContext<'a> {
         state: &'a ConnectionState,
         health_window: Option<(Instant, Duration)>,
         interfaces: Option<&'a netwatch::interfaces::State>,
+        local_reflexive_ips: Option<&'a BTreeSet<IpAddr>>,
     ) -> Self {
         Self {
             current,
             source: PathsSource::Connection(state),
             health_window,
             interfaces,
+            local_reflexive_ips,
         }
     }
 
@@ -4045,6 +4097,7 @@ impl<'a> PathSelectionContext<'a> {
             source: PathsSource::Test { current, paths },
             health_window: None,
             interfaces: None,
+            local_reflexive_ips: None,
         }
     }
 
@@ -4055,6 +4108,25 @@ impl<'a> PathSelectionContext<'a> {
             Some(interfaces) => interfaces.classify_remote_ip_scope(ip),
             None => netwatch::interfaces::classify_ip_scope(ip),
         }
+    }
+
+    /// Whether the connection being evaluated is the QUIC client (`Some(true)`) or
+    /// server (`Some(false)`). Returns `None` for peer-aggregate or synthetic contexts.
+    pub fn is_client(&self) -> Option<bool> {
+        match &self.source {
+            PathsSource::Connection(state) => state
+                .handle
+                .upgrade()
+                .map(|conn| conn.side().is_client()),
+            _ => None,
+        }
+    }
+
+    /// Whether `ip` matches one of this endpoint's own reflexive public addresses
+    /// (QAD / portmapped), indicating a NAT hairpin path to a same-NAT peer.
+    pub fn is_local_reflexive_ip(&self, ip: IpAddr) -> bool {
+        self.local_reflexive_ips
+            .is_some_and(|ips| ips.contains(&ip.to_canonical()))
     }
 
     /// Exercise the real scorer with deterministic observations, without
@@ -4187,7 +4259,13 @@ impl<'a> PathSelectionContext<'a> {
                                 }
                             })
                             .map(move |(path_id, addr)| {
-                                PathSelectionData::live(addr, *path_id, conn.clone(), false)
+                                PathSelectionData::live(
+                                    addr,
+                                    *path_id,
+                                    conn.clone(),
+                                    false,
+                                    state.remote_path_status.get(path_id).copied(),
+                                )
                             })
                     }),
             ),
@@ -4247,8 +4325,15 @@ impl<'a> PathSelectionContext<'a> {
                                     return None;
                                 }
                             }
-                            (state.may_select(addr) && conn.path(*id).is_some())
-                                .then(|| PathSelectionData::live(addr, *id, conn.clone(), suspect))
+                            (state.may_select(addr) && conn.path(*id).is_some()).then(|| {
+                                PathSelectionData::live(
+                                    addr,
+                                    *id,
+                                    conn.clone(),
+                                    suspect,
+                                    state.remote_path_status.get(id).copied(),
+                                )
+                            })
                         })
                     }),
             ),
@@ -4284,6 +4369,7 @@ pub struct PathSelectionData<'a> {
     #[debug(skip)]
     source: StatsSource,
     suspect: bool,
+    remote_status: Option<(PathStatus, u64)>,
 }
 
 #[derive(Clone)]
@@ -4318,12 +4404,14 @@ impl<'a> PathSelectionData<'a> {
         path_id: PathId,
         conn: noq::Connection,
         suspect: bool,
+        remote_status: Option<(PathStatus, u64)>,
     ) -> Self {
         Self {
             network_path: &network_path.address,
             local_socket: network_path.local_socket,
             source: StatsSource::Live { path_id, conn },
             suspect,
+            remote_status,
         }
     }
 
@@ -4341,6 +4429,7 @@ impl<'a> PathSelectionData<'a> {
             local_socket: None,
             source: StatsSource::Test(stats.map(Box::new)),
             suspect: false,
+            remote_status: None,
         }
     }
 
@@ -4368,6 +4457,11 @@ impl<'a> PathSelectionData<'a> {
     /// The binding has unacknowledged traffic and has not proved recovery.
     pub fn is_suspect(&self) -> bool {
         self.suspect
+    }
+
+    /// Latest peer-announced [`PathStatus`] and its monotonic sequence number for this path.
+    pub fn remote_status(&self) -> Option<(PathStatus, u64)> {
+        self.remote_status
     }
 }
 

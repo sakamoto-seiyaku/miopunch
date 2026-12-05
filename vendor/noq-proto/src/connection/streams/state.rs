@@ -607,12 +607,36 @@ impl StreamsState {
         preferred: Option<PathId>,
         paths: &[PathId],
         split_origin: Option<PathId>,
-    ) {
-        if self.preferred_path == preferred && self.business_paths == paths
+    ) -> Vec<PathId> {
+        let has_evicted = self
+            .business_occupancy
+            .keys()
+            .copied()
+            .chain(self.pending.assigned.iter().map(|entry| entry.path))
+            .any(|id| !paths.contains(&id) && preferred != Some(id));
+        if !has_evicted
+            && self.preferred_path == preferred
+            && self.business_paths == paths
             && (paths.len() <= 1
                 || self.business_routes.len() == self.business_occupancy.values().sum::<usize>())
         {
-            return;
+            return Vec::new();
+        }
+        let mut evicted = Vec::new();
+        if has_evicted {
+            for id in self
+                .business_occupancy
+                .keys()
+                .copied()
+                .chain(self.pending.assigned.iter().map(|entry| entry.path))
+            {
+                if !paths.contains(&id) && preferred != Some(id) && !evicted.contains(&id) {
+                    evicted.push(id);
+                }
+            }
+            for &id in &evicted {
+                self.release_business_path(id);
+            }
         }
         let previous = self.preferred_path;
         self.preferred_path = preferred;
@@ -621,10 +645,17 @@ impl StreamsState {
         // Until the connection can split streams, unassigned business follows
         // the ordinary route. Once it can, pin those senders to that old route.
         if paths.len() > 1
-            && let Some(path) = split_origin.into_iter().chain(previous).chain(preferred)
+            && let Some(path) = split_origin
+                .into_iter()
+                .chain(previous)
+                .chain(preferred)
                 .find(|id| paths.contains(id))
         {
-            for route in self.business_routes.values_mut().filter(|route| route.path.is_none()) {
+            for route in self
+                .business_routes
+                .values_mut()
+                .filter(|route| route.path.is_none())
+            {
                 route.path = Some(path);
                 *self.business_occupancy.entry(path).or_default() += 1;
                 for id in &route.carriers {
@@ -634,6 +665,7 @@ impl StreamsState {
                 }
             }
         }
+        evicted
     }
 
     /// The caller publishes this event only on qualification of a second

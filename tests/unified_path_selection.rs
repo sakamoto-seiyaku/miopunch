@@ -255,7 +255,7 @@ fn fused_tcp_ties_preserve_family_bias_preference_health_and_current_path() {
                 |path| Some(u8::from(prefer_udp && path == &tcp)),
                 |path| (path == &tcp).then_some(remote))
         };
-        assert_eq!(select(None, Some(20), Some(20), false), Some(tcp.clone()));
+        assert_eq!(select(None, Some(20), Some(20), false), Some(udp.clone()));
         assert_eq!(select(None, Some(19), Some(20), false), Some(udp.clone()));
         assert_eq!(select(None, Some(20), Some(19), false), Some(tcp.clone()));
         assert_eq!(select(None, Some(20), Some(20), true), Some(udp.clone()));

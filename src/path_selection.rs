@@ -1,6 +1,6 @@
 //! Connection quality and explicit preference within the already qualified paths.
 use iroh::endpoint::transports::{
-    ConnectionPathSelector, FourTuple, PathSelection, PathSelectionContext,
+    ConnectionPathSelector, FourTuple, PathSelection, PathSelectionContext, PathStatus,
 };
 use n0_future::time::Instant;
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,12 @@ impl Default for PathSelectionPolicy {
     }
 }
 impl PathSelectionPolicy {
+    /// Builds the production connection-scoped selector for native transports.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn native_selector(&self) -> std::io::Result<Arc<dyn ConnectionPathSelector>> {
+        self.selector_with_native_rtc(false)
+    }
+
     /// Native builders pass actual RTC installation, rather than feature support.
     pub(crate) fn selector_with_native_rtc(
         &self,
@@ -245,9 +251,14 @@ impl ConnectionPathSelector for QualityPathSelector {
 
 const IPV6_RTT_ADVANTAGE_NS: i128 = Duration::from_millis(3).as_nanos() as i128;
 const PRIVATE_SCOPE_TIE_NS: i128 = Duration::from_millis(10).as_nanos() as i128;
+const SAME_SCOPE_UDP_TOLERANCE_NS: i128 = Duration::from_millis(15).as_nanos() as i128;
+const UDP_TAKEOVER_STABLE_DELAY: Duration = Duration::from_secs(2);
 const BASELINE_UPGRADE_MIN_DIFF: Duration = Duration::from_millis(20);
 const BASELINE_UPGRADE_UP_DELAY: Duration = Duration::from_secs(5);
 const STREAM_PATH_MIN_MARGIN: Duration = Duration::from_millis(15);
+const MAX_STREAM_PATHS: usize = 4;
+const PEER_VETO_INFLIGHT_MIN: Duration = Duration::from_millis(100);
+const PEER_VETO_INFLIGHT_MAX: Duration = Duration::from_millis(500);
 const DEGRADATION_SAMPLE_MIN_INTERVAL: Duration = Duration::from_millis(800);
 const DEGRADATION_SUSTAINED_TICKS: u8 = 3;
 const DEGRADATION_MIN_TX_DATAGRAMS: u64 = 20;
@@ -265,6 +276,14 @@ struct MemberFusionMemory {
     connections: HashMap<usize, ConnectionMemory>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct UdpTakeoverState {
+    path_id: u32,
+    since: Instant,
+    initial_lost: u64,
+    initial_pto: u32,
+}
+
 #[derive(Debug)]
 struct ConnectionMemory {
     last_seen: Instant,
@@ -272,6 +291,11 @@ struct ConnectionMemory {
     known_direct_ids: BTreeSet<u32>,
     paths: HashMap<u32, PathMemory>,
     upgrade_candidate: Option<(u32, Instant)>,
+    udp_takeover: Option<UdpTakeoverState>,
+    last_selected_path: Option<u32>,
+    selected_since: Option<Instant>,
+    prev_selected_path: Option<u32>,
+    peer_confirmed_current_avail: bool,
 }
 
 impl ConnectionMemory {
@@ -282,6 +306,22 @@ impl ConnectionMemory {
             known_direct_ids: BTreeSet::new(),
             paths: HashMap::new(),
             upgrade_candidate: None,
+            udp_takeover: None,
+            last_selected_path: None,
+            selected_since: None,
+            prev_selected_path: None,
+            peer_confirmed_current_avail: false,
+        }
+    }
+
+    fn record_selected(&mut self, path_id: u32, now: Instant, peer_avail: bool) {
+        if self.last_selected_path != Some(path_id) {
+            self.prev_selected_path = self.last_selected_path;
+            self.last_selected_path = Some(path_id);
+            self.selected_since = Some(now);
+            self.peer_confirmed_current_avail = peer_avail;
+        } else if peer_avail {
+            self.peer_confirmed_current_avail = true;
         }
     }
 }
@@ -298,6 +338,7 @@ struct PathMemory {
     degraded_until: Option<Instant>,
     degrade_count: u8,
     clean_since: Option<Instant>,
+    last_remote_status_seq: u64,
 }
 
 impl PathMemory {
@@ -313,6 +354,7 @@ impl PathMemory {
             degraded_until: None,
             degrade_count: 0,
             clean_since: Some(now),
+            last_remote_status_seq: candidate.remote_status_seq,
         }
     }
 
@@ -348,8 +390,11 @@ struct MemberCandidate {
     is_suspect: bool,
     is_direct: bool,
     is_tcp: bool,
+    is_hairpin: bool,
     address_scope: Option<iroh::AddressScope>,
     remote_ip: Option<IpAddr>,
+    remote_status: Option<PathStatus>,
+    remote_status_seq: u64,
     rtt: Duration,
     baseline_rtt: Duration,
     biased_baseline_ns: i128,
@@ -357,12 +402,6 @@ struct MemberCandidate {
     lost_packets: u64,
     genuine_congestion_events: u64,
     pto_count: u32,
-}
-
-impl MemberCandidate {
-    fn is_private_lan(&self) -> bool {
-        self.address_scope == Some(iroh::AddressScope::PrivateLan)
-    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -393,17 +432,37 @@ fn compare_initial_candidates(a: &MemberCandidate, b: &MemberCandidate) -> std::
     if a.tier != b.tier {
         return a.tier.cmp(&b.tier);
     }
-    if a.is_direct && b.is_direct && a.address_scope != b.address_scope {
-        let diff = (a.biased_baseline_ns - b.biased_baseline_ns).abs();
-        if diff <= PRIVATE_SCOPE_TIE_NS
-            && let (Some(sa), Some(sb)) = (a.address_scope, b.address_scope)
-        {
-            return sa.cmp(&sb);
+    if a.is_direct && b.is_direct {
+        // Prefer narrower address scopes (PrivateLan < Public < Overlay) within the tie window.
+        if a.address_scope != b.address_scope {
+            let diff = (a.biased_baseline_ns - b.biased_baseline_ns).abs();
+            if diff <= PRIVATE_SCOPE_TIE_NS
+                && let (Some(sa), Some(sb)) = (a.address_scope, b.address_scope)
+            {
+                return sa.cmp(&sb);
+            }
+        }
+        // Prefer non-hairpin over NAT hairpin within the same scope and tie window.
+        if a.address_scope == b.address_scope && a.is_hairpin != b.is_hairpin {
+            let diff = (a.biased_baseline_ns - b.biased_baseline_ns).abs();
+            if diff <= PRIVATE_SCOPE_TIE_NS {
+                return a.is_hairpin.cmp(&b.is_hairpin);
+            }
+        }
+        // Within the same address scope, prefer healthy native UDP over TCP when UDP baseline
+        // is within tolerance (no bias toward TCP on ties).
+        if a.address_scope == b.address_scope && a.is_tcp != b.is_tcp {
+            let (udp, tcp) = if !a.is_tcp { (a, b) } else { (b, a) };
+            if udp.biased_baseline_ns
+                <= tcp.biased_baseline_ns.saturating_add(SAME_SCOPE_UDP_TOLERANCE_NS)
+            {
+                return a.is_tcp.cmp(&b.is_tcp);
+            }
         }
     }
     a.biased_baseline_ns
         .cmp(&b.biased_baseline_ns)
-        .then_with(|| b.is_tcp.cmp(&a.is_tcp))
+        .then_with(|| a.is_tcp.cmp(&b.is_tcp))
         .then_with(|| a.path_id.cmp(&b.path_id))
 }
 
@@ -411,6 +470,8 @@ fn evaluate_member_fusion(
     memory: &mut MemberFusionMemory,
     conn_id: usize,
     network_generation: u64,
+    is_client: Option<bool>,
+    prefer_relay: bool,
     now: Instant,
     candidates: &[MemberCandidate],
 ) -> MemberDecision {
@@ -444,6 +505,8 @@ fn evaluate_member_fusion(
         for entry in conn.paths.values_mut() {
             entry.clear_degraded(now);
         }
+        conn.upgrade_candidate = None;
+        conn.udp_takeover = None;
     }
     conn.paths.retain(|id, entry| {
         live_ids.contains(id)
@@ -470,10 +533,22 @@ fn evaluate_member_fusion(
 
     // Update active-load degradation state on the current direct path only.
     if let Some(current) = candidates.iter().find(|c| c.is_current && !c.is_suspect) {
+        conn.record_selected(
+            current.path_id,
+            now,
+            current.remote_status == Some(PathStatus::Available),
+        );
+        // Compare against ANY non-suspect, non-degraded peer path (including healthy relays),
+        // so a sole direct path suffering severe queue bloat can escape to a healthy relay.
         let best_peer_rtt = candidates
             .iter()
             .filter(|c| {
-                c.path_id != current.path_id && !c.is_suspect && c.tier == current.tier
+                c.path_id != current.path_id
+                    && !c.is_suspect
+                    && !conn
+                        .paths
+                        .get(&c.path_id)
+                        .is_some_and(|entry| entry.is_degraded(now))
             })
             .map(|c| c.rtt)
             .min();
@@ -531,25 +606,120 @@ fn evaluate_member_fusion(
         }
     }
 
+    // Bidirectional health veto via peer PATH_STATUS_BACKUP edge on the active primary path.
+    if let Some(current) = candidates.iter().find(|c| c.is_current && !c.is_suspect)
+        && current.remote_status == Some(PathStatus::Backup)
+    {
+        let prev_seq = conn
+            .paths
+            .get(&current.path_id)
+            .map_or(0, |entry| entry.last_remote_status_seq);
+        if current.remote_status_seq > prev_seq {
+            let has_healthy_alt = candidates.iter().any(|c| {
+                c.path_id != current.path_id
+                    && !c.is_suspect
+                    && !conn
+                        .paths
+                        .get(&c.path_id)
+                        .is_some_and(|entry| entry.is_degraded(now))
+            });
+            if has_healthy_alt {
+                match is_client {
+                    Some(true) => {
+                        // Shield against stale in-flight Backup(P) emitted by Server right
+                        // before Client switched from P_prev -> P (prevents ping-pong).
+                        let in_flight_window = current
+                            .rtt
+                            .saturating_mul(2)
+                            .clamp(PEER_VETO_INFLIGHT_MIN, PEER_VETO_INFLIGHT_MAX);
+                        let recently_switched = conn.last_selected_path == Some(current.path_id)
+                            && !conn.peer_confirmed_current_avail
+                            && conn
+                                .selected_since
+                                .is_some_and(|since| now.saturating_duration_since(since) <= in_flight_window);
+                        let server_still_on_prev = conn.prev_selected_path.is_some_and(|prev_id| {
+                            candidates.iter().any(|c| {
+                                c.path_id == prev_id && c.remote_status == Some(PathStatus::Available)
+                            })
+                        });
+                        if !(recently_switched && server_still_on_prev)
+                            && let Some(entry) = conn.paths.get_mut(&current.path_id)
+                        {
+                            entry.mark_degraded(now);
+                        }
+                    }
+                    Some(false) => {
+                        // Client announced Backup(current): treat as degradation veto unless
+                        // Client simultaneously upgraded to a strictly better healthy path
+                        // (e.g. relay -> direct or same-scope TCP -> native UDP).
+                        let client_adv = candidates
+                            .iter()
+                            .filter(|c| {
+                                c.path_id != current.path_id
+                                    && !c.is_suspect
+                                    && c.remote_status == Some(PathStatus::Available)
+                                    && !conn
+                                        .paths
+                                        .get(&c.path_id)
+                                        .is_some_and(|entry| entry.is_degraded(now))
+                            })
+                            .max_by(|a, b| {
+                                a.remote_status_seq
+                                    .cmp(&b.remote_status_seq)
+                                    .then_with(|| compare_initial_candidates(b, a))
+                            });
+                        let is_normal_upgrade = client_adv.is_some_and(|adv| {
+                            let same_scope_udp_replacement = adv.is_direct
+                                && current.is_direct
+                                && current.is_tcp
+                                && !adv.is_tcp
+                                && adv.address_scope == current.address_scope;
+                            adv.tier < current.tier
+                                || same_scope_udp_replacement
+                                || (adv.tier == current.tier
+                                    && compare_initial_candidates(adv, current).is_lt())
+                        });
+                        if !is_normal_upgrade
+                            && let Some(entry) = conn.paths.get_mut(&current.path_id)
+                        {
+                            entry.mark_degraded(now);
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    for c in candidates {
+        if let Some(entry) = conn.paths.get_mut(&c.path_id) {
+            entry.last_remote_status_seq = entry.last_remote_status_seq.max(c.remote_status_seq);
+        }
+    }
+
     let healthy: Vec<&MemberCandidate> = candidates.iter().filter(|c| !c.is_suspect).collect();
     if healthy.is_empty() {
         conn.upgrade_candidate = None;
+        conn.udp_takeover = None;
         return MemberDecision::default();
     }
 
-    let is_degraded = |c: &MemberCandidate| {
-        conn.paths
-            .get(&c.path_id)
-            .is_some_and(|entry| entry.is_degraded(now))
-    };
+    let degraded_ids: BTreeSet<u32> = conn
+        .paths
+        .iter()
+        .filter_map(|(&id, entry)| entry.is_degraded(now).then_some(id))
+        .collect();
+    let is_degraded = |c: &MemberCandidate| degraded_ids.contains(&c.path_id);
 
+    // Non-degraded paths strictly outrank degraded paths even across tiers so a degraded
+    // sole direct path escapes with zero cooldown to a healthy data relay.
     let best = healthy
         .iter()
         .copied()
         .min_by(|a, b| {
-            a.tier
-                .cmp(&b.tier)
-                .then_with(|| is_degraded(a).cmp(&is_degraded(b)))
+            is_degraded(a)
+                .cmp(&is_degraded(b))
+                .then_with(|| a.tier.cmp(&b.tier))
                 .then_with(|| compare_initial_candidates(a, b))
         })
         .expect("healthy is non-empty");
@@ -557,119 +727,251 @@ fn evaluate_member_fusion(
     let current_healthy = healthy.iter().copied().find(|c| c.is_current);
     let mut decision = MemberDecision::default();
 
-    match current_healthy {
-        // Case 1: no current path or current is suspect -> 0-cooldown immediate failover.
-        None => {
-            conn.upgrade_candidate = None;
-            decision.switch_to = Some(best.index);
-        }
-        // Case 2: cross-tier upgrade (e.g. relay -> direct) -> 0-cooldown immediate switch.
-        Some(current) if best.tier < current.tier => {
-            conn.upgrade_candidate = None;
-            decision.switch_to = Some(best.index);
-        }
-        // Case 3: current path is degraded and a non-degraded same-tier path exists -> 0-cooldown escape.
-        Some(current)
-            if best.tier == current.tier
-                && is_degraded(current)
-                && !is_degraded(best)
-                && best.path_id != current.path_id =>
-        {
-            conn.upgrade_candidate = None;
-            decision.switch_to = Some(best.index);
-        }
-        // Case 4: both current and best are healthy, non-degraded, same tier.
-        // Never compare loaded sRTT; only upgrade on a large unloaded min_rtt (or LAN vs hairpin)
-        // advantage that persists across BASELINE_UPGRADE_UP_DELAY.
-        Some(current)
-            if best.tier == current.tier
-                && !is_degraded(current)
-                && !is_degraded(best)
-                && best.path_id != current.path_id =>
-        {
-            let margin_ns = baseline_upgrade_margin(current.baseline_rtt).as_nanos() as i128;
-            let lan_over_hairpin = best.is_direct
-                && current.is_direct
-                && best.is_private_lan()
-                && !current.is_private_lan()
-                && best.biased_baseline_ns
-                    <= current.biased_baseline_ns.saturating_add(PRIVATE_SCOPE_TIE_NS);
-            let major_baseline_win =
-                best.biased_baseline_ns.saturating_add(margin_ns) <= current.biased_baseline_ns;
-
-            if lan_over_hairpin || major_baseline_win {
-                let since = match conn.upgrade_candidate {
-                    Some((id, since)) if id == best.path_id => since,
-                    _ => {
-                        conn.upgrade_candidate = Some((best.path_id, now));
-                        now
-                    }
-                };
-                if now.saturating_duration_since(since) >= BASELINE_UPGRADE_UP_DELAY {
-                    conn.upgrade_candidate = None;
-                    decision.switch_to = Some(best.index);
-                }
-            } else {
+    // Server side: mirror the Client's announced Available primary path with zero cooldown
+    // whenever that path is locally qualified, healthy, non-degraded, and permitted by policy.
+    let mut server_mirrored = false;
+    if is_client == Some(false) {
+        let client_adv = healthy
+            .iter()
+            .copied()
+            .filter(|c| c.remote_status == Some(PathStatus::Available) && !is_degraded(c))
+            .max_by(|a, b| {
+                a.remote_status_seq
+                    .cmp(&b.remote_status_seq)
+                    .then_with(|| compare_initial_candidates(b, a))
+            });
+        if let Some(adv) = client_adv {
+            let blocked_by_prefer_relay =
+                prefer_relay && adv.tier > 0 && best.tier == 0 && !is_degraded(best);
+            if !blocked_by_prefer_relay {
                 conn.upgrade_candidate = None;
+                conn.udp_takeover = None;
+                if current_healthy.is_none_or(|cur| cur.path_id != adv.path_id) {
+                    decision.switch_to = Some(adv.index);
+                }
+                server_mirrored = true;
             }
-        }
-        Some(_) => {
-            conn.upgrade_candidate = None;
         }
     }
 
-    // Build stream_paths for per-stream distribution: decoupled from loaded sRTT.
+    if !server_mirrored {
+        match current_healthy {
+            // Case 1: no current path or current is suspect -> 0-cooldown immediate failover.
+            None => {
+                conn.upgrade_candidate = None;
+                conn.udp_takeover = None;
+                decision.switch_to = Some(best.index);
+            }
+            // Case 2: cross-tier upgrade (e.g. relay -> healthy direct) -> 0-cooldown immediate switch.
+            Some(current) if !is_degraded(best) && best.tier < current.tier => {
+                conn.upgrade_candidate = None;
+                conn.udp_takeover = None;
+                decision.switch_to = Some(best.index);
+            }
+            // Case 3: current path is degraded and any non-degraded path exists (direct or relay)
+            // -> 0-cooldown immediate escape.
+            Some(current)
+                if is_degraded(current) && !is_degraded(best) && best.path_id != current.path_id =>
+            {
+                conn.upgrade_candidate = None;
+                conn.udp_takeover = None;
+                let peer_target = if is_client == Some(true) {
+                    healthy
+                        .iter()
+                        .copied()
+                        .filter(|c| {
+                            c.path_id != current.path_id
+                                && c.remote_status == Some(PathStatus::Available)
+                                && !is_degraded(c)
+                                && c.tier <= best.tier
+                        })
+                        .max_by(|a, b| {
+                            a.remote_status_seq
+                                .cmp(&b.remote_status_seq)
+                                .then_with(|| compare_initial_candidates(b, a))
+                        })
+                } else {
+                    None
+                };
+                decision.switch_to = Some(peer_target.unwrap_or(best).index);
+            }
+            // Case 4: both current and best are healthy, non-degraded, same tier.
+            // Never compare loaded sRTT; upgrade only on:
+            // - same-scope native UDP smoothly taking over from TCP after a short lossless window, or
+            // - scope upgrade / hairpin escape / large unloaded min_rtt advantage across upDelay.
+            Some(current)
+                if best.tier == current.tier
+                    && !is_degraded(current)
+                    && !is_degraded(best)
+                    && best.path_id != current.path_id =>
+            {
+                let same_scope_udp_over_tcp = best.is_direct
+                    && current.is_direct
+                    && current.is_tcp
+                    && !best.is_tcp
+                    && best.address_scope == current.address_scope
+                    && best.biased_baseline_ns
+                        <= current
+                            .biased_baseline_ns
+                            .saturating_add(SAME_SCOPE_UDP_TOLERANCE_NS);
+
+                if same_scope_udp_over_tcp {
+                    conn.upgrade_candidate = None;
+                    let ready = match conn.udp_takeover {
+                        Some(state)
+                            if state.path_id == best.path_id
+                                && best.lost_packets == state.initial_lost
+                                && best.pto_count == state.initial_pto =>
+                        {
+                            now.saturating_duration_since(state.since) >= UDP_TAKEOVER_STABLE_DELAY
+                        }
+                        _ => {
+                            conn.udp_takeover = Some(UdpTakeoverState {
+                                path_id: best.path_id,
+                                since: now,
+                                initial_lost: best.lost_packets,
+                                initial_pto: best.pto_count,
+                            });
+                            false
+                        }
+                    };
+                    if ready {
+                        conn.udp_takeover = None;
+                        decision.switch_to = Some(best.index);
+                    }
+                } else {
+                    conn.udp_takeover = None;
+                    let margin_ns =
+                        baseline_upgrade_margin(current.baseline_rtt).as_nanos() as i128;
+                    let scope_upgrade = best.is_direct
+                        && current.is_direct
+                        && matches!(
+                            (best.address_scope, current.address_scope),
+                            (Some(best_scope), Some(cur_scope)) if best_scope < cur_scope
+                        )
+                        && best.biased_baseline_ns
+                            <= current
+                                .biased_baseline_ns
+                                .saturating_add(PRIVATE_SCOPE_TIE_NS);
+                    let hairpin_escape = best.is_direct
+                        && current.is_direct
+                        && current.is_hairpin
+                        && !best.is_hairpin
+                        && best.address_scope == current.address_scope
+                        && best.biased_baseline_ns
+                            <= current
+                                .biased_baseline_ns
+                                .saturating_add(PRIVATE_SCOPE_TIE_NS);
+                    let major_baseline_win = best.biased_baseline_ns.saturating_add(margin_ns)
+                        <= current.biased_baseline_ns;
+
+                    if scope_upgrade || hairpin_escape || major_baseline_win {
+                        let since = match conn.upgrade_candidate {
+                            Some((id, since)) if id == best.path_id => since,
+                            _ => {
+                                conn.upgrade_candidate = Some((best.path_id, now));
+                                now
+                            }
+                        };
+                        if now.saturating_duration_since(since) >= BASELINE_UPGRADE_UP_DELAY {
+                            conn.upgrade_candidate = None;
+                            decision.switch_to = Some(best.index);
+                        }
+                    } else {
+                        conn.upgrade_candidate = None;
+                    }
+                }
+            }
+            Some(_) => {
+                conn.upgrade_candidate = None;
+                conn.udp_takeover = None;
+            }
+        }
+    }
+
+    if let Some(idx) = decision.switch_to {
+        let target = &candidates[idx];
+        conn.record_selected(
+            target.path_id,
+            now,
+            target.remote_status == Some(PathStatus::Available),
+        );
+    }
+
+    // Build Top-K stream_paths for per-stream distribution: decoupled from loaded sRTT.
     let effective = decision
         .switch_to
         .map(|idx| &candidates[idx])
         .or(current_healthy)
         .unwrap_or(best);
-    if effective.is_direct && effective.tier == best.tier {
-        let has_healthy_private = healthy
-            .iter()
-            .any(|c| c.is_direct && c.tier == effective.tier && !is_degraded(c) && c.is_private_lan());
-        let mut eligible: Vec<&MemberCandidate> = healthy
-            .iter()
-            .copied()
-            .filter(|c| {
-                c.is_direct
-                    && c.tier == effective.tier
-                    && c.is_tcp == effective.is_tcp
-                    && !is_degraded(c)
-                    && (!has_healthy_private || c.is_private_lan())
-            })
-            .collect();
-        eligible.sort_unstable_by(|a, b| compare_initial_candidates(a, b));
-        if let Some(anchor) = eligible.first().copied() {
-            let best_baseline_ns = anchor.biased_baseline_ns;
-            let margin_ns = (STREAM_PATH_MIN_MARGIN.as_nanos() as i128)
-                .max(best_baseline_ns.max(0) / 2);
-            let mut seen_ips: Vec<IpAddr> = Vec::new();
-            // Always place the effective selected path first if eligible.
-            if eligible.iter().any(|c| c.path_id == effective.path_id) {
+    if effective.is_direct && !is_degraded(effective) && effective.tier == best.tier {
+        if effective.address_scope == Some(iroh::AddressScope::Overlay) {
+            // Overlay virtual tunnels never join the high-priority direct split pool.
+            decision.stream_indices.push(effective.index);
+        } else {
+            let is_public = effective.address_scope == Some(iroh::AddressScope::Public);
+            let mut eligible: Vec<&MemberCandidate> = healthy
+                .iter()
+                .copied()
+                .filter(|c| {
+                    c.is_direct
+                        && c.tier == effective.tier
+                        && !is_degraded(c)
+                        && c.address_scope == effective.address_scope
+                        && (is_public || effective.is_tcp || !c.is_tcp)
+                })
+                .collect();
+
+            // Exclude NAT hairpin duplicate paths whenever any non-hairpin direct path exists;
+            // if all paths are hairpin, keep only the effective single path.
+            let has_non_hairpin = eligible.iter().any(|c| !c.is_hairpin);
+            if has_non_hairpin {
+                eligible.retain(|c| !c.is_hairpin);
+            } else if !eligible.is_empty() {
                 decision.stream_indices.push(effective.index);
-                if let Some(ip) = effective.remote_ip {
-                    seen_ips.push(ip.to_canonical());
-                }
+                eligible.clear();
             }
-            for c in eligible {
-                if c.path_id == effective.path_id {
-                    continue;
+
+            eligible.sort_unstable_by(|a, b| compare_initial_candidates(a, b));
+            if let Some(anchor) = eligible.first().copied() {
+                let best_baseline_ns = anchor.biased_baseline_ns;
+                let margin_ns = (STREAM_PATH_MIN_MARGIN.as_nanos() as i128)
+                    .max(best_baseline_ns.max(0) / 2);
+                let mut seen_keys: Vec<(IpAddr, bool)> = Vec::new();
+                let dedup_key = |c: &MemberCandidate| {
+                    c.remote_ip.map(|ip| {
+                        let canonical = ip.to_canonical();
+                        // Public scope allows same-IP native UDP + direct TCP concurrency;
+                        // PrivateLan / local scope deduplicates strictly by remote IP.
+                        (canonical, if is_public { c.is_tcp } else { false })
+                    })
+                };
+
+                // Always place the effective selected path first if eligible.
+                if eligible.iter().any(|c| c.path_id == effective.path_id) {
+                    decision.stream_indices.push(effective.index);
+                    if let Some(key) = dedup_key(effective) {
+                        seen_keys.push(key);
+                    }
                 }
-                if c.biased_baseline_ns > best_baseline_ns.saturating_add(margin_ns) {
-                    continue;
-                }
-                // Deduplicate same remote IP (e.g. UDP + TCP on the exact same LAN IP)
-                // so a single-NIC LAN pair keeps TCP as zero-cooldown standby without
-                // splitting flows onto QUIC-over-TCP over the same bottleneck.
-                if let Some(ip) = c.remote_ip {
-                    let canonical = ip.to_canonical();
-                    if seen_ips.contains(&canonical) {
+                for c in eligible {
+                    if decision.stream_indices.len() >= MAX_STREAM_PATHS {
+                        break;
+                    }
+                    if c.path_id == effective.path_id {
                         continue;
                     }
-                    seen_ips.push(canonical);
+                    if c.biased_baseline_ns > best_baseline_ns.saturating_add(margin_ns) {
+                        continue;
+                    }
+                    if let Some(key) = dedup_key(c) {
+                        if seen_keys.contains(&key) {
+                            continue;
+                        }
+                        seen_keys.push(key);
+                    }
+                    decision.stream_indices.push(c.index);
                 }
-                decision.stream_indices.push(c.index);
             }
         }
     }
@@ -696,6 +998,10 @@ impl QualityPathSelector {
             let remote_ip = remote_sa.map(|sa| sa.ip());
             let is_ipv6 = remote_ip.is_some_and(|ip| ip.is_ipv6());
             let address_scope = remote_ip.and_then(|ip| context.classify_ip_scope(ip));
+            let is_hairpin = remote_ip.is_some_and(|ip| context.is_local_reflexive_ip(ip));
+            let (remote_status, remote_status_seq) = psd
+                .remote_status()
+                .map_or((None, 0), |(status, seq)| (Some(status), seq));
             let is_direct = !self.carriers.is_relay(network_path);
             let baseline_rtt = stats.min_rtt.unwrap_or(stats.rtt);
             let biased_baseline_ns = (baseline_rtt.as_nanos() as i128)
@@ -716,8 +1022,11 @@ impl QualityPathSelector {
                 is_suspect: psds[index].is_suspect(),
                 is_direct,
                 is_tcp,
+                is_hairpin,
                 address_scope,
                 remote_ip,
+                remote_status,
+                remote_status_seq,
                 rtt: stats.rtt,
                 baseline_rtt,
                 biased_baseline_ns,
@@ -735,13 +1044,23 @@ impl QualityPathSelector {
             return selection;
         }
         let network_generation = context.member_network_generation();
+        let is_client = context.is_client();
+        let prefer_relay = self.policy.preference == PathPreference::PreferRelay;
         let decision = {
             let mut memory = self
                 .member_memory
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             let now = Instant::now();
-            evaluate_member_fusion(&mut memory, conn_id, network_generation, now, &candidates)
+            evaluate_member_fusion(
+                &mut memory,
+                conn_id,
+                network_generation,
+                is_client,
+                prefer_relay,
+                now,
+                &candidates,
+            )
         };
         if let Some(idx) = decision.switch_to {
             selection.set(&psds[idx]);
@@ -775,8 +1094,11 @@ mod member_fusion_selector_tests {
             is_suspect: false,
             is_direct: true,
             is_tcp,
+            is_hairpin: false,
             address_scope: iroh::address_scope::classify_ip_scope(ip),
             remote_ip: Some(ip),
+            remote_status: None,
+            remote_status_seq: 0,
             rtt: Duration::from_millis(rtt_ms),
             baseline_rtt: baseline,
             biased_baseline_ns: (baseline.as_nanos() as i128)
@@ -798,8 +1120,11 @@ mod member_fusion_selector_tests {
             is_suspect: false,
             is_direct: false,
             is_tcp: false,
+            is_hairpin: false,
             address_scope: None,
             remote_ip: None,
+            remote_status: None,
+            remote_status_seq: 0,
             rtt,
             baseline_rtt: rtt,
             biased_baseline_ns: rtt.as_nanos() as i128,
@@ -820,7 +1145,15 @@ mod member_fusion_selector_tests {
         let mut relay = make_relay(0, 1, 20);
         relay.is_current = true;
         let direct = make_candidate(1, 3, lan, false, 45, 4);
-        let d1 = evaluate_member_fusion(&mut mem, 1, 0, t0, &[relay.clone(), direct.clone()]);
+        let d1 = evaluate_member_fusion(
+            &mut mem,
+            1,
+            0,
+            Some(true),
+            false,
+            t0,
+            &[relay.clone(), direct.clone()],
+        );
         assert_eq!(d1.switch_to, Some(1));
 
         // Direct becomes suspect 100ms later -> 0 cooldown immediate failover to relay.
@@ -833,6 +1166,8 @@ mod member_fusion_selector_tests {
             &mut mem,
             1,
             0,
+            Some(true),
+            false,
             t0 + Duration::from_millis(100),
             &[relay2, direct2],
         );
@@ -858,6 +1193,8 @@ mod member_fusion_selector_tests {
                 &mut mem,
                 7,
                 0,
+                Some(true),
+                false,
                 t0 + Duration::from_secs(sec),
                 &[udp_lan.clone(), tcp_hairpin.clone(), tcp_lan.clone()],
             );
@@ -878,7 +1215,15 @@ mod member_fusion_selector_tests {
         let tcp = make_candidate(1, 11, pub_ip, true, 22, 22);
 
         // Warm initial sample at t0.
-        let d0 = evaluate_member_fusion(&mut mem, 9, 0, t0, &[udp.clone(), tcp.clone()]);
+        let d0 = evaluate_member_fusion(
+            &mut mem,
+            9,
+            0,
+            Some(true),
+            false,
+            t0,
+            &[udp.clone(), tcp.clone()],
+        );
         assert_eq!(d0.switch_to, None);
 
         // 3 consecutive seconds of ISP UDP QoS policing (~10% loss + genuine congestion).
@@ -892,6 +1237,8 @@ mod member_fusion_selector_tests {
                 &mut mem,
                 9,
                 0,
+                Some(true),
+                false,
                 t0 + Duration::from_secs(step),
                 &[udp.clone(), tcp.clone()],
             );
@@ -914,6 +1261,8 @@ mod member_fusion_selector_tests {
             &mut mem,
             9,
             0,
+            Some(true),
+            false,
             t0 + Duration::from_secs(10),
             &[udp_idle.clone(), tcp_active.clone()],
         );
@@ -925,6 +1274,8 @@ mod member_fusion_selector_tests {
             &mut mem,
             9,
             0,
+            Some(true),
+            false,
             t0 + Duration::from_secs(11),
             &[udp_idle, tcp_active],
         );
@@ -944,7 +1295,16 @@ mod member_fusion_selector_tests {
 
         // At t=0 and t=4s: upDelay (5s) not yet reached.
         assert_eq!(
-            evaluate_member_fusion(&mut mem, 12, 0, t0, &[p_wifi.clone(), p_eth.clone()]).switch_to,
+            evaluate_member_fusion(
+                &mut mem,
+                12,
+                0,
+                Some(true),
+                false,
+                t0,
+                &[p_wifi.clone(), p_eth.clone()],
+            )
+            .switch_to,
             None
         );
         assert_eq!(
@@ -952,8 +1312,10 @@ mod member_fusion_selector_tests {
                 &mut mem,
                 12,
                 0,
+                Some(true),
+                false,
                 t0 + Duration::from_secs(4),
-                &[p_wifi.clone(), p_eth.clone()]
+                &[p_wifi.clone(), p_eth.clone()],
             )
             .switch_to,
             None
@@ -964,8 +1326,10 @@ mod member_fusion_selector_tests {
                 &mut mem,
                 12,
                 0,
+                Some(true),
+                false,
                 t0 + Duration::from_secs(5),
-                &[p_wifi, p_eth]
+                &[p_wifi, p_eth],
             )
             .switch_to,
             Some(1)
@@ -975,7 +1339,7 @@ mod member_fusion_selector_tests {
         let mut nic1 = make_candidate(0, 10, wifi, false, 45, 3);
         nic1.is_current = true;
         let nic2 = make_candidate(1, 11, eth, false, 5, 4);
-        let d_dual = evaluate_member_fusion(&mut mem, 13, 0, t0, &[nic1, nic2]);
+        let d_dual = evaluate_member_fusion(&mut mem, 13, 0, Some(true), false, t0, &[nic1, nic2]);
         assert_eq!(d_dual.switch_to, None);
         assert_eq!(d_dual.stream_indices, vec![0, 1]);
     }
@@ -986,14 +1350,21 @@ mod member_fusion_selector_tests {
         let t0 = Instant::now();
         let pub_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20));
 
-        // UDP has much lower baseline RTT (5ms) than TCP (40ms), so once backoff is
-        // cleared it qualifies for baseline upgrade after upDelay; while degraded it must not.
         let mut udp = make_candidate(0, 10, pub_ip, false, 5, 5);
         udp.is_current = true;
         let tcp = make_candidate(1, 11, pub_ip, true, 40, 40);
 
         assert_eq!(
-            evaluate_member_fusion(&mut mem, 21, 0, t0, &[udp.clone(), tcp.clone()]).switch_to,
+            evaluate_member_fusion(
+                &mut mem,
+                21,
+                0,
+                Some(true),
+                false,
+                t0,
+                &[udp.clone(), tcp.clone()],
+            )
+            .switch_to,
             None
         );
         // Hard PTO burst immediately marks UDP degraded (30s backoff) and escapes to TCP.
@@ -1002,6 +1373,8 @@ mod member_fusion_selector_tests {
             &mut mem,
             21,
             0,
+            Some(true),
+            false,
             t0 + Duration::from_secs(1),
             &[udp.clone(), tcp.clone()],
         );
@@ -1015,8 +1388,10 @@ mod member_fusion_selector_tests {
                 &mut mem,
                 21,
                 0,
+                Some(true),
+                false,
                 t0 + Duration::from_secs(3),
-                &[tcp_active.clone()]
+                &[tcp_active.clone()],
             )
             .switch_to,
             None
@@ -1032,6 +1407,8 @@ mod member_fusion_selector_tests {
                 &mut mem,
                 21,
                 0,
+                Some(true),
+                false,
                 t0 + Duration::from_secs(sec),
                 &[udp_idle.clone(), tcp_active_idx1.clone()],
             );
@@ -1040,11 +1417,14 @@ mod member_fusion_selector_tests {
         }
 
         // Access network change bumps network_generation -> immediately clears backoff!
+        // Same-scope native UDP smoothly takes over after UDP_TAKEOVER_STABLE_DELAY (2s).
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem,
                 21,
                 1,
+                Some(true),
+                false,
                 t0 + Duration::from_secs(13),
                 &[udp_idle.clone(), tcp_active_idx1.clone()],
             )
@@ -1056,7 +1436,9 @@ mod member_fusion_selector_tests {
                 &mut mem,
                 21,
                 1,
-                t0 + Duration::from_secs(18),
+                Some(true),
+                false,
+                t0 + Duration::from_secs(15),
                 &[udp_idle, tcp_active_idx1],
             )
             .switch_to,
@@ -1065,27 +1447,62 @@ mod member_fusion_selector_tests {
     }
 
     #[test]
-    fn udp_stream_paths_never_mix_tcp_carrier_and_exact_tie_prefers_tcp() {
+    fn same_scope_exact_tie_prefers_native_udp_and_private_lan_vs_public_split_boundaries() {
         let mut mem = MemberFusionMemory::default();
         let t0 = Instant::now();
         let v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
         let v6 = IpAddr::V6("fe80::1".parse().unwrap());
+        let pub_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 20));
 
-        // Dual-stack LAN: IPv4 UDP is current; IPv6 TCP has a distinct IP and similar baseline.
-        // stream_indices must stay UDP-only so QUIC-over-TCP is never mixed into UDP multi-stream.
+        // PrivateLan: native UDP never mixes same-IP TCP or link-local TCP into stream_paths.
         let mut udp_v4 = make_candidate(0, 1, v4, false, 4, 4);
         udp_v4.is_current = true;
-        let tcp_v6 = make_candidate(1, 2, v6, true, 6, 6);
-        let d = evaluate_member_fusion(&mut mem, 30, 0, t0, &[udp_v4, tcp_v6]);
+        let tcp_v4 = make_candidate(1, 2, v4, true, 4, 4);
+        let tcp_v6 = make_candidate(2, 3, v6, true, 6, 6);
+        let d = evaluate_member_fusion(
+            &mut mem,
+            30,
+            0,
+            Some(true),
+            false,
+            t0,
+            &[udp_v4, tcp_v4, tcp_v6],
+        );
         assert_eq!(d.switch_to, None);
         assert_eq!(d.stream_indices, vec![0]);
 
-        // Initial selection on an exact tie (same tier, scope, biased baseline) prefers TCP
-        // per docs/specs/network/paths.md.
+        // Exact tie in the same address scope prefers native UDP over TCP (ADR 0026).
         let udp_tie = make_candidate(0, 1, v4, false, 10, 10);
         let tcp_tie = make_candidate(1, 2, v4, true, 10, 10);
-        let d_tie = evaluate_member_fusion(&mut mem, 31, 0, t0, &[udp_tie, tcp_tie]);
-        assert_eq!(d_tie.switch_to, Some(1));
+        let d_tie = evaluate_member_fusion(
+            &mut mem,
+            31,
+            0,
+            Some(true),
+            false,
+            t0,
+            &[udp_tie, tcp_tie],
+        );
+        assert_eq!(d_tie.switch_to, Some(0));
+
+        // Public scope: same-IP healthy native UDP and healthy direct TCP ARE allowed to split
+        // concurrently across streams!
+        let mut pub_udp = make_candidate(0, 10, pub_ip, false, 20, 20);
+        assert_eq!(pub_udp.address_scope, Some(iroh::AddressScope::Public));
+        pub_udp.is_current = true;
+        let pub_tcp = make_candidate(1, 11, pub_ip, true, 24, 24);
+        assert_eq!(pub_tcp.address_scope, Some(iroh::AddressScope::Public));
+        let d_pub = evaluate_member_fusion(
+            &mut mem,
+            32,
+            0,
+            Some(true),
+            false,
+            t0,
+            &[pub_udp, pub_tcp],
+        );
+        assert_eq!(d_pub.switch_to, None);
+        assert_eq!(d_pub.stream_indices, vec![0, 1]);
     }
 
     #[test]
@@ -1095,6 +1512,7 @@ mod member_fusion_selector_tests {
         let lan_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
         let public_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 10));
         let overlay_ip = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10));
+        let overlay_ip2 = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 11));
 
         let lan = make_candidate(0, 1, lan_ip, false, 5, 5);
         let public = make_candidate(1, 2, public_ip, false, 5, 5);
@@ -1105,26 +1523,486 @@ mod member_fusion_selector_tests {
         assert_eq!(overlay.address_scope, Some(iroh::AddressScope::Overlay));
 
         // PrivateLan beats Overlay within tie window.
-        let d1 = evaluate_member_fusion(&mut mem, 40, 0, t0, &[overlay.clone(), lan.clone()]);
+        let d1 = evaluate_member_fusion(
+            &mut mem,
+            40,
+            0,
+            Some(true),
+            false,
+            t0,
+            &[overlay.clone(), lan.clone()],
+        );
         assert_eq!(d1.switch_to, Some(lan.index));
 
         // Public beats Overlay within tie window.
-        let d2 = evaluate_member_fusion(&mut mem, 41, 0, t0, &[overlay.clone(), public.clone()]);
+        let d2 = evaluate_member_fusion(
+            &mut mem,
+            41,
+            0,
+            Some(true),
+            false,
+            t0,
+            &[overlay.clone(), public.clone()],
+        );
         assert_eq!(d2.switch_to, Some(public.index));
 
-        // Current on Overlay stably upgrades to PrivateLan once PrivateLan appears.
+        // Overlay paths never enter the high-priority multi-path direct split pool.
         let mut overlay_cur = overlay;
         overlay_cur.is_current = true;
+        let overlay_peer = make_candidate(1, 5, overlay_ip2, false, 5, 5);
+        let d_ov_split = evaluate_member_fusion(
+            &mut mem,
+            43,
+            0,
+            Some(true),
+            false,
+            t0,
+            &[overlay_cur.clone(), overlay_peer],
+        );
+        assert_eq!(d_ov_split.stream_indices, vec![overlay_cur.index]);
+
+        // Current on Overlay stably upgrades to PrivateLan once PrivateLan appears.
         let lan_new = make_candidate(1, 4, lan_ip, false, 6, 6);
-        let d3 = evaluate_member_fusion(&mut mem, 42, 0, t0, &[overlay_cur.clone(), lan_new.clone()]);
+        let d3 = evaluate_member_fusion(
+            &mut mem,
+            42,
+            0,
+            Some(true),
+            false,
+            t0,
+            &[overlay_cur.clone(), lan_new.clone()],
+        );
         assert_eq!(d3.switch_to, None);
         let d4 = evaluate_member_fusion(
             &mut mem,
             42,
             0,
+            Some(true),
+            false,
             t0 + BASELINE_UPGRADE_UP_DELAY + Duration::from_millis(1),
             &[overlay_cur, lan_new],
         );
         assert_eq!(d4.switch_to, Some(1));
+    }
+
+    #[test]
+    fn server_mirrors_client_announced_primary_path_and_eliminates_split() {
+        let mut mem = MemberFusionMemory::default();
+        let t0 = Instant::now();
+        let lan = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let overlay = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10));
+
+        // Server currently prefers an overlay UDP path with slightly lower RTT (2ms),
+        // while Client announced direct LAN TCP (PathId 7) as Available.
+        let mut srv_overlay = make_candidate(0, 3, overlay, false, 2, 2);
+        srv_overlay.is_current = true;
+        srv_overlay.remote_status = Some(PathStatus::Backup);
+        srv_overlay.remote_status_seq = 1;
+        let mut cli_tcp = make_candidate(1, 7, lan, true, 5, 5);
+        cli_tcp.remote_status = Some(PathStatus::Available);
+        cli_tcp.remote_status_seq = 2;
+
+        // Server mirrors Client's PathId 7 with zero cooldown!
+        let d = evaluate_member_fusion(
+            &mut mem,
+            50,
+            0,
+            Some(false),
+            false,
+            t0,
+            &[srv_overlay.clone(), cli_tcp.clone()],
+        );
+        assert_eq!(d.switch_to, Some(1));
+
+        // With PreferRelay policy, Server does NOT mirror a lower-priority direct path over a healthy relay.
+        let mut relay = make_relay(0, 1, 15);
+        relay.tier = 0;
+        relay.is_current = true;
+        let mut direct_adv = cli_tcp;
+        direct_adv.tier = 1;
+        let d_relay = evaluate_member_fusion(
+            &mut mem,
+            51,
+            0,
+            Some(false),
+            true,
+            t0,
+            &[relay, direct_adv],
+        );
+        assert_eq!(d_relay.switch_to, None);
+    }
+
+    #[test]
+    fn bidirectional_health_veto_syncs_backoff_and_shields_inflight_race() {
+        let mut mem_client = MemberFusionMemory::default();
+        let mut mem_server = MemberFusionMemory::default();
+        let t0 = Instant::now();
+        let pub_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 20));
+
+        // Both Client and Server are converged on Public UDP (PathId 10); TCP (PathId 11) is backup.
+        let mut c_udp = make_candidate(0, 10, pub_ip, false, 20, 20);
+        c_udp.is_current = true;
+        c_udp.remote_status = Some(PathStatus::Available);
+        c_udp.remote_status_seq = 1;
+        let mut c_tcp = make_candidate(1, 11, pub_ip, true, 24, 24);
+        c_tcp.remote_status = Some(PathStatus::Backup);
+        c_tcp.remote_status_seq = 1;
+        assert_eq!(
+            evaluate_member_fusion(
+                &mut mem_client,
+                60,
+                0,
+                Some(true),
+                false,
+                t0,
+                &[c_udp.clone(), c_tcp.clone()],
+            )
+            .switch_to,
+            None
+        );
+
+        // Server detects one-way blackhole on UDP -> announces Backup(10) and Available(11).
+        c_udp.remote_status = Some(PathStatus::Backup);
+        c_udp.remote_status_seq = 2;
+        c_tcp.remote_status = Some(PathStatus::Available);
+        c_tcp.remote_status_seq = 3;
+        let d_client_escape = evaluate_member_fusion(
+            &mut mem_client,
+            60,
+            0,
+            Some(true),
+            false,
+            t0 + Duration::from_secs(1),
+            &[c_udp.clone(), c_tcp.clone()],
+        );
+        assert_eq!(d_client_escape.switch_to, Some(1));
+
+        // UDP stays backed off on Client even after moving to TCP (no ping-pong back to blackhole).
+        c_udp.is_current = false;
+        c_tcp.is_current = true;
+        let d_client_hold = evaluate_member_fusion(
+            &mut mem_client,
+            60,
+            0,
+            Some(true),
+            false,
+            t0 + Duration::from_secs(5),
+            &[c_udp, c_tcp],
+        );
+        assert_eq!(d_client_hold.switch_to, None);
+        assert_eq!(d_client_hold.stream_indices, vec![1]);
+
+        // In-flight shield: Client switches from TCP(11) -> UDP(10) at t0; 50ms later a stale
+        // Backup(10) arrives while Server still shows Available(11). Client must NOT demote UDP(10).
+        let mut mem_shield = MemberFusionMemory::default();
+        let mut sh_tcp = make_candidate(0, 11, pub_ip, true, 24, 24);
+        sh_tcp.is_current = true;
+        sh_tcp.remote_status = Some(PathStatus::Available);
+        sh_tcp.remote_status_seq = 1;
+        let mut sh_udp = make_candidate(1, 10, pub_ip, false, 20, 20);
+        // Trigger 2s lossless UDP takeover on Client.
+        assert_eq!(
+            evaluate_member_fusion(
+                &mut mem_shield,
+                61,
+                0,
+                Some(true),
+                false,
+                t0,
+                &[sh_tcp.clone(), sh_udp.clone()],
+            )
+            .switch_to,
+            None
+        );
+        assert_eq!(
+            evaluate_member_fusion(
+                &mut mem_shield,
+                61,
+                0,
+                Some(true),
+                false,
+                t0 + UDP_TAKEOVER_STABLE_DELAY,
+                &[sh_tcp.clone(), sh_udp.clone()],
+            )
+            .switch_to,
+            Some(1)
+        );
+        // 50ms later, stale Backup(10) arrives while Server still reports Available(11).
+        sh_tcp.is_current = false;
+        sh_udp.is_current = true;
+        sh_udp.remote_status = Some(PathStatus::Backup);
+        sh_udp.remote_status_seq = 2;
+        let d_shield = evaluate_member_fusion(
+            &mut mem_shield,
+            61,
+            0,
+            Some(true),
+            false,
+            t0 + UDP_TAKEOVER_STABLE_DELAY + Duration::from_millis(50),
+            &[sh_tcp, sh_udp],
+        );
+        assert_eq!(d_shield.switch_to, None, "stale in-flight Backup must not trigger ping-pong");
+
+        // Server side: Client escapes degraded direct UDP(10) to Relay(1) via Backup(10) + Available(1).
+        // Server must BOTH mirror Relay(1) AND back off degraded UDP(10).
+        let mut s_udp = make_candidate(0, 10, pub_ip, false, 20, 20);
+        s_udp.is_current = true;
+        s_udp.remote_status = Some(PathStatus::Available);
+        s_udp.remote_status_seq = 1;
+        let mut s_relay = make_relay(1, 1, 30);
+        assert_eq!(
+            evaluate_member_fusion(
+                &mut mem_server,
+                62,
+                0,
+                Some(false),
+                false,
+                t0,
+                &[s_udp.clone(), s_relay.clone()],
+            )
+            .switch_to,
+            None
+        );
+        s_udp.remote_status = Some(PathStatus::Backup);
+        s_udp.remote_status_seq = 2;
+        s_relay.remote_status = Some(PathStatus::Available);
+        s_relay.remote_status_seq = 3;
+        let d_srv_escape = evaluate_member_fusion(
+            &mut mem_server,
+            62,
+            0,
+            Some(false),
+            false,
+            t0 + Duration::from_secs(1),
+            &[s_udp.clone(), s_relay.clone()],
+        );
+        assert_eq!(d_srv_escape.switch_to, Some(1));
+        assert!(mem_server.connections[&62].paths[&10].is_degraded(t0 + Duration::from_secs(2)));
+
+        // R2 edge 1: newly observed path already carrying a pre-existing Backup(seq=1)
+        // must initialize last_remote_status_seq from the candidate and NOT trigger a false veto.
+        let mut mem_init = MemberFusionMemory::default();
+        let mut init_udp = make_candidate(0, 20, pub_ip, false, 15, 15);
+        init_udp.is_current = true;
+        init_udp.remote_status = Some(PathStatus::Backup);
+        init_udp.remote_status_seq = 1;
+        let init_tcp = make_candidate(1, 21, pub_ip, true, 16, 16);
+        let d_init = evaluate_member_fusion(
+            &mut mem_init,
+            63,
+            0,
+            Some(false),
+            false,
+            t0,
+            &[init_udp, init_tcp],
+        );
+        assert_eq!(d_init.switch_to, None);
+        assert!(
+            !mem_init.connections[&63].paths[&20].is_degraded(t0 + Duration::from_secs(1)),
+            "pre-existing Backup on first observation must not trigger a false degradation veto"
+        );
+
+        // R2 edge 2: Client normal upgrade from healthy Public TCP -> same-scope native UDP
+        // (even if UDP RTT is slightly higher than TCP) sends Backup(TCP) + Available(UDP).
+        // Server must mirror UDP WITHOUT marking the healthy TCP as degraded, keeping TCP in
+        // Public Top-K split pool.
+        let mut mem_norm = MemberFusionMemory::default();
+        let mut n_tcp = make_candidate(0, 30, pub_ip, true, 12, 12);
+        n_tcp.is_current = true;
+        n_tcp.remote_status = Some(PathStatus::Available);
+        n_tcp.remote_status_seq = 1;
+        let mut n_udp = make_candidate(1, 31, pub_ip, false, 30, 30);
+        assert_eq!(
+            evaluate_member_fusion(
+                &mut mem_norm,
+                64,
+                0,
+                Some(false),
+                false,
+                t0,
+                &[n_tcp.clone(), n_udp.clone()],
+            )
+            .switch_to,
+            None
+        );
+        n_tcp.remote_status = Some(PathStatus::Backup);
+        n_tcp.remote_status_seq = 2;
+        n_udp.remote_status = Some(PathStatus::Available);
+        n_udp.remote_status_seq = 3;
+        let d_norm = evaluate_member_fusion(
+            &mut mem_norm,
+            64,
+            0,
+            Some(false),
+            false,
+            t0 + Duration::from_secs(1),
+            &[n_tcp, n_udp],
+        );
+        assert_eq!(d_norm.switch_to, Some(1), "Server must mirror Client's UDP upgrade");
+        assert!(
+            !mem_norm.connections[&64].paths[&30].is_degraded(t0 + Duration::from_secs(2)),
+            "healthy TCP demoted by normal same-scope UDP upgrade must NOT be marked degraded"
+        );
+        assert_eq!(
+            d_norm.stream_indices,
+            vec![1, 0],
+            "healthy Public TCP must remain eligible in Public Top-K split pool"
+        );
+    }
+
+    #[test]
+    fn same_scope_native_udp_smoothly_takes_over_from_direct_tcp_after_2s_lossless_window() {
+        let mut mem = MemberFusionMemory::default();
+        let t0 = Instant::now();
+        let lan = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+
+        let mut tcp = make_candidate(0, 2, lan, true, 4, 4);
+        tcp.is_current = true;
+        let mut udp = make_candidate(1, 3, lan, false, 6, 6);
+
+        // Start 2s lossless window at t0.
+        assert_eq!(
+            evaluate_member_fusion(
+                &mut mem,
+                70,
+                0,
+                Some(true),
+                false,
+                t0,
+                &[tcp.clone(), udp.clone()],
+            )
+            .switch_to,
+            None
+        );
+        // At 1.5s: not yet 2s -> stays on TCP.
+        assert_eq!(
+            evaluate_member_fusion(
+                &mut mem,
+                70,
+                0,
+                Some(true),
+                false,
+                t0 + Duration::from_millis(1500),
+                &[tcp.clone(), udp.clone()],
+            )
+            .switch_to,
+            None
+        );
+        // Packet loss on UDP at 1.8s resets the 2s lossless timer.
+        udp.lost_packets = 1;
+        assert_eq!(
+            evaluate_member_fusion(
+                &mut mem,
+                70,
+                0,
+                Some(true),
+                false,
+                t0 + Duration::from_millis(1800),
+                &[tcp.clone(), udp.clone()],
+            )
+            .switch_to,
+            None
+        );
+        // 1.9s after reset (t=3.7s): still waiting.
+        assert_eq!(
+            evaluate_member_fusion(
+                &mut mem,
+                70,
+                0,
+                Some(true),
+                false,
+                t0 + Duration::from_millis(3700),
+                &[tcp.clone(), udp.clone()],
+            )
+            .switch_to,
+            None
+        );
+        // 2.0s lossless after reset (t=3.8s): UDP smoothly takes over!
+        assert_eq!(
+            evaluate_member_fusion(
+                &mut mem,
+                70,
+                0,
+                Some(true),
+                false,
+                t0 + Duration::from_millis(3800),
+                &[tcp, udp],
+            )
+            .switch_to,
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn nat_hairpin_excluded_and_sole_direct_bloat_escapes_to_healthy_relay() {
+        let mut mem = MemberFusionMemory::default();
+        let t0 = Instant::now();
+        let pub_a = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 10));
+        let pub_b = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 11));
+        let pub_c = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 12));
+        let pub_d = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 13));
+
+        // NAT hairpin duplicate is excluded from stream_indices when non-hairpin paths exist,
+        // and Top-K caps at MAX_STREAM_PATHS (4).
+        let mut p1 = make_candidate(0, 1, pub_b, false, 15, 15);
+        assert_eq!(p1.address_scope, Some(iroh::AddressScope::Public));
+        p1.is_current = true;
+        let p2 = make_candidate(1, 2, pub_b, true, 16, 16);
+        let mut hairpin = make_candidate(2, 3, pub_a, false, 14, 14);
+        hairpin.is_hairpin = true;
+        let p3 = make_candidate(3, 4, pub_c, false, 17, 17);
+        let p4 = make_candidate(4, 5, pub_c, true, 18, 18);
+        let p5 = make_candidate(5, 6, pub_d, false, 19, 19);
+
+        let d = evaluate_member_fusion(
+            &mut mem,
+            80,
+            0,
+            Some(true),
+            false,
+            t0,
+            &[p1, p2, hairpin, p3, p4, p5],
+        );
+        assert_eq!(d.stream_indices.len(), MAX_STREAM_PATHS);
+        assert!(!d.stream_indices.contains(&2), "NAT hairpin must be excluded");
+        // All 3 healthy non-hairpin native UDP paths rank ahead of TCP within tolerance,
+        // followed by the fastest healthy public TCP path to fill Top-4.
+        assert_eq!(d.stream_indices, vec![0, 3, 5, 1]);
+
+        // Sole direct path suffering extreme queue bloat escapes with 0 cooldown to healthy relay.
+        let mut bloated = make_candidate(0, 10, pub_b, false, 10, 10);
+        bloated.is_current = true;
+        let relay = make_relay(1, 1, 25);
+        assert_eq!(
+            evaluate_member_fusion(
+                &mut mem,
+                81,
+                0,
+                Some(true),
+                false,
+                t0,
+                &[bloated.clone(), relay.clone()],
+            )
+            .switch_to,
+            None
+        );
+        let mut escaped = None;
+        for step in 1..=3u64 {
+            bloated.tx_datagrams += 100;
+            bloated.rtt = Duration::from_millis(260);
+            let res = evaluate_member_fusion(
+                &mut mem,
+                81,
+                0,
+                Some(true),
+                false,
+                t0 + Duration::from_secs(step),
+                &[bloated.clone(), relay.clone()],
+            );
+            if step == 3 {
+                escaped = res.switch_to;
+            }
+        }
+        assert_eq!(escaped, Some(1), "bloated sole direct must escape to healthy relay");
     }
 }

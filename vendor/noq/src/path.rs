@@ -178,6 +178,14 @@ impl Path {
             .set_path_status(self.id(), status)
     }
 
+    /// Returns the latest [`PathStatus`] announced by the remote peer for this path.
+    pub fn remote_status(&self) -> Option<PathStatus> {
+        self.conn
+            .lock_without_waking("remote path status")
+            .inner
+            .remote_path_status(self.id())
+    }
+
     /// Returns the [`PathStats`] for this path.
     pub fn stats(&self) -> PathStats {
         // The `expect` is safe:

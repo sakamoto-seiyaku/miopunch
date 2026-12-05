@@ -38,6 +38,7 @@ pub mod transports {
     //!
     //! </div>
 
+    pub use noq::PathStatus;
     pub use super::socket::{
         remote_map::{
             ConnectionPathSelector, PathSelection, PathSelectionContext, PathSelectionData,

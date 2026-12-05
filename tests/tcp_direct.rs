@@ -1492,5 +1492,265 @@ async fn member_standby_recycles_idle_secondary_tcp_closes_sockets_and_redials_f
     .expect("standby secondary TCP recycle and retained-hint redial");
 }
 
+#[tokio::test]
+async fn shared_member_session_coordinates_primary_path_and_bidirectional_backup_veto() {
+    use iroh::endpoint::transports::{
+        ConnectionPathSelector, PathSelection, PathSelectionContext, PathStatus,
+    };
+    use miopunch_native_probe::path_selection::{PathPreference, PathSelectionPolicy};
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct ClientCoordinationSelector {
+        inner: Arc<dyn ConnectionPathSelector>,
+        /// 0 = delegate to real QualityPathSelector; 1 = simulate local UDP degradation escape to TCP.
+        mode: Arc<AtomicU8>,
+    }
+
+    impl ConnectionPathSelector for ClientCoordinationSelector {
+        fn reevaluation_interval(&self) -> Option<Duration> {
+            self.inner.reevaluation_interval()
+        }
+
+        fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
+            if self.mode.load(Ordering::SeqCst) == 1 {
+                let paths: Vec<_> = ctx.paths().collect();
+                if let Some(tcp) = paths.iter().find(|p| {
+                    matches!(
+                        p.network_path(),
+                        iroh::endpoint::transports::FourTuple::Custom { remote, .. }
+                            if remote.id() == DATA_TRANSPORT_ID
+                    )
+                }) {
+                    let mut selection = PathSelection::none();
+                    selection.set(tcp);
+                    return selection;
+                }
+            }
+            self.inner.select(ctx)
+        }
+    }
+
+    #[derive(Debug)]
+    struct ServerObservingSelector {
+        inner: Arc<dyn ConnectionPathSelector>,
+        saw_remote_available: Arc<AtomicUsize>,
+        saw_remote_backup: Arc<AtomicUsize>,
+    }
+
+    impl ConnectionPathSelector for ServerObservingSelector {
+        fn reevaluation_interval(&self) -> Option<Duration> {
+            self.inner.reevaluation_interval()
+        }
+
+        fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
+            for p in ctx.paths() {
+                match p.remote_status() {
+                    Some((PathStatus::Available, _)) => {
+                        self.saw_remote_available.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Some((PathStatus::Backup, _)) => {
+                        self.saw_remote_backup.fetch_add(1, Ordering::SeqCst);
+                    }
+                    None => {}
+                }
+            }
+            self.inner.select(ctx)
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let [left, right] = std::array::from_fn(|_| SecretKey::generate());
+        let left_id = left.public();
+        let right_id = right.public();
+
+        let policy = PathSelectionPolicy {
+            preference: PathPreference::Quality,
+            reevaluation_interval_ms: 250,
+        };
+        let client_mode = Arc::new(AtomicU8::new(0));
+        let client_selector = Arc::new(ClientCoordinationSelector {
+            inner: policy.native_selector().unwrap(),
+            mode: Arc::clone(&client_mode),
+        });
+        let server_saw_available = Arc::new(AtomicUsize::new(0));
+        let server_saw_backup = Arc::new(AtomicUsize::new(0));
+        let server_selector = Arc::new(ServerObservingSelector {
+            inner: policy.native_selector().unwrap(),
+            saw_remote_available: Arc::clone(&server_saw_available),
+            saw_remote_backup: Arc::clone(&server_saw_backup),
+        });
+
+        let client_tcp = Arc::new(TcpTransport::new(
+            Ipv4Addr::LOCALHOST,
+            Arc::new(Traffic::default()),
+        ));
+        let server_tcp = Arc::new(TcpTransport::new(
+            Ipv4Addr::LOCALHOST,
+            Arc::new(Traffic::default()),
+        ));
+
+        let build = |identity: SecretKey,
+                     tcp: Arc<TcpTransport>,
+                     selector: Arc<dyn ConnectionPathSelector>| {
+            Endpoint::builder(presets::Minimal)
+                .secret_key(identity)
+                .portmapper_config(PortmapperConfig::Disabled)
+                .clear_relay_transports()
+                .bind_addr("127.0.0.1:0")
+                .unwrap()
+                .add_custom_transport(tcp)
+                .restricted_data_custom_transports(vec![DATA_TRANSPORT_ID])
+                .connection_path_selector(selector)
+        };
+
+        let (_client, client_members) = build(left, client_tcp, client_selector)
+            .alpns(vec![DEDICATED.to_vec()])
+            .restricted(DedicatedTcp(right_id))
+            .bind_with_member_fusion(SHARED, MemberUdpAndTcp(right_id), Duration::from_secs(5))
+            .await
+            .unwrap();
+        let (server, server_members) = build(right, server_tcp, server_selector)
+            .alpns(vec![DEDICATED.to_vec()])
+            .restricted(DedicatedTcp(left_id))
+            .bind_with_member_fusion(SHARED, MemberUdpAndTcp(left_id), Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let mut target_addrs: Vec<TransportAddr> = server
+            .bound_sockets()
+            .into_iter()
+            .map(TransportAddr::Ip)
+            .collect();
+        target_addrs.extend(server.custom_addrs().into_iter().map(TransportAddr::Custom));
+        let target = EndpointAddr::new(right_id).with_addrs(target_addrs);
+
+        let (outbound, accepted) = tokio::join!(client_members.connect(target), async {
+            server.accept().await.unwrap().await
+        });
+        let outbound = outbound.unwrap();
+        let _ = accepted.unwrap();
+        let inbound = server_members.accept().await.unwrap().unwrap();
+
+        let selected_is_udp = |conn: &iroh::endpoint::MemberConnection| {
+            conn.paths()
+                .iter()
+                .any(|p| p.is_selected() && p.remote_addr().is_ip())
+        };
+        let selected_is_tcp = |conn: &iroh::endpoint::MemberConnection| {
+            conn.paths().iter().any(|p| {
+                p.is_selected()
+                    && matches!(p.remote_addr(), TransportAddr::Custom(c) if c.id() == DATA_TRANSPORT_ID)
+            })
+        };
+        let has_tcp = |conn: &iroh::endpoint::MemberConnection| {
+            conn.paths().iter().any(|p| {
+                matches!(p.remote_addr(), TransportAddr::Custom(c) if c.id() == DATA_TRANSPORT_ID)
+            })
+        };
+
+        // Phase 1: open a live business stream so both UDP and direct TCP come online,
+        // and verify Client + Server converge on the same native UDP primary path via real
+        // QUIC PATH_STATUS_AVAILABLE delivery into Server's QualityPathSelector.
+        let (biz_out, biz_in) = tokio::join!(outbound.open_bi(), inbound.accept_bi());
+        let mut biz_out = biz_out.unwrap();
+        let mut biz_in = biz_in.unwrap();
+        tokio::join!(
+            async {
+                biz_out.streams().0.write_all(b"coord-1").await.unwrap();
+            },
+            async {
+                let mut buf = [0u8; 7];
+                biz_in.streams().1.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"coord-1");
+            }
+        );
+
+        let p1_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < p1_deadline {
+            if selected_is_udp(&outbound)
+                && selected_is_udp(&inbound)
+                && has_tcp(&outbound)
+                && has_tcp(&inbound)
+                && server_saw_available.load(Ordering::SeqCst) > 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            selected_is_udp(&outbound) && selected_is_udp(&inbound),
+            "Client and Server must converge on the same native UDP primary path"
+        );
+        assert!(
+            has_tcp(&outbound) && has_tcp(&inbound),
+            "both peers must have the standby direct TCP path ready"
+        );
+        assert!(
+            server_saw_available.load(Ordering::SeqCst) > 0,
+            "Server QualityPathSelector must observe real QUIC PATH_STATUS_AVAILABLE from Client"
+        );
+
+        // Phase 2: Client escapes UDP to direct TCP, emitting real QUIC PATH_STATUS_BACKUP(udp)
+        // + PATH_STATUS_AVAILABLE(tcp). Server's production QualityPathSelector must observe
+        // RemoteStatus(Backup) + RemoteStatus(Available) and converge onto direct TCP without
+        // flapping back to UDP.
+        client_mode.store(1, Ordering::SeqCst);
+        let p2_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < p2_deadline {
+            if selected_is_tcp(&outbound)
+                && selected_is_tcp(&inbound)
+                && server_saw_backup.load(Ordering::SeqCst) > 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            selected_is_tcp(&outbound),
+            "Client must switch primary path to direct TCP"
+        );
+        assert!(
+            selected_is_tcp(&inbound),
+            "Server QualityPathSelector must mirror direct TCP and back off vetoed UDP"
+        );
+        assert!(
+            server_saw_backup.load(Ordering::SeqCst) > 0,
+            "Server QualityPathSelector must observe real QUIC PATH_STATUS_BACKUP from Client"
+        );
+
+        // Confirm stability across another reevaluation tick (no split / no flap back to UDP)
+        // and verify bidirectional business data continues uninterrupted on the same session.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(
+            selected_is_tcp(&outbound) && selected_is_tcp(&inbound),
+            "both peers must stay converged on direct TCP after bidirectional veto"
+        );
+        tokio::join!(
+            async {
+                let (send, recv) = biz_out.streams();
+                send.write_all(b"coord-2").await.unwrap();
+                send.finish().unwrap();
+                assert_eq!(recv.read_to_end(16).await.unwrap(), b"coord-ok");
+            },
+            async {
+                let (send, recv) = biz_in.streams();
+                let mut buf = [0u8; 7];
+                recv.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"coord-2");
+                assert!(recv.read_to_end(16).await.unwrap().is_empty());
+                send.write_all(b"coord-ok").await.unwrap();
+                send.finish().unwrap();
+                send.stopped().await.unwrap();
+            }
+        );
+        drop((biz_out, biz_in));
+
+        tokio::join!(client_members.close(), server_members.close());
+    })
+    .await
+    .expect("dual-peer member session primary coordination and bidirectional backup veto");
+}
+
 #[path = "support/cli.rs"]
 mod test_cli;

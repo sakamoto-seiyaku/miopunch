@@ -1037,6 +1037,8 @@ impl InFlight {
 pub(super) struct PathStatusState {
     /// The local status
     local_status: PathStatus,
+    /// Whether the current local status has been explicitly announced via a PATH_STATUS frame
+    local_announced: bool,
     /// Local sequence number, for both PATH_STATUS_AVAILABLE and PATH_STATUS_BACKUP
     ///
     /// This is the number of the *next* path status frame to be sent.
@@ -1047,31 +1049,67 @@ pub(super) struct PathStatusState {
 
 impl PathStatusState {
     /// To be called on received PATH_STATUS_AVAILABLE/PATH_STATUS_BACKUP frames
-    pub(super) fn remote_update(&mut self, status: PathStatus, seq: VarInt) {
+    ///
+    /// Returns `true` when `seq` strictly advances the recorded remote path status.
+    pub(super) fn remote_update(&mut self, status: PathStatus, seq: VarInt) -> bool {
         if self.remote_status.is_some_and(|(curr, _)| curr >= seq) {
-            return trace!(%seq, "ignoring path status update");
+            trace!(%seq, "ignoring path status update");
+            return false;
         }
 
         let prev = self.remote_status.replace((seq, status)).map(|(_, s)| s);
         if prev != Some(status) {
             debug!(?status, ?seq, "remote changed path status");
         }
+        true
+    }
+
+    /// Sets the initial local status on path creation without queuing a PATH_STATUS frame
+    pub(super) fn local_update_initial(&mut self, status: PathStatus) {
+        self.local_status = status;
     }
 
     /// Updates the local status
     ///
-    /// If the local status changed, the previous value is returned
+    /// Returns `Some(previous)` when a PATH_STATUS frame should be sent to the peer,
+    /// including the first explicit announcement of a path's initial status.
     pub(super) fn local_update(&mut self, status: PathStatus) -> Option<PathStatus> {
-        if self.local_status == status {
+        if self.local_announced && self.local_status == status {
             return None;
         }
 
+        self.local_announced = true;
         self.local_seq = self.local_seq.saturating_add(1u8);
         Some(std::mem::replace(&mut self.local_status, status))
     }
 
     pub(crate) fn seq(&self) -> VarInt {
         self.local_seq
+    }
+}
+
+#[cfg(test)]
+mod path_status_state_tests {
+    use super::*;
+
+    #[test]
+    fn initial_available_announces_once_and_remote_ignores_stale_seq() {
+        let mut state = PathStatusState::default();
+        // First explicit announcement of initial Available must transmit once, then stay idempotent.
+        assert_eq!(state.local_update(PathStatus::Available), Some(PathStatus::Available));
+        assert_eq!(state.local_update(PathStatus::Available), None);
+
+        // Remote updates must strictly advance sequence number; stale/duplicate seq is ignored.
+        assert!(state.remote_update(PathStatus::Available, VarInt::from_u32(1)));
+        assert_eq!(state.remote_status, Some((VarInt::from_u32(1), PathStatus::Available)));
+        assert!(!state.remote_update(PathStatus::Backup, VarInt::from_u32(1)));
+        assert_eq!(state.remote_status, Some((VarInt::from_u32(1), PathStatus::Available)));
+        assert!(!state.remote_update(PathStatus::Backup, VarInt::from_u32(0)));
+        assert_eq!(state.remote_status, Some((VarInt::from_u32(1), PathStatus::Available)));
+        assert!(state.remote_update(PathStatus::Backup, VarInt::from_u32(2)));
+        assert_eq!(state.remote_status, Some((VarInt::from_u32(2), PathStatus::Backup)));
+        assert!(!state.remote_update(PathStatus::Available, VarInt::from_u32(1)));
+        assert_eq!(state.remote_status, Some((VarInt::from_u32(2), PathStatus::Backup)));
     }
 }
 

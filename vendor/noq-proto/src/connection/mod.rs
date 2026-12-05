@@ -713,7 +713,7 @@ impl Connection {
         }
 
         let path = self.create_path(path_id, network_path, now, None);
-        path.status.local_update(initial_status);
+        path.status.local_update_initial(initial_status);
 
         Ok(path_id)
     }
@@ -1424,7 +1424,10 @@ impl Connection {
 
     /// Configure qualified, comparable direct paths for newly marked business streams.
     pub fn set_business_paths(&mut self, preferred: Option<PathId>, paths: &[PathId]) {
-        self.streams.set_business_paths(preferred, paths, None);
+        let evicted = self.streams.set_business_paths(preferred, paths, None);
+        for path in evicted {
+            self.requeue_unacknowledged_stream_frames(path);
+        }
     }
 
     /// Publish comparable paths and atomically split an existing business on a newly qualified path.
@@ -1436,7 +1439,10 @@ impl Connection {
         split_origin: Option<PathId>,
         new_split: Option<(PathId, PathId)>,
     ) {
-        self.streams.set_business_paths(preferred, paths, split_origin);
+        let evicted = self.streams.set_business_paths(preferred, paths, split_origin);
+        for path in evicted {
+            self.requeue_unacknowledged_stream_frames(path);
+        }
         if let Some((original, spare)) = new_split {
             self.streams.split_existing_business(original, spare);
         }
@@ -8440,10 +8446,12 @@ impl Connection {
 
     /// Handle new path status information: PATH_STATUS_AVAILABLE, PATH_STATUS_BACKUP
     fn on_path_status(&mut self, path_id: PathId, status: PathStatus, status_seq_no: VarInt) {
-        if let Some(path) = self.paths.get_mut(&path_id) {
-            path.data.status.remote_update(status, status_seq_no);
-        } else {
-            debug!("PATH_STATUS_AVAILABLE received unknown path {:?}", path_id);
+        let Some(path) = self.paths.get_mut(&path_id) else {
+            debug!("PATH_STATUS received for unknown path {:?}", path_id);
+            return;
+        };
+        if !path.data.status.remote_update(status, status_seq_no) {
+            return;
         }
         self.events.push_back(
             PathEvent::RemoteStatus {
