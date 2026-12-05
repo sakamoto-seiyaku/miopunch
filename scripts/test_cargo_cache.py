@@ -193,6 +193,33 @@ class CargoCacheTests(unittest.TestCase):
         with self.assertRaises(cache.CacheError):
             cache.quick_arguments(argparse_quick)
 
+    def test_linked_worktree_is_blocked_unless_explicitly_allowed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / '.git').write_text('gitdir: /main/.git/worktrees/branch\n')
+            self.assertTrue(cache.is_linked_worktree(root))
+            with self.assertRaises(cache.CacheError):
+                cache.ensure_worktree_allowed(root=root, allow_worktree=False)
+            cache.ensure_worktree_allowed(root=root, allow_worktree=True)
+
+            primary = root / 'primary'
+            (primary / '.git').mkdir(parents=True)
+            self.assertFalse(cache.is_linked_worktree(primary))
+            cache.ensure_worktree_allowed(root=primary, allow_worktree=False)
+
+    def test_summarize_failure_tail_extracts_compiler_and_test_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            err = root / 'cargo.stderr.log'
+            jsonl = root / 'cargo.jsonl'
+            err.write_text('error: could not compile `demo`\n')
+            jsonl.write_text(
+                '{"reason":"compiler-message","message":{"level":"error","rendered":"error[E0425]: cannot find value `x`"}}\n'
+            )
+            summary = cache.summarize_failure_tail(err, jsonl)
+            self.assertIn('E0425', summary)
+            self.assertIn('could not compile', summary)
+
 
 if __name__ == '__main__':
     unittest.main()

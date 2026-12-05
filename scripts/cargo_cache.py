@@ -24,6 +24,59 @@ class CacheError(RuntimeError):
     pass
 
 
+def is_linked_worktree(root=ROOT):
+    """Git linked worktrees store a `.git` file rather than a `.git/` directory."""
+    return (Path(root) / ".git").is_file()
+
+
+def ensure_worktree_allowed(root=ROOT, allow_worktree=False):
+    if is_linked_worktree(root) and not allow_worktree and os.environ.get("MIOPUNCH_ALLOW_WORKTREE_BUILD") != "1":
+        raise CacheError(
+            "refusing to run cargo inside a linked git worktree (risks a 35 GiB cold cache or shared target/ "
+            "fingerprint ping-pong); draft without cargo and compile in the primary checkout, or pass "
+            "--allow-worktree-build explicitly"
+        )
+
+
+def summarize_failure_tail(stderr_path, jsonl_path=None, max_lines=45):
+    """Extract concise compiler/test failure lines so callers do not need a second read turn."""
+    sections = []
+    if jsonl_path is not None and Path(jsonl_path).is_file():
+        compiler_errors = []
+        plain_stdout = []
+        for raw in Path(jsonl_path).read_text(errors="replace").splitlines():
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("{"):
+                try:
+                    entry = json.loads(stripped)
+                except json.JSONDecodeError:
+                    plain_stdout.append(raw)
+                    continue
+                if entry.get("reason") == "compiler-message":
+                    msg = entry.get("message") or {}
+                    if msg.get("level") in ("error", "error: internal compiler error"):
+                        rendered = (msg.get("rendered") or msg.get("message") or "").strip()
+                        if rendered:
+                            compiler_errors.append(rendered)
+            else:
+                plain_stdout.append(raw)
+        if compiler_errors:
+            joined = "\n".join(compiler_errors).splitlines()
+            sections.append("\n".join(joined[:max_lines]))
+        elif plain_stdout:
+            sections.append("\n".join(plain_stdout[-max_lines:]))
+    if stderr_path is not None and Path(stderr_path).is_file():
+        err_lines = [line for line in Path(stderr_path).read_text(errors="replace").splitlines() if line.strip()]
+        if err_lines:
+            sections.append("\n".join(err_lines[-max_lines:]))
+    if not sections:
+        return ""
+    header = f"--- cargo failure tail (full stderr: {stderr_path}) ---"
+    return header + "\n" + "\n---\n".join(sections)
+
+
 def target_directory(root=ROOT, requested=None, isolation_reason=None):
     shared = (root / "target").resolve()
     selected = Path(requested).resolve() if requested is not None else shared
@@ -392,6 +445,10 @@ def run_cargo(arguments, target, output=None, min_free=MIN_FREE, max_cache=None,
     except (CacheError, OSError) as error:
         report["failure"] = str(error)
     (output / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
+    if report["exit"] not in (None, 0):
+        tail = summarize_failure_tail(output / "cargo.stderr.log", output / "cargo.jsonl")
+        if tail:
+            print(tail, file=sys.stderr)
     print(json.dumps({key: report[key] for key in
                       ("exit", "cargoSeconds", "freshArtifacts", "rebuiltArtifacts", "diskAfter", "failure")
                       if key in report} | {"receipt": str(output / "receipt.json")}))
@@ -451,6 +508,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target-dir", type=Path)
     parser.add_argument("--isolation-reason")
+    parser.add_argument("--allow-worktree-build", action="store_true",
+                        help="explicitly allow running cargo from a linked git worktree")
     sub = parser.add_subparsers(dest="action", required=True)
 
     run = sub.add_parser("run", help="run cargo build/check/test/rustc under the shared cache lease")
@@ -480,6 +539,8 @@ def main():
     args = parser.parse_args()
     try:
         target = target_directory(requested=args.target_dir, isolation_reason=args.isolation_reason)
+        if args.action in ("run", "quick", "gate"):
+            ensure_worktree_allowed(allow_worktree=args.allow_worktree_build)
         if args.action == "run":
             if args.min_free_gib < 0 or (args.max_cache_gib is not None and args.max_cache_gib <= 0):
                 parser.error("disk limits must be nonnegative/free and positive/cache")

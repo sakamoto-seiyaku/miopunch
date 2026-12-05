@@ -27,37 +27,56 @@ SSH hosts (`laptop`, `u22sz`) with prefix-matchable command shapes.
    automatically invokes [build_windows_media_backend.py](../../../scripts/build_windows_media_backend.py)
    into `.artifacts/tools/windows-media-runtime/`.
 
-2. **Preflight & live status (`BypassSandbox: true`)**:
+2. **Host/profile pairs (`.artifacts/tools/windows-pairs.json`, gitignored)**:
    ```sh
-   rtk proxy python3 scripts/nsh_windows_ops.py status --hosts main,laptop
+   rtk proxy python3 scripts/nsh_windows_ops.py pair list
+   rtk proxy python3 scripts/nsh_windows_ops.py pair set main-laptop \
+     --host-spec 'main=C:\Users\stati\AppData\Local\Temp\miocube-manual-profile-ca5b37736b78' \
+     --host-spec 'laptop=C:\Users\stati\AppData\Local\Temp\miocube-manual-profile-ca5b37736b78'
+   ```
+   All multi-host subcommands (`status`, `deploy`, `start`, `stop`, `logs`, `doctor`)
+   accept `--pair <name>` to resolve per-host `--data-dir` / `--install-dir` cleanly
+   (including heterogeneous usernames such as `laptop` `stati` + `u22sz` `zy`).
+
+3. **Preflight & live status (`BypassSandbox: true`)**:
+   ```sh
+   rtk proxy python3 scripts/nsh_windows_ops.py status --pair main-laptop
    ```
    Reports `interactiveSessionId`, running `MioCube-Onboarding.exe` PIDs +
    session IDs, deployed binary SHA-256, `media-runtime` DLL count, and
    discovered onboarded `--data-dir` profiles.
 
-3. **Deploy + launch into Console Session 1 (`BypassSandbox: true`)**:
+4. **Deploy (auto-stripped temp copy) + launch into Console Session 1 (`BypassSandbox: true`)**:
    ```sh
-   rtk proxy python3 scripts/nsh_windows_ops.py deploy --release --hosts main,laptop
-   rtk proxy python3 scripts/nsh_windows_ops.py start --hosts main,laptop --data-dir 'C:\Users\stati\AppData\Local\Temp\miocube-manual-profile-ca5b37736b78'
+   rtk proxy python3 scripts/nsh_windows_ops.py deploy --pair main-laptop --release --start
    ```
-   - When hosts use different Windows usernames/paths (e.g. `laptop` `stati` vs
-     `u22sz` `zy`), invoke `start` once per host with that host's `--data-dir`
-     discovered by `status`.
-   - `deploy` automatically terminates running `MioCube-Onboarding.exe` inside
-     the install directory before copying `MioCube-Onboarding.exe` and all 5
-     `media-runtime/*.dll` files (`miocube_ffmpeg_bridge.dll`, `avcodec-62.dll`,
-     `avutil-60.dll`, `swscale-9.dll`, `swresample-6.dll`), then verifies SHA-256.
+   - `deploy` strips COFF symbols on a temporary staging copy (`llvm-strip --strip-all`,
+     shrinking release exe from ~137 MiB to ~89 MiB while keeping full unstripped symbols
+     intact under `target/`; pass `--no-strip` to upload verbatim).
+   - `deploy` stops running `MioCube-Onboarding.exe` inside the install directory before
+     copying the binary and all 5 `media-runtime/*.dll` files, verifies SHA-256 on target,
+     and when `--start` is set launches both hosts into Console Session 1 in parallel.
 
-4. **Inspect `link-*.log` / `panic-*.log` (`BypassSandbox: true`)**:
+5. **Dual-machine health check (`doctor`, `BypassSandbox: true`)**:
    ```sh
-   rtk proxy python3 scripts/nsh_windows_ops.py logs --hosts main,laptop --tail 50
-   rtk proxy python3 scripts/nsh_windows_ops.py logs --hosts main,laptop --event link-throughput --tail 20
-   rtk proxy python3 scripts/nsh_windows_ops.py logs --hosts main,laptop --kind panic
+   rtk proxy python3 scripts/nsh_windows_ops.py doctor --pair main-laptop --wait-direct 15
    ```
-   Key structured events in `link-*.log`: `selected-path-changed`,
+   Verifies on all hosts in the pair: single Session-1 PID alive, identical binary
+   SHA-256, all 5 media DLLs present, 0 new `panic-*.log` since launch, and active
+   `link-*-<pid>.log` converged to a `direct` path (`exit 0` when healthy).
+
+6. **Inspect `link-*.log` / `panic-*.log` (`BypassSandbox: true`)**:
+   ```sh
+   rtk proxy python3 scripts/nsh_windows_ops.py logs --pair main-laptop --tail 50
+   rtk proxy python3 scripts/nsh_windows_ops.py logs --pair main-laptop --event link-throughput --tail 20
+   rtk proxy python3 scripts/nsh_windows_ops.py logs --pair main-laptop --kind panic
+   ```
+   When `--data-dir` / `--pair` is omitted, `logs` inspects the running
+   `MioCube-Onboarding.exe` command line first to follow the active profile.
+   Key structured events in `link-*.log`: `member-path`,
    `link-throughput`, `clipboard_file_failure`, `desktop_input_perf_tx` / `rx`.
 
-5. **Run UIAutomation / Clipboard / OLE COM PowerShell (`BypassSandbox: true`)**:
+7. **Run UIAutomation / Clipboard / OLE COM PowerShell (`BypassSandbox: true`)**:
    ```sh
    rtk proxy python3 scripts/nsh_windows_ops.py exec-ps --host laptop --session1 --sta --script /path/to/probe.ps1
    ```
@@ -65,9 +84,9 @@ SSH hosts (`laptop`, `u22sz`) with prefix-matchable command shapes.
    interactive Console `Session 1`, deletes the temporary Scheduled Task
    registration in `finally`, and cleans up staged files.
 
-6. **Clean shutdown**:
+8. **Clean shutdown**:
    ```sh
-   rtk proxy python3 scripts/nsh_windows_ops.py stop --hosts main,laptop
+   rtk proxy python3 scripts/nsh_windows_ops.py stop --pair main-laptop
    ```
 
 ## Hard Windows Invariants (Why Direct SSH Commands Fail)

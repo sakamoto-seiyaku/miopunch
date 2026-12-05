@@ -27,9 +27,12 @@ Never alternate `cargo` invocations from two worktrees whose workspace path or
 path-dependency sources (`vendor/*` or root library crates) differ against the
 same `target/`. Cargo keys `.fingerprint` metadata on workspace paths and
 dependency mtimes/hashes, so alternating worktrees invalidates the dependency
-chain on every lock handoff (`rebuilt >= 8` ping-pong). Parallelize read-only
-scouting, no-Cargo code drafting in worktrees, and read-only reviews freely; run
-Cargo compilation and tests on one unified working tree per wave.
+chain on every lock handoff (`rebuilt >= 8` ping-pong). `scripts/cargo_cache.py`
+and `scripts/build_nsh_windows.py` enforce this by refusing to run inside a
+linked git worktree unless `--allow-worktree-build` is passed explicitly.
+Parallelize read-only scouting, no-Cargo code drafting in worktrees, and
+read-only reviews freely; run Cargo compilation and tests on the primary
+checkout per wave.
 
 The root package contains the SDK and its test CLI. The auxiliary programs
 are explicit targets of `miopunch-native-tools`, outside the default root test
@@ -100,9 +103,9 @@ genuine toolchain or ABI difference. Isolation does not permit copying
 the existing target tree. Preserve the reason and remove the regenerable isolated
 cache when its required artifact has been pinned and its owner has no live jobs.
 
-Keep `.cargo/config.toml` dev/test profiles unchanged between routine commands.
-They use line tables and enable Rust incremental IR across the shared dependency
-cache. Unchanged dependencies and unchanged codegen units remain reusable. Do not vary
+Keep `.cargo/config.toml` dev/test/release profiles unchanged between routine commands.
+They enable Rust incremental IR across the shared dependency cache (with line tables
+for dev/test) so unchanged dependencies and unchanged codegen units remain reusable. Do not vary
 `CARGO_PROFILE_*`, `CARGO_INCREMENTAL`, or Rust flags to speed up one isolated
 check. Distinct platforms, intentional features and source changes can require
 compilation; repeated identical inputs should report zero rebuilt artifacts.

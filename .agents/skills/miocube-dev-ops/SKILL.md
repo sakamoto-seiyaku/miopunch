@@ -55,8 +55,13 @@ Antigravity's prefix-based **Always Allow** approvals remain valid across calls:
 ## 3. Anti-Loop & Two-Axis Review Cadence
 
 - **Never alternate `cargo` across diverging worktrees** sharing `target/`:
-  parallelize read-only scouting, no-Cargo code drafting, and read-only reviews;
-  run Cargo compilation/tests on one unified working tree per wave.
+  `cargo_cache.py` and `build_nsh_windows.py` now refuse to run inside linked
+  git worktrees by default (override only with `--allow-worktree-build`).
+  Parallelize read-only scouting, no-Cargo code drafting, and read-only reviews;
+  run Cargo compilation/tests on the primary checkout per wave.
+- **Failure diagnostics**: non-zero `cargo_cache.py` and `build_nsh_windows.py`
+  runs automatically print the compiler/test failure tail to stderr alongside
+  the receipt JSON path—no extra log-read turn needed for routine compile errors.
 - **Two-axis `/code-review`**: spawn two fresh-context read-only reviewers in
   parallel (`Standards` + `Spec`) only after local checks/tests pass. Aggregate
   all valid findings from both axes into **one consolidated batch fix** rather

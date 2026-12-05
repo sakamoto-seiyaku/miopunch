@@ -21,20 +21,23 @@ from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path, PureWindowsPath
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 import zipfile
 
 from build_windows_media_backend import DEFAULT_RUNTIME_DIR, FFMPEG_DLLS, build as build_media_runtime
-from cargo_cache import ROOT
+from cargo_cache import ARTIFACTS, ROOT
 from windows_interactive import OPTIONS as SSH_OPTIONS, quote as ps_quote
 
 REQUIRED_MEDIA_DLLS = ("miocube_ffmpeg_bridge.dll", *FFMPEG_DLLS)
 WSL_POWERSHELL = Path("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
 SKIP_WIN_USERS = {"Public", "Default", "Default User", "All Users"}
 DEFAULT_INSTALL_SUBPATH = r"AppData\Local\Temp\miocube-manual-live"
+DEFAULT_PAIRS_FILE = ARTIFACTS / "tools/windows-pairs.json"
 
 
 @dataclass(frozen=True)
@@ -42,6 +45,98 @@ class WindowsTarget:
     name: str
     transport: str  # "wsl" or "ssh"
     ssh_host: str | None = None
+
+
+@dataclass(frozen=True)
+class HostBinding:
+    target: WindowsTarget
+    data_dir: str | None = None
+    install_dir: str | None = None
+
+
+def load_pairs(path: Path = DEFAULT_PAIRS_FILE) -> dict:
+    if not path.is_file():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"invalid pairs file (expected JSON object): {path}")
+    return data
+
+
+def save_pairs(pairs: dict, path: Path = DEFAULT_PAIRS_FILE) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(pairs, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def parse_host_spec(raw: str, default_install_dir: str | None = None) -> tuple[str, dict]:
+    if "=" not in raw:
+        raise ValueError(f"expected HOST=DATA_DIR[|INSTALL_DIR], got: {raw}")
+    host_name, rhs = raw.split("=", 1)
+    host = resolve_target(host_name).name
+    if "|" in rhs:
+        data_dir, install_dir = rhs.split("|", 1)
+    else:
+        data_dir, install_dir = rhs, default_install_dir
+    data_dir = data_dir.strip() or None
+    install_dir = install_dir.strip() if isinstance(install_dir, str) and install_dir.strip() else None
+    entry: dict[str, str] = {}
+    if data_dir:
+        entry["dataDir"] = data_dir
+    if install_dir:
+        entry["installDir"] = install_dir
+    return host, entry
+
+
+def resolve_bindings(
+    *,
+    pair: str | None,
+    hosts: str | None,
+    data_dir: str | None = None,
+    install_dir: str | None = None,
+    pairs_file: Path = DEFAULT_PAIRS_FILE,
+) -> list[HostBinding]:
+    if pair:
+        pairs = load_pairs(pairs_file)
+        if pair not in pairs:
+            known = ", ".join(sorted(pairs)) or "<none>"
+            raise ValueError(f"unknown pair {pair!r} in {pairs_file} (known: {known})")
+        entry = pairs[pair]
+        host_map = entry.get("hosts") if isinstance(entry, dict) else None
+        if not isinstance(host_map, dict) or not host_map:
+            raise ValueError(f"pair {pair!r} has no hosts defined in {pairs_file}")
+        bindings = []
+        for host_name, cfg in host_map.items():
+            cfg = cfg if isinstance(cfg, dict) else {}
+            bindings.append(
+                HostBinding(
+                    target=resolve_target(host_name),
+                    data_dir=data_dir if data_dir is not None else cfg.get("dataDir"),
+                    install_dir=install_dir if install_dir is not None else cfg.get("installDir"),
+                )
+            )
+        return bindings
+    targets = parse_targets(hosts or "main,laptop")
+    return [HostBinding(target=t, data_dir=data_dir, install_dir=install_dir) for t in targets]
+
+
+def prepare_deploy_binary(binary: Path, *, strip: bool, stage_dir: Path) -> tuple[Path, int, int, bool]:
+    source_bytes = binary.stat().st_size
+    if not strip:
+        return binary, source_bytes, source_bytes, False
+    strip_bin = shutil.which("llvm-strip") or shutil.which("x86_64-w64-mingw32-strip")
+    if strip_bin is None:
+        return binary, source_bytes, source_bytes, False
+    staged = stage_dir / binary.name
+    shutil.copy2(binary, staged)
+    proc = subprocess.run(
+        ["rtk", "proxy", strip_bin, "--strip-all", str(staged)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"strip failed ({strip_bin}): {(proc.stderr or proc.stdout).strip()}")
+    return staged, source_bytes, staged.stat().st_size, True
 
 
 def resolve_target(name: str) -> WindowsTarget:
@@ -98,14 +193,41 @@ def windows_to_wsl_path(win_path: str) -> Path:
 
 
 def detect_wsl_user_home() -> Path:
+    if WSL_POWERSHELL.is_file():
+        proc = subprocess.run(
+            ["rtk", "proxy", str(WSL_POWERSHELL), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$env:USERPROFILE"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        if proc.returncode == 0:
+            win_home = proc.stdout.strip().splitlines()[-1].strip() if proc.stdout.strip() else ""
+            if win_home:
+                return windows_to_wsl_path(win_home)
     users_dir = Path("/mnt/c/Users")
-    candidates = [
-        p for p in sorted(users_dir.iterdir())
-        if p.is_dir() and p.name not in SKIP_WIN_USERS and (p / "AppData/Local/Temp").is_dir()
-    ]
+    candidates = []
+    for p in sorted(users_dir.iterdir()):
+        try:
+            if p.is_dir() and p.name not in SKIP_WIN_USERS and (p / "AppData/Local/Temp").is_dir():
+                candidates.append(p)
+        except OSError:
+            continue
     if not candidates:
         raise RuntimeError("could not auto-detect Windows user directory under /mnt/c/Users")
     return candidates[0]
+
+
+STDIN_RUNNER_COMMAND = (
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+    "$OutputEncoding=[Text.Encoding]::UTF8;"
+    "$ErrorActionPreference='Stop';"
+    "$ProgressPreference='SilentlyContinue';"
+    "$b=[Console]::In.ReadToEnd().Trim();"
+    "$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b));"
+    "& ([scriptblock]::Create($s))"
+)
 
 
 def run_powershell(
@@ -115,11 +237,14 @@ def run_powershell(
     sta: bool = False,
     timeout: int = 120,
 ) -> subprocess.CompletedProcess[str]:
-    encoded = encode_powershell(script)
+    # Feed UTF-8 script as pure-ASCII Base64 on stdin so cmd.exe's 8191-char
+    # command-line limit and Windows OEM stdin codepage can never break execution.
+    payload_b64 = base64.b64encode(script.encode("utf-8")).decode("ascii") + "\n"
+    encoded_runner = base64.b64encode(STDIN_RUNNER_COMMAND.encode("utf-16le")).decode("ascii")
     ps_args = ["-NoLogo", "-NoProfile", "-NonInteractive"]
     if sta:
         ps_args.append("-Sta")
-    ps_args.extend(["-EncodedCommand", encoded])
+    ps_args.extend(["-EncodedCommand", encoded_runner])
     if target.transport == "wsl":
         if not WSL_POWERSHELL.is_file():
             raise RuntimeError(f"WSL Windows PowerShell not found at {WSL_POWERSHELL}")
@@ -127,7 +252,15 @@ def run_powershell(
     else:
         assert target.ssh_host is not None
         cmd = ["rtk", "proxy", "ssh", *SSH_OPTIONS, target.ssh_host, "powershell.exe", *ps_args]
-    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+    return subprocess.run(
+        cmd,
+        input=payload_b64,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
 
 
 def run_powershell_json(target: WindowsTarget, script: str, *, sta: bool = False, timeout: int = 120) -> dict:
@@ -253,10 +386,20 @@ def deploy_host(
         media_dest = dest_wsl / "media-runtime"
         media_dest.mkdir(parents=True, exist_ok=True)
         exe_dest = dest_wsl / "MioCube-Onboarding.exe"
-        exe_dest.write_bytes(binary.read_bytes())
+        if not (exe_dest.is_file() and sha256_file(exe_dest) == expected_sha):
+            if exe_dest.exists():
+                exe_dest.chmod(0o666)
+                exe_dest.unlink()
+            exe_dest.write_bytes(binary.read_bytes())
         for item in media_dir.iterdir():
             if item.is_file():
-                (media_dest / item.name).write_bytes(item.read_bytes())
+                dst = media_dest / item.name
+                if dst.is_file() and sha256_file(dst) == sha256_file(item):
+                    continue
+                if dst.exists():
+                    dst.chmod(0o666)
+                    dst.unlink()
+                dst.write_bytes(item.read_bytes())
         actual_sha = sha256_file(exe_dest)
         if actual_sha != expected_sha:
             raise RuntimeError(f"[main] SHA-256 mismatch after copy: {actual_sha} != {expected_sha}")
@@ -300,6 +443,9 @@ $installDir = {ps_quote(prep['installDir'])}
 try {{
     $zipHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($zipHash -ne {ps_quote(bundle_sha)}) {{ throw "bundle sha256 mismatch: $zipHash" }}
+    Get-ChildItem -LiteralPath $installDir -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {{
+        if ($_.IsReadOnly) {{ $_.IsReadOnly = $false }}
+    }}
     Expand-Archive -LiteralPath $zip -DestinationPath $installDir -Force
     $exeHash = (Get-FileHash -LiteralPath (Join-Path $installDir 'MioCube-Onboarding.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($exeHash -ne {ps_quote(expected_sha)}) {{ throw "exe sha256 mismatch: $exeHash" }}
@@ -399,21 +545,33 @@ def fetch_logs(
     kind: str,
     tail: int,
     event_filter: str | None,
+    pid: int | None = None,
 ) -> dict:
     prefix = "panic-*.log" if kind == "panic" else "link-*.log"
     data_expr = ps_quote(data_dir) if data_dir else "$null"
     event_expr = ps_quote(event_filter) if event_filter else "$null"
+    pid_expr = str(int(pid)) if pid is not None else "$null"
     ps = f"""
 $explicitDir = {data_expr}
 $eventFilter = {event_expr}
+$targetPid = {pid_expr}
 $roots = @()
 if ($explicitDir) {{
     $roots += $explicitDir
 }} else {{
-    $roots += (Join-Path $env:APPDATA 'org.miocube.onboarding')
-    Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA 'Temp') -Directory -Filter 'miocube-*' -ErrorAction SilentlyContinue | ForEach-Object {{
-        $roots += $_.FullName
-        $roots += (Join-Path $_.FullName 'appdata\\org.miocube.onboarding')
+    # Prefer --data-dir from any currently running MioCube-Onboarding.exe process.
+    Get-CimInstance Win32_Process -Filter "Name = 'MioCube-Onboarding.exe'" -ErrorAction SilentlyContinue | ForEach-Object {{
+        if ($_.CommandLine -and ($_.CommandLine -match '--data-dir\\s+(?:"([^"]+)"|(\\S+))')) {{
+            $d = if ($Matches[1]) {{ $Matches[1] }} else {{ $Matches[2] }}
+            if ($d -and ($roots -notcontains $d)) {{ $roots += $d }}
+        }}
+    }}
+    if ($roots.Count -eq 0) {{
+        $roots += (Join-Path $env:APPDATA 'org.miocube.onboarding')
+        Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA 'Temp') -Directory -Filter 'miocube-*' -ErrorAction SilentlyContinue | ForEach-Object {{
+            $roots += $_.FullName
+            $roots += (Join-Path $_.FullName 'appdata\\org.miocube.onboarding')
+        }}
     }}
 }}
 $candidates = @()
@@ -423,13 +581,30 @@ foreach ($r in $roots) {{
         $candidates += Get-ChildItem -LiteralPath $logDir -File -Filter {ps_quote(prefix)} -ErrorAction SilentlyContinue
     }}
 }}
-$latest = $candidates | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
-$panicCount = @($roots | ForEach-Object {{
+$latest = $null
+if ($targetPid -and $candidates.Count -gt 0) {{
+    $pidSuffix = '-' + $targetPid + '.log'
+    $latest = $candidates | Where-Object {{ $_.Name.EndsWith($pidSuffix, [StringComparison]::OrdinalIgnoreCase) }} | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+}}
+if (-not $latest) {{
+    $latest = $candidates | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+}}
+$panicFiles = @($roots | ForEach-Object {{
     $ld = Join-Path $_ 'logs'
     if (Test-Path -LiteralPath $ld) {{ Get-ChildItem -LiteralPath $ld -File -Filter 'panic-*.log' -ErrorAction SilentlyContinue }}
-}}).Count
+}})
+$panicCount = $panicFiles.Count
+$latestPanicUtc = if ($panicCount -gt 0) {{
+    ($panicFiles | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc.ToString('o')
+}} else {{ $null }}
 if (-not $latest) {{
-    [ordered]@{{ host = {ps_quote(target.name)}; logFile = $null; panicFileCount = $panicCount; lines = @() }} | ConvertTo-Json -Compress
+    [ordered]@{{
+        host = {ps_quote(target.name)}
+        logFile = $null
+        panicFileCount = $panicCount
+        latestPanicUtc = $latestPanicUtc
+        lines = @()
+    }} | ConvertTo-Json -Compress
     exit 0
 }}
 $fs = [IO.File]::Open($latest.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
@@ -453,12 +628,170 @@ for ($idx = $startIdx; $idx -lt $allLines.Count; $idx++) {{
 [ordered]@{{
     host = {ps_quote(target.name)}
     logFile = $latest.FullName
+    createdUtc = $latest.CreationTimeUtc.ToString('o')
     lastWriteUtc = $latest.LastWriteTimeUtc.ToString('o')
     panicFileCount = $panicCount
+    latestPanicUtc = $latestPanicUtc
     lines = $cleanLines
 }} | ConvertTo-Json -Compress -Depth 3
 """
     return run_powershell_json(target, ps, timeout=45)
+
+
+def summarize_link_log_lines(lines: list[str]) -> dict:
+    """Parse structured link-*.log JSON lines for active direct path & switch count."""
+    switches = 0
+    selected_kind = None
+    selected_path_id = None
+    address_scope = None
+    transport = None
+    min_rtt_us = None
+    rtt_us = None
+    peer_count = 0
+    peers_seen: set[str] = set()
+    for raw in lines:
+        raw = raw.strip()
+        if not raw.startswith("{"):
+            continue
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        peer = obj.get("peer")
+        if isinstance(peer, str) and peer:
+            peers_seen.add(peer)
+        event = obj.get("event")
+        result = obj.get("result")
+        detail = obj.get("detail") if isinstance(obj.get("detail"), dict) else {}
+        if (event == "member-path" and result == "selected") or event == "selected-path-changed":
+            switches += 1
+            selected_kind = detail.get("kind") or detail.get("toKind") or selected_kind
+            selected_path_id = detail.get("pathId") or detail.get("toPathId") or selected_path_id
+            if isinstance(detail.get("transport"), dict):
+                t = detail["transport"]
+                transport = t.get("transport") or transport
+                address_scope = t.get("addressScope") or t.get("ipScope") or detail.get("addressScope") or address_scope
+            elif detail.get("addressScope"):
+                address_scope = detail.get("addressScope")
+            stats = detail.get("stats") if isinstance(detail.get("stats"), dict) else {}
+            if stats.get("minRttUs") is not None:
+                min_rtt_us = stats.get("minRttUs")
+            if stats.get("rttUs") is not None:
+                rtt_us = stats.get("rttUs")
+        elif isinstance(detail.get("paths"), list):
+            for p in detail["paths"]:
+                if isinstance(p, dict) and p.get("selected"):
+                    selected_kind = p.get("kind") or selected_kind
+                    selected_path_id = p.get("pathId") or selected_path_id
+                    address_scope = p.get("addressScope") or address_scope
+                    if isinstance(p.get("transport"), dict):
+                        transport = p["transport"].get("transport") or transport
+                    stats = p.get("stats") if isinstance(p.get("stats"), dict) else {}
+                    if stats.get("minRttUs") is not None:
+                        min_rtt_us = stats.get("minRttUs")
+                    if stats.get("rttUs") is not None:
+                        rtt_us = stats.get("rttUs")
+    peer_count = len(peers_seen)
+    return {
+        "peersSeen": peer_count,
+        "pathSwitches": switches,
+        "selectedKind": selected_kind,
+        "selectedPathId": selected_path_id,
+        "addressScope": address_scope,
+        "transport": transport,
+        "minRttUs": min_rtt_us,
+        "rttUs": rtt_us,
+    }
+
+
+def evaluate_doctor_once(bindings: list[HostBinding]) -> dict:
+    with ThreadPoolExecutor(max_workers=len(bindings)) as pool:
+        st_futs = {
+            b.target.name: pool.submit(run_powershell_json, b.target, build_status_ps(b.install_dir), timeout=45)
+            for b in bindings
+        }
+        statuses = {name: fut.result() for name, fut in st_futs.items()}
+
+    log_futs = {}
+    with ThreadPoolExecutor(max_workers=len(bindings)) as pool:
+        for b in bindings:
+            st = statuses[b.target.name]
+            running = st.get("running") or []
+            pid = running[0].get("pid") if len(running) == 1 else None
+            log_futs[b.target.name] = pool.submit(
+                fetch_logs,
+                b.target,
+                data_dir=b.data_dir,
+                kind="link",
+                tail=200,
+                event_filter="member-path",
+                pid=pid,
+            )
+        logs = {name: fut.result() for name, fut in log_futs.items()}
+
+    issues: list[str] = []
+    hosts_report: dict[str, dict] = {}
+    shas: set[str] = set()
+    for b in bindings:
+        name = b.target.name
+        st = statuses[name]
+        lg = logs[name]
+        running = st.get("running") or []
+        media = set(st.get("mediaDlls") or [])
+        missing_media = sorted(set(REQUIRED_MEDIA_DLLS) - media)
+        sha = st.get("binarySha256")
+        if sha:
+            shas.add(sha)
+        else:
+            issues.append(f"[{name}] missing MioCube-Onboarding.exe")
+        if missing_media:
+            issues.append(f"[{name}] missing media DLLs: {', '.join(missing_media)}")
+        if len(running) != 1:
+            issues.append(f"[{name}] expected 1 running MioCube-Onboarding.exe, found {len(running)}")
+            pid, sid = None, None
+        else:
+            pid = running[0].get("pid")
+            sid = running[0].get("sessionId")
+            if not sid or sid == 0:
+                issues.append(f"[{name}] running in Session {sid} instead of interactive Session 1")
+
+        summary = summarize_link_log_lines(lg.get("lines") or [])
+        log_file = lg.get("logFile")
+        created_utc = lg.get("createdUtc")
+        latest_panic_utc = lg.get("latestPanicUtc")
+        new_panic = bool(created_utc and latest_panic_utc and latest_panic_utc >= created_utc)
+        if not log_file:
+            issues.append(f"[{name}] no link-*.log found for active run")
+        elif pid is not None and not str(log_file).lower().endswith(f"-{pid}.log"):
+            issues.append(f"[{name}] active PID {pid} has not produced its own link log yet (latest: {log_file})")
+        if new_panic:
+            issues.append(f"[{name}] new panic-*.log detected since launch ({latest_panic_utc})")
+        if summary["selectedKind"] != "direct":
+            issues.append(f"[{name}] selected path is {summary['selectedKind']!r}, not 'direct'")
+        hosts_report[name] = {
+            "pid": pid,
+            "sessionId": sid,
+            "interactiveSessionId": st.get("interactiveSessionId"),
+            "binarySha256": sha,
+            "mediaDllCount": len(media),
+            "logFile": log_file,
+            "newPanic": new_panic,
+            **summary,
+        }
+    if len(shas) > 1:
+        issues.append(f"binarySha256 mismatch across hosts: {sorted(shas)}")
+    return {"healthy": len(issues) == 0, "issues": issues, "hosts": hosts_report}
+
+
+def run_doctor(bindings: list[HostBinding], *, wait_direct: int) -> dict:
+    started = time.monotonic()
+    deadline = started + max(0, wait_direct)
+    last = evaluate_doctor_once(bindings)
+    while not last["healthy"] and time.monotonic() < deadline:
+        time.sleep(2.0)
+        last = evaluate_doctor_once(bindings)
+    last["elapsedSeconds"] = round(time.monotonic() - started, 2)
+    return last
 
 
 def exec_ps_on_host(
@@ -548,42 +881,68 @@ try {{
     return run_powershell_json(target, runner, timeout=timeout + 20)
 
 
+def add_target_args(p: argparse.ArgumentParser, *, with_install_dir: bool = True) -> None:
+    p.add_argument("--pair", help="named host/profile pair from .artifacts/tools/windows-pairs.json")
+    p.add_argument("--hosts", help="comma-separated targets (default: main,laptop when --pair is omitted)")
+    p.add_argument("--pairs-file", type=Path, default=DEFAULT_PAIRS_FILE, help=argparse.SUPPRESS)
+    if with_install_dir:
+        p.add_argument("--install-dir", help="Windows install directory override")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
 
+    pair_cmd = sub.add_parser("pair", help="manage local private host/profile pairs (.artifacts/tools/windows-pairs.json)")
+    pair_cmd.add_argument("--pairs-file", type=Path, default=DEFAULT_PAIRS_FILE, help=argparse.SUPPRESS)
+    pair_sub = pair_cmd.add_subparsers(dest="pair_action", required=True)
+    pair_sub.add_parser("list", help="list configured pairs")
+    pair_set = pair_sub.add_parser("set", help="define or update a named host/profile pair")
+    pair_set.add_argument("name", help="pair name (e.g. main-laptop, laptop-u22sz)")
+    pair_set.add_argument("--host-spec", action="append", required=True,
+                          help="HOST=DATA_DIR[|INSTALL_DIR] (repeatable)")
+    pair_set.add_argument("--install-dir", help="shared install directory for hosts in this pair")
+    pair_rm = pair_sub.add_parser("remove", help="delete a named pair")
+    pair_rm.add_argument("name")
+
     status = sub.add_parser("status", help="inspect Console Session 1, running PIDs, binary SHA-256, and profiles")
-    status.add_argument("--hosts", default="main,laptop", help="comma-separated targets (e.g. main,laptop,u22sz)")
-    status.add_argument("--install-dir", help="Windows install directory override")
+    add_target_args(status)
 
     deploy = sub.add_parser("deploy", help="stop old process and stage MioCube-Onboarding.exe + media-runtime DLLs")
-    deploy.add_argument("--hosts", default="main,laptop")
-    deploy.add_argument("--install-dir", help="Windows install directory override")
+    add_target_args(deploy)
     deploy.add_argument("--binary", type=Path, help="explicit MioCube-Onboarding.exe path")
     deploy.add_argument("--media-dir", type=Path, help="explicit media-runtime directory")
     mode = deploy.add_mutually_exclusive_group()
     mode.add_argument("--release", action="store_const", const="release", dest="mode")
     mode.add_argument("--debug", action="store_const", const="debug", dest="mode")
     deploy.set_defaults(mode="release")
+    deploy.add_argument("--strip", action="store_true", default=True,
+                        help="strip COFF symbols on a temporary staging copy before upload (default: true)")
+    deploy.add_argument("--no-strip", action="store_false", dest="strip",
+                        help="upload unstripped binary verbatim")
     deploy.add_argument("--start", action="store_true", help="launch into Console Session 1 immediately after deploy")
-    deploy.add_argument("--data-dir", help="optional --data-dir passed when --start is set")
+    deploy.add_argument("--data-dir", help="override --data-dir passed when --start is set")
 
     start = sub.add_parser("start", help="launch MioCube-Onboarding.exe into interactive Console Session 1")
-    start.add_argument("--hosts", default="main,laptop")
-    start.add_argument("--install-dir", help="Windows install directory override")
-    start.add_argument("--data-dir", help="Windows profile directory passed to --data-dir")
+    add_target_args(start)
+    start.add_argument("--data-dir", help="Windows profile directory override passed to --data-dir")
     start.add_argument("extra", nargs=argparse.REMAINDER, help="additional CLI flags after `--`")
 
     stop = sub.add_parser("stop", help="terminate running MioCube-Onboarding.exe processes cleanly")
-    stop.add_argument("--hosts", default="main,laptop")
-    stop.add_argument("--install-dir", help="only stop processes under this Windows directory")
+    add_target_args(stop)
 
     logs = sub.add_parser("logs", help="fetch latest link-*.log or panic-*.log lines")
-    logs.add_argument("--hosts", default="main,laptop")
-    logs.add_argument("--data-dir", help="specific Windows profile directory")
+    add_target_args(logs, with_install_dir=False)
+    logs.add_argument("--data-dir", help="specific Windows profile directory override")
     logs.add_argument("--kind", choices=("link", "panic"), default="link")
     logs.add_argument("--tail", type=int, default=40)
     logs.add_argument("--event", help="substring/event filter (e.g. link-throughput, selected-path-changed)")
+
+    doctor = sub.add_parser("doctor", help="verify Session 1 liveness, matching SHA-256, 0 new panics, and direct convergence")
+    add_target_args(doctor)
+    doctor.add_argument("--data-dir", help="specific Windows profile directory override")
+    doctor.add_argument("--wait-direct", type=int, default=15,
+                        help="seconds to wait for both hosts to converge to a direct path (default: 15)")
 
     exec_ps = sub.add_parser("exec-ps", help="run UTF-8-BOM PowerShell on a Windows host (optional Session 1 + STA)")
     exec_ps.add_argument("--host", required=True, help="single target (main, laptop, u22sz, ...)")
@@ -596,6 +955,25 @@ def main(argv: list[str] | None = None) -> int:
     exec_ps.add_argument("--timeout", type=int, default=90)
 
     args = parser.parse_args(argv)
+    if args.action == "pair":
+        pairs = load_pairs(args.pairs_file)
+        if args.pair_action == "list":
+            print(json.dumps(pairs, indent=2, ensure_ascii=False))
+            return 0
+        if args.pair_action == "set":
+            host_map = {}
+            for raw in args.host_spec:
+                h, cfg = parse_host_spec(raw, default_install_dir=args.install_dir)
+                host_map[h] = cfg
+            pairs[args.name] = {"hosts": host_map}
+            save_pairs(pairs, args.pairs_file)
+            print(json.dumps({args.name: pairs[args.name]}, indent=2, ensure_ascii=False))
+            return 0
+        removed = pairs.pop(args.name, None)
+        save_pairs(pairs, args.pairs_file)
+        print(json.dumps({"removed": args.name, "existed": removed is not None}, indent=2, ensure_ascii=False))
+        return 0
+
     if args.action == "exec-ps":
         target = resolve_target(args.host)
         body = args.code if args.code is not None else args.script.read_text(encoding="utf-8")
@@ -603,60 +981,78 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return int(result.get("exit") or 0)
 
-    targets = parse_targets(args.hosts)
+    bindings = resolve_bindings(
+        pair=args.pair,
+        hosts=args.hosts,
+        data_dir=getattr(args, "data_dir", None),
+        install_dir=getattr(args, "install_dir", None),
+        pairs_file=args.pairs_file,
+    )
     if args.action == "status":
-        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        with ThreadPoolExecutor(max_workers=len(bindings)) as pool:
             futures = {
-                t.name: pool.submit(run_powershell_json, t, build_status_ps(args.install_dir), timeout=45)
-                for t in targets
+                b.target.name: pool.submit(run_powershell_json, b.target, build_status_ps(b.install_dir), timeout=45)
+                for b in bindings
             }
             report = {name: fut.result() for name, fut in futures.items()}
     elif args.action == "stop":
-        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
-            futures = {t.name: pool.submit(stop_host, t, args.install_dir) for t in targets}
+        with ThreadPoolExecutor(max_workers=len(bindings)) as pool:
+            futures = {b.target.name: pool.submit(stop_host, b.target, b.install_dir) for b in bindings}
             report = {name: fut.result() for name, fut in futures.items()}
     elif args.action == "deploy":
-        binary = resolve_binary(args.mode, args.binary)
-        expected_sha = sha256_file(binary)
+        source_binary = resolve_binary(args.mode, args.binary)
         media_dir = ensure_media_runtime(args.media_dir)
-        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
-            futures = {
-                t.name: pool.submit(deploy_host, t, binary, expected_sha, media_dir, args.install_dir)
-                for t in targets
-            }
-            report = {name: fut.result() for name, fut in futures.items()}
+        with tempfile.TemporaryDirectory(prefix="miocube-strip-stage-") as strip_tmp:
+            deploy_bin, src_bytes, dep_bytes, was_stripped = prepare_deploy_binary(
+                source_binary, strip=args.strip, stage_dir=Path(strip_tmp)
+            )
+            expected_sha = sha256_file(deploy_bin)
+            with ThreadPoolExecutor(max_workers=len(bindings)) as pool:
+                futures = {
+                    b.target.name: pool.submit(deploy_host, b.target, deploy_bin, expected_sha, media_dir, b.install_dir)
+                    for b in bindings
+                }
+                report = {name: fut.result() for name, fut in futures.items()}
+            for item in report.values():
+                item["sourceBytes"] = src_bytes
+                item["deployedBytes"] = dep_bytes
+                item["stripped"] = was_stripped
         if args.start:
-            with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            with ThreadPoolExecutor(max_workers=len(bindings)) as pool:
                 started = {
-                    t.name: pool.submit(
-                        start_host, t, install_dir=args.install_dir, data_dir=args.data_dir, extra_args=[]
+                    b.target.name: pool.submit(
+                        start_host, b.target, install_dir=b.install_dir, data_dir=b.data_dir, extra_args=[]
                     )
-                    for t in targets
+                    for b in bindings
                 }
                 for name, fut in started.items():
                     report[name]["started"] = fut.result()
     elif args.action == "start":
         extra = args.extra[1:] if args.extra[:1] == ["--"] else args.extra
-        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        with ThreadPoolExecutor(max_workers=len(bindings)) as pool:
             futures = {
-                t.name: pool.submit(
-                    start_host, t, install_dir=args.install_dir, data_dir=args.data_dir, extra_args=extra
+                b.target.name: pool.submit(
+                    start_host, b.target, install_dir=b.install_dir, data_dir=b.data_dir, extra_args=extra
                 )
-                for t in targets
+                for b in bindings
             }
             report = {name: fut.result() for name, fut in futures.items()}
+    elif args.action == "doctor":
+        report = run_doctor(bindings, wait_direct=args.wait_direct)
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0 if report["healthy"] else 1
     else:
-        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        with ThreadPoolExecutor(max_workers=len(bindings)) as pool:
             futures = {
-                t.name: pool.submit(
+                b.target.name: pool.submit(
                     fetch_logs,
-                    t,
-                    data_dir=args.data_dir,
+                    b.target,
+                    data_dir=b.data_dir,
                     kind=args.kind,
                     tail=args.tail,
                     event_filter=args.event,
                 )
-                for t in targets
+                for b in bindings
             }
             report = {name: fut.result() for name, fut in futures.items()}
 

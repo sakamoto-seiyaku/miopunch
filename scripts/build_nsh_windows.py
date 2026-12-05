@@ -2,9 +2,11 @@
 """Build or check MioCube-Onboarding.exe (x86_64-pc-windows-gnu) on the host via MinGW + lld."""
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import time
 
 from cargo_cache import (
@@ -17,8 +19,12 @@ from cargo_cache import (
     cache_lease,
     cargo_command,
     disk_state,
+    ensure_worktree_allowed,
+    summarize_failure_tail,
 )
 from pin_artifact import sha256
+
+DEFAULT_JOBS = max(1, min(os.cpu_count() or 4, 6))
 
 
 def require_mingw_tools() -> None:
@@ -36,7 +42,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, help="optional receipt directory (defaults to rotating .artifacts/receipts/)")
     parser.add_argument("--max-cache-gib", type=float, help="override MIOPUNCH_MAX_CACHE_GIB")
-    parser.add_argument("--jobs", type=int, default=3)
+    parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS,
+                        help=f"parallel rustc jobs (default: {DEFAULT_JOBS})")
+    parser.add_argument("--allow-worktree-build", action="store_true",
+                        help="explicitly allow running cargo from a linked git worktree")
     parser.add_argument("--with-share-shell", action="store_true",
                         help="also build/check platform/windows-share-shell (miocube_share_shell.dll)")
     mode = parser.add_mutually_exclusive_group()
@@ -46,6 +55,7 @@ def main() -> int:
     parser.set_defaults(mode="debug")
     args = parser.parse_args()
 
+    ensure_worktree_allowed(allow_worktree=args.allow_worktree_build)
     require_mingw_tools()
     target = (ROOT / "target").resolve()
     env = build_environment(target)
@@ -120,6 +130,12 @@ def main() -> int:
             "receipt": str(output / "receipt.json"),
         }
         (output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        if proc.returncode != 0:
+            err_log = output / ("share-shell.stderr.log" if (output / "share-shell.stderr.log").is_file() else "cargo.stderr.log")
+            out_log = output / ("share-shell.jsonl" if (output / "share-shell.jsonl").is_file() else "cargo.jsonl")
+            tail = summarize_failure_tail(err_log, out_log)
+            if tail:
+                print(tail, file=sys.stderr)
         print(json.dumps(receipt))
         return proc.returncode
 

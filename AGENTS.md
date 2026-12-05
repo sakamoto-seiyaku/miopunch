@@ -1,5 +1,3 @@
-@/home/js/.codex/RTK.md
-
 # miopunch agent rules
 
 Use **MioCube** in product interfaces and documents. Keep `miopunch` for the
