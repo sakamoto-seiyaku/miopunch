@@ -380,6 +380,7 @@ impl RestrictedBuilder {
             admission,
             fallback,
             self.inner.restricted_data_custom_transports.take(),
+            self.inner.member_standby_recycle_grace.take(),
             retention,
             self.admission_timeout,
         );

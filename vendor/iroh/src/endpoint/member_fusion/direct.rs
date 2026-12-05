@@ -1,7 +1,7 @@
 //! Validate new carriers on the already admitted QUIC connection.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, VecDeque},
     io,
     sync::{Arc, Mutex},
 };
@@ -24,6 +24,7 @@ use crate::{
 
 const PREFACE: &[u8] = b"iroh/member-direct/2\0";
 const MAX_CANDIDATES: usize = 2;
+const MAX_VERIFIED_DIRECT_HINTS: usize = 16;
 const MAX_DIRECT_ADDRESS: usize = 32;
 const MAX_OFFER_ADDRESS: usize = 64;
 const EXCHANGE_LIMIT: Duration = Duration::from_secs(6);
@@ -35,7 +36,10 @@ enum PeerOffer {
 }
 
 enum CandidateCompletion {
-    Address,
+    Address {
+        address: TransportAddr,
+        verified: bool,
+    },
     Traversal(io::Result<()>),
 }
 
@@ -684,26 +688,108 @@ async fn watch(
         let mut paths = connection.paths_stream();
         let mut generation = candidates.endpoint.udp_network_generation();
         let mut attempted = BTreeSet::new();
+        let mut verified_direct_hints: VecDeque<TransportAddr> = VecDeque::new();
+        let mut in_flight_addrs = BTreeSet::new();
+        let mut redial_queue = VecDeque::new();
+        let mut redial_backoff: HashMap<TransportAddr, (u32, time::Instant)> = HashMap::new();
         let mut in_flight: FuturesUnordered<BoxFuture<'_, CandidateCompletion>> =
             FuturesUnordered::new();
         let mut healthy_direct = candidates.healthy_direct.clone();
+        let mut business_activity = candidates.activity.business_activity();
+        let mut concurrent_business = candidates.activity.concurrent_business();
         let mut traversal_running = false;
         let mut traversal_interval = None;
         let mut next_traversal = None;
         let mut traversal_failures = 0;
         let mut previously_active = false;
         let mut previously_qualified = false;
+        let mut previously_business = *business_activity.borrow();
+        let mut previously_concurrent = *concurrent_business.borrow();
+        let mut previously_healthy_direct = *healthy_direct.borrow();
         loop {
             let has_slot = in_flight.len() < MAX_CANDIDATES;
             let active = *activity.borrow_and_update();
+            let business_now = *business_activity.borrow_and_update();
+            let concurrent_now = *concurrent_business.borrow_and_update();
+            let healthy_now = *healthy_direct.borrow_and_update();
             let now = time::Instant::now();
             let current = candidates.endpoint.udp_network_generation();
             if generation != current {
                 generation = current;
                 attempted.clear();
+                verified_direct_hints.clear();
+                redial_queue.clear();
+                redial_backoff.clear();
                 traversal_failures = 0;
                 next_traversal = traversal_interval.map(|_| now);
             }
+            let business_reopened = business_now && !previously_business;
+            let concurrent_started = concurrent_now && !previously_concurrent;
+            let healthy_dropped = previously_healthy_direct && !healthy_now;
+            previously_business = business_now;
+            previously_concurrent = concurrent_now;
+            previously_healthy_direct = healthy_now;
+
+            let mut next_redial_wake: Option<time::Instant> = None;
+            if candidates.dialer {
+                for path in connection.paths().iter() {
+                    let addr = path.remote_addr();
+                    if matches!(addr, TransportAddr::Custom(custom) if candidates.direct == Some(custom.id()))
+                        && path.stats().acknowledgment.is_some()
+                        && candidates.permits(addr)
+                    {
+                        record_verified_direct_hint(
+                            &mut verified_direct_hints,
+                            &mut redial_backoff,
+                            addr.clone(),
+                        );
+                    }
+                }
+            }
+            if candidates.dialer
+                && !verified_direct_hints.is_empty()
+                && (business_reopened || concurrent_started || !healthy_now)
+            {
+                let open_paths = connection.paths();
+                for hint in &verified_direct_hints {
+                    if !candidates.permits(hint)
+                        || in_flight_addrs.contains(hint)
+                        || redial_queue.contains(hint)
+                        || open_paths.iter().any(|path| path.remote_addr() == hint)
+                    {
+                        continue;
+                    }
+                    if business_reopened || concurrent_started || healthy_dropped {
+                        redial_backoff.remove(hint);
+                    }
+                    if let Some((_, due)) = redial_backoff.get(hint)
+                        && *due > now
+                    {
+                        next_redial_wake = Some(match next_redial_wake {
+                            Some(existing) => existing.min(*due),
+                            None => *due,
+                        });
+                        continue;
+                    }
+                    attempted.remove(hint);
+                    redial_queue.push_back(hint.clone());
+                }
+            }
+            if has_slot && let Some(address) = redial_queue.pop_front() {
+                if candidates.permits(&address) && attempted.insert(address.clone()) {
+                    in_flight_addrs.insert(address.clone());
+                    in_flight.push(
+                        async {
+                            let verified =
+                                process_candidate(&connection, &candidates, address.clone()).await;
+                            CandidateCompletion::Address { address, verified }
+                        }
+                        .boxed(),
+                    );
+                    continue;
+                }
+            }
+
             let can_traverse = active && traversal_interval.is_some();
             let qualified = can_traverse && candidates.has_qualified_direct();
             if can_traverse && (!previously_active || (previously_qualified && !qualified)) {
@@ -734,28 +820,60 @@ async fn watch(
                     continue;
                 }
             }
+            if let Some(redial_due) = next_redial_wake {
+                wake_at = Some(match wake_at {
+                    Some(existing) => existing.min(redial_due),
+                    None => redial_due,
+                });
+            }
             let offer = tokio::select! {
                 biased;
                 _ = candidates.endpoint.inner.wait_network_generation_change(&generation) => continue,
                 Ok(()) = activity.changed() => continue,
+                Ok(()) = business_activity.changed() => continue,
+                Ok(()) = concurrent_business.changed() => continue,
                 Ok(()) = healthy_direct.changed() => continue,
-                Some(_) = paths.next(), if can_traverse => continue,
+                Some(_) = paths.next(), if can_traverse || candidates.dialer => continue,
                 Some(result) = in_flight.next() => {
-                    if let CandidateCompletion::Traversal(result) = result {
-                        traversal_running = false;
-                        match result {
-                            Ok(()) => {
-                                traversal_failures = 0;
-                                next_traversal = None;
-                                previously_qualified = candidates.has_qualified_direct();
-                            }
-                            Err(error) => {
-                                let mut delay = traversal_interval.expect("running TCP traversal interval");
-                                if error.kind() != io::ErrorKind::WouldBlock {
-                                    traversal_failures = (traversal_failures + 1).min(5);
-                                    delay *= 1 << traversal_failures;
+                    match result {
+                        CandidateCompletion::Address { address, verified } => {
+                            in_flight_addrs.remove(&address);
+                            if candidates.dialer
+                                && matches!(&address, TransportAddr::Custom(custom) if candidates.direct == Some(custom.id()))
+                            {
+                                if verified {
+                                    record_verified_direct_hint(
+                                        &mut verified_direct_hints,
+                                        &mut redial_backoff,
+                                        address.clone(),
+                                    );
+                                    redial_backoff.remove(&address);
+                                } else if verified_direct_hints.contains(&address) {
+                                    let failures = redial_backoff
+                                        .get(&address)
+                                        .map_or(1, |(count, _)| (*count + 1).min(5));
+                                    let delay = Duration::from_secs(1 << (failures - 1));
+                                    redial_backoff
+                                        .insert(address, (failures, time::Instant::now() + delay));
                                 }
-                                next_traversal = Some(time::Instant::now() + delay);
+                            }
+                        }
+                        CandidateCompletion::Traversal(result) => {
+                            traversal_running = false;
+                            match result {
+                                Ok(()) => {
+                                    traversal_failures = 0;
+                                    next_traversal = None;
+                                    previously_qualified = candidates.has_qualified_direct();
+                                }
+                                Err(error) => {
+                                    let mut delay = traversal_interval.expect("running TCP traversal interval");
+                                    if error.kind() != io::ErrorKind::WouldBlock {
+                                        traversal_failures = (traversal_failures + 1).min(5);
+                                        delay *= 1 << traversal_failures;
+                                    }
+                                    next_traversal = Some(time::Instant::now() + delay);
+                                }
                             }
                         }
                     }
@@ -778,10 +896,12 @@ async fn watch(
                 if traversal_interval.is_some() {
                     next_traversal.get_or_insert(now);
                 }
+                in_flight_addrs.insert(address.clone());
                 in_flight.push(
                     async {
-                        process_candidate(&connection, &candidates, address).await;
-                        CandidateCompletion::Address
+                        let verified =
+                            process_candidate(&connection, &candidates, address.clone()).await;
+                        CandidateCompletion::Address { address, verified }
                     }
                     .boxed(),
                 );
@@ -798,7 +918,7 @@ async fn process_candidate(
     connection: &Connection,
     candidates: &PathCandidates,
     address: TransportAddr,
-) {
+) -> bool {
     if candidates.dialer {
         let fusion = candidates
             .endpoint
@@ -814,10 +934,10 @@ async fn process_candidate(
             let mut retrying = false;
             loop {
                 if retrying && activity.wait_for(|active| *active).await.is_err() {
-                    return;
+                    return false;
                 }
                 if !candidates.permits(&address) {
-                    return;
+                    return false;
                 }
                 let active = *activity.borrow_and_update();
                 let result = tokio::select! { biased;
@@ -833,8 +953,8 @@ async fn process_candidate(
                         ).await
                     } => result,
                 };
-                if !matches!(result, Ok(Err(error)) if error.kind() == io::ErrorKind::WouldBlock) {
-                    return;
+                if !matches!(result, Ok(Err(ref error)) if error.kind() == io::ErrorKind::WouldBlock) {
+                    return matches!(result, Ok(Ok(true)));
                 }
                 // Identifier pressure has not consumed this candidate. Release
                 // its node position before pacing another try on this same M.
@@ -844,9 +964,9 @@ async fn process_candidate(
             }
         };
         tokio::select! { biased;
-            _ = fusion.shutdown.cancelled() => {},
-            _ = candidates.endpoint.inner.wait_network_generation_change(&generation) => {},
-            _ = validate_known => {},
+            _ = fusion.shutdown.cancelled() => false,
+            _ = candidates.endpoint.inner.wait_network_generation_change(&generation) => false,
+            verified = validate_known => verified,
         }
         // `watch` owns original-connection close cancellation, including a
         // candidate still waiting for a building position or identifier retry.
@@ -860,6 +980,9 @@ async fn process_candidate(
             send_offer(connection, vec![local], MAX_OFFER_ADDRESS, false),
         )
         .await;
+        false
+    } else {
+        false
     }
 }
 
@@ -932,7 +1055,7 @@ async fn validate(
     candidates: &PathCandidates,
     connection: &Connection,
     remote: TransportAddr,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let endpoint = &candidates.endpoint;
     let Some(candidate) = endpoint
         .inner
@@ -944,7 +1067,9 @@ async fn validate(
         )
         .await?
     else {
-        return Ok(());
+        return Ok(connection.paths().iter().any(|path| {
+            path.remote_addr() == &remote && path.stats().acknowledgment.is_some()
+        }));
     };
     let mut paths = connection.paths_stream();
     let probe = loop {
@@ -975,6 +1100,22 @@ async fn validate(
             .await
     {
         candidate.retain();
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
+}
+
+fn record_verified_direct_hint(
+    hints: &mut VecDeque<TransportAddr>,
+    backoff: &mut HashMap<TransportAddr, (u32, time::Instant)>,
+    addr: TransportAddr,
+) {
+    if let Some(pos) = hints.iter().position(|existing| existing == &addr) {
+        hints.remove(pos);
+    } else if hints.len() >= MAX_VERIFIED_DIRECT_HINTS
+        && let Some(evicted) = hints.pop_front()
+    {
+        backoff.remove(&evicted);
+    }
+    hints.push_back(addr);
 }

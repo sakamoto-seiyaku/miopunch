@@ -5,7 +5,7 @@ use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr,
     endpoint::{
         AdmissionOutcome, ConnectingError, Connection, ControlConfirmation, ControlConnection,
-        EndpointAdmission, MemberFusionAdmission, PortmapperConfig, presets,
+        EndpointAdmission, MemberDirectPaths, MemberFusionAdmission, PortmapperConfig, presets,
     },
 };
 use miopunch_native_probe::control_protocol::AuthenticatedControl;
@@ -965,6 +965,531 @@ async fn normal_cli_starts_with_tcp_only_and_exits_on_interrupt() {
     };
     assert!(status.success());
     eprintln!("MIO40_CLI tcp_only_ready={address} interrupt_exit=0");
+}
+
+#[derive(Debug)]
+struct MemberUdpAndTcp(EndpointId);
+
+impl MemberFusionAdmission for MemberUdpAndTcp {
+    async fn authorize(&self, control: &ControlConnection) -> io::Result<ControlConfirmation> {
+        assert_eq!(control.remote_id(), self.0);
+        Ok(ControlConfirmation::new(async { Ok(()) }))
+    }
+
+    fn is_current(&self, control: &ControlConnection) -> bool {
+        control.remote_id() == self.0
+    }
+
+    fn permits_data_path(&self, remote: &TransportAddr) -> bool {
+        matches!(remote, TransportAddr::Ip(_))
+            || matches!(remote, TransportAddr::Custom(addr) if addr.id() == DATA_TRANSPORT_ID)
+    }
+
+    fn custom_data_transports(&self) -> Vec<u64> {
+        vec![DATA_TRANSPORT_ID]
+    }
+
+    fn member_direct(&self) -> Option<&dyn MemberDirectPaths> {
+        Some(self)
+    }
+}
+
+impl MemberDirectPaths for MemberUdpAndTcp {
+    fn transport_id(&self) -> u64 {
+        DATA_TRANSPORT_ID
+    }
+
+    fn permits_candidate(&self, address: &iroh_base::CustomAddr) -> bool {
+        address.id() == DATA_TRANSPORT_ID
+    }
+}
+
+#[tokio::test]
+async fn member_direct_tcp_bulk_unidirectional_transfer_and_primary_stays_alive_past_standby_grace()
+{
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let [left, right] = std::array::from_fn(|_| SecretKey::generate());
+        let left_id = left.public();
+        let right_id = right.public();
+        let client_traffic = Arc::new(Traffic::default());
+        let server_traffic = Arc::new(Traffic::default());
+        let client_tcp = Arc::new(TcpTransport::new(
+            Ipv4Addr::LOCALHOST,
+            client_traffic.clone(),
+        ));
+        let server_tcp = Arc::new(TcpTransport::new(
+            Ipv4Addr::LOCALHOST,
+            server_traffic.clone(),
+        ));
+        let grace = Duration::from_millis(500);
+
+        let (client, client_members) = Endpoint::builder(presets::Minimal)
+            .secret_key(left)
+            .portmapper_config(PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .clear_relay_transports()
+            .add_custom_transport(client_tcp.clone())
+            .restricted_data_custom_transports(vec![DATA_TRANSPORT_ID])
+            .member_standby_recycle_grace(grace)
+            .alpns(vec![DEDICATED.to_vec()])
+            .restricted(DedicatedTcp(right_id))
+            .bind_with_member_fusion(SHARED, MemberTcp(right_id), Duration::from_secs(5))
+            .await
+            .unwrap();
+        let (server, server_members) = Endpoint::builder(presets::Minimal)
+            .secret_key(right)
+            .portmapper_config(PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .clear_relay_transports()
+            .add_custom_transport(server_tcp.clone())
+            .restricted_data_custom_transports(vec![DATA_TRANSPORT_ID])
+            .member_standby_recycle_grace(grace)
+            .alpns(vec![DEDICATED.to_vec()])
+            .restricted(DedicatedTcp(left_id))
+            .bind_with_member_fusion(SHARED, MemberTcp(left_id), Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let target = EndpointAddr::new(right_id)
+            .with_addrs(server.custom_addrs().into_iter().map(TransportAddr::Custom));
+        let (outbound, accepted) = tokio::join!(client_members.connect(target), async {
+            server.accept().await.unwrap().await
+        });
+        let outbound = outbound.unwrap();
+        let _ = accepted.unwrap();
+        let inbound = server_members.accept().await.unwrap().unwrap();
+
+        // Phase 1: High-throughput unidirectional bulk transfer (4 MiB) with zero reverse app writes.
+        const BULK_BYTES: usize = 4 * 1024 * 1024;
+        const CHUNK_SIZE: usize = 64 * 1024;
+        let expected_bulk: Vec<u8> = (0..BULK_BYTES).map(|i| (i % 251) as u8).collect();
+        let send_bulk = expected_bulk.clone();
+        let (sent_ok, recv_bulk) = tokio::join!(
+            async {
+                let mut stream = outbound.open_bi().await.unwrap();
+                let (send, _recv) = stream.streams();
+                for chunk in send_bulk.chunks(CHUNK_SIZE) {
+                    send.write_all(chunk).await.unwrap();
+                }
+                send.finish().unwrap();
+                send.stopped().await.unwrap();
+            },
+            async {
+                let mut stream = inbound.accept_bi().await.unwrap();
+                let (_send, recv) = stream.streams();
+                recv.read_to_end(BULK_BYTES + 1024).await.unwrap()
+            }
+        );
+        let () = sent_ok;
+        assert_eq!(recv_bulk.len(), BULK_BYTES);
+        assert_eq!(recv_bulk, expected_bulk);
+
+        // Phase 2: Sustained unidirectional stream strictly exceeding 20s (22s total) with
+        // zero reverse application stream writes (receiver never writes to its send half).
+        const TICKS: usize = 44;
+        const TICK_BYTES: usize = 4096;
+        let phase2_started = tokio::time::Instant::now();
+        let ((), received_ticks) = tokio::join!(
+            async {
+                let mut stream = outbound.open_bi().await.unwrap();
+                let (send, _recv) = stream.streams();
+                for tick in 0..TICKS {
+                    let payload = vec![(tick % 251) as u8; TICK_BYTES];
+                    send.write_all(&payload).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                send.finish().unwrap();
+                send.stopped().await.unwrap();
+            },
+            async {
+                let mut stream = inbound.accept_bi().await.unwrap();
+                let (_send, recv) = stream.streams();
+                recv.read_to_end(TICKS * TICK_BYTES + 1024).await.unwrap()
+            }
+        );
+        assert!(
+            phase2_started.elapsed() > Duration::from_secs(20),
+            "AC2 sustained unidirectional transfer must exceed 20s, actual={:?}",
+            phase2_started.elapsed()
+        );
+        assert_eq!(received_ticks.len(), TICKS * TICK_BYTES);
+        for tick in 0..TICKS {
+            let slice = &received_ticks[tick * TICK_BYTES..(tick + 1) * TICK_BYTES];
+            assert!(slice.iter().all(|&b| b == (tick % 251) as u8));
+        }
+
+        // Phase 3: When direct TCP is itself the primary path, remaining idle past the standby
+        // grace period must NOT recycle or close the TCP path or its underlying circuit.
+        tokio::time::sleep(grace * 3).await;
+        assert!(outbound.close_reason().is_none());
+        assert!(
+            outbound.paths().iter().any(|path| path.is_selected()
+                && matches!(path.remote_addr(), TransportAddr::Custom(addr)
+                    if addr.id() == DATA_TRANSPORT_ID)),
+            "primary direct TCP path must stay selected after standby grace"
+        );
+        let total_exits = |t: &Traffic| {
+            t.closed_circuits.load(std::sync::atomic::Ordering::Relaxed)
+                + t.cancelled_circuits.load(std::sync::atomic::Ordering::Relaxed)
+                + t.failed_circuits.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert_eq!(
+            total_exits(&client_traffic),
+            0,
+            "primary direct TCP circuit on client must remain open without disconnect"
+        );
+        assert_eq!(
+            total_exits(&server_traffic),
+            0,
+            "primary direct TCP circuit on server must remain open without disconnect"
+        );
+        #[cfg(feature = "nat-lab-test-hooks")]
+        {
+            assert_eq!(
+                client_tcp.active_circuits(),
+                1,
+                "primary direct TCP circuit on client must remain open"
+            );
+            assert_eq!(
+                server_tcp.active_circuits(),
+                1,
+                "primary direct TCP circuit on server must remain open"
+            );
+        }
+
+        // Confirm traffic still flows cleanly after standby wait.
+        tokio::join!(
+            async {
+                let mut stream = outbound.open_bi().await.unwrap();
+                let (send, recv) = stream.streams();
+                send.write_all(b"post-idle-ping").await.unwrap();
+                send.finish().unwrap();
+                assert_eq!(recv.read_to_end(64).await.unwrap(), b"post-idle-pong");
+            },
+            async {
+                let mut stream = inbound.accept_bi().await.unwrap();
+                let (send, recv) = stream.streams();
+                assert_eq!(recv.read_to_end(64).await.unwrap(), b"post-idle-ping");
+                send.write_all(b"post-idle-pong").await.unwrap();
+                send.finish().unwrap();
+                send.stopped().await.unwrap();
+            }
+        );
+
+        tokio::join!(client_members.close(), server_members.close());
+    })
+    .await
+    .expect("bulk direct TCP transfer and primary retention past standby grace");
+}
+
+#[tokio::test]
+async fn member_standby_recycles_idle_secondary_tcp_closes_sockets_and_redials_from_retained_hint()
+{
+    tokio::time::timeout(Duration::from_secs(25), async {
+        use std::sync::atomic::Ordering;
+        let [left, right] = std::array::from_fn(|_| SecretKey::generate());
+        let left_id = left.public();
+        let right_id = right.public();
+        let client_traffic = Arc::new(Traffic::default());
+        let server_traffic = Arc::new(Traffic::default());
+        let client_tcp = Arc::new(TcpTransport::new(
+            Ipv4Addr::LOCALHOST,
+            client_traffic.clone(),
+        ));
+        let server_tcp = Arc::new(TcpTransport::new(
+            Ipv4Addr::LOCALHOST,
+            server_traffic.clone(),
+        ));
+        let grace = Duration::from_millis(600);
+        let total_exits = |t: &Traffic| {
+            t.closed_circuits.load(Ordering::Relaxed)
+                + t.cancelled_circuits.load(Ordering::Relaxed)
+                + t.failed_circuits.load(Ordering::Relaxed)
+        };
+
+        let (client, client_members) = Endpoint::builder(presets::Minimal)
+            .secret_key(left)
+            .portmapper_config(PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .clear_relay_transports()
+            .add_custom_transport(client_tcp.clone())
+            .restricted_data_custom_transports(vec![DATA_TRANSPORT_ID])
+            .member_standby_recycle_grace(grace)
+            .alpns(vec![DEDICATED.to_vec()])
+            .restricted(DedicatedTcp(right_id))
+            .bind_with_member_fusion(SHARED, MemberUdpAndTcp(right_id), Duration::from_secs(5))
+            .await
+            .unwrap();
+        let (server, server_members) = Endpoint::builder(presets::Minimal)
+            .secret_key(right)
+            .portmapper_config(PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .clear_relay_transports()
+            .add_custom_transport(server_tcp.clone())
+            .restricted_data_custom_transports(vec![DATA_TRANSPORT_ID])
+            .member_standby_recycle_grace(grace)
+            .alpns(vec![DEDICATED.to_vec()])
+            .restricted(DedicatedTcp(left_id))
+            .bind_with_member_fusion(SHARED, MemberUdpAndTcp(left_id), Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let mut target_addrs: Vec<TransportAddr> = server
+            .bound_sockets()
+            .into_iter()
+            .map(TransportAddr::Ip)
+            .collect();
+        target_addrs.extend(server.custom_addrs().into_iter().map(TransportAddr::Custom));
+        assert!(target_addrs.iter().any(TransportAddr::is_ip));
+        assert!(target_addrs.iter().any(|addr| {
+            matches!(addr, TransportAddr::Custom(custom) if custom.id() == DATA_TRANSPORT_ID)
+        }));
+        let target = EndpointAddr::new(right_id).with_addrs(target_addrs);
+
+        let (outbound, accepted) = tokio::join!(client_members.connect(target), async {
+            server.accept().await.unwrap().await
+        });
+        let outbound = outbound.unwrap();
+        let _ = accepted.unwrap();
+        let inbound = server_members.accept().await.unwrap().unwrap();
+
+        let has_selected_udp = |conn: &iroh::endpoint::MemberConnection| {
+            conn.paths()
+                .iter()
+                .any(|p| p.is_selected() && p.remote_addr().is_ip())
+        };
+        let has_tcp_path = |conn: &iroh::endpoint::MemberConnection| {
+            conn.paths().iter().any(|p| {
+                matches!(p.remote_addr(), TransportAddr::Custom(c) if c.id() == DATA_TRANSPORT_ID)
+            })
+        };
+
+        // Hold an initial business stream briefly so both primary UDP and secondary direct TCP
+        // paths come online and get acknowledged/recorded as verified hints.
+        let (biz_out, biz_in) = tokio::join!(outbound.open_bi(), inbound.accept_bi());
+        let mut biz_out = biz_out.unwrap();
+        let mut biz_in = biz_in.unwrap();
+        tokio::join!(
+            async {
+                biz_out.streams().0.write_all(b"warm").await.unwrap();
+            },
+            async {
+                let mut buf = [0u8; 4];
+                biz_in.streams().1.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"warm");
+            }
+        );
+
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < ready_deadline {
+            if has_selected_udp(&outbound)
+                && has_tcp_path(&outbound)
+                && client_traffic.sent_packets.load(Ordering::Relaxed) > 0
+                && server_traffic.received_packets.load(Ordering::Relaxed) > 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            has_selected_udp(&outbound),
+            "expected healthy native UDP to be selected as primary path"
+        );
+        assert!(
+            has_tcp_path(&outbound),
+            "expected secondary direct TCP path to open during active business"
+        );
+        assert_eq!(total_exits(&client_traffic), 0);
+        assert_eq!(total_exits(&server_traffic), 0);
+        #[cfg(feature = "nat-lab-test-hooks")]
+        {
+            assert_eq!(client_tcp.active_circuits(), 1);
+            assert_eq!(server_tcp.active_circuits(), 1);
+        }
+
+        // While an ordinary business stream remains active past the standby grace period,
+        // the secondary direct TCP path and its underlying socket must NOT be recycled.
+        tokio::time::sleep(grace * 2).await;
+        tokio::join!(
+            async {
+                biz_out.streams().0.write_all(b"busy").await.unwrap();
+            },
+            async {
+                let mut buf = [0u8; 4];
+                biz_in.streams().1.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"busy");
+            }
+        );
+        assert!(
+            has_selected_udp(&outbound),
+            "primary UDP path must stay selected during active business"
+        );
+        assert!(
+            has_tcp_path(&outbound),
+            "secondary direct TCP path must NOT be recycled while ordinary business is active"
+        );
+        assert_eq!(
+            total_exits(&client_traffic),
+            0,
+            "client TCP circuit must stay open while ordinary business is active"
+        );
+        assert_eq!(
+            total_exits(&server_traffic),
+            0,
+            "server TCP circuit must stay open while ordinary business is active"
+        );
+        #[cfg(feature = "nat-lab-test-hooks")]
+        {
+            assert_eq!(client_tcp.active_circuits(), 1);
+            assert_eq!(server_tcp.active_circuits(), 1);
+        }
+
+        // Close the business stream so the shared member session enters idle standby.
+        tokio::join!(
+            async {
+                let (send, recv) = biz_out.streams();
+                send.finish().unwrap();
+                assert_eq!(recv.read_to_end(16).await.unwrap(), b"done");
+            },
+            async {
+                let (send, recv) = biz_in.streams();
+                assert!(recv.read_to_end(16).await.unwrap().is_empty());
+                send.write_all(b"done").await.unwrap();
+                send.finish().unwrap();
+                send.stopped().await.unwrap();
+            }
+        );
+        drop((biz_out, biz_in));
+
+        // After the standby grace elapses, the idle secondary direct TCP path must be gracefully
+        // closed AND its underlying TCP sockets/tasks must close on both sides (zero leak).
+        let recycle_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < recycle_deadline {
+            if !has_tcp_path(&outbound)
+                && total_exits(&client_traffic) == 1
+                && total_exits(&server_traffic) == 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            has_selected_udp(&outbound),
+            "primary UDP path must stay healthy and selected during standby recycling"
+        );
+        assert!(
+            !has_tcp_path(&outbound),
+            "idle secondary direct TCP path must be recycled after standby grace"
+        );
+        assert_eq!(
+            total_exits(&client_traffic),
+            1,
+            "client underlying TCP socket must close when secondary path is abandoned"
+        );
+        assert_eq!(
+            total_exits(&server_traffic),
+            1,
+            "server underlying TCP socket must close cleanly (zero leak)"
+        );
+        assert_eq!(
+            server_traffic.failed_circuits.load(Ordering::Relaxed),
+            0,
+            "server underlying TCP socket must close gracefully without error"
+        );
+        #[cfg(feature = "nat-lab-test-hooks")]
+        {
+            assert_eq!(
+                client_tcp.active_circuits(),
+                0,
+                "client underlying TCP socket must close when secondary path is abandoned"
+            );
+            assert_eq!(
+                server_tcp.active_circuits(),
+                0,
+                "server underlying TCP socket must close cleanly (zero leak)"
+            );
+        }
+
+        // Reopen ordinary business on the same member session without changing network generation:
+        // the retained verified TCP address hint must allow automatic redial & path restoration.
+        let sent_before_redial = client_traffic.sent_packets.load(Ordering::Relaxed);
+        let recv_before_redial = server_traffic.received_packets.load(Ordering::Relaxed);
+        let (biz2_out, biz2_in) = tokio::join!(outbound.open_bi(), inbound.accept_bi());
+        let mut biz2_out = biz2_out.unwrap();
+        let mut biz2_in = biz2_in.unwrap();
+        tokio::join!(
+            async {
+                biz2_out.streams().0.write_all(b"redial").await.unwrap();
+            },
+            async {
+                let mut buf = [0u8; 6];
+                biz2_in.streams().1.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"redial");
+            }
+        );
+
+        let redial_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < redial_deadline {
+            if has_tcp_path(&outbound)
+                && client_traffic.sent_packets.load(Ordering::Relaxed) > sent_before_redial
+                && server_traffic.received_packets.load(Ordering::Relaxed) > recv_before_redial
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            has_tcp_path(&outbound),
+            "retained verified direct TCP hint must redial when business resumes"
+        );
+        assert!(
+            client_traffic.sent_packets.load(Ordering::Relaxed) > sent_before_redial,
+            "client TCP circuit must re-establish and send packets on redial"
+        );
+        assert!(
+            server_traffic.received_packets.load(Ordering::Relaxed) > recv_before_redial,
+            "server TCP circuit must re-establish and receive packets on redial"
+        );
+        assert_eq!(total_exits(&client_traffic), 1);
+        assert_eq!(total_exits(&server_traffic), 1);
+        #[cfg(feature = "nat-lab-test-hooks")]
+        {
+            assert_eq!(
+                client_tcp.active_circuits(),
+                1,
+                "client TCP circuit must re-establish on redial"
+            );
+            assert_eq!(
+                server_tcp.active_circuits(),
+                1,
+                "server TCP circuit must re-establish on redial"
+            );
+        }
+
+        tokio::join!(
+            async {
+                let (send, recv) = biz2_out.streams();
+                send.finish().unwrap();
+                assert_eq!(recv.read_to_end(16).await.unwrap(), b"ok");
+            },
+            async {
+                let (send, recv) = biz2_in.streams();
+                assert!(recv.read_to_end(16).await.unwrap().is_empty());
+                send.write_all(b"ok").await.unwrap();
+                send.finish().unwrap();
+                send.stopped().await.unwrap();
+            }
+        );
+        drop((biz2_out, biz2_in));
+
+        tokio::join!(client_members.close(), server_members.close());
+    })
+    .await
+    .expect("standby secondary TCP recycle and retained-hint redial");
 }
 
 #[path = "support/cli.rs"]

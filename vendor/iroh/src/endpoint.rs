@@ -194,6 +194,7 @@ pub struct Builder {
     alpn_protocols: Vec<Vec<u8>>,
     admission: Option<Arc<dyn restricted::DynEndpointAdmission>>,
     restricted_data_custom_transports: Option<Vec<u64>>,
+    member_standby_recycle_grace: Option<std::time::Duration>,
     #[cfg(feature = "miopunch-test-hooks")]
     suppress_member_direct_announcements: bool,
     transport_config: QuicTransportConfig,
@@ -368,6 +369,7 @@ impl Builder {
             alpn_protocols: Default::default(),
             admission: None,
             restricted_data_custom_transports: None,
+            member_standby_recycle_grace: None,
             #[cfg(feature = "miopunch-test-hooks")]
             suppress_member_direct_announcements: false,
             transport_config: QuicTransportConfig::default(),
@@ -1005,6 +1007,14 @@ impl Builder {
     /// builders; ordinary endpoint behavior is unchanged.
     pub fn restricted_data_custom_transports(mut self, allowed: Vec<u64>) -> Self {
         self.restricted_data_custom_transports = Some(allowed);
+        self
+    }
+
+    /// Configures the idle grace period before a shared member session recycles
+    /// an unused secondary direct custom (TCP) path while a healthy native UDP
+    /// path is primary. Defaults to 30 seconds.
+    pub fn member_standby_recycle_grace(mut self, grace: std::time::Duration) -> Self {
+        self.member_standby_recycle_grace = Some(grace);
         self
     }
 

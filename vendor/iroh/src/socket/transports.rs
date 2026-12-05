@@ -603,6 +603,15 @@ pub struct Transmit<'a> {
 }
 
 impl<'a> Transmit<'a> {
+    /// Creates a transmit payload for a custom transport.
+    pub fn new(contents: &'a [u8], segment_size: Option<usize>) -> Self {
+        Self {
+            ecn: None,
+            contents,
+            segment_size,
+        }
+    }
+
     fn datagram_count(&self) -> usize {
         match self.segment_size {
             None => 1,

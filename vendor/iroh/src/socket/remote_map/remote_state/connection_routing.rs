@@ -16,6 +16,7 @@ pub(super) struct RoutingDecision {
     current: Option<PathId>,
     mode: ConnectionRouting,
     standby_on_direct: bool,
+    standby_recycle_direct_custom: bool,
     health_interval: Option<Duration>,
     return_business_to_relay: bool,
 }
@@ -139,6 +140,9 @@ impl ConnectionRouting {
             conn_state.update_path_health(&conn, now, interval);
             conn_state.confirm_member_backups(&conn, current_id, now, interval);
         }
+        if let Some(member) = &mut conn_state.member_paths {
+            member.refresh_idle(now);
+        }
         let current = current_id.filter(|id| conn_state.path_is_qualified(*id, &conn));
         let context = PathSelectionContext::for_connection(
             current.and_then(|id| conn_state.paths.get(&id)),
@@ -205,6 +209,18 @@ impl ConnectionRouting {
                         && conn.path_stats(id).is_some_and(|stats| {
                             member.has_current_ack(id, &stats) && context.has_fresh_ack(&stats)
                         })
+                })
+        });
+        let standby_recycle_direct_custom = conn_state.member_paths.as_ref().is_some_and(|member| {
+            !member.policy.business_active()
+                && !member.policy.has_concurrent_business().unwrap_or(false)
+                && member.standby_recycle_ready(now)
+                && selected_binding.is_some_and(|binding| binding.is_ip())
+                && selected_for_conn.is_some_and(|id| {
+                    !conn_state.suspect_paths.contains_key(&id)
+                        && conn
+                            .path_stats(id)
+                            .is_some_and(|stats| member.has_current_ack(id, &stats))
                 })
         });
         let return_business_to_relay = conn_state.member_paths.as_ref().is_some_and(|member| {
@@ -284,6 +300,7 @@ impl ConnectionRouting {
             current,
             mode: self,
             standby_on_direct,
+            standby_recycle_direct_custom,
             health_interval,
             return_business_to_relay,
         })
@@ -291,6 +308,18 @@ impl ConnectionRouting {
 }
 
 impl RoutingDecision {
+    pub(super) fn should_recycle_direct_custom(
+        &self,
+        state: &ConnectionState,
+        binding: &transports::PathBinding,
+    ) -> bool {
+        self.standby_recycle_direct_custom
+            && state
+                .member_paths
+                .as_ref()
+                .is_some_and(|member| member.policy.is_direct_custom(binding))
+    }
+
     pub(super) fn is_selected(
         &self,
         state: &ConnectionState,
@@ -335,6 +364,8 @@ impl RoutingDecision {
                     .get(&id)
                     .is_some_and(|(deadline, _)| now < *deadline)
                 || (!self.standby_on_direct
+                    && !(self.standby_recycle_direct_custom
+                        && member.policy.is_direct_custom(binding))
                     && self.selected.and_then(|id| state.paths.get(&id)) != Some(binding)
                     && !state.suspect_paths.contains_key(&id)
                     && self

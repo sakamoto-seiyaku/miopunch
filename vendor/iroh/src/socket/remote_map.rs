@@ -98,6 +98,14 @@ impl MappedAddrs {
             sender.is_valid_send_addr(address) && sender.network_path_is_current(address, local_ips)
         }))
     }
+
+    pub(crate) fn notify_custom_path_abandoned(&self, address: &CustomAddr) {
+        if let Some(senders) = &self.custom_route_senders {
+            for sender in senders {
+                sender.path_abandoned(address);
+            }
+        }
+    }
     pub(crate) fn permits_custom_bootstrap(&self, address: &CustomAddr) -> bool {
         self.custom_route_senders.as_ref().is_none_or(|senders| {
             senders

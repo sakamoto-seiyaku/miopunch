@@ -163,7 +163,10 @@ impl PreparedTcpPath {
         self.punch.release_claim(&claim, connection)?;
         let closed = connection.weak_handle();
         let drained = connection.transport_drained();
-        let circuit = self.circuit;
+        let mut circuit = self.circuit;
+        if let Some(lease) = &mut circuit {
+            lease.mark_retained();
+        }
         tokio::spawn(async move {
             closed.closed().await;
             drop(claim);

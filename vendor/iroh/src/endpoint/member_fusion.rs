@@ -488,6 +488,7 @@ impl<A: MemberFusionAdmission> Admission<A> {
 }
 
 const MEMBER_DATA_UNAVAILABLE: &[u8] = b"no permitted member data path";
+const DEFAULT_STANDBY_RECYCLE_GRACE: Duration = Duration::from_secs(30);
 
 /// Configure the node owner for a single ordinary member ALPN.
 #[derive(Debug)]
@@ -496,6 +497,7 @@ pub struct MemberFusionBuilder {
     owner: Arc<Fusion>,
     alpn: Vec<u8>,
     setup: Duration,
+    standby_recycle_grace: Duration,
 }
 
 impl MemberFusionBuilder {
@@ -506,6 +508,10 @@ impl MemberFusionBuilder {
     ) -> Self {
         let owner = Arc::new(Fusion::default());
         let custom_data_limit = builder.restricted_data_custom_transports.take();
+        let standby_recycle_grace = builder
+            .member_standby_recycle_grace
+            .take()
+            .unwrap_or(DEFAULT_STANDBY_RECYCLE_GRACE);
         builder.admission = Some(Arc::new(Admission {
             inner: admission,
             fusion: owner.clone(),
@@ -517,6 +523,7 @@ impl MemberFusionBuilder {
             owner,
             alpn: alpn.to_vec(),
             setup: Duration::from_secs(60),
+            standby_recycle_grace,
         }
     }
 
@@ -524,6 +531,13 @@ impl MemberFusionBuilder {
     pub fn admission_timeout(mut self, timeout: Duration) -> Self {
         self.inner = self.inner.admission_timeout(timeout);
         self.setup = timeout;
+        self
+    }
+
+    /// Idle grace period before recycling an unused secondary direct custom (TCP)
+    /// path while healthy native UDP is primary. Defaults to 30 seconds.
+    pub fn standby_recycle_grace(mut self, grace: Duration) -> Self {
+        self.standby_recycle_grace = grace;
         self
     }
 
@@ -542,6 +556,10 @@ impl MemberFusionBuilder {
         self.owner
             .handoff_timeout
             .set(self.setup)
+            .expect("new owner");
+        self.owner
+            .standby_recycle_grace
+            .set(self.standby_recycle_grace)
             .expect("new owner");
         let endpoint = self.inner.bind().await?;
         let (incoming_tx, incoming) = mpsc::unbounded_channel();
@@ -572,6 +590,7 @@ pub(super) fn shared_policy(
     admission: impl MemberFusionAdmission + 'static,
     fallback: Arc<dyn DynEndpointAdmission>,
     custom_data_limit: Option<Vec<u64>>,
+    standby_recycle_grace: Option<Duration>,
     retention: MemberRetention,
     setup: Duration,
 ) -> (Arc<dyn DynEndpointAdmission>, SharedOwner) {
@@ -580,6 +599,9 @@ pub(super) fn shared_policy(
         selected: Some(selected),
         retention: retention.into(),
         handoff_timeout: setup.into(),
+        standby_recycle_grace: standby_recycle_grace
+            .unwrap_or(DEFAULT_STANDBY_RECYCLE_GRACE)
+            .into(),
         ..Default::default()
     });
     let policy = Admission {
@@ -1250,6 +1272,7 @@ pub(super) struct Fusion {
     retention: std::sync::OnceLock<MemberRetention>,
     standby: Arc<StandbyPool>,
     handoff_timeout: std::sync::OnceLock<Duration>,
+    standby_recycle_grace: std::sync::OnceLock<Duration>,
     selected: Option<mpsc::UnboundedSender<IncomingResult>>,
     repair_contact: std::sync::OnceLock<RepairContact>,
     repair_exchange: std::sync::OnceLock<RepairExchange>,
@@ -1343,6 +1366,12 @@ impl Fusion {
             activity.concurrent_business(),
         )
         .with_required_path_acks([direct_transport, member_relay], started_on_member_relay)
+        .with_standby_recycle_grace(
+            *self
+                .standby_recycle_grace
+                .get()
+                .unwrap_or(&DEFAULT_STANDBY_RECYCLE_GRACE),
+        )
         .with_enhanced_udp(udp.as_ref().and_then(|udp| udp.path_work()))
         .with_repair_health(repair.as_ref().map(|repair| repair.health.clone()))
         .with_direct_health(direct_health)

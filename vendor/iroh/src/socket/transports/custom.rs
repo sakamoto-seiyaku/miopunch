@@ -134,6 +134,10 @@ impl CustomSender for ResourceBoundSender {
             && self.inner.is_data_path_qualified(addr, connection_id)
     }
 
+    fn path_abandoned(&self, addr: &CustomAddr) {
+        self.inner.path_abandoned(addr);
+    }
+
     fn poll_send(
         &self,
         cx: &mut Context,
@@ -242,6 +246,11 @@ pub trait CustomSender: std::fmt::Debug + Send + Sync + 'static {
     /// Notify a carrier that local interfaces may have changed. Default custom
     /// transports retain their existing lifecycle and need no explicit refresh.
     fn network_changed(&self) {}
+
+    /// Notify a carrier that no active connection retains a path to `addr`.
+    /// Connection-oriented carriers can gracefully close their underlying circuit
+    /// while keeping the address dialable if needed later.
+    fn path_abandoned(&self, _addr: &CustomAddr) {}
 
     /// True if this sender can send to the given address.
     fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool;

@@ -120,6 +120,7 @@ pub(crate) struct MemberPathPolicy {
     concurrent_business: Option<watch::Receiver<bool>>,
     acked_custom_transports: [Option<u64>; 2],
     ack_native_relay: bool,
+    standby_recycle_grace: Duration,
     repair: Option<watch::Sender<bool>>,
     direct_health: Option<watch::Sender<bool>>,
     #[cfg(not(wasm_browser))]
@@ -144,6 +145,7 @@ impl MemberPathPolicy {
             concurrent_business: None,
             acked_custom_transports: [None; 2],
             ack_native_relay: false,
+            standby_recycle_grace: Duration::from_secs(30),
             repair: None,
             direct_health: None,
             #[cfg(not(wasm_browser))]
@@ -174,6 +176,19 @@ impl MemberPathPolicy {
         self.acked_custom_transports = custom;
         self.ack_native_relay = native_relay;
         self
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn with_standby_recycle_grace(mut self, grace: Duration) -> Self {
+        self.standby_recycle_grace = grace;
+        self
+    }
+
+    fn is_direct_custom(&self, binding: &transports::PathBinding) -> bool {
+        matches!(
+            binding.remote(),
+            transports::Addr::Custom(remote) if self.acked_custom_transports[0] == Some(remote.id())
+        )
     }
 
     #[cfg(not(wasm_browser))]
@@ -314,10 +329,14 @@ struct MemberPaths {
     network_changed_at: FxHashMap<PathId, Instant>,
     network_change_generation: u64,
     new_path_probes: FxHashMap<PathId, (Instant, noq::PathProbe)>,
+    business_idle_since: Option<Instant>,
 }
 
 impl MemberPaths {
     fn new(policy: MemberPathPolicy) -> Self {
+        let business_idle_since = (!policy.business_active()
+            && !policy.has_concurrent_business().unwrap_or(false))
+        .then(Instant::now);
         Self {
             policy,
             #[cfg(not(wasm_browser))]
@@ -338,7 +357,28 @@ impl MemberPaths {
             network_changed_at: FxHashMap::default(),
             network_change_generation: 0,
             new_path_probes: FxHashMap::default(),
+            business_idle_since,
         }
+    }
+
+    fn refresh_idle(&mut self, now: Instant) {
+        if self.policy.business_active() || self.policy.has_concurrent_business().unwrap_or(false) {
+            self.business_idle_since = None;
+        } else {
+            self.business_idle_since.get_or_insert(now);
+        }
+    }
+
+    fn standby_recycle_ready(&self, now: Instant) -> bool {
+        self.business_idle_since.is_some_and(|since| {
+            now.saturating_duration_since(since) >= self.policy.standby_recycle_grace
+        })
+    }
+
+    fn next_standby_recycle_deadline(&self, now: Instant) -> Option<Instant> {
+        let since = self.business_idle_since?;
+        let deadline = since + self.policy.standby_recycle_grace;
+        (deadline > now).then_some(deadline)
     }
 
     #[cfg(not(wasm_browser))]
@@ -781,6 +821,11 @@ impl RemoteStateActor {
                 None => MaybeFuture::None,
             };
             n0_future::pin!(scheduled_hp);
+            let standby_recycle = match self.next_member_standby_deadline(Instant::now()) {
+                Some(when) => MaybeFuture::Some(time::sleep_until(when)),
+                None => MaybeFuture::None,
+            };
+            n0_future::pin!(standby_recycle);
             if !self.is_idle(&inbox) {
                 idle_timeout
                     .as_mut()
@@ -852,6 +897,8 @@ impl RemoteStateActor {
                     }
                 }
                 Some(id) = self.member_activity.next() => {
+                    self.refresh_member_idle(id, Instant::now());
+                    self.select_path();
                     self.update_member_udp(id, false);
                 }
                 Some((conn_id, closed)) = self.state.connections_close.next(), if !self.state.connections_close.is_empty() => {
@@ -879,6 +926,10 @@ impl RemoteStateActor {
                     trace!("triggering scheduled holepunching");
                     self.state.scheduled_holepunch = None;
                     self.trigger_holepunching();
+                }
+                _ = &mut standby_recycle => {
+                    trace!("triggering standby direct custom path recycle check");
+                    self.select_path();
                 }
                 Some(item) = maybe_next(self.state.address_lookup_stream.as_mut()), if self.state.address_lookup_stream.is_some() => {
                     self.state.handle_address_lookup_item(item);
@@ -1719,9 +1770,13 @@ impl RemoteStateActor {
                         .is_some_and(|address| packet_policy.requires_path_ack(&address))
                 });
             }
-            for activity in [policy.activity.clone(), policy.concurrent_business.clone()]
-                .into_iter()
-                .flatten()
+            for activity in [
+                policy.activity.clone(),
+                policy.business_activity.clone(),
+                policy.concurrent_business.clone(),
+            ]
+            .into_iter()
+            .flatten()
             {
                 let events = n0_future::stream::unfold(activity, move |mut activity| async move {
                     activity.changed().await.ok()?;
@@ -1731,6 +1786,7 @@ impl RemoteStateActor {
             }
             if let Some(paths) = &mut state.member_paths {
                 paths.policy = policy;
+                paths.refresh_idle(Instant::now());
                 #[cfg(not(wasm_browser))]
                 if let Some(contact) = paths.restricted_contact.take() {
                     contact.store(false, Ordering::Release);
@@ -2173,6 +2229,48 @@ impl RemoteStateActor {
             }));
     }
 
+    fn refresh_member_idle(&mut self, conn_id: ConnId, now: Instant) {
+        if let Some(member) = self
+            .connections
+            .get_mut(&conn_id)
+            .and_then(|state| state.member_paths.as_mut())
+        {
+            member.refresh_idle(now);
+        }
+    }
+
+    fn next_member_standby_deadline(&self, now: Instant) -> Option<Instant> {
+        self.connections
+            .values()
+            .filter_map(|state| {
+                let member = state.member_paths.as_ref()?;
+                let conn = state.handle.upgrade()?;
+                if !conn.side().is_client() {
+                    return None;
+                }
+                if !state
+                    .paths
+                    .values()
+                    .any(|binding| member.policy.is_direct_custom(binding))
+                {
+                    return None;
+                }
+                member.next_standby_recycle_deadline(now)
+            })
+            .min()
+    }
+
+    fn notify_abandoned_custom_if_unused(&self, remote: &transports::Addr) {
+        if let transports::Addr::Custom(addr) = remote
+            && !self
+                .connections
+                .values()
+                .any(|state| state.paths.values().any(|tuple| tuple.remote() == *remote))
+        {
+            self.state.mapped_addrs.notify_custom_path_abandoned(addr);
+        }
+    }
+
     fn handle_connection_close(&mut self, conn_id: ConnId, closed: Closed) {
         event!(
             target: "iroh::_events::conn::closed",
@@ -2182,9 +2280,20 @@ impl RemoteStateActor {
             reason=?closed.reason,
         );
 
+        let mut abandoned_custom = Vec::new();
         if let Some(conn_state) = self.connections.remove(&conn_id) {
             self.state.metrics.num_conns_closed.inc();
+            for binding in conn_state.paths.values() {
+                if matches!(binding.remote(), transports::Addr::Custom(_))
+                    && !abandoned_custom.contains(&binding.remote())
+                {
+                    abandoned_custom.push(binding.remote());
+                }
+            }
             conn_state.path_state.close(closed);
+        }
+        for remote in &abandoned_custom {
+            self.notify_abandoned_custom_if_unused(remote);
         }
         // A per-connection winner can disappear while another M is still open.
         // Recompute peer hints instead of retaining that retired association.
@@ -2374,6 +2483,7 @@ impl RemoteStateActor {
                 {
                     self.state.paths.abandoned_path(&network_path.remote());
                 }
+                self.notify_abandoned_custom_if_unused(&network_path.remote());
 
                 event!(
                     target: "iroh::_events::path::abandoned",
@@ -2608,11 +2718,16 @@ impl RemoteStateActor {
                 // Keep a health-demoted original binding until it proves recovery
                 // or QUIC retires it.
                 //
-                // Relay and custom paths are kept open. Only the client closes paths,
-                // to avoid the client and server independently closing different paths
-                // and racing to abandon the last one.
+                // Relay and member-relay paths are kept open. Secondary direct IP
+                // paths and idle secondary direct custom (TCP) paths after the
+                // standby recycle grace period are closed by the client only, to
+                // avoid the client and server racing to abandon the last path.
+                let close_secondary_ip = path_fourtuple.is_ip()
+                    && conn_state.paths.values().filter(|a| a.is_ip()).count() > 1;
+                let close_idle_direct_custom =
+                    routing.should_recycle_direct_custom(conn_state, path_fourtuple);
                 if conn.side().is_client()
-                    && path_fourtuple.is_ip()
+                    && (close_secondary_ip || close_idle_direct_custom)
                     && !keep_member_path
                     && handoff != Some(*path_id)
                     && !conn_state
@@ -2621,7 +2736,6 @@ impl RemoteStateActor {
                         .is_some_and(|suspect| suspect.retained_for_recovery)
                     && selected_for_conn.is_some()
                     && !routing.is_selected(conn_state, *path_id, path_fourtuple)
-                    && conn_state.paths.values().filter(|a| a.is_ip()).count() > 1
                 {
                     trace!(?path_fourtuple, %conn_id, %path_id, "closing direct path");
                     if std::env::var_os("MIOPUNCH_TRACE_PEER_IPV6").is_some()

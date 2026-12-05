@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 
+use std::time::Duration;
+
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_channel::mpsc;
 use futures_util::{Sink, StreamExt};
 use iroh::endpoint::transports::{
@@ -26,7 +29,15 @@ const TRANSPORT_ID: u64 = 0x6d696f746370; // "miotcp", retained from MIOPUNCH-18
 /// Current custom carrier that is eligible for admitted member data.
 pub const DATA_TRANSPORT_ID: u64 = TRANSPORT_ID;
 const MAX_FRAME: usize = 2048;
-const QUEUE_DEPTH: usize = 32;
+const INBOUND_QUEUE_DEPTH: usize = 1024;
+const OUTBOUND_QUEUE_DEPTH: usize = 512;
+const IO_BUFFER_CAPACITY: usize = 64 * 1024;
+const MAX_WRITE_BUF_RETAIN_CAPACITY: usize = 128 * 1024;
+const MAX_WRITE_BATCH_FRAMES: usize = 64;
+const MAX_GSO_SEGMENTS: usize = MAX_WRITE_BATCH_FRAMES;
+const PARTIAL_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
+const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_CIRCUITS: usize = 64;
 
 #[derive(Debug)]
@@ -62,7 +73,7 @@ pub struct Traffic {
 impl Traffic {
     pub fn report(&self) -> String {
         format!(
-            "TCP_TRAFFIC sent_packets={} sent_bytes={} received_packets={} received_bytes={} closed={} failed={} cancelled={} outbound_outstanding={} outbound_peak={} inbound_outstanding={} inbound_peak={} queue_depth={} max_frame={} max_circuits={}",
+            "TCP_TRAFFIC sent_packets={} sent_bytes={} received_packets={} received_bytes={} closed={} failed={} cancelled={} outbound_outstanding={} outbound_peak={} inbound_outstanding={} inbound_peak={} inbound_queue_depth={} outbound_queue_depth={} max_frame={} max_circuits={}",
             self.sent_packets.load(Ordering::Relaxed),
             self.sent_bytes.load(Ordering::Relaxed),
             self.received_packets.load(Ordering::Relaxed),
@@ -74,7 +85,8 @@ impl Traffic {
             self.outbound_peak.load(Ordering::Relaxed),
             self.inbound_outstanding.load(Ordering::Relaxed),
             self.inbound_peak.load(Ordering::Relaxed),
-            QUEUE_DEPTH,
+            INBOUND_QUEUE_DEPTH,
+            OUTBOUND_QUEUE_DEPTH,
             MAX_FRAME,
             MAX_CIRCUITS,
         )
@@ -246,11 +258,16 @@ impl TcpTransport {
             ));
         }
         let channel = ensure_channel(&shared, peer)?;
-        channel.lock().unwrap().owners += 1;
+        {
+            let mut guard = channel.lock().unwrap();
+            guard.owners += 1;
+            guard.pending_owners += 1;
+        }
         Ok(TcpCircuitLease {
             shared,
             peer,
             channel,
+            pending: true,
         })
     }
 
@@ -274,11 +291,16 @@ impl TcpTransport {
             ));
         }
         let channel = ensure_channel_from(&shared, peer, Some(source))?;
-        channel.lock().unwrap().owners += 1;
+        {
+            let mut guard = channel.lock().unwrap();
+            guard.owners += 1;
+            guard.pending_owners += 1;
+        }
         Ok(TcpCircuitLease {
             shared,
             peer,
             channel,
+            pending: true,
         })
     }
 
@@ -364,11 +386,13 @@ impl TcpTransport {
                 ));
             }
             retained.owners += 1;
+            retained.established_data = true;
         }
         Ok(TcpCircuitLease {
             shared,
             peer,
             channel,
+            pending: false,
         })
     }
 
@@ -397,6 +421,28 @@ impl TcpTransport {
 
     pub fn bound_socket_addr(&self) -> Option<SocketAddr> {
         *self.bound_addr.lock().unwrap()
+    }
+
+    /// Number of currently tracked peer TCP circuits on this transport.
+    #[cfg(any(test, feature = "nat-lab-test-hooks"))]
+    #[doc(hidden)]
+    pub fn active_circuits(&self) -> usize {
+        self.shared
+            .lock()
+            .unwrap()
+            .upgrade()
+            .map_or(0, |shared| shared.channels.lock().unwrap().len())
+    }
+
+    /// Returns whether this transport currently holds a circuit entry for `peer`.
+    #[cfg(any(test, feature = "nat-lab-test-hooks"))]
+    #[doc(hidden)]
+    pub fn has_circuit(&self, peer: SocketAddr) -> bool {
+        self.shared
+            .lock()
+            .unwrap()
+            .upgrade()
+            .is_some_and(|shared| shared.channels.lock().unwrap().contains_key(&peer))
     }
 
     #[cfg(all(test, feature = "nat-lab-test-hooks"))]
@@ -458,12 +504,12 @@ fn decode_custom(addr: &CustomAddr) -> io::Result<SocketAddr> {
 struct Packet {
     source: SocketAddr,
     local: SocketAddr,
-    bytes: Vec<u8>,
+    bytes: Bytes,
     traffic: Arc<Traffic>,
 }
 
 impl Packet {
-    fn new(source: SocketAddr, local: SocketAddr, bytes: Vec<u8>, traffic: Arc<Traffic>) -> Self {
+    fn new(source: SocketAddr, local: SocketAddr, bytes: Bytes, traffic: Arc<Traffic>) -> Self {
         let current = traffic.inbound_outstanding.fetch_add(1, Ordering::Relaxed) + 1;
         traffic.inbound_peak.fetch_max(current, Ordering::Relaxed);
         Self {
@@ -493,6 +539,7 @@ struct Channel {
     dial_cancel: tokio::sync::watch::Sender<bool>,
     cancel: tokio::sync::watch::Sender<bool>,
     owners: usize,
+    pending_owners: usize,
     established_data: bool,
 }
 
@@ -515,6 +562,7 @@ pub(crate) struct TcpCircuitLease {
     shared: Arc<Shared>,
     peer: SocketAddr,
     channel: Arc<Mutex<Channel>>,
+    pending: bool,
 }
 
 impl TcpCircuitLease {
@@ -576,11 +624,22 @@ impl Drop for PendingTcpPath {
 }
 
 impl TcpCircuitLease {
+    /// Transition a preparation lease to a committed data circuit lease so
+    /// subsequent path abandonment can gracefully close the underlying socket.
+    pub(crate) fn mark_retained(&mut self) {
+        let mut channel = self.channel.lock().unwrap();
+        if self.pending {
+            channel.pending_owners = channel.pending_owners.saturating_sub(1);
+            self.pending = false;
+        }
+        channel.established_data = true;
+    }
+
     /// A committed circuit is now a normal transport channel. Its existing
     /// reader owns idle and shutdown cleanup, including when several Ms
     /// share the same physical circuit.
-    pub(crate) fn retain_in_transport(self) {
-        self.channel.lock().unwrap().established_data = true;
+    pub(crate) fn retain_in_transport(mut self) {
+        self.mark_retained();
     }
 }
 
@@ -588,7 +647,11 @@ impl Drop for TcpCircuitLease {
     fn drop(&mut self) {
         let last = {
             let mut channel = self.channel.lock().unwrap();
-            channel.owners -= 1;
+            if self.pending {
+                channel.pending_owners = channel.pending_owners.saturating_sub(1);
+                self.pending = false;
+            }
+            channel.owners = channel.owners.saturating_sub(1);
             if channel.owners == 0 && !channel.established_data {
                 channel.cancel.send_replace(true);
                 true
@@ -628,6 +691,7 @@ fn channel(
         dial_cancel,
         cancel,
         owners: 0,
+        pending_owners: 0,
         established_data: false,
     }))
 }
@@ -640,18 +704,59 @@ struct OutboundCircuit {
 
 #[derive(Debug)]
 struct QueuedPacket {
-    frame: Vec<u8>,
+    payload: Bytes,
+    segment_size: Option<usize>,
     traffic: Arc<Traffic>,
 }
 
 impl QueuedPacket {
-    fn new(datagram: &[u8], traffic: Arc<Traffic>) -> Self {
-        let mut frame = Vec::with_capacity(2 + datagram.len());
-        frame.extend_from_slice(&(datagram.len() as u16).to_be_bytes());
-        frame.extend_from_slice(datagram);
+    fn new(datagram: &[u8], segment_size: Option<usize>, traffic: Arc<Traffic>) -> Self {
+        let payload = Bytes::copy_from_slice(datagram);
         let current = traffic.outbound_outstanding.fetch_add(1, Ordering::Relaxed) + 1;
         traffic.outbound_peak.fetch_max(current, Ordering::Relaxed);
-        Self { frame, traffic }
+        Self {
+            payload,
+            segment_size,
+            traffic,
+        }
+    }
+
+    fn frame_count(&self) -> u64 {
+        match self.segment_size {
+            Some(stride) => self.payload.len().div_ceil(stride) as u64,
+            None => 1,
+        }
+    }
+
+    fn encoded_len(&self) -> usize {
+        match self.segment_size {
+            Some(stride) => {
+                let segments = self.payload.len().div_ceil(stride);
+                segments * 2 + self.payload.len()
+            }
+            None => 2 + self.payload.len(),
+        }
+    }
+
+    fn write_frames(&self, out: &mut BytesMut) -> (u64, u64) {
+        match self.segment_size {
+            Some(stride) => {
+                let mut frames = 0u64;
+                let mut bytes = 0u64;
+                for segment in self.payload.chunks(stride) {
+                    out.put_u16(segment.len() as u16);
+                    out.extend_from_slice(segment);
+                    frames += 1;
+                    bytes += segment.len() as u64;
+                }
+                (frames, bytes)
+            }
+            None => {
+                out.put_u16(self.payload.len() as u16);
+                out.extend_from_slice(&self.payload);
+                (1, self.payload.len() as u64)
+            }
+        }
     }
 }
 
@@ -711,12 +816,30 @@ impl Shared {
                 .is_none_or(|state| state.qualified.contains(&peer))
         })
     }
+
+    fn abandon_peer(&self, peer: SocketAddr) {
+        let mut channels = self.channels.lock().unwrap();
+        let Some(channel) = channels.get(&peer).cloned() else {
+            return;
+        };
+        let mut guard = channel.lock().unwrap();
+        if guard.pending_owners != 0 {
+            return;
+        }
+        guard.active = false;
+        guard.dial_cancel.send_replace(true);
+        guard.cancel.send_replace(true);
+        guard.pending_queue.take();
+        drop(guard);
+        channels.remove(&peer);
+    }
 }
 
 #[derive(Debug)]
 struct TcpEndpoint {
     shared: Arc<Shared>,
     receiver: tokio::sync::mpsc::Receiver<Packet>,
+    recv_batch: Vec<Packet>,
     addresses: Watchable<Vec<CustomAddr>>,
     accept_tasks: Vec<tokio::task::JoinHandle<()>>,
     address_task: tokio::task::JoinHandle<()>,
@@ -882,7 +1005,7 @@ impl CustomTransport for TcpTransport {
             .collect::<io::Result<Vec<_>>>()?;
         let local = locals[0];
         *self.bound_addr.lock().unwrap() = Some(local);
-        let (incoming, receiver) = tokio::sync::mpsc::channel(QUEUE_DEPTH);
+        let (incoming, receiver) = tokio::sync::mpsc::channel(INBOUND_QUEUE_DEPTH);
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let shared = Arc::new(Shared {
             locals: locals.clone(),
@@ -1018,6 +1141,7 @@ impl CustomTransport for TcpTransport {
         Ok(Box::new(TcpEndpoint {
             shared,
             receiver,
+            recv_batch: Vec::new(),
             addresses,
             accept_tasks,
             address_task,
@@ -1186,31 +1310,44 @@ impl CustomEndpoint for TcpEndpoint {
         metas: &mut [noq_udp::RecvMeta],
         infos: &mut [RecvInfo],
     ) -> Poll<io::Result<usize>> {
-        if bufs.is_empty() {
+        let max_batch = bufs.len().min(metas.len()).min(infos.len());
+        if max_batch == 0 {
             return Poll::Ready(Ok(0));
         }
         loop {
-            let packet = match self.receiver.poll_recv(cx) {
+            self.recv_batch.clear();
+            match self
+                .receiver
+                .poll_recv_many(cx, &mut self.recv_batch, max_batch)
+            {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(packet)) => packet,
-                Poll::Ready(None) => {
+                Poll::Ready(0) => {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "TCP carrier closed",
                     )));
                 }
-            };
-            if packet.bytes.len() > bufs[0].len() {
-                continue;
+                Poll::Ready(_) => {
+                    let mut delivered = 0;
+                    for packet in self.recv_batch.drain(..) {
+                        let len = packet.bytes.len();
+                        if len > bufs[delivered].len() {
+                            continue;
+                        }
+                        bufs[delivered][..len].copy_from_slice(&packet.bytes);
+                        metas[delivered].len = len;
+                        metas[delivered].stride = len;
+                        infos[delivered] = RecvInfo::new(
+                            TcpTransport::address(packet.source),
+                            Some(TcpTransport::address(packet.local)),
+                        );
+                        delivered += 1;
+                    }
+                    if delivered > 0 {
+                        return Poll::Ready(Ok(delivered));
+                    }
+                }
             }
-            bufs[0][..packet.bytes.len()].copy_from_slice(&packet.bytes);
-            metas[0].len = packet.bytes.len();
-            metas[0].stride = packet.bytes.len();
-            infos[0] = RecvInfo::new(
-                TcpTransport::address(packet.source),
-                Some(TcpTransport::address(packet.local)),
-            );
-            return Poll::Ready(Ok(1));
         }
     }
 }
@@ -1242,6 +1379,12 @@ impl CustomSender for TcpSender {
         self.0.data_path_qualified(addr, connection_id)
     }
 
+    fn path_abandoned(&self, addr: &CustomAddr) {
+        if let Ok(peer) = decode_custom(addr) {
+            self.0.abandon_peer(peer);
+        }
+    }
+
     fn poll_send(
         &self,
         cx: &mut Context,
@@ -1259,7 +1402,16 @@ impl CustomSender for TcpSender {
                 "TCP carrier address family mismatch",
             )));
         }
-        if transmit.contents.is_empty() || transmit.contents.len() > MAX_FRAME {
+        let valid_len = match transmit.segment_size {
+            Some(stride) => {
+                !transmit.contents.is_empty()
+                    && stride > 0
+                    && stride <= MAX_FRAME
+                    && transmit.contents.len().div_ceil(stride) <= MAX_GSO_SEGMENTS
+            }
+            None => !transmit.contents.is_empty() && transmit.contents.len() <= MAX_FRAME,
+        };
+        if !valid_len {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "oversized QUIC packet",
@@ -1277,7 +1429,11 @@ impl CustomSender for TcpSender {
                 "TCP carrier closed",
             ))),
             Poll::Ready(Ok(())) => {
-                let packet = QueuedPacket::new(transmit.contents, self.0.traffic.clone());
+                let packet = QueuedPacket::new(
+                    transmit.contents,
+                    transmit.segment_size,
+                    self.0.traffic.clone(),
+                );
                 Pin::new(&mut channel.sender)
                     .start_send(packet)
                     .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "TCP carrier closed"))?;
@@ -1333,7 +1489,7 @@ fn ensure_channel_from(
         channels
             .entry(target)
             .or_insert_with(|| {
-                let (sender, receiver) = mpsc::channel(QUEUE_DEPTH);
+                let (sender, receiver) = mpsc::channel(OUTBOUND_QUEUE_DEPTH);
                 let channel = channel(sender,receiver);
                 let shared = shared.clone();
                 let task_channel = channel.clone();
@@ -1350,9 +1506,9 @@ fn ensure_channel_from(
                     });
                     let result=tokio::select! {
                         result=connecting=>result,
-                        _=cancel.changed()=>Ok(Err(io::Error::new(io::ErrorKind::Interrupted,"TCP attempt canceled"))),
-                        _=shutdown.changed()=>Ok(Err(io::Error::new(io::ErrorKind::Interrupted,"TCP endpoint closed"))),
-                        _=dial_cancel.changed()=>Ok(Err(io::Error::new(io::ErrorKind::Interrupted,"TCP incoming circuit won"))),
+                        _=wait_flag(&mut cancel)=>Ok(Err(io::Error::new(io::ErrorKind::Interrupted,"TCP attempt canceled"))),
+                        _=wait_flag(&mut shutdown)=>Ok(Err(io::Error::new(io::ErrorKind::Interrupted,"TCP endpoint closed"))),
+                        _=wait_flag(&mut dial_cancel)=>Ok(Err(io::Error::new(io::ErrorKind::Interrupted,"TCP incoming circuit won"))),
                     };
                     match result {
                         Ok(Ok(stream)) => {
@@ -1419,6 +1575,110 @@ fn remove_channel(shared: &Shared, peer: SocketAddr, channel: &Arc<Mutex<Channel
         .retain(|_, state| state.original.is_open());
 }
 
+async fn wait_flag(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&flag| flag).await;
+}
+
+fn configure_tcp_stream(stream: &TcpStream) -> io::Result<()> {
+    // QUIC schedules its own ACKs and paced datagrams. Holding a short
+    // carrier frame for a TCP ACK delays progress in both directions.
+    stream.set_nodelay(true)?;
+    let sock_ref = socket2::SockRef::from(stream);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_IDLE)
+        .with_interval(TCP_KEEPALIVE_INTERVAL);
+    if let Err(err) = sock_ref.set_tcp_keepalive(&keepalive) {
+        tracing::debug!(%err, "TCP keepalive option unsupported; continuing without keepalive");
+    }
+    Ok(())
+}
+
+async fn read_framed_packets<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    peer: SocketAddr,
+    local: SocketAddr,
+    incoming: &tokio::sync::mpsc::Sender<Packet>,
+    traffic: &Arc<Traffic>,
+    partial_frame_timeout: Duration,
+) -> io::Result<()> {
+    let mut read_buf = BytesMut::with_capacity(IO_BUFFER_CAPACITY);
+    loop {
+        while read_buf.len() >= 2 {
+            let len = u16::from_be_bytes([read_buf[0], read_buf[1]]) as usize;
+            if len == 0 || len > MAX_FRAME {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid TCP frame length",
+                ));
+            }
+            if read_buf.len() < 2 + len {
+                break;
+            }
+            read_buf.advance(2);
+            let bytes = read_buf.split_to(len).freeze();
+            traffic.received_packets.fetch_add(1, Ordering::Relaxed);
+            traffic
+                .received_bytes
+                .fetch_add(len as u64, Ordering::Relaxed);
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                incoming.send(Packet::new(peer, local, bytes, traffic.clone())),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "iroh receiver closed",
+                    ));
+                }
+                Err(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "iroh receiver backpressure timeout",
+                    ));
+                }
+            }
+        }
+        if read_buf.is_empty() {
+            read_buf.clear();
+            if read_buf.capacity() < IO_BUFFER_CAPACITY {
+                read_buf.reserve(IO_BUFFER_CAPACITY);
+            }
+            // No fixed idle timeout while waiting for the next frame header:
+            // unidirectional bursts may stay silent on the reverse path while
+            // OS TCP Keepalive and QUIC path probes monitor liveness.
+            match reader.read_buf(&mut read_buf).await {
+                Ok(0) => return Ok(()),
+                Ok(_) => {}
+                Err(err) => return Err(err),
+            }
+        } else {
+            if read_buf.capacity() - read_buf.len() < 2 + MAX_FRAME {
+                read_buf.reserve(2 + MAX_FRAME);
+            }
+            match tokio::time::timeout(partial_frame_timeout, reader.read_buf(&mut read_buf)).await
+            {
+                Ok(Ok(0)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated TCP frame",
+                    ));
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "TCP partial frame timeout",
+                    ));
+                }
+            }
+        }
+    }
+}
+
 async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option<OutboundCircuit>) {
     let outbound_cleanup = outbound
         .as_ref()
@@ -1433,9 +1693,7 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
             return Err(io::Error::new(io::ErrorKind::Interrupted, "TCP endpoint closed"));
         }
         if early_cancel.as_ref().is_some_and(|cancel|*cancel.borrow()) {return Err(io::Error::new(io::ErrorKind::Interrupted,"TCP attempt canceled"));}
-        // QUIC schedules its own ACKs and paced datagrams. Holding a short
-        // carrier frame for a TCP ACK delays progress in both directions.
-        stream.set_nodelay(true)?;
+        configure_tcp_stream(&stream)?;
         let socket_local = stream.local_addr()?;
         // This guard follows the real connected socket while its carrier
         // preface is still pending. A tentative lease may release physical
@@ -1468,8 +1726,8 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
                     .await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP preface read timeout"))??;
                 Ok::<(), io::Error>(())
             } => result?,
-            _ = shutdown.changed() => return Err(io::Error::new(io::ErrorKind::Interrupted, "TCP endpoint closed")),
-            _ = async {match &mut early_cancel {Some(cancel)=>{let _=cancel.changed().await;},None=>std::future::pending::<()>().await}} => return Err(io::Error::new(io::ErrorKind::Interrupted, "TCP attempt canceled")),
+            _ = wait_flag(&mut shutdown) => return Err(io::Error::new(io::ErrorKind::Interrupted, "TCP endpoint closed")),
+            _ = async {match &mut early_cancel {Some(cancel)=>wait_flag(cancel).await,None=>std::future::pending::<()>().await}} => return Err(io::Error::new(io::ErrorKind::Interrupted, "TCP attempt canceled")),
         }
         let remote = decode(&preface)?;
         let (peer, channel) = if let Some(circuit) = outbound {
@@ -1490,7 +1748,7 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
                     "TCP peer circuit unavailable",
                 ));
             }
-            let channel=channels.entry(peer).or_insert_with(||{let (sender,receiver)=mpsc::channel(QUEUE_DEPTH);channel(sender,receiver)}).clone();
+            let channel=channels.entry(peer).or_insert_with(||{let (sender,receiver)=mpsc::channel(OUTBOUND_QUEUE_DEPTH);channel(sender,receiver)}).clone();
             drop(channels);
             (peer, channel)
         };
@@ -1504,117 +1762,109 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
             queue
         };
         owns_channel=true;
-        let mut circuit_cancel=channel.lock().unwrap().cancel.subscribe();
+        let mut circuit_cancel = channel.lock().unwrap().cancel.subscribe();
+        let mut writer_cancel = channel.lock().unwrap().cancel.subscribe();
+        let mut writer_shutdown = shared.shutdown.subscribe();
+        let (writer_stop_tx, mut writer_stop_rx) = tokio::sync::oneshot::channel::<()>();
         let (mut reader, mut writer) = stream.into_split();
         let traffic = shared.traffic.clone();
         let mut writer_task = tokio::spawn(async move {
-            while let Some(packet) = queue.next().await {
-                tokio::time::timeout(std::time::Duration::from_secs(5), writer.write_all(&packet.frame))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP write timeout"))??;
-                traffic.sent_packets.fetch_add(1, Ordering::Relaxed);
+            let mut write_buf = BytesMut::with_capacity(IO_BUFFER_CAPACITY);
+            let mut deferred: Option<QueuedPacket> = None;
+            loop {
+                if *writer_cancel.borrow() || *writer_shutdown.borrow() {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), writer.shutdown()).await;
+                    return Ok::<(), io::Error>(());
+                }
+                let first = match deferred.take() {
+                    Some(packet) => packet,
+                    None => {
+                        tokio::select! {
+                            biased;
+                            _ = &mut writer_stop_rx => {
+                                let _ = tokio::time::timeout(Duration::from_millis(200), writer.shutdown()).await;
+                                return Ok::<(), io::Error>(());
+                            }
+                            _ = wait_flag(&mut writer_cancel) => {
+                                let _ = tokio::time::timeout(Duration::from_millis(200), writer.shutdown()).await;
+                                return Ok::<(), io::Error>(());
+                            }
+                            _ = wait_flag(&mut writer_shutdown) => {
+                                let _ = tokio::time::timeout(Duration::from_millis(200), writer.shutdown()).await;
+                                return Ok::<(), io::Error>(());
+                            }
+                            next = queue.next() => match next {
+                                Some(packet) => packet,
+                                None => {
+                                    let _ = tokio::time::timeout(Duration::from_millis(200), writer.shutdown()).await;
+                                    return Ok::<(), io::Error>(());
+                                }
+                            }
+                        }
+                    }
+                };
+                write_buf.clear();
+                let (mut batch_frames, mut batch_bytes) = first.write_frames(&mut write_buf);
+                while batch_frames < MAX_WRITE_BATCH_FRAMES as u64
+                    && write_buf.len() < IO_BUFFER_CAPACITY
+                {
+                    match queue.try_recv() {
+                        Ok(packet) => {
+                            if batch_frames + packet.frame_count() > MAX_WRITE_BATCH_FRAMES as u64
+                                || write_buf.len() + packet.encoded_len() > IO_BUFFER_CAPACITY
+                            {
+                                deferred = Some(packet);
+                                break;
+                            }
+                            let (frames, bytes) = packet.write_frames(&mut write_buf);
+                            batch_frames += frames;
+                            batch_bytes += bytes;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                tokio::time::timeout(Duration::from_secs(5), writer.write_all(&write_buf))
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP write timeout"))??;
+                write_buf.clear();
+                if write_buf.capacity() > MAX_WRITE_BUF_RETAIN_CAPACITY {
+                    write_buf = BytesMut::with_capacity(IO_BUFFER_CAPACITY);
+                }
+                traffic
+                    .sent_packets
+                    .fetch_add(batch_frames, Ordering::Relaxed);
                 traffic
                     .sent_bytes
-                    .fetch_add((packet.frame.len() - 2) as u64, Ordering::Relaxed);
+                    .fetch_add(batch_bytes, Ordering::Relaxed);
             }
-            Ok::<(), io::Error>(())
         });
-        let read_packets = async {
-            loop {
-                let mut len_buf = [0; 2];
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(15),
-                    reader.read(&mut len_buf[..1]),
-                )
-                .await
-                {
-                    Ok(Ok(0)) => break Ok(()),
-                    Ok(Ok(_)) => {}
-                    Ok(Err(err)) => break Err(err),
-                    Err(_) => {
-                        break Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "TCP frame header timeout",
-                        ));
-                    }
-                }
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    reader.read_exact(&mut len_buf[1..]),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(err)) => break Err(err),
-                    Err(_) => {
-                        break Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "TCP frame header timeout",
-                        ));
-                    }
-                }
-                let len = u16::from_be_bytes(len_buf) as usize;
-                if len == 0 || len > MAX_FRAME {
-                    break Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid TCP frame length",
-                    ));
-                }
-                let mut bytes = vec![0; len];
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    reader.read_exact(&mut bytes),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(err)) => break Err(err),
-                    Err(_) => {
-                        break Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "TCP frame body timeout",
-                        ));
-                    }
-                }
-                shared
-                    .traffic
-                    .received_packets
-                    .fetch_add(1, Ordering::Relaxed);
-                shared
-                    .traffic
-                    .received_bytes
-                    .fetch_add(len as u64, Ordering::Relaxed);
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    shared
-                        .incoming
-                        .send(Packet::new(peer, local, bytes, shared.traffic.clone())),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(_)) => {
-                        break Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "iroh receiver closed",
-                        ));
-                    }
-                    Err(_) => {
-                        break Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "iroh receiver backpressure timeout",
-                        ));
-                    }
-                }
-            }
-        };
+        let read_packets = read_framed_packets(
+            &mut reader,
+            peer,
+            local,
+            &shared.incoming,
+            &shared.traffic,
+            PARTIAL_FRAME_TIMEOUT,
+        );
+        let mut writer_finished = false;
         let read_result = tokio::select! {
             result = read_packets => result,
-            result = &mut writer_task => result.map_err(io::Error::other)?,
-            _ = shutdown.changed() => Err(io::Error::new(io::ErrorKind::Interrupted, "TCP endpoint closed")),
-            _ = circuit_cancel.changed() => Err(io::Error::new(io::ErrorKind::Interrupted, "TCP attempt canceled")),
+            result = &mut writer_task => {
+                writer_finished = true;
+                result.map_err(io::Error::other)?
+            }
+            _ = wait_flag(&mut shutdown) => Err(io::Error::new(io::ErrorKind::Interrupted, "TCP endpoint closed")),
+            _ = wait_flag(&mut circuit_cancel) => Err(io::Error::new(io::ErrorKind::Interrupted, "TCP attempt canceled")),
         };
-        writer_task.abort();
+        if !writer_finished {
+            let _ = writer_stop_tx.send(());
+            if tokio::time::timeout(Duration::from_millis(250), &mut writer_task)
+                .await
+                .is_err()
+            {
+                writer_task.abort();
+            }
+        }
         remove_channel(&shared, peer, &channel);
         read_result
     }
@@ -1773,7 +2023,7 @@ mod tests {
     async fn unread_inbound_queue_closes_in_bounded_time() {
         let (_endpoint, mut stream) = open_carrier().await;
         let frame = vec![0; MAX_FRAME];
-        for _ in 0..=QUEUE_DEPTH {
+        for _ in 0..=INBOUND_QUEUE_DEPTH {
             stream
                 .write_all(&(MAX_FRAME as u16).to_be_bytes())
                 .await
@@ -1920,5 +2170,277 @@ mod tests {
             .map(|c| TcpTransport::socket_addr(c).expect("tcp addr"))
             .collect();
         assert_eq!(lo_ads, vec![explicit_lo[0]]);
+    }
+
+    #[tokio::test]
+    async fn batch_write_gso_and_poll_recv_delivers_multiple_packets() {
+        let server = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()));
+        let client = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()));
+
+        let mut server_ep = server.bind().expect("bind server");
+        let client_ep = client.bind().expect("bind client");
+        let client_sender = client_ep.create_sender();
+
+        let server_addr = server.bound_socket_addr().expect("server addr");
+        let server_custom = TcpTransport::address(server_addr);
+
+        let mut expected: Vec<Vec<u8>> = Vec::new();
+        for i in 0..8u8 {
+            let payload = vec![i + 1; 64];
+            expected.push(payload.clone());
+            let transmit = Transmit::new(&payload, None);
+            std::future::poll_fn(|cx| client_sender.poll_send(cx, &server_custom, None, &transmit))
+                .await
+                .expect("send frame");
+        }
+        // Also send a GSO-segmented transmit that must split into 3 frames: 50, 50, 20 bytes.
+        let mut gso_payload = Vec::with_capacity(120);
+        gso_payload.extend_from_slice(&[0xA1; 50]);
+        gso_payload.extend_from_slice(&[0xB2; 50]);
+        gso_payload.extend_from_slice(&[0xC3; 20]);
+        expected.push(vec![0xA1; 50]);
+        expected.push(vec![0xB2; 50]);
+        expected.push(vec![0xC3; 20]);
+        let gso_transmit = Transmit::new(&gso_payload, Some(50));
+        std::future::poll_fn(|cx| client_sender.poll_send(cx, &server_custom, None, &gso_transmit))
+            .await
+            .expect("send gso transmit");
+
+        // Wait briefly so the server's TCP reader enqueues the burst before poll_recv.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let mut received: Vec<Vec<u8>> = Vec::new();
+        let mut saw_multi_packet_poll = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while received.len() < expected.len() && tokio::time::Instant::now() < deadline {
+            let mut storage = vec![vec![0u8; MAX_FRAME]; 16];
+            let mut bufs: Vec<io::IoSliceMut<'_>> = storage
+                .iter_mut()
+                .map(|slot| io::IoSliceMut::new(slot.as_mut_slice()))
+                .collect();
+            let mut metas = vec![noq_udp::RecvMeta::default(); 16];
+            let mut infos = vec![RecvInfo::new(server_custom.clone(), None); 16];
+            let count = tokio::time::timeout(
+                Duration::from_secs(1),
+                std::future::poll_fn(|cx| {
+                    server_ep.poll_recv(cx, &mut bufs, &mut metas, &mut infos)
+                }),
+            )
+            .await
+            .expect("poll_recv timeout")
+            .expect("poll_recv ok");
+            if count > 1 {
+                saw_multi_packet_poll = true;
+            }
+            for i in 0..count {
+                received.push(storage[i][..metas[i].len].to_vec());
+            }
+        }
+        assert_eq!(received, expected);
+        assert!(
+            saw_multi_packet_poll,
+            "expected poll_recv to deliver multiple frames in a single call"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_framed_packets_survives_idle_beyond_partial_timeout_and_rejects_stalled_half_frame()
+    {
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+        let (incoming_tx, mut incoming_rx) = tokio::sync::mpsc::channel(32);
+        let traffic = Arc::new(Traffic::default());
+        let peer = SocketAddr::from(([127, 0, 0, 1], 4001));
+        let local = SocketAddr::from(([127, 0, 0, 1], 4000));
+        let partial_timeout = Duration::from_millis(80);
+        let reader_task = tokio::spawn(async move {
+            read_framed_packets(
+                &mut reader,
+                peer,
+                local,
+                &incoming_tx,
+                &traffic,
+                partial_timeout,
+            )
+            .await
+        });
+
+        // Stay completely idle for 4x the partial-frame timeout; idle waiting must NOT fail.
+        tokio::time::sleep(partial_timeout * 4).await;
+        assert!(
+            !reader_task.is_finished(),
+            "idle reader must not disconnect before receiving any frame header"
+        );
+
+        // Send two coalesced frames in a single write after the long idle gap.
+        let mut coalesced = Vec::new();
+        let f1 = b"after-long-idle-one";
+        let f2 = b"after-long-idle-two";
+        coalesced.extend_from_slice(&(f1.len() as u16).to_be_bytes());
+        coalesced.extend_from_slice(f1);
+        coalesced.extend_from_slice(&(f2.len() as u16).to_be_bytes());
+        coalesced.extend_from_slice(f2);
+        writer.write_all(&coalesced).await.expect("write frames");
+
+        let p1 = tokio::time::timeout(Duration::from_secs(1), incoming_rx.recv())
+            .await
+            .expect("recv p1 timeout")
+            .expect("p1");
+        let p2 = tokio::time::timeout(Duration::from_secs(1), incoming_rx.recv())
+            .await
+            .expect("recv p2 timeout")
+            .expect("p2");
+        assert_eq!(p1.bytes.as_ref(), f1);
+        assert_eq!(p2.bytes.as_ref(), f2);
+
+        // Now stall mid-frame (header claims 16 bytes, only 3 bytes arrive): must hit partial timeout.
+        writer
+            .write_all(&[0, 16, 1, 2, 3])
+            .await
+            .expect("write partial frame");
+        let err = tokio::time::timeout(partial_timeout * 5, reader_task)
+            .await
+            .expect("partial frame should time out promptly")
+            .expect("join reader")
+            .expect_err("partial frame must return TimedOut");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            err.to_string().contains("partial frame"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[tokio::test]
+    async fn path_abandoned_closes_retained_circuit_and_spares_pending_handshake() {
+        let server = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()))
+            .with_punching();
+        let client = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()))
+            .with_punching();
+        let _server_ep = server.bind().expect("bind server");
+        let client_ep = client.bind().expect("bind client");
+        let client_sender = client_ep.create_sender();
+
+        let server_addr = server.bound_socket_addr().expect("server addr");
+        let server_custom = TcpTransport::address(server_addr);
+        let mut lease = client.prime(server_addr).expect("prime circuit");
+
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < ready_deadline
+            && (!client.has_circuit(server_addr) || server.active_circuits() == 0)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(client.has_circuit(server_addr));
+        assert_eq!(server.active_circuits(), 1);
+
+        // While the lease is still pending (handshake in flight), path_abandoned must NOT kill it.
+        client_sender.path_abandoned(&server_custom);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            client.has_circuit(server_addr),
+            "pending handshake lease should not be closed by path_abandoned"
+        );
+
+        // Once committed/retained, path_abandoned must close the underlying circuit on both peers.
+        lease.mark_retained();
+        client_sender.path_abandoned(&server_custom);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline
+            && (client.active_circuits() > 0 || server.active_circuits() > 0)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            client.active_circuits(),
+            0,
+            "client circuit should close on path_abandoned even while retained lease is held"
+        );
+        assert_eq!(
+            server.active_circuits(),
+            0,
+            "server circuit should receive EOF and exit after peer path_abandoned"
+        );
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn configure_tcp_stream_enables_nodelay_and_keepalive() {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("local addr");
+        let (client, server) = tokio::try_join!(TcpStream::connect(addr), async {
+            let (stream, _) = listener.accept().await?;
+            Ok::<TcpStream, io::Error>(stream)
+        })
+        .expect("connect pair");
+        configure_tcp_stream(&client).expect("configure client");
+        configure_tcp_stream(&server).expect("configure server");
+        assert!(client.nodelay().expect("client nodelay"));
+        assert!(server.nodelay().expect("server nodelay"));
+        assert!(
+            socket2::SockRef::from(&client)
+                .keepalive()
+                .expect("client keepalive")
+        );
+        assert!(
+            socket2::SockRef::from(&server)
+                .keepalive()
+                .expect("server keepalive")
+        );
+    }
+
+    #[tokio::test]
+    async fn gso_rejects_excessive_segments_and_accepts_bounded_burst() {
+        let server = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()));
+        let client = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()));
+        let mut server_ep = server.bind().expect("bind server");
+        let client_ep = client.bind().expect("bind client");
+        let client_sender = client_ep.create_sender();
+        let server_custom = TcpTransport::address(server.bound_socket_addr().expect("server addr"));
+
+        let oversized_payload = vec![0x5Au8; (MAX_GSO_SEGMENTS + 1) * 64];
+        let oversized = Transmit::new(&oversized_payload, Some(64));
+        let err = std::future::poll_fn(|cx| {
+            client_sender.poll_send(cx, &server_custom, None, &oversized)
+        })
+        .await
+        .expect_err("GSO payload exceeding MAX_GSO_SEGMENTS must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Exactly MAX_GSO_SEGMENTS segments of MAX_FRAME exercises write_buf shrink after write.
+        let max_payload = vec![0xA5u8; MAX_GSO_SEGMENTS * MAX_FRAME];
+        let max_gso = Transmit::new(&max_payload, Some(MAX_FRAME));
+        std::future::poll_fn(|cx| client_sender.poll_send(cx, &server_custom, None, &max_gso))
+            .await
+            .expect("GSO payload at MAX_GSO_SEGMENTS must succeed");
+
+        let mut received = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while received < MAX_GSO_SEGMENTS && tokio::time::Instant::now() < deadline {
+            let mut storage = vec![vec![0u8; MAX_FRAME]; 16];
+            let mut bufs: Vec<io::IoSliceMut<'_>> = storage
+                .iter_mut()
+                .map(|slot| io::IoSliceMut::new(slot.as_mut_slice()))
+                .collect();
+            let mut metas = vec![noq_udp::RecvMeta::default(); 16];
+            let mut infos = vec![RecvInfo::new(server_custom.clone(), None); 16];
+            let count = tokio::time::timeout(
+                Duration::from_secs(1),
+                std::future::poll_fn(|cx| {
+                    server_ep.poll_recv(cx, &mut bufs, &mut metas, &mut infos)
+                }),
+            )
+            .await
+            .expect("poll_recv timeout")
+            .expect("poll_recv ok");
+            for i in 0..count {
+                assert_eq!(metas[i].len, MAX_FRAME);
+                assert!(storage[i][..MAX_FRAME].iter().all(|&b| b == 0xA5));
+            }
+            received += count;
+        }
+        assert_eq!(received, MAX_GSO_SEGMENTS);
     }
 }

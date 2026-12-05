@@ -139,6 +139,7 @@ pub(super) fn shared_policy(
     admission: impl MemberFusionAdmission + 'static,
     fallback: Arc<dyn DynEndpointAdmission>,
     custom: Option<Vec<u64>>,
+    _standby_recycle_grace: Option<Duration>,
     retention: MemberRetention,
     timeout: Duration,
 ) -> (Arc<dyn DynEndpointAdmission>, SharedOwner) {
