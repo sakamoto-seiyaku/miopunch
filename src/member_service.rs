@@ -48,6 +48,7 @@ pub(crate) enum MemberService {
     DesktopStream = 11,
     LinkThroughput = 12,
     LinkThroughputChannel = 13,
+    ClipboardFileChannel = 14,
 }
 
 impl MemberService {
@@ -104,6 +105,7 @@ impl MemberService {
             11 => Some(Self::DesktopStream),
             12 => Some(Self::LinkThroughput),
             13 => Some(Self::LinkThroughputChannel),
+            14 => Some(Self::ClipboardFileChannel),
             _ => Self::ALL.into_iter().find(|service| *service as u8 == tag),
         }
     }
@@ -125,6 +127,7 @@ impl MemberService {
                 | Self::TcpChannel
                 | Self::FileChannel
                 | Self::LinkThroughputChannel
+                | Self::ClipboardFileChannel
         )
     }
 
@@ -140,7 +143,8 @@ impl MemberService {
             | Self::FileChannel
             | Self::DesktopStream
             | Self::LinkThroughput
-            | Self::LinkThroughputChannel => 0,
+            | Self::LinkThroughputChannel
+            | Self::ClipboardFileChannel => 0,
         }
     }
 
@@ -160,7 +164,7 @@ impl MemberService {
             Self::Ping => MEMBER_MESSAGE,
             Self::Files | Self::FileChannel => crate::file_transfer::FILE_ALPN,
             Self::Terminal | Self::TerminalChannel => crate::terminal::TERMINAL_ALPN,
-            Self::Clipboard => crate::clipboard::CLIPBOARD_ALPN,
+            Self::Clipboard | Self::ClipboardFileChannel => crate::clipboard::CLIPBOARD_ALPN,
             Self::TcpForward | Self::TcpChannel => crate::forwarding::TCP_ALPN,
             Self::UdpForward => crate::forwarding::UDP_ALPN,
             Self::Web => crate::web::WEB_ALPN,

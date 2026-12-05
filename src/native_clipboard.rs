@@ -1,12 +1,18 @@
 //! Current-entry clipboard relay on node-owned member streams.
 use crate::{
+    business_channel::{
+        BusinessChannel, ChannelContext, ChannelError, ChannelFailure, ChannelReader,
+        ChannelTransport, ChannelWriter, OpenBusy, OpenReceiptLost, RecoveryExpired,
+    },
+    channel_stream::{ChannelStream, MemberPair},
     clipboard::{
-        self, ClipboardError, ClipboardStatus, ENTRY_TTL, EntryRef, EntryVersion, FileReceipt,
-        Format, HostRevision, LocalCurrent, OPERATION_TIMEOUT, Offer, PASTE_TIMEOUT, Reply,
-        Request, WireVersion, sanitize_clipboard_error,
+        self, ClipboardError, ClipboardFileOpen, ClipboardStatus, ENTRY_TTL, EntryRef,
+        EntryVersion, FileReceipt, Format, HostRevision, LocalCurrent, OPERATION_TIMEOUT, Offer,
+        PASTE_LEASE_TTL, PASTE_TIMEOUT, Reply, Request, WireVersion, sanitize_clipboard_error,
     },
     clipboard_files::{self, ScannedSelection, SelectionRoots},
     data_stream::{CHUNK_BYTES, DataStream},
+    forwarding::ChannelReady,
     native_client::{ClientError, NativeClient, NativeClientRuntime},
     native_file_transfer::NativeFiles,
     native_member_services::{MemberService, ServiceTransport},
@@ -19,24 +25,31 @@ use crate::{
         RenderRequest, Snapshot, SourceRead,
     },
 };
+#[cfg(test)]
+use crate::channel_stream::REPLACE_CARRIER;
 use futures_util::{StreamExt, stream};
-use iroh::EndpointAddr;
+use iroh::{EndpointAddr, EndpointId};
 use p2panda_core::VerifyingKey;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     future::Future,
-    sync::{Arc, Mutex as SyncMutex, OnceLock, Weak},
+    io,
+    sync::{Arc, Mutex as SyncMutex, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::{
     sync::{Mutex, Notify, Semaphore, mpsc, watch},
     task::{JoinHandle, JoinSet},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{bytes::Bytes, sync::CancellationToken};
 
 const FILE_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
+const CLIPBOARD_FILE_CHUNK_BYTES: usize = 4 * CHUNK_BYTES;
 const MAX_PASTE_LEASES: usize = 4;
 const MAX_FILE_STREAMS: usize = 8;
+const CLIPBOARD_STOP_BASE: u64 = 16;
+const PASTE_RATE_WINDOW: Duration = Duration::from_secs(2);
+const PASTE_RATE_IDLE_DECAY: Duration = Duration::from_secs(2);
 
 struct PublishedSelection {
     key: EntryRef,
@@ -63,9 +76,171 @@ impl PublishedSelection {
     }
 }
 
-struct PastePin {
+struct PasteLeaseRecord {
     selection: Arc<PublishedSelection>,
     permit: Arc<PeerPermit>,
+    expires: Instant,
+    hard_deadline: Instant,
+}
+
+#[derive(Default)]
+struct PasteRateTracker {
+    generation: u64,
+    active_streams: usize,
+    total_bytes: u64,
+    samples: VecDeque<(Instant, u64)>,
+    last_progress: Option<Instant>,
+}
+
+impl PasteRateTracker {
+    fn begin_stream(&mut self, now: Instant) -> u64 {
+        self.active_streams += 1;
+        if self.samples.is_empty() {
+            self.samples.push_back((now, self.total_bytes));
+        }
+        self.generation
+    }
+
+    fn record_bytes(&mut self, generation: u64, bytes: u64, now: Instant) {
+        if self.generation != generation || bytes == 0 {
+            return;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.last_progress = Some(now);
+        if self.samples.is_empty() {
+            self.samples.push_back((now, self.total_bytes - bytes));
+        }
+        self.samples.push_back((now, self.total_bytes));
+        self.prune(now);
+    }
+
+    fn end_stream(&mut self, generation: u64) {
+        if self.generation != generation {
+            return;
+        }
+        self.active_streams = self.active_streams.saturating_sub(1);
+        if self.active_streams == 0 {
+            self.samples.clear();
+            self.last_progress = None;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.active_streams = 0;
+        self.samples.clear();
+        self.last_progress = None;
+    }
+
+    fn prune(&mut self, now: Instant) {
+        let cutoff = now.checked_sub(PASTE_RATE_WINDOW).unwrap_or(now);
+        while self.samples.len() > 2 && self.samples[1].0 < cutoff {
+            self.samples.pop_front();
+        }
+    }
+
+    fn snapshot(&self, now: Instant) -> (bool, u64) {
+        if self.active_streams == 0 {
+            return (false, 0);
+        }
+        let Some(last_progress) = self.last_progress else {
+            return (true, 0);
+        };
+        if now.saturating_duration_since(last_progress) >= PASTE_RATE_IDLE_DECAY {
+            return (true, 0);
+        }
+        let (Some(&(first_time, first_bytes)), Some(&(last_time, last_bytes))) =
+            (self.samples.front(), self.samples.back())
+        else {
+            return (true, 0);
+        };
+        let delta = last_bytes.saturating_sub(first_bytes);
+        if delta == 0 {
+            return (true, 0);
+        }
+        let span = last_time
+            .saturating_duration_since(first_time)
+            .max(Duration::from_millis(50));
+        let rate = (delta as f64 / span.as_secs_f64()).round() as u64;
+        (true, rate)
+    }
+}
+
+struct ActivePasteStream<'a> {
+    relay: &'a NativeClipboard,
+    generation: u64,
+}
+
+impl<'a> ActivePasteStream<'a> {
+    fn start(relay: &'a NativeClipboard) -> Self {
+        let generation = relay
+            .state
+            .lock()
+            .unwrap()
+            .paste_rate
+            .begin_stream(Instant::now());
+        Self { relay, generation }
+    }
+
+    fn record(&self, bytes: u64) {
+        let mut state = self.relay.state.lock().unwrap();
+        state.status.body_bytes = state.status.body_bytes.saturating_add(bytes);
+        state
+            .paste_rate
+            .record_bytes(self.generation, bytes, Instant::now());
+    }
+}
+
+impl Drop for ActivePasteStream<'_> {
+    fn drop(&mut self) {
+        self.relay
+            .state
+            .lock()
+            .unwrap()
+            .paste_rate
+            .end_stream(self.generation);
+    }
+}
+
+type ClipboardChannelKey = (EndpointId, String);
+
+struct ActiveFileChannel {
+    replacements: mpsc::Sender<(ServiceTransport, ChannelStream)>,
+    abort: CancellationToken,
+    active_transport: Arc<SyncMutex<Option<ServiceTransport>>>,
+}
+
+struct ChannelRegistration<'a> {
+    relay: &'a NativeClipboard,
+    key: ClipboardChannelKey,
+    paste_id: Option<String>,
+}
+
+impl Drop for ChannelRegistration<'_> {
+    fn drop(&mut self) {
+        self.relay.file_channels.lock().unwrap().remove(&self.key);
+        if let Some(paste_id) = self.paste_id.as_deref() {
+            let mut state = self.relay.state.lock().unwrap();
+            if let Some(count) = state.active_lease_channels.get_mut(paste_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    state.active_lease_channels.remove(paste_id);
+                }
+            }
+        }
+    }
+}
+
+struct ClipboardCarrier(ServiceTransport);
+
+impl ChannelTransport for ClipboardCarrier {
+    fn network_interrupted(&self) -> bool {
+        self.0.network_interrupted()
+    }
+
+    fn application_stop(&self, code: u64) -> bool {
+        code >= CLIPBOARD_STOP_BASE
+    }
 }
 
 struct RelayState {
@@ -74,7 +249,9 @@ struct RelayState {
     access: Option<Arc<ServiceAccess>>,
     source_cancel: CancellationToken,
     current_files: Option<Arc<PublishedSelection>>,
-    paste_pins: Vec<Weak<PastePin>>,
+    paste_leases: BTreeMap<String, PasteLeaseRecord>,
+    active_lease_channels: BTreeMap<String, usize>,
+    paste_rate: PasteRateTracker,
     permits: BTreeMap<VerifyingKey, Arc<PeerPermit>>,
     latest: BTreeMap<VerifyingKey, EntryVersion>,
     pending: Option<(Arc<DelayedEntry>, HostRevision)>,
@@ -112,9 +289,16 @@ pub(crate) struct NativeClipboard {
     setup: Mutex<()>,
     receiving: Semaphore,
     file_streams: Semaphore,
-    paste_leases: Semaphore,
+    file_channels: SyncMutex<BTreeMap<ClipboardChannelKey, ActiveFileChannel>>,
+    channel_budget: SyncMutex<Arc<ChannelContext>>,
     gate: crate::admission_gate::AdmissionGate,
     files: Arc<NativeFiles>,
+    #[cfg(test)]
+    test_paste_lease_ttl: SyncMutex<Option<Duration>>,
+    #[cfg(test)]
+    test_drop_file_channel_resumes: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    test_file_channel_resumes: std::sync::atomic::AtomicUsize,
 }
 
 pub(crate) struct ClipboardOwner(pub Arc<NativeClipboard>);
@@ -129,6 +313,7 @@ impl NativeClipboard {
         gate: crate::admission_gate::AdmissionGate,
         local: VerifyingKey,
         files: Arc<NativeFiles>,
+        channel_budget: Arc<ChannelContext>,
     ) -> Arc<Self> {
         Arc::new(Self {
             state: SyncMutex::new(RelayState {
@@ -137,7 +322,9 @@ impl NativeClipboard {
                 access: None,
                 source_cancel: CancellationToken::new(),
                 current_files: None,
-                paste_pins: Vec::new(),
+                paste_leases: BTreeMap::new(),
+                active_lease_channels: BTreeMap::new(),
+                paste_rate: PasteRateTracker::default(),
                 permits: BTreeMap::new(),
                 latest: BTreeMap::new(),
                 pending: None,
@@ -147,17 +334,40 @@ impl NativeClipboard {
             setup: Mutex::new(()),
             receiving: Semaphore::new(8),
             file_streams: Semaphore::new(MAX_FILE_STREAMS),
-            paste_leases: Semaphore::new(MAX_PASTE_LEASES),
+            file_channels: SyncMutex::new(BTreeMap::new()),
+            channel_budget: SyncMutex::new(channel_budget),
             gate,
             files,
+            #[cfg(test)]
+            test_paste_lease_ttl: SyncMutex::new(None),
+            #[cfg(test)]
+            test_drop_file_channel_resumes: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            test_file_channel_resumes: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    fn channel_budget(&self) -> Arc<ChannelContext> {
+        self.channel_budget.lock().unwrap().clone()
+    }
+
+    fn paste_lease_ttl(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(ttl) = *self.test_paste_lease_ttl.lock().unwrap() {
+            return ttl;
+        }
+        PASTE_LEASE_TTL
     }
 
     pub fn status(&self) -> ClipboardStatus {
         let state = self.state.lock().unwrap();
+        let now = Instant::now();
         let mut status = state.status.clone();
+        let (paste_active, paste_rate_bytes_per_sec) = state.paste_rate.snapshot(now);
+        status.paste_active = paste_active;
+        status.paste_rate_bytes_per_sec = paste_rate_bytes_per_sec;
         let live = state.installed.as_ref().map_or_else(
-            || state.local.offer(Instant::now()).is_some(),
+            || state.local.offer(now).is_some(),
             |entry| entry.apply(|| Ok(())).is_ok(),
         );
         if !live {
@@ -188,6 +398,7 @@ impl NativeClipboard {
         let mut state = self.state.lock().unwrap();
         state.access = Some(access.clone());
         state.permits.retain(|_, permit| permit.update(&access));
+        Self::prune_paste_leases(&mut state, Instant::now());
         let RelayState {
             latest,
             permits,
@@ -220,6 +431,40 @@ impl NativeClipboard {
             status.current_formats.clear();
             clear_retired = true;
         }
+        drop(state);
+        let revoked_channels: Vec<(ActiveFileChannel, ClipboardError)> = {
+            let mut channels = self.file_channels.lock().unwrap();
+            let revoke_keys: Vec<(ClipboardChannelKey, ClipboardError)> = channels
+                .keys()
+                .filter_map(|key| {
+                    let (remote, _) = key;
+                    match VerifyingKey::from_bytes(remote.as_bytes()) {
+                        Err(_) => Some((key.clone(), ClipboardError::Denied)),
+                        Ok(peer) => {
+                            if denied.contains(peer.as_bytes())
+                                || !access.can_contact_service(Service::Clipboard, peer)
+                            {
+                                Some((key.clone(), ClipboardError::Denied))
+                            } else if !access.can_contact_service(Service::Files, peer) {
+                                Some((key.clone(), ClipboardError::FilesDenied))
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                })
+                .collect();
+            revoke_keys
+                .into_iter()
+                .filter_map(|(key, reason)| channels.remove(&key).map(|ch| (ch, reason)))
+                .collect()
+        };
+        for (channel, reason) in revoked_channels {
+            channel.abort.cancel();
+            if let Some(transport) = channel.active_transport.lock().unwrap().as_ref() {
+                transport.abort(clipboard_stop_code(reason), b"clipboard access revoked");
+            }
+        }
         if clear_retired && let Some(session) = self.session() {
             session.host.clear_retired();
         }
@@ -232,7 +477,9 @@ impl NativeClipboard {
         state.local.retire();
         state.source_cancel.cancel();
         state.current_files = None;
-        state.paste_pins.clear();
+        state.paste_leases.clear();
+        state.active_lease_channels.clear();
+        state.paste_rate.reset();
         if let Some((pending, _)) = state.pending.take() {
             pending.retire();
         }
@@ -243,6 +490,20 @@ impl NativeClipboard {
             permit.revoke();
         }
         state.latest.clear();
+        drop(state);
+        let active_channels: Vec<ActiveFileChannel> =
+            std::mem::take(&mut *self.file_channels.lock().unwrap())
+                .into_values()
+                .collect();
+        for channel in active_channels {
+            channel.abort.cancel();
+            if let Some(transport) = channel.active_transport.lock().unwrap().as_ref() {
+                transport.abort(
+                    clipboard_stop_code(ClipboardError::Stopped),
+                    b"clipboard stopped",
+                );
+            }
+        }
         if let Some(running) = self.running.lock().unwrap().as_ref() {
             running.session.cancel.cancel();
             running.session.host.clear_retired();
@@ -377,10 +638,12 @@ impl NativeClipboard {
                     }));
                 }
                 _ = expiry.tick() => {
+                    let now = Instant::now();
                     let mut state = self.state.lock().unwrap();
-                    if state.local.offer(Instant::now()).is_none() {
+                    if state.local.offer(now).is_none() {
                         state.current_files = None;
                     }
+                    Self::prune_paste_leases(&mut state, now);
                 }
                 _ = session.wake.notified() => {
                     let relay = self.clone();
@@ -586,12 +849,7 @@ impl NativeClipboard {
             let permit = permit?;
             let request = bounded(&session, &permit.cancel, deadline.into_std(), async {
                 let request = clipboard::receive(&mut stream).await?;
-                if !matches!(
-                    request,
-                    Request::BeginPaste { .. } | Request::FetchFile { .. }
-                ) {
-                    clipboard::expect_end(&mut stream).await?;
-                }
+                clipboard::expect_end(&mut stream).await?;
                 Ok(request)
             })
             .await?;
@@ -603,7 +861,10 @@ impl NativeClipboard {
         let (session, permit, formats, version, mut stream, request) = setup;
         if matches!(
             request,
-            Request::FetchFile { .. } | Request::BeginPaste { .. } | Request::CheckSelection { .. }
+            Request::BeginPaste { .. }
+                | Request::RenewPaste { .. }
+                | Request::EndPaste { .. }
+                | Request::CheckSelection { .. }
         ) && (version != WireVersion::Files || !formats.contains(&Format::FileSelection))
         {
             return refuse_request(
@@ -613,31 +874,6 @@ impl NativeClipboard {
                 ClipboardError::Unsupported,
             )
             .await;
-        }
-        if let Request::BeginPaste { entry } = request {
-            // Leases have their own budget so they cannot occupy all render/request slots.
-            drop(control_slot);
-            let result = self
-                .serve_paste(&session, &permit, entry, &mut stream)
-                .await;
-            connection
-                .drain_legacy_before(tokio::time::Instant::now() + OPERATION_TIMEOUT)
-                .await;
-            return result;
-        }
-        if let Request::FetchFile { entry, index } = request {
-            drop(control_slot);
-            let Ok(_file_slot) = self.file_streams.try_acquire() else {
-                return refuse_request(&connection, &mut stream, deadline, ClipboardError::Busy)
-                    .await;
-            };
-            let response = self
-                .serve_fetch_file(&session, &permit, entry, index, &mut stream)
-                .await;
-            connection
-                .drain_legacy_before(tokio::time::Instant::now() + OPERATION_TIMEOUT)
-                .await;
-            return response;
         }
 
         let mut follow_up = None;
@@ -696,6 +932,36 @@ impl NativeClipboard {
                     clipboard::send(&mut stream, &response).await?;
                     permit.apply(|| finish(&mut stream))?;
                 }
+                Request::BeginPaste { entry } => {
+                    let response = match self.create_paste_lease(&session, &permit, entry) {
+                        Ok((paste_id, ttl)) => Reply::PasteLease {
+                            paste_id,
+                            expires_ms: ttl.as_millis().min(u128::from(u64::MAX)) as u64,
+                        },
+                        Err(error) => error.into(),
+                    };
+                    clipboard::send(&mut stream, &response).await?;
+                    permit.apply(|| finish(&mut stream))?;
+                }
+                Request::RenewPaste { paste_id } => {
+                    let response = match self.renew_paste_lease(&permit, &paste_id) {
+                        Ok(remaining) => Reply::PasteLease {
+                            paste_id,
+                            expires_ms: remaining.as_millis().min(u128::from(u64::MAX)) as u64,
+                        },
+                        Err(error) => error.into(),
+                    };
+                    clipboard::send(&mut stream, &response).await?;
+                    permit.apply(|| finish(&mut stream))?;
+                }
+                Request::EndPaste { paste_id } => {
+                    let response = match self.end_paste_lease(&permit, &paste_id) {
+                        Ok(()) => Reply::PasteEnded,
+                        Err(error) => error.into(),
+                    };
+                    clipboard::send(&mut stream, &response).await?;
+                    permit.apply(|| finish(&mut stream))?;
+                }
                 Request::Fetch { entry, format } => {
                     if !formats.contains(&format) {
                         clipboard::send(&mut stream, &Reply::from(ClipboardError::Unsupported))
@@ -733,7 +999,6 @@ impl NativeClipboard {
                         return Err(error);
                     }
                 }
-                Request::FetchFile { .. } | Request::BeginPaste { .. } => unreachable!(),
             }
             connection.drain_legacy_before(deadline).await;
             Ok(())
@@ -851,14 +1116,26 @@ impl NativeClipboard {
         Ok(())
     }
 
+    fn prune_paste_leases(state: &mut RelayState, now: Instant) {
+        let active = &state.active_lease_channels;
+        state.paste_leases.retain(|paste_id, lease| {
+            let has_active_channel = active.get(paste_id).copied().unwrap_or(0) > 0;
+            (now < lease.expires || has_active_channel)
+                && now < lease.hard_deadline
+                && lease.permit.apply(|| Ok(())).is_ok()
+        });
+    }
+
     fn file_selection(
         &self,
         session: &Session,
         permit: &Arc<PeerPermit>,
         entry: EntryVersion,
     ) -> Result<Arc<PublishedSelection>, ClipboardError> {
+        let now = Instant::now();
         let mut state = self.state.lock().unwrap();
         permit.apply(|| Ok(()))?;
+        Self::prune_paste_leases(&mut state, now);
         let key = EntryRef {
             source: state.local.source(),
             version: entry,
@@ -866,14 +1143,40 @@ impl NativeClipboard {
         if let Some(selection) = Self::current_file_selection(&state, session, key) {
             return Ok(selection);
         }
-        state.paste_pins.retain(|pin| pin.strong_count() != 0);
         state
-            .paste_pins
-            .iter()
-            .filter_map(Weak::upgrade)
-            .find(|pin| Arc::ptr_eq(&pin.permit, permit) && pin.selection.key == key)
-            .map(|pin| pin.selection.clone())
+            .paste_leases
+            .values()
+            .find(|lease| Arc::ptr_eq(&lease.permit, permit) && lease.selection.key == key)
+            .map(|lease| lease.selection.clone())
             .ok_or(ClipboardError::Gone)
+    }
+
+    fn file_selection_for_channel(
+        &self,
+        session: &Session,
+        permit: &Arc<PeerPermit>,
+        entry: EntryVersion,
+        paste_id: Option<&str>,
+    ) -> Result<Arc<PublishedSelection>, ClipboardError> {
+        let now = Instant::now();
+        let ttl = self.paste_lease_ttl();
+        let mut state = self.state.lock().unwrap();
+        permit.apply(|| Ok(()))?;
+        Self::prune_paste_leases(&mut state, now);
+        let key = EntryRef {
+            source: state.local.source(),
+            version: entry,
+        };
+        if let Some(paste_id) = paste_id {
+            let lease = state
+                .paste_leases
+                .get_mut(paste_id)
+                .filter(|lease| Arc::ptr_eq(&lease.permit, permit) && lease.selection.key == key)
+                .ok_or(ClipboardError::Gone)?;
+            lease.expires = (now + ttl).min(lease.hard_deadline);
+            return Ok(lease.selection.clone());
+        }
+        Self::current_file_selection(&state, session, key).ok_or(ClipboardError::Gone)
     }
 
     fn current_file_selection(
@@ -894,74 +1197,102 @@ impl NativeClipboard {
             .cloned()
     }
 
-    fn pin_paste(
+    fn create_paste_lease(
         &self,
         session: &Session,
         permit: &Arc<PeerPermit>,
         entry: EntryVersion,
-    ) -> Result<Arc<PastePin>, ClipboardError> {
+    ) -> Result<(String, Duration), ClipboardError> {
+        let now = Instant::now();
+        let ttl = self.paste_lease_ttl();
         let mut state = self.state.lock().unwrap();
         permit.apply(|| Ok(()))?;
+        Self::prune_paste_leases(&mut state, now);
+        if state.paste_leases.len() >= MAX_PASTE_LEASES {
+            return Err(ClipboardError::Busy);
+        }
         let key = EntryRef {
             source: state.local.source(),
             version: entry,
         };
         let selection =
             Self::current_file_selection(&state, session, key).ok_or(ClipboardError::Gone)?;
-        state.paste_pins.retain(|pin| pin.strong_count() != 0);
-        let pin = Arc::new(PastePin {
-            selection,
-            permit: permit.clone(),
-        });
-        state.paste_pins.push(Arc::downgrade(&pin));
-        Ok(pin)
+        let paste_id = hex::encode(rand::random::<[u8; 16]>());
+        let hard_deadline = now + PASTE_TIMEOUT;
+        state.paste_leases.insert(
+            paste_id.clone(),
+            PasteLeaseRecord {
+                selection,
+                permit: permit.clone(),
+                expires: (now + ttl).min(hard_deadline),
+                hard_deadline,
+            },
+        );
+        Ok((paste_id, ttl))
     }
 
-    async fn serve_paste(
+    fn renew_paste_lease(
         &self,
-        session: &Session,
         permit: &Arc<PeerPermit>,
-        entry: EntryVersion,
-        stream: &mut DataStream,
-    ) -> Result<(), ClipboardError> {
-        let setup = self
+        paste_id: &str,
+    ) -> Result<Duration, ClipboardError> {
+        let now = Instant::now();
+        let ttl = self.paste_lease_ttl();
+        let mut state = self.state.lock().unwrap();
+        permit.apply(|| Ok(()))?;
+        Self::prune_paste_leases(&mut state, now);
+        let Some(lease) = state
             .paste_leases
-            .try_acquire()
-            .map_err(|_| ClipboardError::Busy)
-            .and_then(|slot| {
-                self.pin_paste(session, permit, entry)
-                    .map(|pin| (slot, pin))
-            });
-        let (_slot, pin) = match setup {
-            Ok(value) => value,
-            Err(error) => {
-                tokio::time::timeout(OPERATION_TIMEOUT, async {
-                    clipboard::send(stream, &Reply::from(error)).await?;
-                    finish(stream)
-                })
-                .await
-                .map_err(|_| ClipboardError::Transport)??;
-                return Err(error);
-            }
+            .get_mut(paste_id)
+            .filter(|lease| Arc::ptr_eq(&lease.permit, permit))
+        else {
+            return Err(ClipboardError::Gone);
         };
-        let result = bounded(
-            session,
-            &permit.cancel,
-            Instant::now() + PASTE_TIMEOUT,
-            async {
-                clipboard::send(stream, &Reply::PastePinned).await?;
-                // Client FIN is EndOperation; cancellation or disconnect also drops the pin.
-                expect_paste_end(stream).await
-            },
-        )
-        .await;
-        drop(pin);
-        if result.is_err() {
-            stream.cancel();
-        } else {
-            finish(stream)?;
+        lease.expires = (now + ttl).min(lease.hard_deadline);
+        let remaining = lease.expires.saturating_duration_since(now);
+        if remaining.is_zero() {
+            state.paste_leases.remove(paste_id);
+            return Err(ClipboardError::Gone);
         }
-        result
+        Ok(remaining)
+    }
+
+    fn end_paste_lease(
+        &self,
+        permit: &Arc<PeerPermit>,
+        paste_id: &str,
+    ) -> Result<(), ClipboardError> {
+        let mut state = self.state.lock().unwrap();
+        permit.apply(|| Ok(()))?;
+        Self::prune_paste_leases(&mut state, Instant::now());
+        if state
+            .paste_leases
+            .get(paste_id)
+            .is_some_and(|lease| Arc::ptr_eq(&lease.permit, permit))
+        {
+            state.paste_leases.remove(paste_id);
+        }
+        Ok(())
+    }
+
+    fn touch_paste_lease(
+        &self,
+        permit: &Arc<PeerPermit>,
+        paste_id: &str,
+    ) -> Result<(), ClipboardError> {
+        let now = Instant::now();
+        let ttl = self.paste_lease_ttl();
+        let mut state = self.state.lock().unwrap();
+        Self::prune_paste_leases(&mut state, now);
+        let Some(lease) = state
+            .paste_leases
+            .get_mut(paste_id)
+            .filter(|lease| Arc::ptr_eq(&lease.permit, permit))
+        else {
+            return Err(ClipboardError::Gone);
+        };
+        lease.expires = (now + ttl).min(lease.hard_deadline);
+        Ok(())
     }
 
     /// Serves the lightweight file-selection manifest under `Clipboard` authority
@@ -1004,17 +1335,263 @@ impl NativeClipboard {
         Ok(())
     }
 
-    /// Streams one file's bytes from a retained clipboard file selection.
-    /// Enforces BOTH live `Clipboard` authority and live `Service::Files` authority
-    /// plus `files.enabled()` before starting and on every chunk.
-    async fn serve_fetch_file(
+    /// Accepts a paired `ClipboardFileChannel` stream (initial open or carrier replacement)
+    /// and runs the resumable `BusinessChannel` file body server.
+    pub(crate) async fn receive_file_channel(self: &Arc<Self>, connection: ServiceTransport) {
+        let remote = connection.remote_id();
+        let Some(member) = connection.member_connection() else {
+            return;
+        };
+        let Ok(Some(mut pair)) = connection.take_channel() else {
+            return;
+        };
+        let Some(data_id) = connection.flow_id().1 else {
+            return;
+        };
+        let Ok(origin) = MemberPair::origin(&member, MemberService::ClipboardFileChannel, data_id)
+        else {
+            return;
+        };
+        let Ok(Ok(open)) = tokio::time::timeout(
+            OPERATION_TIMEOUT,
+            pair.control.read_control::<ClipboardFileOpen>(),
+        )
+        .await
+        else {
+            return;
+        };
+        if pair.attempt.matches(&open.channel).is_err() {
+            let _ = pair.finish_open(ChannelReady::OpenOutcomeUnknown).await;
+            return;
+        }
+        let Ok(peer) = VerifyingKey::from_bytes(remote.as_bytes()) else {
+            let _ = pair.finish_open(ChannelReady::Rejected).await;
+            return;
+        };
+
+        if open.channel.resume {
+            #[cfg(test)]
+            if self
+                .test_drop_file_channel_resumes
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return;
+            }
+            let key = (remote, open.channel.id.clone());
+            let authorized_permit = match self.session() {
+                Some(session) => match self.authority(&session, peer).await {
+                    Ok(permit) => {
+                        let allowed = self.state.lock().unwrap().status.enabled
+                            && permit
+                                .apply_files(|| {
+                                    self.files
+                                        .enabled()
+                                        .then_some(())
+                                        .ok_or(ClipboardError::FilesDisabled)
+                                })
+                                .is_ok();
+                        allowed.then_some(permit)
+                    }
+                    Err(_) => None,
+                },
+                None => None,
+            };
+            let Some(permit) = authorized_permit else {
+                if let Some(active) = self.file_channels.lock().unwrap().remove(&key) {
+                    active.abort.cancel();
+                }
+                let _ = pair.finish_open(ChannelReady::Rejected).await;
+                return;
+            };
+            let sender = self
+                .file_channels
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(|active| active.replacements.clone());
+            let Some(sender) = sender else {
+                let _ = pair.finish_open(ChannelReady::Ended).await;
+                return;
+            };
+            if let Some(paste_id) = open.paste_id.as_deref() {
+                let _ = self.touch_paste_lease(&permit, paste_id);
+            }
+            match sender.try_send((connection, pair)) {
+                Ok(()) => {
+                    #[cfg(test)]
+                    self.test_file_channel_resumes
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                Err(mpsc::error::TrySendError::Full((_, pair))) => {
+                    let _ = pair
+                        .finish_open(ChannelReady::Connected { attached: false })
+                        .await;
+                }
+                Err(mpsc::error::TrySendError::Closed((_, pair))) => {
+                    let _ = pair.finish_open(ChannelReady::Ended).await;
+                }
+            }
+            return;
+        }
+
+        if open.channel.origin != origin {
+            let _ = pair.finish_open(ChannelReady::OpenOutcomeUnknown).await;
+            return;
+        }
+        let Ok(_file_slot) = self.file_streams.try_acquire() else {
+            let _ = pair.finish_open(ChannelReady::Busy).await;
+            return;
+        };
+
+        let key = (remote, open.channel.id.clone());
+        let budget = self.channel_budget();
+        let channel = Arc::new(BusinessChannel::file_transfer(budget.clone()));
+        let (writer, reader) = BusinessChannel::direct_io(channel.clone());
+        let (rep_tx, mut rep_rx) = mpsc::channel(1);
+        let abort_driver = CancellationToken::new();
+        let active_transport = Arc::new(SyncMutex::new(Some(connection.clone())));
+        let duplicate = {
+            let mut channels = self.file_channels.lock().unwrap();
+            if channels.contains_key(&key) {
+                true
+            } else {
+                channels.insert(
+                    key.clone(),
+                    ActiveFileChannel {
+                        replacements: rep_tx,
+                        abort: abort_driver.clone(),
+                        active_transport: active_transport.clone(),
+                    },
+                );
+                false
+            }
+        };
+        if duplicate {
+            let _ = pair.finish_open(ChannelReady::OpenOutcomeUnknown).await;
+            return;
+        }
+        let registration_paste_id = open.paste_id.clone();
+        if let Some(paste_id) = registration_paste_id.as_ref() {
+            *self
+                .state
+                .lock()
+                .unwrap()
+                .active_lease_channels
+                .entry(paste_id.clone())
+                .or_insert(0) += 1;
+        }
+        let _registration = ChannelRegistration {
+            relay: self,
+            key,
+            paste_id: registration_paste_id,
+        };
+
+        let driver_channel = channel.clone();
+        let carry_channel = channel.clone();
+        let driver_abort = abort_driver.clone();
+        let driver_transport = active_transport.clone();
+        let driver = driver_channel.run_direct(async move {
+            let mut current = (connection, pair);
+            loop {
+                let (transport, stream) = current;
+                *driver_transport.lock().unwrap() = Some(transport.clone());
+                let carrier = ClipboardCarrier(transport);
+                match carry_channel
+                    .accept_carrier(stream, &carrier, async { Ok(()) })
+                    .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(ChannelError::Business(error)) => return Err(error.into()),
+                    Err(ChannelError::RecoveryExpired) => return Err(RecoveryExpired.into()),
+                    Err(ChannelError::NetworkInterrupted) => {
+                        let deadline = carry_channel.begin_recovery();
+                        let replacement = tokio::select! {
+                            biased;
+                            _ = driver_abort.cancelled() => {
+                                return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
+                            }
+                            _ = n0_future::time::sleep_until(deadline) => {
+                                return Err(RecoveryExpired.into());
+                            }
+                            next = rep_rx.recv() => next,
+                        };
+                        let Some(next) = replacement else {
+                            return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
+                        };
+                        current = next;
+                    }
+                }
+            }
+        });
+
+        let body = self.serve_file_channel_body(
+            peer,
+            open,
+            budget,
+            writer,
+            reader,
+            active_transport,
+            abort_driver,
+        );
+        let _ = tokio::join!(driver, body);
+    }
+
+    /// Streams one file's bytes over a `BusinessChannel` (`direct_io`) with a single
+    /// blocking sequential reader task, 256 KiB chunks, live dual-authority enforcement,
+    /// sliding `PasteLease` renewal, and verified client receipt.
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_file_channel_body(
         &self,
-        session: &Session,
-        permit: &Arc<PeerPermit>,
-        entry: EntryVersion,
-        index: u32,
-        stream: &mut DataStream,
-    ) -> Result<(), ClipboardError> {
+        peer: VerifyingKey,
+        open: ClipboardFileOpen,
+        budget: Arc<ChannelContext>,
+        mut writer: ChannelWriter,
+        mut reader: ChannelReader,
+        active_transport: Arc<SyncMutex<Option<ServiceTransport>>>,
+        abort_driver: CancellationToken,
+    ) {
+        let Some(session) = self.session() else {
+            send_file_channel_unavailable(
+                &mut writer,
+                &mut reader,
+                &abort_driver,
+                &active_transport,
+                ClipboardError::Disabled,
+            )
+            .await;
+            return;
+        };
+        let permit = match self.authority(&session, peer).await {
+            Ok(permit) => permit,
+            Err(error) => {
+                self.state.lock().unwrap().record_failure(error);
+                send_file_channel_unavailable(
+                    &mut writer,
+                    &mut reader,
+                    &abort_driver,
+                    &active_transport,
+                    error,
+                )
+                .await;
+                return;
+            }
+        };
+        if !session.host.formats().contains(&Format::FileSelection) {
+            self.state
+                .lock()
+                .unwrap()
+                .record_failure(ClipboardError::Unsupported);
+            send_file_channel_unavailable(
+                &mut writer,
+                &mut reader,
+                &abort_driver,
+                &active_transport,
+                ClipboardError::Unsupported,
+            )
+            .await;
+            return;
+        }
+
         let authorize = || -> Result<(), ClipboardError> {
             if !self.state.lock().unwrap().status.enabled {
                 return Err(ClipboardError::Disabled);
@@ -1028,7 +1605,7 @@ impl NativeClipboard {
         };
 
         let opened = bounded(
-            session,
+            &session,
             &permit.cancel,
             Instant::now() + OPERATION_TIMEOUT,
             async {
@@ -1037,11 +1614,19 @@ impl NativeClipboard {
                     .files
                     .clipboard_read_authority()
                     .ok_or(ClipboardError::FilesDisabled)?;
-                let selection = self.file_selection(session, permit, entry)?;
-                let file = selection.scanned().await?.file(index)?;
+                let selection = self.file_selection_for_channel(
+                    &session,
+                    &permit,
+                    open.entry,
+                    open.paste_id.as_deref(),
+                )?;
+                let file = selection.scanned().await?.file(open.index)?;
                 let file = tokio::task::spawn_blocking(move || file.open_stream())
                     .await
                     .map_err(|_| ClipboardError::SourceUnavailable)??;
+                if open.offset > file.size() {
+                    return Err(ClipboardError::Protocol);
+                }
                 authorize()?;
                 Ok((file, file_cancel))
             },
@@ -1052,82 +1637,141 @@ impl NativeClipboard {
             Ok(opened) => opened,
             Err(error) => {
                 clipboard::warn_file_failure!(
-                    "serve_fetch_file",
+                    "serve_file_channel",
                     variant = "open",
                     clipboard_error = error.to_string().as_str(),
-                    index = index
+                    index = open.index
                 );
                 self.state.lock().unwrap().record_failure(error);
-                let _ = tokio::time::timeout(OPERATION_TIMEOUT, async {
-                    clipboard::send(stream, &Reply::from(error)).await?;
-                    finish(stream)
-                })
+                send_file_channel_unavailable(
+                    &mut writer,
+                    &mut reader,
+                    &abort_driver,
+                    &active_transport,
+                    error,
+                )
                 .await;
-                return Err(error);
+                return;
             }
         };
 
+        let idle_timeout = channel_idle_timeout(&budget);
         let permit_file_cancel = permit.file_cancel_token();
         let size = file.size();
+        let remaining = size - open.offset;
         let mut sent = 0u64;
+        let paste_stream = ActivePasteStream::start(self);
+        let reader_stop = CancellationToken::new();
+        let reader_stop_guard = reader_stop.clone().drop_guard();
+
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<Result<Option<Bytes>, ClipboardError>>(8);
+        let reader_cancel = reader_stop.clone();
+        let start_offset = open.offset;
+        let disk_reader = tokio::task::spawn_blocking(move || {
+            let mut pos = start_offset;
+            let mut buf = vec![0u8; CLIPBOARD_FILE_CHUNK_BYTES];
+            while pos < size {
+                if reader_cancel.is_cancelled() {
+                    return;
+                }
+                let want = (size - pos).min(buf.len() as u64) as usize;
+                match file.read_at(pos, &mut buf[..want]) {
+                    Ok(0) => {
+                        let _ = chunk_tx.blocking_send(Err(ClipboardError::SourceUnavailable));
+                        return;
+                    }
+                    Ok(read) => {
+                        pos += read as u64;
+                        let chunk = Bytes::copy_from_slice(&buf[..read]);
+                        if chunk_tx.blocking_send(Ok(Some(chunk))).is_err() {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = chunk_tx.blocking_send(Err(error));
+                        return;
+                    }
+                }
+            }
+            if reader_cancel.is_cancelled() {
+                return;
+            }
+            match file.validate_version() {
+                Ok(()) => {
+                    let _ = chunk_tx.blocking_send(Ok(None));
+                }
+                Err(error) => {
+                    let _ = chunk_tx.blocking_send(Err(error));
+                }
+            }
+        });
+
         let stream_result = async {
             authorize()?;
             tokio::time::timeout(
-                FILE_CHUNK_TIMEOUT,
-                clipboard::send(stream, &Reply::FileStream { size }),
+                idle_timeout,
+                write_channel_frame(&mut writer, &Reply::FileStream { size }),
             )
             .await
             .map_err(|_| ClipboardError::Transport)??;
-            let mut buf = vec![0u8; CHUNK_BYTES];
-            while sent < size {
+
+            while sent < remaining {
                 authorize()?;
-                let want = (size - sent).min(buf.len() as u64) as usize;
-                let source = file.clone();
-                let (next_buffer, read) = tokio::time::timeout(
-                    FILE_CHUNK_TIMEOUT,
-                    tokio::task::spawn_blocking(move || {
-                        source
-                            .read_at(sent, &mut buf[..want])
-                            .map(|length| (buf, length))
-                    }),
-                )
-                .await
-                .map_err(|_| ClipboardError::Transport)?
-                .map_err(|_| ClipboardError::SourceUnavailable)??;
-                buf = next_buffer;
-                if read == 0 {
+                if let Some(paste_id) = open.paste_id.as_deref() {
+                    self.touch_paste_lease(&permit, paste_id)?;
+                }
+                let next = tokio::time::timeout(FILE_CHUNK_TIMEOUT, chunk_rx.recv())
+                    .await
+                    .map_err(|_| ClipboardError::SourceUnavailable)?
+                    .ok_or(ClipboardError::SourceUnavailable)??;
+                let Some(chunk) = next else {
                     return Err(ClipboardError::SourceUnavailable);
+                };
+                let len = chunk.len() as u64;
+                if len == 0 || len > remaining - sent {
+                    return Err(ClipboardError::Protocol);
                 }
                 authorize()?;
-                tokio::time::timeout(FILE_CHUNK_TIMEOUT, stream.write_chunk(&buf[..read]))
+                tokio::time::timeout(idle_timeout, writer.write_bytes(chunk))
                     .await
                     .map_err(|_| ClipboardError::Transport)?
                     .map_err(|_| ClipboardError::Transport)?;
-                sent += read as u64;
-                self.state.lock().unwrap().status.body_bytes += read as u64;
+                sent += len;
+                paste_stream.record(len);
             }
-            tokio::time::timeout(
-                FILE_CHUNK_TIMEOUT,
-                tokio::task::spawn_blocking(move || file.validate_version()),
-            )
-            .await
-            .map_err(|_| ClipboardError::Transport)?
-            .map_err(|_| ClipboardError::SourceUnavailable)??;
+
+            let end = tokio::time::timeout(FILE_CHUNK_TIMEOUT, chunk_rx.recv())
+                .await
+                .map_err(|_| ClipboardError::SourceUnavailable)?
+                .ok_or(ClipboardError::SourceUnavailable)??;
+            if end.is_some() {
+                return Err(ClipboardError::Protocol);
+            }
+
             permit.apply_files(|| {
                 if file_cancel.is_cancelled() || !self.files.enabled() {
                     return Err(ClipboardError::FilesDisabled);
                 }
-                finish(stream)
+                writer.finish().map_err(|_| ClipboardError::Transport)
             })?;
+
             let receipt = async {
-                let FileReceipt::Verified = clipboard::receive(stream).await?;
-                clipboard::expect_end(stream).await
+                let FileReceipt::Verified = read_channel_frame(&mut reader).await?;
+                match reader
+                    .read_ready(1)
+                    .await
+                    .map_err(|_| ClipboardError::Transport)?
+                {
+                    None => Ok(()),
+                    Some(_) => Err(ClipboardError::Protocol),
+                }
             };
-            tokio::time::timeout(FILE_CHUNK_TIMEOUT, receipt)
+            tokio::time::timeout(idle_timeout, receipt)
                 .await
                 .map_err(|_| ClipboardError::Transport)??;
             authorize()
         };
+
         let stream_result = tokio::select! {
             biased;
             _ = session.cancel.cancelled() => Err(ClipboardError::Stopped),
@@ -1136,24 +1780,26 @@ impl NativeClipboard {
             result = tokio::time::timeout(PASTE_TIMEOUT, stream_result) => result.unwrap_or(Err(ClipboardError::Gone)),
         };
 
+        drop(reader_stop_guard);
+        drop(chunk_rx);
+        drop(paste_stream);
+        let _ = tokio::time::timeout(FILE_CHUNK_TIMEOUT, disk_reader).await;
+
         match stream_result {
-            Ok(_) => {
-                let mut state = self.state.lock().unwrap();
-                state.status.served += 1;
-                Ok(())
+            Ok(()) => {
+                self.state.lock().unwrap().status.served += 1;
             }
             Err(error) => {
                 clipboard::warn_file_failure!(
-                    "serve_fetch_file",
+                    "serve_file_channel",
                     variant = "stream",
                     clipboard_error = error.to_string().as_str(),
-                    index = index,
+                    index = open.index,
                     size = size,
                     total = sent
                 );
-                stream.cancel();
+                abort_file_channel(&mut writer, &abort_driver, &active_transport, error);
                 self.state.lock().unwrap().record_failure(error);
-                Err(error)
             }
         }
     }
@@ -1509,19 +2155,19 @@ impl NativeClipboard {
             entry.deadline().min(Instant::now() + OPERATION_TIMEOUT),
             async {
                 let permit = self.authority(session, entry.key.source).await?;
-                let (connection, mut stream, version) = outgoing(session, &permit).await?;
-                if version != WireVersion::Files {
-                    return Err(ClipboardError::Unsupported);
-                }
-                clipboard::send(
-                    &mut stream,
+                match send_paste_rpc(
+                    session,
+                    &permit,
                     &Request::BeginPaste {
                         entry: entry.key.version,
                     },
                 )
-                .await?;
-                match clipboard::receive(&mut stream).await? {
-                    Reply::PastePinned => Ok((connection, stream)),
+                .await?
+                {
+                    Reply::PasteLease {
+                        paste_id,
+                        expires_ms,
+                    } => Ok((permit, paste_id, expires_ms)),
                     Reply::Unavailable { reason } => Err(reason),
                     _ => Err(ClipboardError::Protocol),
                 }
@@ -1532,7 +2178,7 @@ impl NativeClipboard {
             _ = lease.ended.cancelled() => return,
             result = opening => result,
         };
-        let (connection, mut stream) = match outcome {
+        let (permit, paste_id, mut expires_ms) = match outcome {
             Ok(value) => value,
             Err(error) => {
                 clipboard::warn_file_failure!(
@@ -1544,32 +2190,127 @@ impl NativeClipboard {
                 return;
             }
         };
+        lease.set_id(paste_id.clone());
         entry.set_paste(lease.clone());
-        let ended = if reply.send(Ok(())).is_ok() {
-            tokio::select! {
-                biased;
-                _ = session.cancel.cancelled() => false,
-                _ = revoke.cancelled() => false,
-                _ = retired.cancelled() => false,
-                _ = lease.ended.cancelled() => {
-                    // Drain the acknowledgement so a direct connection cannot
-                    // reset the FIN before the source releases its selection.
-                    if finish(&mut stream).is_ok() {
-                        let _ = tokio::time::timeout(OPERATION_TIMEOUT, clipboard::expect_end(&mut stream)).await;
-                    }
-                    true
-                }
-                _ = tokio::time::sleep(PASTE_TIMEOUT) => false,
-                _ = expect_paste_end(&mut stream) => false,
+        if reply.send(Ok(())).is_err() {
+            let _ = tokio::time::timeout(
+                OPERATION_TIMEOUT,
+                send_paste_rpc(session, &permit, &Request::EndPaste { paste_id }),
+            )
+            .await;
+            return;
+        }
+
+        // Tokenized lease: no persistent control stream is held open.
+        // Periodically renew with short RPCs; transient transport drops do not
+        // kill the paste unless the lease expires without renewal or is rejected.
+        let hard_deadline = Instant::now() + PASTE_TIMEOUT;
+        let mut lease_deadline = Instant::now() + Duration::from_millis(expires_ms.max(1));
+        let mut clean_end = false;
+        let mut notify_source_end = false;
+
+        loop {
+            let now = Instant::now();
+            if now >= hard_deadline || now >= lease_deadline {
+                break;
             }
-        } else {
-            false
-        };
-        if ended {
+            let renew_interval =
+                Duration::from_secs(20).min(Duration::from_millis((expires_ms / 2).max(100)));
+            let next_wake = (now + renew_interval)
+                .min(lease_deadline)
+                .min(hard_deadline);
+            let wait_for = next_wake.saturating_duration_since(now);
+            enum Wake {
+                Stop,
+                Ended,
+                Renew,
+            }
+            let wake = tokio::select! {
+                biased;
+                _ = session.cancel.cancelled() => Wake::Stop,
+                _ = revoke.cancelled() => Wake::Stop,
+                _ = retired.cancelled() => Wake::Stop,
+                _ = lease.ended.cancelled() => Wake::Ended,
+                _ = tokio::time::sleep(wait_for) => Wake::Renew,
+            };
+            match wake {
+                Wake::Stop => {
+                    notify_source_end = true;
+                    break;
+                }
+                Wake::Ended => {
+                    clean_end = !lease.aborted.is_cancelled();
+                    notify_source_end = true;
+                    break;
+                }
+                Wake::Renew => {
+                    let renew_deadline = Instant::now() + OPERATION_TIMEOUT;
+                    let renew_request = Request::RenewPaste {
+                        paste_id: paste_id.clone(),
+                    };
+                    let renew = tokio::select! {
+                        biased;
+                        _ = session.cancel.cancelled() => Err(ClipboardError::Stopped),
+                        _ = revoke.cancelled() => Err(ClipboardError::Denied),
+                        _ = retired.cancelled() => Err(ClipboardError::Gone),
+                        _ = lease.ended.cancelled() => {
+                            clean_end = !lease.aborted.is_cancelled();
+                            notify_source_end = true;
+                            break;
+                        }
+                        result = tokio::time::timeout_at(
+                            renew_deadline.into(),
+                            send_paste_rpc(session, &permit, &renew_request),
+                        ) => result.unwrap_or(Err(ClipboardError::Transport)),
+                    };
+                    match renew {
+                        Ok(Reply::PasteLease {
+                            expires_ms: next_ms,
+                            ..
+                        }) => {
+                            expires_ms = next_ms.max(1);
+                            lease_deadline = (Instant::now() + Duration::from_millis(expires_ms))
+                                .min(hard_deadline);
+                        }
+                        Ok(Reply::Unavailable { reason }) => {
+                            if reason != ClipboardError::Transport {
+                                break;
+                            }
+                        }
+                        Err(ClipboardError::Transport) => {
+                            // Transient network cut or path switch: keep waiting within
+                            // the confirmed lease window until reconnect succeeds.
+                            let retry_delay = Duration::from_secs(2)
+                                .min(Duration::from_millis((expires_ms / 4).max(50)));
+                            tokio::select! {
+                                biased;
+                                _ = session.cancel.cancelled() => break,
+                                _ = revoke.cancelled() => break,
+                                _ = retired.cancelled() => break,
+                                _ = lease.ended.cancelled() => {
+                                    clean_end = !lease.aborted.is_cancelled();
+                                    notify_source_end = true;
+                                    break;
+                                }
+                                _ = tokio::time::sleep(retry_delay) => {}
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+
+        if clean_end {
             abort_on_exit.disarm();
         }
-        stream.cancel();
-        connection.end(b"clipboard paste ended");
+        if notify_source_end {
+            let _ = tokio::time::timeout(
+                OPERATION_TIMEOUT,
+                send_paste_rpc(session, &permit, &Request::EndPaste { paste_id }),
+            )
+            .await;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1585,93 +2326,303 @@ impl NativeClipboard {
     ) {
         let mut received = 0u64;
         let mut stage = "open";
-        let outcome = async {
-            let (connection, mut stream, size) = tokio::time::timeout(OPERATION_TIMEOUT, async {
+        let budget = self.channel_budget();
+        let idle_timeout = channel_idle_timeout(&budget);
+        let active_transport: Arc<SyncMutex<Option<ServiceTransport>>> =
+            Arc::new(SyncMutex::new(None));
+        let abort_driver = CancellationToken::new();
+
+        let opened = tokio::select! {
+            biased;
+            _ = session.cancel.cancelled() => Err(ClipboardError::Stopped),
+            _ = cancel.cancelled() => return,
+            error = access.interrupted() => Err(error),
+            result = tokio::time::timeout(OPERATION_TIMEOUT, async {
                 access.check()?;
                 let permit = self.authority(session, access.entry.key.source).await?;
-                let (connection, mut stream, version) = outgoing(session, &permit).await?;
-                if version != WireVersion::Files {
-                    return Err(ClipboardError::Unsupported);
+                let peer = EndpointId::from_bytes(permit.peer.as_bytes())
+                    .map_err(|_| ClipboardError::Denied)?;
+                let contact = session
+                    .resources
+                    .dial_service(EndpointAddr::new(peer), MemberService::ClipboardFileChannel)
+                    .await
+                    .map_err(|_| ClipboardError::Transport)?;
+                let (transport, channel_stream, request) = contact
+                    .channel(MemberService::ClipboardFileChannel, None)
+                    .await
+                    .map_err(|_| ClipboardError::Transport)?;
+                if transport.remote_id() != peer {
+                    return Err(ClipboardError::Denied);
                 }
-                clipboard::send(
-                    &mut stream,
-                    &Request::FetchFile {
-                        entry: access.entry.key.version,
-                        index,
-                    },
+                let open = ClipboardFileOpen {
+                    channel: request.clone(),
+                    entry: access.entry.key.version,
+                    paste_id: access.paste_id.clone(),
+                    index,
+                    offset: 0,
+                };
+                let open_deadline = n0_future::time::Instant::now() + OPERATION_TIMEOUT;
+                let pair = channel_stream
+                    .open_clipboard_file(&open, Some(open_deadline))
+                    .await
+                    .map_err(map_channel_open_error)?;
+                Ok((peer, transport, pair, request))
+            }) => result.unwrap_or(Err(ClipboardError::Transport)),
+        };
+
+        let (peer, transport, pair, request) = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                clipboard::warn_file_failure!(
+                    "stream_file",
+                    variant = stage,
+                    clipboard_error = error.to_string().as_str(),
+                    index = index,
+                    size = expected_size,
+                    total = received
+                );
+                access.fail(error);
+                self.state.lock().unwrap().record_failure(error);
+                return;
+            }
+        };
+
+        *active_transport.lock().unwrap() = Some(transport.clone());
+        let channel = Arc::new(BusinessChannel::file_transfer(budget));
+        let (mut writer, mut reader) = BusinessChannel::direct_io(channel.clone());
+        let paste_stream = ActivePasteStream::start(self);
+
+        let driver_channel = channel.clone();
+        let carry_channel = channel.clone();
+        let driver_resources = session.resources.clone();
+        let driver_transport = active_transport.clone();
+        let driver_abort = abort_driver.clone();
+        let entry_version = access.entry.key.version;
+        let lease_id = access.paste_id.clone();
+
+        let driver = driver_channel.run_direct(async move {
+            let mut transport = transport;
+            let mut pair = pair;
+            let mut request = request;
+            loop {
+                *driver_transport.lock().unwrap() = Some(transport.clone());
+                let carrier = ClipboardCarrier(transport.clone());
+                match carry_channel.carry(pair, &carrier).await {
+                    Ok(()) => return Ok(()),
+                    Err(ChannelError::Business(error)) => {
+                        if let Some(peer_error) =
+                            transport.peer_stop().and_then(clipboard_stop_error)
+                        {
+                            return Err(peer_error.into());
+                        }
+                        return Err(error.into());
+                    }
+                    Err(ChannelError::RecoveryExpired) => return Err(RecoveryExpired.into()),
+                    Err(ChannelError::NetworkInterrupted) => {
+                        const RECONNECT_BACKOFFS_MS: [u64; 4] = [100, 200, 500, 1_000];
+                        let at = carry_channel.begin_recovery();
+                        let mut attempt = 0usize;
+                        let reconnected = loop {
+                            if driver_abort.is_cancelled() {
+                                return Err(
+                                    io::Error::from(io::ErrorKind::ConnectionAborted).into()
+                                );
+                            }
+                            let dial = tokio::select! {
+                                biased;
+                                _ = driver_abort.cancelled() => {
+                                    return Err(
+                                        io::Error::from(io::ErrorKind::ConnectionAborted).into()
+                                    );
+                                }
+                                result = driver_resources.reconnect_channel(
+                                    EndpointAddr::new(peer),
+                                    MemberService::ClipboardFileChannel,
+                                    at,
+                                    &request,
+                                ) => result,
+                            };
+                            let (next_transport, next_stream, next_request) = match dial {
+                                Ok(next) => next,
+                                Err(_) => {
+                                    if n0_future::time::Instant::now() >= at {
+                                        return Err(RecoveryExpired.into());
+                                    }
+                                    let backoff = Duration::from_millis(
+                                        RECONNECT_BACKOFFS_MS
+                                            [attempt.min(RECONNECT_BACKOFFS_MS.len() - 1)],
+                                    );
+                                    attempt = attempt.saturating_add(1);
+                                    tokio::select! {
+                                        biased;
+                                        _ = driver_abort.cancelled() => {
+                                            return Err(
+                                                io::Error::from(io::ErrorKind::ConnectionAborted)
+                                                    .into()
+                                            );
+                                        }
+                                        _ = n0_future::time::sleep_until(at) => {
+                                            return Err(RecoveryExpired.into());
+                                        }
+                                        _ = tokio::time::sleep(backoff) => continue,
+                                    }
+                                }
+                            };
+                            request = next_request;
+                            let next_open = ClipboardFileOpen {
+                                channel: request.clone(),
+                                entry: entry_version,
+                                paste_id: lease_id.clone(),
+                                index,
+                                offset: 0,
+                            };
+                            match next_stream.open_clipboard_file(&next_open, Some(at)).await {
+                                Ok(next_pair) => break (next_transport, next_pair),
+                                Err(error) if error.is::<OpenReceiptLost>() => {
+                                    let backoff = Duration::from_millis(
+                                        RECONNECT_BACKOFFS_MS
+                                            [attempt.min(RECONNECT_BACKOFFS_MS.len() - 1)],
+                                    );
+                                    attempt = attempt.saturating_add(1);
+                                    tokio::select! {
+                                        biased;
+                                        _ = driver_abort.cancelled() => {
+                                            return Err(
+                                                io::Error::from(io::ErrorKind::ConnectionAborted)
+                                                    .into()
+                                            );
+                                        }
+                                        _ = n0_future::time::sleep_until(at) => {
+                                            return Err(RecoveryExpired.into());
+                                        }
+                                        _ = tokio::time::sleep(backoff) => continue,
+                                    }
+                                }
+                                Err(error) if error.is::<RecoveryExpired>() => {
+                                    return Err(RecoveryExpired.into());
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        };
+                        transport = reconnected.0;
+                        pair = reconnected.1;
+                    }
+                }
+            }
+        });
+
+        let mut cancelled_by_caller = false;
+        let reader_future = async {
+            let outcome = async {
+                let size = match tokio::time::timeout(
+                    idle_timeout,
+                    read_channel_frame::<Reply>(&mut reader),
                 )
-                .await?;
-                let size = match clipboard::receive(&mut stream).await? {
+                .await
+                .map_err(|_| ClipboardError::Transport)??
+                {
                     Reply::FileStream { size } => size,
-                    Reply::Unavailable { reason } => return Err(reason),
+                    Reply::Unavailable { reason } => {
+                        let _ = tokio::time::timeout(OPERATION_TIMEOUT, reader.read_ready(1)).await;
+                        let _ = writer.finish();
+                        return Err(reason);
+                    }
                     _ => return Err(ClipboardError::Protocol),
                 };
                 if size != expected_size {
                     return Err(ClipboardError::Protocol);
                 }
-                Ok((connection, stream, size))
-            })
-            .await
-            .map_err(|_| ClipboardError::Transport)??;
-            stage = "body";
-            while received < size {
-                access.check()?;
-                let chunk = tokio::time::timeout(FILE_CHUNK_TIMEOUT, stream.read_chunk())
+                stage = "body";
+                while received < size {
+                    access.check()?;
+                    let chunk = tokio::time::timeout(
+                        idle_timeout,
+                        reader.read_ready(CLIPBOARD_FILE_CHUNK_BYTES),
+                    )
                     .await
                     .map_err(|_| ClipboardError::Transport)?
-                    .map_err(|_| ClipboardError::Transport)?;
-                if chunk.is_empty() || chunk.len() as u64 > size - received {
-                    return Err(ClipboardError::Protocol);
+                    .map_err(|_| ClipboardError::Transport)?
+                    .ok_or(ClipboardError::Transport)?;
+                    if chunk.is_empty() || chunk.len() as u64 > size - received {
+                        return Err(ClipboardError::Protocol);
+                    }
+                    let len = chunk.len() as u64;
+                    received += len;
+                    paste_stream.record(len);
+                    access.check()?;
+                    tokio::time::timeout(idle_timeout, chunks.send(FileChunk::Data(chunk)))
+                        .await
+                        .map_err(|_| ClipboardError::Transport)?
+                        .map_err(|_| ClipboardError::Stopped)?;
                 }
-                received += chunk.len() as u64;
-                self.state.lock().unwrap().status.body_bytes += chunk.len() as u64;
+                stage = "end";
+                match tokio::time::timeout(idle_timeout, reader.read_ready(1))
+                    .await
+                    .map_err(|_| ClipboardError::Transport)?
+                    .map_err(|_| ClipboardError::Transport)?
+                {
+                    None => {}
+                    Some(_) => return Err(ClipboardError::Protocol),
+                }
                 access.check()?;
-                tokio::time::timeout(FILE_CHUNK_TIMEOUT, chunks.send(FileChunk::Data(chunk)))
+                tokio::time::timeout(idle_timeout, chunks.send(FileChunk::Eof))
                     .await
                     .map_err(|_| ClipboardError::Transport)?
                     .map_err(|_| ClipboardError::Stopped)?;
-            }
-            stage = "end";
-            tokio::time::timeout(FILE_CHUNK_TIMEOUT, clipboard::expect_end(&mut stream))
+                stage = "verify";
+                // A clean server FIN alone is not a successful application read.
+                tokio::time::timeout(idle_timeout, verified)
+                    .await
+                    .map_err(|_| ClipboardError::Transport)?
+                    .map_err(|_| access.check().err().unwrap_or(ClipboardError::Stopped))?;
+                access.check()?;
+                tokio::time::timeout(idle_timeout, async {
+                    write_channel_frame(&mut writer, &FileReceipt::Verified).await?;
+                    writer.finish().map_err(|_| ClipboardError::Transport)
+                })
                 .await
                 .map_err(|_| ClipboardError::Transport)??;
-            access.check()?;
-            tokio::time::timeout(FILE_CHUNK_TIMEOUT, chunks.send(FileChunk::Eof))
-                .await
-                .map_err(|_| ClipboardError::Transport)?
-                .map_err(|_| ClipboardError::Stopped)?;
-            stage = "verify";
-            // A clean server FIN alone is not a successful application read.
-            tokio::time::timeout(FILE_CHUNK_TIMEOUT, verified)
-                .await
-                .map_err(|_| ClipboardError::Transport)?
-                .map_err(|_| access.check().err().unwrap_or(ClipboardError::Stopped))?;
-            access.check()?;
-            tokio::time::timeout(FILE_CHUNK_TIMEOUT, async {
-                clipboard::send(&mut stream, &FileReceipt::Verified).await?;
-                finish(&mut stream)?;
-                if !connection.is_member() {
-                    stream
-                        .wait_until_sent()
-                        .await
-                        .map_err(|_| ClipboardError::Transport)?;
-                }
                 Ok(())
-            })
-            .await
-            .map_err(|_| ClipboardError::Transport)??;
-            connection.end(b"clipboard file read");
-            Ok(())
+            };
+
+            let result = tokio::select! {
+                biased;
+                _ = session.cancel.cancelled() => Err(ClipboardError::Stopped),
+                _ = cancel.cancelled() => {
+                    cancelled_by_caller = true;
+                    Err(ClipboardError::Stopped)
+                }
+                error = access.interrupted() => Err(error),
+                result = tokio::time::timeout_at(access.deadline.into(), outcome) => {
+                    result.unwrap_or(Err(ClipboardError::Gone))
+                }
+            };
+            if let Err(error) = result {
+                writer.abort();
+                abort_driver.cancel();
+                if let Some(transport) = active_transport.lock().unwrap().as_ref() {
+                    transport.abort(clipboard_stop_code(error), b"clipboard file aborted");
+                }
+            }
+            result
         };
 
-        let result = tokio::select! {
-            biased;
-            _ = session.cancel.cancelled() => Err(ClipboardError::Stopped),
-            _ = cancel.cancelled() => return,
-            error = access.interrupted() => Err(error),
-            result = tokio::time::timeout_at(access.deadline.into(), outcome) => result.unwrap_or(Err(ClipboardError::Gone)),
+        let (driver_result, reader_result) = tokio::join!(driver, reader_future);
+        drop(paste_stream);
+        if cancelled_by_caller {
+            return;
+        }
+
+        let final_result = match (reader_result, driver_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Ok(()), Err(driver_error)) => Err(map_driver_error(driver_error)),
+            (Err(ClipboardError::Transport), Err(driver_error)) => {
+                Err(map_driver_error(driver_error))
+            }
+            (Err(error), _) => Err(error),
         };
-        match result {
+
+        match final_result {
             Ok(()) => self.state.lock().unwrap().status.rendered += 1,
             Err(error) => {
                 clipboard::warn_file_failure!(
@@ -2492,9 +3443,8 @@ mod tests {
                     .state
                     .lock()
                     .unwrap()
-                    .paste_pins
-                    .iter()
-                    .all(|pin| pin.strong_count() == 0)
+                    .paste_leases
+                    .is_empty()
         })
         .await;
         assert!(matches!(
@@ -2552,6 +3502,451 @@ mod tests {
         pair.target.close().await.unwrap();
         pair.source.close().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn paste_lease_renews_sliding_ttl_and_stops_immediately_on_revoke() {
+        let pair = start_pair().await;
+        let inbox = tempfile::tempdir().unwrap();
+        pair.source
+            .enable_files(inbox.path().to_path_buf())
+            .await
+            .unwrap();
+        pair.target
+            .sync_services(pair.source.address())
+            .await
+            .unwrap();
+
+        // Use a short lease TTL to verify tokenized sliding renewal without a held stream.
+        *pair
+            .source
+            .runtime()
+            .clipboard
+            .test_paste_lease_ttl
+            .lock()
+            .unwrap() = Some(Duration::from_millis(450));
+
+        let payload_dir = tempfile::tempdir().unwrap();
+        let file_path = payload_dir.path().join("lease-test.bin");
+        let file_bytes: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file_path, &file_bytes).unwrap();
+        pair.source_host.set_local_files(vec![file_path]);
+
+        wait_until(Duration::from_secs(10), || async {
+            read_status(&pair.target).await.installed >= 1
+        })
+        .await;
+        let (file_entry, _) = pair.target_host.installed_entry().unwrap();
+        let (lease, paste_guard) = pair
+            .target_host
+            .start_paste(file_entry.clone())
+            .await
+            .unwrap();
+        let paste_id = lease.id().expect("tokenized paste lease id issued");
+        assert!(
+            pair.source
+                .runtime()
+                .clipboard
+                .state
+                .lock()
+                .unwrap()
+                .paste_leases
+                .contains_key(&paste_id)
+        );
+
+        // Overwrite source clipboard with new text AND new files, and expire the original
+        // entry TTL, then wait past the initial 450ms lease TTL to verify sliding renewal
+        // keeps the committed paste lease alive.
+        pair.source_host
+            .set_local(vec![(Format::PlainUtf8, b"replaced".to_vec())]);
+        wait_until(Duration::from_secs(10), || async {
+            read_status(&pair.target).await.installed >= 2
+        })
+        .await;
+        let replacement_path = payload_dir.path().join("replacement.bin");
+        std::fs::write(&replacement_path, b"new-clipboard-file").unwrap();
+        pair.source_host.set_local_files(vec![replacement_path]);
+        wait_until(Duration::from_secs(10), || async {
+            read_status(&pair.target).await.installed >= 3
+        })
+        .await;
+        file_entry.shorten_deadline(Instant::now());
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        assert!(
+            pair.source
+                .runtime()
+                .clipboard
+                .state
+                .lock()
+                .unwrap()
+                .paste_leases
+                .contains_key(&paste_id),
+            "sliding renewal should keep lease alive past initial TTL"
+        );
+        let received = read_file_stream(
+            &pair.target_host,
+            file_entry.clone(),
+            0,
+            file_bytes.len() as u64,
+        )
+        .await
+        .unwrap();
+        assert_eq!(received, file_bytes);
+
+        // Revoking Clipboard immediately invalidates the lease on both sides.
+        deny_service_for_target(&pair.source, &pair.target, Service::Clipboard).await;
+        pair.target
+            .sync_services(pair.source.address())
+            .await
+            .unwrap();
+        wait_until(Duration::from_secs(5), || async {
+            pair.source
+                .runtime()
+                .clipboard
+                .state
+                .lock()
+                .unwrap()
+                .paste_leases
+                .is_empty()
+                && file_entry.start_file(Some(&lease)).is_err()
+        })
+        .await;
+        assert_eq!(
+            file_entry.start_file(Some(&lease)).err(),
+            Some(ClipboardError::Denied)
+        );
+
+        drop(paste_guard);
+        pair.target.close().await.unwrap();
+        pair.source.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn clipboard_file_channel_recovers_across_carrier_drop_and_reports_live_rate() {
+        let pair = start_pair().await;
+        let inbox = tempfile::tempdir().unwrap();
+        pair.source
+            .enable_files(inbox.path().to_path_buf())
+            .await
+            .unwrap();
+        let target_inbox = tempfile::tempdir().unwrap();
+        pair.target
+            .enable_files(target_inbox.path().to_path_buf())
+            .await
+            .unwrap();
+        pair.target
+            .sync_services(pair.source.address())
+            .await
+            .unwrap();
+
+        // Keep lease TTL shorter than recovery window to verify active channels retain the lease
+        // across carrier replacement without returning Gone on reconnect.
+        *pair
+            .source
+            .runtime()
+            .clipboard
+            .test_paste_lease_ttl
+            .lock()
+            .unwrap() = Some(Duration::from_millis(600));
+
+        let payload_dir = tempfile::tempdir().unwrap();
+        let file_path = payload_dir.path().join("recover-16m.bin");
+        let file_bytes: Vec<u8> = (0..(16 * 1024 * 1024))
+            .map(|i| ((i * 29 + 7) % 253) as u8)
+            .collect();
+        std::fs::write(&file_path, &file_bytes).unwrap();
+        pair.source_host.set_local_files(vec![file_path]);
+
+        wait_until(Duration::from_secs(10), || async {
+            read_status(&pair.target).await.installed >= 1
+        })
+        .await;
+        let (file_entry, _) = pair.target_host.installed_entry().unwrap();
+        let (_lease, _paste_guard) = pair
+            .target_host
+            .start_paste(file_entry.clone())
+            .await
+            .unwrap();
+
+        let (mut rx, ack, cancel, access) = pair
+            .target_host
+            .open_file_stream(file_entry.clone(), 0, file_bytes.len() as u64)
+            .await
+            .unwrap();
+
+        let mut received = Vec::with_capacity(file_bytes.len());
+        let first = rx.recv().await.expect("first file chunk");
+        match first {
+            FileChunk::Data(chunk) => received.extend_from_slice(&chunk),
+            FileChunk::Eof => panic!("unexpected early EOF"),
+        }
+        // Live paste rate is populated while streaming.
+        let during = pair.target.runtime().clipboard.status();
+        assert!(during.paste_active);
+        assert!(during.paste_rate_bytes_per_sec > 0);
+        assert!(
+            received.len() < file_bytes.len() / 2,
+            "carrier drop must occur mid-transfer, received {} of {}",
+            received.len(),
+            file_bytes.len()
+        );
+
+        // Simulate a brief carrier drop inside the 60s BusinessChannel recovery window.
+        {
+            let active: Vec<ServiceTransport> = pair
+                .source
+                .runtime()
+                .clipboard
+                .file_channels
+                .lock()
+                .unwrap()
+                .values()
+                .filter_map(|ch| ch.active_transport.lock().unwrap().clone())
+                .collect();
+            assert!(!active.is_empty(), "expected active file channel transport");
+            for transport in active {
+                transport.abort(REPLACE_CARRIER, b"test brief carrier drop");
+            }
+        }
+
+        // Remaining bytes recover transparently via BusinessChannel without losing a byte.
+        loop {
+            match tokio::time::timeout(Duration::from_secs(15), rx.recv())
+                .await
+                .expect("recovered chunk before timeout")
+            {
+                Some(FileChunk::Data(chunk)) => received.extend_from_slice(&chunk),
+                Some(FileChunk::Eof) => {
+                    assert_eq!(received.len(), file_bytes.len());
+                    assert_eq!(received, file_bytes);
+                    ack.send(()).unwrap();
+                    cancel.disarm();
+                    break;
+                }
+                None => panic!("stream failed instead of recovering: {:?}", access.check()),
+            }
+        }
+
+        assert!(
+            pair.source
+                .runtime()
+                .clipboard
+                .test_file_channel_resumes
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 1,
+            "expected at least one real BusinessChannel resume reconnect"
+        );
+
+        wait_until(Duration::from_secs(5), || async {
+            let target_status = read_status(&pair.target).await;
+            let source_status = read_status(&pair.source).await;
+            target_status.rendered == 1
+                && source_status.served == 1
+                && !target_status.paste_active
+                && target_status.paste_rate_bytes_per_sec == 0
+        })
+        .await;
+        let final_target = read_status(&pair.target).await;
+        assert_eq!(final_target.failed, 0);
+        assert!(!final_target.paste_active);
+        assert_eq!(final_target.paste_rate_bytes_per_sec, 0);
+
+        // Clipboard file streaming never pollutes the File Transfer task list.
+        assert!(pair.target.file_tasks().is_empty());
+        assert!(pair.source.file_tasks().is_empty());
+
+        pair.target.close().await.unwrap();
+        pair.source.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn clipboard_file_channel_recovery_expiry_errors_cleanly_without_polluting_files() {
+        let pair = start_pair().await;
+        let inbox = tempfile::tempdir().unwrap();
+        pair.source
+            .enable_files(inbox.path().to_path_buf())
+            .await
+            .unwrap();
+        let target_inbox = tempfile::tempdir().unwrap();
+        pair.target
+            .enable_files(target_inbox.path().to_path_buf())
+            .await
+            .unwrap();
+        pair.target
+            .sync_services(pair.source.address())
+            .await
+            .unwrap();
+
+        // Configure a short recovery window so the expiry path runs deterministically in <2s.
+        let short_policy = crate::forwarding::ChannelPolicy { recovery_ms: 400 };
+        *pair.source.runtime().clipboard.channel_budget.lock().unwrap() =
+            ChannelContext::new(short_policy.clone()).unwrap();
+        *pair.target.runtime().clipboard.channel_budget.lock().unwrap() =
+            ChannelContext::new(short_policy).unwrap();
+
+        let payload_dir = tempfile::tempdir().unwrap();
+        let file_path = payload_dir.path().join("expire-16m.bin");
+        let file_bytes: Vec<u8> = (0..(16 * 1024 * 1024))
+            .map(|i| ((i * 13 + 5) % 247) as u8)
+            .collect();
+        std::fs::write(&file_path, &file_bytes).unwrap();
+        pair.source_host.set_local_files(vec![file_path]);
+
+        wait_until(Duration::from_secs(10), || async {
+            read_status(&pair.target).await.installed >= 1
+        })
+        .await;
+        let (file_entry, _) = pair.target_host.installed_entry().unwrap();
+        let (mut rx, _ack, _cancel, access) = pair
+            .target_host
+            .open_file_stream(file_entry.clone(), 0, file_bytes.len() as u64)
+            .await
+            .unwrap();
+
+        let first = rx.recv().await.expect("initial chunk before disconnect");
+        assert!(matches!(first, FileChunk::Data(_)));
+
+        // Block all resume attempts on source and sever the active carrier.
+        let severed_at = Instant::now();
+        pair.source
+            .runtime()
+            .clipboard
+            .test_drop_file_channel_resumes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            let active: Vec<ServiceTransport> = pair
+                .source
+                .runtime()
+                .clipboard
+                .file_channels
+                .lock()
+                .unwrap()
+                .values()
+                .filter_map(|ch| ch.active_transport.lock().unwrap().clone())
+                .collect();
+            for transport in active {
+                transport.abort(REPLACE_CARRIER, b"test prolonged disconnect");
+            }
+        }
+
+        // Drain queued chunks until the channel cleanly reports Transport failure.
+        let mut saw_eof = false;
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("channel terminates after recovery window expires")
+        {
+            if matches!(chunk, FileChunk::Eof) {
+                saw_eof = true;
+            }
+        }
+        assert!(
+            severed_at.elapsed() < Duration::from_secs(3),
+            "recovery expiry took too long: {:?}",
+            severed_at.elapsed()
+        );
+        assert!(!saw_eof);
+        assert_eq!(access.check(), Err(ClipboardError::Transport));
+
+        wait_until(Duration::from_secs(5), || async {
+            let status = read_status(&pair.target).await;
+            status.failed >= 1 && !status.paste_active && status.paste_rate_bytes_per_sec == 0
+        })
+        .await;
+
+        // Service toggles remain enabled and File Transfer task list stays empty.
+        let clipboard_status = read_status(&pair.target).await;
+        assert!(clipboard_status.enabled);
+        assert!(!clipboard_status.paste_active);
+        assert_eq!(clipboard_status.paste_rate_bytes_per_sec, 0);
+        assert!(pair.target.files_enabled());
+        assert!(pair.target.file_tasks().is_empty());
+        assert!(pair.source.files_enabled());
+        assert!(pair.source.file_tasks().is_empty());
+
+        pair.target.close().await.unwrap();
+        pair.source.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn clipboard_file_channel_aborts_immediately_on_mid_stream_revoke() {
+        for revoked_service in [Service::Files, Service::Clipboard] {
+            let pair = start_pair().await;
+            let inbox = tempfile::tempdir().unwrap();
+            pair.source
+                .enable_files(inbox.path().to_path_buf())
+                .await
+                .unwrap();
+            let target_inbox = tempfile::tempdir().unwrap();
+            pair.target
+                .enable_files(target_inbox.path().to_path_buf())
+                .await
+                .unwrap();
+            pair.target
+                .sync_services(pair.source.address())
+                .await
+                .unwrap();
+
+            // Use the default 60s recovery window to prove revocation aborts immediately
+            // rather than waiting out the 60s recovery window.
+            let payload_dir = tempfile::tempdir().unwrap();
+            let file_path = payload_dir.path().join("revoke-16m.bin");
+            let file_bytes: Vec<u8> = (0..(16 * 1024 * 1024))
+                .map(|i| ((i * 19 + 3) % 241) as u8)
+                .collect();
+            std::fs::write(&file_path, &file_bytes).unwrap();
+            pair.source_host.set_local_files(vec![file_path]);
+
+            wait_until(Duration::from_secs(10), || async {
+                read_status(&pair.target).await.installed >= 1
+            })
+            .await;
+            let (file_entry, _) = pair.target_host.installed_entry().unwrap();
+            let (_lease, _paste_guard) = pair
+                .target_host
+                .start_paste(file_entry.clone())
+                .await
+                .unwrap();
+            let (mut rx, _ack, _cancel, access) = pair
+                .target_host
+                .open_file_stream(file_entry.clone(), 0, file_bytes.len() as u64)
+                .await
+                .unwrap();
+
+            let first = rx.recv().await.expect("initial chunk before revoke");
+            assert!(matches!(first, FileChunk::Data(_)));
+
+            let revoked_at = Instant::now();
+            deny_service_for_target(&pair.source, &pair.target, revoked_service).await;
+
+            let mut saw_eof = false;
+            while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("revoked channel must terminate promptly")
+            {
+                if matches!(chunk, FileChunk::Eof) {
+                    saw_eof = true;
+                }
+            }
+            assert!(!saw_eof);
+            assert!(
+                revoked_at.elapsed() < Duration::from_secs(2),
+                "mid-stream {:?} revocation took {:?} (must not wait for 60s recovery window)",
+                revoked_service,
+                revoked_at.elapsed()
+            );
+            let err = access.check().expect_err("revoked stream must carry error");
+            assert!(
+                matches!(err, ClipboardError::Denied | ClipboardError::FilesDenied),
+                "expected Denied/FilesDenied on {:?} revocation, got {:?}",
+                revoked_service,
+                err
+            );
+            assert!(pair.target.file_tasks().is_empty());
+            assert!(pair.source.file_tasks().is_empty());
+
+            pair.target.close().await.unwrap();
+            pair.source.close().await.unwrap();
+        }
+    }
 }
 
 async fn refuse_request(
@@ -2570,12 +3965,181 @@ async fn refuse_request(
     .unwrap_or(Err(ClipboardError::Transport))
 }
 
-async fn expect_paste_end(stream: &mut DataStream) -> Result<(), ClipboardError> {
-    match stream.read_chunk_without_timeout().await {
-        Ok(None) => Ok(()),
-        Ok(Some(_)) => Err(ClipboardError::Protocol),
-        Err(_) => Err(ClipboardError::Transport),
+fn channel_idle_timeout(budget: &ChannelContext) -> Duration {
+    FILE_CHUNK_TIMEOUT.max(
+        Duration::from_millis(budget.policy.recovery_ms).saturating_add(Duration::from_secs(15)),
+    )
+}
+
+fn clipboard_stop_code(error: ClipboardError) -> u32 {
+    let offset = match error {
+        ClipboardError::Disabled => 0,
+        ClipboardError::Denied => 1,
+        ClipboardError::FilesDisabled => 2,
+        ClipboardError::FilesDenied => 3,
+        ClipboardError::Unsupported => 4,
+        ClipboardError::Busy => 5,
+        ClipboardError::Gone => 6,
+        ClipboardError::SourceUnavailable => 7,
+        ClipboardError::Unavailable => 8,
+        ClipboardError::Read => 9,
+        ClipboardError::SnapshotChanged => 10,
+        ClipboardError::TooLarge => 11,
+        ClipboardError::RepresentationTooLarge => 12,
+        ClipboardError::Protocol => 13,
+        ClipboardError::Write => 14,
+        ClipboardError::Stopped => 15,
+        ClipboardError::Transport => 16,
+    };
+    (CLIPBOARD_STOP_BASE + offset) as u32
+}
+
+fn clipboard_stop_error(code: u64) -> Option<ClipboardError> {
+    match code.checked_sub(CLIPBOARD_STOP_BASE)? {
+        0 => Some(ClipboardError::Disabled),
+        1 => Some(ClipboardError::Denied),
+        2 => Some(ClipboardError::FilesDisabled),
+        3 => Some(ClipboardError::FilesDenied),
+        4 => Some(ClipboardError::Unsupported),
+        5 => Some(ClipboardError::Busy),
+        6 => Some(ClipboardError::Gone),
+        7 => Some(ClipboardError::SourceUnavailable),
+        8 => Some(ClipboardError::Unavailable),
+        9 => Some(ClipboardError::Read),
+        10 => Some(ClipboardError::SnapshotChanged),
+        11 => Some(ClipboardError::TooLarge),
+        12 => Some(ClipboardError::RepresentationTooLarge),
+        13 => Some(ClipboardError::Protocol),
+        14 => Some(ClipboardError::Write),
+        15 => Some(ClipboardError::Stopped),
+        16 => Some(ClipboardError::Transport),
+        _ => None,
     }
+}
+
+fn map_channel_open_error(error: ChannelFailure) -> ClipboardError {
+    if error.is::<OpenBusy>() {
+        return ClipboardError::Busy;
+    }
+    if error.is::<RecoveryExpired>() {
+        return ClipboardError::Transport;
+    }
+    if let Some(io_err) = error.downcast_ref::<io::Error>()
+        && io_err.kind() == io::ErrorKind::PermissionDenied
+    {
+        return ClipboardError::Denied;
+    }
+    ClipboardError::Transport
+}
+
+fn map_driver_error(error: ChannelFailure) -> ClipboardError {
+    if let Some(clipboard_error) = error.downcast_ref::<ClipboardError>() {
+        return *clipboard_error;
+    }
+    if error.is::<RecoveryExpired>() {
+        return ClipboardError::Transport;
+    }
+    if let Some(io_err) = error.downcast_ref::<io::Error>()
+        && io_err.kind() == io::ErrorKind::PermissionDenied
+    {
+        return ClipboardError::Denied;
+    }
+    ClipboardError::Transport
+}
+
+fn abort_file_channel(
+    writer: &mut ChannelWriter,
+    abort_driver: &CancellationToken,
+    active_transport: &Arc<SyncMutex<Option<ServiceTransport>>>,
+    error: ClipboardError,
+) {
+    writer.abort();
+    abort_driver.cancel();
+    if let Some(transport) = active_transport.lock().unwrap().as_ref() {
+        transport.abort(clipboard_stop_code(error), b"clipboard file aborted");
+    }
+}
+
+async fn send_file_channel_unavailable(
+    writer: &mut ChannelWriter,
+    reader: &mut ChannelReader,
+    abort_driver: &CancellationToken,
+    active_transport: &Arc<SyncMutex<Option<ServiceTransport>>>,
+    error: ClipboardError,
+) {
+    let reply_sent = tokio::time::timeout(OPERATION_TIMEOUT, async {
+        write_channel_frame(writer, &Reply::from(error)).await?;
+        writer.finish().map_err(|_| ClipboardError::Transport)?;
+        let _ = reader.read_ready(1).await;
+        Ok::<(), ClipboardError>(())
+    })
+    .await;
+    if reply_sent.is_err() {
+        abort_file_channel(writer, abort_driver, active_transport, error);
+    }
+}
+
+async fn write_channel_frame<T: serde::Serialize>(
+    writer: &mut ChannelWriter,
+    value: &T,
+) -> Result<(), ClipboardError> {
+    let payload = serde_json::to_vec(value).map_err(|_| ClipboardError::Protocol)?;
+    let len = u32::try_from(payload.len()).map_err(|_| ClipboardError::Protocol)?;
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(&payload);
+    writer
+        .write_bytes(Bytes::from(frame))
+        .await
+        .map_err(|_| ClipboardError::Transport)
+}
+
+async fn read_exact_channel(
+    reader: &mut ChannelReader,
+    mut buf: &mut [u8],
+) -> Result<(), ClipboardError> {
+    while !buf.is_empty() {
+        let count = reader
+            .read(buf)
+            .await
+            .map_err(|_| ClipboardError::Transport)?;
+        if count == 0 {
+            return Err(ClipboardError::Transport);
+        }
+        buf = &mut buf[count..];
+    }
+    Ok(())
+}
+
+async fn read_channel_frame<T: serde::de::DeserializeOwned>(
+    reader: &mut ChannelReader,
+) -> Result<T, ClipboardError> {
+    let mut header = [0u8; 4];
+    read_exact_channel(reader, &mut header).await?;
+    let len = u32::from_be_bytes(header) as usize;
+    if len == 0 || len > 16 * 1024 {
+        return Err(ClipboardError::Protocol);
+    }
+    let mut payload = vec![0u8; len];
+    read_exact_channel(reader, &mut payload).await?;
+    serde_json::from_slice(&payload).map_err(|_| ClipboardError::Protocol)
+}
+
+async fn send_paste_rpc(
+    session: &Session,
+    permit: &PeerPermit,
+    request: &Request,
+) -> Result<Reply, ClipboardError> {
+    let (connection, mut stream, version) = outgoing(session, permit).await?;
+    if version != WireVersion::Files {
+        connection.end(b"clipboard unsupported");
+        return Err(ClipboardError::Unsupported);
+    }
+    send_request(&mut stream, request).await?;
+    let reply = clipboard::receive(&mut stream).await?;
+    clipboard::expect_end(&mut stream).await?;
+    connection.end(b"clipboard paste rpc");
+    Ok(reply)
 }
 
 async fn send_request(stream: &mut DataStream, request: &Request) -> Result<(), ClipboardError> {

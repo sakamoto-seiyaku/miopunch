@@ -234,6 +234,8 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                 body_bytes: 512,
                 rendered: 1,
                 failed: 0,
+                paste_rate_bytes_per_sec: 0,
+                paste_active: false,
                 current_formats: vec![Format::PlainUtf8],
                 last_error: None,
             },
@@ -1600,6 +1602,8 @@ fn repeated_clipboard_failure_becomes_latest_only_when_the_count_changes() {
             body_bytes: 0,
             rendered: 0,
             failed,
+            paste_rate_bytes_per_sec: 0,
+            paste_active: false,
             last_error: Some(clipboard_error.into()),
         })
     };
@@ -1672,6 +1676,8 @@ fn ClipboardDuringRefresh() -> impl IntoElement {
                 body_bytes: 0,
                 rendered: 0,
                 failed: 0,
+                paste_rate_bytes_per_sec: 0,
+                paste_active: false,
                 current_formats: vec![Format::PlainUtf8],
                 last_error: None,
             },
@@ -1725,6 +1731,8 @@ fn ClipboardDuringRefresh() -> impl IntoElement {
                         body_bytes: 2048,
                         rendered: 1,
                         failed: 1,
+                        paste_rate_bytes_per_sec: 12_500_000,
+                        paste_active: true,
                         current_formats: vec![
                             Format::HtmlFragment,
                             Format::PlainUtf8,
@@ -1747,6 +1755,8 @@ fn ClipboardDuringRefresh() -> impl IntoElement {
                         body_bytes: 2048,
                         rendered: 1,
                         failed: 1,
+                        paste_rate_bytes_per_sec: 0,
+                        paste_active: false,
                         current_formats: vec![Format::FileSelection],
                         last_error: None,
                     },
@@ -1877,6 +1887,58 @@ fn clipboard_panel_refreshes_counters_formats_and_errors_without_destroying_cont
         let action = rx.try_recv().expect("second ClipboardAccess action emitted");
         assert!(matches!(action, Action::ClipboardAccess(_, true)));
     }
+}
+
+#[test]
+fn clipboard_paste_rate_displays_in_diagnostics_and_resets_when_idle() {
+    let active = clipboard::Panel::from_test_status(ClipboardStatus {
+        capability: ClipboardCapability::available("windows"),
+        enabled: true,
+        current_formats: vec![Format::FileSelection],
+        announced: 1,
+        received: 1,
+        installed: 1,
+        served: 0,
+        body_bytes: 4 * 1024 * 1024,
+        rendered: 0,
+        failed: 0,
+        paste_rate_bytes_per_sec: 25_600_000,
+        paste_active: true,
+        last_error: None,
+    });
+    assert!(
+        active
+            .diagnostic()
+            .slot
+            .status
+            .contains("粘贴 25.60 MB/s"),
+        "unexpected active diagnostic: {}",
+        active.diagnostic().slot.status
+    );
+
+    let idle = clipboard::Panel::from_test_status(ClipboardStatus {
+        capability: ClipboardCapability::available("windows"),
+        enabled: true,
+        current_formats: vec![Format::FileSelection],
+        announced: 1,
+        received: 1,
+        installed: 1,
+        served: 0,
+        body_bytes: 4 * 1024 * 1024,
+        rendered: 1,
+        failed: 0,
+        paste_rate_bytes_per_sec: 0,
+        paste_active: false,
+        last_error: None,
+    });
+    assert!(
+        !idle.diagnostic().slot.status.contains("粘贴"),
+        "idle diagnostic should omit paste rate: {}",
+        idle.diagnostic().slot.status
+    );
+    assert_eq!(clipboard::format_paste_rate(0), "0 B/s");
+    assert_eq!(clipboard::format_paste_rate(850_000), "850.0 KB/s");
+    assert_eq!(clipboard::format_paste_rate(12_500_000), "12.50 MB/s");
 }
 
 static INPUT_ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);

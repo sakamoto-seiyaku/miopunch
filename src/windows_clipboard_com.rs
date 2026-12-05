@@ -182,7 +182,7 @@ pub(crate) unsafe fn copy_stream_to(
         write_if_present(read, 0);
         write_if_present(written, 0);
     }
-    let mut buf = [0; 64 * 1024];
+    let mut buf = vec![0u8; 256 * 1024];
     let mut total_read = 0;
     let mut total_written = 0;
     while total_read < count {

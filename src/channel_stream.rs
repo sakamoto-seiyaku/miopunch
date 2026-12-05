@@ -144,6 +144,21 @@ impl ChannelStream {
         .await
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn open_clipboard_file(
+        self,
+        request: &impl serde::Serialize,
+        deadline: Option<n0_future::time::Instant>,
+    ) -> Result<Self, crate::business_channel::ChannelFailure> {
+        self.open(
+            request,
+            deadline,
+            "original clipboard file channel ended",
+            "clipboard file channel rejected",
+        )
+        .await
+    }
+
     async fn open(
         mut self,
         request: &impl serde::Serialize,
@@ -315,6 +330,7 @@ impl MemberPair {
             MemberService::TcpChannel => b"miopunch-forward-open",
             MemberService::FileChannel => b"miopunch-file-open",
             MemberService::LinkThroughputChannel => b"miopunch-link-throughput-open",
+            MemberService::ClipboardFileChannel => b"miopunch-clipboard-file-open",
             _ => return Err(io::ErrorKind::InvalidInput.into()),
         };
         let mut origin = [0; 32];

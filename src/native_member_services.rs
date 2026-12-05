@@ -561,6 +561,14 @@ impl ServiceTransport {
             Self::Member(stream) => stream.control.stop_code().and_then(|code| crate::file_transfer::stop_error(code.into_inner())),
         }
     }
+
+    pub(crate) fn peer_stop(&self) -> Option<u64> {
+        let Self::Member(flow) = self else { return None };
+        flow.control
+            .stop_code()
+            .or_else(|| flow.paired.as_ref()?.control.stop_code())
+            .map(VarInt::into_inner)
+    }
 }
 
 impl crate::file_transfer::FileTransport for ServiceTransport {
@@ -574,8 +582,7 @@ impl crate::file_transfer::FileTransport for ServiceTransport {
         self.peer_error()
     }
     fn peer_stop(&self) -> Option<u64> {
-        let Self::Member(flow) = self else { return None };
-        flow.control.stop_code().or_else(|| flow.paired.as_ref()?.control.stop_code()).map(VarInt::into_inner)
+        ServiceTransport::peer_stop(self)
     }
     async fn closed(&self) {
         ServiceTransport::closed(self).await;
@@ -692,6 +699,9 @@ pub(crate) async fn receive(
                             MemberService::Web => { let _ = services.web.receive(stream).await; }
                             MemberService::Clipboard => {
                                 let _ = services.clipboard.receive(stream).await;
+                            }
+                            MemberService::ClipboardFileChannel => {
+                                services.clipboard.receive_file_channel(stream).await;
                             }
                             MemberService::DesktopInput => { let _ = services.desktop_input.receive(stream, &desktop_datagrams).await; }
                             MemberService::DesktopStream => services.desktop_stream.receive(stream).await,

@@ -35,6 +35,8 @@ pub(crate) const OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
 const LEGACY_HELLO_VERSION: u32 = 2;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const PASTE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const PASTE_LEASE_TTL: Duration = Duration::from_secs(120);
 
 // Onboarding writes the link log even when no tracing subscriber is installed.
 #[cfg(not(target_arch = "wasm32"))]
@@ -404,6 +406,10 @@ pub struct ClipboardStatus {
     pub rendered: u64,
     pub failed: u64,
     #[serde(default)]
+    pub paste_rate_bytes_per_sec: u64,
+    #[serde(default)]
+    pub paste_active: bool,
+    #[serde(default)]
     pub last_error: Option<String>,
 }
 impl ClipboardStatus {
@@ -419,6 +425,8 @@ impl ClipboardStatus {
             body_bytes: 0,
             rendered: 0,
             failed: 0,
+            paste_rate_bytes_per_sec: 0,
+            paste_active: false,
             last_error: None,
         }
     }
@@ -588,7 +596,11 @@ pub(crate) enum Reply {
     FileStream {
         size: u64,
     },
-    PastePinned,
+    PasteLease {
+        paste_id: String,
+        expires_ms: u64,
+    },
+    PasteEnded,
     SelectionVisible,
     Unavailable {
         reason: ClipboardError,
@@ -599,6 +611,19 @@ pub(crate) enum Reply {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FileReceipt {
     Verified,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct ClipboardFileOpen {
+    #[serde(flatten)]
+    pub channel: crate::forwarding::ChannelRequest,
+    pub entry: EntryVersion,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paste_id: Option<String>,
+    pub index: u32,
+    #[serde(default)]
+    pub offset: u64,
 }
 
 impl From<ClipboardError> for Reply {
@@ -614,8 +639,9 @@ pub(crate) enum Request {
     Changed { entry: EntryVersion },
     Current,
     Fetch { entry: EntryVersion, format: Format },
-    FetchFile { entry: EntryVersion, index: u32 },
     BeginPaste { entry: EntryVersion },
+    RenewPaste { paste_id: String },
+    EndPaste { paste_id: String },
     CheckSelection { entry: EntryVersion },
 }
 

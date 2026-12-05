@@ -1,86 +1,475 @@
-//! Progressively stages a virtual file so a reader can seek without refetching.
+//! Bounded in-memory sliding-window reader for clipboard virtual files,
+//! with lazy temporary-file fallback for out-of-window random seeks.
 use std::{
+    collections::VecDeque,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
+    path::PathBuf,
 };
 
-pub(crate) struct ClipboardFileReader {
-    size: u64,
-    position: u64,
-    spool: Option<Spool>,
+/// Default in-memory sliding window for sequential clipboard file reads (4 MiB).
+/// Combined with the 4 MiB prefetch queue (`16 * 256 KiB`), total memory stays within 4-8 MiB.
+pub const MEMORY_WINDOW_BYTES: usize = 4 * 1024 * 1024;
+
+/// Backing file for lazy out-of-window rewind spooling; closes and removes its
+/// temporary path on `Drop` across all platforms.
+pub struct SpoolFile {
+    file: Option<File>,
+    path: Option<PathBuf>,
 }
 
-struct Spool {
-    file: File,
+impl SpoolFile {
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub fn new(file: File, path: Option<PathBuf>) -> Self {
+        Self {
+            file: Some(file),
+            path,
+        }
+    }
+
+    fn file_mut(&mut self) -> &mut File {
+        self.file.as_mut().expect("spool file active until drop")
+    }
+}
+
+impl From<File> for SpoolFile {
+    fn from(file: File) -> Self {
+        Self {
+            file: Some(file),
+            path: None,
+        }
+    }
+}
+
+impl Drop for SpoolFile {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+pub struct ClipboardFileReader {
+    size: u64,
+    position: u64,
     received: u64,
     verified: bool,
+    window_limit: usize,
+    /// File offset of the first byte currently stored in `window`.
+    window_start: u64,
+    /// Total bytes currently held across `window` chunks.
+    window_bytes: usize,
+    /// Contiguous received chunks covering `[window_start .. window_start + window_bytes]`.
+    window: VecDeque<Vec<u8>>,
+    /// Lazily created temporary spool file; stays `None` unless a real backward seek
+    /// lands before `window_start` and triggers `prepare_rewind`.
+    spool: Option<SpoolFile>,
 }
 
 impl ClipboardFileReader {
     pub fn new(size: u64) -> Self {
+        Self::with_window(size, MEMORY_WINDOW_BYTES)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn with_window(size: u64, window_limit: usize) -> Self {
         Self {
             size,
             position: 0,
+            received: 0,
+            verified: false,
+            window_limit: window_limit.max(1),
+            window_start: 0,
+            window_bytes: 0,
+            window: VecDeque::new(),
             spool: None,
         }
-    }
-
-    pub fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-        let target = match from {
-            SeekFrom::Start(offset) => Some(offset),
-            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
-            SeekFrom::End(offset) => self.size.checked_add_signed(offset),
-        }
-        .ok_or(io::ErrorKind::InvalidInput)?;
-        self.position = target;
-        Ok(target)
     }
 
     pub fn at_eof(&self) -> bool {
         self.position >= self.size
     }
 
-    /// The callback yields bounded records; None means the source's verified FIN.
-    /// On the final read, wait for that FIN before releasing any bytes of the read.
+    pub fn verified(&self) -> bool {
+        self.verified
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn has_spool(&self) -> bool {
+        self.spool.is_some()
+    }
+
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub fn needs_rewind(&self) -> bool {
+        self.spool.is_none() && self.position < self.window_start
+    }
+
+    pub fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let target = match from {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
+            SeekFrom::End(delta) => self.size.checked_add_signed(delta),
+        }
+        .ok_or(io::ErrorKind::InvalidInput)?;
+        self.position = target;
+        Ok(self.position)
+    }
+
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub fn prepare_rewind(
+        &mut self,
+        backing: impl FnOnce() -> io::Result<SpoolFile>,
+    ) -> io::Result<()> {
+        if self.spool.is_some() {
+            return Ok(());
+        }
+        let mut spool = backing()?;
+        spool.file_mut().seek(SeekFrom::Start(0))?;
+        self.window.clear();
+        self.window_bytes = 0;
+        self.window_start = 0;
+        self.received = 0;
+        self.verified = false;
+        self.spool = Some(spool);
+        Ok(())
+    }
+
     pub fn read(
         &mut self,
         output: &mut [u8],
-        backing: impl FnOnce() -> io::Result<File>,
+        _backing: impl FnOnce() -> io::Result<File>,
         mut next: impl FnMut() -> io::Result<Option<Vec<u8>>>,
     ) -> io::Result<usize> {
         if output.is_empty() || self.at_eof() {
             return Ok(0);
         }
-        let length = (self.size - self.position).min(output.len() as u64) as usize;
-        let end = self.position + length as u64;
+        let remaining = (self.size - self.position) as usize;
+        let mut want = output.len().min(remaining);
         if self.spool.is_none() {
-            self.spool = Some(Spool {
-                file: backing()?,
-                received: 0,
-                verified: false,
-            });
+            want = want.min(self.window_limit);
         }
-        let spool = self.spool.as_mut().unwrap();
-        while spool.received < end || (end == self.size && !spool.verified) {
+        let target = self.position + want as u64;
+
+        if self.spool.is_none() && self.position < self.window_start {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "seek before retained memory window",
+            ));
+        }
+
+        // The final read waits for the provider's verified EOF before releasing
+        // the trailing bytes to the caller.
+        while self.received < target || (target == self.size && !self.verified) {
             match next()? {
-                Some(chunk)
-                    if !chunk.is_empty() && chunk.len() as u64 <= self.size - spool.received =>
-                {
-                    spool.file.seek(SeekFrom::Start(spool.received))?;
-                    spool.file.write_all(&chunk)?;
-                    spool.received += chunk.len() as u64;
+                Some(chunk) => {
+                    let len = chunk.len() as u64;
+                    if chunk.is_empty() || len > self.size - self.received {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    if let Some(spool) = self.spool.as_mut() {
+                        let file = spool.file_mut();
+                        file.seek(SeekFrom::Start(self.received))?;
+                        file.write_all(&chunk)?;
+                    } else {
+                        self.window_bytes += chunk.len();
+                        self.window.push_back(chunk);
+                        self.evict_consumed_window();
+                    }
+                    self.received += len;
                 }
-                None if spool.received == self.size => spool.verified = true,
-                _ => return Err(io::ErrorKind::UnexpectedEof.into()),
+                None => {
+                    if self.received != self.size {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                    self.verified = true;
+                    break;
+                }
             }
         }
-        spool.file.seek(SeekFrom::Start(self.position))?;
-        spool.file.read_exact(&mut output[..length])?;
-        self.position = end;
-        Ok(length)
+
+        if let Some(spool) = self.spool.as_mut() {
+            let file = spool.file_mut();
+            file.seek(SeekFrom::Start(self.position))?;
+            file.read_exact(&mut output[..want])?;
+        } else {
+            self.copy_from_window(self.position, &mut output[..want]);
+        }
+        self.position = target;
+        self.evict_consumed_window();
+        Ok(want)
     }
 
-    pub fn verified(&self) -> bool {
-        self.spool.as_ref().is_some_and(|spool| spool.verified)
+    fn evict_consumed_window(&mut self) {
+        while self.spool.is_none() && self.window_bytes > self.window_limit {
+            let Some(front) = self.window.front() else {
+                break;
+            };
+            let chunk_end = self.window_start + front.len() as u64;
+            if chunk_end <= self.position {
+                let removed = self.window.pop_front().expect("front present");
+                self.window_start = chunk_end;
+                self.window_bytes -= removed.len();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn copy_from_window(&self, start: u64, output: &mut [u8]) {
+        debug_assert!(start >= self.window_start);
+        debug_assert!(start + output.len() as u64 <= self.window_start + self.window_bytes as u64);
+        let mut skip = (start - self.window_start) as usize;
+        let mut written = 0usize;
+        for chunk in &self.window {
+            if skip >= chunk.len() {
+                skip -= chunk.len();
+                continue;
+            }
+            let available = &chunk[skip..];
+            skip = 0;
+            let take = available.len().min(output.len() - written);
+            output[written..written + take].copy_from_slice(&available[..take]);
+            written += take;
+            if written == output.len() {
+                break;
+            }
+        }
+        debug_assert_eq!(written, output.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|idx| ((idx * 31 + 17) % 251) as u8).collect()
+    }
+
+    #[test]
+    fn sequential_large_read_uses_bounded_memory_window_with_zero_spool_file() {
+        let data = pattern(12 * 1024 * 1024);
+        let window_limit = 4 * 1024 * 1024;
+        let mut reader = ClipboardFileReader::with_window(data.len() as u64, window_limit);
+        let chunk_size = 256 * 1024;
+        let mut sent = 0usize;
+        let mut out = Vec::with_capacity(data.len());
+        let mut buf = vec![0u8; 256 * 1024];
+        let spool_opens = Arc::new(AtomicUsize::new(0));
+
+        while !reader.at_eof() {
+            let opens = spool_opens.clone();
+            let got = reader
+                .read(
+                    &mut buf,
+                    || {
+                        opens.fetch_add(1, Ordering::SeqCst);
+                        panic!("sequential read must never create a temporary spool file");
+                    },
+                    || {
+                        if sent < data.len() {
+                            let end = (sent + chunk_size).min(data.len());
+                            let slice = data[sent..end].to_vec();
+                            sent = end;
+                            Ok(Some(slice))
+                        } else {
+                            Ok(None)
+                        }
+                    },
+                )
+                .expect("sequential read chunk");
+            assert!(got > 0);
+            assert!(!reader.has_spool());
+            assert!(
+                reader.window_bytes <= window_limit + chunk_size,
+                "window bytes {} exceeded bound {}",
+                reader.window_bytes,
+                window_limit + chunk_size
+            );
+            out.extend_from_slice(&buf[..got]);
+        }
+
+        assert_eq!(out, data);
+        assert!(reader.verified());
+        assert!(!reader.has_spool());
+        assert_eq!(spool_opens.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn backward_seek_past_memory_window_lazily_creates_spool_and_cleans_on_drop() {
+        let data = pattern(1024 * 1024);
+        let window_limit = 128 * 1024;
+        let chunk_size = 64 * 1024;
+        let mut reader = ClipboardFileReader::with_window(data.len() as u64, window_limit);
+        let mut sent = 0usize;
+        let mut buf = vec![0u8; 64 * 1024];
+
+        // Read 512 KiB sequentially — well past the 128 KiB window — with zero spooling.
+        for _ in 0..8 {
+            let got = reader
+                .read(
+                    &mut buf,
+                    || panic!("sequential phase must not spool"),
+                    || {
+                        let end = (sent + chunk_size).min(data.len());
+                        let slice = data[sent..end].to_vec();
+                        sent = end;
+                        Ok(Some(slice))
+                    },
+                )
+                .expect("sequential prefix read");
+            assert_eq!(got, 64 * 1024);
+            assert!(!reader.has_spool());
+        }
+
+        // Seeking backward within the retained 128 KiB window still avoids spooling.
+        let recent_offset = 512 * 1024 - 32 * 1024;
+        assert_eq!(
+            reader.seek(SeekFrom::Start(recent_offset)).unwrap(),
+            recent_offset
+        );
+        assert!(!reader.needs_rewind());
+        let mut recent = vec![0u8; 1024];
+        let got = reader
+            .read(
+                &mut recent,
+                || panic!("in-window backward seek must not spool"),
+                || panic!("in-window read must not pull from upstream"),
+            )
+            .expect("in-window backward read");
+        assert_eq!(got, 1024);
+        assert_eq!(
+            recent,
+            data[recent_offset as usize..recent_offset as usize + 1024]
+        );
+        assert!(!reader.has_spool());
+
+        // Seeking backward BEFORE the retained window triggers lazy spool via rewind.
+        assert_eq!(reader.seek(SeekFrom::Start(0)).unwrap(), 0);
+        assert!(reader.needs_rewind());
+        let spool_dir = tempfile::tempdir().expect("tempdir");
+        let spool_path = spool_dir.path().join("lazy-spool.tmp");
+        let mut rewinds = 0usize;
+        let mut full = vec![0u8; data.len()];
+        reader
+            .prepare_rewind(|| {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&spool_path)?;
+                Ok(SpoolFile::new(file, Some(spool_path.clone())))
+            })
+            .expect("prepare lazy spool for rewind");
+        rewinds += 1;
+        sent = 0;
+        let got = reader
+            .read(
+                &mut full,
+                || panic!("spool already created by prepare_rewind"),
+                || {
+                    if sent < data.len() {
+                        let end = (sent + chunk_size).min(data.len());
+                        let slice = data[sent..end].to_vec();
+                        sent = end;
+                        Ok(Some(slice))
+                    } else {
+                        Ok(None)
+                    }
+                },
+            )
+            .expect("rewound read into lazy spool");
+        assert_eq!(got, data.len());
+        assert_eq!(full, data);
+        assert_eq!(rewinds, 1);
+        assert!(reader.has_spool());
+        assert_eq!(reader.window_bytes, 0);
+        assert!(reader.verified());
+        assert!(spool_path.exists());
+
+        // Dropping the reader closes and removes the temporary spool file automatically.
+        drop(reader);
+        assert!(!spool_path.exists());
+    }
+
+    #[test]
+    fn in_window_backward_seek_then_large_sequential_read_keeps_memory_bounded_without_spool() {
+        let data = pattern(12 * 1024 * 1024);
+        let chunk_size = 256 * 1024;
+        let mut reader = ClipboardFileReader::new(data.len() as u64);
+        let mut sent = 0usize;
+        let mut buf = vec![0u8; 256 * 1024];
+
+        // Probing file length via Seek(End(0)) -> Seek(Start(0)) must not disable eviction.
+        assert_eq!(reader.seek(SeekFrom::End(0)).unwrap(), data.len() as u64);
+        assert_eq!(reader.seek(SeekFrom::Start(0)).unwrap(), 0);
+
+        // Read 6 MiB sequentially (past the 4 MiB memory window) with zero spooling.
+        let mut prefix = Vec::with_capacity(6 * 1024 * 1024);
+        while prefix.len() < 6 * 1024 * 1024 {
+            let got = reader
+                .read(
+                    &mut buf,
+                    || panic!("sequential phase must not spool"),
+                    || {
+                        let end = (sent + chunk_size).min(data.len());
+                        let slice = data[sent..end].to_vec();
+                        sent = end;
+                        Ok(Some(slice))
+                    },
+                )
+                .expect("prefix read");
+            assert!(!reader.has_spool());
+            assert!(reader.window_bytes <= MEMORY_WINDOW_BYTES);
+            prefix.extend_from_slice(&buf[..got]);
+        }
+        assert_eq!(prefix, data[..6 * 1024 * 1024]);
+        assert!(reader.window_start >= 2 * 1024 * 1024);
+
+        // Seek backward inside the retained window, then continue reading sequentially to 12 MiB.
+        let rewind_offset = 6 * 1024 * 1024 - 512 * 1024;
+        assert_eq!(
+            reader.seek(SeekFrom::Start(rewind_offset as u64)).unwrap(),
+            rewind_offset as u64
+        );
+        assert!(!reader.needs_rewind());
+
+        let mut tail = Vec::with_capacity(data.len() - rewind_offset);
+        while !reader.at_eof() {
+            let got = reader
+                .read(
+                    &mut buf,
+                    || panic!("in-window seek + sequential continuation must never spool"),
+                    || {
+                        if sent < data.len() {
+                            let end = (sent + chunk_size).min(data.len());
+                            let slice = data[sent..end].to_vec();
+                            sent = end;
+                            Ok(Some(slice))
+                        } else {
+                            Ok(None)
+                        }
+                    },
+                )
+                .expect("post-seek sequential read");
+            assert!(got > 0);
+            assert!(!reader.has_spool());
+            assert!(
+                reader.window_bytes <= MEMORY_WINDOW_BYTES,
+                "window_bytes {} exceeded MEMORY_WINDOW_BYTES {}",
+                reader.window_bytes,
+                MEMORY_WINDOW_BYTES
+            );
+            tail.extend_from_slice(&buf[..got]);
+        }
+
+        assert_eq!(tail, data[rewind_offset..]);
+        assert!(reader.verified());
+        assert!(!reader.has_spool());
     }
 }

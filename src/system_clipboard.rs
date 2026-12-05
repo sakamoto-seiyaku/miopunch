@@ -237,6 +237,7 @@ impl SourceRead {
 pub(crate) struct PasteLease {
     pub ended: CancellationToken,
     pub aborted: CancellationToken,
+    paste_id: Arc<Mutex<Option<String>>>,
 }
 
 impl PasteLease {
@@ -246,7 +247,17 @@ impl PasteLease {
         Self {
             ended: aborted.child_token(),
             aborted,
+            paste_id: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn set_id(&self, paste_id: String) {
+        *self.paste_id.lock().unwrap() = Some(paste_id);
+    }
+
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub fn id(&self) -> Option<String> {
+        self.paste_id.lock().unwrap().clone()
     }
 }
 
@@ -380,6 +391,7 @@ impl DelayedEntry {
                 deadline: Instant::now() + clipboard::PASTE_TIMEOUT,
                 file_cancel,
                 paste: paste.map(|lease| lease.aborted.clone()),
+                paste_id: paste.and_then(PasteLease::id),
                 failure: Mutex::new(None),
                 aborted: CancellationToken::new(),
             })
@@ -398,6 +410,7 @@ pub(crate) struct FileAccess {
     pub deadline: Instant,
     file_cancel: CancellationToken,
     paste: Option<CancellationToken>,
+    pub paste_id: Option<String>,
     failure: Mutex<Option<ClipboardError>>,
     aborted: CancellationToken,
 }
@@ -678,7 +691,7 @@ mod test_host {
                 let inner = self.inner.lock().unwrap();
                 (inner.requests.clone(), inner.rendered.clone())
             };
-            let (chunks, rx) = mpsc::channel(2);
+            let (chunks, rx) = mpsc::channel(16);
             let (ack, verified) = oneshot::channel();
             let cancel = CancellationToken::new();
             let guard = cancel.clone().drop_guard();

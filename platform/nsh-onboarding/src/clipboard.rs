@@ -68,6 +68,23 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+pub(crate) fn format_paste_rate(bytes_per_sec: u64) -> String {
+    const KB: f64 = 1_000.0;
+    const MB: f64 = 1_000_000.0;
+    const GB: f64 = 1_000_000_000.0;
+    if bytes_per_sec == 0 {
+        "0 B/s".into()
+    } else if bytes_per_sec < 1_000 {
+        format!("{bytes_per_sec} B/s")
+    } else if (bytes_per_sec as f64) < MB {
+        format!("{:.1} KB/s", bytes_per_sec as f64 / KB)
+    } else if (bytes_per_sec as f64) < GB {
+        format!("{:.2} MB/s", bytes_per_sec as f64 / MB)
+    } else {
+        format!("{:.2} GB/s", bytes_per_sec as f64 / GB)
+    }
+}
+
 impl Panel {
     fn peer_allowed(&self, peer: &str) -> bool {
         self.peers
@@ -96,7 +113,7 @@ impl Panel {
         let status = if !self.status.capability.read || !self.status.capability.write {
             "不支持".into()
         } else {
-            format!(
+            let base = format!(
                 "{}(公{}/收{}/装{}/供{}/呈{}/败{}) · 格式：{}",
                 if self.status.enabled { "开" } else { "关" },
                 self.status.announced,
@@ -106,7 +123,17 @@ impl Panel {
                 self.status.rendered,
                 self.status.failed,
                 self.current_formats(),
-            )
+            );
+            if self.status.enabled
+                && (self.status.paste_active || self.status.paste_rate_bytes_per_sec > 0)
+            {
+                format!(
+                    "{base} · 粘贴 {}",
+                    format_paste_rate(self.status.paste_rate_bytes_per_sec)
+                )
+            } else {
+                base
+            }
         };
         ServiceDiagnostic {
             slot: ServiceSlot {
@@ -269,6 +296,26 @@ pub(crate) fn panel(ui: Ui) -> AnyElement {
                                         panel.status.rendered,
                                         panel.status.failed,
                                     )
+                                })
+                            }))
+                            .child(text(move || {
+                                ui.state.with(|state| {
+                                    let Some(panel) = &state.clipboard else {
+                                        return String::new();
+                                    };
+                                    if panel.status.enabled
+                                        && (panel.status.paste_active
+                                            || panel.status.paste_rate_bytes_per_sec > 0)
+                                    {
+                                        format!(
+                                            "粘贴速率：{}（进行中）",
+                                            format_paste_rate(
+                                                panel.status.paste_rate_bytes_per_sec
+                                            )
+                                        )
+                                    } else {
+                                        format!("粘贴速率：{}", format_paste_rate(0))
+                                    }
                                 })
                             })),
                     )

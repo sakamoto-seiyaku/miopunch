@@ -4,7 +4,7 @@ use crate::{
         ClipboardError, FileSelectionEntry, FileSelectionManifest, Format, OPERATION_TIMEOUT,
         warn_file_failure,
     },
-    clipboard_file_reader::ClipboardFileReader,
+    clipboard_file_reader::{ClipboardFileReader, SpoolFile},
     system_clipboard::{DelayedEntry, FileAccess, FileChunk, PasteLease, RenderRequest},
     windows_clipboard_com::{
         copy_chunk, copy_stream_to, descriptor_medium, file_descriptor, fixed_medium, register,
@@ -46,7 +46,12 @@ use windows::{
     core::{BOOL, HRESULT, IUnknownImpl, Ref, Result, implement},
 };
 
-const STREAM_IDLE: Duration = Duration::from_secs(15);
+// Match the 60s BusinessChannel recovery window plus a 15s grace margin.
+const STREAM_IDLE: Duration = Duration::from_secs(75);
+// Bounded prefetch depth: 16 * 256 KiB = 4 MiB ahead of Explorer reads.
+// Combined with the 4 MiB reader window, total memory stays within 4-8 MiB.
+const PREFETCH_CHUNKS: usize = 16;
+const COM_READ_CHUNK: usize = 256 * 1024;
 
 struct FileFormats {
     descriptor: u16,
@@ -258,6 +263,7 @@ impl ClipboardFileData {
                 reader: ClipboardFileReader::new(item.size),
                 transfer: None,
                 failure: None,
+                scratch: Vec::new(),
             }),
         }
         .into();
@@ -490,6 +496,7 @@ struct StreamState {
     reader: ClipboardFileReader,
     transfer: Option<Transfer>,
     failure: Option<HRESULT>,
+    scratch: Vec<u8>,
 }
 
 impl StreamState {
@@ -522,7 +529,25 @@ impl Drop for Transfer {
 impl Transfer {
     fn next(&mut self, runtime: &tokio::runtime::Handle) -> io::Result<Option<Vec<u8>>> {
         let mut next = || -> io::Result<_> {
+            self.access.check().map_err(io::Error::other)?;
             let mut chunks = self.chunks.take().ok_or(io::ErrorKind::UnexpectedEof)?;
+            match chunks.try_recv() {
+                Ok(FileChunk::Data(chunk)) => {
+                    self.chunks = Some(chunks);
+                    self.access.check().map_err(io::Error::other)?;
+                    return Ok(Some(chunk));
+                }
+                Ok(FileChunk::Eof) => {
+                    self.chunks = Some(chunks);
+                    self.access.check().map_err(io::Error::other)?;
+                    return Ok(None);
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.chunks = Some(chunks);
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                Err(mpsc::error::TryRecvError::Empty) => {}
+            }
             let access = self.access.clone();
             let (queue, chunk) = wait_pumping(
                 runtime,
@@ -590,7 +615,7 @@ impl ClipboardFileStream {
                 })?,
         );
         let cancel = CancellationToken::new();
-        let (chunks, queue) = mpsc::channel(2);
+        let (chunks, queue) = mpsc::channel(PREFETCH_CHUNKS);
         let (verified, ack) = oneshot::channel();
         self.requests
             .try_send(RenderRequest::FileStream {
@@ -640,27 +665,45 @@ impl ClipboardFileStream {
         if state.reader.at_eof() {
             return S_FALSE;
         }
-        let mut chunk = [0; 64 * 1024];
+        if state.scratch.len() < COM_READ_CHUNK {
+            state.scratch.resize(COM_READ_CHUNK, 0);
+        }
         let mut total = 0;
         let result = (|| -> io::Result<()> {
             let StreamState {
-                reader, transfer, ..
+                reader,
+                transfer,
+                scratch,
+                ..
             } = state;
             if transfer.is_none() {
                 *transfer = Some(self.start().map_err(io::Error::other)?);
             }
-            let transfer = transfer.as_mut().unwrap();
             while total < count {
-                let limit = (count - total).min(chunk.len() as u32) as usize;
-                transfer.access.check().map_err(io::Error::other)?;
-                let length = reader.read(&mut chunk[..limit], temporary_backing, || {
-                    transfer.next(&self.tokio)
-                })?;
+                let limit = (count - total).min(scratch.len() as u32) as usize;
+                transfer
+                    .as_ref()
+                    .expect("transfer started")
+                    .access
+                    .check()
+                    .map_err(io::Error::other)?;
+                if reader.needs_rewind() {
+                    let rewound = self.start().map_err(io::Error::other)?;
+                    reader.prepare_rewind(temporary_backing)?;
+                    *transfer = Some(rewound);
+                }
+                let length = reader.read(
+                    &mut scratch[..limit],
+                    || Err(io::Error::other("only prepare_rewind creates spool")),
+                    || transfer.as_mut().expect("transfer active").next(&self.tokio),
+                )?;
                 // Fence buffered/spooled bytes at the actual COM write.
                 transfer
+                    .as_ref()
+                    .expect("transfer active")
                     .access
                     .apply(|| {
-                        unsafe { copy_chunk(&chunk[..length], buffer, total as usize) };
+                        unsafe { copy_chunk(&scratch[..length], buffer, total as usize) };
                     })
                     .map_err(io::Error::other)?;
                 total += length as u32;
@@ -835,7 +878,7 @@ impl IStream_Impl for ClipboardFileStream_Impl {
         if stats.is_null() {
             return Err(E_POINTER.into());
         }
-        check_selection(&self.entry, &self.requests, &self.tokio)?;
+        // Serve cached descriptor metadata without blocking Explorer on a network RPC.
         self.entry
             .apply_retained(|| Ok(unsafe { stream_stat(stats, *flags, self.size, &self.name) }))
             .map_err(map_error)?
@@ -894,7 +937,7 @@ fn log_file_error(operation: &'static str, error: ClipboardError) -> windows::co
     mapped
 }
 
-fn temporary_backing() -> io::Result<std::fs::File> {
+fn temporary_backing() -> io::Result<SpoolFile> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE,
@@ -904,11 +947,12 @@ fn temporary_backing() -> io::Result<std::fs::File> {
         "MioCube-Clipboard-{:032x}.tmp",
         rand::random::<u128>(),
     ));
-    std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
         .attributes(FILE_ATTRIBUTE_TEMPORARY)
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-        .open(path)
+        .open(&path)?;
+    Ok(SpoolFile::new(file, Some(path)))
 }

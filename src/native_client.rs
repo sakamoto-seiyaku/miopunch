@@ -417,6 +417,7 @@ impl NativeClientRuntime {
             node.admission_gate().clone(),
             node.node_key.verifying_key(),
             files.clone(),
+            forwarding.channel_budget.clone(),
         );
         let web = crate::native_web::NativeWeb::new(node.admission_gate().clone(), service_handles.clone());
         let terminal = crate::native_terminal::NativeTerminal::new(
