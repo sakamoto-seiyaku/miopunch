@@ -434,7 +434,7 @@ async fn replicate(source: &NativeNetwork, receiver: &mut NativeNetwork) {
 }
 
 #[tokio::test]
-#[ignore = "requires owned MIOPUNCH_MQTT_BROKER; run scripts/check_network_migration.py"]
+#[ignore = "requires owned MIOPUNCH_MQTT_BROKER (e.g. mosquitto -c scripts/labs/mosquitto-test.conf)"]
 async fn signaling_only_target_cannot_switch_and_formal_exit_cannot_roll_back() {
     use miopunch_native_probe::resources::{Resource, ResourceUse};
     use std::collections::BTreeSet;

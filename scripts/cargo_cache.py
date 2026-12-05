@@ -433,9 +433,13 @@ def run_gate(target, with_windows=False):
                           "--target", "wasm32-unknown-unknown"]),
     ]
     if with_windows:
-        steps.append(("windows-nsh", ["check", "--locked", "--offline", "--manifest-path",
-                                      "platform/nsh-onboarding/Cargo.toml", "--target", "x86_64-pc-windows-gnu",
-                                      "--bins", "--lib"]))
+        steps.extend([
+            ("windows-nsh", ["check", "--locked", "--offline", "--manifest-path",
+                             "platform/nsh-onboarding/Cargo.toml", "--target", "x86_64-pc-windows-gnu",
+                             "--bins", "--lib"]),
+            ("windows-share-shell", ["check", "--locked", "--offline", "--manifest-path",
+                                     "platform/windows-share-shell/Cargo.toml", "--target", "x86_64-pc-windows-gnu"]),
+        ])
     for name, cargo_args in steps:
         code = run_cargo(cargo_args, target, output=None, label=f"gate-{name}")
         if code != 0:

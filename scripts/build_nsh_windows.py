@@ -37,6 +37,8 @@ def main() -> int:
     parser.add_argument("--output", type=Path, help="optional receipt directory (defaults to rotating .artifacts/receipts/)")
     parser.add_argument("--max-cache-gib", type=float, help="override MIOPUNCH_MAX_CACHE_GIB")
     parser.add_argument("--jobs", type=int, default=3)
+    parser.add_argument("--with-share-shell", action="store_true",
+                        help="also build/check platform/windows-share-shell (miocube_share_shell.dll)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_const", const="check", dest="mode", help="fast type/resource check without PE linking")
     mode.add_argument("--debug", action="store_const", const="debug", dest="mode", help="build debug MioCube-Onboarding.exe (default)")
@@ -86,6 +88,22 @@ def main() -> int:
         if subcommand == "build" and proc.returncode == 0:
             bound_profile_executables(target, keep_versions=DEFAULT_KEEP_VERSIONS, protected_paths=[exe])
         has_exe = subcommand == "build" and proc.returncode == 0 and exe.is_file()
+        share_shell_dll = None
+        if proc.returncode == 0 and args.with_share_shell:
+            shell_args = [
+                subcommand, "--locked", "--offline",
+                "--manifest-path", str(ROOT / "platform/windows-share-shell/Cargo.toml"),
+                "--target", "x86_64-pc-windows-gnu", "--jobs", str(args.jobs),
+            ]
+            if args.mode == "release":
+                shell_args.append("--release")
+            shell_cmd = cargo_command(shell_args, target)
+            with (output / "share-shell.jsonl").open("w") as sout, (output / "share-shell.stderr.log").open("w") as serr:
+                shell_proc = subprocess.run(shell_cmd, cwd=ROOT, env=env, stdout=sout, stderr=serr)
+            proc = shell_proc
+            dll_candidate = target / "x86_64-pc-windows-gnu" / profile_dir / "miocube_share_shell.dll"
+            if subcommand == "build" and proc.returncode == 0 and dll_candidate.is_file():
+                share_shell_dll = str(dll_candidate)
         receipt = {
             "exit": proc.returncode,
             "mode": args.mode,
@@ -98,6 +116,7 @@ def main() -> int:
             "binary": str(exe) if subcommand == "build" else None,
             "binaryBytes": exe.stat().st_size if has_exe else None,
             "binarySha256": sha256(exe) if has_exe else None,
+            "shareShellDll": share_shell_dll,
             "receipt": str(output / "receipt.json"),
         }
         (output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")

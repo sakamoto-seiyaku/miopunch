@@ -1192,7 +1192,7 @@ fn configure(node: &NativeNetwork, broker: &str) {
 #[tokio::test]
 async fn startup_automatically_recovers_and_saves_history_without_business() {
     let broker = std::env::var("MIOPUNCH_MQTT_BROKER")
-        .expect("run scripts/check_network_maintenance.py for the real broker");
+        .expect("set MIOPUNCH_MQTT_BROKER to an owned broker (e.g. mosquitto -c scripts/labs/mosquitto-test.conf)");
     let dir = tempfile::tempdir().unwrap();
     let mut admin = NativeNetwork::create(dir.path().join("admin"))
         .await

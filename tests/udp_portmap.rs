@@ -1,4 +1,4 @@
-//! Real gateway protocol and kernel forwarding are driven by udp_portmap_lab.py.
+//! Real gateway protocol and kernel forwarding are driven by scripts/labs/udp_portmap_lab.py.
 use std::net::Ipv4Addr;
 use std::time::Duration;
 

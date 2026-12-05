@@ -5,8 +5,7 @@ Plane MCP. Run from the repository root with this project's defaults; the global
 defaults point to another project. For example, read the network foundation ticket:
 
 ```sh
-rtk proxy /home/js/.agents/skills/plane-ops/scripts/plane-ops.sh \
-  --defaults docs/agents/plane-defaults.json work-item get MIOPUNCH-14
+rtk proxy python3 scripts/plane.py work-item get MIOPUNCH-14
 ```
 
 The defaults contain project settings only. The CLI reads its API key from the OS

@@ -1,4 +1,4 @@
-//! Real gateway protocol and kernel forwarding are driven by tcp_portmap_lab.py.
+//! Real gateway protocol and kernel forwarding are driven by scripts/labs/tcp_portmap_lab.py.
 use miopunch_native_probe::control_protocol::AuthenticatedControl;
 use std::net::Ipv4Addr;
 use std::time::Duration;

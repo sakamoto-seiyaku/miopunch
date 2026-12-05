@@ -1,4 +1,4 @@
-//! Worker for the two translated native members in check_member_fusion_nat.py.
+//! Worker for the two translated native members in scripts/labs/check_member_fusion_nat.py.
 
 use std::{env, io, net::UdpSocket, path::Path};
 

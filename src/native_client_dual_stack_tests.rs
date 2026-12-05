@@ -155,7 +155,7 @@ async fn first_member_path_is_independent_of_the_other_address_family() {
 
 /// The shell driver gives each member an independent IPv6 conntrack firewall.
 #[tokio::test]
-#[ignore = "requires scripts/check_native_udp_dual_stack.sh"]
+#[ignore = "requires scripts/labs/check_native_udp_dual_stack.sh"]
 async fn ipv6_qnt_crosses_both_unsolicited_inbound_filters_on_the_original_member() {
     use crate::resources::{Resource, ResourceUse};
     let root = std::path::PathBuf::from(std::env::var("MIO197_ROOT").unwrap());
@@ -610,7 +610,7 @@ async fn many_tcp_interfaces_preserve_bounded_invitation_bootstrap() {
 
 /// Driven by the existing two-node namespace topology, with one live forwarding stream.
 #[tokio::test]
-#[ignore = "requires scripts/check_native_network_change.sh"]
+#[ignore = "requires scripts/labs/check_native_network_change.sh"]
 async fn actual_interface_changes_preserve_valid_work_and_the_original_forwarding_stream() {
     use crate::{
         forwarding::Protocol,

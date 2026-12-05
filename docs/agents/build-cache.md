@@ -5,13 +5,12 @@ already occupy their own Cargo target subdirectories. A new verification output
 directory is for receipts and selected immutable artifacts, not another Cargo
 cache. Do not clone `target`, its `deps`, or its incremental directories.
 
-These requirements also cover throwaway drivers in `/tmp`, temporary selector
-manifests, worktrees and delegated work. The invocation's location does not
-justify a new cache. Verification runners use `CheckBuilds` from
-`scripts/check_build_cache.py`: compile the batch's selected targets under the
-shared lease, pin only needed outputs, then run scenarios against those pins.
-Reuse within a runner is in memory; Cargo owns invalidation between invocations;
-do not build a second persistent dependency graph.
+These requirements also cover throwaway drivers, worktrees and delegated work.
+The invocation's location does not justify a new cache. Run Rust unit and
+integration tests directly through `scripts/cargo_cache.py run -- test ...`
+under the shared lease rather than creating per-ticket Python test wrappers;
+Cargo owns invalidation between invocations without a second persistent
+dependency graph.
 
 Select the package with `-p`, the target with `--lib`, `--bin` or `--test`, and
 only the required features. During iterative edit/compile-fix loops, check only

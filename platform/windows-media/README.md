@@ -43,15 +43,14 @@ opening a session alone is not hardware acceptance.
 
 ```sh
 rtk proxy python3 scripts/prepare_windows_media_ffmpeg.py
-rtk proxy env MIOPUNCH_MAX_CACHE_GIB=110 python3 scripts/build_windows_media_backend.py \
-  --output .artifacts/runs/windows-streaming/<new-bridge-build>
+rtk proxy python3 scripts/build_windows_media_backend.py
 ```
 
-The `110` GiB limit is the user's temporary authorization for this streaming
-Goal, not a new repository default. The builder uses the existing fixed Windows
-compiler image and shared compilation lease. Its `runtime/` directory contains
-the bridge plus the four required FFmpeg DLLs and license/receipt files; pass
-that directory to `HwBackend::load` and deploy those files together.
+The builder compiles `ffmpeg_bridge.c` directly with the host `x86_64-w64-mingw32-gcc`
+toolchain under the shared compilation lease (no Docker container required) and
+stages `miocube_ffmpeg_bridge.dll` plus the four required FFmpeg DLLs and
+license/receipt files into `.artifacts/tools/windows-media-runtime/` by default;
+pass that directory to `HwBackend::load` and deploy those files together.
 
 The preparation script fixes the LGPL shared release and verifies its published
 download digest. External SDK DLLs stay as one read-only copy under
