@@ -28,6 +28,7 @@
 - [0021 · 可靠业务通道保留原业务对象，健康流由 QUIC 控制发送](0021-business-channel-continuity.md)
 - [0023 · 成员数据中继默认开启](0023-default-member-data-relay.md)
 - [0024 · 成员文件保留中继吞吐门槛，不设文件专用发送窗口](0024-file-channel-window.md)
+- [0026 · 全双工同路径确认、统一地址作用域与双端协同选路](0026-symmetric-multipath-ack-and-path-coordination.md)
 
 ## 客户端与宿主
 

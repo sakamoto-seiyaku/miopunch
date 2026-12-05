@@ -50,7 +50,9 @@
 - **Control bootstrap** establishes restricted protected communication before normal business is available.
 - **Default resource configuration** supplies the initial contact, observation and connection resources.
 - **Node maintenance policy** sets a node’s background contact and path-exploration effort.
+- **Address scope** classifies an endpoint address as physical private LAN, public internet or virtual tunnel/shared overlay, independently of transport protocol.
 - **Data path** carries the end-to-end session.
+- **Primary-path coordination** aligns both members of a shared QUIC session on the same active data path while allowing either side to veto a directionally degraded path.
 - **Data relay** forwards application traffic.
 - **Member data relay** forwards opaque datagrams through an admitted native member.
 - **Shared member QUIC session** is the admitted connection on which two members open service streams.
@@ -61,6 +63,7 @@
 - **Service capability declaration** advertises what a node can provide.
 - **Service-access policy** grants or limits actual access.
 - **Clipboard relay** advertises the source’s current entry for retrieval by authorized participants.
+- **Paste lease** preserves a receiver’s committed clipboard file selection across transient path switches or reconnects until completion, cancellation or access revocation.
 - **File task** tracks a transfer to a particular recipient.
 - **Desktop stream session** is a live view and input-control attachment to a peer’s desktop, distinct from a recoverable business channel and from edge-crossing desktop input.
 - **Remote shell session** is the remote workspace, distinct from its current terminal attachment.

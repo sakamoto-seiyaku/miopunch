@@ -1,5 +1,7 @@
 # Backup ACK 经实测改为显式 probe 行为
 
+> **状态说明（2026-12-05）：** 本文记录 2026-10-19 旧兼容范围下的历史契约，现已被 [ADR 0026 · 全双工同路径确认、统一地址作用域与双端协同选路](../adr/0026-symmetric-multipath-ack-and-path-coordination.md) 与 [路径资格、维护与换路](../specs/network/paths.md) 取代（已验证未关闭路径默认原路回发 `PATH_ACK` 并隔离跨路径采样）。
+
 2026-10-19，[MIOPUNCH-102](http://192.168.4.22:2080/work/projects/aa58cd82-2afc-404b-a097-58ef553c7ca4/issues/45c5771d-0337-44b3-97cb-89e788874db7)
 按 [ADR 0012](../adr/0012-preserve-library-contracts-and-defaults.md) 分类既有
 Backup ACK 改动：保留显式探测能力，恢复普通 Noq 调用者的原版默认调度。
