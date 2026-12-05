@@ -15,7 +15,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 GIB = 1024 ** 3
 MIN_FREE = 10 * GIB
-MAX_CACHE = 96 * GIB
+MAX_CACHE = 224 * GIB
 
 
 class CacheError(RuntimeError):
@@ -35,14 +35,14 @@ def build_environment(target, environment=None):
     overrides = [key for key in result if key.startswith(("CARGO_PROFILE_DEV_", "CARGO_PROFILE_TEST_"))]
     if overrides:
         raise CacheError("profile overrides split the cache: " + ", ".join(sorted(overrides)))
-    if result.get("CARGO_INCREMENTAL") not in (None, "0"):
-        raise CacheError("incremental compilation must stay disabled for this shared cache")
+    if result.get("CARGO_INCREMENTAL") not in (None, "1"):
+        raise CacheError("incremental compilation must stay enabled consistently for this shared cache")
     flags = [key for key, value in result.items() if value and
              (key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")
               or key.startswith("CARGO_TARGET_") and key.endswith("_RUSTFLAGS"))]
     if flags:
         raise CacheError("compiler flag/wrapper overrides split the cache: " + ", ".join(sorted(flags)))
-    result.update(CARGO_TARGET_DIR=str(target), CARGO_INCREMENTAL="0")
+    result.update(CARGO_TARGET_DIR=str(target), CARGO_INCREMENTAL="1")
     return result
 
 
@@ -193,7 +193,7 @@ def run_cargo(arguments, target, output, min_free=MIN_FREE, max_cache=None, isol
     environment = build_environment(target)
     output.mkdir(parents=True, exist_ok=False)
     report = {"command": command, "targetDirectory": str(target), "isolationReason": isolation_reason,
-              "incremental": False, "exit": None}
+              "incremental": True, "exit": None}
     try:
         with cache_lease(target, min_free, max_cache) as before:
             report["diskBefore"] = before
@@ -231,7 +231,7 @@ def main():
     run = sub.add_parser("run")
     run.add_argument("--output", type=Path, required=True)
     run.add_argument("--min-free-gib", type=float, default=MIN_FREE / GIB)
-    run.add_argument("--max-cache-gib", type=float, help="override MIOPUNCH_MAX_CACHE_GIB (default: 96 GiB)")
+    run.add_argument("--max-cache-gib", type=float, help="override MIOPUNCH_MAX_CACHE_GIB (default: 224 GiB)")
     run.add_argument("cargo", nargs=argparse.REMAINDER)
     sub.add_parser("inspect")
     sub.add_parser("cleanup-incremental")

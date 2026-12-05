@@ -20,10 +20,10 @@ class CargoCacheTests(unittest.TestCase):
 
     def test_profile_and_incremental_overrides_cannot_silently_split_the_cache(self):
         for environment in ({'CARGO_PROFILE_DEV_DEBUG': '2'}, {'CARGO_PROFILE_TEST_DEBUG': '0'},
-                            {'CARGO_INCREMENTAL': '1'}):
+                            {'CARGO_INCREMENTAL': '0'}):
             with self.subTest(environment=environment), self.assertRaises(cache.CacheError):
                 cache.build_environment(Path('/tmp/shared'), environment)
-        self.assertEqual(cache.build_environment(Path('/tmp/shared'), {})['CARGO_INCREMENTAL'], '0')
+        self.assertEqual(cache.build_environment(Path('/tmp/shared'), {})['CARGO_INCREMENTAL'], '1')
 
     def test_environment_compiler_flags_cannot_silently_split_the_cache(self):
         for name in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'RUSTC_WRAPPER',

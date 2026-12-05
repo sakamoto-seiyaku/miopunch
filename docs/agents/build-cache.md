@@ -14,11 +14,15 @@ Reuse within a runner is in memory; Cargo owns invalidation between invocations;
 do not build a second persistent dependency graph.
 
 Select the package with `-p`, the target with `--lib`, `--bin` or `--test`, and
-only the required features. Use the full workspace only for a cross-package
-change or explicit acceptance requirement. When verifying multiple test targets
-under the same feature set, pass all `--lib` and `--test <name>` flags in a
-single `cargo_cache.py run` invocation rather than splitting them into separate
-sequential Cargo commands.
+only the required features. During iterative edit/compile-fix loops, check only
+the modified library or package target (e.g. `check --lib`,
+`check --target x86_64-pc-windows-gnu --lib`, or `check -p miocube-onboarding --lib`),
+never `--workspace --tests` on each fix iteration; run `--workspace --tests`
+once at the final acceptance gate after targeted checks pass. When verifying
+multiple test targets under the same feature set, pass all `--lib` and
+`--test <name>` flags in a single `cargo_cache.py run` invocation rather than
+splitting them into separate sequential Cargo commands; for `miocube-onboarding`
+unit tests, run `--lib` without duplicating `--bins`.
 
 Never alternate `cargo` invocations from two worktrees whose workspace path or
 path-dependency sources (`vendor/*` or root library crates) differ against the
@@ -64,7 +68,7 @@ rtk proxy python3 scripts/cargo_cache.py run --output /tmp/my-test-build-receipt
 
 The entry point serializes compilation, checks free space and cache size, and
 records Cargo's actual `fresh`/rebuilt artifact counts and raw logs. Its defaults
-require 10 GiB free and bound the shared cache to 96 GiB before starting another
+require 10 GiB free and bound the shared cache to 224 GiB before starting another
 build. If either threshold is hit, inspect usage first. Only with explicit
 approval, set `MIOPUNCH_MAX_CACHE_GIB` in the command or
 shell environment to override the cache limit for all shared-lease builders.
@@ -78,8 +82,8 @@ the existing target tree. Preserve the reason and remove the regenerable isolate
 cache when its required artifact has been pinned and its owner has no live jobs.
 
 Keep `.cargo/config.toml` dev/test profiles unchanged between routine commands.
-They use line tables and disable Rust incremental IR, while retaining Cargo's
-compiled dependency cache. Unchanged dependencies remain reusable. Do not vary
+They use line tables and enable Rust incremental IR across the shared dependency
+cache. Unchanged dependencies and unchanged codegen units remain reusable. Do not vary
 `CARGO_PROFILE_*`, `CARGO_INCREMENTAL`, or Rust flags to speed up one isolated
 check. Distinct platforms, intentional features and source changes can require
 compilation; repeated identical inputs should report zero rebuilt artifacts.
