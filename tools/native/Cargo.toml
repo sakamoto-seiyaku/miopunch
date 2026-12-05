@@ -93,12 +93,6 @@ test = false
 bench = false
 
 [[bin]]
-name = "mio80_offline_removal_signer"
-path = "../../src/bin/mio80_offline_removal_signer.rs"
-test = false
-bench = false
-
-[[bin]]
 name = "miopunch-client"
 path = "../../src/bin/miopunch-client.rs"
 test = false
@@ -117,44 +111,7 @@ test = true
 bench = false
 
 [[bin]]
-name = "miopunch_demo"
-path = "../../src/bin/miopunch_demo.rs"
-required-features = ["rtc-probe"]
-test = false
-bench = false
-
-[[bin]]
 name = "prototype_inner_web"
 path = "../../src/bin/prototype_inner_web.rs"
 test = false
-bench = false
-
-[[bin]]
-name = "udp_nat_probe"
-path = "../../src/bin/udp_nat_probe.rs"
-test = true
-bench = false
-
-[[bin]]
-name = "udp_observation_probe"
-path = "../../src/bin/udp_observation_probe.rs"
-test = false
-bench = false
-
-[[bin]]
-name = "unified_admission_story"
-path = "../../src/bin/unified_admission_story.rs"
-test = true
-bench = false
-
-[[bin]]
-name = "unified_maintained_story"
-path = "../../src/bin/unified_maintained_story.rs"
-test = false
-bench = false
-
-[[bin]]
-name = "unified_native_member"
-path = "../../src/bin/unified_native_member.rs"
-test = true
 bench = false
