@@ -52,22 +52,26 @@ move it or inherit its proof. Another socket requires an explicit new path on
 the same connection. Peer-address migration retains its existing rules, and
 bound probes reject previous generations. None of this metadata becomes a QUIC wire field.
 
-## MIOPUNCH-102: explicit Backup ACK routing
+## MIOPUNCH-102 (superseded by MIOPUNCH-266 / ADR 0026): Backup ACK routing
 
-Ordinary connections and `ping`/`ping_path` retain upstream cross-path ACK
-routing. Calling the fork's `start_path_probe` explicitly prefers that local
-binding for its own Backup ACKs until replacement or close; other paths are
-unchanged. Both peers must opt in locally for bidirectional fresh confirmation
-when an Available carrier is blackholed. New and migrated bindings start with
-the ordinary policy. Clearing or changing the local IP during in-place recovery
-also resets the preference; a notification that preserves the tuple does not.
-No new transport config or wire negotiation is needed.
+MIOPUNCH-102 originally retained cross-path Backup ACK routing unless
+`start_path_probe` opted a binding in. Under ADR 0026 and MIOPUNCH-266, all
+validated, non-abandoned, non-draining, sendable data paths (both `Available`
+and `Backup`) return their own `PATH_ACK` frames on the receiving path by
+default while keeping `Backup` `validation_only = true` so ordinary
+`STREAM`/`DATAGRAM` frames never leak.
 
-This is a selected probe behavior, not a universal defect fix: fixed real Noq
-consumers show that always routing Backup ACKs locally can delay ordinary stream
-completion and actual loss recovery when the backup return path is slow. Packet
-and ordinary-frame permissions, authenticated ACK processing, connection close,
-loss detection, and congestion control are unchanged.
+Cross-path fallback piggybacking is allowed only when the acknowledged path is
+missing, abandoned, draining, unvalidated, lacks remote CIDs, has reached
+`pto_count >= 2`, or its local pending `PATH_ACK` has stalled past
+`pto(Data).max(2 * max_ack_delay)` (armed via `PathTimer::AckFallback`).
+When a cross-path fallback `PATH_ACK` (`ingress_path != acked_path`) arrives,
+in-flight accounting, stream confirmation, loss detection, and `Bbr3::packets`
+reclamation (`on_ack_without_sample`) still run normally, while RTT estimation,
+spurious-loss undo, and congestion-controller rate/RTT/window sampling are
+strictly skipped so foreign path latency/jitter cannot pollute the acknowledged
+path. `start_path_probe` and scoped probe handles remain supported for explicit
+probe watermarks and same-path confirmation checks.
 
 ## MIOPUNCH-103: recheck buffered application transmits
 

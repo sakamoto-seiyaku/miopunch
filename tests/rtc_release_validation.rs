@@ -257,8 +257,9 @@ async fn release_needs_a_new_exact_path_ack_even_when_old_probe_and_other_carrie
             .unwrap(),
         b"live original UDP M"
     );
-    // Successful and cancelled validations must stop preferring the RTC
-    // backup for ordinary ACKs after their last proof is released.
+    // Under ADR 0026 default same-path PATH_ACK routing, releasing probe handles
+    // keeps the validated RTC backup returning its own PATH_ACKs on the RTC path
+    // without leaking business traffic or being hijacked by Available UDP.
     drop(initial);
     drop(renewed);
     drop(remote_initial);
@@ -269,16 +270,21 @@ async fn release_needs_a_new_exact_path_ack_even_when_old_probe_and_other_carrie
         server
             .paths()
             .iter()
-            .fold((0, 0), |(available, backup), path| {
-                let acks = path.stats().frame_tx.path_acks;
+            .fold((0, 0, 0, 0), |(available, backup, backup_stream, backup_dgram), path| {
+                let tx = path.stats().frame_tx;
                 if path.remote_addr().is_custom() {
                     assert!(
                         !path.is_selected(),
                         "RTC remains a backup to the live UDP carrier"
                     );
-                    (available, backup + acks)
+                    (
+                        available,
+                        backup + tx.path_acks,
+                        backup_stream + tx.stream,
+                        backup_dgram + tx.datagram,
+                    )
                 } else {
-                    (available + acks, backup)
+                    (available + tx.path_acks, backup, backup_stream, backup_dgram)
                 }
             })
     };
@@ -299,12 +305,20 @@ async fn release_needs_a_new_exact_path_ack_even_when_old_probe_and_other_carrie
     .unwrap();
     let after = ack_counts();
     assert!(
-        after.0 > before.0,
-        "ordinary backup PING ACK returns on Available UDP"
+        after.1 > before.1,
+        "validated RTC backup returns its own same-path PATH_ACK by default"
     );
     assert_eq!(
-        after.1, before.1,
-        "RTC probe holders leave no persistent Backup ACK preference"
+        after.0, before.0,
+        "Available UDP must not hijack PATH_ACK belonging to healthy RTC backup"
+    );
+    assert_eq!(
+        after.2, before.2,
+        "RTC backup same-path PATH_ACK must not leak STREAM frames"
+    );
+    assert_eq!(
+        after.3, before.3,
+        "RTC backup same-path PATH_ACK must not leak DATAGRAM frames"
     );
     ab.abort();
     ba.abort();

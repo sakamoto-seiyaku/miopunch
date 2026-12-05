@@ -45,6 +45,13 @@ pub trait Controller: Send + Sync + std::fmt::Debug {
     ) {
     }
 
+    /// A packet was acknowledged via a cross-path fallback ACK (or an older path generation).
+    ///
+    /// Implementations may mark internal per-packet tracking entries acknowledged so they can
+    /// be reclaimed, without updating delivery rate, RTT, window, or pacing models.
+    #[allow(unused_variables)]
+    fn on_ack_without_sample(&mut self, pn: u64) {}
+
     /// Packets are acked in batches, all with the same `now` argument. This indicates one of those
     /// batches has completed.
     #[allow(unused_variables)]
@@ -55,6 +62,12 @@ pub trait Controller: Send + Sync + std::fmt::Debug {
         app_limited: bool,
         largest_packet_num_acked: Option<u64>,
     ) {
+    }
+
+    /// Number of tracked in-flight packet entries retained internally (for leak regression tests).
+    #[cfg(test)]
+    fn tracked_packets_len(&self) -> usize {
+        0
     }
 
     /// Packets were deemed lost or marked congested

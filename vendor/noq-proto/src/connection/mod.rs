@@ -121,15 +121,13 @@ use state::State;
 pub use state::State;
 use state::StateType;
 
-/// Watermark for an authenticated probe on its original connection. Overlapping
-/// return-path probes share an ACK preference until the last handle is dropped.
+/// Watermark for an authenticated probe on its original connection.
 #[derive(Debug)]
 pub struct FreshPathProbe {
     path: PathId,
     watermark: u64,
     generation: u64,
     epoch: u64,
-    _return_route: Option<Arc<()>>,
     require_same_path_ack: bool,
 }
 
@@ -835,6 +833,7 @@ impl Connection {
         // in poll_transmit after the path is abandoned.
         if let Some(space) = self.spaces[SpaceId::Data].path_space_mut(path_id) {
             space.loss_probes = 0;
+            space.pending_acks.on_max_ack_delay_timeout();
         }
 
         // Note: remote CIDs are NOT removed here. They are removed when the PATH_ABANDON
@@ -858,7 +857,7 @@ impl Connection {
                 PathTimer::PathKeepAlive | PathTimer::PathIdle => false,
                 // The path has already been informed that outstanding acks should be sent
                 // immediately
-                PathTimer::MaxAckDelay => false,
+                PathTimer::MaxAckDelay | PathTimer::AckFallback => false,
                 // This timer should not be set, for completeness it's not kept as it's set when
                 // the PATH_ABANDON frame is sent.
                 PathTimer::PathDrained => false,
@@ -1280,43 +1279,62 @@ impl Connection {
                 && self.peer_supports_ack_frequency();
         }
 
-        // Explicit fresh-probe callers may need a backup's own ACK while an
-        // older Available carrier is blackholed. Ordinary paths retain the
-        // upstream cross-path routing, which avoids slow-backup ACK latency.
-        let ack_backup = self.spaces[SpaceId::Data]
-            .number_spaces
-            .iter()
-            .find_map(|(id, space)| {
-                (space.pending_acks.can_send()
-                    && !self.abandoned_paths.contains(id)
-                    && self.remote_cids.contains_key(id)
-                    && self.paths.get(id).is_some_and(|path| {
-                        (path.data.probe_ack_routing
-                            || path.data.return_path_probes.strong_count() != 0)
-                            && path.data.validated
-                            && path.data.local_status() == PathStatus::Backup
-                            && path_options(path.data.network_path).is_some()
-                    }))
-                .then_some(*id)
-            });
-        if !connection_close_pending
-            && let Some(path_id) = ack_backup
-            && let Some(path_limit) = path_options(self.path_data(path_id).network_path)
-        {
-            let info = self.scheduling_info(path_id);
-            if let Some(transmit) = self.poll_transmit_on_path(
-                now,
-                buf,
-                path_id,
-                max_datagrams.min(path_limit),
-                &info,
-                connection_close_pending,
-            ) {
-                #[cfg(test)]
+        // Validated, non-draining data paths return their own PATH_ACKs on the
+        // receiving path by default (ADR 0026). Prioritize healthy paths with
+        // pending own ACKs when multiple paths exist so busy paths cannot starve
+        // another path's return ACKs into fallback.
+        if !connection_close_pending && self.paths.len() > 1 {
+            let mut next_ack_path = self.spaces[SpaceId::Data]
+                .number_spaces
+                .first_key_value()
+                .map(|(&id, _)| id);
+            while let Some(path_id) = next_ack_path {
+                next_ack_path = self.spaces[SpaceId::Data]
+                    .number_spaces
+                    .keys()
+                    .find(|id| **id > path_id)
+                    .copied();
+                let has_own_ack = self.spaces[SpaceId::Data]
+                    .path_space(path_id)
+                    .is_some_and(|space| space.pending_acks.can_send());
+                if !has_own_ack
+                    || self.abandoned_paths.contains(&path_id)
+                    || !self.remote_cids.contains_key(&path_id)
                 {
-                    self.partial_stats.transmits_tx += 1;
+                    continue;
                 }
-                return Some(transmit);
+                let Some(path) = self.paths.get(&path_id) else {
+                    continue;
+                };
+                if path.data.draining || !path.data.validated || path.data.pto_count >= 2 {
+                    continue;
+                }
+                let network_path = path.data.network_path;
+                let Some(path_limit) = path_options(network_path) else {
+                    self.arm_ack_fallback_timer(now, path_id);
+                    continue;
+                };
+                let info = self.scheduling_info(path_id);
+                if let Some(transmit) = self.poll_transmit_on_path(
+                    now,
+                    buf,
+                    path_id,
+                    max_datagrams.min(path_limit),
+                    &info,
+                    connection_close_pending,
+                ) {
+                    #[cfg(test)]
+                    {
+                        self.partial_stats.transmits_tx += 1;
+                    }
+                    return Some(transmit);
+                }
+                if self.spaces[SpaceId::Data]
+                    .path_space(path_id)
+                    .is_some_and(|space| space.pending_acks.can_send())
+                {
+                    self.arm_ack_fallback_timer(now, path_id);
+                }
             }
         }
 
@@ -1348,8 +1366,24 @@ impl Connection {
                     }
                     return Some(transmit);
                 }
+                if self.paths.len() > 1
+                    && self.spaces[SpaceId::Data]
+                        .path_space(path_id)
+                        .is_some_and(|space| space.pending_acks.can_send())
+                    && !self.cross_path_ack_fallback_allowed(now, path_id)
+                {
+                    self.arm_ack_fallback_timer(now, path_id);
+                }
             } else {
                 self.interrupt_pacing(path_id, now);
+                if self.paths.len() > 1
+                    && self.spaces[SpaceId::Data]
+                        .path_space(path_id)
+                        .is_some_and(|space| space.pending_acks.can_send())
+                    && !self.cross_path_ack_fallback_allowed(now, path_id)
+                {
+                    self.arm_ack_fallback_timer(now, path_id);
+                }
             }
 
             // Continue checking other paths, tail-loss probes may need to be sent
@@ -1517,26 +1551,91 @@ impl Connection {
         // there is no other validated space to send it on, it can be sent on the path to be
         // abandoned itself if that was validated.
         let may_self_abandon = has_cids && validated && !have_validated_space;
-        let own_acks_only = (path_data.probe_ack_routing
-            || path_data.return_path_probes.strong_count() != 0)
-            && has_cids
+        let own_acks_only = has_cids
             && !is_abandoned
+            && !path_data.draining
             && validated
             && status == PathStatus::Backup
             && !may_send_data;
+        let may_fallback_acks = application_data_allowed
+            && has_cids
+            && !is_abandoned
+            && !path_data.draining
+            && validated;
 
         PathSchedulingInfo {
             is_abandoned,
             may_send_data,
             may_send_stream_data,
-            own_acks_only,
-            // An explicitly probed backup can acknowledge its fresh probe
-            // even while an unavailable-but-not-yet-expired primary retains
-            // Available status. Sending ordinary data is still controlled by
-            // may_send_data; these packets carry only validation/ACK frames.
+            may_fallback_acks,
+            // Validated backups still return their own PATH_ACKs (and may carry
+            // cross-path fallback PATH_ACKs for closing/stalled paths) without
+            // opening ordinary STREAM/DATAGRAM transmission on Backup.
             validation_only: !application_data_allowed || own_acks_only,
             may_send_close,
             may_self_abandon,
+        }
+    }
+
+    fn ack_stall_timeout(&self, path_id: PathId) -> Duration {
+        let pto = if self.paths.contains_key(&path_id) {
+            self.pto(SpaceKind::Data, path_id)
+        } else {
+            RttEstimator::new(self.config.initial_rtt).pto_base()
+                + self.ack_frequency.max_ack_delay_for_pto()
+        };
+        pto.max(2 * self.ack_frequency.max_ack_delay)
+    }
+
+    fn cross_path_ack_fallback_allowed(&self, now: Instant, ack_path: PathId) -> bool {
+        let Some(path) = self.paths.get(&ack_path) else {
+            return true;
+        };
+        if self.abandoned_paths.contains(&ack_path)
+            || path.data.draining
+            || !path.data.validated
+            || !self.remote_cids.contains_key(&ack_path)
+            || path.data.pto_count >= 2
+        {
+            return true;
+        }
+        let stall_timeout = self.ack_stall_timeout(ack_path);
+        self.spaces[SpaceId::Data]
+            .path_space(ack_path)
+            .and_then(|space| space.pending_acks.ack_due_since())
+            .is_some_and(|due| now.saturating_duration_since(due) >= stall_timeout)
+    }
+
+    fn allows_ack_for_path(
+        &self,
+        now: Instant,
+        space_id: SpaceId,
+        sending: PathId,
+        acknowledged: PathId,
+        scheduling_info: &PathSchedulingInfo,
+    ) -> bool {
+        if space_id != SpaceId::Data || sending == acknowledged {
+            return true;
+        }
+        !scheduling_info.is_abandoned
+            && scheduling_info.may_fallback_acks
+            && self.cross_path_ack_fallback_allowed(now, acknowledged)
+    }
+
+    fn arm_ack_fallback_timer(&mut self, now: Instant, path_id: PathId) {
+        let Some(due) = self.spaces[SpaceId::Data]
+            .path_space(path_id)
+            .and_then(|space| space.pending_acks.ack_due_since())
+        else {
+            return;
+        };
+        let deadline = due + self.ack_stall_timeout(path_id);
+        if deadline <= now {
+            return;
+        }
+        let timer = Timer::PerPath(path_id, PathTimer::AckFallback);
+        if self.timers.get(timer) != Some(deadline) {
+            self.timers.set(timer, deadline, self.qlog.with_time(now));
         }
     }
 
@@ -1819,6 +1918,7 @@ impl Connection {
                 transmit.segment_size()
             };
             let can_send = self.space_can_send(
+                now,
                 space_id,
                 path_id,
                 max_packet_size,
@@ -2093,6 +2193,10 @@ impl Connection {
                     Timer::PerPath(*path_id, PathTimer::MaxAckDelay),
                     self.qlog.with_time(now),
                 );
+                self.timers.stop(
+                    Timer::PerPath(*path_id, PathTimer::AckFallback),
+                    self.qlog.with_time(now),
+                );
             }
 
             // Now we need to finish the packet.  Before we do so we need to know if we will
@@ -2112,6 +2216,7 @@ impl Connection {
                 && max_packet_size > MIN_PACKET_SPACE
                 && self
                     .space_can_send(
+                        now,
                         space_id,
                         path_id,
                         max_packet_size,
@@ -2119,7 +2224,12 @@ impl Connection {
                         connection_close_pending,
                     )
                     .is_empty()
-                && self.has_pending_packet(next_space_id, max_packet_size, connection_close_pending)
+                && self.has_pending_packet(
+                    now,
+                    next_space_id,
+                    max_packet_size,
+                    connection_close_pending,
+                )
             {
                 // We can append/coalesce the next packet into the current
                 // datagram. Finish the current packet without adding extra padding.
@@ -2257,6 +2367,7 @@ impl Connection {
     /// packets are built from Initial to Handshake to Data spaces.
     fn has_pending_packet(
         &mut self,
+        now: Instant,
         current_space_id: SpaceId,
         max_packet_size: usize,
         connection_close_pending: bool,
@@ -2265,6 +2376,7 @@ impl Connection {
         let scheduling_info = self.scheduling_info(PathId::ZERO);
         loop {
             let can_send = self.space_can_send(
+                now,
                 space_id,
                 PathId::ZERO,
                 max_packet_size,
@@ -2616,13 +2728,13 @@ impl Connection {
     /// sent.
     fn space_can_send(
         &mut self,
+        now: Instant,
         space_id: SpaceId,
         path_id: PathId,
         packet_size: usize,
         scheduling_info: &PathSchedulingInfo,
         connection_close_pending: bool,
     ) -> SendableFrames {
-        let space = &mut self.spaces[space_id];
         let space_has_crypto = self.crypto_state.has_keys(space_id.encryption_level());
 
         if !space_has_crypto
@@ -2634,13 +2746,16 @@ impl Connection {
             return SendableFrames::empty();
         }
 
+        // Use exactly the same same-path / fallback ACK ownership predicate as
+        // `populate_packet` so paths never announce or steal unauthorized ACKs.
+        let can_send_acks = self.spaces[space_id].number_spaces.iter().any(|(ack_path, pn)| {
+            pn.pending_acks.can_send()
+                && self.allows_ack_for_path(now, space_id, path_id, *ack_path, scheduling_info)
+        });
+        let space = &mut self.spaces[space_id];
         let network_path = self.paths.get(&path_id).expect("send path exists").data.network_path;
         let mut can_send = space.can_send(path_id, network_path, &self.streams);
-        // ACK-only paths must not steal another carrier's pending ACK. Use
-        // exactly the same ownership predicate as frame emission below.
-        can_send.acks = space.number_spaces.iter().any(|(ack_path, pn)| {
-            scheduling_info.allows_ack_for_path(path_id, *ack_path) && pn.pending_acks.can_send()
-        });
+        can_send.acks = can_send_acks;
 
         // Check for 1RTT space.
         if space_id == SpaceId::Data {
@@ -3046,6 +3161,10 @@ impl Connection {
                                 .pending_acks
                                 .on_max_ack_delay_timeout()
                         }
+                        PathTimer::AckFallback => {
+                            // Reaching this deadline unlocks cross-path fallback
+                            // PATH_ACK piggybacking on the next `poll_transmit`.
+                        }
                         PathTimer::PathDrained => {
                             // The path was abandoned and 3*PTO has expired since.  Clean up all
                             // remaining state and install stateless reset token.
@@ -3157,6 +3276,13 @@ impl Connection {
         stats.bytes_in_flight = path.data.in_flight.bytes;
         stats.current_mtu = path.data.mtud.current_mtu();
         Some(stats)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path_congestion_tracked_packets_len(&self, path_id: PathId) -> Option<usize> {
+        self.paths
+            .get(&path_id)
+            .map(|path| path.data.congestion.tracked_packets_len())
     }
 
     /// Queue one authenticated on-path confirmation on an established binding.
@@ -3320,14 +3446,10 @@ impl Connection {
 
     /// Queue a data-space PING and capture the first not-yet-sent packet number.
     /// Callers must keep this watermark bound to this exact connection and path.
-    /// Also prefer this local binding for its own Backup ACKs until it is
-    /// replaced or closed. Each peer must opt in locally for bidirectional
-    /// confirmation across a blackholed Available carrier. Ordinary ping and
-    /// other paths retain upstream ACK routing; frame permissions do not change.
+    /// Validated, open data paths return their own PATH_ACKs on the receiving
+    /// path by default (ADR 0026); frame permissions do not change.
     pub fn start_path_probe(&mut self, path: PathId) -> Result<u64, ClosedPath> {
-        let watermark = self.queue_path_probe(path)?;
-        self.path_data_mut(path).probe_ack_routing = true;
-        Ok(watermark)
+        self.queue_path_probe(path)
     }
 
     fn queue_path_probe(&mut self, path: PathId) -> Result<u64, ClosedPath> {
@@ -3352,38 +3474,29 @@ impl Connection {
         Ok((watermark, self.path_data(path).generation()))
     }
 
-    /// Start a fresh packet watermark on this physical path. Requesting same-binding
-    /// return also routes the binding's own Backup ACKs locally while the handle lives.
+    /// Start a fresh packet watermark on this physical path. When `return_path` is
+    /// true, `fresh_path_probe_acknowledged` additionally requires that an ACK arrived
+    /// over that exact physical binding.
     pub fn start_fresh_path_probe(
         &mut self,
         path: PathId,
         return_path: bool,
     ) -> Result<FreshPathProbe, ClosedPath> {
         let watermark = self.queue_path_probe(path)?;
-        let data = self.path_data_mut(path);
-        let return_route = return_path.then(|| {
-            data.return_path_probes.upgrade().unwrap_or_else(|| {
-                let owner = Arc::new(());
-                data.return_path_probes = Arc::downgrade(&owner);
-                owner
-            })
-        });
+        let data = self.path_data(path);
         Ok(FreshPathProbe {
             path,
             watermark,
             generation: data.generation(),
             epoch: data.local_binding_epoch,
-            _return_route: return_route,
             require_same_path_ack: return_path,
         })
     }
 
-    /// Keep this binding's own Backup ACKs on it while the probe lives, while
-    /// preserving cross-path ACK acceptance for the probe's new packet.
+    /// Start a fresh packet watermark on this physical path that accepts either a
+    /// same-path ACK or a cross-path fallback ACK to confirm delivery.
     pub fn start_scoped_path_probe(&mut self, path: PathId) -> Result<FreshPathProbe, ClosedPath> {
-        let mut probe = self.start_fresh_path_probe(path, true)?;
-        probe.require_same_path_ack = false;
-        Ok(probe)
+        self.start_fresh_path_probe(path, false)
     }
 
     /// Check the probe on its original connection. When the probe requires a return
@@ -3752,7 +3865,8 @@ impl Connection {
             }
         };
 
-        if self.detect_spurious_loss(now, &ack, space, path) {
+        let same_path_sample = ingress.is_none_or(|(ingress_path, _)| ingress_path == path);
+        if same_path_sample && self.detect_spurious_loss(now, &ack, space, path) {
             self.path_stats.get_mut(path).spurious_congestion_events += 1;
             self.path_data_mut(path)
                 .congestion
@@ -3825,7 +3939,7 @@ impl Connection {
                 // ACK_FREQUENCY frame
                 self.ack_frequency.on_acked(path, packet);
 
-                self.on_packet_acked(now, path, packet, info);
+                self.on_packet_acked(now, path, packet, info, same_path_sample);
             }
         }
 
@@ -3838,7 +3952,7 @@ impl Connection {
             .congestion
             .on_end_acks(now, in_flight, app_limited, largest_ackd);
 
-        if new_largest_pn.is_some() && ack_eliciting_acked {
+        if same_path_sample && new_largest_pn.is_some() && ack_eliciting_acked {
             let ack_delay = if space != SpaceId::Data {
                 Duration::from_micros(0)
             } else {
@@ -4081,17 +4195,29 @@ impl Connection {
 
     // Not timing-aware, so it's safe to call this for inferred acks, such as arise from
     // high-latency handshakes
-    fn on_packet_acked(&mut self, now: Instant, path_id: PathId, pn: u64, info: SentPacket) {
+    fn on_packet_acked(
+        &mut self,
+        now: Instant,
+        path_id: PathId,
+        pn: u64,
+        info: SentPacket,
+        same_path_sample: bool,
+    ) {
         let path = self.path_data_mut(path_id);
         let app_limited = path.app_limited;
         path.remove_in_flight(&info);
-        if info.ack_eliciting && info.path_generation == path.generation() {
-            // Only pass ACKs to the congestion controller if it belongs to this exact
-            // generation of the path. Otherwise we might be feeding ACKs from the previous
-            // 4-tuple into our congestion controller.
-            let rtt = path.rtt;
-            path.congestion
-                .on_ack(now, info.time_sent, info.size.into(), pn, app_limited, &rtt);
+        if info.ack_eliciting {
+            if same_path_sample && info.path_generation == path.generation() {
+                // Only pass ACKs to the congestion controller if they arrived on the
+                // acknowledged path and belong to this exact generation of the path.
+                // Otherwise cross-path fallback latency or an old 4-tuple would pollute
+                // the path's RTT/BBRv3 model.
+                let rtt = path.rtt;
+                path.congestion
+                    .on_ack(now, info.time_sent, info.size.into(), pn, app_limited, &rtt);
+            } else {
+                path.congestion.on_ack_without_sample(pn);
+            }
         }
 
         // Update state for confirmed delivery of frames
@@ -4735,10 +4861,9 @@ impl Connection {
                 space.for_path(path_id).ecn_counters += x;
 
                 if x.is_ce() {
-                    space
-                        .for_path(path_id)
-                        .pending_acks
-                        .set_immediate_ack_required();
+                    let pending = &mut space.for_path(path_id).pending_acks;
+                    pending.set_immediate_ack_required();
+                    pending.mark_ack_due_if_pending(now);
                 }
             }
         }
@@ -5562,7 +5687,7 @@ impl Connection {
 
                 let space = &mut self.spaces[SpaceId::Initial];
                 if let Some(info) = space.for_path(PathId::ZERO).take(0) {
-                    self.on_packet_acked(now, PathId::ZERO, 0, info);
+                    self.on_packet_acked(now, PathId::ZERO, 0, info, true);
                 };
 
                 self.discard_space(now, SpaceKind::Initial); // Make sure we clean up after
@@ -6324,6 +6449,7 @@ impl Connection {
                     // This frame can only be sent in the Data space
                     for pns in self.spaces[SpaceId::Data].iter_paths_mut() {
                         pns.pending_acks.set_immediate_ack_required();
+                        pns.pending_acks.mark_ack_due_if_pending(now);
                     }
                 }
                 Frame::HandshakeDone => {
@@ -7196,13 +7322,34 @@ impl Connection {
         let is_multipath_negotiated = self.is_multipath_negotiated();
         let space_has_keys = self.crypto_state.has_keys(space_id.encryption_level());
         let is_0rtt = space_id == SpaceId::Data && !space_has_keys;
-        let stats = &mut self.path_stats.get_mut(path_id).frame_tx;
-        let space = &mut self.spaces[space_id];
-        let path = &mut self.paths.get_mut(&path_id).expect("known path").data;
-        space
+        self.spaces[space_id]
             .for_path(path_id)
             .pending_acks
             .maybe_ack_non_eliciting();
+        let ack_paths = if !scheduling_info.is_abandoned
+            && (scheduling_info.may_send_data || scheduling_info.validation_only)
+        {
+            self.spaces[space_id]
+                .number_spaces
+                .iter()
+                .filter(|(ack_path, pns)| {
+                    pns.pending_acks.can_send()
+                        && self.allows_ack_for_path(
+                            now,
+                            space_id,
+                            path_id,
+                            **ack_path,
+                            scheduling_info,
+                        )
+                })
+                .map(|(&ack_path, _)| ack_path)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let stats = &mut self.path_stats.get_mut(path_id).frame_tx;
+        let space = &mut self.spaces[space_id];
+        let path = &mut self.paths.get_mut(&path_id).expect("known path").data;
 
         // HANDSHAKE_DONE
         if !is_0rtt
@@ -7233,31 +7380,18 @@ impl Connection {
         }
 
         // ACK
-        if !scheduling_info.is_abandoned
-            && (scheduling_info.may_send_data || scheduling_info.validation_only)
-        {
-            for path_id in space
-                .number_spaces
-                .iter_mut()
-                .filter(|(ack_path, pns)| {
-                    scheduling_info.allows_ack_for_path(path_id, **ack_path)
-                        && pns.pending_acks.can_send()
-                })
-                .map(|(&path_id, _)| path_id)
-                .collect::<Vec<_>>()
-            {
-                Self::populate_acks(
-                    now,
-                    self.receiving_ecn,
-                    path_id,
-                    space_id,
-                    space,
-                    is_multipath_negotiated,
-                    builder,
-                    stats,
-                    space_has_keys,
-                );
-            }
+        for ack_path_id in ack_paths {
+            Self::populate_acks(
+                now,
+                self.receiving_ecn,
+                ack_path_id,
+                space_id,
+                space,
+                is_multipath_negotiated,
+                builder,
+                stats,
+                space_has_keys,
+            );
         }
 
         // ACK_FREQUENCY
@@ -8736,9 +8870,9 @@ enum PollPathSpaceStatus {
 /// [`Connection::populate_packet`].
 #[derive(Debug, Copy, Clone)]
 struct PathSchedulingInfo {
-    /// A validated ACK-only backup returns only its own packet-number-space ACKs.
-    /// Other paths preserve the existing cross-path acknowledgment behavior.
-    own_acks_only: bool,
+    /// Whether this path is healthy and authorized to piggyback cross-path
+    /// fallback PATH_ACKs for another closing or stalled path.
+    may_fallback_acks: bool,
     /// Ordinary frames are prohibited even if this is the only validated path.
     validation_only: bool,
     /// Whether the path is abandoned.
@@ -8774,11 +8908,6 @@ struct PathSchedulingInfo {
     /// [`Self::may_send_data`] other paths could be equally good.
     may_send_close: bool,
     may_self_abandon: bool,
-}
-impl PathSchedulingInfo {
-    fn allows_ack_for_path(&self, sending: PathId, acknowledged: PathId) -> bool {
-        !self.own_acks_only || sending == acknowledged
-    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]

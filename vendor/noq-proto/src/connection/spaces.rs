@@ -1165,6 +1165,11 @@ pub(super) struct PendingAcks {
     /// The earliest ack-eliciting packet since the last ACK was sent, used to calculate the moment
     /// upon which `max_ack_delay` elapses
     earliest_ack_eliciting_since_last_ack_sent: Option<Instant>,
+    /// Earliest instant since the last ACK was sent at which an ACK became pending for this path.
+    /// Unlike `earliest_ack_eliciting_since_last_ack_sent`, this is recorded even when an immediate
+    /// ACK is already required on the first packet, so cross-path fallback can detect a stalled
+    /// local return path.
+    ack_due_since: Option<Instant>,
     /// Packet number ranges for which to still send acknowledgements.
     ///
     /// These are packet number ranges of ack-eliciting packets the peer has sent and which
@@ -1190,6 +1195,7 @@ impl PendingAcks {
             ack_eliciting_threshold: 1,
             reordering_threshold: 1,
             earliest_ack_eliciting_since_last_ack_sent: None,
+            ack_due_since: None,
             ranges: Default::default(),
             largest_packet: Default::default(),
             largest_ack_eliciting_packet: Default::default(),
@@ -1204,6 +1210,16 @@ impl PendingAcks {
 
     pub(super) fn set_immediate_ack_required(&mut self) {
         self.immediate_ack_required = true;
+    }
+
+    pub(super) fn mark_ack_due_if_pending(&mut self, now: Instant) {
+        if !self.ranges.is_empty() {
+            self.ack_due_since.get_or_insert(now);
+        }
+    }
+
+    pub(super) fn ack_due_since(&self) -> Option<Instant> {
+        self.ack_due_since
     }
 
     pub(super) fn on_max_ack_delay_timeout(&mut self) {
@@ -1264,6 +1280,8 @@ impl PendingAcks {
         // Handle out-of-order packets
         self.immediate_ack_required |=
             self.is_out_of_order(packet_number, prev_largest_ack_eliciting, dedup);
+
+        self.ack_due_since.get_or_insert(now);
 
         // Arm max_ack_delay timer if necessary
         if self.earliest_ack_eliciting_since_last_ack_sent.is_none() && !self.can_send() {
@@ -1328,6 +1346,7 @@ impl PendingAcks {
         self.ack_eliciting_since_last_ack_sent = 0;
         self.non_ack_eliciting_since_last_ack_sent = 0;
         self.earliest_ack_eliciting_since_last_ack_sent = None;
+        self.ack_due_since = None;
         self.largest_acked = self.largest_ack_eliciting_packet;
     }
 

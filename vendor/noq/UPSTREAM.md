@@ -43,14 +43,14 @@ permission checks. Stateless responses use their actual ingress socket.
 `PathProbe` also captures the existing path generation, invalidating an old
 probe after migration. Ordinary upstream callers retain their original APIs.
 
-## MIOPUNCH-102: explicit probe ACK preference
+## MIOPUNCH-102 (superseded by MIOPUNCH-266 / ADR 0026): same-path ACK default
 
-`Path::start_probe` selects its current local binding for its own Backup ACKs
-until replacement or close. Both peers opt in locally for two-way fresh probe
-confirmation across a blackholed Available carrier. This can cost latency on a
-slow backup; ordinary `Path::ping` and ordinary connections keep upstream
-cross-path ACK routing. No public signatures, packet/frame permissions, close
-handling, wire frames, or authenticated probe watermarks change.
+Under ADR 0026 and MIOPUNCH-266, validated, non-abandoned, non-draining data
+paths (both `Available` and `Backup`) return their own `PATH_ACK` frames on the
+same path by default while keeping `Backup` validation-only and isolating
+cross-path fallback ACKs from RTT and congestion sampling. `Path::start_probe`,
+`Path::start_fresh_probe`, and `Path::start_return_path_probe` retain their
+public signatures and probe-watermark / same-path confirmation semantics.
 
 MIOPUNCH-103 rechecks the current application-data predicate before every actual
 sender attempt, including an encrypted STREAM buffered while the sender was

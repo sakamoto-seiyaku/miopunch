@@ -225,11 +225,6 @@ pub(super) struct PathData {
     /// Initially equal to `use_stateless_retry` for servers, and becomes false again on every
     /// migration. Always true for clients.
     pub(super) validated: bool,
-    /// Explicit fresh-probe callers prefer this binding for its Backup ACKs.
-    /// Ordinary paths retain cross-path ACK routing, including after migration.
-    pub(super) probe_ack_routing: bool,
-    /// Concurrent return-path validations on this exact physical binding.
-    pub(super) return_path_probes: std::sync::Weak<()>,
     pub(super) local_binding_epoch: u64,
     pub(super) same_path_acked: Option<(u64, Instant)>,
     pub(super) return_confirmation: Option<ReturnConfirmation>,
@@ -346,8 +341,6 @@ impl PathData {
             lost_challenge_count: 0,
             pending_challenge: false,
             validated: false,
-            probe_ack_routing: false,
-            return_path_probes: Default::default(),
             local_binding_epoch: 0,
             same_path_acked: None,
             return_confirmation: None,
@@ -415,8 +408,6 @@ impl PathData {
             lost_challenge_count: 0,
             pending_challenge: false,
             validated: false,
-            probe_ack_routing: false,
-            return_path_probes: Default::default(),
             local_binding_epoch: 0,
             same_path_acked: None,
             return_confirmation: None,
@@ -442,11 +433,9 @@ impl PathData {
         }
     }
 
-    /// A changed or unknown local binding needs an explicit new probe preference.
+    /// A changed or unknown local binding invalidates earlier return-path evidence.
     pub(super) fn set_local_ip(&mut self, local_ip: Option<IpAddr>) {
         if local_ip.is_none() || self.network_path.local_ip != local_ip {
-            self.probe_ack_routing = false;
-            self.return_path_probes = Default::default();
             self.local_binding_epoch += 1;
             self.same_path_acked = None;
             self.return_confirmation = None;

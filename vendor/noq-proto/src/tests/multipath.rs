@@ -2871,10 +2871,10 @@ fn fresh_path_probe_rejects_old_acks_and_closed_paths() -> TestResult {
 }
 
 #[test]
-fn ordinary_backup_ping_preserves_cross_path_ack_routing() -> TestResult {
+fn ordinary_backup_ping_returns_same_path_ack_without_data_leak() -> TestResult {
     let _guard = subscribe();
     let (mut pair, backup) = backup_ack_pair();
-    assert_ordinary_backup_ack_on_available(&mut pair, backup);
+    assert_ordinary_backup_ack_on_backup(&mut pair, backup);
     Ok(())
 }
 
@@ -2935,7 +2935,7 @@ fn path_send_options_skip_blocked_binding_and_apply_its_own_batch_limit() -> Tes
 }
 
 #[test]
-fn probing_one_backup_preserves_other_backup_ack_routing() -> TestResult {
+fn probing_one_backup_keeps_other_backup_same_path_ack_routing() -> TestResult {
     let _guard = subscribe();
     let (mut pair, backup) = backup_ack_pair();
     let address = pair.network_path(Client, backup)?;
@@ -2944,7 +2944,7 @@ fn probing_one_backup_preserves_other_backup_ack_routing() -> TestResult {
     pair.set_path_status(Server, other, PathStatus::Backup)?;
     pair.conn_mut(Server).start_path_probe(other)?;
     pair.drive();
-    assert_ordinary_backup_ack_on_available(&mut pair, backup);
+    assert_ordinary_backup_ack_on_backup(&mut pair, backup);
     Ok(())
 }
 
@@ -2978,13 +2978,26 @@ fn backup_ack_pair() -> (ConnPair, PathId) {
     (pair, backup)
 }
 
-fn assert_ordinary_backup_ack_on_available(pair: &mut ConnPair, backup: PathId) {
-    let (available, backup) = backup_ping_ack_counts(pair, backup);
-    assert!(
-        available > 0,
-        "ordinary PING keeps upstream cross-path ACK routing"
+fn assert_ordinary_backup_ack_on_backup(pair: &mut ConnPair, backup: PathId) {
+    let backup_before = pair.path_stats(Server, backup).unwrap();
+    let (available, backup_acks) = backup_ping_ack_counts(pair, backup);
+    let backup_after = pair.path_stats(Server, backup).unwrap();
+    assert_eq!(
+        available, 0,
+        "healthy validated backup must return its own PATH_ACK without Available hijacking it"
     );
-    assert_eq!(backup, 0);
+    assert!(
+        backup_acks > 0,
+        "ordinary backup PING must receive a same-path PATH_ACK by default"
+    );
+    assert_eq!(
+        backup_after.frame_tx.stream, backup_before.frame_tx.stream,
+        "same-path backup PATH_ACK must not leak STREAM frames"
+    );
+    assert_eq!(
+        backup_after.frame_tx.datagram, backup_before.frame_tx.datagram,
+        "same-path backup PATH_ACK must not leak DATAGRAM frames"
+    );
 }
 
 #[test]
@@ -3169,12 +3182,13 @@ fn one_peer_can_confirm_the_backup_with_its_available_path_blackholed() -> TestR
         PathStatus::Available
     );
     assert_eq!(pair.conn(Server).path_confirmation(backup), None);
-    // The response is emitted on Backup without enabling Backup ACK routing.
-    // Testing ordinary ACKs with a usable primary is covered by the adjacent
-    // backup ACK routing cases.
+    // Both PATH_RESPONSE and the packet's PATH_ACK return on the validated Backup
+    // path without leaking business STREAM/DATAGRAM traffic.
     let after = pair.path_stats(Server, backup).unwrap().frame_tx;
     assert!(after.path_response > before.path_response);
-    assert_eq!(after.path_acks, before.path_acks);
+    assert!(after.path_acks > before.path_acks);
+    assert_eq!(after.stream, before.stream);
+    assert_eq!(after.datagram, before.datagram);
     Ok(())
 }
 
@@ -3227,20 +3241,21 @@ fn expired_path_confirmation_ignores_a_late_response() -> TestResult {
 }
 
 #[test]
-fn scoped_return_probes_route_backup_acks_only_until_the_last_drop() -> TestResult {
+fn scoped_return_probes_keep_same_path_acks_before_and_after_drop() -> TestResult {
     let (mut pair, backup) = backup_ack_pair();
     let ordinary = pair
         .conn_mut(Server)
         .start_fresh_path_probe(backup, false)?;
     pair.drive();
     assert!(pair.conn(Server).fresh_path_probe_acknowledged(&ordinary)?);
-    assert_ordinary_backup_ack_on_available(&mut pair, backup);
+    assert_ordinary_backup_ack_on_backup(&mut pair, backup);
 
     let first = pair.conn_mut(Server).start_fresh_path_probe(backup, true)?;
     let second = pair.conn_mut(Server).start_fresh_path_probe(backup, true)?;
     pair.drive();
-    // The client returned the server's PING ACK on its ordinary Available path.
-    assert!(!pair.conn(Server).fresh_path_probe_acknowledged(&second)?);
+    // Under ADR 0026 default same-path PATH_ACK, the client returns the server's
+    // backup PING ACK on the same backup path immediately without requiring an opt-in.
+    assert!(pair.conn(Server).fresh_path_probe_acknowledged(&second)?);
     drop(first);
     let reverse = pair.conn_mut(Client).start_fresh_path_probe(backup, true)?;
     pair.drive();
@@ -3249,12 +3264,12 @@ fn scoped_return_probes_route_backup_acks_only_until_the_last_drop() -> TestResu
     assert_eq!(available, 0);
     assert!(own > 0);
     drop(second);
-    assert_ordinary_backup_ack_on_available(&mut pair, backup);
+    assert_ordinary_backup_ack_on_backup(&mut pair, backup);
     Ok(())
 }
 
 #[test]
-fn scoped_probe_accepts_cross_path_ack_and_releases_its_temporary_return_preference() -> TestResult {
+fn scoped_and_strict_probes_succeed_under_default_same_path_ack_routing() -> TestResult {
     let (mut pair, backup) = backup_ack_pair();
     let scoped = pair.conn_mut(Server).start_scoped_path_probe(backup)?;
     pair.drive();
@@ -3262,13 +3277,13 @@ fn scoped_probe_accepts_cross_path_ack_and_releases_its_temporary_return_prefere
 
     let strict = pair.conn_mut(Server).start_fresh_path_probe(backup, true)?;
     pair.drive();
-    assert!(!pair.conn(Server).fresh_path_probe_acknowledged(&strict)?);
+    assert!(pair.conn(Server).fresh_path_probe_acknowledged(&strict)?);
     drop(scoped);
     let (available, own) = backup_ping_ack_counts(&mut pair, backup);
     assert_eq!(available, 0);
-    assert!(own > 0, "the overlapping strict probe still owns the preference");
+    assert!(own > 0);
     drop(strict);
-    assert_ordinary_backup_ack_on_available(&mut pair, backup);
+    assert_ordinary_backup_ack_on_backup(&mut pair, backup);
     Ok(())
 }
 
@@ -3288,9 +3303,10 @@ fn scoped_probes_confirm_backup_while_the_available_carrier_is_blackholed() -> T
     pair.routes = ManyToManyRouting::simple_symmetric(
         [Pair::CLIENT_ADDR, client_backup],
         [Pair::SERVER_ADDR, server_backup],
-    ).into();
+    )
+    .into();
     pair.drive();
-    assert_ordinary_backup_ack_on_available(&mut pair, backup);
+    assert_ordinary_backup_ack_on_backup(&mut pair, backup);
     Ok(())
 }
 
@@ -3322,12 +3338,12 @@ fn cancelling_an_old_binding_probe_preserves_the_new_return_route() -> TestResul
     assert_eq!(available, 0);
     assert!(own > 0);
     drop(current);
-    assert_ordinary_backup_ack_on_available(&mut pair, backup);
+    assert_ordinary_backup_ack_on_backup(&mut pair, backup);
     Ok(())
 }
 
 #[test]
-fn recoverable_network_change_clears_probe_preference_only_for_changed_binding() -> TestResult {
+fn recoverable_network_change_keeps_same_path_ack_routing_for_validated_backup() -> TestResult {
     #[derive(Debug)]
     struct RecoverableHint {
         clear_backup: bool,
@@ -3357,25 +3373,17 @@ fn recoverable_network_change_clears_probe_preference_only_for_changed_binding()
         pair.handle_network_change(Server, Some(&hint));
         pair.drive();
         let (available_acks, backup_acks) = backup_ping_ack_counts(&mut pair, backup);
-        if clear_backup {
-            assert!(
-                available_acks > 0,
-                "an unknown local binding requires a new opt-in"
-            );
-            assert_eq!(backup_acks, 0);
-        } else {
-            assert_eq!(available_acks, 0);
-            assert!(
-                backup_acks > 0,
-                "an unchanged binding keeps its explicit preference"
-            );
-        }
+        assert_eq!(available_acks, 0);
+        assert!(
+            backup_acks > 0,
+            "a validated non-abandoned backup path keeps same-path PATH_ACK after recoverable change"
+        );
     }
     Ok(())
 }
 
 #[test]
-fn repeated_unknown_local_binding_clears_probe_preference() -> TestResult {
+fn repeated_unknown_local_binding_keeps_same_path_ack_routing() -> TestResult {
     #[derive(Debug)]
     struct RecoverableUnknown;
     impl NetworkChangeHint for RecoverableUnknown {
@@ -3390,29 +3398,28 @@ fn repeated_unknown_local_binding_clears_probe_preference() -> TestResult {
     let (mut pair, backup) = backup_ack_pair();
     pair.handle_network_change(Client, Some(&RecoverableUnknown));
     assert_eq!(pair.network_path(Client, backup)?.local_ip(), None);
-    // A validated path can be explicitly probed while its local IP is unknown.
     pair.conn_mut(Client).start_path_probe(backup)?;
     pair.handle_network_change(Client, Some(&RecoverableUnknown));
     assert_eq!(pair.network_path(Client, backup)?.local_ip(), None);
     let unknown = pair.network_path(Client, backup)?;
-    assert_backup_ping_ack_on_available(&mut pair, backup, unknown);
+    assert_backup_ping_ack_on_backup(&mut pair, backup, unknown);
     Ok(())
 }
 
 #[test]
-fn passive_local_ip_migration_restores_ordinary_backup_ack_routing() -> TestResult {
+fn passive_local_ip_migration_keeps_same_path_ack_routing() -> TestResult {
     let _guard = subscribe();
     let (mut pair, backup) = backup_ack_pair();
     pair.conn_mut(Client).start_path_probe(backup)?;
     pair.drive();
     let original = pair.network_path(Client, backup)?;
     let migrated = FourTuple::new(original.remote(), Some("::1:3".parse()?));
-    assert_backup_ping_ack_on_available(&mut pair, backup, migrated);
+    assert_backup_ping_ack_on_backup(&mut pair, backup, migrated);
     assert_eq!(pair.network_path(Client, backup)?, migrated);
     Ok(())
 }
 
-fn assert_backup_ping_ack_on_available(pair: &mut ConnPair, backup: PathId, incoming: FourTuple) {
+fn assert_backup_ping_ack_on_backup(pair: &mut ConnPair, backup: PathId, incoming: FourTuple) {
     pair.conn_mut(Server).ping_path(backup).unwrap();
     let now = pair.time;
     let mut wire = Vec::new();
@@ -3449,16 +3456,16 @@ fn assert_backup_ping_ack_on_available(pair: &mut ConnPair, backup: PathId, inco
             break;
         }
     }
-    assert!(
+    assert_eq!(
         pair.path_stats(Client, PathId::ZERO)
             .unwrap()
             .frame_tx
-            .path_acks
-            > before_available.frame_tx.path_acks
+            .path_acks,
+        before_available.frame_tx.path_acks
     );
-    assert_eq!(
-        pair.path_stats(Client, backup).unwrap().frame_tx.path_acks,
-        before_backup.frame_tx.path_acks
+    assert!(
+        pair.path_stats(Client, backup).unwrap().frame_tx.path_acks
+            > before_backup.frame_tx.path_acks
     );
 }
 
@@ -3587,6 +3594,440 @@ fn explicit_probe_never_acknowledges_gate_dropped_stream_packet() -> TestResult 
     assert!(
         pair.conn(Client)
             .path_probe_acknowledged(backup, watermark)?
+    );
+    Ok(())
+}
+
+#[test]
+fn default_same_path_path_ack_on_available_and_backup_without_business_leak() -> TestResult {
+    let _guard = subscribe();
+    let client_second = "[::1:2]:1".parse().unwrap();
+    let server_second = "[::2:2]:1".parse().unwrap();
+    let client_backup = "[::1:3]:1".parse().unwrap();
+    let server_backup = "[::2:3]:1".parse().unwrap();
+    let mut pair = ConnPair::builder()
+        .enable_multipath()
+        .disable_mtud_discovery()
+        .with_routes(ManyToManyRouting::simple_symmetric(
+            [Pair::CLIENT_ADDR, client_second, client_backup],
+            [Pair::SERVER_ADDR, server_second, server_backup],
+        ))
+        .connect();
+    pair.drive();
+
+    let second = pair.open_path(
+        Client,
+        FourTuple {
+            local_socket: None,
+            remote: server_second,
+            local_ip: Some(client_second.ip()),
+        },
+        PathStatus::Available,
+    )?;
+    let backup = pair.open_path(
+        Client,
+        FourTuple {
+            local_socket: None,
+            remote: server_backup,
+            local_ip: Some(client_backup.ip()),
+        },
+        PathStatus::Backup,
+    )?;
+    pair.drive();
+    pair.set_path_status(Server, second, PathStatus::Available)?;
+    pair.set_path_status(Server, backup, PathStatus::Backup)?;
+    pair.drive();
+
+    // Queue business data on the server to verify Backup never leaks STREAM frames
+    // when returning its own PATH_ACK.
+    let srv_stream = pair.streams(Server).open(Dir::Uni).unwrap();
+    pair.send_stream(Server, srv_stream)
+        .write(b"server business payload")?;
+    pair.send_stream(Server, srv_stream).finish()?;
+    pair.drive();
+
+    for target in [PathId::ZERO, second, backup] {
+        let before: Vec<_> = [PathId::ZERO, second, backup]
+            .into_iter()
+            .map(|id| (id, pair.path_stats(Server, id).unwrap().frame_tx))
+            .collect();
+        pair.conn_mut(Client).ping_path(target)?;
+        pair.drive();
+        for (id, prev) in before {
+            let after = pair.path_stats(Server, id).unwrap().frame_tx;
+            if id == target {
+                assert!(
+                    after.path_acks > prev.path_acks,
+                    "path {target} must emit its own same-path PATH_ACK"
+                );
+            } else {
+                assert_eq!(
+                    after.path_acks, prev.path_acks,
+                    "path {id} must not hijack PATH_ACK belonging to healthy path {target}"
+                );
+            }
+            if id == backup {
+                assert_eq!(after.stream, prev.stream, "backup must not leak STREAM");
+                assert_eq!(
+                    after.datagram, prev.datagram,
+                    "backup must not leak DATAGRAM"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cross_path_ack_fallback_on_draining_and_abandoned_path() -> TestResult {
+    let _guard = subscribe();
+    let (mut pair, second) = backup_ack_pair();
+    pair.set_path_status(Client, second, PathStatus::Available)?;
+    pair.set_path_status(Server, second, PathStatus::Available)?;
+    pair.drive();
+
+    // Client sends an ack-eliciting packet on `second` and delivers it to Server.
+    pair.conn_mut(Client).ping_path(second)?;
+    let now = pair.time;
+    let mut wire = Vec::new();
+    let packet = pair
+        .conn_mut(Client)
+        .poll_transmit_with_socket(now, std::num::NonZeroUsize::MIN, &mut wire)
+        .expect("client ping on second path");
+    let ingress = pair.network_path(Server, second)?;
+    let mut response = Vec::new();
+    let Some(crate::DatagramEvent::ConnectionEvent(_, event)) = pair.server.endpoint.handle(
+        now,
+        ingress,
+        packet.transmit().ecn,
+        bytes::BytesMut::from(&wire[..packet.transmit().size]),
+        &mut response,
+    ) else {
+        panic!("expected authenticated packet");
+    };
+    pair.conn_mut(Server).handle_event(event);
+
+    // Server immediately abandons `second` before its delayed ACK fires.
+    let before_primary = pair.path_stats(Server, PathId::ZERO).unwrap().frame_tx.path_acks;
+    pair.conn_mut(Server)
+        .close_path(now, second, crate::VarInt::from_u32(0))?;
+    let after_ack_deadline = now + Duration::from_millis(30);
+    pair.handle_timeout(Server, after_ack_deadline);
+    let mut sent_on_primary = false;
+    let primary_binding = pair.network_path(Server, PathId::ZERO)?;
+    for _ in 0..8 {
+        let mut buf = Vec::new();
+        let Some(tx) = pair.conn_mut(Server).poll_transmit_with_socket(
+            after_ack_deadline,
+            std::num::NonZeroUsize::MIN,
+            &mut buf,
+        ) else {
+            break;
+        };
+        if tx.network_path() == primary_binding {
+            sent_on_primary = true;
+        }
+    }
+    assert!(sent_on_primary);
+    assert!(
+        pair.path_stats(Server, PathId::ZERO)
+            .unwrap()
+            .frame_tx
+            .path_acks
+            > before_primary,
+        "abandoning/draining path must allow PathId::ZERO to piggyback fallback PATH_ACK"
+    );
+    Ok(())
+}
+
+#[test]
+fn cross_path_ack_fallback_on_stalled_path_without_premature_hijack() -> TestResult {
+    let _guard = subscribe();
+    let (mut pair, backup) = backup_ack_pair();
+    let primary_binding = pair.network_path(Server, PathId::ZERO)?;
+    let backup_binding = pair.network_path(Server, backup)?;
+
+    // Deliver one ack-eliciting packet on `backup` to the server.
+    pair.conn_mut(Client).ping_path(backup)?;
+    let now = pair.time;
+    let mut wire = Vec::new();
+    let packet = pair
+        .conn_mut(Client)
+        .poll_transmit_with_socket(now, std::num::NonZeroUsize::MIN, &mut wire)
+        .expect("client ping on backup");
+    assert_eq!(packet.network_path(), pair.network_path(Client, backup)?);
+    let mut response = Vec::new();
+    let Some(crate::DatagramEvent::ConnectionEvent(_, event)) = pair.server.endpoint.handle(
+        now,
+        backup_binding,
+        packet.transmit().ecn,
+        bytes::BytesMut::from(&wire[..packet.transmit().size]),
+        &mut response,
+    ) else {
+        panic!("expected authenticated backup packet");
+    };
+    pair.conn_mut(Server).handle_event(event);
+
+    // Block `backup` writes transiently while `PathId::ZERO` remains writable.
+    // Before the stall timeout expires, `PathId::ZERO` must NOT hijack `backup`'s PATH_ACK.
+    let before_primary_acks = pair.path_stats(Server, PathId::ZERO).unwrap().frame_tx.path_acks;
+    let before_backup_acks = pair.path_stats(Server, backup).unwrap().frame_tx.path_acks;
+    let early = now + Duration::from_millis(25);
+    pair.handle_timeout(Server, early);
+    let mut buf = Vec::new();
+    let early_tx = pair.conn_mut(Server).poll_transmit_with_socket_options(
+        early,
+        NonZeroUsize::new(1).unwrap(),
+        &mut buf,
+        &mut |binding| (binding == primary_binding).then_some(NonZeroUsize::MIN),
+    );
+    assert!(
+        early_tx.is_none(),
+        "transient send blockage before stall threshold must not trigger cross-path ACK hijack"
+    );
+    assert_eq!(
+        pair.path_stats(Server, PathId::ZERO).unwrap().frame_tx.path_acks,
+        before_primary_acks
+    );
+
+    // An AckFallback timer must be armed so a permanently stalled backup cannot deadlock.
+    let stall_deadline = pair
+        .conn(Server)
+        .poll_timeout()
+        .expect("AckFallback timer must be armed for pending stalled PATH_ACK");
+    assert!(
+        stall_deadline >= now + Duration::from_millis(50),
+        "fallback timer must wait at least 2 * max_ack_delay"
+    );
+    pair.handle_timeout(Server, stall_deadline);
+    buf.clear();
+    let fallback_tx = pair
+        .conn_mut(Server)
+        .poll_transmit_with_socket_options(
+            stall_deadline,
+            NonZeroUsize::new(1).unwrap(),
+            &mut buf,
+            &mut |binding| (binding == primary_binding).then_some(NonZeroUsize::MIN),
+        )
+        .expect("once stalled past threshold, healthy PathId::ZERO must emit fallback PATH_ACK");
+    assert_eq!(fallback_tx.network_path(), primary_binding);
+    assert!(
+        pair.path_stats(Server, PathId::ZERO).unwrap().frame_tx.path_acks > before_primary_acks
+    );
+    assert_eq!(
+        pair.path_stats(Server, backup).unwrap().frame_tx.path_acks,
+        before_backup_acks
+    );
+
+    // Deliver the fallback PATH_ACK to the client on PathId::ZERO and verify
+    // the backup packet is acknowledged with no deadlock.
+    let client_primary_binding = pair.network_path(Client, PathId::ZERO)?;
+    response.clear();
+    let Some(crate::DatagramEvent::ConnectionEvent(_, client_event)) = pair.client.endpoint.handle(
+        stall_deadline + Duration::from_millis(1),
+        client_primary_binding,
+        fallback_tx.transmit().ecn,
+        bytes::BytesMut::from(&buf[..fallback_tx.transmit().size]),
+        &mut response,
+    ) else {
+        panic!("expected authenticated fallback ACK");
+    };
+    pair.conn_mut(Client).handle_event(client_event);
+    assert_eq!(
+        pair.path_stats(Client, backup).unwrap().bytes_in_flight,
+        0,
+        "client must clear in-flight bytes upon cross-path fallback PATH_ACK"
+    );
+    Ok(())
+}
+
+#[test]
+fn cross_path_ack_isolates_rtt_and_bbr3_without_packet_leak() -> TestResult {
+    let _guard = subscribe();
+    let client_fast = "[::1:2]:1".parse().unwrap();
+    let server_fast = "[::2:2]:1".parse().unwrap();
+    let mut bbr_transport = TransportConfig::default();
+    bbr_transport.max_concurrent_multipath_paths(4);
+    bbr_transport.mtu_discovery_config(None);
+    bbr_transport.congestion_controller_factory(Arc::new(crate::congestion::Bbr3Config::default()));
+
+    let mut routes = ManyToManyRouting::simple_symmetric(
+        [Pair::CLIENT_ADDR, client_fast],
+        [Pair::SERVER_ADDR, server_fast],
+    );
+    routes.set_latency(Duration::from_millis(10));
+
+    let mut pair = ConnPair::builder()
+        .with_transport_cfg(bbr_transport)
+        .with_routes(routes)
+        .connect();
+    pair.drive();
+
+    // Open a clean Data-only Available path `fast` and route business traffic over it
+    // while keeping `fallback = PathId::ZERO` healthy as the cross-path fallback carrier.
+    let fallback = PathId::ZERO;
+    let fast = pair.open_path(
+        Client,
+        FourTuple {
+            local_socket: None,
+            remote: server_fast,
+            local_ip: Some(client_fast.ip()),
+        },
+        PathStatus::Available,
+    )?;
+    pair.drive();
+    pair.set_path_status(Server, fast, PathStatus::Available)?;
+    pair.set_path_status(Client, fallback, PathStatus::Backup)?;
+    pair.set_path_status(Server, fallback, PathStatus::Backup)?;
+    pair.drive();
+
+    // Establish stable 20ms RTT and clean BBRv3 baseline on `fast`.
+    let warmup_stream = pair.streams(Client).open(Dir::Uni).unwrap();
+    pair.send_stream(Client, warmup_stream)
+        .write(&[0x5a; 4_096])?;
+    pair.send_stream(Client, warmup_stream).finish()?;
+    pair.drive();
+
+    let baseline = pair.path_stats(Client, fast).unwrap();
+    assert_eq!(baseline.bytes_in_flight, 0);
+    assert_eq!(
+        pair.conn(Client).path_congestion_tracked_packets_len(fast),
+        Some(0)
+    );
+    assert!(
+        baseline.min_rtt.is_some_and(|r| r <= Duration::from_millis(30)),
+        "fast path baseline min_rtt should reflect 20ms RTT, got {:?}",
+        baseline.min_rtt
+    );
+
+    // Promote `fallback` back to Available so it can carry fallback PATH_ACKs.
+    pair.set_path_status(Client, fallback, PathStatus::Available)?;
+    pair.set_path_status(Server, fallback, PathStatus::Available)?;
+    pair.drive();
+
+    // Send a new ack-eliciting packet exclusively on `fast` and deliver it to Server.
+    let send_time = pair.time;
+    pair.conn_mut(Client).ping_path(fast)?;
+    let mut wire = Vec::new();
+    let tx = pair
+        .conn_mut(Client)
+        .poll_transmit_with_socket(send_time, std::num::NonZeroUsize::MIN, &mut wire)
+        .expect("fast path ping");
+    let client_fast_binding = pair.network_path(Client, fast)?;
+    assert_eq!(tx.network_path(), client_fast_binding);
+
+    let before_cross_ack = pair.path_stats(Client, fast).unwrap();
+    assert!(before_cross_ack.bytes_in_flight > 0);
+    assert_eq!(
+        pair.conn(Client).path_congestion_tracked_packets_len(fast),
+        Some(1)
+    );
+
+    let server_recv_time = send_time + Duration::from_millis(10);
+    let server_fast_binding = pair.network_path(Server, fast)?;
+    let server_fallback_binding = pair.network_path(Server, fallback)?;
+    let mut response = Vec::new();
+    let Some(crate::DatagramEvent::ConnectionEvent(_, event)) = pair.server.endpoint.handle(
+        server_recv_time,
+        server_fast_binding,
+        tx.transmit().ecn,
+        bytes::BytesMut::from(&wire[..tx.transmit().size]),
+        &mut response,
+    ) else {
+        panic!("expected authenticated fast path ping");
+    };
+    pair.conn_mut(Server).handle_event(event);
+
+    // First timer is MaxAckDelay (before AckFallback): `fallback` must still not hijack.
+    let first_deadline = pair
+        .conn(Server)
+        .poll_timeout()
+        .expect("server must arm MaxAckDelay timer");
+    pair.handle_timeout(Server, first_deadline);
+    let mut ack_wire = Vec::new();
+    assert!(
+        pair.conn_mut(Server)
+            .poll_transmit_with_socket_options(
+                first_deadline,
+                NonZeroUsize::new(1).unwrap(),
+                &mut ack_wire,
+                &mut |binding| (binding == server_fallback_binding).then_some(NonZeroUsize::MIN),
+            )
+            .is_none(),
+        "MaxAckDelay alone must not trigger premature cross-path fallback ACK"
+    );
+
+    // Next timer is AckFallback: once expired, Server emits `fast`'s PATH_ACK on `fallback`.
+    let fallback_deadline = pair
+        .conn(Server)
+        .poll_timeout()
+        .expect("server must arm AckFallback timer");
+    pair.handle_timeout(Server, fallback_deadline);
+    ack_wire.clear();
+    let fallback_ack = pair
+        .conn_mut(Server)
+        .poll_transmit_with_socket_options(
+            fallback_deadline,
+            NonZeroUsize::new(1).unwrap(),
+            &mut ack_wire,
+            &mut |binding| (binding == server_fallback_binding).then_some(NonZeroUsize::MIN),
+        )
+        .expect("server must emit fallback PATH_ACK on fallback path");
+    assert_eq!(fallback_ack.network_path(), server_fallback_binding);
+
+    // Inject severe 400ms cross-path latency/jitter when delivering the fallback PATH_ACK
+    // on `fallback` to Client.
+    let delayed_arrival = send_time + Duration::from_millis(400);
+    let client_fallback_binding = pair.network_path(Client, fallback)?;
+    response.clear();
+    let Some(crate::DatagramEvent::ConnectionEvent(_, ack_event)) = pair.client.endpoint.handle(
+        delayed_arrival,
+        client_fallback_binding,
+        fallback_ack.transmit().ecn,
+        bytes::BytesMut::from(&ack_wire[..fallback_ack.transmit().size]),
+        &mut response,
+    ) else {
+        panic!("expected authenticated cross-path fallback PATH_ACK");
+    };
+    pair.conn_mut(Client).handle_event(ack_event);
+
+    let after_cross_ack = pair.path_stats(Client, fast).unwrap();
+    assert_eq!(
+        after_cross_ack.bytes_in_flight, 0,
+        "cross-path PATH_ACK must still release in-flight bytes on fast path"
+    );
+    assert_eq!(
+        pair.conn(Client).path_congestion_tracked_packets_len(fast),
+        Some(0),
+        "Bbr3::packets must reclaim cross-path acknowledged packets without leaking"
+    );
+    assert_eq!(
+        after_cross_ack.rtt, before_cross_ack.rtt,
+        "400ms cross-path fallback PATH_ACK must not pollute fast path sRTT"
+    );
+    assert_eq!(
+        after_cross_ack.min_rtt, before_cross_ack.min_rtt,
+        "400ms cross-path fallback PATH_ACK must not pollute fast path min_rtt"
+    );
+    assert_eq!(
+        after_cross_ack.cwnd, before_cross_ack.cwnd,
+        "400ms cross-path fallback PATH_ACK must not pollute fast path BBRv3 cwnd"
+    );
+
+    // Verify fast path continues healthy same-path RTT/BBRv3 operation afterward.
+    pair.time = delayed_arrival + Duration::from_millis(1);
+    pair.conn_mut(Client).ping_path(fast)?;
+    pair.drive();
+    let after_same_path = pair.path_stats(Client, fast).unwrap();
+    assert_eq!(after_same_path.bytes_in_flight, 0);
+    assert_eq!(
+        pair.conn(Client).path_congestion_tracked_packets_len(fast),
+        Some(0)
+    );
+    assert!(
+        after_same_path.rtt < Duration::from_millis(50),
+        "fast path sRTT must remain ~20ms after subsequent same-path ACK, got {:?}",
+        after_same_path.rtt
     );
     Ok(())
 }

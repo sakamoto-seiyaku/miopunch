@@ -289,11 +289,9 @@ impl Path {
     /// Start a fresh acknowledgment probe on this original QUIC path.
     /// Existing packet acknowledgments cannot satisfy the captured watermark.
     ///
-    /// Opts this local binding into returning its own Backup ACKs on this path
-    /// until the binding is replaced or closed. Each peer must opt in locally
-    /// for bidirectional confirmation across a blackholed Available carrier.
-    /// This can increase ACK latency on a slow backup; ordinary [`Self::ping`]
-    /// retains upstream cross-path ACK routing. Frame permissions are unchanged.
+    /// Under ADR 0026, validated non-abandoned data paths (including `Backup`)
+    /// return their own `PATH_ACK` frames on the same path by default while
+    /// keeping `Backup` validation-only. Frame permissions are unchanged.
     pub fn start_probe(&self) -> Result<PathProbe, ClosedPath> {
         let mut state = self.conn.lock_and_wake("start path probe");
         let (watermark, generation) = state.inner.start_bound_path_probe(self.id())?;
@@ -306,13 +304,12 @@ impl Path {
         })
     }
 
-    /// Confirm fresh traffic without changing ACK scheduling.
+    /// Confirm fresh traffic on this path under default same-path ACK scheduling.
     pub fn start_fresh_probe(&self) -> Result<PathProbe, ClosedPath> {
         self.fresh_probe(false)
     }
 
-    /// Like [`Self::start_probe`], accept a fresh ACK on any path and prefer
-    /// this binding for its own Backup ACKs, until this handle is dropped.
+    /// Scoped probe handle accepting a fresh ACK for this path's packet watermark.
     pub fn start_scoped_probe(&self) -> Result<PathProbe, ClosedPath> {
         let mut state = self.conn.lock_and_wake("scoped path probe");
         let probe = state.inner.start_scoped_path_probe(self.id())?;
@@ -322,8 +319,7 @@ impl Path {
         })
     }
 
-    /// Confirm a fresh ACK returning on this physical binding. While the probe
-    /// lives this peer also returns the binding's own Backup ACKs over it.
+    /// Confirm a fresh ACK returning on this physical binding (`same_path_acked`).
     pub fn start_return_path_probe(&self) -> Result<PathProbe, ClosedPath> {
         self.fresh_probe(true)
     }

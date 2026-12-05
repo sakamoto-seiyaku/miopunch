@@ -1794,7 +1794,7 @@ async fn matching_probe_without_quic_path_validation_keeps_healthy_relay() {
 }
 
 #[tokio::test]
-async fn slow_backup_acks_follow_the_lifetime_of_return_path_validation() {
+async fn slow_backup_acks_return_on_same_path_without_hijack_or_primary_rtt_pollution() {
     let pair = Pair::new(
         LOOPBACK,
         Duration::from_millis(100),
@@ -1808,18 +1808,24 @@ async fn slow_backup_acks_follow_the_lifetime_of_return_path_validation() {
     let [a, b] = lists
         .each_ref()
         .map(|paths| paths.iter().find(|path| path.is_relay()).unwrap());
-    let primary = lists[1]
+    let primary_b = lists[1]
         .iter()
         .find(|path| path.is_selected() && path.is_ip())
         .unwrap();
-    let observe = async |own: bool| {
-        let counts = || {
-            [
-                primary.stats().frame_tx.path_acks,
-                b.stats().frame_tx.path_acks,
-            ]
-        };
-        let initial = counts();
+    let primary_a = lists[0]
+        .iter()
+        .find(|path| path.is_selected() && path.is_ip())
+        .unwrap();
+
+    // Establish primary traffic first so primary RTT reflects the fast direct carrier,
+    // then let its trailing MaxAckDelay settle before measuring backup-only probes.
+    stream.round_trip(1).await;
+    time::sleep(Duration::from_millis(80)).await;
+    let observe_same_path = async || {
+        let initial_primary_b_tx = primary_b.stats().frame_tx.path_acks;
+        let initial_primary_b_rx = primary_b.stats().udp_rx.datagrams;
+        let initial_backup_tx = b.stats().frame_tx;
+        let initial_a_rx = a.stats().frame_rx.path_acks;
         let probe = a.start_fresh_probe().unwrap();
         wait_for(
             "fresh packet acknowledged over the delayed backup",
@@ -1827,13 +1833,36 @@ async fn slow_backup_acks_follow_the_lifetime_of_return_path_validation() {
             || probe.is_acknowledged().unwrap(),
         )
         .await;
-        let after = counts();
-        assert!(after[usize::from(own)] > initial[usize::from(own)]);
-        if !own {
-            assert_eq!(after[1], initial[1]);
+        let after_backup_tx = b.stats().frame_tx;
+        assert!(
+            after_backup_tx.path_acks > initial_backup_tx.path_acks,
+            "validated backup must return its own PATH_ACK on the same path by default"
+        );
+        assert!(
+            a.stats().frame_rx.path_acks > initial_a_rx,
+            "initiator must receive the backup PATH_ACK on the same backup path"
+        );
+        assert_eq!(
+            after_backup_tx.stream, initial_backup_tx.stream,
+            "backup same-path PATH_ACK must not leak STREAM frames"
+        );
+        assert_eq!(
+            after_backup_tx.datagram, initial_backup_tx.datagram,
+            "backup same-path PATH_ACK must not leak DATAGRAM frames"
+        );
+        if primary_b.stats().udp_rx.datagrams == initial_primary_b_rx {
+            assert_eq!(
+                primary_b.stats().frame_tx.path_acks,
+                initial_primary_b_tx,
+                "idle direct primary must not hijack backup PATH_ACK"
+            );
         }
     };
-    observe(false).await;
+
+    // Default behavior without any return_path_probe handle.
+    observe_same_path().await;
+
+    // Scoped return probes continue to succeed and keep same-path routing after drop.
     let first = b.start_return_path_probe().unwrap();
     let second = b.start_return_path_probe().unwrap();
     let client = a.start_return_path_probe().unwrap();
@@ -1844,17 +1873,28 @@ async fn slow_backup_acks_follow_the_lifetime_of_return_path_validation() {
     )
     .await;
     drop(first);
-    observe(true).await;
+    observe_same_path().await;
     drop(client);
-    // Cancelling an outstanding waiter drops the last validation handle.
     let task = tokio::spawn(async move {
         std::future::pending::<()>().await;
         drop(second);
     });
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    observe(false).await;
-    stream.round_trip(1).await;
+    observe_same_path().await;
+
+    // Primary stream traffic and RTT remain clean and isolated from the 100ms relay backup.
+    stream.round_trip(2).await;
+    assert!(
+        primary_a.rtt() < Duration::from_millis(60),
+        "primary RTT must remain isolated from 100ms delayed relay backup, got {:?}",
+        primary_a.rtt()
+    );
+    assert!(
+        primary_b.rtt() < Duration::from_millis(60),
+        "peer primary RTT must remain isolated from 100ms delayed relay backup, got {:?}",
+        primary_b.rtt()
+    );
     pair.close().await;
 }
 

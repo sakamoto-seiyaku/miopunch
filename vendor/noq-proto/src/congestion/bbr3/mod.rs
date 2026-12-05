@@ -1784,6 +1784,18 @@ impl Bbr3 {
         }
     }
 
+    /// Marks a tracked packet as acknowledged without feeding any timing, delivery,
+    /// or congestion sample into BBRv3. Used when a packet is acknowledged via a
+    /// cross-path fallback PATH_ACK so `self.packets` still drains without leaking.
+    fn on_ack_without_sample(&mut self, packet_number: u64, space: SpaceKind) {
+        if let Ok(p_index) =
+            self.packets[space as usize].binary_search_by_key(&packet_number, |p| p.packet_number)
+            && let Some(p) = self.packets[space as usize].get_mut(p_index)
+        {
+            p.acknowledged = true;
+        }
+    }
+
     /// equivalent to GenerateRateSample + BBRUpdateOnACK <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-4.1.2.4>
     fn on_end_acks(
         &mut self,
@@ -1799,14 +1811,16 @@ impl Bbr3 {
             self.newest_acked_in_batch = false;
             return;
         }
-        if self.app_limited != 0 && self.delivered > self.app_limited {
-            self.app_limited = 0;
-        }
-        // Exhausting an earlier application-limited bubble does not mean
-        // the caller now has data. Sparse control exchanges can still be
-        // application-limited on this ACK and must mark the next packets.
-        if app_limited {
-            self.app_limited = Ord::max(self.delivered + self.inflight, 1);
+        if self.ack_pending {
+            if self.app_limited != 0 && self.delivered > self.app_limited {
+                self.app_limited = 0;
+            }
+            // Exhausting an earlier application-limited bubble does not mean
+            // the caller now has data. Sparse control exchanges can still be
+            // application-limited on this ACK and must mark the next packets.
+            if app_limited {
+                self.app_limited = Ord::max(self.delivered + self.inflight, 1);
+            }
         }
         let round_count = self.round_count;
         for packets in self.packets.iter_mut() {
@@ -2059,6 +2073,10 @@ impl Controller for Bbr3 {
         );
     }
 
+    fn on_ack_without_sample(&mut self, pn: u64) {
+        Self::on_ack_without_sample(self, pn, SpaceKind::Data);
+    }
+
     fn on_end_acks(
         &mut self,
         now: Instant,
@@ -2074,6 +2092,11 @@ impl Controller for Bbr3 {
             largest_packet_num_acked,
             SpaceKind::Data,
         );
+    }
+
+    #[cfg(test)]
+    fn tracked_packets_len(&self) -> usize {
+        self.packets[SpaceKind::Data as usize].len()
     }
 
     fn on_packet_lost(&mut self, lost_bytes: u16, pn: u64, now: Instant) {
@@ -7549,5 +7572,54 @@ mod test {
             bbr.max_bw, good_bw,
             "zero-RTT sample must not poison max_bw"
         );
+    }
+
+    #[test]
+    fn on_ack_without_sample_drains_packets_without_polluting_state() {
+        let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), 1452);
+        let rtt = RttEstimator::new(Duration::from_millis(20));
+        let t0 = Instant::now();
+
+        // Establish a clean same-path BBRv3 baseline at 10ms RTT.
+        bbr.on_packet_sent(t0, 1452, 0, SpaceKind::Data);
+        let t1 = t0 + Duration::from_millis(10);
+        bbr.on_ack(t1, t0, 1452, 0, SpaceKind::Data, false, &rtt);
+        bbr.on_end_acks(t1, 0, false, Some(0), SpaceKind::Data);
+        assert_eq!(bbr.packets[SpaceKind::Data as usize].len(), 0);
+        assert_eq!(bbr.min_rtt, Duration::from_millis(10));
+
+        // Send a burst on this path, then acknowledge all packets via cross-path fallback
+        // (on_ack_without_sample) after an injected 450ms delay.
+        let send_t = t1 + Duration::from_millis(5);
+        for pn in 1..=4 {
+            bbr.on_packet_sent(send_t, 1452, pn, SpaceKind::Data);
+        }
+        assert_eq!(bbr.packets[SpaceKind::Data as usize].len(), 4);
+
+        let delivered_before = bbr.delivered;
+        let delivered_time_before = bbr.delivered_time;
+        let min_rtt_before = bbr.min_rtt;
+        let max_bw_before = bbr.max_bw;
+        let cwnd_before = bbr.cwnd;
+        let app_limited_before = bbr.app_limited;
+
+        let cross_ack_t = send_t + Duration::from_millis(450);
+        for pn in 1..=4 {
+            bbr.on_ack_without_sample(pn, SpaceKind::Data);
+        }
+        bbr.on_end_acks(cross_ack_t, 0, false, Some(4), SpaceKind::Data);
+
+        assert_eq!(
+            bbr.packets[SpaceKind::Data as usize].len(),
+            0,
+            "cross-path acknowledged packets must be reclaimed from Bbr3::packets"
+        );
+        assert_eq!(bbr.delivered, delivered_before);
+        assert_eq!(bbr.delivered_time, delivered_time_before);
+        assert_eq!(bbr.min_rtt, min_rtt_before);
+        assert_eq!(bbr.max_bw, max_bw_before);
+        assert_eq!(bbr.cwnd, cwnd_before);
+        assert_eq!(bbr.app_limited, app_limited_before);
+        assert!(!bbr.ack_pending);
     }
 }

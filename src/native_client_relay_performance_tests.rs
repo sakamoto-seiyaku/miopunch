@@ -203,8 +203,8 @@ async fn member_relay_bulk_protected_switch_keeps_file_and_terminal_streams() {
             .await
             .unwrap();
     }
-    // Backup ACKs ordinarily use the selected route. Both endpoints must
-    // request same-binding return probes across the deliberately faulted TCP.
+    // Verify bidirectional same-binding probe confirmation across the
+    // deliberately faulted TCP carrier.
     let probes = [&outgoing, &incoming]
         .into_iter()
         .map(|original| {

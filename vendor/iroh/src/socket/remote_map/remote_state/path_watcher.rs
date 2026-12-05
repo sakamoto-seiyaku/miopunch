@@ -530,9 +530,8 @@ impl<'conn> Path<'conn> {
     }
 
     /// Queue fresh QUIC traffic and retain its acknowledgment watermark on this path.
-    /// Locally selects this binding for its own Backup ACKs until replacement or
-    /// close. Each peer must start a probe locally for bidirectional confirmation
-    /// across a blackholed Available carrier; see [`noq::Path::start_probe`].
+    /// Validated data paths (including `Backup`) return their own `PATH_ACK`s on
+    /// the same path by default under ADR 0026; see [`noq::Path::start_probe`].
     pub fn start_probe(&self) -> std::io::Result<noq::PathProbe> {
         self.data
             .upgrade(self.conn)
@@ -540,7 +539,7 @@ impl<'conn> Path<'conn> {
             .map_err(std::io::Error::other)
     }
 
-    /// Confirm a new packet on this binding with ordinary cross-path ACK scheduling.
+    /// Confirm a new packet on this binding under default same-path ACK scheduling.
     pub fn start_fresh_probe(&self) -> std::io::Result<noq::PathProbe> {
         self.data
             .upgrade(self.conn)
@@ -555,8 +554,7 @@ impl<'conn> Path<'conn> {
         self.data.upgrade(self.conn).ping().map_err(std::io::Error::other)
     }
 
-    /// Accept a fresh ACK on any path and prefer this binding for its own
-    /// Backup ACKs only while this probe is held.
+    /// Scoped probe accepting a fresh ACK for this binding's packet watermark.
     pub fn start_scoped_probe(&self) -> std::io::Result<noq::PathProbe> {
         self.data
             .upgrade(self.conn)
@@ -564,8 +562,7 @@ impl<'conn> Path<'conn> {
             .map_err(std::io::Error::other)
     }
 
-    /// Confirm the ACK returns on this binding and return its own Backup ACKs
-    /// locally until this validation handle is dropped.
+    /// Confirm a fresh ACK returns on this same physical binding (`same_path_acked`).
     pub fn start_return_path_probe(&self) -> std::io::Result<noq::PathProbe> {
         self.data
             .upgrade(self.conn)

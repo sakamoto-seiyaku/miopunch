@@ -882,8 +882,9 @@ impl RtcRouteLease {
 
     /// Start a fresh QUIC PING on the exact address of this original M.
     /// A DataChannel open event or an old path snapshot cannot construct this proof.
-    /// This handle owns the temporary Backup ACK preference; its own fresh ACK
-    /// may return over another path of this original connection.
+    /// Under ADR 0026, validated paths return their own `PATH_ACK` on the same
+    /// path by default, with cross-path fallback only when the path is closing
+    /// or stalled.
     pub fn start_probe(
         &self,
         connection: &(impl AuthenticatedControl + ?Sized),
