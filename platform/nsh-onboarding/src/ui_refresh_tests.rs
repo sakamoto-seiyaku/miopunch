@@ -297,6 +297,7 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                                 id: "p-relay".into(),
                                 kind: MemberPathKind::Relay,
                                 selected: true,
+                                address_scope: None,
                                 relay_via: None,
                                 quality: MemberPathQuality {
                                     rtt_us: Some(42_500),
@@ -336,6 +337,7 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                                     id: "p-relay".into(),
                                     kind: MemberPathKind::Relay,
                                     selected: false,
+                                    address_scope: None,
                                     relay_via: None,
                                     quality: MemberPathQuality {
                                         rtt_us: Some(42_500),
@@ -346,6 +348,7 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                                     id: "p-direct".into(),
                                     kind: MemberPathKind::Direct,
                                     selected: true,
+                                    address_scope: None,
                                     relay_via: None,
                                     quality: MemberPathQuality {
                                         rtt_us: Some(3_200),
@@ -384,6 +387,7 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                                     id: "p-relay".into(),
                                     kind: MemberPathKind::Relay,
                                     selected: false,
+                                    address_scope: None,
                                     relay_via: None,
                                     quality: MemberPathQuality {
                                         rtt_us: Some(42_500),
@@ -394,6 +398,7 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                                     id: "p-direct".into(),
                                     kind: MemberPathKind::Direct,
                                     selected: true,
+                                    address_scope: None,
                                     relay_via: None,
                                     quality: MemberPathQuality {
                                         rtt_us: Some(3_200),
@@ -723,6 +728,7 @@ fn FilesWorkbenchDuringRefresh() -> impl IntoElement {
                         id: "p-relay".into(),
                         kind: MemberPathKind::Relay,
                         selected: true,
+                        address_scope: None,
                         relay_via: None,
                         quality: MemberPathQuality {
                             rtt_us: Some(48_000),
@@ -891,6 +897,7 @@ fn FilesWorkbenchDuringRefresh() -> impl IntoElement {
                                     id: "p-direct".into(),
                                     kind: MemberPathKind::Direct,
                                     selected: true,
+                                    address_scope: None,
                                     relay_via: None,
                                     quality: MemberPathQuality {
                                         rtt_us: Some(3_500),

@@ -6,7 +6,7 @@
 
 use js_sys::{JsString, Reflect};
 
-use super::{DefaultRouteDetails, HomeRouter, IFF_UP, Interface, State};
+use super::{DefaultRouteDetails, HomeRouter, IFF_UP, Interface, InterfaceKind, State};
 use crate::ip::LocalAddresses;
 
 /// The name of the single placeholder interface we report in the browser.
@@ -39,10 +39,14 @@ pub(super) async fn get_state() -> State {
 
     let iface = Interface {
         name: BROWSER_INTERFACE.to_string(),
+        friendly_name: None,
+        description: None,
         index: 0,
         flags: if is_up { IFF_UP } else { 0 },
         mac_addr: None,
         addrs: Vec::new(),
+        kind: InterfaceKind::Regular,
+        is_default_route: true,
     };
 
     State {

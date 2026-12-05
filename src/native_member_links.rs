@@ -55,10 +55,28 @@ pub struct MemberLinkPath {
     pub id: String,
     pub kind: MemberPathKind,
     pub selected: bool,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_address_scope"
+    )]
+    pub address_scope: Option<iroh::AddressScope>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_via: Option<EndpointId>,
     #[serde(flatten)]
     pub quality: MemberPathQuality,
+}
+
+fn serialize_address_scope<S>(
+    scope: &Option<iroh::AddressScope>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match scope {
+        Some(scope) => serializer.serialize_str(scope.as_str()),
+        None => serializer.serialize_none(),
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
@@ -136,6 +154,7 @@ impl NativeClient {
             .as_ref()
             .expect("native client member owner");
         let classify = runtime.resources.member_path_classifier();
+        let interfaces = runtime.resources.endpoint().interfaces_state();
         let relay = runtime.resources.member_relay.as_ref().expect("native member relay");
         let peers = gate
             .member_contact_peers()
@@ -149,7 +168,7 @@ impl NativeClient {
                     .selected_connection(peer)
                     .map(|connection| MemberLinkSession {
                         id: session_id(&connection),
-                        paths: data_paths(&connection, &classify),
+                        paths: data_paths(&connection, &classify, Some(&interfaces)),
                     });
                 MemberLink {
                     peer,
@@ -353,6 +372,7 @@ fn session_id(connection: &MemberConnection) -> Option<String> {
 fn data_paths(
     connection: &MemberConnection,
     classify: &impl Fn(&TransportAddr) -> Option<MemberPathKind>,
+    interfaces: Option<&iroh::address_scope::InterfaceState>,
 ) -> Vec<MemberLinkPath> {
     connection
         .paths()
@@ -362,6 +382,7 @@ fn data_paths(
                 id: path.id().to_string(),
                 kind,
                 selected: path.is_selected(),
+                address_scope: transport_address_scope(path.remote_addr(), interfaces),
                 relay_via: match path.remote_addr() {
                     TransportAddr::Custom(address) => crate::shared_member_relay::relay_via(address),
                     _ => None,
@@ -393,8 +414,9 @@ pub(crate) async fn observe_session(
             "detail": detail,
         }));
     };
-    let paths = data_paths(connection, &classify);
-    let path_details = path_details_snapshot(connection, &classify);
+    let interfaces = resources.endpoint().interfaces_state();
+    let paths = data_paths(connection, &classify, Some(&interfaces));
+    let path_details = path_details_snapshot_with_interfaces(connection, &classify, Some(&interfaces));
     let mut selected = paths
         .iter()
         .find(|path| path.selected)
@@ -404,13 +426,17 @@ pub(crate) async fn observe_session(
         "established",
         json!({
             "initialPathKind": classify(connection.initial_data_path()),
-            "initialPathTransport": path_transport_detail(connection.initial_data_path()),
+            "initialPathTransport": path_transport_detail_with_interfaces(
+                connection.initial_data_path(),
+                Some(&interfaces),
+            ),
             "paths": paths,
             "pathDetails": path_details,
         }),
     );
 
     while let Some(event) = events.next().await {
+        let interfaces = resources.endpoint().interfaces_state();
         match event {
             PathEvent::Opened {
                 id, remote_addr, ..
@@ -423,6 +449,7 @@ pub(crate) async fn observe_session(
                         id.to_string(),
                         kind,
                         &remote_addr,
+                        Some(&interfaces),
                         stats,
                     );
                 }
@@ -441,6 +468,7 @@ pub(crate) async fn observe_session(
                         path.clone(),
                         kind,
                         &remote_addr,
+                        Some(&interfaces),
                         Some(*last_stats),
                     );
                     if selected.as_ref() == Some(&path) {
@@ -467,7 +495,12 @@ pub(crate) async fn observe_session(
                             "fromPathId": selected.replace(path.clone()),
                             "pathId": path,
                             "kind": kind,
-                            "transport": path_transport_detail(&remote_addr),
+                            "addressScope": transport_address_scope(&remote_addr, Some(&interfaces))
+                                .map(iroh::AddressScope::as_str),
+                            "transport": path_transport_detail_with_interfaces(
+                                &remote_addr,
+                                Some(&interfaces),
+                            ),
                             "quality": quality,
                             "stats": stats.map(path_stats_detail),
                         }),
@@ -484,7 +517,7 @@ pub(crate) async fn observe_session(
                 }
             }
             PathEvent::Lagged { missed, .. } => {
-                let paths = data_paths(connection, &classify);
+                let paths = data_paths(connection, &classify, Some(&interfaces));
                 selected = paths
                     .iter()
                     .find(|path| path.selected)
@@ -512,6 +545,7 @@ fn report_path(
     id: String,
     kind: MemberPathKind,
     remote_addr: &TransportAddr,
+    interfaces: Option<&iroh::address_scope::InterfaceState>,
     stats: Option<PathStats>,
 ) {
     report(
@@ -520,7 +554,9 @@ fn report_path(
         json!({
             "pathId": id,
             "kind": kind,
-            "transport": path_transport_detail(remote_addr),
+            "addressScope": transport_address_scope(remote_addr, interfaces)
+                .map(iroh::AddressScope::as_str),
+            "transport": path_transport_detail_with_interfaces(remote_addr, interfaces),
             "quality": stats.map(MemberPathQuality::from),
             "stats": stats.map(path_stats_detail),
         }),
@@ -534,54 +570,76 @@ fn ip_family(ip: IpAddr) -> &'static str {
     }
 }
 
-fn ip_scope(ip: IpAddr) -> &'static str {
-    match ip {
-        IpAddr::V4(v4) => {
-            if v4.is_loopback() {
-                "loopback"
-            } else if v4.is_link_local() {
-                "link-local"
-            } else if v4.is_private() {
-                "private"
-            } else {
-                "public"
-            }
+pub(crate) fn transport_address_scope(
+    address: &TransportAddr,
+    interfaces: Option<&iroh::address_scope::InterfaceState>,
+) -> Option<iroh::AddressScope> {
+    let ip = match address {
+        TransportAddr::Ip(sa) => Some(sa.ip()),
+        TransportAddr::Custom(addr) if addr.id() == crate::tcp_transport::DATA_TRANSPORT_ID => {
+            crate::tcp_transport::TcpTransport::socket_addr(addr)
+                .ok()
+                .map(|sa| sa.ip())
         }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return ip_scope(IpAddr::V4(v4));
-            }
-            if v6.is_loopback() {
-                "loopback"
-            } else if v6.is_unicast_link_local() {
-                "link-local"
-            } else if v6.is_unique_local() {
-                "ula"
-            } else {
-                "public"
-            }
-        }
+        _ => None,
+    }?;
+    classify_diagnostic_ip_scope(ip, interfaces)
+}
+
+fn classify_diagnostic_ip_scope(
+    ip: IpAddr,
+    interfaces: Option<&iroh::address_scope::InterfaceState>,
+) -> Option<iroh::AddressScope> {
+    match interfaces {
+        Some(state) => state.classify_remote_ip_scope(ip),
+        None => iroh::address_scope::classify_ip_scope(ip),
+    }
+}
+
+fn diagnostic_ip_scope_label(ip: IpAddr, scope: Option<iroh::AddressScope>) -> &'static str {
+    if let Some(scope) = scope {
+        return scope.as_str();
+    }
+    match ip.to_canonical() {
+        IpAddr::V4(v4) if v4.is_loopback() => "loopback",
+        IpAddr::V4(v4) if v4.is_link_local() => "link-local",
+        IpAddr::V6(v6) if v6.is_loopback() => "loopback",
+        IpAddr::V6(v6) if v6.is_unicast_link_local() => "link-local",
+        _ => "non-advertisable",
     }
 }
 
 pub(crate) fn path_transport_detail(address: &TransportAddr) -> Value {
+    path_transport_detail_with_interfaces(address, None)
+}
+
+pub(crate) fn path_transport_detail_with_interfaces(
+    address: &TransportAddr,
+    interfaces: Option<&iroh::address_scope::InterfaceState>,
+) -> Value {
     match address {
-        TransportAddr::Ip(sa) => json!({
-            "transport": "udp",
-            "ipFamily": ip_family(sa.ip()),
-            "ipScope": ip_scope(sa.ip()),
-            "port": sa.port(),
-        }),
+        TransportAddr::Ip(sa) => {
+            let scope = classify_diagnostic_ip_scope(sa.ip(), interfaces);
+            json!({
+                "transport": "udp",
+                "ipFamily": ip_family(sa.ip()),
+                "addressScope": scope.map(iroh::AddressScope::as_str),
+                "ipScope": diagnostic_ip_scope_label(sa.ip(), scope),
+                "port": sa.port(),
+            })
+        }
         TransportAddr::Relay(_) => json!({
             "transport": "iroh-relay",
         }),
         TransportAddr::Custom(addr) => {
             if addr.id() == crate::tcp_transport::DATA_TRANSPORT_ID {
                 if let Ok(sa) = crate::tcp_transport::TcpTransport::socket_addr(addr) {
+                    let scope = classify_diagnostic_ip_scope(sa.ip(), interfaces);
                     return json!({
                         "transport": "tcp",
                         "ipFamily": ip_family(sa.ip()),
-                        "ipScope": ip_scope(sa.ip()),
+                        "addressScope": scope.map(iroh::AddressScope::as_str),
+                        "ipScope": diagnostic_ip_scope_label(sa.ip(), scope),
                         "port": sa.port(),
                     });
                 }
@@ -625,6 +683,14 @@ pub(crate) fn path_details_snapshot(
     connection: &MemberConnection,
     classify: &impl Fn(&TransportAddr) -> Option<MemberPathKind>,
 ) -> Vec<Value> {
+    path_details_snapshot_with_interfaces(connection, classify, None)
+}
+
+pub(crate) fn path_details_snapshot_with_interfaces(
+    connection: &MemberConnection,
+    classify: &impl Fn(&TransportAddr) -> Option<MemberPathKind>,
+    interfaces: Option<&iroh::address_scope::InterfaceState>,
+) -> Vec<Value> {
     connection
         .paths()
         .iter()
@@ -634,10 +700,67 @@ pub(crate) fn path_details_snapshot(
                     "pathId": path.id().to_string(),
                     "kind": kind,
                     "selected": path.is_selected(),
-                    "transport": path_transport_detail(path.remote_addr()),
+                    "addressScope": transport_address_scope(path.remote_addr(), interfaces)
+                        .map(iroh::AddressScope::as_str),
+                    "transport": path_transport_detail_with_interfaces(
+                        path.remote_addr(),
+                        interfaces,
+                    ),
                     "stats": path_stats_detail(path.stats()),
                 })
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    #[test]
+    fn path_transport_detail_emits_unified_three_tier_address_scope() {
+        let lan = TransportAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)), 4433));
+        let ula = TransportAddr::Ip(SocketAddr::new(
+            IpAddr::V6("fd00:1::20".parse::<Ipv6Addr>().unwrap()),
+            4433,
+        ));
+        let public = TransportAddr::Ip(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 20)),
+            4433,
+        ));
+        let overlay = TransportAddr::Ip(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 20)),
+            4433,
+        ));
+
+        assert_eq!(path_transport_detail(&lan)["addressScope"], "private-lan");
+        assert_eq!(path_transport_detail(&lan)["ipScope"], "private-lan");
+        assert_eq!(path_transport_detail(&ula)["addressScope"], "private-lan");
+        assert_eq!(path_transport_detail(&public)["addressScope"], "public");
+        assert_eq!(path_transport_detail(&overlay)["addressScope"], "overlay");
+        assert_eq!(path_transport_detail(&overlay)["ipScope"], "overlay");
+
+        // RFC 1918 address belonging to a local WireGuard tunnel interface must be classified as overlay.
+        let wg_state = netwatch::interfaces::State::from_interfaces(
+            vec![netwatch::interfaces::Interface::from_spec(
+                netwatch::interfaces::InterfaceSpec {
+                    name: "wg0".to_string(),
+                    index: 9,
+                    is_up: true,
+                    addrs: vec![netwatch::interfaces::IpNet::V4(
+                        netwatch::interfaces::Ipv4Net::new(Ipv4Addr::new(10, 9, 0, 1), 24)
+                            .unwrap(),
+                    )],
+                    kind: netwatch::interfaces::InterfaceKind::Tunnel,
+                    ..Default::default()
+                },
+            )],
+            None,
+        );
+        let wg_peer = TransportAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 9, 0, 2)), 4433));
+        let detail = path_transport_detail_with_interfaces(&wg_peer, Some(&wg_state));
+        assert_eq!(detail["addressScope"], "overlay");
+        assert_eq!(detail["ipScope"], "overlay");
+    }
 }

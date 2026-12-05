@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{BTreeSet, HashSet, VecDeque},
     future::Future,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::Arc,
     task::Poll,
@@ -25,6 +25,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tracing::{Instrument, Level, Span, debug, error, event, info_span, instrument, trace, warn};
 
+#[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+pub use self::member_udp::verify_private_lan_anti_starvation_invariants;
 use self::path_state::RemotePathState;
 pub(crate) use self::path_watcher::PathStateReceiver;
 pub use self::{
@@ -46,7 +48,7 @@ mod connection_routing;
 use connection_routing::{ConnectionRouting, DirectSplit};
 
 mod member_udp;
-use member_udp::{DirectPaths, MemberUdpProbes, ProbeConditions};
+use member_udp::{DirectPaths, MemberUdpProbes, PrivateLanRoundInput, ProbeConditions};
 
 mod path_state;
 mod path_watcher;
@@ -561,6 +563,8 @@ struct State {
     ///
     /// These are our local addresses and any reflexive transport addresses.
     local_direct_addrs: n0_watcher::Direct<BTreeSet<DirectAddr>>,
+    /// Live local network interface snapshot used for unified `AddressScope` classification.
+    interface_state: n0_watcher::Direct<netwatch::interfaces::State>,
     /// The mapped addresses for this endpoint.
     mapped_addrs: MappedAddrs,
     /// Address lookup service, cloned from the socket.
@@ -646,6 +650,7 @@ impl RemoteStateActor {
     pub(super) fn new(
         endpoint_id: EndpointId,
         local_direct_addrs: n0_watcher::Direct<BTreeSet<DirectAddr>>,
+        interface_state: n0_watcher::Direct<netwatch::interfaces::State>,
         mapped_addrs: MappedAddrs,
         metrics: Arc<SocketMetrics>,
         address_lookup: AddressLookupServices,
@@ -672,6 +677,7 @@ impl RemoteStateActor {
                 endpoint_id,
                 metrics: metrics.clone(),
                 local_direct_addrs,
+                interface_state,
                 mapped_addrs,
                 address_lookup,
                 connections_close: Default::default(),
@@ -1453,7 +1459,8 @@ impl RemoteStateActor {
         // Add local addrs to the connection
         if !restricted {
             let local_addrs = self.state.local_candidates();
-            update_qnt_candidates(&conn, &local_addrs);
+            let interfaces = self.state.interfaces_snapshot();
+            update_qnt_candidates(&conn, &local_addrs, interfaces.as_ref(), None);
         }
 
         // Store the connection
@@ -1576,7 +1583,8 @@ impl RemoteStateActor {
             }
         }
         let local_candidates = self.state.local_candidates();
-        update_qnt_candidates(&conn, &local_candidates);
+        let interfaces = self.state.interfaces_snapshot();
+        update_qnt_candidates(&conn, &local_candidates, interfaces.as_ref(), None);
         self.select_path();
         Ok(())
     }
@@ -1762,7 +1770,8 @@ impl RemoteStateActor {
         state.purpose = ConnectionPurpose::Ordinary;
         if state.member_paths.is_none() {
             let local_candidates = self.state.local_candidates();
-            update_qnt_candidates(&conn, &local_candidates);
+            let interfaces = self.state.interfaces_snapshot();
+            update_qnt_candidates(&conn, &local_candidates, interfaces.as_ref(), None);
             self.trigger_holepunching();
         }
         self.select_path();
@@ -1859,33 +1868,27 @@ impl RemoteStateActor {
                 id.0, state.purpose,
             );
         }
-        if !active && !enhanced {
-            #[cfg(not(wasm_browser))]
-            if let Some(member) = &mut state.member_paths {
-                if let Some(conn) = state.handle.upgrade() {
-                    if member.policy.building.is_some() {
-                        conn.stop_nat_traversal_probes();
-                    }
-                    conn.set_nat_traversal_probes_permitted(member.policy.building.is_none());
-                }
-                member.building = None;
-                member
-                    .physical
-                    .lock()
-                    .expect("ordinary physical leases")
-                    .clear();
-            }
-            return;
-        }
         let Some(conn) = state
             .handle
             .upgrade()
             .filter(|conn| conn.close_reason().is_none())
         else {
+            if !active && !enhanced {
+                #[cfg(not(wasm_browser))]
+                if let Some(member) = &mut state.member_paths {
+                    member.building = None;
+                    member
+                        .physical
+                        .lock()
+                        .expect("ordinary physical leases")
+                        .clear();
+                }
+            }
             return;
         };
         let now = Instant::now();
-        let direct = state.direct_path_health(&conn, member);
+        let interfaces = self.state.interfaces_snapshot();
+        let direct = state.direct_path_health(&conn, member, interfaces.as_ref());
         let member = state
             .member_paths
             .as_mut()
@@ -1894,87 +1897,13 @@ impl RemoteStateActor {
         let verified = &direct.verified;
         let all_candidates = self.state.local_candidates();
         let advertised_remote = conn.get_remote_nat_traversal_addresses();
+        let announced = conn.get_local_nat_traversal_addresses().unwrap_or_default();
         let refresh_families = member.udp_probes.refresh_needed(
             verified, &all_candidates, advertised_remote.as_deref().ok(),
         );
         let refreshing = refresh_families.iter().any(|refreshing| *refreshing);
-        let concurrent = member.policy.has_concurrent_business();
-        if concurrent == Some(false) || ready_direct >= 2 {
-            member.udp_probes.clear_additional_direct();
-        }
-        let balancing = ready_direct != 0 && concurrent.is_some() && !refreshing;
-        let adding_direct = balancing && ready_direct == 1 && concurrent == Some(true);
-        #[cfg(not(wasm_browser))]
-        let healthy_return = ready_direct != 0
-            && !refreshing
-            && (!member.policy.business_active() || balancing)
-            && !adding_direct;
-        #[cfg(not(wasm_browser))]
-        member.update_probe_permit(
-            &conn,
-            &state.paths,
-            &self.state,
-            verified,
-            now,
-            healthy_return,
-            adding_direct && conn.side().is_server(),
-        );
-        if ready_direct != 0 && !refreshing && (!member.policy.business_active() || balancing) {
-            member.policy.needs_enhanced_udp([false; 2]);
-            if !adding_direct {
-                // Existing probes retain their position until their bounded ACK/response
-                // work settles. A healthy return must not acquire a new position merely
-                // to drop it and wake this actor again.
-                return;
-            }
-        }
-        let needs_enhanced = refresh_families
-            .map(|refreshing| refreshing || (!direct.healthy_tcp && verified.is_empty()));
-        if !active {
-            if trace_ipv6 {
-                eprintln!(
-                    "PEER_IPV6 member-qnt-skipped stable_id={} reason=inactive",
-                    id.0
-                );
-            }
-            member.policy.needs_enhanced_udp(needs_enhanced);
-            return;
-        }
         let ipv4_paused = conn.ipv4_nat_traversal_probes_paused();
         let ipv6_paused = conn.nat_traversal_probes_paused(true);
-        let update = ProbeConditions {
-            direct: &direct,
-            refresh: refresh_families,
-            adding_direct,
-            paused: [ipv4_paused, ipv6_paused],
-            now,
-        };
-        let limit = conn.local_nat_traversal_address_limit().unwrap_or(0);
-        let local_candidates = member
-            .udp_probes
-            .local_window(&all_candidates, limit, &update);
-        if local_candidates.is_empty() {
-            if trace_ipv6 {
-                eprintln!(
-                    "PEER_IPV6 member-qnt-skipped stable_id={} reason=no-local-candidates",
-                    id.0
-                );
-            }
-            update_qnt_candidates(&conn, &local_candidates);
-            member.policy.needs_enhanced_udp(needs_enhanced);
-            return;
-        }
-        if balancing && conn.side().is_server() {
-            // Advertisements let the QUIC client own the extra probe in
-            // both business directions. Server probes could open a
-            // different binding through the client's reciprocal challenge.
-            let advertise = local_candidates
-                .into_iter()
-                .filter(|addr| update.can_probe(addr))
-                .collect();
-            update_qnt_candidates(&conn, &advertise);
-            return;
-        }
         let explicit: BTreeSet<_> = self
             .state
             .paths
@@ -2003,6 +1932,139 @@ impl RemoteStateActor {
                     }),
             )
             .collect();
+        let peer_ip = known
+            .iter()
+            .chain(verified.iter())
+            .map(SocketAddr::ip)
+            .find(|ip| {
+                member_udp::scope_with_state(*ip, interfaces.as_ref())
+                    == Some(netwatch::AddressScope::PrivateLan)
+            })
+            .or_else(|| known.iter().chain(verified.iter()).next().map(SocketAddr::ip));
+        let pre_update = ProbeConditions {
+            direct: &direct,
+            interfaces: interfaces.as_ref(),
+            peer_ip,
+            refresh: refresh_families,
+            adding_direct: false,
+            paused: [ipv4_paused, ipv6_paused],
+            now,
+        };
+        let private_lan_input = PrivateLanRoundInput {
+            is_server: conn.side().is_server(),
+            local_all: &all_candidates,
+            announced: &announced,
+            known_unverified: &known,
+            advertised_remote: advertised_remote.as_deref().ok(),
+            policy: &member.policy,
+        };
+        let pending_private_lan = member
+            .udp_probes
+            .pending_private_lan_families(&private_lan_input, &pre_update);
+        let private_lan_pending = pending_private_lan.contains(&true);
+        let protect_private_lan = ready_direct != 0 && private_lan_pending;
+        if !active && !enhanced && !protect_private_lan {
+            #[cfg(not(wasm_browser))]
+            {
+                if member.policy.building.is_some() {
+                    conn.stop_nat_traversal_probes();
+                }
+                conn.set_nat_traversal_probes_permitted(member.policy.building.is_none());
+                member.building = None;
+                member
+                    .physical
+                    .lock()
+                    .expect("ordinary physical leases")
+                    .clear();
+            }
+            return;
+        }
+        let concurrent = member.policy.has_concurrent_business();
+        if concurrent == Some(false) || ready_direct >= 2 {
+            member.udp_probes.clear_additional_direct();
+        }
+        let balancing =
+            ready_direct != 0 && concurrent.is_some() && !refreshing && !private_lan_pending;
+        let adding_direct = balancing && ready_direct == 1 && concurrent == Some(true);
+        #[cfg(not(wasm_browser))]
+        let healthy_return = ready_direct != 0
+            && !refreshing
+            && !private_lan_pending
+            && (!member.policy.business_active() || balancing)
+            && !adding_direct;
+        #[cfg(not(wasm_browser))]
+        member.update_probe_permit(
+            &conn,
+            &state.paths,
+            &self.state,
+            verified,
+            now,
+            healthy_return,
+            (adding_direct || private_lan_pending) && conn.side().is_server(),
+        );
+        if ready_direct != 0
+            && !refreshing
+            && !private_lan_pending
+            && (!member.policy.business_active() || balancing)
+        {
+            member.policy.needs_enhanced_udp([false; 2]);
+            if !adding_direct {
+                // Existing probes retain their position until their bounded ACK/response
+                // work settles. A healthy return must not acquire a new position merely
+                // to drop it and wake this actor again.
+                return;
+            }
+        }
+        let needs_enhanced = std::array::from_fn(|family| {
+            refresh_families[family]
+                || pending_private_lan[family]
+                || (!direct.healthy_tcp && verified.is_empty())
+        });
+        if !active && !protect_private_lan {
+            if trace_ipv6 {
+                eprintln!(
+                    "PEER_IPV6 member-qnt-skipped stable_id={} reason=inactive",
+                    id.0
+                );
+            }
+            member.policy.needs_enhanced_udp(needs_enhanced);
+            return;
+        }
+        let update = ProbeConditions {
+            direct: &direct,
+            interfaces: interfaces.as_ref(),
+            peer_ip,
+            refresh: refresh_families,
+            adding_direct,
+            paused: [ipv4_paused, ipv6_paused],
+            now,
+        };
+        let limit = conn.local_nat_traversal_address_limit().unwrap_or(0);
+        let local_candidates = member
+            .udp_probes
+            .local_window(&all_candidates, limit, &update);
+        if local_candidates.is_empty() {
+            if trace_ipv6 {
+                eprintln!(
+                    "PEER_IPV6 member-qnt-skipped stable_id={} reason=no-local-candidates",
+                    id.0
+                );
+            }
+            update_qnt_candidates(&conn, &local_candidates, interfaces.as_ref(), peer_ip);
+            member.policy.needs_enhanced_udp(needs_enhanced);
+            return;
+        }
+        if balancing && conn.side().is_server() {
+            // Advertisements let the QUIC client own the extra probe in
+            // both business directions. Server probes could open a
+            // different binding through the client's reciprocal challenge.
+            let advertise = local_candidates
+                .into_iter()
+                .filter(|addr| update.can_probe(addr))
+                .collect();
+            update_qnt_candidates(&conn, &advertise, interfaces.as_ref(), peer_ip);
+            return;
+        }
         if trace_ipv6 {
             let local_ipv6: Vec<_> = local_candidates
                 .iter()
@@ -2052,7 +2114,7 @@ impl RemoteStateActor {
                     member
                         .udp_probes
                         .server_advertisements(local_candidates, &announced, &update);
-                update_qnt_candidates(&conn, &advertise);
+                update_qnt_candidates(&conn, &advertise, interfaces.as_ref(), peer_ip);
             }
             member.policy.needs_enhanced_udp(fallback);
             return;
@@ -2061,13 +2123,12 @@ impl RemoteStateActor {
             member.policy.needs_enhanced_udp(fallback);
             return;
         };
-        let announced = conn.get_local_nat_traversal_addresses().unwrap_or_default();
         let advertise = local_candidates
             .iter()
             .copied()
             .filter(|address| update.can_probe(address) || announced.contains(address))
             .collect();
-        update_qnt_candidates(&conn, &advertise);
+        update_qnt_candidates(&conn, &advertise, interfaces.as_ref(), peer_ip);
         let mut started = [false; 2];
         for ipv6 in [false, true] {
             let Some(attempt) = member.udp_probes.next_exchange(
@@ -2136,6 +2197,7 @@ impl RemoteStateActor {
     /// candidates.
     fn update_local_direct_address(&mut self) {
         let local_addrs = self.state.local_candidates();
+        let interfaces = self.state.interfaces_snapshot();
         for state in self.connections.values().filter(|state| {
             state.purpose != ConnectionPurpose::Control
         }) {
@@ -2145,7 +2207,7 @@ impl RemoteStateActor {
                     // vanished addresses even when a healthy path needs no probes.
                     let _ = withdraw_stale_qnt_candidates(&conn, &local_addrs);
                 } else {
-                    update_qnt_candidates(&conn, &local_addrs);
+                    update_qnt_candidates(&conn, &local_addrs, interfaces.as_ref(), None);
                 }
             }
         }
@@ -2442,9 +2504,10 @@ impl RemoteStateActor {
     #[instrument(skip_all)]
     fn select_path(&mut self) {
         self.retire_unavailable_custom_paths();
+        let interfaces = self.state.interfaces_snapshot();
         let current_path = self.state.selected_path.as_ref();
         let selected_addr = {
-            let ctx = PathSelectionContext::new(current_path, &self.connections);
+            let ctx = PathSelectionContext::new(current_path, &self.connections, interfaces.as_ref());
             self.state.path_selector.select(&ctx).selected().cloned()
         };
 
@@ -2481,6 +2544,7 @@ impl RemoteStateActor {
     /// - Sets the selected path to [`PathStatus::Available`]
     fn apply_selected_path(&mut self) {
         let now = Instant::now();
+        let interfaces = self.state.interfaces_snapshot();
         let health_interval = self
             .state
             .reevaluation_interval
@@ -2510,6 +2574,7 @@ impl RemoteStateActor {
                 &conn,
                 self.state.selected_path.as_ref(),
                 self.state.connection_path_selector.as_ref(),
+                interfaces.as_ref(),
                 now,
                 health_interval,
                 self.state.reevaluation_interval,
@@ -2656,6 +2721,10 @@ impl RemoteStateActor {
 }
 
 impl State {
+    fn interfaces_snapshot(&self) -> Option<netwatch::interfaces::State> {
+        Some(self.interface_state.clone().get())
+    }
+
     fn may_bootstrap_on(&self, path: &transports::PathBinding) -> bool {
         !path.is_connection_bound_udp()
             && match &path.address {
@@ -3050,12 +3119,19 @@ impl State {
 ///
 /// `direct_addrs` must be a set of addresses extracted from the endpoint's current
 /// [`DirectAddr`]s.
-fn update_qnt_candidates(conn: &noq::Connection, direct_addrs: &BTreeSet<SocketAddr>) {
+fn update_qnt_candidates(
+    conn: &noq::Connection,
+    direct_addrs: &BTreeSet<SocketAddr>,
+    interfaces: Option<&netwatch::interfaces::State>,
+    peer_ip: Option<IpAddr>,
+) {
     let Some(noq_candidates) = withdraw_stale_qnt_candidates(conn, direct_addrs) else {
         return;
     };
-    for addr in direct_addrs.difference(&noq_candidates) {
-        let result = conn.add_nat_traversal_address(*addr);
+    let mut additions: Vec<SocketAddr> = direct_addrs.difference(&noq_candidates).copied().collect();
+    netwatch::interfaces::sort_socket_addrs_by_scope(&mut additions, interfaces, peer_ip);
+    for addr in additions {
+        let result = conn.add_nat_traversal_address(addr);
         if addr.is_ipv6() && std::env::var_os("MIOPUNCH_TRACE_PEER_IPV6").is_some() {
             eprintln!(
                 "PEER_IPV6 qnt-announce stable_id={} address={addr} result={result:?}",
@@ -3462,8 +3538,14 @@ enum ConnectionPurpose {
 }
 
 impl ConnectionState {
-    fn direct_path_health(&self, conn: &noq::Connection, member: &MemberPaths) -> DirectPaths {
+    fn direct_path_health(
+        &self,
+        conn: &noq::Connection,
+        member: &MemberPaths,
+        interfaces: Option<&netwatch::interfaces::State>,
+    ) -> DirectPaths {
         let mut good_direct = false;
+        let mut good_private_lan_udp = false;
         let mut healthy_direct = Vec::new();
         let mut verified = BTreeSet::new();
         let mut healthy_tcp = false;
@@ -3489,7 +3571,13 @@ impl ConnectionState {
             let healthy = !self.suspect_paths.contains_key(path_id);
             if let Some(remote) = ip {
                 verified.insert(remote);
-                good_direct |= healthy && stats.rtt <= GOOD_ENOUGH_LATENCY;
+                let is_good = healthy && stats.rtt <= GOOD_ENOUGH_LATENCY;
+                good_direct |= is_good;
+                if member_udp::scope_with_state(remote.ip(), interfaces)
+                    == Some(netwatch::AddressScope::PrivateLan)
+                {
+                    good_private_lan_udp |= is_good;
+                }
             } else {
                 healthy_tcp |= healthy;
             }
@@ -3505,6 +3593,7 @@ impl ConnectionState {
             ready: healthy_direct.into_iter().map(|(id, _)| id).collect(),
             verified,
             good_udp: good_direct,
+            good_private_lan_udp,
             healthy_tcp,
         }
     }
@@ -3786,6 +3875,7 @@ pub struct PathSelectionContext<'a> {
     current: Option<&'a transports::PathBinding>,
     source: PathsSource<'a>,
     health_window: Option<(Instant, Duration)>,
+    interfaces: Option<&'a netwatch::interfaces::State>,
 }
 
 /// Either a reference to live connection state, or a synthesized list of paths
@@ -3806,11 +3896,13 @@ impl<'a> PathSelectionContext<'a> {
     fn new(
         current: Option<&'a transports::PathBinding>,
         connections: &'a FxHashMap<ConnId, ConnectionState>,
+        interfaces: Option<&'a netwatch::interfaces::State>,
     ) -> Self {
         Self {
             current,
             source: PathsSource::Live(connections),
             health_window: None,
+            interfaces,
         }
     }
 
@@ -3818,11 +3910,13 @@ impl<'a> PathSelectionContext<'a> {
         current: Option<&'a transports::PathBinding>,
         state: &'a ConnectionState,
         health_window: Option<(Instant, Duration)>,
+        interfaces: Option<&'a netwatch::interfaces::State>,
     ) -> Self {
         Self {
             current,
             source: PathsSource::Connection(state),
             health_window,
+            interfaces,
         }
     }
 
@@ -3836,6 +3930,16 @@ impl<'a> PathSelectionContext<'a> {
             current: None,
             source: PathsSource::Test { current, paths },
             health_window: None,
+            interfaces: None,
+        }
+    }
+
+    /// Classifies an IP address into the unified three-tier [`netwatch::AddressScope`],
+    /// accounting for live local tunnel interfaces when available.
+    pub fn classify_ip_scope(&self, ip: IpAddr) -> Option<netwatch::AddressScope> {
+        match self.interfaces {
+            Some(interfaces) => interfaces.classify_remote_ip_scope(ip),
+            None => netwatch::interfaces::classify_ip_scope(ip),
         }
     }
 

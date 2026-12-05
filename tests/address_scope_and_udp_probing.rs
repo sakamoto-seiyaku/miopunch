@@ -1,0 +1,566 @@
+//! Integration tests for MIOPUNCH-265:
+//! - Unified 3-tier AddressScope (`private-lan` / `public` / `overlay`)
+//! - Interface classification & ordering (default-route LAN -> local virtual bridge -> Public -> Overlay,
+//!   with same-subnet virtual bridge promotion for matching peers)
+//! - Early-fail advertisement filtering on real wildcard-bound endpoints (UDP + TCP)
+//! - Anti-starvation of native UDP probing when direct TCP or Overlay UDP connects first.
+
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+
+use iroh::{
+    AddressScope, Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr,
+    address_scope::{
+        Interface, InterfaceKind, InterfaceSpec, InterfaceState, classify_ip_scope,
+        is_advertisable_ip, sort_socket_addrs_by_scope,
+    },
+    endpoint::{
+        AdmissionOutcome, ControlConfirmation, ControlConnection, EndpointAdmission,
+        MemberFusionAdmission, PortmapperConfig, presets,
+    },
+};
+use miopunch_native_probe::tcp_transport::{DATA_TRANSPORT_ID, TcpTransport, Traffic};
+use netwatch::interfaces::{IpNet, Ipv4Net, Ipv6AddrFlags, Ipv6Net};
+
+const SHARED_ALPN: &[u8] = b"test/miopunch-265-member/1";
+const DEDICATED_ALPN: &[u8] = b"test/miopunch-265-dedicated/1";
+
+fn make_iface(
+    name: &str,
+    friendly: Option<&str>,
+    description: Option<&str>,
+    kind: InterfaceKind,
+    is_default: bool,
+    index: u32,
+    addrs: Vec<IpNet>,
+) -> Interface {
+    Interface::from_spec(InterfaceSpec {
+        name: name.to_string(),
+        friendly_name: friendly.map(str::to_string),
+        description: description.map(str::to_string),
+        index,
+        is_up: true,
+        addrs,
+        kind,
+        is_default_route: is_default,
+        ..Default::default()
+    })
+}
+
+#[test]
+fn unified_address_scope_classifies_tunnels_bridges_and_forbids_non_advertisable_ips() {
+    // 1. Unified type re-exported from root crate matches iroh::AddressScope.
+    assert_eq!(
+        miopunch_native_probe::AddressScope::PrivateLan.as_str(),
+        "private-lan"
+    );
+    assert_eq!(
+        miopunch_native_probe::AddressScope::Public.as_str(),
+        "public"
+    );
+    assert_eq!(
+        miopunch_native_probe::AddressScope::Overlay.as_str(),
+        "overlay"
+    );
+
+    // 2. Early-fail filter rejects unspecified/this-network, loopback, IPv4/IPv6 link-local,
+    //    benchmark 198.18.0.0/15, documentation, multicast, reserved/broadcast, site-local,
+    //    and non-advertisable IPv4-mapped IPv6 addresses.
+    let forbidden: [IpAddr; 22] = [
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V4(Ipv4Addr::new(0, 1, 2, 3)),
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V4(Ipv4Addr::new(127, 0, 1, 1)),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+        IpAddr::V4(Ipv4Addr::new(169, 254, 12, 34)),
+        IpAddr::V6("fe80::1234".parse().unwrap()),
+        IpAddr::V6("fec0::1".parse().unwrap()),
+        IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(198, 19, 255, 254)),
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
+        IpAddr::V6("2001:db8::1".parse().unwrap()),
+        IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(240, 0, 0, 1)),
+        IpAddr::V4(Ipv4Addr::BROADCAST),
+        IpAddr::V6("ff02::1".parse().unwrap()),
+        IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
+        IpAddr::V6("::ffff:169.254.1.1".parse().unwrap()),
+        IpAddr::V6("::ffff:198.18.0.1".parse().unwrap()),
+    ];
+    for ip in forbidden {
+        assert!(
+            !is_advertisable_ip(ip),
+            "forbidden IP {ip} must not be advertisable"
+        );
+        assert_eq!(
+            classify_ip_scope(ip),
+            None,
+            "forbidden IP {ip} must not map to an advertisable AddressScope"
+        );
+    }
+
+    // 3. 100.64.0.0/10 is strictly Overlay (neither PrivateLan nor Public).
+    assert_eq!(
+        classify_ip_scope(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))),
+        Some(AddressScope::Overlay)
+    );
+    assert_eq!(
+        classify_ip_scope(IpAddr::V4(Ipv4Addr::new(100, 127, 255, 254))),
+        Some(AddressScope::Overlay)
+    );
+    // 100.128.0.1 is outside 100.64.0.0/10 -> Public.
+    assert_eq!(
+        classify_ip_scope(IpAddr::V4(Ipv4Addr::new(100, 128, 0, 1))),
+        Some(AddressScope::Public)
+    );
+    // RFC 1918 and IPv6 ULA on non-tunnel interfaces -> PrivateLan.
+    assert_eq!(
+        classify_ip_scope(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))),
+        Some(AddressScope::PrivateLan)
+    );
+    assert_eq!(
+        classify_ip_scope(IpAddr::V6("fd12:3456::1".parse().unwrap())),
+        Some(AddressScope::PrivateLan)
+    );
+
+    // 4. Full interface topology:
+    //    - tailscale0 (100.64.0.5) -> Overlay
+    //    - wg0 (10.9.0.2, RFC 1918 on Tunnel) -> Overlay (never PrivateLan!)
+    //    - Cisco AnyConnect (10.30.0.2, named Tunnel) -> Overlay
+    //    - vEthernet (WSL) (172.25.0.1) & docker0 (172.17.0.1) -> PrivateLan (bridge, lower than default LAN)
+    //    - eth0 (default route: 192.168.10.25 + fd00:10::25 + forbidden IPs) -> PrivateLan (primary)
+    //    - eth1 (public 93.184.216.8) -> Public
+    let state = InterfaceState::from_interfaces(
+        vec![
+            make_iface(
+                "tailscale0",
+                Some("Tailscale"),
+                Some("Tailscale Tunnel"),
+                InterfaceKind::Tunnel,
+                false,
+                20,
+                vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(100, 64, 0, 5), 32).unwrap())],
+            ),
+            make_iface(
+                "wg0",
+                None,
+                Some("WireGuard Tunnel"),
+                InterfaceKind::Tunnel,
+                false,
+                21,
+                vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(10, 9, 0, 2), 24).unwrap())],
+            ),
+            make_iface(
+                "utun4",
+                Some("Cisco AnyConnect Secure Mobility Client Virtual Miniport Adapter"),
+                None,
+                InterfaceKind::Regular, // Even if OS didn't flag Tunnel, name/desc must classify as Overlay
+                false,
+                22,
+                vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(10, 30, 0, 2), 24).unwrap())],
+            ),
+            make_iface(
+                "docker0",
+                None,
+                None,
+                InterfaceKind::VirtualBridge,
+                false,
+                15,
+                vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(172, 17, 0, 1), 16).unwrap())],
+            ),
+            make_iface(
+                "vEthernet (WSL)",
+                Some("vEthernet (WSL)"),
+                Some("Hyper-V Virtual Ethernet Adapter"),
+                InterfaceKind::Regular, // Bridge heuristic catches it even if OS reports Regular
+                false,
+                16,
+                vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(172, 25, 0, 1), 20).unwrap())],
+            ),
+            make_iface(
+                "eth1",
+                None,
+                None,
+                InterfaceKind::Regular,
+                false,
+                3,
+                vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(93, 184, 216, 8), 24).unwrap())],
+            ),
+            make_iface(
+                "eth0",
+                Some("Ethernet"),
+                None,
+                InterfaceKind::Regular,
+                true,
+                2,
+                vec![
+                    IpNet::V4(Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 25), 24).unwrap()),
+                    IpNet::V6 {
+                        net: Ipv6Net::new("fd00:10::25".parse().unwrap(), 64).unwrap(),
+                        scope_id: 0,
+                        flags: Ipv6AddrFlags::default(),
+                    },
+                    IpNet::V4(Ipv4Net::new(Ipv4Addr::new(169, 254, 1, 5), 16).unwrap()),
+                    IpNet::V4(Ipv4Net::new(Ipv4Addr::new(198, 18, 0, 1), 15).unwrap()),
+                    IpNet::V6 {
+                        net: Ipv6Net::new("fe80::25".parse().unwrap(), 64).unwrap(),
+                        scope_id: 2,
+                        flags: Ipv6AddrFlags::default(),
+                    },
+                ],
+            ),
+            make_iface(
+                "lo",
+                None,
+                None,
+                InterfaceKind::Regular,
+                false,
+                1,
+                vec![
+                    IpNet::V4(Ipv4Net::new(Ipv4Addr::LOCALHOST, 8).unwrap()),
+                    IpNet::V6 {
+                        net: Ipv6Net::new(Ipv6Addr::LOCALHOST, 128).unwrap(),
+                        scope_id: 0,
+                        flags: Ipv6AddrFlags::default(),
+                    },
+                ],
+            ),
+        ],
+        Some("eth0".to_string()),
+    );
+
+    // Tunnel RFC 1918 local & peer IPs classify as Overlay, never PrivateLan.
+    assert_eq!(
+        state.classify_local_ip_scope(IpAddr::V4(Ipv4Addr::new(10, 9, 0, 2))),
+        Some(AddressScope::Overlay)
+    );
+    assert_eq!(
+        state.classify_remote_ip_scope(IpAddr::V4(Ipv4Addr::new(10, 9, 0, 99))),
+        Some(AddressScope::Overlay)
+    );
+    assert_eq!(
+        state.classify_local_ip_scope(IpAddr::V4(Ipv4Addr::new(10, 30, 0, 2))),
+        Some(AddressScope::Overlay)
+    );
+
+    // Strict order: PrivateLan (default eth0 -> virtual bridges) -> Public -> Overlay.
+    let ordered = state.ordered_local_ips();
+    assert_eq!(
+        ordered,
+        vec![
+            IpAddr::V4(Ipv4Addr::new(192, 168, 10, 25)),
+            IpAddr::V6("fd00:10::25".parse().unwrap()),
+            IpAddr::V4(Ipv4Addr::new(172, 17, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(172, 25, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 8)),
+            IpAddr::V4(Ipv4Addr::new(10, 9, 0, 2)),
+            IpAddr::V4(Ipv4Addr::new(10, 30, 0, 2)),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 5)),
+        ]
+    );
+
+    // Same-subnet peer on docker0 promotes docker0 ahead of eth0 within PrivateLan.
+    let ordered_for_docker_peer =
+        state.ordered_local_ips_for_peer(Some(IpAddr::V4(Ipv4Addr::new(172, 17, 0, 42))));
+    assert_eq!(
+        ordered_for_docker_peer[0],
+        IpAddr::V4(Ipv4Addr::new(172, 17, 0, 1))
+    );
+    assert_eq!(
+        ordered_for_docker_peer[1],
+        IpAddr::V4(Ipv4Addr::new(192, 168, 10, 25))
+    );
+
+    // Cross-scope invariant: same-subnet Overlay peer (wg0 10.9.0.99) NEVER outranks PrivateLan!
+    let ordered_for_wg_peer =
+        state.ordered_local_ips_for_peer(Some(IpAddr::V4(Ipv4Addr::new(10, 9, 0, 99))));
+    assert_eq!(
+        ordered_for_wg_peer[0],
+        IpAddr::V4(Ipv4Addr::new(192, 168, 10, 25))
+    );
+
+    // Default-route virtual switch (Hyper-V External vEthernet) keeps top PrivateLan tier (0).
+    let hyperv_default_state = InterfaceState::from_interfaces(
+        vec![
+            make_iface(
+                "vEthernet (WSL)",
+                Some("vEthernet (WSL)"),
+                Some("Hyper-V Virtual Ethernet Adapter"),
+                InterfaceKind::VirtualBridge,
+                false,
+                16,
+                vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(172, 25, 0, 1), 20).unwrap())],
+            ),
+            make_iface(
+                "vEthernet (External)",
+                Some("vEthernet (External)"),
+                Some("Hyper-V Virtual Ethernet Adapter"),
+                InterfaceKind::VirtualBridge,
+                true,
+                17,
+                vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(192, 168, 50, 10), 24).unwrap())],
+            ),
+            make_iface(
+                "eth2",
+                None,
+                None,
+                InterfaceKind::Regular,
+                false,
+                18,
+                vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(10, 20, 0, 10), 24).unwrap())],
+            ),
+        ],
+        Some("vEthernet (External)".to_string()),
+    );
+    assert_eq!(
+        hyperv_default_state.ordered_local_ips(),
+        vec![
+            IpAddr::V4(Ipv4Addr::new(192, 168, 50, 10)),
+            IpAddr::V4(Ipv4Addr::new(10, 20, 0, 10)),
+            IpAddr::V4(Ipv4Addr::new(172, 25, 0, 1)),
+        ]
+    );
+
+    // SocketAddr sorting respects PrivateLan -> Public -> Overlay (including tunnel-subnet RFC 1918).
+    let mut addrs = vec![
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 8)), 4433),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 9, 0, 8)), 4433),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 9)), 4433),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 10, 8)), 4433),
+    ];
+    sort_socket_addrs_by_scope(&mut addrs, Some(&state), None);
+    assert_eq!(
+        addrs,
+        vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 10, 8)), 4433),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 9)), 4433),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 9, 0, 8)), 4433),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 8)), 4433),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn real_wildcard_endpoint_never_advertises_forbidden_udp_or_tcp_addresses() {
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .secret_key(SecretKey::generate())
+        .portmapper_config(PortmapperConfig::Disabled)
+        .clear_relay_transports()
+        .add_custom_transport(Arc::new(TcpTransport::new(
+            Ipv4Addr::UNSPECIFIED,
+            Arc::new(Traffic::default()),
+        )))
+        .bind()
+        .await
+        .expect("bind wildcard endpoint");
+
+    // Allow interface monitor a brief tick to populate announcements.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let addr = endpoint.addr();
+
+    for udp in addr.ip_addrs() {
+        assert!(
+            is_advertisable_ip(udp.ip()),
+            "wildcard endpoint leaked non-advertisable UDP candidate {udp}"
+        );
+    }
+    for transport in &addr.addrs {
+        if let TransportAddr::Custom(custom) = transport
+            && custom.id() == DATA_TRANSPORT_ID
+            && let Ok(tcp) = TcpTransport::socket_addr(custom)
+        {
+            assert!(
+                is_advertisable_ip(tcp.ip()),
+                "wildcard endpoint leaked non-advertisable TCP candidate {tcp}"
+            );
+        }
+    }
+
+    endpoint.close().await;
+}
+
+#[derive(Debug)]
+struct AllowBothUdpAndTcp(EndpointId);
+
+impl MemberFusionAdmission for AllowBothUdpAndTcp {
+    async fn authorize(&self, control: &ControlConnection) -> io::Result<ControlConfirmation> {
+        assert_eq!(control.remote_id(), self.0);
+        Ok(ControlConfirmation::new(async { Ok(()) }))
+    }
+
+    fn is_current(&self, control: &ControlConnection) -> bool {
+        control.remote_id() == self.0
+    }
+
+    fn permits_data_path(&self, remote: &TransportAddr) -> bool {
+        match remote {
+            TransportAddr::Ip(_) => true,
+            TransportAddr::Custom(addr) => addr.id() == DATA_TRANSPORT_ID,
+            _ => false,
+        }
+    }
+
+    fn custom_data_transports(&self) -> Vec<u64> {
+        vec![DATA_TRANSPORT_ID]
+    }
+}
+
+#[derive(Debug)]
+struct DedicatedAllow(EndpointId);
+
+impl EndpointAdmission for DedicatedAllow {
+    async fn admit(&self, control: &ControlConnection) -> io::Result<AdmissionOutcome> {
+        assert_eq!(control.alpn(), DEDICATED_ALPN);
+        assert_eq!(control.remote_id(), self.0);
+        Ok(AdmissionOutcome::ControlOnly)
+    }
+
+    fn is_current(&self, control: &ControlConnection) -> bool {
+        control.remote_id() == self.0
+    }
+}
+
+fn dual_transport_builder(identity: SecretKey, bind_ip: Ipv4Addr) -> iroh::endpoint::Builder {
+    Endpoint::builder(presets::Minimal)
+        .secret_key(identity)
+        .portmapper_config(PortmapperConfig::Disabled)
+        .clear_ip_transports()
+        .bind_addr(SocketAddr::from((bind_ip, 0)))
+        .expect("set explicit local udp bind")
+        .clear_relay_transports()
+        .add_custom_transport(Arc::new(TcpTransport::new(
+            bind_ip,
+            Arc::new(Traffic::default()),
+        )))
+        .restricted_data_custom_transports(vec![DATA_TRANSPORT_ID])
+}
+
+fn preferred_local_test_ipv4() -> Ipv4Addr {
+    // Prefer a real host PrivateLan IPv4 so the live test exercises `is_private_lan == true`
+    // end-to-end when the environment has a LAN interface; fall back to loopback in isolated
+    // sandboxes where only `lo` exists.
+    for ip in netwatch::ip::LocalAddresses::new().regular {
+        if let IpAddr::V4(v4) = ip
+            && classify_ip_scope(ip) == Some(AddressScope::PrivateLan)
+            && std::net::UdpSocket::bind(SocketAddr::from((v4, 0))).is_ok()
+        {
+            return v4;
+        }
+    }
+    Ipv4Addr::LOCALHOST
+}
+
+#[tokio::test]
+async fn real_endpoints_probe_native_udp_after_direct_tcp_connects_first() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let bind_ip = preferred_local_test_ipv4();
+        let [left_key, right_key] = std::array::from_fn(|_| SecretKey::generate());
+        let left_id = left_key.public();
+        let right_id = right_key.public();
+
+        let (client, client_members) = dual_transport_builder(left_key, bind_ip)
+            .alpns(vec![DEDICATED_ALPN.to_vec()])
+            .restricted(DedicatedAllow(right_id))
+            .bind_with_member_fusion(SHARED_ALPN, AllowBothUdpAndTcp(right_id), Duration::from_secs(5))
+            .await
+            .expect("bind client");
+
+        let (server, server_members) = dual_transport_builder(right_key, bind_ip)
+            .alpns(vec![DEDICATED_ALPN.to_vec()])
+            .restricted(DedicatedAllow(left_id))
+            .bind_with_member_fusion(SHARED_ALPN, AllowBothUdpAndTcp(left_id), Duration::from_secs(5))
+            .await
+            .expect("bind server");
+
+        let server_tcp_only = EndpointAddr::new(right_id)
+            .with_addrs(server.custom_addrs().into_iter().map(TransportAddr::Custom));
+        assert!(
+            server_tcp_only.addrs.iter().any(
+                |addr| matches!(addr, TransportAddr::Custom(c) if c.id() == DATA_TRANSPORT_ID)
+            ),
+            "server must expose explicit direct TCP address"
+        );
+
+        let (outbound, accepted) = tokio::join!(
+            client_members.connect(server_tcp_only),
+            async { server.accept().await.expect("incoming").await }
+        );
+        let client_conn = outbound.expect("connect via direct TCP first");
+        let _accepted = accepted.expect("accept incoming control");
+        let server_conn = server_members
+            .accept()
+            .await
+            .expect("accept member")
+            .expect("member connection");
+
+        // Exchange concurrent business streams over the direct TCP path so direct TCP is healthy
+        // and multi-path probing exercises the live UDP candidate exchange end-to-end.
+        let mut s1 = client_conn.open_bi().await.expect("open stream 1");
+        let mut s2 = client_conn.open_bi().await.expect("open stream 2");
+        let server_echo = tokio::spawn(async move {
+            let mut a = server_conn.accept_bi().await.expect("accept bi 1");
+            let mut b = server_conn.accept_bi().await.expect("accept bi 2");
+            for stream in [&mut a, &mut b] {
+                let (send, recv) = stream.streams();
+                let mut buf = [0u8; 4];
+                recv.read_exact(&mut buf).await.expect("read ping");
+                assert_eq!(&buf, b"ping");
+                send.write_all(b"pong").await.expect("write pong");
+            }
+            (server_conn, a, b)
+        });
+        for stream in [&mut s1, &mut s2] {
+            let (send, recv) = stream.streams();
+            send.write_all(b"ping").await.expect("send ping");
+            let mut reply = [0u8; 4];
+            recv.read_exact(&mut reply).await.expect("read pong");
+            assert_eq!(&reply, b"pong");
+        }
+
+        assert!(
+            client_conn
+                .paths()
+                .iter()
+                .any(|p| matches!(p.remote_addr(), TransportAddr::Custom(c) if c.id() == DATA_TRANSPORT_ID)),
+            "direct TCP path should be established first"
+        );
+
+        // Verify native UDP candidate probing runs and establishes a live native UDP path
+        // on the same member session while direct TCP is already healthy.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if client_conn
+                    .paths()
+                    .iter()
+                    .any(|p| matches!(p.remote_addr(), TransportAddr::Ip(_)))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("native UDP path must open even though direct TCP is already healthy");
+
+        drop(s1);
+        drop(s2);
+        let _ = server_echo.await;
+
+        client.close().await;
+        server.close().await;
+    })
+    .await
+    .expect("real endpoint TCP-first -> native UDP test timed out");
+}
+
+#[test]
+fn member_udp_anti_starvation_when_overlay_or_tcp_connects_first() {
+    iroh::address_scope::verify_private_lan_anti_starvation_invariants();
+}

@@ -182,9 +182,14 @@ mod sane {
     #[cfg(target_os = "linux")]
     pub(in crate::interfaces) async fn interface_snapshot()
     -> Result<Vec<crate::interfaces::Interface>, Error> {
-        use crate::interfaces::{Interface, IpNet, Ipv4Net, Ipv6AddrFlags, Ipv6Net};
+        use crate::interfaces::{
+            Interface, InterfaceKind, IpNet, Ipv4Net, Ipv6AddrFlags, Ipv6Net,
+        };
         use netlink_packet_route::address::{AddressAttribute, AddressFlags, AddressMessage};
+        use netlink_packet_route::link::{InfoKind, LinkInfo};
         use std::{collections::BTreeMap, net::IpAddr};
+
+        const IFF_POINTOPOINT: u32 = 0x10;
 
         let (connection, handle, _receiver) =
             netlink_proto::new_connection::<RouteNetlinkMessage>(NETLINK_ROUTE)?;
@@ -200,22 +205,72 @@ mod sane {
             let link = try_rtnl!(reply, RouteNetlinkMessage::NewLink);
             let mut name = None;
             let mut mac_addr = None;
+            let mut info_kind = None;
             for attr in link.attributes {
                 match attr {
                     LinkAttribute::IfName(value) => name = Some(value),
                     LinkAttribute::Address(bytes) => mac_addr = bytes.as_slice().try_into().ok(),
+                    LinkAttribute::LinkInfo(infos) => {
+                        for info in infos {
+                            if let LinkInfo::Kind(kind) = info {
+                                info_kind = Some(kind);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
             if let Some(name) = name {
+                let flags = link.header.flags.bits();
+                let is_p2p = flags & IFF_POINTOPOINT != 0;
+                let is_tunnel_kind = matches!(
+                    info_kind,
+                    Some(
+                        InfoKind::Tun
+                            | InfoKind::Wireguard
+                            | InfoKind::GreTap
+                            | InfoKind::GreTap6
+                            | InfoKind::IpIp
+                            | InfoKind::Ip6Tnl
+                            | InfoKind::SitTun
+                            | InfoKind::GreTun
+                            | InfoKind::GreTun6
+                            | InfoKind::Vti
+                            | InfoKind::Gtp
+                            | InfoKind::Xfrm
+                            | InfoKind::Geneve
+                    )
+                );
+                let is_bridge_kind = matches!(
+                    info_kind,
+                    Some(
+                        InfoKind::Bridge
+                            | InfoKind::Veth
+                            | InfoKind::MacVlan
+                            | InfoKind::MacVtap
+                            | InfoKind::Dummy
+                    )
+                );
+                let os_hint = if is_tunnel_kind || is_p2p {
+                    InterfaceKind::Tunnel
+                } else if is_bridge_kind {
+                    InterfaceKind::VirtualBridge
+                } else {
+                    InterfaceKind::Regular
+                };
+                let kind = InterfaceKind::classify(os_hint, &name, None, None);
                 links.insert(
                     link.header.index,
                     Interface {
                         name,
+                        friendly_name: None,
+                        description: None,
                         index: link.header.index,
-                        flags: link.header.flags.bits(),
+                        flags,
                         mac_addr,
                         addrs: Vec::new(),
+                        kind,
+                        is_default_route: false,
                     },
                 );
             }

@@ -28,7 +28,10 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     connection_coordinator::connection_diagnostic::emit_link,
     native_client::NativeClient,
-    native_member_links::{path_details_snapshot, path_stats_detail, path_transport_detail},
+    native_member_links::{
+        path_details_snapshot_with_interfaces, path_stats_detail,
+        path_transport_detail_with_interfaces,
+    },
     native_member_services::MemberService,
     native_network::member_fusion_attempt_id,
     path_selection::MemberPathKind,
@@ -369,6 +372,7 @@ impl NativeClient {
         let mut start_paths_json: Vec<serde_json::Value> = Vec::new();
         let mut start_stats_by_id: BTreeMap<String, iroh::endpoint::PathStats> = BTreeMap::new();
         let classify = runtime.resources.member_path_classifier();
+        let interfaces = runtime.resources.endpoint().interfaces_state();
 
         let outcome = async {
             runtime.require_ready().map_err(|_| Failure::NotConnected)?;
@@ -395,7 +399,8 @@ impl NativeClient {
                     path.map(|p| p.rtt()),
                 )
             };
-            start_paths_json = path_details_snapshot(&connection, &classify);
+            start_paths_json =
+                path_details_snapshot_with_interfaces(&connection, &classify, Some(&interfaces));
             diag_conn = Some(connection.clone());
             result.rtt = rtt;
             if !mode.is_tcp() {
@@ -404,7 +409,7 @@ impl NativeClient {
             tokio::select! {
                 biased;
                 _ = connection.closed() => Err(Failure::NotConnected),
-                result = timeout(request.duration() + GRACE, exchange(&connection, request)) =>
+                result = timeout(request.duration() + GRACE, exchange(&connection, request, Some(&interfaces))) =>
                     result.map_err(|_| Failure::TimedOut)?,
             }
         }
@@ -435,7 +440,8 @@ impl NativeClient {
                     .iter()
                     .find(|p| p.is_selected())
                     .map(|p| p.id().to_string());
-                let end_paths = path_details_snapshot(connection, &classify);
+                let end_paths =
+                    path_details_snapshot_with_interfaces(connection, &classify, Some(&interfaces));
                 let mut deltas = Vec::new();
                 for p in paths.iter() {
                     let Some(kind) = classify(p.remote_addr()) else {
@@ -468,7 +474,7 @@ impl NativeClient {
                         "pathId": id,
                         "kind": kind,
                         "selectedAtEnd": p.is_selected(),
-                        "transport": path_transport_detail(p.remote_addr()),
+                        "transport": path_transport_detail_with_interfaces(p.remote_addr(), Some(&interfaces)),
                         "deltaTxDatagrams": delta_tx,
                         "deltaRxDatagrams": delta_rx,
                         "deltaLostPackets": delta_lost,
@@ -514,6 +520,7 @@ impl NativeClient {
 async fn exchange(
     connection: &MemberConnection,
     request: Request,
+    interfaces: Option<&iroh::address_scope::InterfaceState>,
 ) -> Result<Vec<Receipt>, LinkThroughputFailure> {
     use LinkThroughputFailure as Failure;
     let mut control = MemberService::LinkThroughput
@@ -557,7 +564,7 @@ async fn exchange(
         }
         tokio::select! {
             _ = recv.read(&mut reply) => return Err(Failure::TcpUnreachable),
-            receipts = run_tcp(connection, offer, request) => receipts?,
+            receipts = run_tcp(connection, offer, request, interfaces) => receipts?,
         }
     } else {
         let mut token = [0; 16];
@@ -665,6 +672,7 @@ fn tcp_listener() -> io::Result<TcpListener> {
 }
 
 fn local_ips(connection: &MemberConnection, resources: &ResourceEndpoint) -> Vec<IpAddr> {
+    let interfaces = resources.endpoint().interfaces_state();
     let path_ips = connection.paths();
     let paths = path_ips.iter().filter_map(|path| match path.local_addr() {
         LocalTransportAddr::Ip(ip) => *ip,
@@ -674,29 +682,31 @@ fn local_ips(connection: &MemberConnection, resources: &ResourceEndpoint) -> Vec
         _ => None,
     });
     let endpoint = resources.endpoint().addr();
-    let mut ips = Vec::new();
-    for ip in paths
+    let mut ordered = Vec::new();
+    for ip in interfaces
+        .ordered_local_ips()
+        .into_iter()
+        .chain(paths)
         .chain(endpoint.ip_addrs().map(SocketAddr::ip))
         .map(|ip| ip.to_canonical())
     {
-        if usable_ip(ip) && !ip.is_loopback() && !ips.contains(&ip) {
-            ips.push(ip);
-            if ips.len() == MAX_IPS {
-                break;
-            }
+        if iroh::address_scope::is_advertisable_ip(ip) && !ordered.contains(&ip) {
+            ordered.push(ip);
         }
     }
-    ips
+    // Keep interface-aware AddressScope priority (PrivateLan -> Public -> Overlay).
+    ordered.sort_by_key(|&ip| {
+        iroh::AddressScope::option_rank(interfaces.classify_local_ip_scope(ip))
+    });
+    ordered.truncate(MAX_IPS);
+    ordered
 }
 
-fn usable_ip(ip: IpAddr) -> bool {
-    !ip.is_unspecified()
-        && !ip.is_multicast()
-        && !matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local())
-        && !matches!(ip, IpAddr::V4(ip) if ip.is_broadcast() || ip.is_link_local())
-}
-
-fn tcp_candidates(connection: &MemberConnection, offer: &TcpOffer) -> Vec<SocketAddr> {
+fn tcp_candidates(
+    connection: &MemberConnection,
+    offer: &TcpOffer,
+    interfaces: Option<&iroh::address_scope::InterfaceState>,
+) -> Vec<SocketAddr> {
     // Do not turn a peer-provided IP list into arbitrary outbound connections:
     // use only physical addresses observed on this authenticated member session.
     let mut candidates = Vec::new();
@@ -711,7 +721,9 @@ fn tcp_candidates(connection: &MemberConnection, offer: &TcpOffer) -> Vec<Socket
         };
         let ip = remote.ip().to_canonical();
         let address = SocketAddr::new(ip, offer.port);
-        if usable_ip(ip) && !candidates.iter().any(|&(addr, _, _)| addr == address) {
+        if (iroh::address_scope::is_advertisable_ip(ip) || ip.is_loopback())
+            && !candidates.iter().any(|&(addr, _, _)| addr == address)
+        {
             candidates.push((
                 address,
                 path.is_selected(),
@@ -719,7 +731,13 @@ fn tcp_candidates(connection: &MemberConnection, offer: &TcpOffer) -> Vec<Socket
             ));
         }
     }
-    candidates.sort_by_key(|&(_, selected, advertised)| (!selected, !advertised));
+    candidates.sort_by_key(|&(addr, selected, advertised)| {
+        (
+            !selected,
+            !advertised,
+            iroh::address_scope::socket_addr_scope_rank(addr, interfaces, None),
+        )
+    });
     candidates
         .into_iter()
         .take(MAX_IPS)
@@ -731,10 +749,11 @@ async fn run_tcp(
     connection: &MemberConnection,
     offer: TcpOffer,
     request: Request,
+    interfaces: Option<&iroh::address_scope::InterfaceState>,
 ) -> Result<Vec<Receipt>, LinkThroughputFailure> {
     use LinkThroughputFailure as Failure;
     let connect = async {
-        let mut candidates = tcp_candidates(connection, &offer)
+        let mut candidates = tcp_candidates(connection, &offer, interfaces)
             .into_iter()
             .map(|addr| async move { TcpStream::connect(addr).await })
             .collect::<FuturesUnordered<_>>();

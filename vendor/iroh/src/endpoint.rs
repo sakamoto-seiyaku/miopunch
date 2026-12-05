@@ -2273,6 +2273,18 @@ impl Endpoint {
             .collect()
     }
 
+    /// Returns the latest local network interface snapshot observed by this [`Endpoint`].
+    #[cfg(not(wasm_browser))]
+    pub fn interfaces_state(&self) -> netwatch::interfaces::State {
+        self.inner.interfaces_state()
+    }
+
+    /// Classifies an IP address into the unified three-tier [`crate::AddressScope`] using
+    /// this endpoint's live interface snapshot (detecting local virtual tunnel subnets).
+    pub fn classify_ip_scope(&self, ip: std::net::IpAddr) -> Option<crate::AddressScope> {
+        self.inner.classify_ip_scope(ip)
+    }
+
     // # Methods for less common getters.
     //
     // Partially they return things passed into the builder.

@@ -48,6 +48,8 @@ use crate::{
     socket::concurrent_read_map::{ConcurrentReadMap, ReadOnlyMap},
 };
 
+#[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+pub use self::remote_state::verify_private_lan_anti_starvation_invariants;
 mod remote_state;
 
 // TODO: use this
@@ -263,6 +265,8 @@ struct Tasks {
     metrics: Arc<SocketMetrics>,
     /// The "direct" addresses known for our local endpoint
     local_direct_addrs: n0_watcher::Direct<BTreeSet<DirectAddr>>,
+    /// Live snapshot of the local machine's network interfaces for unified address-scope classification.
+    interface_state: n0_watcher::Direct<netwatch::interfaces::State>,
     address_lookup: address_lookup::AddressLookupServices,
     shutdown_token: CancellationToken,
 
@@ -288,6 +292,7 @@ impl RemoteMap {
     pub(super) fn new(
         metrics: Arc<SocketMetrics>,
         local_direct_addrs: n0_watcher::Direct<BTreeSet<DirectAddr>>,
+        interface_state: n0_watcher::Direct<netwatch::interfaces::State>,
         address_lookup: address_lookup::AddressLookupServices,
         shutdown_token: CancellationToken,
         path_selector: Arc<dyn PathSelector>,
@@ -300,6 +305,7 @@ impl RemoteMap {
             tasks: Tasks {
                 metrics,
                 local_direct_addrs,
+                interface_state,
                 address_lookup,
                 shutdown_token,
                 tasks: Default::default(),
@@ -468,6 +474,7 @@ impl Tasks {
         let sender = RemoteStateActor::new(
             eid,
             self.local_direct_addrs.clone(),
+            self.interface_state.clone(),
             mapped_addrs.clone(),
             self.metrics.clone(),
             self.address_lookup.clone(),
@@ -532,17 +539,20 @@ mod tests {
         let metrics = Arc::new(SocketMetrics::default());
         let watchable: Watchable<BTreeSet<DirectAddr>> = Watchable::new(BTreeSet::new());
         let local_direct_addrs = watchable.watch();
+        let ifaces_watchable = Watchable::new(netwatch::interfaces::State::fake());
+        let interface_state = ifaces_watchable.watch();
         let shutdown_token = CancellationToken::new();
         let remote_map = RemoteMap::new(
             metrics,
             local_direct_addrs,
+            interface_state,
             address_lookup::AddressLookupServices::default(),
             shutdown_token.clone(),
             Arc::new(BiasedRttPathSelector::default()),
             None,
             Span::none(),
         );
-        let guards = (watchable, shutdown_token.clone().drop_guard());
+        let guards = (watchable, ifaces_watchable, shutdown_token.clone().drop_guard());
         (remote_map, shutdown_token, guards)
     }
 

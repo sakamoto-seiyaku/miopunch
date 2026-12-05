@@ -111,12 +111,14 @@ impl ConnectionRouting {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn select(
         self,
         conn_state: &mut ConnectionState,
         conn: &noq::Connection,
         peer_selected: Option<&transports::PathBinding>,
         selector: Option<&Arc<dyn ConnectionPathSelector>>,
+        interfaces: Option<&netwatch::interfaces::State>,
         now: Instant,
         health_interval: Option<Duration>,
         reevaluation_interval: Option<Duration>,
@@ -142,6 +144,7 @@ impl ConnectionRouting {
             current.and_then(|id| conn_state.paths.get(&id)),
             conn_state,
             health_interval.map(|interval| (now, interval)),
+            interfaces,
         );
         if let Some(member) = &conn_state.member_paths
             && let Some(health) = &member.policy.direct_health
@@ -234,7 +237,7 @@ impl ConnectionRouting {
             let (origin, new_split) = if let Some(member) = &conn_state.member_paths
                 && let Some(concurrent) = member.policy.has_concurrent_business()
             {
-                let ready = conn_state.direct_path_health(conn, member).ready;
+                let ready = conn_state.direct_path_health(conn, member, interfaces).ready;
                 let member = conn_state.member_paths.as_mut().expect("checked member paths");
                 let sending_direct = selected_for_conn.is_some_and(|id| ready.contains(&id));
                 if !sending_direct {

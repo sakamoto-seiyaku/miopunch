@@ -143,17 +143,23 @@ impl CandidateCursor {
     fn next_round(
         &mut self,
         addresses: Vec<SocketAddr>,
+        interfaces: Option<&iroh::address_scope::InterfaceState>,
     ) -> impl Iterator<Item = (usize, SocketAddr)> + use<> {
         let mut groups: [Vec<_>; 3] = Default::default();
         for address in addresses.into_iter().collect::<BTreeSet<_>>() {
-            let group = match address.ip() {
-                IpAddr::V4(ip) if ip.is_private() || ip.is_loopback() || ip.is_link_local() => 0,
-                IpAddr::V6(_) => 1,
-                IpAddr::V4(_) => 2,
+            let scope = match interfaces {
+                Some(state) => state.classify_remote_ip_scope(address.ip()),
+                None => iroh::address_scope::classify_ip_scope(address.ip()),
+            };
+            let group = match scope {
+                Some(scope) => usize::from(scope.rank()),
+                None if address.ip().is_loopback() => 0,
+                None => 2,
             };
             groups[group].push(address);
         }
         for (group, offset) in groups.iter_mut().zip(self.offsets) {
+            iroh::address_scope::sort_socket_addrs_by_scope(group, interfaces, None);
             let count = group.len();
             if count > 0 {
                 group.rotate_left(offset % count);
@@ -246,10 +252,13 @@ async fn probe_candidates(
         return Ok((None, !offered.is_empty()));
     }
     let deadline = deadline.min(Instant::now() + CANDIDATE_WINDOW);
+    let interfaces = control.endpoint().interfaces_state();
     let candidate_order = gate
         .with_direct_candidates(control.endpoint(), |progress| {
             progress.observe_offer(control.endpoint().udp_network_generation(), offered.clone());
-            progress.received.next_round(offered.into_iter().collect())
+            progress
+                .received
+                .next_round(offered.into_iter().collect(), Some(&interfaces))
         })
         .ok_or_else(session_ended)?;
     let mut owned = Vec::new();
@@ -339,11 +348,12 @@ pub(crate) async fn attempt(
         .filter(|address| valid(*address))
         .collect::<Vec<_>>();
     let available_addresses = local.len();
+    let interfaces = control.endpoint().interfaces_state();
     let mut addresses = gate
         .with_direct_candidates(control.endpoint(), |progress| {
             let cursor = &mut progress.advertised;
             cursor
-                .next_round(local)
+                .next_round(local, Some(&interfaces))
                 .take(MAX_ADDRESSES)
                 .map(|(group, address)| {
                     cursor.offsets[group] += 1;

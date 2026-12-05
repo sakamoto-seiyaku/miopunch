@@ -409,6 +409,16 @@ impl RestrictedEndpoint {
     pub async fn online(&self) {
         self.inner.online().await
     }
+    /// Returns the current local network interface snapshot from the endpoint's network monitor.
+    #[cfg(not(wasm_browser))]
+    pub fn interfaces_state(&self) -> netwatch::interfaces::State {
+        self.inner.interfaces_state()
+    }
+    /// Classifies an IP address into the unified 3-tier [`crate::AddressScope`] using the
+    /// endpoint's current local interface topology (including tunnel/overlay subnets).
+    pub fn classify_ip_scope(&self, ip: std::net::IpAddr) -> Option<crate::AddressScope> {
+        self.inner.classify_ip_scope(ip)
+    }
     /// Read the endpoint's actual transport metrics.
     #[cfg(feature = "metrics")]
     pub fn metrics(&self) -> &crate::metrics::EndpointMetrics {
@@ -1137,6 +1147,12 @@ impl Drop for ControlConnection {
 }
 
 impl ControlHandle {
+    /// Returns the latest local network interface snapshot for unified `AddressScope` classification.
+    #[cfg(not(wasm_browser))]
+    pub fn interfaces_state(&self) -> netwatch::interfaces::State {
+        self.endpoint.interfaces_state()
+    }
+
     #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
     pub(super) fn commit_gate(&self) -> &super::member_fusion::commit_fixture::Gate {
         self.connection.commit_gate()

@@ -1,3 +1,5 @@
+pub use iroh::{AddressScope, address_scope};
+
 mod applied_history;
 pub mod admission_gate;
 #[cfg(target_os = "android")]

@@ -969,12 +969,23 @@ fn throughput_line(state: &Snapshot, peer: EndpointId) -> String {
     }
 }
 
+fn address_scope_label(scope: miopunch_native_probe::AddressScope) -> &'static str {
+    match scope {
+        miopunch_native_probe::AddressScope::PrivateLan => "内网（private-lan）",
+        miopunch_native_probe::AddressScope::Public => "公网（public）",
+        miopunch_native_probe::AddressScope::Overlay => "虚拟隧道（overlay）",
+    }
+}
+
 fn path_label(path: &MemberLinkPath, devices: &[node::Device]) -> String {
     if let Some(via) = path.relay_via {
         return format!("经 {} 中继", peer_label(devices, &via.to_string()));
     }
     match path.kind {
-        MemberPathKind::Direct => "直连".into(),
+        MemberPathKind::Direct => match path.address_scope {
+            Some(scope) => format!("直连 · {}", address_scope_label(scope)),
+            None => "直连".into(),
+        },
         MemberPathKind::Relay => "中继".into(),
     }
 }
@@ -1080,6 +1091,7 @@ pub(crate) mod tests {
                 id: "p1".into(),
                 kind,
                 selected: true,
+                address_scope: None,
                 relay_via: None,
                 quality: MemberPathQuality {
                     rtt_us: Some(rtt_us),
@@ -1331,6 +1343,7 @@ pub(crate) mod tests {
                                     id: "a-relay".into(),
                                     kind: MemberPathKind::Relay,
                                     selected: false,
+                                    address_scope: None,
                                     relay_via: None,
                                     quality: MemberPathQuality {
                                         rtt_us: Some(80_000),
@@ -1341,6 +1354,7 @@ pub(crate) mod tests {
                                     id: "a-direct".into(),
                                     kind: MemberPathKind::Direct,
                                     selected: true,
+                                    address_scope: None,
                                     relay_via: None,
                                     quality: MemberPathQuality {
                                         rtt_us: None,
@@ -1436,5 +1450,33 @@ pub(crate) mod tests {
         ));
         let summary3 = diagnostics::Summary::from_snapshot(&node_state);
         assert_eq!(summary3.last_error, None);
+    }
+
+    #[test]
+    fn path_label_displays_three_tier_address_scope() {
+        use miopunch_native_probe::AddressScope;
+
+        let make = |address_scope| MemberLinkPath {
+            id: "p".into(),
+            kind: MemberPathKind::Direct,
+            selected: true,
+            address_scope,
+            relay_via: None,
+            quality: MemberPathQuality::default(),
+        };
+
+        assert_eq!(
+            path_label(&make(Some(AddressScope::PrivateLan)), &[]),
+            "直连 · 内网（private-lan）"
+        );
+        assert_eq!(
+            path_label(&make(Some(AddressScope::Public)), &[]),
+            "直连 · 公网（public）"
+        );
+        assert_eq!(
+            path_label(&make(Some(AddressScope::Overlay)), &[]),
+            "直连 · 虚拟隧道（overlay）"
+        );
+        assert_eq!(path_label(&make(None), &[]), "直连");
     }
 }

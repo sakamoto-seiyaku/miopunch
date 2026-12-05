@@ -926,7 +926,7 @@ impl CustomTransport for TcpTransport {
                 })
             })
             .collect();
-        let addresses = Watchable::new(locals.iter().copied().map(TcpTransport::address).collect());
+        let addresses = Watchable::new(initial_advertisable_tcp_addrs(&locals));
         let mapping = if self.nat_pmp_mapping
             && local.is_ipv4()
             && self
@@ -1000,38 +1000,12 @@ impl CustomTransport for TcpTransport {
                         }
                     }
                 }
-                let mut candidates = BTreeSet::new();
-                for local in &locals {
-                    if local.ip().is_unspecified() {
-                        for interface in state
-                            .interfaces
-                            .values()
-                            .filter(|interface| interface.is_up())
-                        {
-                            for address in interface.addrs() {
-                                let ip = address.addr();
-                                if ip.is_ipv4() == local.is_ipv4()
-                                    && !ip.is_unspecified()
-                                    && !matches!(ip, std::net::IpAddr::V6(ip) if ip.is_unicast_link_local())
-                                {
-                                    candidates.insert(TcpTransport::address(SocketAddr::new(
-                                        ip,
-                                        local.port(),
-                                    )));
-                                }
-                            }
-                        }
-                    } else if source_exists(local.ip()) {
-                        candidates.insert(TcpTransport::address(*local));
-                    }
-                }
-                if let Some(address) = external
+                let external_addr = external
                     .as_mut()
                     .and_then(|watch| *watch.borrow_and_update())
-                {
-                    candidates.insert(TcpTransport::address(address));
-                }
-                announced.set(candidates.into_iter().collect()).ok();
+                    .map(SocketAddr::V4);
+                let candidates = collect_advertisable_tcp_addrs(&locals, &state, external_addr);
+                announced.set(candidates).ok();
                 tokio::select! {
                     _ = address_shutdown.changed() => break,
                     _ = interfaces.updated() => {},
@@ -1050,6 +1024,123 @@ impl CustomTransport for TcpTransport {
             mapping,
         }))
     }
+}
+
+fn initial_advertisable_tcp_addrs(locals: &[SocketAddr]) -> Vec<CustomAddr> {
+    use iroh::address_scope::{AddressScope, classify_ip_scope, is_advertisable_ip};
+
+    let mut addrs = Vec::new();
+    let has_wildcard = locals.iter().any(|local| local.ip().is_unspecified());
+    let local_regular = if has_wildcard {
+        netwatch::ip::LocalAddresses::new().regular
+    } else {
+        Vec::new()
+    };
+
+    let push_unique = |list: &mut Vec<SocketAddr>, addr: SocketAddr| {
+        if !list.contains(&addr) {
+            list.push(addr);
+        }
+    };
+
+    for &local in locals {
+        if local.ip().is_unspecified() {
+            for &ip in &local_regular {
+                if ip.is_ipv4() == local.is_ipv4() && is_advertisable_ip(ip) {
+                    push_unique(&mut addrs, SocketAddr::new(ip.to_canonical(), local.port()));
+                }
+            }
+        } else if is_advertisable_ip(local.ip()) || local.ip().is_loopback() {
+            // Explicit non-wildcard loopback listeners (e.g. local loopback tests binding
+            // `127.0.0.1`) remain usable; wildcard interface discovery never emits loopback.
+            push_unique(
+                &mut addrs,
+                SocketAddr::new(local.ip().to_canonical(), local.port()),
+            );
+        }
+    }
+
+    addrs.sort_by_key(|addr| AddressScope::option_rank(classify_ip_scope(addr.ip())));
+    addrs.into_iter().map(TcpTransport::address).collect()
+}
+
+pub(crate) fn collect_advertisable_tcp_addrs(
+    locals: &[SocketAddr],
+    state: &netwatch::interfaces::State,
+    external: Option<SocketAddr>,
+) -> Vec<CustomAddr> {
+    use iroh::address_scope::is_advertisable_ip;
+
+    let source_exists = |source: std::net::IpAddr| {
+        state.interfaces.values().any(|interface| {
+            interface.is_up()
+                && interface.addrs().any(|address| {
+                    address.addr() == source
+                        || (source.is_loopback()
+                            && matches!(
+                                (address, source),
+                                (netwatch::interfaces::IpNet::V4(network), std::net::IpAddr::V4(ip))
+                                    if network.contains(&ip)
+                            ))
+                })
+        })
+    };
+
+    let mut addrs = Vec::new();
+    let push_unique = |list: &mut Vec<SocketAddr>, addr: SocketAddr| {
+        if !list.contains(&addr) {
+            list.push(addr);
+        }
+    };
+
+    let wildcard_v4_ports: Vec<u16> = locals
+        .iter()
+        .filter(|local| local.ip().is_unspecified() && local.is_ipv4())
+        .map(SocketAddr::port)
+        .collect();
+    let wildcard_v6_ports: Vec<u16> = locals
+        .iter()
+        .filter(|local| local.ip().is_unspecified() && local.is_ipv6())
+        .map(SocketAddr::port)
+        .collect();
+
+    for candidate in state.ordered_local_candidates() {
+        if !is_advertisable_ip(candidate.ip) {
+            continue;
+        }
+        let ports = if candidate.ip.is_ipv4() {
+            &wildcard_v4_ports
+        } else {
+            &wildcard_v6_ports
+        };
+        for &port in ports {
+            push_unique(&mut addrs, SocketAddr::new(candidate.ip, port));
+        }
+    }
+
+    for &local in locals {
+        if !local.ip().is_unspecified()
+            && source_exists(local.ip())
+            && (is_advertisable_ip(local.ip()) || local.ip().is_loopback())
+        {
+            push_unique(
+                &mut addrs,
+                SocketAddr::new(local.ip().to_canonical(), local.port()),
+            );
+        }
+    }
+
+    if let Some(address) = external
+        && is_advertisable_ip(address.ip())
+    {
+        push_unique(
+            &mut addrs,
+            SocketAddr::new(address.ip().to_canonical(), address.port()),
+        );
+    }
+
+    state.sort_socket_addrs(&mut addrs, None);
+    addrs.into_iter().map(TcpTransport::address).collect()
 }
 
 fn tcp_mapping_gateway(
@@ -1695,5 +1786,139 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(read, 0);
+    }
+
+    #[test]
+    fn tcp_advertisements_block_forbidden_ips_and_sort_by_address_scope() {
+        use std::net::{IpAddr, Ipv6Addr};
+        use netwatch::interfaces::{Interface, InterfaceKind, InterfaceSpec, IpNet, Ipv4Net, Ipv6AddrFlags, Ipv6Net, State};
+
+        let make_iface = |name: &str,
+                          friendly: Option<&str>,
+                          kind: InterfaceKind,
+                          is_default: bool,
+                          index: u32,
+                          addrs: Vec<IpNet>| {
+            Interface::from_spec(InterfaceSpec {
+                name: name.to_string(),
+                friendly_name: friendly.map(str::to_string),
+                index,
+                is_up: true,
+                addrs,
+                kind,
+                is_default_route: is_default,
+                ..Default::default()
+            })
+        };
+
+        let state = State::from_interfaces(
+            vec![
+                make_iface(
+                    "tailscale0",
+                    Some("Tailscale"),
+                    InterfaceKind::Tunnel,
+                    false,
+                    10,
+                    vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(100, 64, 0, 5), 32).unwrap())],
+                ),
+                make_iface(
+                    "wg0",
+                    None,
+                    InterfaceKind::Tunnel,
+                    false,
+                    11,
+                    vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(10, 9, 0, 2), 24).unwrap())],
+                ),
+                make_iface(
+                    "docker0",
+                    None,
+                    InterfaceKind::VirtualBridge,
+                    false,
+                    12,
+                    vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(172, 17, 0, 1), 16).unwrap())],
+                ),
+                make_iface(
+                    "eth0",
+                    None,
+                    InterfaceKind::Regular,
+                    true,
+                    2,
+                    vec![
+                        IpNet::V4(Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 25), 24).unwrap()),
+                        IpNet::V4(Ipv4Net::new(Ipv4Addr::new(169, 254, 1, 5), 16).unwrap()),
+                        IpNet::V4(Ipv4Net::new(Ipv4Addr::new(198, 18, 0, 1), 15).unwrap()),
+                        IpNet::V6 {
+                            net: Ipv6Net::new("fe80::1".parse::<Ipv6Addr>().unwrap(), 64).unwrap(),
+                            scope_id: 2,
+                            flags: Ipv6AddrFlags::default(),
+                        },
+                        IpNet::V6 {
+                            net: Ipv6Net::new("fd00:10::25".parse::<Ipv6Addr>().unwrap(), 64).unwrap(),
+                            scope_id: 0,
+                            flags: Ipv6AddrFlags::default(),
+                        },
+                    ],
+                ),
+                make_iface(
+                    "lo",
+                    None,
+                    InterfaceKind::Regular,
+                    false,
+                    1,
+                    vec![
+                        IpNet::V4(Ipv4Net::new(Ipv4Addr::LOCALHOST, 8).unwrap()),
+                        IpNet::V6 {
+                            net: Ipv6Net::new(Ipv6Addr::LOCALHOST, 128).unwrap(),
+                            scope_id: 0,
+                            flags: Ipv6AddrFlags::default(),
+                        },
+                    ],
+                ),
+            ],
+            Some("eth0".to_string()),
+        );
+
+        let wildcard_locals = [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 4433),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 4433),
+        ];
+
+        // Initial addresses must never expose 0.0.0.0 or ::
+        let initial = initial_advertisable_tcp_addrs(&wildcard_locals);
+        for custom in &initial {
+            let decoded = TcpTransport::socket_addr(custom).expect("tcp addr");
+            assert!(
+                !decoded.ip().is_unspecified() && !decoded.ip().is_loopback(),
+                "wildcard initial advertisement leaked {decoded}"
+            );
+        }
+
+        // State-backed collection: PrivateLan (default eth0 -> docker0) -> Public (external) -> Overlay (wg0, tailscale0)
+        let external = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 9)), 4433));
+        let advertised: Vec<SocketAddr> =
+            collect_advertisable_tcp_addrs(&wildcard_locals, &state, external)
+                .iter()
+                .map(|c| TcpTransport::socket_addr(c).expect("tcp addr"))
+                .collect();
+
+        assert_eq!(
+            advertised,
+            vec![
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 10, 25)), 4433),
+                SocketAddr::new(IpAddr::V6("fd00:10::25".parse::<Ipv6Addr>().unwrap()), 4433),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 17, 0, 1)), 4433),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 9)), 4433),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 9, 0, 2)), 4433),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 5)), 4433),
+            ]
+        );
+
+        // Explicit loopback bind remains usable for local tests
+        let explicit_lo = [SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433)];
+        let lo_ads: Vec<SocketAddr> = collect_advertisable_tcp_addrs(&explicit_lo, &state, None)
+            .iter()
+            .map(|c| TcpTransport::socket_addr(c).expect("tcp addr"))
+            .collect();
+        assert_eq!(lo_ads, vec![explicit_lo[0]]);
     }
 }

@@ -115,14 +115,8 @@ fn contact_hint(mut address: EndpointAddr) -> EndpointAddr {
         let iroh::TransportAddr::Ip(SocketAddr::V4(address)) = route else {
             return false;
         };
-        let ip = address.ip();
-        let [first, second, ..] = ip.octets();
-        (1..224).contains(&first)
-            && !ip.is_private()
-            && !ip.is_loopback()
-            && !ip.is_link_local()
-            && !ip.is_documentation()
-            && !matches!((first, second), (100, 64..=127) | (198, 18..=19))
+        iroh::address_scope::classify_ip_scope(std::net::IpAddr::V4(*address.ip()))
+            == Some(iroh::AddressScope::Public)
     });
     if let Some(route) = public_ipv4.and_then(|index| ip.remove(index)) {
         ip.push_front(route);

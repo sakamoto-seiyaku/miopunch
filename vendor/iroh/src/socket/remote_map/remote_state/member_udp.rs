@@ -1,5 +1,11 @@
 //! Candidate selection and retry state for ordinary UDP on one member connection.
 
+use std::net::IpAddr;
+
+use netwatch::interfaces::{
+    AddressScope, State as InterfaceState, classify_ip_scope, socket_addr_scope_rank,
+};
+
 use super::{
     BTreeSet, FxHashMap, HOLEPUNCH_ATTEMPTS_INTERVAL, HashSet, HolepunchAttempt, Instant,
     LOCAL_PROBE_GRACE, MemberPathPolicy, PathId, SocketAddr, transports,
@@ -25,6 +31,7 @@ pub(super) struct MemberUdpProbes {
 pub(super) struct DirectPaths {
     pub(super) ready: Vec<PathId>,
     pub(super) good_udp: bool,
+    pub(super) good_private_lan_udp: bool,
     pub(super) healthy_tcp: bool,
     pub(super) verified: BTreeSet<SocketAddr>,
 }
@@ -32,16 +39,56 @@ pub(super) struct DirectPaths {
 /// Inputs held constant while the actor applies one reevaluation.
 pub(super) struct ProbeConditions<'a> {
     pub(super) direct: &'a DirectPaths,
+    pub(super) interfaces: Option<&'a InterfaceState>,
+    pub(super) peer_ip: Option<IpAddr>,
     pub(super) refresh: [bool; 2],
     pub(super) adding_direct: bool,
     pub(super) paused: [bool; 2],
     pub(super) now: Instant,
 }
 
+/// Snapshot of local/remote candidate sets inspected for unfinished same-round `PrivateLan` probing.
+pub(super) struct PrivateLanRoundInput<'a> {
+    pub(super) is_server: bool,
+    pub(super) local_all: &'a BTreeSet<SocketAddr>,
+    pub(super) announced: &'a [SocketAddr],
+    pub(super) known_unverified: &'a BTreeSet<SocketAddr>,
+    pub(super) advertised_remote: Option<&'a [SocketAddr]>,
+    pub(super) policy: &'a MemberPathPolicy,
+}
+
 impl ProbeConditions<'_> {
+    pub(super) fn scope_of(&self, ip: IpAddr) -> Option<AddressScope> {
+        scope_with_state(ip, self.interfaces)
+    }
+
+    pub(super) fn is_private_lan(&self, addr: &SocketAddr) -> bool {
+        self.scope_of(addr.ip()) == Some(AddressScope::PrivateLan)
+    }
+
     pub(super) fn can_probe(&self, addr: &SocketAddr) -> bool {
-        (self.adding_direct || !self.direct.healthy_tcp || self.refresh[usize::from(addr.is_ipv6())])
-            && !self.paused[usize::from(addr.ip().to_canonical().is_ipv6())]
+        let canonical_v6 = usize::from(addr.ip().to_canonical().is_ipv6());
+        if self.paused[canonical_v6] {
+            return false;
+        }
+        // Anti-starvation: never block same-round PrivateLan native UDP probing merely
+        // because an Overlay UDP path or direct TCP path became healthy first.
+        if self.is_private_lan(addr) && !self.direct.good_private_lan_udp {
+            return true;
+        }
+        self.adding_direct
+            || !self.direct.healthy_tcp
+            || self.refresh[usize::from(addr.is_ipv6())]
+    }
+}
+
+pub(super) fn scope_with_state(
+    ip: IpAddr,
+    interfaces: Option<&InterfaceState>,
+) -> Option<AddressScope> {
+    match interfaces {
+        Some(state) => state.classify_remote_ip_scope(ip),
+        None => classify_ip_scope(ip),
     }
 }
 
@@ -73,6 +120,86 @@ impl MemberUdpProbes {
                 family.network_refresh = true;
             }
         }
+    }
+
+    /// Reports per-family (`[ipv4, ipv6]`) whether same-round `PrivateLan` native UDP
+    /// candidate probing or exchange still has unfinished work.
+    ///
+    /// Returns `[false, false]` once a `PrivateLan` native UDP path is healthy, or once every
+    /// known `PrivateLan` candidate and exchange in the current round has already been
+    /// attempted.
+    pub(super) fn pending_private_lan_families(
+        &self,
+        input: &PrivateLanRoundInput<'_>,
+        update: &ProbeConditions<'_>,
+    ) -> [bool; 2] {
+        if update.direct.good_private_lan_udp {
+            return [false, false];
+        }
+        let mut pending = [false, false];
+        for addr in input.known_unverified {
+            if update.is_private_lan(addr)
+                && update.can_probe(addr)
+                && !self.known_probes.contains_key(addr)
+            {
+                pending[usize::from(addr.is_ipv6())] = true;
+            }
+        }
+        if input.is_server {
+            // Server must still advertise its PrivateLan local candidates even if
+            // Overlay UDP or direct TCP came up first.
+            for addr in input.local_all {
+                if update.is_private_lan(addr)
+                    && update.can_probe(addr)
+                    && !input.announced.contains(addr)
+                    && !self.recently_probed(addr.is_ipv6(), update.now, |_| true)
+                {
+                    pending[usize::from(addr.is_ipv6())] = true;
+                }
+            }
+            return pending;
+        }
+        let Some(advertised_remote) = input.advertised_remote else {
+            return pending;
+        };
+        for ipv6 in [false, true] {
+            let family = usize::from(ipv6);
+            if pending[family] || update.paused[family] {
+                continue;
+            }
+            let local_private: BTreeSet<_> = input
+                .local_all
+                .iter()
+                .copied()
+                .filter(|addr| {
+                    addr.is_ipv6() == ipv6
+                        && update.is_private_lan(addr)
+                        && update.can_probe(addr)
+                })
+                .collect();
+            if local_private.is_empty() {
+                continue;
+            }
+            let remote_private: BTreeSet<_> = advertised_remote
+                .iter()
+                .copied()
+                .filter(|addr| {
+                    addr.is_ipv6() == ipv6
+                        && update.is_private_lan(addr)
+                        && input.policy.permits(transports::Addr::Ip(*addr))
+                        && !update.direct.verified.contains(addr)
+                })
+                .collect();
+            let last = self.families[family].last_exchange.as_ref();
+            let covered_by_last = last.is_some_and(|last| {
+                local_private.is_subset(&last.local_candidates)
+                    && remote_private.is_subset(&last.remote_candidates)
+            });
+            if !covered_by_last && (!remote_private.is_empty() || last.is_none()) {
+                pending[family] = true;
+            }
+        }
+        pending
     }
 
     pub(super) fn refresh_needed(
@@ -137,7 +264,13 @@ impl MemberUdpProbes {
             }
             self.rotated_at = Some(update.now);
         }
-        member_candidate_window(all, limit, self.families.each_ref().map(|f| f.cursor))
+        member_candidate_window(
+            all,
+            limit,
+            self.families.each_ref().map(|f| f.cursor),
+            update.interfaces,
+            update.peer_ip,
+        )
     }
 
     pub(super) fn known_targets(
@@ -156,11 +289,21 @@ impl MemberUdpProbes {
         {
             self.additional_direct = None;
         }
+        let mut ordered_known: Vec<SocketAddr> = known.iter().copied().collect();
+        ordered_known.sort_by_key(|addr| {
+            socket_addr_scope_rank(*addr, update.interfaces, update.peer_ip)
+        });
+
+        let mut ordered_explicit: Vec<SocketAddr> = explicit.iter().copied().collect();
+        ordered_explicit.sort_by_key(|addr| {
+            socket_addr_scope_rank(*addr, update.interfaces, update.peer_ip)
+        });
+
         let additional = if balancing {
             self.additional_direct.or_else(|| {
-                explicit
+                ordered_explicit
                     .iter()
-                    .chain(known)
+                    .chain(ordered_known.iter())
                     .copied()
                     .find(|addr| update.can_probe(addr))
             })
@@ -170,21 +313,34 @@ impl MemberUdpProbes {
         let may_retry = update.refresh.contains(&true)
             || !update.direct.good_udp
             || (balancing && self.additional_direct.is_none());
-        known
-            .iter()
-            .copied()
+        ordered_known
+            .into_iter()
             .filter(|addr| {
+                let is_private_lan = update.is_private_lan(addr);
+                let private_lan_followup = is_private_lan && !update.direct.good_private_lan_udp;
                 let wanted = if balancing {
                     additional == Some(*addr)
                 } else {
                     explicit.contains(addr)
                         || update.refresh[usize::from(addr.is_ipv6())]
                         || update.paused.contains(&true)
+                        || private_lan_followup
+                };
+                // For a PrivateLan follow-up when Overlay UDP or direct TCP is already healthy,
+                // complete the current round once per candidate rather than retrying forever if
+                // physical LAN is unreachable.
+                let allow_retry_for_addr = if private_lan_followup
+                    && (update.direct.good_udp || update.direct.healthy_tcp)
+                    && !update.refresh[usize::from(addr.is_ipv6())]
+                {
+                    false
+                } else {
+                    may_retry
                 };
                 wanted
                     && update.can_probe(addr)
                     && self.known_probes.get(addr).is_none_or(|last| {
-                        may_retry && update.now - *last >= HOLEPUNCH_ATTEMPTS_INTERVAL
+                        allow_retry_for_addr && update.now - *last >= HOLEPUNCH_ATTEMPTS_INTERVAL
                     })
             })
             .collect()
@@ -231,11 +387,14 @@ impl MemberUdpProbes {
         local
             .into_iter()
             .filter(|addr| {
+                let private_lan_needed =
+                    update.is_private_lan(addr) && !update.direct.good_private_lan_udp;
                 announced.contains(addr)
                     || (!self.recently_probed(addr.is_ipv6(), update.now, |_| true)
                         && update.can_probe(addr)
                         && (verified.is_empty()
                             || update.refresh[usize::from(addr.is_ipv6())]
+                            || private_lan_needed
                             || (addr.ip().to_canonical().is_ipv6() && !have_ipv6)))
             })
             .collect()
@@ -254,10 +413,19 @@ impl MemberUdpProbes {
         if update.paused[family] {
             return None;
         }
+        let only_private_lan = !update.direct.good_private_lan_udp
+            && !update.refresh[family]
+            && !update.adding_direct
+            && (update.direct.good_udp || update.direct.healthy_tcp);
+
         let local_candidates: BTreeSet<_> = local
             .iter()
             .copied()
-            .filter(|addr| addr.is_ipv6() == ipv6 && update.can_probe(addr))
+            .filter(|addr| {
+                addr.is_ipv6() == ipv6
+                    && update.can_probe(addr)
+                    && (!only_private_lan || update.is_private_lan(addr))
+            })
             .collect();
         if local_candidates.is_empty() {
             return None;
@@ -265,21 +433,34 @@ impl MemberUdpProbes {
         let remote_candidates: BTreeSet<_> = advertised
             .iter()
             .copied()
-            .filter(|addr| addr.is_ipv6() == ipv6 && policy.permits(transports::Addr::Ip(*addr)))
+            .filter(|addr| {
+                addr.is_ipv6() == ipv6
+                    && policy.permits(transports::Addr::Ip(*addr))
+                    && (!only_private_lan || update.is_private_lan(addr))
+            })
             .collect();
         let verified = &update.direct.verified;
-        if self.recently_probed(ipv6, update.now, |addr| update.can_probe(addr))
-            || (!verified.is_empty()
-                && remote_candidates.is_subset(verified)
-                && !known.iter().any(|addr| addr.is_ipv6() == ipv6))
+        let last = self.families[family].last_exchange.as_ref();
+        let needs_private_lan_exchange = !update.direct.good_private_lan_udp
+            && (!remote_candidates.is_subset(verified)
+                || (only_private_lan
+                    && last.is_none_or(|last| !local_candidates.is_subset(&last.local_candidates))));
+
+        if self.recently_probed(ipv6, update.now, |addr| {
+            update.can_probe(addr) && (!only_private_lan || update.is_private_lan(addr))
+        }) || (!verified.is_empty()
+            && !needs_private_lan_exchange
+            && remote_candidates.is_subset(verified)
+            && !known.iter().any(|addr| addr.is_ipv6() == ipv6))
         {
             return None;
         }
-        let last = self.families[family].last_exchange.as_ref();
         if last.is_some_and(|last| {
             local_candidates.is_subset(&last.local_candidates)
                 && remote_candidates.is_subset(&last.remote_candidates)
-                && (update.direct.good_udp || update.now - last.when < HOLEPUNCH_ATTEMPTS_INTERVAL)
+                && (update.direct.good_udp
+                    || update.direct.healthy_tcp
+                    || update.now - last.when < HOLEPUNCH_ATTEMPTS_INTERVAL)
         }) {
             return None;
         }
@@ -295,32 +476,247 @@ impl MemberUdpProbes {
     }
 }
 
-/// Give both families space in QNT's negotiated window, rotating excess candidates on retry.
+/// Give higher-priority scopes (`PrivateLan -> Public -> Overlay`) and within `PrivateLan`
+/// same-subnet / default-route primary NICs (ahead of non-default virtual bridges) first claim
+/// on QNT's negotiated window, balancing IPv4/IPv6 with rotation within each scope tier.
 fn member_candidate_window(
     candidates: &BTreeSet<SocketAddr>,
     limit: usize,
     cursors: [usize; 2],
+    interfaces: Option<&InterfaceState>,
+    peer_ip: Option<IpAddr>,
 ) -> BTreeSet<SocketAddr> {
     if candidates.len() <= limit {
         return candidates.clone();
     }
-    let v4: Vec<_> = candidates
-        .iter()
-        .copied()
-        .filter(SocketAddr::is_ipv4)
-        .collect();
-    let v6: Vec<_> = candidates
-        .iter()
-        .copied()
-        .filter(SocketAddr::is_ipv6)
-        .collect();
+    let mut tiers: [[Vec<SocketAddr>; 2]; 4] = Default::default();
+    for addr in candidates.iter().copied() {
+        let (tier, _, _, _) = socket_addr_scope_rank(addr, interfaces, peer_ip);
+        tiers[usize::from(tier)][usize::from(addr.is_ipv6())].push(addr);
+    }
+    for [v4, v6] in &mut tiers {
+        v4.sort_by_key(|addr| socket_addr_scope_rank(*addr, interfaces, peer_ip));
+        v6.sort_by_key(|addr| socket_addr_scope_rank(*addr, interfaces, peer_ip));
+    }
     let mut ordered = Vec::with_capacity(candidates.len());
-    for index in 0..v4.len().max(v6.len()) {
-        for (family, cursor) in [&v4, &v6].into_iter().zip(cursors) {
-            if index < family.len() {
-                ordered.push(family[(cursor % family.len() + index) % family.len()]);
+    for [v4, v6] in tiers {
+        for index in 0..v4.len().max(v6.len()) {
+            for (family, cursor) in [&v4, &v6].into_iter().zip(cursors) {
+                if index < family.len() {
+                    ordered.push(family[(cursor % family.len() + index) % family.len()]);
+                }
             }
         }
     }
     ordered.into_iter().take(limit).collect()
+}
+
+#[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+#[doc(hidden)]
+pub fn verify_private_lan_anti_starvation_invariants() {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use netwatch::interfaces::{Interface, InterfaceKind, InterfaceSpec, IpNet, Ipv4Net};
+
+    fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddr {
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), port))
+    }
+
+    let now = Instant::now();
+    let overlay = v4(100, 64, 0, 2, 4000);
+    let wg_overlay = v4(10, 9, 0, 2, 4000);
+    let public = v4(93, 184, 216, 9, 4000);
+    let private_lan = v4(192, 168, 1, 20, 4000);
+    let docker_bridge = v4(172, 17, 0, 1, 4000);
+    let local_private = v4(192, 168, 1, 10, 5000);
+    let local_overlay = v4(100, 64, 0, 1, 5000);
+
+    let wg_state = InterfaceState::from_interfaces(
+        vec![
+            Interface::from_spec(InterfaceSpec {
+                name: "wg0".to_string(),
+                description: Some("WireGuard Tunnel".to_string()),
+                index: 9,
+                is_up: true,
+                addrs: vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(10, 9, 0, 1), 24).unwrap())],
+                kind: InterfaceKind::Tunnel,
+                ..Default::default()
+            }),
+            Interface::from_spec(InterfaceSpec {
+                name: "docker0".to_string(),
+                index: 5,
+                is_up: true,
+                addrs: vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(172, 17, 0, 1), 16).unwrap())],
+                kind: InterfaceKind::VirtualBridge,
+                ..Default::default()
+            }),
+            Interface::from_spec(InterfaceSpec {
+                name: "eth0".to_string(),
+                index: 2,
+                is_up: true,
+                addrs: vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 10), 24).unwrap())],
+                kind: InterfaceKind::Regular,
+                is_default_route: true,
+                ..Default::default()
+            }),
+        ],
+        Some("eth0".to_string()),
+    );
+
+    // 1. Probing order is PrivateLan (primary LAN before docker0) -> Public -> Overlay.
+    let known_all = BTreeSet::from([overlay, wg_overlay, public, docker_bridge, private_lan]);
+    let empty_direct = DirectPaths {
+        ready: Vec::new(),
+        good_udp: false,
+        good_private_lan_udp: false,
+        healthy_tcp: false,
+        verified: BTreeSet::new(),
+    };
+    let cond_all = ProbeConditions {
+        direct: &empty_direct,
+        interfaces: Some(&wg_state),
+        peer_ip: None,
+        refresh: [false, false],
+        adding_direct: false,
+        paused: [false, false],
+        now,
+    };
+    let mut probes = MemberUdpProbes::default();
+    let ordered = probes.known_targets(&known_all, &known_all, false, &cond_all);
+    assert_eq!(ordered[0], private_lan);
+    assert_eq!(ordered[1], docker_bridge);
+    assert_eq!(ordered[2], public);
+    assert!(ordered[3..].contains(&overlay) && ordered[3..].contains(&wg_overlay));
+
+    // 2. Direct TCP already healthy: PrivateLan UDP MUST still be probed; Overlay/wg0 MUST NOT.
+    let known_lan = BTreeSet::from([private_lan]);
+    let local_all = BTreeSet::from([local_private, local_overlay]);
+    let policy = MemberPathPolicy::new(None, |_| true);
+    let tcp_first = DirectPaths {
+        ready: vec![PathId::ZERO],
+        good_udp: false,
+        good_private_lan_udp: false,
+        healthy_tcp: true,
+        verified: BTreeSet::new(),
+    };
+    let cond_tcp = ProbeConditions {
+        direct: &tcp_first,
+        interfaces: Some(&wg_state),
+        peer_ip: Some(private_lan.ip()),
+        refresh: [false, false],
+        adding_direct: false,
+        paused: [false, false],
+        now,
+    };
+    assert!(cond_tcp.can_probe(&private_lan));
+    assert!(!cond_tcp.can_probe(&overlay));
+    assert!(!cond_tcp.can_probe(&wg_overlay));
+
+    let mut probes_tcp = MemberUdpProbes::default();
+    let client_input = PrivateLanRoundInput {
+        is_server: false,
+        local_all: &local_all,
+        announced: &[],
+        known_unverified: &known_lan,
+        advertised_remote: Some(&[private_lan]),
+        policy: &policy,
+    };
+    assert_eq!(
+        probes_tcp.pending_private_lan_families(&client_input, &cond_tcp),
+        [true, false]
+    );
+    let server_input = PrivateLanRoundInput {
+        is_server: true,
+        local_all: &local_all,
+        announced: &[],
+        known_unverified: &BTreeSet::new(),
+        advertised_remote: None,
+        policy: &policy,
+    };
+    assert_eq!(
+        probes_tcp.pending_private_lan_families(&server_input, &cond_tcp),
+        [true, false]
+    );
+    let tcp_targets = probes_tcp.known_targets(&known_lan, &BTreeSet::new(), false, &cond_tcp);
+    assert_eq!(tcp_targets, vec![private_lan]);
+
+    // 3. Overlay UDP (100.64.x.x or wg0) verified & healthy first: PrivateLan UDP MUST NOT starve.
+    for verified_overlay in [overlay, wg_overlay] {
+        let overlay_first = DirectPaths {
+            ready: vec![PathId::ZERO],
+            good_udp: true,
+            good_private_lan_udp: false,
+            healthy_tcp: false,
+            verified: BTreeSet::from([verified_overlay]),
+        };
+        let cond_overlay = ProbeConditions {
+            direct: &overlay_first,
+            interfaces: Some(&wg_state),
+            peer_ip: Some(private_lan.ip()),
+            refresh: [false, false],
+            adding_direct: false,
+            paused: [false, false],
+            now,
+        };
+        assert!(cond_overlay.can_probe(&private_lan));
+        let mut probes_ov = MemberUdpProbes::default();
+        let srv_in = PrivateLanRoundInput {
+            is_server: true,
+            local_all: &local_all,
+            announced: &[local_overlay],
+            known_unverified: &BTreeSet::new(),
+            advertised_remote: None,
+            policy: &policy,
+        };
+        assert_eq!(
+            probes_ov.pending_private_lan_families(&srv_in, &cond_overlay),
+            [true, false]
+        );
+        let server_ads = probes_ov.server_advertisements(
+            local_all.clone(),
+            &[local_overlay],
+            &cond_overlay,
+        );
+        assert!(server_ads.contains(&local_private));
+        let targets =
+            probes_ov.known_targets(&known_lan, &BTreeSet::new(), false, &cond_overlay);
+        assert_eq!(targets, vec![private_lan]);
+        probes_ov.probe_started(private_lan, now, false);
+        assert!(
+            probes_ov
+                .known_targets(&known_lan, &BTreeSet::new(), false, &cond_overlay)
+                .is_empty()
+        );
+    }
+
+    // 4. Candidate window prioritizes primary PrivateLan (192.168.1.10) over docker0 (172.17.0.1)
+    //    and both over Public & Overlay, even when limit is tight.
+    let mut all = BTreeSet::new();
+    for i in 1..=8 {
+        all.insert(v4(100, 64, 0, i, 4000));
+    }
+    let lan_primary = v4(192, 168, 1, 10, 4000);
+    let pub_a = v4(1, 1, 1, 1, 4000);
+    all.insert(lan_primary);
+    all.insert(docker_bridge);
+    all.insert(pub_a);
+    let window_one = member_candidate_window(&all, 1, [0, 0], Some(&wg_state), None);
+    assert_eq!(window_one, BTreeSet::from([lan_primary]));
+    // Same-subnet docker peer promotes docker_bridge to slot 1!
+    let window_docker = member_candidate_window(
+        &all,
+        1,
+        [0, 0],
+        Some(&wg_state),
+        Some(IpAddr::V4(Ipv4Addr::new(172, 17, 0, 99))),
+    );
+    assert_eq!(window_docker, BTreeSet::from([docker_bridge]));
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(not(wasm_browser))]
+    #[test]
+    fn address_scope_and_private_lan_anti_starvation() {
+        super::verify_private_lan_anti_starvation_invariants();
+    }
 }

@@ -603,15 +603,21 @@ async fn watch(
         }
         let mut previous = BTreeSet::new();
         loop {
-            let current: BTreeSet<_> = candidates
+            let current_ordered: Vec<_> = candidates
                 .local_addresses(candidates.direct)
                 .filter(|address| candidates.permits(&TransportAddr::Custom(address.clone())))
                 .collect();
             #[cfg(feature = "miopunch-test-hooks")]
-            let current = if candidates.endpoint.inner.static_config.suppress_member_direct_announcements {
-                BTreeSet::new()
-            } else { current };
-            let added: Vec<_> = current.difference(&previous).cloned().collect();
+            let current_ordered = if candidates.endpoint.inner.static_config.suppress_member_direct_announcements {
+                Vec::new()
+            } else {
+                current_ordered
+            };
+            let current: BTreeSet<_> = current_ordered.iter().cloned().collect();
+            let added: Vec<_> = current_ordered
+                .into_iter()
+                .filter(|address| !previous.contains(address))
+                .collect();
             if !added.is_empty() || previous.is_empty() {
                 // Stream credit backpressure must not retire the complete
                 // candidate set or the watcher for later updates.

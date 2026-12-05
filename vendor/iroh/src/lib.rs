@@ -292,6 +292,20 @@ pub use iroh_dns::endpoint_info;
 pub use iroh_relay::{RelayConfig, RelayMap};
 pub use n0_watcher::Watcher;
 pub use net_report::{NetReportConfig, TIMEOUT as NET_REPORT_TIMEOUT};
+pub use netwatch::AddressScope;
+
+/// Unified three-tier address scope classification, advertisement filtering, and
+/// interface-aware candidate ordering shared across native UDP, direct TCP, and diagnostics.
+pub mod address_scope {
+    #[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+    #[doc(hidden)]
+    pub use crate::socket::remote_map::verify_private_lan_anti_starvation_invariants;
+    pub use netwatch::interfaces::{
+        AddressScope, Interface, InterfaceKind, InterfaceSpec, LocalCandidate,
+        State as InterfaceState, classify_ip_scope, is_advertisable_ip, socket_addr_scope_rank,
+        sort_socket_addrs_by_scope,
+    };
+}
 
 #[cfg(feature = "unstable-net-report")]
 pub mod unstable_net_report {

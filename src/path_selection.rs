@@ -348,7 +348,7 @@ struct MemberCandidate {
     is_suspect: bool,
     is_direct: bool,
     is_tcp: bool,
-    is_private: bool,
+    address_scope: Option<iroh::AddressScope>,
     remote_ip: Option<IpAddr>,
     rtt: Duration,
     baseline_rtt: Duration,
@@ -359,17 +359,16 @@ struct MemberCandidate {
     pto_count: u32,
 }
 
+impl MemberCandidate {
+    fn is_private_lan(&self) -> bool {
+        self.address_scope == Some(iroh::AddressScope::PrivateLan)
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct MemberDecision {
     switch_to: Option<usize>,
     stream_indices: Vec<usize>,
-}
-
-fn is_local_or_private_ip(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unicast_link_local() || v6.is_unique_local(),
-    }
 }
 
 fn member_remote_socket_addr(path: &FourTuple) -> (Option<SocketAddr>, bool) {
@@ -394,10 +393,12 @@ fn compare_initial_candidates(a: &MemberCandidate, b: &MemberCandidate) -> std::
     if a.tier != b.tier {
         return a.tier.cmp(&b.tier);
     }
-    if a.is_direct && b.is_direct && a.is_private != b.is_private {
+    if a.is_direct && b.is_direct && a.address_scope != b.address_scope {
         let diff = (a.biased_baseline_ns - b.biased_baseline_ns).abs();
-        if diff <= PRIVATE_SCOPE_TIE_NS {
-            return b.is_private.cmp(&a.is_private);
+        if diff <= PRIVATE_SCOPE_TIE_NS
+            && let (Some(sa), Some(sb)) = (a.address_scope, b.address_scope)
+        {
+            return sa.cmp(&sb);
         }
     }
     a.biased_baseline_ns
@@ -589,8 +590,8 @@ fn evaluate_member_fusion(
             let margin_ns = baseline_upgrade_margin(current.baseline_rtt).as_nanos() as i128;
             let lan_over_hairpin = best.is_direct
                 && current.is_direct
-                && best.is_private
-                && !current.is_private
+                && best.is_private_lan()
+                && !current.is_private_lan()
                 && best.biased_baseline_ns
                     <= current.biased_baseline_ns.saturating_add(PRIVATE_SCOPE_TIE_NS);
             let major_baseline_win =
@@ -626,7 +627,7 @@ fn evaluate_member_fusion(
     if effective.is_direct && effective.tier == best.tier {
         let has_healthy_private = healthy
             .iter()
-            .any(|c| c.is_direct && c.tier == effective.tier && !is_degraded(c) && c.is_private);
+            .any(|c| c.is_direct && c.tier == effective.tier && !is_degraded(c) && c.is_private_lan());
         let mut eligible: Vec<&MemberCandidate> = healthy
             .iter()
             .copied()
@@ -635,7 +636,7 @@ fn evaluate_member_fusion(
                     && c.tier == effective.tier
                     && c.is_tcp == effective.is_tcp
                     && !is_degraded(c)
-                    && (!has_healthy_private || c.is_private)
+                    && (!has_healthy_private || c.is_private_lan())
             })
             .collect();
         eligible.sort_unstable_by(|a, b| compare_initial_candidates(a, b));
@@ -694,7 +695,7 @@ impl QualityPathSelector {
             let (remote_sa, is_tcp) = member_remote_socket_addr(network_path);
             let remote_ip = remote_sa.map(|sa| sa.ip());
             let is_ipv6 = remote_ip.is_some_and(|ip| ip.is_ipv6());
-            let is_private = remote_ip.is_some_and(is_local_or_private_ip);
+            let address_scope = remote_ip.and_then(|ip| context.classify_ip_scope(ip));
             let is_direct = !self.carriers.is_relay(network_path);
             let baseline_rtt = stats.min_rtt.unwrap_or(stats.rtt);
             let biased_baseline_ns = (baseline_rtt.as_nanos() as i128)
@@ -715,7 +716,7 @@ impl QualityPathSelector {
                 is_suspect: psds[index].is_suspect(),
                 is_direct,
                 is_tcp,
-                is_private,
+                address_scope,
                 remote_ip,
                 rtt: stats.rtt,
                 baseline_rtt,
@@ -774,7 +775,7 @@ mod member_fusion_selector_tests {
             is_suspect: false,
             is_direct: true,
             is_tcp,
-            is_private: is_local_or_private_ip(ip),
+            address_scope: iroh::address_scope::classify_ip_scope(ip),
             remote_ip: Some(ip),
             rtt: Duration::from_millis(rtt_ms),
             baseline_rtt: baseline,
@@ -797,7 +798,7 @@ mod member_fusion_selector_tests {
             is_suspect: false,
             is_direct: false,
             is_tcp: false,
-            is_private: false,
+            address_scope: None,
             remote_ip: None,
             rtt,
             baseline_rtt: rtt,
@@ -1085,5 +1086,45 @@ mod member_fusion_selector_tests {
         let tcp_tie = make_candidate(1, 2, v4, true, 10, 10);
         let d_tie = evaluate_member_fusion(&mut mem, 31, 0, t0, &[udp_tie, tcp_tie]);
         assert_eq!(d_tie.switch_to, Some(1));
+    }
+
+    #[test]
+    fn overlay_100_64_is_classified_as_overlay_and_loses_tie_to_private_lan_and_public() {
+        let mut mem = MemberFusionMemory::default();
+        let t0 = Instant::now();
+        let lan_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let public_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 10));
+        let overlay_ip = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10));
+
+        let lan = make_candidate(0, 1, lan_ip, false, 5, 5);
+        let public = make_candidate(1, 2, public_ip, false, 5, 5);
+        let overlay = make_candidate(2, 3, overlay_ip, false, 5, 5);
+
+        assert_eq!(lan.address_scope, Some(iroh::AddressScope::PrivateLan));
+        assert_eq!(public.address_scope, Some(iroh::AddressScope::Public));
+        assert_eq!(overlay.address_scope, Some(iroh::AddressScope::Overlay));
+
+        // PrivateLan beats Overlay within tie window.
+        let d1 = evaluate_member_fusion(&mut mem, 40, 0, t0, &[overlay.clone(), lan.clone()]);
+        assert_eq!(d1.switch_to, Some(lan.index));
+
+        // Public beats Overlay within tie window.
+        let d2 = evaluate_member_fusion(&mut mem, 41, 0, t0, &[overlay.clone(), public.clone()]);
+        assert_eq!(d2.switch_to, Some(public.index));
+
+        // Current on Overlay stably upgrades to PrivateLan once PrivateLan appears.
+        let mut overlay_cur = overlay;
+        overlay_cur.is_current = true;
+        let lan_new = make_candidate(1, 4, lan_ip, false, 6, 6);
+        let d3 = evaluate_member_fusion(&mut mem, 42, 0, t0, &[overlay_cur.clone(), lan_new.clone()]);
+        assert_eq!(d3.switch_to, None);
+        let d4 = evaluate_member_fusion(
+            &mut mem,
+            42,
+            0,
+            t0 + BASELINE_UPGRADE_UP_DELAY + Duration::from_millis(1),
+            &[overlay_cur, lan_new],
+        );
+        assert_eq!(d4.switch_to, Some(1));
     }
 }

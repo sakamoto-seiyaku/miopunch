@@ -39,10 +39,7 @@ use n0_future::{
 use n0_watcher::{self, Watchable, Watcher};
 use netwatch::netmon;
 #[cfg(not(wasm_browser))]
-use netwatch::{
-    interfaces::{IpNet, Ipv6AddrFlags},
-    ip::LocalAddresses,
-};
+use netwatch::interfaces::{IpNet, Ipv6AddrFlags};
 use noq::{
     NetworkChangeHint, TokenStore,
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
@@ -1656,38 +1653,62 @@ impl EndpointInner {
         self.udp_local_candidates(iroh_relay::ObservationFamily::Ipv4)
     }
 
+    /// Returns the latest interface snapshot observed by this endpoint.
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn interfaces_state(&self) -> netwatch::interfaces::State {
+        self.local_interfaces_watcher.clone().get()
+    }
+
+    /// Classifies an IP address into the unified three-tier [`netwatch::AddressScope`]
+    /// using this endpoint's live interface snapshot (detecting local virtual tunnels).
+    pub(crate) fn classify_ip_scope(&self, ip: IpAddr) -> Option<netwatch::AddressScope> {
+        #[cfg(not(wasm_browser))]
+        {
+            self.interfaces_state().classify_remote_ip_scope(ip)
+        }
+        #[cfg(wasm_browser)]
+        {
+            netwatch::interfaces::classify_ip_scope(ip)
+        }
+    }
+
     #[cfg(not(wasm_browser))]
     pub(crate) fn udp_local_candidates(
         &self,
         family: iroh_relay::ObservationFamily,
     ) -> Vec<SocketAddr> {
         let interfaces = self.local_interfaces_watcher.clone().get();
-        let local_ips = if interfaces.local_addresses.regular.is_empty() {
-            &interfaces.local_addresses.loopback
-        } else {
-            &interfaces.local_addresses.regular
-        };
-        self.sock
+        let ordered_ips = interfaces.ordered_local_ips();
+        let mut seen = std::collections::HashSet::new();
+        let mut candidates = Vec::new();
+        for addr in self
+            .sock
             .ip_local_addrs()
             .into_iter()
             .filter(|addr| family.matches(*addr) && addr.port() != 0)
-            .flat_map(|addr| {
-                if addr.ip().is_unspecified() {
-                    local_ips
-                        .iter()
-                        .copied()
-                        .filter(|ip| {
-                            ip.is_ipv6() == (family == iroh_relay::ObservationFamily::Ipv6)
-                        })
-                        .map(|ip| SocketAddr::new(ip, addr.port()))
-                        .collect::<Vec<_>>()
-                } else {
-                    vec![addr]
+        {
+            if addr.ip().is_unspecified() {
+                for ip in ordered_ips.iter().copied().filter(|ip| {
+                    ip.is_ipv6() == (family == iroh_relay::ObservationFamily::Ipv6)
+                        && netwatch::interfaces::is_advertisable_ip(*ip)
+                }) {
+                    let candidate = SocketAddr::new(ip, addr.port());
+                    if seen.insert(candidate) {
+                        candidates.push(candidate);
+                    }
                 }
-            })
-            .filter(|addr| !addr.ip().is_unspecified() && !addr.ip().is_multicast())
-            .take(64)
-            .collect()
+            } else if netwatch::interfaces::is_advertisable_ip(addr.ip()) {
+                let candidate = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+                if seen.insert(candidate) {
+                    candidates.push(candidate);
+                }
+            }
+            if candidates.len() >= 64 {
+                candidates.truncate(64);
+                break;
+            }
+        }
+        candidates
     }
 
     #[cfg(not(wasm_browser))]
@@ -2594,10 +2615,15 @@ impl EndpointInner {
 
         let direct_addrs = DiscoveredDirectAddrs::default();
 
+        let network_monitor = netmon::Monitor::new()
+            .await
+            .map_err(|err| e!(BindError::CreateNetmonMonitor, anyerr!(err)))?;
+
         let remote_map = {
             let mut map = RemoteMap::new(
                 metrics.socket.clone(),
                 direct_addrs.addrs.watch(),
+                network_monitor.interface_state(),
                 address_lookup.clone(),
                 shutdown_token.child_token(),
                 path_selector,
@@ -2613,10 +2639,6 @@ impl EndpointInner {
         };
 
         let home_relay_watch = transports.home_relay_watch();
-
-        let network_monitor = netmon::Monitor::new()
-            .await
-            .map_err(|err| e!(BindError::CreateNetmonMonitor, anyerr!(err)))?;
 
         let sock = Arc::new(Socket {
             remote_actors: remote_map.senders(),
@@ -3631,7 +3653,9 @@ impl Actor {
             .port_mapper
             .watch_external_address();
         let maybe_port_mapped = *portmap_watcher.borrow();
-        if let Some(portmap_ext) = maybe_port_mapped.map(SocketAddr::V4) {
+        if let Some(portmap_ext) = maybe_port_mapped.map(SocketAddr::V4)
+            && netwatch::interfaces::is_advertisable_ip(portmap_ext.ip())
+        {
             addrs
                 .entry(portmap_ext)
                 .or_insert((DirectAddrType::Portmapped, None));
@@ -3639,7 +3663,9 @@ impl Actor {
 
         // Next add STUN addresses from the net_report report.
         if let Some(net_report_report) = net_report_report {
-            if let Some(global_v4) = net_report_report.global_v4 {
+            if let Some(global_v4) = net_report_report.global_v4
+                && netwatch::interfaces::is_advertisable_ip(IpAddr::V4(*global_v4.ip()))
+            {
                 addrs
                     .entry(global_v4.into())
                     .or_insert((DirectAddrType::Qad, None));
@@ -3668,7 +3694,9 @@ impl Actor {
                         .or_insert((DirectAddrType::Qad4LocalPort, None));
                 }
             }
-            if let Some(global_v6) = net_report_report.global_v6 {
+            if let Some(global_v6) = net_report_report.global_v6
+                && netwatch::interfaces::is_advertisable_ip(IpAddr::V6(*global_v6.ip()))
+            {
                 addrs
                     .entry(global_v6.into())
                     .or_insert((DirectAddrType::Qad, None));
@@ -3731,22 +3759,16 @@ impl Actor {
         });
 
         // If a socket is bound to the unspecified address, create SocketAddrs for
-        // each local IP address by pairing it with the port the socket is bound on.
+        // each advertisable local IP address in unified AddressScope priority order.
+        // Never fall back to loopback, link-local, or 198.18.0.0/15 for automatic discovery.
         if local_addrs
             .iter()
             .any(|(_, local)| local.ip().is_unspecified())
         {
-            let LocalAddresses {
-                regular: mut ips,
-                loopback,
-            } = self.local_interfaces_watcher.get().local_addresses;
-            if ips.is_empty() && addrs.is_empty() {
-                // Include loopback addresses only if there are no other interfaces
-                // or public addresses, this allows testing offline.
-                ips = loopback;
-            }
-
-            for ip in ips {
+            for ip in netmon_state.ordered_local_ips() {
+                if !netwatch::interfaces::is_advertisable_ip(ip) {
+                    continue;
+                }
                 let port_if_unspecified = match ip {
                     IpAddr::V4(_) => has_ipv4_unspecified,
                     IpAddr::V6(_) => has_ipv6_unspecified,
@@ -3759,9 +3781,13 @@ impl Actor {
             }
         }
 
-        // If a socket is bound to a specific address, add it.
+        // If a socket is explicitly bound to a specific address (including explicit
+        // loopback binds used by local tests), keep it unless it is a forbidden
+        // link-local or benchmark address.
         for (bound, local) in local_addrs {
             if !bound.ip().is_unspecified()
+                && (netwatch::interfaces::is_advertisable_ip(local.ip())
+                    || local.ip().is_loopback())
                 && network::has_binding(&netmon_state, local.ip())
             {
                 let flags = find_flags(&netmon_state, local.ip());
