@@ -15,7 +15,18 @@ do not build a second persistent dependency graph.
 
 Select the package with `-p`, the target with `--lib`, `--bin` or `--test`, and
 only the required features. Use the full workspace only for a cross-package
-change or explicit acceptance requirement.
+change or explicit acceptance requirement. When verifying multiple test targets
+under the same feature set, pass all `--lib` and `--test <name>` flags in a
+single `cargo_cache.py run` invocation rather than splitting them into separate
+sequential Cargo commands.
+
+Never alternate `cargo` invocations from two worktrees whose workspace path or
+path-dependency sources (`vendor/*` or root library crates) differ against the
+same `target/`. Cargo keys `.fingerprint` metadata on workspace paths and
+dependency mtimes/hashes, so alternating worktrees invalidates the dependency
+chain on every lock handoff (`rebuilt >= 8` ping-pong). Parallelize read-only
+scouting, no-Cargo code drafting in worktrees, and read-only reviews freely; run
+Cargo compilation and tests on one unified working tree per wave.
 
 The root package contains the SDK and its test CLI. The auxiliary programs
 are explicit targets of `miopunch-native-tools`, outside the default root test
