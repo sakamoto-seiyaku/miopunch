@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import nsh_windows_e2e as e2e
 import nsh_windows_ops as ops
 
 
@@ -71,6 +72,57 @@ class NshWindowsOpsTests(unittest.TestCase):
         self.assertEqual(summary["transport"], "udp")
         self.assertEqual(summary["pathSwitches"], 1)
         self.assertEqual(summary["minRttUs"], 2100)
+
+    def test_ui_helpers_and_json_parser(self):
+        ps = ops.build_ui_helpers_ps()
+        self.assertIn("TreeWalker]::RawViewWalker", ps)
+        self.assertIn("PrintWindow", ps)
+        self.assertIn("NativeWindowHandle", ps)
+        self.assertIn("ProcessIdProperty", ps)
+        parsed = ops.parse_exec_ps_json(
+            {"exit": 0, "stdout": "noise\n{\"host\":\"main\",\"ok\":true}\n", "stderr": ""},
+            "main",
+        )
+        self.assertEqual(parsed, {"host": "main", "ok": True})
+        with self.assertRaises(RuntimeError):
+            ops.parse_exec_ps_json({"exit": 1, "stdout": "", "stderr": "boom"}, "laptop")
+
+    def test_e2e_scenario_parsing_and_run_dir_rotation(self):
+        self.assertEqual(e2e.parse_scenarios("core"), ["link", "clipboard", "files", "input"])
+        self.assertEqual(e2e.parse_scenarios("all"), ["link", "clipboard", "files", "input", "stream"])
+        self.assertEqual(e2e.parse_scenarios("clipboard,link,clipboard"), ["clipboard", "link"])
+        with self.assertRaises(ValueError):
+            e2e.parse_scenarios("unknown")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dirs = []
+            for _ in range(5):
+                d = e2e.allocate_run_dir(root, keep=3)
+                dirs.append(d)
+            remaining = [p for p in root.iterdir() if p.is_dir() and p.name.startswith("win-e2e-")]
+            self.assertEqual(len(remaining), 3)
+            self.assertIn(dirs[-1], remaining)
+
+    def test_anchor_skips_diagnostic_strip_and_stdin_uses_readline(self):
+        self.assertIn("ReadLine()", ops.STDIN_RUNNER_COMMAND)
+        dump = {
+            "texts": [
+                "链路：会话 1/2 · LAPTOP 直连 · 内网（private-lan）",
+                "DESKTOP-NENAA6F",
+                "Ping",
+                "LAPTOP",
+                "Ping",
+            ]
+        }
+        self.assertEqual(e2e._find_anchor(dump, "LAPTOP"), "LAPTOP")
+        stream_dump = {
+            "texts": [
+                "链路：会话 1/2 · LAPTOP 直连",
+                "MAIN · 246a2eae62b0",
+                "LAPTOP · 562d9f1a0c10",
+            ]
+        }
+        self.assertEqual(e2e._find_anchor(stream_dump, "LAPTOP"), "LAPTOP · 562d9f1a0c10")
 
 
 if __name__ == "__main__":

@@ -76,7 +76,32 @@ SSH hosts (`laptop`, `u22sz`) with prefix-matchable command shapes.
    Key structured events in `link-*.log`: `member-path`,
    `link-throughput`, `clipboard_file_failure`, `desktop_input_perf_tx` / `rx`.
 
-7. **Run UIAutomation / Clipboard / OLE COM PowerShell (`BypassSandbox: true`)**:
+7. **Inspect, click, or screenshot the live Session-1 UI (`BypassSandbox: true`)**:
+   ```sh
+   rtk proxy python3 scripts/nsh_windows_ops.py ui dump --host main
+   rtk proxy python3 scripts/nsh_windows_ops.py ui click --host main --text "链路信息"
+   rtk proxy python3 scripts/nsh_windows_ops.py ui click --host main --text "Ping" --after "LAPTOP"
+   rtk proxy python3 scripts/nsh_windows_ops.py ui screenshot --host main --out .artifacts/runs/main.png
+   ```
+   Uses `TreeWalker::RawViewWalker` + `InvokePattern`/`SelectionItemPattern` inside
+   interactive Console `Session 1` with `-Sta` and UTF-8 BOM. Use `--after <anchor>`
+   to disambiguate per-peer buttons when multiple devices are listed.
+
+8. **Run reusable dual-machine E2E feature debugging scenarios (`BypassSandbox: true`)**:
+   ```sh
+   rtk proxy python3 scripts/nsh_windows_e2e.py --pair main-laptop --scenario all --stream-host peer --file-mb 16 --screenshots
+   # Single-feature iteration (optionally chained with deploy/restart, or --reverse to swap direction):
+   rtk proxy python3 scripts/nsh_windows_e2e.py --pair main-laptop --deploy --release --scenario clipboard --file-mb 64
+   ```
+   Supported `--scenario` values: `link`, `clipboard`, `files`, `input`, `stream`,
+   `core` (`link,clipboard,files,input`), `all` (`core + stream`), or comma-separated
+   subsets. Pass `--stream-host peer` when the peer owns the AMD AMF hardware
+   encoder (`platform/windows-media/native/ffmpeg_bridge.c` currently encodes via
+   `*_amf`, while decoding uses generic `d3d11va` on AMD/NVIDIA/Intel). Results,
+   logs, and screenshots automatically rotate inside `.artifacts/runs/win-e2e-*`
+   (latest 3 kept).
+
+9. **Run ad-hoc UIAutomation / Clipboard / OLE COM PowerShell (`BypassSandbox: true`)**:
    ```sh
    rtk proxy python3 scripts/nsh_windows_ops.py exec-ps --host laptop --session1 --sta --script /path/to/probe.ps1
    ```
@@ -84,10 +109,10 @@ SSH hosts (`laptop`, `u22sz`) with prefix-matchable command shapes.
    interactive Console `Session 1`, deletes the temporary Scheduled Task
    registration in `finally`, and cleans up staged files.
 
-8. **Clean shutdown**:
-   ```sh
-   rtk proxy python3 scripts/nsh_windows_ops.py stop --pair main-laptop
-   ```
+10. **Clean shutdown**:
+    ```sh
+    rtk proxy python3 scripts/nsh_windows_ops.py stop --pair main-laptop
+    ```
 
 ## Hard Windows Invariants (Why Direct SSH Commands Fail)
 

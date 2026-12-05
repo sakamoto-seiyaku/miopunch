@@ -224,7 +224,7 @@ STDIN_RUNNER_COMMAND = (
     "$OutputEncoding=[Text.Encoding]::UTF8;"
     "$ErrorActionPreference='Stop';"
     "$ProgressPreference='SilentlyContinue';"
-    "$b=[Console]::In.ReadToEnd().Trim();"
+    "$b=[Console]::In.ReadLine().Trim();"
     "$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b));"
     "& ([scriptblock]::Create($s))"
 )
@@ -251,16 +251,42 @@ def run_powershell(
         cmd = ["rtk", "proxy", str(WSL_POWERSHELL), *ps_args]
     else:
         assert target.ssh_host is not None
-        cmd = ["rtk", "proxy", "ssh", *SSH_OPTIONS, target.ssh_host, "powershell.exe", *ps_args]
-    return subprocess.run(
-        cmd,
-        input=payload_b64,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-    )
+        cmd = [
+            "rtk",
+            "proxy",
+            "ssh",
+            *SSH_OPTIONS,
+            "-o",
+            "ServerAliveInterval=10",
+            "-o",
+            "ServerAliveCountMax=2",
+            target.ssh_host,
+            "powershell.exe",
+            *ps_args,
+        ]
+    attempts = 3 if target.transport == "ssh" else 1
+    proc: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(attempts):
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=payload_b64,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(1.5)
+            continue
+        if proc.returncode != 255 or attempt + 1 >= attempts:
+            return proc
+        time.sleep(1.5)
+    assert proc is not None
+    return proc
 
 
 def run_powershell_json(target: WindowsTarget, script: str, *, sta: bool = False, timeout: int = 120) -> dict:
@@ -881,6 +907,339 @@ try {{
     return run_powershell_json(target, runner, timeout=timeout + 20)
 
 
+def build_ui_helpers_ps() -> str:
+    return r"""
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class MioWin32Ui {
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+}
+"@ -ErrorAction SilentlyContinue
+
+function Get-MioCubeMainWindow([string]$windowContains = $null) {
+    $procs = @(Get-Process -Name 'MioCube-Onboarding' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Sort-Object StartTime -Descending)
+    if ($procs.Count -eq 0) {
+        throw 'no running MioCube-Onboarding window found in Session 1'
+    }
+    $p = $procs[0]
+    $cond = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ProcessIdProperty,
+        [int]$p.Id
+    )
+    $wins = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+        [System.Windows.Automation.TreeScope]::Children,
+        $cond
+    )
+    $chosen = $null
+    if (-not [string]::IsNullOrEmpty($windowContains)) {
+        for ($i = 0; $i -lt $wins.Count; $i++) {
+            $cand = $wins.Item($i)
+            $t = ''
+            try { $t = [string]$cand.Current.Name } catch {}
+            if ($t.Contains($windowContains)) {
+                $chosen = $cand
+                break
+            }
+        }
+        if ($null -eq $chosen) {
+            throw "no MioCube window matching '$windowContains' found for pid $($p.Id)"
+        }
+    } else {
+        for ($i = 0; $i -lt $wins.Count; $i++) {
+            $cand = $wins.Item($i)
+            $t = ''
+            try { $t = [string]$cand.Current.Name } catch {}
+            if ($t -eq 'MioCube') {
+                $chosen = $cand
+                break
+            }
+        }
+        if ($null -eq $chosen) {
+            for ($i = 0; $i -lt $wins.Count; $i++) {
+                $cand = $wins.Item($i)
+                $t = ''
+                try { $t = [string]$cand.Current.Name } catch {}
+                if (-not $t.Contains('桌面串流')) {
+                    $chosen = $cand
+                    break
+                }
+            }
+        }
+        if ($null -eq $chosen) {
+            $chosen = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+        }
+    }
+    if ($null -eq $chosen) {
+        throw "AutomationElement lookup failed for pid $($p.Id)"
+    }
+    $hwnd = [IntPtr]$chosen.Current.NativeWindowHandle
+    if ($hwnd -eq [IntPtr]::Zero) {
+        $hwnd = $p.MainWindowHandle
+    }
+    [MioWin32Ui]::ShowWindow($hwnd, 9) | Out-Null
+    [MioWin32Ui]::SetForegroundWindow($hwnd) | Out-Null
+    Start-Sleep -Milliseconds 150
+    return @{ Proc = $p; Root = $chosen; Hwnd = $hwnd; Title = [string]$chosen.Current.Name }
+}
+
+function Walk-UiElements([System.Windows.Automation.AutomationElement]$root) {
+    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+    $list = New-Object System.Collections.Generic.List[object]
+    $stack = New-Object System.Collections.Generic.Stack[System.Windows.Automation.AutomationElement]
+    $stack.Push($root)
+    $visited = 0
+    while ($stack.Count -gt 0 -and $visited -lt 2500) {
+        $el = $stack.Pop()
+        $visited++
+        try {
+            $name = [string]$el.Current.Name
+            $ctype = if ($el.Current.ControlType) { $el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '' } else { '' }
+            $rect = $el.Current.BoundingRectangle
+            $canInvoke = $false
+            $canSelect = $false
+            try { $canInvoke = [bool]$el.GetCurrentPropertyValue([System.Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty) } catch {}
+            try { $canSelect = [bool]$el.GetCurrentPropertyValue([System.Windows.Automation.AutomationElement]::IsSelectionItemPatternAvailableProperty) } catch {}
+            $rObj = if ([double]::IsInfinity($rect.Left) -or [double]::IsNaN($rect.Left)) {
+                $null
+            } else {
+                [ordered]@{
+                    x = [int][Math]::Round($rect.Left)
+                    y = [int][Math]::Round($rect.Top)
+                    w = [int][Math]::Round($rect.Width)
+                    h = [int][Math]::Round($rect.Height)
+                }
+            }
+            [void]$list.Add([pscustomobject]@{
+                Element = $el
+                Name = $name
+                ControlType = $ctype
+                CanInvoke = $canInvoke
+                CanSelect = $canSelect
+                Rect = $rObj
+            })
+        } catch {}
+        $children = New-Object System.Collections.Generic.List[System.Windows.Automation.AutomationElement]
+        try {
+            $child = $walker.GetFirstChild($el)
+            while ($null -ne $child) {
+                [void]$children.Add($child)
+                $child = $walker.GetNextSibling($child)
+            }
+        } catch {}
+        for ($i = $children.Count - 1; $i -ge 0; $i--) {
+            $stack.Push($children[$i])
+        }
+    }
+    return $list
+}
+"""
+
+
+def parse_exec_ps_json(result: dict, host: str) -> dict:
+    if int(result.get("exit") or 0) != 0:
+        raise RuntimeError(
+            f"[{host}] Session-1 PS failed (exit={result.get('exit')}): "
+            f"{result.get('stderr') or result.get('stdout') or ''}"
+        )
+    stdout = result.get("stdout") or ""
+    lines = [line.strip() for line in stdout.splitlines() if line.strip().startswith("{")]
+    if not lines:
+        raise RuntimeError(f"[{host}] expected JSON output from Session-1 PS, got: {stdout!r}")
+    return json.loads(lines[-1])
+
+
+def ui_dump(
+    target: WindowsTarget,
+    *,
+    window_contains: str | None = None,
+    timeout: int = 45,
+) -> dict:
+    win_expr = ps_quote(window_contains) if window_contains else "$null"
+    body = build_ui_helpers_ps() + f"""
+$w = Get-MioCubeMainWindow {win_expr}
+$items = Walk-UiElements $w.Root
+$rect = New-Object MioWin32Ui+RECT
+[void][MioWin32Ui]::GetWindowRect($w.Hwnd, [ref]$rect)
+$controls = @()
+$texts = @()
+foreach ($it in $items) {{
+    $n = ($it.Name -replace "\\r?\\n", " ").Trim()
+    if (-not $n) {{ continue }}
+    $texts += $n
+    $controls += [ordered]@{{
+        name = $n
+        controlType = $it.ControlType
+        canInvoke = $it.CanInvoke
+        canSelect = $it.CanSelect
+        rect = $it.Rect
+    }}
+}}
+[ordered]@{{
+    host = {ps_quote(target.name)}
+    pid = $w.Proc.Id
+    windowTitle = $w.Title
+    rect = [ordered]@{{
+        x = $rect.Left
+        y = $rect.Top
+        w = $rect.Right - $rect.Left
+        h = $rect.Bottom - $rect.Top
+    }}
+    controlCount = $controls.Count
+    texts = $texts
+    controls = $controls
+}} | ConvertTo-Json -Compress -Depth 5
+"""
+    res = exec_ps_on_host(target, body, session1=True, sta=True, timeout=timeout)
+    return parse_exec_ps_json(res, target.name)
+
+
+def ui_click(
+    target: WindowsTarget,
+    *,
+    text: str,
+    contains: bool = False,
+    after_text: str | None = None,
+    after_exact: bool = False,
+    window_contains: str | None = None,
+    index: int = 0,
+    timeout: int = 45,
+) -> dict:
+    after_expr = ps_quote(after_text) if after_text else "$null"
+    win_expr = ps_quote(window_contains) if window_contains else "$null"
+    contains_expr = "$true" if contains else "$false"
+    after_exact_expr = "$true" if after_exact else "$false"
+    body = build_ui_helpers_ps() + f"""
+$needle = {ps_quote(text)}
+$contains = {contains_expr}
+$afterText = {after_expr}
+$afterExact = {after_exact_expr}
+$targetIndex = {int(index)}
+$w = Get-MioCubeMainWindow {win_expr}
+$items = Walk-UiElements $w.Root
+$seenAfter = [string]::IsNullOrEmpty($afterText)
+$matches = @()
+foreach ($it in $items) {{
+    $n = ($it.Name -replace "\\r?\\n", " ").Trim()
+    if (-not $n) {{ continue }}
+    if (-not $seenAfter) {{
+        $anchorHit = if ($afterExact) {{ $n -eq $afterText }} else {{ $n.Contains($afterText) }}
+        if ($anchorHit) {{ $seenAfter = $true }}
+        continue
+    }}
+    $hit = if ($contains) {{ $n.Contains($needle) }} else {{ $n -eq $needle }}
+    if ($hit) {{ $matches += $it }}
+}}
+if ($matches.Count -eq 0 -and -not [string]::IsNullOrEmpty($afterText)) {{
+    throw "UI control not found after '$afterText': $needle"
+}}
+if ($matches.Count -le $targetIndex) {{
+    throw "UI control not found (matches=$($matches.Count), index=$targetIndex): $needle"
+}}
+$chosen = $matches[$targetIndex]
+$method = $null
+if ($chosen.CanInvoke) {{
+    $pat = $chosen.Element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+    $pat.Invoke()
+    $method = 'invoke'
+}} elseif ($chosen.CanSelect) {{
+    $pat = $chosen.Element.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+    $pat.Select()
+    $method = 'select'
+}} elseif ($chosen.Rect -and $chosen.Rect.w -gt 0 -and $chosen.Rect.h -gt 0) {{
+    $cx = $chosen.Rect.x + [int]($chosen.Rect.w / 2)
+    $cy = $chosen.Rect.y + [int]($chosen.Rect.h / 2)
+    [MioWin32Ui]::SetCursorPos($cx, $cy) | Out-Null
+    Start-Sleep -Milliseconds 60
+    [MioWin32Ui]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    [MioWin32Ui]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    $method = 'mouse'
+}} else {{
+    throw "UI control '$($chosen.Name)' has no Invoke/Select pattern or valid rect"
+}}
+Start-Sleep -Milliseconds 200
+[ordered]@{{
+    host = {ps_quote(target.name)}
+    clicked = ($chosen.Name -replace "\\r?\\n", " ").Trim()
+    controlType = $chosen.ControlType
+    method = $method
+    matchCount = $matches.Count
+}} | ConvertTo-Json -Compress
+"""
+    res = exec_ps_on_host(target, body, session1=True, sta=True, timeout=timeout)
+    return parse_exec_ps_json(res, target.name)
+
+
+def ui_screenshot(
+    target: WindowsTarget,
+    *,
+    out_path: Path,
+    full_screen: bool = False,
+    window_contains: str | None = None,
+    timeout: int = 45,
+) -> dict:
+    full_expr = "$true" if full_screen else "$false"
+    win_expr = ps_quote(window_contains) if window_contains else "$null"
+    body = build_ui_helpers_ps() + f"""
+$fullScreen = {full_expr}
+$bmp = $null
+$rectObj = $null
+if ($fullScreen) {{
+    $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    $bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bmp.Size)
+    $g.Dispose()
+    $rectObj = [ordered]@{{ x = $bounds.Left; y = $bounds.Top; w = $bounds.Width; h = $bounds.Height }}
+}} else {{
+    $w = Get-MioCubeMainWindow {win_expr}
+    $r = New-Object MioWin32Ui+RECT
+    [void][MioWin32Ui]::GetWindowRect($w.Hwnd, [ref]$r)
+    $width = [Math]::Max(1, $r.Right - $r.Left)
+    $height = [Math]::Max(1, $r.Bottom - $r.Top)
+    $bmp = New-Object System.Drawing.Bitmap($width, $height)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $hdc = $g.GetHdc()
+    $printed = [MioWin32Ui]::PrintWindow($w.Hwnd, $hdc, 2)
+    $g.ReleaseHdc($hdc)
+    if (-not $printed) {{
+        $g.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
+    }}
+    $g.Dispose()
+    $rectObj = [ordered]@{{ x = $r.Left; y = $r.Top; w = $width; h = $height }}
+}}
+$ms = New-Object System.IO.MemoryStream
+$bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+$bytes = $ms.ToArray()
+$ms.Dispose()
+$bmp.Dispose()
+[ordered]@{{
+    host = {ps_quote(target.name)}
+    rect = $rectObj
+    bytes = $bytes.Length
+    pngBase64 = [Convert]::ToBase64String($bytes)
+}} | ConvertTo-Json -Compress
+"""
+    res = exec_ps_on_host(target, body, session1=True, sta=True, timeout=timeout)
+    data = parse_exec_ps_json(res, target.name)
+    png_bytes = base64.b64decode(data.pop("pngBase64"))
+    out_path = out_path.resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(png_bytes)
+    data["outPath"] = str(out_path)
+    return data
+
+
 def add_target_args(p: argparse.ArgumentParser, *, with_install_dir: bool = True) -> None:
     p.add_argument("--pair", help="named host/profile pair from .artifacts/tools/windows-pairs.json")
     p.add_argument("--hosts", help="comma-separated targets (default: main,laptop when --pair is omitted)")
@@ -954,6 +1313,28 @@ def main(argv: list[str] | None = None) -> int:
     exec_ps.add_argument("--no-sta", action="store_false", dest="sta")
     exec_ps.add_argument("--timeout", type=int, default=90)
 
+    ui_cmd = sub.add_parser("ui", help="inspect, click, or screenshot live MioCube-Onboarding.exe in Session 1")
+    ui_sub = ui_cmd.add_subparsers(dest="ui_action", required=True)
+    ui_dump_cmd = ui_sub.add_parser("dump", help="dump visible window title, rect, texts, and controls")
+    ui_dump_cmd.add_argument("--host", required=True, help="single target (main, laptop, u22sz, ...)")
+    ui_dump_cmd.add_argument("--window", help="optional title substring (default: main 'MioCube' control window)")
+    ui_dump_cmd.add_argument("--timeout", type=int, default=45)
+    ui_click_cmd = ui_sub.add_parser("click", help="invoke/select a UI control by Chinese/ASCII label")
+    ui_click_cmd.add_argument("--host", required=True, help="single target (main, laptop, u22sz, ...)")
+    ui_click_cmd.add_argument("--text", required=True, help="control label to match")
+    ui_click_cmd.add_argument("--contains", action="store_true", help="match substring instead of exact label")
+    ui_click_cmd.add_argument("--after", help="only match controls appearing after an anchor label (multi-peer disambiguation)")
+    ui_click_cmd.add_argument("--after-exact", action="store_true", help="require exact match on --after anchor label")
+    ui_click_cmd.add_argument("--window", help="optional title substring (default: main 'MioCube' control window)")
+    ui_click_cmd.add_argument("--index", type=int, default=0, help="0-based index among matched controls")
+    ui_click_cmd.add_argument("--timeout", type=int, default=45)
+    ui_shot_cmd = ui_sub.add_parser("screenshot", help="capture MioCube window (or full screen) PNG locally")
+    ui_shot_cmd.add_argument("--host", required=True, help="single target (main, laptop, u22sz, ...)")
+    ui_shot_cmd.add_argument("--out", type=Path, required=True, help="local PNG destination path")
+    ui_shot_cmd.add_argument("--window", help="optional title substring (e.g. '桌面串流' to capture the stream viewer window)")
+    ui_shot_cmd.add_argument("--full-screen", action="store_true", help="capture entire virtual desktop instead of app window")
+    ui_shot_cmd.add_argument("--timeout", type=int, default=45)
+
     args = parser.parse_args(argv)
     if args.action == "pair":
         pairs = load_pairs(args.pairs_file)
@@ -980,6 +1361,32 @@ def main(argv: list[str] | None = None) -> int:
         result = exec_ps_on_host(target, body, session1=args.session1, sta=args.sta, timeout=args.timeout)
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return int(result.get("exit") or 0)
+
+    if args.action == "ui":
+        target = resolve_target(args.host)
+        if args.ui_action == "dump":
+            result = ui_dump(target, window_contains=args.window, timeout=args.timeout)
+        elif args.ui_action == "click":
+            result = ui_click(
+                target,
+                text=args.text,
+                contains=args.contains,
+                after_text=args.after,
+                after_exact=args.after_exact,
+                window_contains=args.window,
+                index=args.index,
+                timeout=args.timeout,
+            )
+        else:
+            result = ui_screenshot(
+                target,
+                out_path=args.out,
+                full_screen=args.full_screen,
+                window_contains=args.window,
+                timeout=args.timeout,
+            )
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
 
     bindings = resolve_bindings(
         pair=args.pair,
