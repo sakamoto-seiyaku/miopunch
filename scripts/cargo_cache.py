@@ -15,7 +15,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 GIB = 1024 ** 3
 MIN_FREE = 10 * GIB
-MAX_CACHE = 224 * GIB
+MAX_CACHE = 80 * GIB
 
 
 class CacheError(RuntimeError):
@@ -121,6 +121,91 @@ def cleanup_incremental(target, root=ROOT):
             shutil.rmtree(path)
             removed.append({"path": str(path), "bytes": size})
         return {"removedIncrementalCaches": removed, "diskAfter": disk_state(target)}
+
+
+def prune_stale_outputs(target, root=ROOT, keep_versions=3):
+    """Bound compiled binaries and old hashed crate versions while preserving active fingerprints."""
+    if keep_versions < 1:
+        raise CacheError("keep_versions must be at least 1")
+    target.mkdir(parents=True, exist_ok=True)
+    with (target / ".miopunch-build.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if active_compilers(root):
+            raise CacheError("wait for this repository's Cargo/rustc processes to end before pruning caches")
+        now = time.time()
+        before = disk_state(target)
+        profiles = [target / p for p in ("debug", "release")]
+        for entry in sorted(target.iterdir()):
+            if entry.is_dir() and not entry.is_symlink() and not entry.name.startswith("."):
+                if entry.name not in ("debug", "release"):
+                    profiles.extend([entry / "debug", entry / "release"])
+        removed_files = 0
+        for prof in profiles:
+            deps = prof / "deps"
+            if not deps.is_dir() or prof.is_symlink():
+                continue
+            protected_hashes = set()
+            fp_dir = prof / ".fingerprint"
+            if fp_dir.is_dir():
+                for fp in fp_dir.iterdir():
+                    if fp.is_dir():
+                        ts = fp / "invoked.timestamp"
+                        mtime = ts.stat().st_mtime if ts.exists() else fp.stat().st_mtime
+                        if (now - mtime) <= 48 * 3600 and "-" in fp.name:
+                            protected_hashes.add(fp.name.rsplit("-", 1)[1])
+            top_execs = []
+            for p in prof.iterdir():
+                if p.is_file() and not p.is_symlink():
+                    st = p.lstat()
+                    if p.suffix in (".exe", ".wasm") or (p.suffix == "" and (st.st_mode & 0o111) and not p.name.startswith(".")):
+                        top_execs.append((st.st_mtime, p))
+            top_execs.sort(reverse=True)
+            for _, p in top_execs[keep_versions:]:
+                p.unlink(missing_ok=True)
+                (prof / f"{p.name}.d").unlink(missing_ok=True)
+                (prof / f"{p.stem}.d").unlink(missing_ok=True)
+                (prof / f"{p.stem}.pdb").unlink(missing_ok=True)
+                removed_files += 1
+            exec_items = []
+            lib_families = {}
+            for p in deps.iterdir():
+                if not p.is_file() or p.is_symlink() or p.suffix in (".d", ".pdb", ".o", ".rcgu.o"):
+                    continue
+                st = p.lstat()
+                is_exec = (p.suffix == ".exe") or (p.suffix == "" and bool(st.st_mode & 0o111))
+                if is_exec:
+                    exec_items.append((st.st_mtime, p))
+                else:
+                    prefix = p.stem.rsplit("-", 1)[0] if "-" in p.stem else p.stem
+                    lib_families.setdefault((prefix, p.suffix), []).append((st.st_mtime, p))
+            exec_items.sort(reverse=True)
+            for _, p in exec_items[keep_versions:]:
+                stem = p.stem
+                p.unlink(missing_ok=True)
+                (deps / f"{stem}.d").unlink(missing_ok=True)
+                (deps / f"{stem}.pdb").unlink(missing_ok=True)
+                removed_files += 1
+            for items in lib_families.values():
+                items.sort(reverse=True)
+                for idx, (_, p) in enumerate(items):
+                    h = p.stem.rsplit("-", 1)[1] if "-" in p.stem else ""
+                    if idx >= keep_versions and h not in protected_hashes:
+                        p.unlink(missing_ok=True)
+                        (deps / f"{p.stem}.d").unlink(missing_ok=True)
+                        removed_files += 1
+            inc = prof / "incremental"
+            if inc.is_dir() and not inc.is_symlink():
+                inc_fams = {}
+                for d in inc.iterdir():
+                    if d.is_dir():
+                        prefix = d.name.rsplit("-", 1)[0] if "-" in d.name else d.name
+                        inc_fams.setdefault(prefix, []).append((d.stat().st_mtime, d))
+                for items in inc_fams.values():
+                    items.sort(reverse=True)
+                    for _, d in items[keep_versions:]:
+                        shutil.rmtree(d, ignore_errors=True)
+        after = disk_state(target)
+        return {"removedFiles": removed_files, "diskBefore": before, "diskAfter": after}
 
 
 def select_packages(arguments):
@@ -231,10 +316,12 @@ def main():
     run = sub.add_parser("run")
     run.add_argument("--output", type=Path, required=True)
     run.add_argument("--min-free-gib", type=float, default=MIN_FREE / GIB)
-    run.add_argument("--max-cache-gib", type=float, help="override MIOPUNCH_MAX_CACHE_GIB (default: 224 GiB)")
+    run.add_argument("--max-cache-gib", type=float, help="override MIOPUNCH_MAX_CACHE_GIB (default: 80 GiB)")
     run.add_argument("cargo", nargs=argparse.REMAINDER)
     sub.add_parser("inspect")
     sub.add_parser("cleanup-incremental")
+    prune = sub.add_parser("prune")
+    prune.add_argument("--keep-versions", type=int, default=3)
     args = parser.parse_args()
     try:
         target = target_directory(requested=args.target_dir, isolation_reason=args.isolation_reason)
@@ -245,7 +332,10 @@ def main():
             max_cache = None if args.max_cache_gib is None else int(args.max_cache_gib * GIB)
             return run_cargo(arguments, target, args.output.resolve(), int(args.min_free_gib * GIB),
                              max_cache, args.isolation_reason)
-        report = disk_state(target) if args.action == "inspect" else cleanup_incremental(target)
+        if args.action == "prune":
+            report = prune_stale_outputs(target, keep_versions=args.keep_versions)
+        else:
+            report = disk_state(target) if args.action == "inspect" else cleanup_incremental(target)
         print(json.dumps(report, indent=2))
         return 0
     except (CacheError, OSError) as error:

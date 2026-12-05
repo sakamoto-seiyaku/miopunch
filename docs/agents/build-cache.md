@@ -68,8 +68,10 @@ rtk proxy python3 scripts/cargo_cache.py run --output /tmp/my-test-build-receipt
 
 The entry point serializes compilation, checks free space and cache size, and
 records Cargo's actual `fresh`/rebuilt artifact counts and raw logs. Its defaults
-require 10 GiB free and bound the shared cache to 224 GiB before starting another
-build. If either threshold is hit, inspect usage first. Only with explicit
+require 10 GiB free and bound the shared cache to 80 GiB before starting another
+build. Host Linux ELF linking routes through `scripts/linux-mold-linker.sh` (`mold`
+when installed, falling back to `cc`) without modifying `RUSTFLAGS` or splitting
+crate fingerprints. If either threshold is hit, inspect usage first. Only with explicit
 approval, set `MIOPUNCH_MAX_CACHE_GIB` in the command or
 shell environment to override the cache limit for all shared-lease builders.
 For `cargo_cache.py run`, an explicit `--max-cache-gib` takes precedence. The
@@ -174,9 +176,12 @@ verifies it, makes it read-only, and hardlinks per-run paths from that independe
 object. Subsequent identical outputs reuse that object. It never hardlinks to
 the mutable Cargo inode, overwrites an existing pin, or silently falls back to a
 full copy on another filesystem. It rejects a changed source, corrupt object,
-insufficient free space (10 GiB reserve), or growth past the default 32 GiB store
-budget. Review retention before changing that budget; do not create per-ticket
-stores to bypass it. Include this helper in the build driver's frozen inputs.
+insufficient free space (10 GiB reserve), or growth past the default 6 GiB store
+budget. Pinning into `.artifacts/runs/<run>/` automatically retains at most the 3
+newest non-empty run directories (leaving `.artifacts/tools/` untouched) and
+garbage-collects unreferenced `.artifacts/sha256/` blobs (`st_nlink == 1`). Review
+retention before changing that budget; do not create per-ticket stores to bypass it.
+Include this helper in the build driver's frozen inputs.
 
 Pins are immutable even if their original mode allowed writes. Never overwrite,
 chmod or strip a pin or store object: every link shares its inode. Make a separate
@@ -196,10 +201,14 @@ Inspect capacity before choosing cleanup:
 
 ```sh
 rtk proxy python3 scripts/cargo_cache.py inspect
+rtk proxy python3 scripts/cargo_cache.py prune --keep-versions 3
 rtk proxy python3 scripts/cargo_cache.py cleanup-incremental
 ```
 
-Incremental cleanup removes only top-level compiler IR caches and refuses while
+`prune --keep-versions 3` keeps at most the 3 newest linked executables per
+profile and prunes superseded crate library/incremental versions outside the
+active 48-hour fingerprint window while preserving active dependency `.rlib`/`.rmeta`
+graphs. Incremental cleanup removes only top-level compiler IR caches and refuses while
 this repository has live Cargo/rustc processes. It retains executable artifacts,
 libraries, dependency information, toolchains and proof files. Do not run blanket
 `cargo clean`, delete all `deps`, strip accepted originals, or delete another

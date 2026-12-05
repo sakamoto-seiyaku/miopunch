@@ -1,4 +1,5 @@
 """Immutable pins must reuse bytes without sharing Cargo's mutable inode."""
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -81,6 +82,27 @@ class ArtifactPinTests(unittest.TestCase):
             link.symlink_to(source)
             with self.assertRaises(RuntimeError):
                 pin_artifact(link, root / "pin", store=root / "store", min_free=0)
+
+    def test_runs_retention_keeps_three_newest_runs_and_preserves_tools(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = root / "store"
+            tool_src = root / "tool-src"
+            tool_src.write_bytes(b"wasm-bindgen-tool")
+            tool_src.chmod(0o755)
+            tool_pin = store / "tools/wasm-bindgen/bin"
+            pin_artifact(tool_src, tool_pin, store=store, min_free=0)
+            for idx in range(5):
+                src = root / f"bin-{idx}"
+                src.write_bytes(f"payload-{idx}".encode())
+                src.chmod(0o755)
+                dst = store / f"runs/run-{idx}/bin"
+                pin_artifact(src, dst, store=store, min_free=0, keep_runs=3)
+                os.utime(dst.parent, (1000 + idx, 1000 + idx))
+            pins.prune_runs(store=store, keep_runs=3)
+            self.assertTrue(tool_pin.exists())
+            remaining = sorted(p.name for p in (store / "runs").iterdir())
+            self.assertEqual(remaining, ["run-2", "run-3", "run-4"])
 
 
 if __name__ == "__main__":

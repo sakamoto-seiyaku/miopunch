@@ -12,6 +12,66 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 STORE = ROOT / ".artifacts"
 GIB = 1024 ** 3
+DEFAULT_KEEP_RUNS = 3
+
+
+def prune_runs_unlocked(store=STORE, keep_runs=DEFAULT_KEEP_RUNS, preserve=None):
+    """Keep at most keep_runs newest non-empty run dirs under store/runs and GC unlinked sha256 blobs."""
+    store = Path(store)
+    runs_dir = store / "runs"
+    removed_runs = 0
+    if runs_dir.is_dir() and keep_runs >= 0:
+        preserve_run = None
+        if preserve is not None:
+            try:
+                rel = Path(preserve).resolve().relative_to(runs_dir.resolve())
+                if rel.parts:
+                    preserve_run = runs_dir / rel.parts[0]
+            except ValueError:
+                pass
+        non_empty = []
+        empty = []
+        for entry in runs_dir.iterdir():
+            if not entry.is_dir():
+                continue
+            if preserve_run is not None and entry == preserve_run:
+                continue
+            has_files = any(p.is_file() for p in entry.rglob("*"))
+            if has_files:
+                non_empty.append((entry.stat().st_mtime, entry))
+            else:
+                empty.append(entry)
+        non_empty.sort(reverse=True)
+        keep_limit = max(0, keep_runs - (1 if preserve_run and preserve_run.exists() else 0))
+        for entry in empty + [entry for _, entry in non_empty[keep_limit:]]:
+            shutil.rmtree(entry, ignore_errors=True)
+            removed_runs += 1
+    gc_blobs = 0
+    sha_dir = store / "sha256"
+    if sha_dir.is_dir():
+        for path in list(sha_dir.rglob("*")):
+            if not path.is_file() or path.name.startswith(".pin-"):
+                continue
+            try:
+                st = path.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                os.chmod(path, 0o644)
+                path.unlink(missing_ok=True)
+                gc_blobs += 1
+        for sub in list(sha_dir.iterdir()):
+            if sub.is_dir() and not any(sub.iterdir()):
+                sub.rmdir()
+    return {"removedRuns": removed_runs, "gcBlobs": gc_blobs}
+
+
+def prune_runs(store=STORE, keep_runs=DEFAULT_KEEP_RUNS):
+    store = Path(store)
+    store.mkdir(parents=True, exist_ok=True)
+    with (store / ".pin.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return prune_runs_unlocked(store, keep_runs=keep_runs)
 
 
 def sha256(path):
@@ -30,7 +90,7 @@ def identity(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def pin_artifact(source, destination, *, store=STORE, min_free=10 * GIB, max_bytes=32 * GIB):
+def pin_artifact(source, destination, *, store=STORE, min_free=10 * GIB, max_bytes=6 * GIB, keep_runs=DEFAULT_KEEP_RUNS):
     """Copy a mutable output once; hardlink only from the independent read-only store.
 
     Call under the build lease when source belongs to Cargo. Destinations are
@@ -46,6 +106,9 @@ def pin_artifact(source, destination, *, store=STORE, min_free=10 * GIB, max_byt
     store.mkdir(parents=True, exist_ok=True)
     with (store / ".pin.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        runs_root = (store / "runs").resolve()
+        if keep_runs is not None and destination.resolve().is_relative_to(runs_root):
+            prune_runs_unlocked(store, keep_runs=keep_runs, preserve=destination)
         object_path = store / "sha256" / digest[:2] / f"{digest}-{mode:o}"
         if not object_path.exists():
             free = shutil.disk_usage(store).free

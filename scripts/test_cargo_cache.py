@@ -113,6 +113,37 @@ class CargoCacheTests(unittest.TestCase):
                     self.assertEqual(proof.read_text(), 'retained external evidence')
                     profile.unlink()
 
+    def test_prune_retains_newest_versions_and_recent_fingerprints(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / 'target'
+            deps = target / 'debug/deps'
+            fp = target / 'debug/.fingerprint/libfoo-keepold'
+            deps.mkdir(parents=True)
+            fp.mkdir(parents=True)
+            (fp / 'invoked.timestamp').write_text('recent')
+            protected = deps / 'libfoo-keepold.rlib'
+            protected.write_bytes(b'protected')
+            os.utime(protected, (100, 100))
+            for idx in range(4):
+                lib = deps / f'libfoo-v{idx}.rlib'
+                lib.write_bytes(b'x')
+                os.utime(lib, (1000 + idx, 1000 + idx))
+                exe = deps / f'mytest-v{idx}'
+                exe.write_bytes(b'e')
+                exe.chmod(0o755)
+                os.utime(exe, (2000 + idx, 2000 + idx))
+            with patch.object(cache, 'active_compilers', return_value=[]):
+                report = cache.prune_stale_outputs(target, root, keep_versions=2)
+            self.assertGreaterEqual(report['removedFiles'], 4)
+            self.assertTrue(protected.exists())
+            self.assertFalse((deps / 'libfoo-v0.rlib').exists())
+            self.assertFalse((deps / 'libfoo-v1.rlib').exists())
+            self.assertTrue((deps / 'libfoo-v2.rlib').exists())
+            self.assertTrue((deps / 'libfoo-v3.rlib').exists())
+            self.assertFalse((deps / 'mytest-v0').exists())
+            self.assertTrue((deps / 'mytest-v3').exists())
+
 
 if __name__ == '__main__':
     unittest.main()
