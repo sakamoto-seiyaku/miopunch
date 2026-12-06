@@ -7,7 +7,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::path_selection::MemberPathKind;
 
-use super::{Codec, DisplayTopology, EncoderBackend, StreamIssue, ViewerPhase, ViewerStatus};
+use super::{
+    Codec, DisplayTopology, EncoderBackend, MediaResetReason, StreamIssue, ViewerPhase,
+    ViewerStatus,
+};
 
 #[derive(Default)]
 struct Playback {
@@ -60,10 +63,27 @@ impl PlaybackStatus {
             } else {
                 state.status.displays.clone()
             },
+            media_resets: if matches!(phase, ViewerPhase::Closed | ViewerPhase::Connecting) {
+                0
+            } else {
+                state.status.media_resets
+            },
             ..Default::default()
         };
         state.received.clear();
         state.presented.clear();
+    }
+
+    /// Counts host-requested media resets that cost video frames
+    /// (`SendBacklog` / `KeyframeRequested`); `SettingsChanged` is deliberate.
+    pub(super) fn media_reset(&self, reason: Option<MediaResetReason>) {
+        if matches!(
+            reason,
+            Some(MediaResetReason::SendBacklog | MediaResetReason::KeyframeRequested)
+        ) {
+            let mut state = self.0.lock().unwrap();
+            state.status.media_resets = state.status.media_resets.saturating_add(1);
+        }
     }
 
     pub(super) fn displays(&self, topology: DisplayTopology) {

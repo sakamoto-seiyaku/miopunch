@@ -146,7 +146,7 @@ impl HwBackend {
         // Keep module ownership even if symbol resolution or ABI validation fails.
         let mut library = Library { module, api: None };
         let api = unsafe { Api::load(module)? };
-        if unsafe { (api.abi)() } != 3 {
+        if unsafe { (api.abi)() } != 4 {
             return Err(io::Error::other(
                 "media bridge ABI does not match this adapter",
             ));
@@ -653,6 +653,28 @@ impl HwZeroCopyDecoder {
         pts_ms: i64,
         vsync: bool,
     ) -> io::Result<Vec<PresentedFrame>> {
+        self.decode_zero_copy(presenter, bytes, seq, pts_ms, true, vsync)
+    }
+
+    pub fn decode_only(
+        &mut self,
+        presenter: &mut HwPresenter,
+        bytes: &[u8],
+        seq: u64,
+        pts_ms: i64,
+    ) -> io::Result<Vec<PresentedFrame>> {
+        self.decode_zero_copy(presenter, bytes, seq, pts_ms, false, false)
+    }
+
+    fn decode_zero_copy(
+        &mut self,
+        presenter: &mut HwPresenter,
+        bytes: &[u8],
+        seq: u64,
+        pts_ms: i64,
+        present: bool,
+        vsync: bool,
+    ) -> io::Result<Vec<PresentedFrame>> {
         let mut output = Vec::new();
         let mut error = ErrorBuffer::default();
         let mut status = unsafe {
@@ -667,7 +689,7 @@ impl HwZeroCopyDecoder {
             )
         };
         if status == 1 {
-            self.receive_and_present(presenter, vsync, &mut output)?;
+            self.receive_zero_copy(presenter, present, vsync, &mut output)?;
             status = unsafe {
                 (self.library.api().decoder_send)(
                     self.pointer.as_ptr(),
@@ -688,13 +710,14 @@ impl HwZeroCopyDecoder {
         if status != 0 {
             return Err(status_to_error(status, error));
         }
-        self.receive_and_present(presenter, vsync, &mut output)?;
+        self.receive_zero_copy(presenter, present, vsync, &mut output)?;
         Ok(output)
     }
 
-    fn receive_and_present(
+    fn receive_zero_copy(
         &mut self,
         presenter: &mut HwPresenter,
+        present: bool,
         vsync: bool,
         output: &mut Vec<PresentedFrame>,
     ) -> io::Result<()> {
@@ -702,16 +725,29 @@ impl HwZeroCopyDecoder {
             let mut result = RawPresentResult::default();
             let mut info = RawSessionInfo::default();
             let mut error = ErrorBuffer::default();
-            let status = unsafe {
-                (self.library.api().decoder_receive_present)(
-                    self.pointer.as_ptr(),
-                    presenter.pointer.as_ptr(),
-                    i32::from(vsync),
-                    &mut result,
-                    &mut info,
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
+            let status = if present {
+                unsafe {
+                    (self.library.api().decoder_receive_present)(
+                        self.pointer.as_ptr(),
+                        presenter.pointer.as_ptr(),
+                        i32::from(vsync),
+                        &mut result,
+                        &mut info,
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                }
+            } else {
+                unsafe {
+                    (self.library.api().decoder_receive_only)(
+                        self.pointer.as_ptr(),
+                        presenter.pointer.as_ptr(),
+                        &mut result,
+                        &mut info,
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                }
             };
             match status {
                 0 => {
@@ -837,6 +873,14 @@ type ReceivePresentDecoder = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> i32;
+type ReceiveOnlyDecoder = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    *mut RawPresentResult,
+    *mut RawSessionInfo,
+    *mut c_char,
+    usize,
+) -> i32;
 type CloseSession = unsafe extern "C" fn(*mut c_void);
 
 struct Api {
@@ -862,6 +906,7 @@ struct Api {
     presenter_close: CloseSession,
     decoder_open_with_presenter: OpenDecoderWithPresenter,
     decoder_receive_present: ReceivePresentDecoder,
+    decoder_receive_only: ReceiveOnlyDecoder,
 }
 
 impl Api {
@@ -890,6 +935,7 @@ impl Api {
                 presenter_close: symbol(module, c"mio_presenter_close")?,
                 decoder_open_with_presenter: symbol(module, c"mio_decoder_open_with_presenter")?,
                 decoder_receive_present: symbol(module, c"mio_decoder_receive_present")?,
+                decoder_receive_only: symbol(module, c"mio_decoder_receive_only")?,
             })
         }
     }

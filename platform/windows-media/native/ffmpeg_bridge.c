@@ -144,7 +144,7 @@ static int fail_hr(char *error, size_t size, const char *operation, HRESULT hr)
 
 static int64_t luid_to_i64(LUID luid)
 {
-    return ((int64_t)luid.HighPart << 32) | (int64_t)(uint32_t)luid.LowPart;
+    return (int64_t)(((uint64_t)(uint32_t)luid.HighPart << 32) | (uint64_t)luid.LowPart);
 }
 
 static MioHwVendor vendor_from_id(uint32_t vendor_id)
@@ -217,7 +217,7 @@ static const char *decoder_name(int codec)
     }
 }
 
-uint32_t mio_ffmpeg_bridge_abi(void) { return 3; }
+uint32_t mio_ffmpeg_bridge_abi(void) { return 4; }
 const char *mio_ffmpeg_configuration(void) { return avcodec_configuration(); }
 const char *mio_ffmpeg_license(void) { return avcodec_license(); }
 void mio_buffer_free(void *data) { av_free(data); }
@@ -1867,9 +1867,10 @@ void *mio_decoder_open_with_presenter(void *presenter_opaque, int codec,
     return open_decoder_internal(presenter->device, codec, info, error, size);
 }
 
-int mio_decoder_receive_present(void *decoder_opaque, void *presenter_opaque,
-                                int vsync, MioPresentResult *output,
-                                MioSessionInfo *info, char *error, size_t size)
+static int decoder_receive_zero_copy(void *decoder_opaque, void *presenter_opaque,
+                                     int do_present, int vsync,
+                                     MioPresentResult *output,
+                                     MioSessionInfo *info, char *error, size_t size)
 {
     MioDecoder *decoder = decoder_opaque;
     MioPresenter *presenter = presenter_opaque;
@@ -1933,14 +1934,16 @@ int mio_decoder_receive_present(void *decoder_opaque, void *presenter_opaque,
 
     uint32_t presented = 0;
     uint32_t present_us = 0;
-    int status = presenter_blit_and_present_frame(
-        presenter, hardware, vsync, &presented, &present_us, error, size);
-    if (status < 0) {
-        av_frame_free(&hardware);
-        return status;
+    if (do_present) {
+        int status = presenter_blit_and_present_frame(
+            presenter, hardware, vsync, &presented, &present_us, error, size);
+        if (status < 0) {
+            av_frame_free(&hardware);
+            return status;
+        }
     }
 
-    /* Cache last presented hardware frame so WM_SIZE re-blits immediately without black flash. */
+    /* Cache last decoded hardware frame so WM_SIZE or deferred catch-up present re-blits immediately without black flash. */
     av_frame_free(&presenter->last_frame);
     presenter->last_frame = hardware;
 
@@ -1954,4 +1957,20 @@ int mio_decoder_receive_present(void *decoder_opaque, void *presenter_opaque,
              output->hardware.format);
     if (info) *info = decoder->info;
     return 0;
+}
+
+int mio_decoder_receive_present(void *decoder_opaque, void *presenter_opaque,
+                                int vsync, MioPresentResult *output,
+                                MioSessionInfo *info, char *error, size_t size)
+{
+    return decoder_receive_zero_copy(
+        decoder_opaque, presenter_opaque, 1, vsync, output, info, error, size);
+}
+
+int mio_decoder_receive_only(void *decoder_opaque, void *presenter_opaque,
+                             MioPresentResult *output,
+                             MioSessionInfo *info, char *error, size_t size)
+{
+    return decoder_receive_zero_copy(
+        decoder_opaque, presenter_opaque, 0, 0, output, info, error, size);
 }

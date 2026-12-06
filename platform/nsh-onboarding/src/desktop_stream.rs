@@ -4,7 +4,7 @@ use miopunch_native_probe::{
     desktop_stream_experiment::{
         Codec, EncodeResolutionCap, EncoderBackend, HostDisplayMode, MaxBitrate, StreamIssue,
         TargetFps, ViewerPhase, ViewerPrefs, ViewerStatus, display_routing::display_label,
-        viewer_overlay::immersive_keys_label,
+        viewer_overlay::{constant_fps_label, immersive_keys_label},
     },
     native_client::MemberPathKind,
 };
@@ -101,6 +101,9 @@ impl ViewState {
         }
         if let Some(rtt) = self.playback.rtt_ms {
             line.push_str(&format!(" · RTT {rtt} ms"));
+        }
+        if self.playback.media_resets > 0 {
+            line.push_str(&format!(" · 流重置 {}", self.playback.media_resets));
         }
         line
     }
@@ -495,6 +498,12 @@ impl Panel {
                 move || immersive_keys_label(effective_prefs.get().immersive_keys),
                 move || {
                     apply_pref(|prefs| prefs.immersive_keys = !prefs.immersive_keys);
+                },
+            ))
+            .child(control(
+                move || constant_fps_label(effective_prefs.get().constant_fps),
+                move || {
+                    apply_pref(|prefs| prefs.constant_fps = !prefs.constant_fps);
                 },
             ));
 
@@ -996,6 +1005,7 @@ mod tests {
                         host_display_mode: HostDisplayMode::UseClient,
                         display_id: None,
                         immersive_keys: false,
+                        constant_fps: false,
                     };
                     stream.prefs_revision += 1;
                     stream.playback = ViewerStatus {
@@ -1009,6 +1019,7 @@ mod tests {
                         decode_present_ms: Some(16),
                         route: Some(MemberPathKind::Direct),
                         rtt_ms: Some(23),
+                        media_resets: 2,
                         ..Default::default()
                     };
                     stream.issue(Some(StreamIssue::Interrupted));
@@ -1041,6 +1052,7 @@ mod tests {
             vsync,
             hide_btn,
             immersive_btn,
+            constant_btn,
         ] = [
             "允许远程串流本机 · 已关闭",
             "开启被控授权",
@@ -1053,6 +1065,7 @@ mod tests {
             "垂直同步 · 已开启",
             "隐藏悬浮按钮 · 已关闭",
             "沉浸热键 · 已关闭",
+            "恒定帧率 · 已关闭",
         ]
         .map(|label| find_press_node(&panel.items, label));
         for node in [
@@ -1066,6 +1079,7 @@ mod tests {
             vsync,
             hide_btn,
             immersive_btn,
+            constant_btn,
         ] {
             assert!(core.component_event(node, EventKind::Press, &EventPayload::None));
         }
@@ -1078,6 +1092,7 @@ mod tests {
             "垂直同步 · 已关闭",
             "隐藏悬浮按钮 · 已开启",
             "沉浸热键 · 已开启",
+            "恒定帧率 · 已开启",
         ] {
             assert!(
                 selected.items.iter().any(
@@ -1123,7 +1138,7 @@ mod tests {
             live.items
                 .iter()
                 .any(|item| matches!(item, MountItem::Text { text, .. }
-            if text.text.contains("57 FPS · 1200 kbps · 解码及绘制 16 ms · 直连 · RTT 23 ms")))
+            if text.text.contains("57 FPS · 1200 kbps · 解码及绘制 16 ms · 直连 · RTT 23 ms · 流重置 2")))
         );
         for expected in [
             "关闭观看窗口",
@@ -1204,6 +1219,10 @@ mod tests {
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
+            node::Action::DesktopStream(Action::UpdatePrefs(p)) if p.constant_fps
+        ));
+        assert!(matches!(
+            actions.try_recv().unwrap(),
             node::Action::DesktopStream(Action::Open(peer, p))
                 if peer == PEER
                     && p.codec == Codec::Hevc
@@ -1213,6 +1232,7 @@ mod tests {
                     && !p.vsync
                     && p.hide_floating_button
                     && p.immersive_keys
+                    && p.constant_fps
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
@@ -1262,6 +1282,7 @@ mod tests {
             host_display_mode: Default::default(),
             display_id: None,
             immersive_keys: true,
+            constant_fps: true,
         };
         let ui = Ui {
             worker: WORKER.get_or_init(|| {
@@ -1315,6 +1336,7 @@ mod tests {
             "垂直同步 · 已关闭",
             "隐藏悬浮按钮 · 已开启",
             "沉浸热键 · 已开启",
+            "恒定帧率 · 已开启",
         ] {
             assert!(
                 restored.items.iter().any(

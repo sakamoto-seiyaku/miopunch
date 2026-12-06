@@ -201,6 +201,30 @@ impl WindowsZeroCopyDecoder<HwPresenter> for HwZeroCopyDecoder {
         }
         Ok(out)
     }
+
+    fn decode_only(
+        &mut self,
+        presenter: &mut HwPresenter,
+        frame: Frame,
+    ) -> io::Result<Vec<PresentedPicture>> {
+        let pts = i64::try_from(frame.capture_us / 1000).map_err(io::Error::other)?;
+        let mut out = Vec::new();
+        for picture in
+            HwZeroCopyDecoder::decode_only(self, presenter, &frame.data, frame.sequence, pts)?
+        {
+            out.push(PresentedPicture {
+                sequence: picture.seq,
+                visible_width: picture.visible_width,
+                visible_height: picture.visible_height,
+                coded_width: picture.coded_width,
+                coded_height: picture.coded_height,
+                presented: picture.presented,
+                present_us: picture.present_us,
+                hardware: picture.hardware,
+            });
+        }
+        Ok(out)
+    }
 }
 
 impl WindowsVideoDecoder for HwDecoder {

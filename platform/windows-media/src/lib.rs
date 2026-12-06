@@ -38,7 +38,7 @@ pub use pointer::{
 mod initial_frame;
 pub use initial_frame::{
     INITIAL_FRAME_NUDGE_DELAY, INITIAL_FRAME_NUDGE_INTERVAL, InitialFrameWaiter,
-    should_accept_acquired_frame,
+    constant_fps_acquire_timeout, constant_fps_repeat_due, should_accept_acquired_frame,
 };
 
 mod media;

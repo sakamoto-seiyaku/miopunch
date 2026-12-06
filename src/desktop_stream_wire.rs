@@ -325,6 +325,11 @@ pub struct StreamSettings {
     /// Viewer window's physical monitor size, used by `HostDisplayMode::UseClient`.
     #[serde(default)]
     pub client_monitor_size: Option<(u32, u32)>,
+    /// Parsec-style Constant FPS (`恒定帧率`): repeat the last desktop frame
+    /// on the GPU when nothing changed so a static desktop still encodes at
+    /// the target rate. Off by default; hot-applied without a media reset.
+    #[serde(default)]
+    pub constant_fps: bool,
 }
 
 impl StreamSettings {
@@ -337,6 +342,7 @@ impl StreamSettings {
             host_display_mode: HostDisplayMode::default(),
             display_id: None,
             client_monitor_size: None,
+            constant_fps: false,
         }
     }
 }
@@ -364,6 +370,8 @@ pub struct ClientHello {
     pub display_id: Option<u32>,
     #[serde(default)]
     pub client_monitor_size: Option<(u32, u32)>,
+    #[serde(default)]
+    pub constant_fps: bool,
 }
 
 impl ClientHello {
@@ -376,6 +384,7 @@ impl ClientHello {
             host_display_mode: self.host_display_mode,
             display_id: self.display_id,
             client_monitor_size: self.client_monitor_size,
+            constant_fps: self.constant_fps,
         }
     }
 }
@@ -430,6 +439,8 @@ pub enum ViewerControl {
         display_id: Option<u32>,
         #[serde(default)]
         client_monitor_size: Option<(u32, u32)>,
+        #[serde(default)]
+        constant_fps: Option<bool>,
     },
     PointerFallback {
         x: u16,

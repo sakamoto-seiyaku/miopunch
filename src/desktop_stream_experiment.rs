@@ -19,7 +19,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant as IssueTime},
 };
@@ -236,6 +236,9 @@ pub struct ViewerStatus {
     pub last_issue_at: Option<IssueTime>,
     /// Host displays advertised by the connected session (empty when not connected).
     pub displays: DisplayTopology,
+    /// Media-stream resets caused by `SendBacklog` or `KeyframeRequested`
+    /// received in the current session (each one drops frames until the next IDR).
+    pub media_resets: u64,
 }
 
 impl ViewerStatus {
@@ -525,6 +528,7 @@ impl BacklogSignal {
 /// Live QUIC transport telemetry snapshotter for host-side congestion control.
 pub struct ConnectionTelemetry {
     connection: MemberConnection,
+    last_path_id: Option<u32>,
     last_lost_packets: u64,
     last_congestion_events: u64,
     initialized: bool,
@@ -534,6 +538,7 @@ impl ConnectionTelemetry {
     fn new(connection: MemberConnection) -> Self {
         Self {
             connection,
+            last_path_id: None,
             last_lost_packets: 0,
             last_congestion_events: 0,
             initialized: false,
@@ -559,6 +564,7 @@ impl ConnectionTelemetry {
         let Some(selected) = paths.into_iter().find(|path| path.is_selected()) else {
             return TransportSample::default();
         };
+        let path_id = selected.id().as_u32();
         let stats = selected.stats();
         let rtt_ms = u64::try_from(selected.rtt().as_millis()).ok();
         let route = Some(if selected.is_relay() {
@@ -568,19 +574,22 @@ impl ConnectionTelemetry {
         });
         let lost = stats.lost_packets;
         let ce = stats.congestion_events;
-        let delta = if self.initialized {
+        let path_changed = self.last_path_id != Some(path_id);
+        let delta = if self.initialized && !path_changed {
             lost.saturating_sub(self.last_lost_packets)
                 .saturating_add(ce.saturating_sub(self.last_congestion_events))
         } else {
             self.initialized = true;
             0
         };
+        self.last_path_id = Some(path_id);
         self.last_lost_packets = lost;
         self.last_congestion_events = ce;
         TransportSample {
             rtt_ms,
             packet_loss_delta: delta,
             route,
+            path_id: Some(path_id),
         }
     }
 }
@@ -603,11 +612,28 @@ pub enum HostStreamItem {
         /// after the `MediaReset`; set when the captured display changed.
         topology: Option<DisplayTopology>,
     },
+}
+
+/// Low-rate host control item that travels on its own bounded channel beside
+/// the video queue, so cursor and display updates never occupy video slots
+/// (and can never make a video `try_send` report `Full`).
+pub enum HostControlItem {
     /// Display topology or host display-mode notice changed without a media reset.
     Displays(DisplayTopology),
-    /// Host pointer visibility or shape changed. Travels on the control
-    /// stream; pending updates may be merged with [`CursorUpdate::merge`].
+    /// Host pointer visibility or shape changed. Pending updates may be
+    /// merged with [`CursorUpdate::merge`].
     Cursor(CursorUpdate),
+}
+
+/// Waits for the next control item; pends forever once there is no control
+/// channel (or it closed), so a `select!` arm never busy-loops.
+async fn recv_control(
+    controls: &mut Option<mpsc::Receiver<HostControlItem>>,
+) -> Option<HostControlItem> {
+    match controls {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 enum FrameSource {
@@ -638,6 +664,7 @@ pub struct HostSession {
     motion_rx: mpsc::Receiver<(u16, u16)>,
     keyframe_requested: Arc<AtomicBool>,
     backlog_signal: BacklogSignal,
+    media_backlog_resets: Arc<AtomicU64>,
     backlog_budget: Duration,
     topology: DisplayTopology,
     #[cfg(windows)]
@@ -678,6 +705,13 @@ impl HostSession {
         self.backlog_signal.clone()
     }
 
+    /// Monotonic counter incremented whenever the transport media writer itself
+    /// hits a send timeout or write error (`MediaResetReason::SendBacklog`), so
+    /// the host rate controller can step down on real network send stalls.
+    pub fn media_backlog_resets(&self) -> Arc<AtomicU64> {
+        self.media_backlog_resets.clone()
+    }
+
     /// Live QUIC path telemetry (RTT, packet loss, direct/relay) for rate control.
     pub fn telemetry(&self) -> ConnectionTelemetry {
         ConnectionTelemetry::new(self.connection.clone())
@@ -699,7 +733,7 @@ impl HostSession {
     ) -> io::Result<()> {
         let ready =
             wire::validate_hardware_encoder(self.codec, encoder_implementation, width, height)?;
-        self.serve_validated(ready, FrameSource::Frames(frames), input)
+        self.serve_validated(ready, FrameSource::Frames(frames), None, input)
             .await
     }
 
@@ -715,7 +749,24 @@ impl HostSession {
     ) -> io::Result<()> {
         let ready =
             wire::validate_hardware_encoder(self.codec, encoder_implementation, width, height)?;
-        self.serve_validated(ready, FrameSource::Stream(items), input)
+        self.serve_validated(ready, FrameSource::Stream(items), None, input)
+            .await
+    }
+
+    /// [`Self::serve_hardware_stream`] with a separate bounded control channel
+    /// for cursor and display updates that must not share video queue slots.
+    pub async fn serve_hardware_stream_with_controls(
+        self,
+        encoder_implementation: &str,
+        width: u32,
+        height: u32,
+        items: mpsc::Receiver<io::Result<HostStreamItem>>,
+        controls: mpsc::Receiver<HostControlItem>,
+        input: impl FnMut(ViewerEvent) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let ready =
+            wire::validate_hardware_encoder(self.codec, encoder_implementation, width, height)?;
+        self.serve_validated(ready, FrameSource::Stream(items), Some(controls), input)
             .await
     }
 
@@ -740,6 +791,7 @@ impl HostSession {
         mut self,
         initial_ready: wire::ReadySession,
         mut frames: FrameSource,
+        mut controls: Option<mpsc::Receiver<HostControlItem>>,
         mut input: impl FnMut(ViewerEvent) -> io::Result<()>,
     ) -> io::Result<()> {
         *self.encoder.lock().unwrap() = Some((self.codec, Some(initial_ready.backend)));
@@ -749,6 +801,17 @@ impl HostSession {
             let item = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => return Ok(()),
+            control = recv_control(&mut controls) => {
+                match control {
+                    Some(HostControlItem::Displays(next)) => topology = next,
+                    Some(HostControlItem::Cursor(update)) => match pending_cursor.as_mut() {
+                        Some(pending) => pending.merge(update),
+                        None => pending_cursor = Some(update),
+                    },
+                    None => controls = None,
+                }
+                continue;
+            }
             received = tokio::time::timeout(OPEN_TIMEOUT, frames.recv()) => match received {
                 Ok(Some(Ok(item))) => item,
                 Ok(Some(Err(error))) => return Err(error),
@@ -766,14 +829,7 @@ impl HostSession {
                 }
             },
             };
-            match item {
-                HostStreamItem::Displays(next) => topology = next,
-                HostStreamItem::Cursor(update) => match pending_cursor.as_mut() {
-                    Some(pending) => pending.merge(update),
-                    None => pending_cursor = Some(update),
-                },
-                item => break item,
-            }
+            break item;
         };
         let (mut active_codec, mut active_ready, first_frame) = match first_item {
             HostStreamItem::Frame(frame) => (self.codec, initial_ready, frame),
@@ -793,9 +849,6 @@ impl HostSession {
                 *self.encoder.lock().unwrap() = Some((codec, Some(ready.backend)));
                 (codec, ready, first_frame)
             }
-            HostStreamItem::Displays(_) | HostStreamItem::Cursor(_) => {
-                return Err(io::Error::other("unexpected display update before first frame"));
-            }
         };
         wire::validate_first(active_codec, &first_frame)?;
 
@@ -811,11 +864,16 @@ impl HostSession {
             active_display_id: topology.active_display_id,
             mode_notice: topology.mode_notice,
         });
-        tokio::time::timeout(OPEN_TIMEOUT, self.control_tx.write_control(&handshake))
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "desktop stream ready timed out")
-            })??;
+        let session_done = CancellationToken::new();
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Ok(()),
+            written = tokio::time::timeout(OPEN_TIMEOUT, self.control_tx.write_control(&handshake)) => {
+                written.map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "desktop stream ready timed out")
+                })??;
+            }
+        }
 
         let initial_header = MediaHeader {
             session_id: self.session_id,
@@ -825,27 +883,68 @@ impl HostSession {
             width: active_ready.width,
             height: active_ready.height,
         };
-        let mut initial_writer = open_media_stream(&self.connection, &initial_header).await?;
-        tokio::time::timeout(
-            OPEN_TIMEOUT,
-            wire::write_media_frame(&mut initial_writer.writer, &first_frame),
+        let Some(mut initial_writer) = open_media_stream_cancellable(
+            &self.connection,
+            &initial_header,
+            &self.cancel,
+            &session_done,
         )
-        .await
-        .map_err(|_| {
-            io::Error::new(io::ErrorKind::TimedOut, "initial desktop frame timed out")
-        })??;
+        .await?
+        else {
+            return Ok(());
+        };
+        let initial_written = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {
+                initial_writer.reset(MEDIA_RESET_STOPPED);
+                return Ok(());
+            }
+            written = tokio::time::timeout(
+                OPEN_TIMEOUT,
+                wire::write_media_frame(&mut initial_writer.writer, &first_frame),
+            ) => written,
+        };
+        match initial_written {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                initial_writer.reset(MEDIA_RESET_STOPPED);
+                return Err(err);
+            }
+            Err(_) => {
+                initial_writer.reset(MEDIA_RESET_STOPPED);
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "initial desktop frame timed out",
+                ));
+            }
+        }
+        if self.cancel.is_cancelled() {
+            initial_writer.reset(MEDIA_RESET_STOPPED);
+            return Ok(());
+        }
         self.motion_fence.mark_first_frame_sent(1);
         if let Some(update) = pending_cursor.take() {
-            tokio::time::timeout(
-                OPEN_TIMEOUT,
-                self.control_tx
-                    .write_control_limited(&HostControl::cursor(update), wire::HOST_CONTROL_BYTES),
-            )
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "initial cursor update timed out"))??;
+            let cursor_control = HostControl::cursor(update);
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
+                    initial_writer.reset(MEDIA_RESET_STOPPED);
+                    return Ok(());
+                }
+                written = tokio::time::timeout(
+                    OPEN_TIMEOUT,
+                    self.control_tx.write_control_limited(
+                        &cursor_control,
+                        wire::HOST_CONTROL_BYTES,
+                    ),
+                ) => {
+                    written.map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "initial cursor update timed out")
+                    })??;
+                }
+            }
         }
 
-        let session_done = CancellationToken::new();
         let (reset_tx, mut reset_rx) = mpsc::channel::<(u64, MediaResetReason)>(8);
         let release_notify = Arc::new(tokio::sync::Notify::new());
 
@@ -894,6 +993,7 @@ impl HostSession {
                             host_display_mode,
                             display_id,
                             client_monitor_size,
+                            constant_fps,
                         })) => {
                             deadline = Instant::now() + CONTROL_IDLE;
                             if let Some(codec) = codec {
@@ -916,6 +1016,9 @@ impl HostSession {
                             }
                             if let Some(client_monitor_size) = client_monitor_size {
                                 current_settings.client_monitor_size = Some(client_monitor_size);
+                            }
+                            if let Some(constant_fps) = constant_fps {
+                                current_settings.constant_fps = constant_fps;
                             }
                             settings_tx.send_replace(current_settings);
                         }
@@ -985,6 +1088,7 @@ impl HostSession {
         let media_release = release_notify;
         let keyframe_requested = self.keyframe_requested.clone();
         let backlog_signal = self.backlog_signal.clone();
+        let media_backlog_resets = self.media_backlog_resets.clone();
         let encoder_status = self.encoder.clone();
         let connection = self.connection;
         let session_id = self.session_id;
@@ -1103,6 +1207,28 @@ impl HostSession {
                             }
                         }
                     }
+                    control = recv_control(&mut controls) => {
+                        let message = match control {
+                            Some(HostControlItem::Cursor(update)) => HostControl::cursor(update),
+                            Some(HostControlItem::Displays(topology)) => displays_control(&topology),
+                            None => {
+                                controls = None;
+                                continue;
+                            }
+                        };
+                        match write_host_control(
+                            &mut control_tx,
+                            &media_cancel,
+                            &media_done,
+                            &message,
+                        )
+                        .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => break Ok(()),
+                            Err(error) => break Err(error),
+                        }
+                    }
                     next = frames.recv() => {
                         let item = match next {
                             Some(Ok(item)) => item,
@@ -1184,8 +1310,16 @@ impl HostSession {
                                     width: active_ready.width,
                                     height: active_ready.height,
                                 };
-                                let mut fresh = match open_media_stream(&connection, &header).await {
-                                    Ok(writer) => writer,
+                                let mut fresh = match open_media_stream_cancellable(
+                                    &connection,
+                                    &header,
+                                    &media_cancel,
+                                    &media_done,
+                                )
+                                .await
+                                {
+                                    Ok(Some(writer)) => writer,
+                                    Ok(None) => break Ok(()),
                                     Err(error) => break Err(error),
                                 };
                                 let write_ok = tokio::select! {
@@ -1210,6 +1344,7 @@ impl HostSession {
                                     media_fence.mark_first_frame_sent(media_epoch);
                                 } else {
                                     fresh.reset(MEDIA_RESET_BACKLOG);
+                                    media_backlog_resets.fetch_add(1, Ordering::Release);
                                     let retry_epoch = reset_media(
                                         &mut media_writer,
                                         &mut media_epoch,
@@ -1237,34 +1372,6 @@ impl HostSession {
                                         Ok(false) => break Ok(()),
                                         Err(error) => break Err(error),
                                     }
-                                }
-                            }
-                            HostStreamItem::Cursor(update) => {
-                                match write_host_control(
-                                    &mut control_tx,
-                                    &media_cancel,
-                                    &media_done,
-                                    &HostControl::cursor(update),
-                                )
-                                .await
-                                {
-                                    Ok(true) => {}
-                                    Ok(false) => break Ok(()),
-                                    Err(error) => break Err(error),
-                                }
-                            }
-                            HostStreamItem::Displays(topology) => {
-                                match write_host_control(
-                                    &mut control_tx,
-                                    &media_cancel,
-                                    &media_done,
-                                    &displays_control(&topology),
-                                )
-                                .await
-                                {
-                                    Ok(true) => {}
-                                    Ok(false) => break Ok(()),
-                                    Err(error) => break Err(error),
                                 }
                             }
                             HostStreamItem::Frame(frame) => {
@@ -1317,11 +1424,18 @@ impl HostSession {
                                         width: active_ready.width,
                                         height: active_ready.height,
                                     };
-                                    let mut fresh =
-                                        match open_media_stream(&connection, &header).await {
-                                            Ok(writer) => writer,
-                                            Err(error) => break Err(error),
-                                        };
+                                    let mut fresh = match open_media_stream_cancellable(
+                                        &connection,
+                                        &header,
+                                        &media_cancel,
+                                        &media_done,
+                                    )
+                                    .await
+                                    {
+                                        Ok(Some(writer)) => writer,
+                                        Ok(None) => break Ok(()),
+                                        Err(error) => break Err(error),
+                                    };
                                     let write_ok = tokio::select! {
                                         biased;
                                         _ = media_cancel.cancelled() => {
@@ -1345,6 +1459,7 @@ impl HostSession {
                                         media_fence.mark_first_frame_sent(media_epoch);
                                     } else {
                                         fresh.reset(MEDIA_RESET_BACKLOG);
+                                        media_backlog_resets.fetch_add(1, Ordering::Release);
                                         let new_epoch = reset_media(
                                             &mut media_writer,
                                             &mut media_epoch,
@@ -1381,7 +1496,8 @@ impl HostSession {
                                 };
                                 enum WriteOutcome {
                                     Written,
-                                    Backlog,
+                                    ProducerBacklog,
+                                    NetworkBacklog,
                                     KeyframeReset,
                                     Cancelled,
                                 }
@@ -1404,18 +1520,21 @@ impl HostSession {
                                     } else {
                                         WriteOutcome::Cancelled
                                     },
-                                    _ = backlog_signal.notified() => WriteOutcome::Backlog,
-                                    _ = tokio::time::sleep(backlog_budget) => WriteOutcome::Backlog,
+                                    _ = backlog_signal.notified() => WriteOutcome::ProducerBacklog,
+                                    _ = tokio::time::sleep(backlog_budget) => WriteOutcome::NetworkBacklog,
                                     written = wire::write_media_frame(&mut writer.writer, &frame) => match written {
                                         Ok(()) => WriteOutcome::Written,
-                                        Err(_) => WriteOutcome::Backlog,
+                                        Err(_) => WriteOutcome::NetworkBacklog,
                                     },
                                 };
                                 match outcome {
                                     WriteOutcome::Written => {
                                         last_sent_sequence = Some(frame.sequence);
                                     }
-                                    WriteOutcome::Backlog => {
+                                    WriteOutcome::ProducerBacklog | WriteOutcome::NetworkBacklog => {
+                                        if matches!(outcome, WriteOutcome::NetworkBacklog) {
+                                            media_backlog_resets.fetch_add(1, Ordering::Release);
+                                        }
                                         let _ = backlog_signal.take();
                                         let new_epoch = reset_media(
                                             &mut media_writer,
@@ -1536,35 +1655,67 @@ async fn write_host_control(
     }
 }
 
-async fn open_media_stream(
+async fn open_media_stream_cancellable(
     connection: &MemberConnection,
     header: &MediaHeader,
-) -> io::Result<MediaStreamWriter> {
-    let stream = tokio::time::timeout(
-        OPEN_TIMEOUT,
-        MemberService::DesktopStreamMedia.open(connection),
-    )
-    .await
-    .map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            "opening desktop media stream timed out",
-        )
-    })??;
-    let (send, recv, lease) = stream.into_parts();
-    let (mut writer, _reader) = DataStream::from_parts(send, recv).split();
-    tokio::time::timeout(OPEN_TIMEOUT, wire::write_media_header(&mut writer, header))
-        .await
-        .map_err(|_| {
+    cancel: &CancellationToken,
+    done: &CancellationToken,
+) -> io::Result<Option<MediaStreamWriter>> {
+    let opened = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(None),
+        _ = done.cancelled() => return Ok(None),
+        stream = tokio::time::timeout(
+            OPEN_TIMEOUT,
+            MemberService::DesktopStreamMedia.open(connection),
+        ) => stream.map_err(|_| {
             io::Error::new(
                 io::ErrorKind::TimedOut,
-                "writing desktop media header timed out",
+                "opening desktop media stream timed out",
             )
-        })??;
-    Ok(MediaStreamWriter {
-        writer,
-        _lease: lease,
-    })
+        })??,
+    };
+    let (send, recv, lease) = opened.into_parts();
+    let (mut writer, _reader) = DataStream::from_parts(send, recv).split();
+    if cancel.is_cancelled() || done.is_cancelled() {
+        writer.reset(MEDIA_RESET_STOPPED);
+        return Ok(None);
+    }
+    let header_result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            writer.reset(MEDIA_RESET_STOPPED);
+            return Ok(None);
+        }
+        _ = done.cancelled() => {
+            writer.reset(MEDIA_RESET_STOPPED);
+            return Ok(None);
+        }
+        written = tokio::time::timeout(OPEN_TIMEOUT, wire::write_media_header(&mut writer, header)) => {
+            written.map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "writing desktop media header timed out",
+                )
+            })
+        }
+    };
+    match header_result {
+        Ok(Ok(())) => {
+            if cancel.is_cancelled() || done.is_cancelled() {
+                writer.reset(MEDIA_RESET_STOPPED);
+                return Ok(None);
+            }
+            Ok(Some(MediaStreamWriter {
+                writer,
+                _lease: lease,
+            }))
+        }
+        Ok(Err(err)) | Err(err) => {
+            writer.reset(MEDIA_RESET_STOPPED);
+            Err(err)
+        }
+    }
 }
 
 struct IncomingMedia {
@@ -2069,6 +2220,7 @@ impl ViewerInput {
                 host_display_mode: Some(settings.host_display_mode),
                 display_id: settings.display_id,
                 client_monitor_size: settings.client_monitor_size,
+                constant_fps: Some(settings.constant_fps),
             })
             .await
             .map_err(remote_stream_error)
@@ -2564,6 +2716,7 @@ impl Provider {
                 motion_rx,
                 keyframe_requested: Arc::new(AtomicBool::new(false)),
                 backlog_signal: BacklogSignal::default(),
+                media_backlog_resets: Arc::new(AtomicU64::new(0)),
                 backlog_budget: DEFAULT_BACKLOG_BUDGET,
                 topology: DisplayTopology::default(),
                 #[cfg(windows)]
@@ -2866,6 +3019,7 @@ impl NativeClient {
             host_display_mode: settings.host_display_mode,
             display_id: settings.display_id,
             client_monitor_size: settings.client_monitor_size,
+            constant_fps: settings.constant_fps,
         };
         let ready = tokio::time::timeout(OPEN_TIMEOUT, async {
             control_tx

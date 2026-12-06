@@ -597,7 +597,9 @@ async fn desktop_stream_persists_master_toggle_and_allowlist_across_host_restart
 struct ResettableTestHost {
     events: mpsc::UnboundedSender<Observed>,
     frames_rx: Mutex<Option<mpsc::Receiver<io::Result<Frame>>>>,
-    keyframe_out: Mutex<Option<tokio::sync::oneshot::Sender<Arc<AtomicBool>>>>,
+    keyframe_out: Mutex<
+        Option<tokio::sync::oneshot::Sender<(Arc<AtomicBool>, Arc<std::sync::atomic::AtomicU64>)>>,
+    >,
     backlog_budget: Duration,
 }
 
@@ -615,7 +617,7 @@ impl DesktopStreamHost for ResettableTestHost {
             self.events.send(Observed::Started(codec)).unwrap();
             session.set_backlog_budget(budget);
             if let Some(tx) = keyframe_tx {
-                let _ = tx.send(session.keyframe_request());
+                let _ = tx.send((session.keyframe_request(), session.media_backlog_resets()));
             }
             session
                 .serve_hardware_frames(codec.hardware_encoder_name(), 1920, 1080, frames, |event| {
@@ -682,7 +684,7 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
         observation(&mut events).await,
         Observed::Started(Codec::Av1)
     );
-    let keyframe_flag = tokio::time::timeout(Duration::from_secs(5), kf_rx)
+    let (keyframe_flag, media_backlog_resets) = tokio::time::timeout(Duration::from_secs(5), kf_rx)
         .await
         .unwrap()
         .unwrap();
@@ -922,6 +924,10 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
         seq += 1;
     }
     assert!(keyframe_flag.swap(false, Ordering::AcqRel));
+    assert!(
+        media_backlog_resets.load(Ordering::Acquire) >= 1,
+        "time-based network media write timeout must signal media_backlog_resets to rate controller"
+    );
     assert_eq!(
         observation(&mut events).await,
         Observed::Input(ViewerEvent::ReleaseInput),
@@ -1103,4 +1109,250 @@ async fn desktop_stream_provider_close_returns_at_once_without_a_session() {
     tokio::time::timeout(Duration::from_secs(1), provider.close())
         .await
         .expect("closing an idle provider must not wait");
+}
+
+struct ControlDecoupledTestHost {
+    frames_rx: Mutex<Option<mpsc::Receiver<io::Result<HostStreamItem>>>>,
+    controls_rx: Mutex<Option<mpsc::Receiver<HostControlItem>>>,
+    started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    released: mpsc::UnboundedSender<()>,
+}
+
+impl DesktopStreamHost for ControlDecoupledTestHost {
+    fn serve(
+        &self,
+        codec: Codec,
+        session: HostSession,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        let frames = self.frames_rx.lock().unwrap().take().unwrap();
+        let controls = self.controls_rx.lock().unwrap().take().unwrap();
+        let started = self.started.lock().unwrap().take();
+        let released = self.released.clone();
+        Box::pin(async move {
+            let _drop = NotifyDrop(released);
+            if let Some(tx) = started {
+                let _ = tx.send(());
+            }
+            session
+                .serve_hardware_stream_with_controls(
+                    codec.hardware_encoder_name(),
+                    1920,
+                    1080,
+                    frames,
+                    controls,
+                    |_| Ok(()),
+                )
+                .await
+        })
+    }
+}
+
+#[tokio::test]
+async fn desktop_stream_revocation_before_initial_frame_never_emits_frame_zero() {
+    let root = tempfile::tempdir().unwrap();
+    let config = local_test_config();
+    let host = NativeClient::create_with_resources(
+        root.path().join("host"),
+        Ipv4Addr::LOCALHOST,
+        config.clone(),
+    )
+    .await
+    .unwrap();
+    host.export_recovery_card(None).await.unwrap();
+    host.acknowledge_recovery_saved().await.unwrap();
+    let viewer = admit(&host, &root.path().join("viewer"), config).await;
+    let viewer_key = VerifyingKey::from_bytes(viewer.address().id.as_bytes()).unwrap();
+
+    let (frame_tx, frame_rx) = mpsc::channel::<io::Result<HostStreamItem>>(4);
+    let (_ctrl_tx, ctrl_rx) = mpsc::channel::<HostControlItem>(16);
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (released_tx, mut released_rx) = mpsc::unbounded_channel();
+
+    host.set_desktop_stream_member_allowed(viewer_key, true)
+        .await
+        .unwrap();
+    host.set_desktop_stream_host_enabled(
+        true,
+        Some(Arc::new(ControlDecoupledTestHost {
+            frames_rx: Mutex::new(Some(frame_rx)),
+            controls_rx: Mutex::new(Some(ctrl_rx)),
+            started: Mutex::new(Some(started_tx)),
+            released: released_tx,
+        })),
+    )
+    .await
+    .unwrap();
+
+    // Start opening the stream; host will wait for initial frame #0 before Ready.
+    let host_id = host.address().id;
+    let open_task = tokio::spawn(async move { viewer.open_desktop_stream(host_id, Codec::Av1).await });
+
+    // Wait until HostSession::serve has started, then revoke access BEFORE frame #0 arrives.
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    host.set_desktop_stream_member_allowed(viewer_key, false)
+        .await
+        .unwrap();
+
+    // Try sending frame #0 right as revocation races with initial open/write.
+    let _ = frame_tx
+        .try_send(Ok(HostStreamItem::Frame(Frame {
+            sequence: 0,
+            capture_us: 0,
+            random_access: true,
+            data: sample_keyframe(Codec::Av1),
+        })));
+
+    // Host must release promptly and viewer must never receive a live frame #0.
+    tokio::time::timeout(Duration::from_secs(5), released_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let open_res = tokio::time::timeout(Duration::from_secs(5), open_task)
+        .await
+        .unwrap()
+        .unwrap();
+    if let Ok(mut view) = open_res {
+        let (video, _controls) = view.parts();
+        let next = tokio::time::timeout(Duration::from_secs(2), video.next_event())
+            .await
+            .unwrap();
+        assert!(
+            next.is_err(),
+            "revoked session must never deliver initial frame #0, got {next:?}"
+        );
+    }
+
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn desktop_stream_controls_channel_delivers_cursor_and_displays_independently() {
+    let root = tempfile::tempdir().unwrap();
+    let config = local_test_config();
+    let host = NativeClient::create_with_resources(
+        root.path().join("host"),
+        Ipv4Addr::LOCALHOST,
+        config.clone(),
+    )
+    .await
+    .unwrap();
+    host.export_recovery_card(None).await.unwrap();
+    host.acknowledge_recovery_saved().await.unwrap();
+    let viewer = admit(&host, &root.path().join("viewer"), config).await;
+    let viewer_key = VerifyingKey::from_bytes(viewer.address().id.as_bytes()).unwrap();
+
+    let (frame_tx, frame_rx) = mpsc::channel::<io::Result<HostStreamItem>>(4);
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<HostControlItem>(16);
+    let (released_tx, mut released_rx) = mpsc::unbounded_channel();
+
+    host.set_desktop_stream_member_allowed(viewer_key, true)
+        .await
+        .unwrap();
+    host.set_desktop_stream_host_enabled(
+        true,
+        Some(Arc::new(ControlDecoupledTestHost {
+            frames_rx: Mutex::new(Some(frame_rx)),
+            controls_rx: Mutex::new(Some(ctrl_rx)),
+            started: Mutex::new(None),
+            released: released_tx,
+        })),
+    )
+    .await
+    .unwrap();
+
+    frame_tx
+        .send(Ok(HostStreamItem::Frame(Frame {
+            sequence: 0,
+            capture_us: 1_000,
+            random_access: true,
+            data: sample_keyframe(Codec::Av1),
+        })))
+        .await
+        .unwrap();
+
+    let mut view = viewer
+        .open_desktop_stream(host.address().id, Codec::Av1)
+        .await
+        .unwrap();
+    let (video, _controls) = view.parts();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), video.next_event())
+            .await
+            .unwrap()
+            .unwrap(),
+        ViewerMediaEvent::Frame {
+            frame: Frame { sequence: 0, .. },
+            ..
+        }
+    ));
+
+    // Send Cursor and Displays through the dedicated control channel without
+    // touching the video queue at all.
+    ctrl_tx
+        .send(HostControlItem::Cursor(
+            super::cursor_sync::CursorUpdate::new(false, None),
+        ))
+        .await
+        .unwrap();
+    ctrl_tx
+        .send(HostControlItem::Displays(DisplayTopology {
+            displays: vec![DisplayDescriptor {
+                id: 1,
+                name: "Primary".into(),
+                device_name: r"\\.\DISPLAY1".into(),
+                width: 1920,
+                height: 1080,
+                origin_x: 0,
+                origin_y: 0,
+                refresh_hz: 120,
+                primary: true,
+            }],
+            active_display_id: Some(1),
+            mode_notice: None,
+        }))
+        .await
+        .unwrap();
+
+    let mut saw_cursor = false;
+    let mut saw_displays = false;
+    for _ in 0..4 {
+        if saw_cursor && saw_displays {
+            break;
+        }
+        match tokio::time::timeout(Duration::from_secs(5), video.next_event())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            ViewerMediaEvent::Cursor(update) => {
+                assert!(!update.visible);
+                saw_cursor = true;
+            }
+            ViewerMediaEvent::DisplaysUpdated {
+                active_display_id, ..
+            } => {
+                assert_eq!(active_display_id, Some(1));
+                saw_displays = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_cursor, "expected Cursor from decoupled control channel");
+    assert!(
+        saw_displays,
+        "expected DisplaysUpdated from decoupled control channel"
+    );
+
+    drop(frame_tx);
+    drop(ctrl_tx);
+    drop(view);
+    tokio::time::timeout(Duration::from_secs(5), released_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    viewer.close().await.unwrap();
+    host.close().await.unwrap();
 }

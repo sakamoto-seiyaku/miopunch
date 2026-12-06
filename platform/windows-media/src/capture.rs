@@ -17,10 +17,10 @@ use windows::{
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
             Direct3D11::{
-                D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-                D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice,
-                ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+                D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+                D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
             },
             Dxgi::{
                 Common::{
@@ -86,6 +86,9 @@ pub struct DesktopCapture {
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
     staging: Option<ID3D11Texture2D>,
+    /// GPU-only copy of the last accepted desktop frame, kept only while
+    /// constant FPS is on (`next_frame_constant`); never read back to the CPU.
+    cached_frame: Option<ID3D11Texture2D>,
     info: DisplayInfo,
     acquired: bool,
     pointer: crate::PointerUpdate,
@@ -213,8 +216,9 @@ impl DesktopCapture {
                             bits_per_color: color.BitsPerColor,
                             adapter: AdapterInfo {
                                 name: utf16_name(&adapter_desc.Description),
-                                luid: ((adapter_desc.AdapterLuid.HighPart as i64) << 32)
-                                    | adapter_desc.AdapterLuid.LowPart as i64,
+                                luid: (((adapter_desc.AdapterLuid.HighPart as u32) as u64) << 32
+                                    | (adapter_desc.AdapterLuid.LowPart as u64))
+                                    as i64,
                                 vendor_id: adapter_desc.VendorId,
                                 device_id: adapter_desc.DeviceId,
                             },
@@ -295,6 +299,7 @@ impl DesktopCapture {
                 context,
                 duplication,
                 staging: None,
+                cached_frame: None,
                 info,
                 acquired: false,
                 pointer: crate::PointerUpdate::default(),
@@ -317,16 +322,137 @@ impl DesktopCapture {
         self.next_frame_with_initial(timeout, false)
     }
 
-    /// Acquire the next desktop image. When `accept_unchanged` is `true`
-    /// (waiting for the initial keyframe of a session or codec switch), a
-    /// successful DXGI acquisition whose `LastPresentTime` or
-    /// `AccumulatedFrames` is zero is still returned so static desktops do not
-    /// starve the viewer's initial keyframe.
+    /// Acquire the next desktop image. Every accepted fresh frame updates the
+    /// lightweight GPU-only `cached_frame` snapshot (`CopyResource`, zero CPU
+    /// readback) so keyframe recovery (`repeat_cached_frame`) and hot-toggling
+    /// constant FPS never stall on a static desktop.
+    ///
+    /// When `accept_unchanged` is `true` (waiting for the initial keyframe of
+    /// a session, codec switch, or reset without a snapshot), a successful
+    /// DXGI acquisition whose `LastPresentTime` or `AccumulatedFrames` is zero
+    /// is still returned so static desktops do not starve recovery.
     pub fn next_frame_with_initial(
         &mut self,
         timeout: Duration,
         accept_unchanged: bool,
     ) -> io::Result<Option<CapturedFrame<'_>>> {
+        let acquired = match self.acquire(timeout, accept_unchanged, true) {
+            Ok(acquired) => acquired,
+            Err(err) => {
+                self.cached_frame = None;
+                return Err(err);
+            }
+        };
+        Ok(acquired.map(|acquired| self.fresh_frame(acquired)))
+    }
+
+    /// Constant-FPS acquisition (`恒定帧率`). Every accepted fresh frame is
+    /// GPU-copied into a lazily created `cached_frame` (`CopyResource`, no
+    /// CPU readback). The `AcquireNextFrame` wait is bounded by the time left
+    /// until `deadline`; when it times out, or only a pointer/unchanged
+    /// acquisition arrived, at/after the deadline and a cached frame exists,
+    /// the cached image is returned again as a repeated frame so the encoder
+    /// keeps its cadence on a static desktop. Pointer-only acquisitions before
+    /// the deadline return `None` so the caller can forward the cursor and
+    /// call again with the same deadline.
+    pub fn next_frame_constant(
+        &mut self,
+        deadline: Instant,
+        fallback_timeout: Duration,
+        accept_unchanged: bool,
+    ) -> io::Result<Option<CapturedFrame<'_>>> {
+        let timeout = crate::constant_fps_acquire_timeout(
+            self.cached_frame.is_some(),
+            deadline.saturating_duration_since(Instant::now()),
+            fallback_timeout,
+        );
+        let acquired = match self.acquire(timeout, accept_unchanged, true) {
+            Ok(acquired) => acquired,
+            Err(err) => {
+                self.cached_frame = None;
+                return Err(err);
+            }
+        };
+        if let Some(acquired) = acquired {
+            return Ok(Some(self.fresh_frame(acquired)));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !crate::constant_fps_repeat_due(remaining) {
+            return Ok(None);
+        }
+        Ok(self.repeat_cached_frame())
+    }
+
+    /// Re-presents the GPU-cached last desktop snapshot without touching DXGI
+    /// duplication or calling `ReleaseFrame`. Used for immediate static-desktop
+    /// IDR recovery after `SendBacklog`/`RequestKeyframe` resets and for
+    /// constant-FPS cadence repeats.
+    pub fn repeat_cached_frame(&mut self) -> Option<CapturedFrame<'_>> {
+        self.cached_frame.clone().map(|texture| CapturedFrame {
+            capture: self,
+            texture,
+            captured_at: Instant::now(),
+            last_present_qpc: 0,
+            accumulated_frames: 0,
+            repeated: true,
+        })
+    }
+
+    /// Keyframe-recovery acquisition: if a GPU-cached snapshot already exists,
+    /// polls DXGI briefly (`quick_poll`) for a fresher desktop frame and
+    /// immediately falls back to the cached GPU snapshot when the desktop is
+    /// static. When no snapshot exists yet, waits up to `fallback_timeout`
+    /// with `accept_unchanged = true`.
+    pub fn next_frame_or_cached_recovery(
+        &mut self,
+        quick_poll: Duration,
+        fallback_timeout: Duration,
+    ) -> io::Result<Option<CapturedFrame<'_>>> {
+        let timeout = if self.cached_frame.is_some() {
+            quick_poll
+        } else {
+            fallback_timeout
+        };
+        let acquired = match self.acquire(timeout, true, true) {
+            Ok(acquired) => acquired,
+            Err(err) => {
+                self.cached_frame = None;
+                return Err(err);
+            }
+        };
+        if let Some(acquired) = acquired {
+            return Ok(Some(self.fresh_frame(acquired)));
+        }
+        Ok(self.repeat_cached_frame())
+    }
+
+    /// Drops the GPU-only constant-FPS frame cache (constant FPS turned off,
+    /// display switch, or capture lost).
+    pub fn drop_cached_frame(&mut self) {
+        self.cached_frame = None;
+    }
+
+    pub fn has_cached_frame(&self) -> bool {
+        self.cached_frame.is_some()
+    }
+
+    fn fresh_frame(&mut self, acquired: Acquired) -> CapturedFrame<'_> {
+        CapturedFrame {
+            capture: self,
+            texture: acquired.texture,
+            captured_at: acquired.captured_at,
+            last_present_qpc: acquired.last_present_qpc,
+            accumulated_frames: acquired.accumulated_frames,
+            repeated: false,
+        }
+    }
+
+    fn acquire(
+        &mut self,
+        timeout: Duration,
+        accept_unchanged: bool,
+        cache: bool,
+    ) -> io::Result<Option<Acquired>> {
         self.release_frame()?;
         let timeout_ms = u32::try_from(timeout.as_millis()).map_err(|_| {
             io::Error::new(
@@ -385,14 +511,45 @@ impl DesktopCapture {
                     "desktop dimensions changed; reopen capture",
                 ));
             }
-            Ok(Some(CapturedFrame {
-                capture: self,
+            if cache && let Err(err) = self.update_cached_frame(&texture, desc) {
+                self.release_frame()?;
+                return Err(err);
+            }
+            Ok(Some(Acquired {
                 texture,
                 captured_at: Instant::now(),
                 last_present_qpc: metadata.LastPresentTime,
                 accumulated_frames: metadata.AccumulatedFrames,
             }))
         }
+    }
+
+    /// GPU-copies the freshly acquired desktop texture into the lazily
+    /// allocated `DEFAULT`/`SHADER_RESOURCE` cache (zero CPU readback).
+    unsafe fn update_cached_frame(
+        &mut self,
+        source: &ID3D11Texture2D,
+        mut desc: D3D11_TEXTURE2D_DESC,
+    ) -> io::Result<()> {
+        unsafe {
+            if self.cached_frame.is_none() {
+                desc.Usage = D3D11_USAGE_DEFAULT;
+                desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+                desc.CPUAccessFlags = 0;
+                desc.MiscFlags = 0;
+                desc.Width = self.info.width;
+                desc.Height = self.info.height;
+                self.device
+                    .CreateTexture2D(&desc, None, Some(&mut self.cached_frame))
+                    .map_err(capture_error)?;
+            }
+            let cache = self
+                .cached_frame
+                .as_ref()
+                .ok_or_else(|| io::Error::other("D3D11 returned no cached frame texture"))?;
+            self.context.CopyResource(cache, source);
+        }
+        Ok(())
     }
 
     /// Take the pointer visibility/shape changes gathered by acquisitions since
@@ -482,6 +639,13 @@ impl Drop for DesktopCapture {
     }
 }
 
+struct Acquired {
+    texture: ID3D11Texture2D,
+    captured_at: Instant,
+    last_present_qpc: i64,
+    accumulated_frames: u32,
+}
+
 pub struct CapturedFrame<'a> {
     capture: &'a mut DesktopCapture,
     texture: ID3D11Texture2D,
@@ -489,12 +653,21 @@ pub struct CapturedFrame<'a> {
     /// Windows QueryPerformanceCounter domain, not a cross-device timestamp.
     pub last_present_qpc: i64,
     pub accumulated_frames: u32,
+    /// Constant FPS repeat of the GPU-cached last frame: no DXGI frame is
+    /// held, so `finish` never calls `ReleaseFrame` for it.
+    repeated: bool,
 }
 
 impl CapturedFrame<'_> {
     /// Pointer changes gathered up to and including this acquisition.
     pub fn take_pointer_update(&mut self) -> Option<crate::PointerUpdate> {
         self.capture.take_pointer_update()
+    }
+
+    /// `true` when this frame re-presents the GPU-cached last desktop image
+    /// (constant FPS on a static desktop) rather than a fresh acquisition.
+    pub fn is_repeat(&self) -> bool {
+        self.repeated
     }
 
     /// Borrowed DXGI texture, valid only until this frame is finished or dropped.
@@ -568,13 +741,18 @@ impl CapturedFrame<'_> {
 
     /// Release immediately and surface a DXGI release failure to the owner.
     pub fn finish(self) -> io::Result<()> {
+        if self.repeated {
+            return Ok(());
+        }
         self.capture.release_frame()
     }
 }
 
 impl Drop for CapturedFrame<'_> {
     fn drop(&mut self) {
-        let _ = self.capture.release_frame();
+        if !self.repeated {
+            let _ = self.capture.release_frame();
+        }
     }
 }
 

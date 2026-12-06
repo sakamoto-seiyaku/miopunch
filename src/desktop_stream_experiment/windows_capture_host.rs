@@ -32,8 +32,8 @@ use crate::{
 };
 
 use super::{
-    Codec, DesktopStreamHost, DisplayDescriptor, DisplayTopology, Frame, HostDisplayMode,
-    HostSession, HostStreamItem, StreamSettings, WindowsInputSession,
+    Codec, DesktopStreamHost, DisplayDescriptor, DisplayTopology, Frame, HostControlItem,
+    HostDisplayMode, HostSession, HostStreamItem, StreamSettings, WindowsInputSession,
     cursor_sync::{CursorShape, CursorShapeDeduplicator, CursorShapeKind, CursorUpdate},
     display_routing::{descriptor_name, pick_display},
     rate_control::{CongestionRateController, RateAction, tight_vbv_buffer_bits},
@@ -53,6 +53,16 @@ unsafe extern "system" {
 const TIMERR_NOERROR: u32 = 0;
 const TELEMETRY_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_IDLE_ACQUIRE_WAIT: Duration = Duration::from_millis(33);
+/// Video handoff queue depth between capture/encode and QUIC media writer.
+/// Four slots absorb normal 60/120 FPS encoder/scheduler micro-bursts without
+/// spuriously triggering `SendBacklog` while keeping worst-case latency bounded.
+const VIDEO_HANDOFF_CAPACITY: usize = 4;
+/// Separate bounded control queue for `Cursor` and `Displays` updates so they
+/// never contend with video frame slots.
+const CONTROL_HANDOFF_CAPACITY: usize = 16;
+/// Small VBlank jitter tolerance when constant-FPS target equals display refresh
+/// rate so an active desktop does not emit a spurious repeat just before VBlank.
+const CONSTANT_FPS_VBLANK_SLACK: Duration = Duration::from_millis(2);
 /// Attempts (and spacing) when opening a display right after a topology or
 /// host mode change, while DXGI duplication is still settling.
 const DISPLAY_OPEN_ATTEMPTS: u32 = 12;
@@ -444,15 +454,16 @@ impl CursorForwarder {
         }
     }
 
-    /// Hand the pending update to the session queue without blocking.
-    /// Returns `false` once the session is gone.
-    fn flush(&mut self, frames: &mpsc::Sender<io::Result<HostStreamItem>>) -> bool {
+    /// Hand the pending update to the dedicated control channel without
+    /// blocking or occupying video queue slots. Returns `false` once the
+    /// session is gone.
+    fn flush(&mut self, controls: &mpsc::Sender<HostControlItem>) -> bool {
         let Some(update) = self.pending.take() else {
             return true;
         };
-        match frames.try_send(Ok(HostStreamItem::Cursor(update))) {
+        match controls.try_send(HostControlItem::Cursor(update)) {
             Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(Ok(HostStreamItem::Cursor(update)))) => {
+            Err(mpsc::error::TrySendError::Full(HostControlItem::Cursor(update))) => {
                 self.pending = Some(update);
                 true
             }
@@ -525,6 +536,7 @@ where
             let worker_cancel = cancel.clone();
             let keyframe = session.keyframe_request();
             let backlog = session.backlog_signal();
+            let media_backlog_resets = session.media_backlog_resets();
             let mut settings_rx = session.settings_updates();
             let mut telemetry = session.telemetry();
             let lease = session.lease.clone();
@@ -532,7 +544,10 @@ where
             let active_monitor = ActiveMonitor::default();
             let worker_monitor = active_monitor.clone();
             let (opened, ready) = oneshot::channel();
-            let (frames, source) = mpsc::channel::<io::Result<HostStreamItem>>(2);
+            let (frames, source) =
+                mpsc::channel::<io::Result<HostStreamItem>>(VIDEO_HANDOFF_CAPACITY);
+            let (controls_tx, controls_rx) =
+                mpsc::channel::<HostControlItem>(CONTROL_HANDOFF_CAPACITY);
             let worker = tokio::task::spawn_blocking(move || {
                 // A dropped async task detaches this worker. Keep the display
                 // occupied until the capture and encoder have been dropped.
@@ -554,6 +569,7 @@ where
                 // setting updates must not switch the display again.
                 let mut last_request = initial_settings.display_id.filter(|id| *id == display.id);
                 let mut applied_settings = initial_settings;
+                let mut seen_media_backlog_resets = media_backlog_resets.load(Ordering::Acquire);
                 let mut display_lost = false;
                 let mut lost_streak = 0u32;
                 let mut next_poll = Instant::now() + DISPLAY_POLL_INTERVAL;
@@ -707,7 +723,12 @@ where
                                 || (updated.host_display_mode == HostDisplayMode::UseClient
                                     && updated.client_monitor_size
                                         != applied_settings.client_monitor_size);
+                            let constant_fps_enabled =
+                                updated.constant_fps && !applied_settings.constant_fps;
                             applied_settings = updated;
+                            if constant_fps_enabled {
+                                next = Instant::now();
+                            }
                             if request_changed {
                                 switch = Some(updated.display_id);
                             } else if mode_changed {
@@ -864,12 +885,23 @@ where
                             }
                         }
 
-                        // 2. Periodic transport telemetry sampling for congestion rate control.
+                        // 2. Transport media backlog feedback + periodic telemetry
+                        // sampling for congestion rate control.
                         let now = Instant::now();
+                        let observed_resets = media_backlog_resets.load(Ordering::Acquire);
+                        let mut poll_rate_ctrl = false;
+                        if observed_resets != seen_media_backlog_resets {
+                            seen_media_backlog_resets = observed_resets;
+                            rate_ctrl.on_backlog_reset(now);
+                            poll_rate_ctrl = true;
+                        }
                         if now.duration_since(last_telemetry) >= TELEMETRY_INTERVAL {
                             last_telemetry = now;
                             let sample = telemetry.sample();
                             rate_ctrl.on_transport_sample(now, sample);
+                            poll_rate_ctrl = true;
+                        }
+                        if poll_rate_ctrl {
                             match rate_ctrl.poll_action(now, supports_in_place_bitrate) {
                                 RateAction::None => {}
                                 RateAction::UpdateBitrateInPlace {
@@ -949,24 +981,28 @@ where
                             }
                         }
                         if let Some(topology) = pending_displays.take() {
-                            match frames.try_send(Ok(HostStreamItem::Displays(topology))) {
+                            match controls_tx.try_send(HostControlItem::Displays(topology)) {
                                 Ok(()) => {}
-                                Err(mpsc::error::TrySendError::Full(Ok(
-                                    HostStreamItem::Displays(topology),
+                                Err(mpsc::error::TrySendError::Full(HostControlItem::Displays(
+                                    topology,
                                 ))) => pending_displays = Some(topology),
                                 Err(mpsc::error::TrySendError::Full(_)) => {}
                                 Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
                             }
                         }
 
-                        if !cursor.flush(&frames) {
+                        if !cursor.flush(&controls_tx) {
                             return Ok(());
                         }
 
-                        // 3. High-resolution waitable pacing + event-driven DXGI capture.
+                        // 3. DWM-native pacing + event-driven DXGI capture / constant-FPS cadence.
                         let need_keyframe =
                             keyframe.load(Ordering::Acquire) || pending_reconfigure.is_some();
+                        let constant_fps = applied_settings.constant_fps;
+                        let display_refresh_hz = display.refresh_hz.max(1);
+                        let down_stepping = active_fps.as_u32() < display_refresh_hz;
                         if !need_keyframe
+                            && down_stepping
                             && let Some(wait) = next.checked_duration_since(Instant::now())
                         {
                             pacer.wait(wait);
@@ -977,19 +1013,60 @@ where
                         let acquire_started = Instant::now();
                         let acquire_budget = period.min(MAX_IDLE_ACQUIRE_WAIT);
                         let mut lost = None;
-                        let acquired = match desktop
+                        let capture = desktop
                             .as_mut()
-                            .ok_or_else(|| io::Error::other("desktop capture unavailable"))?
-                            .next_frame_with_initial(
-                                acquire_budget,
-                                initial_frame.accept_unchanged() || need_keyframe,
-                            ) {
-                            Ok(acquired) => acquired,
-                            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
-                                lost = Some(error);
-                                None
+                            .ok_or_else(|| io::Error::other("desktop capture unavailable"))?;
+                        if need_keyframe
+                            && !capture.has_cached_frame()
+                            && !initial_frame.accept_unchanged()
+                        {
+                            initial_frame.rearm(Instant::now());
+                        }
+                        let acquired = if need_keyframe {
+                            let quick_poll = if frames.capacity() == 0 {
+                                Duration::from_millis(2)
+                            } else {
+                                Duration::ZERO
+                            };
+                            match capture.next_frame_or_cached_recovery(quick_poll, acquire_budget)
+                            {
+                                Ok(acquired) => acquired,
+                                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
+                                    lost = Some(error);
+                                    None
+                                }
+                                Err(error) => return Err(error),
                             }
-                            Err(error) => return Err(error),
+                        } else if constant_fps {
+                            let repeat_deadline = if active_fps.as_u32() == display_refresh_hz {
+                                next + CONSTANT_FPS_VBLANK_SLACK
+                            } else {
+                                next
+                            };
+                            match capture.next_frame_constant(
+                                repeat_deadline,
+                                acquire_budget,
+                                initial_frame.accept_unchanged(),
+                            ) {
+                                Ok(acquired) => acquired,
+                                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
+                                    lost = Some(error);
+                                    None
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        } else {
+                            match capture.next_frame_with_initial(
+                                acquire_budget,
+                                initial_frame.accept_unchanged(),
+                            ) {
+                                Ok(acquired) => acquired,
+                                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
+                                    lost = Some(error);
+                                    None
+                                }
+                                Err(error) => return Err(error),
+                            }
                         };
                         let mut captured = match acquired {
                             Some(captured) => captured,
@@ -1004,7 +1081,7 @@ where
                                 .and_then(|capture| capture.take_pointer_update())
                             {
                                 cursor.observe(update);
-                                if !cursor.flush(&frames) {
+                                if !cursor.flush(&controls_tx) {
                                     return Ok(());
                                 }
                             }
@@ -1027,10 +1104,17 @@ where
                         lost_streak = 0;
                         if let Some(update) = captured.take_pointer_update() {
                             cursor.observe(update);
-                            if !cursor.flush(&frames) {
+                            if !cursor.flush(&controls_tx) {
                                 let _ = captured.finish();
                                 return Ok(());
                             }
+                        }
+                        if constant_fps
+                            && captured.is_repeat()
+                            && !need_keyframe
+                            && let Some(sub_ms) = next.checked_duration_since(Instant::now())
+                        {
+                            pacer.wait(sub_ms);
                         }
                         let acquire = acquire_started.elapsed();
                         if worker_cancel.is_cancelled() {
@@ -1040,9 +1124,18 @@ where
                         }
                         // Keep the 30/60/120 FPS cadence anchored on the capture clock;
                         // wake jitter must not accumulate across frames.
-                        next += period;
-                        if next + period < captured.captured_at {
-                            next = captured.captured_at + period;
+                        if constant_fps && captured.is_repeat() {
+                            next += period;
+                            if next + period < captured.captured_at {
+                                next = captured.captured_at + period;
+                            }
+                        } else {
+                            next += period;
+                            if next + period < captured.captured_at
+                                || (constant_fps && active_fps.as_u32() == display_refresh_hz)
+                            {
+                                next = captured.captured_at + period;
+                            }
                         }
                         let pts_ms =
                             i64::try_from(captured.captured_at.duration_since(clock).as_millis())
@@ -1186,11 +1279,12 @@ where
             session.set_displays(topology);
             let mut input = WindowsInputSession::with_monitor(active_monitor);
             let result = session
-                .serve_hardware_stream(
+                .serve_hardware_stream_with_controls(
                     &implementation,
                     encode_width,
                     encode_height,
                     source,
+                    controls_rx,
                     |event| input.apply(event),
                 )
                 .await;

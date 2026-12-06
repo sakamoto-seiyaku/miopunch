@@ -1,9 +1,9 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -35,6 +35,10 @@ use super::{
 const RECOVERY_BUDGET: Duration = Duration::from_secs(8);
 const CONTROL_BUDGET: Duration = Duration::from_millis(600);
 const MAX_DECODE_TIMINGS: usize = 64;
+/// Upper bound on queued encoded frames in `DecodeMailbox` before requesting
+/// a recovery keyframe (prevents unbounded growth during GPU hangs while
+/// allowing smooth 120 FPS -> 60 Hz VSync catch-up without stalling `receive`).
+const MAX_DECODE_QUEUE_FRAMES: usize = 64;
 
 /// Legacy CPU-readback decoder trait kept for API compatibility with offline probes.
 pub trait WindowsVideoDecoder {
@@ -82,6 +86,17 @@ pub trait WindowsZeroCopyDecoder<P: ?Sized> {
         frame: Frame,
         vsync: bool,
     ) -> io::Result<Vec<PresentedPicture>>;
+    /// Decode `frame` on the GPU and update the presenter's `last_frame` without
+    /// waiting on swap-chain VSync or calling `Present`. Used when newer frames
+    /// are already queued (e.g., 120 FPS stream on a 60 Hz VSync display) so
+    /// inter-frame references stay intact while only the latest frame is shown.
+    fn decode_only(
+        &mut self,
+        presenter: &mut P,
+        frame: Frame,
+    ) -> io::Result<Vec<PresentedPicture>> {
+        self.decode_and_present(presenter, frame, false)
+    }
 }
 
 /// Watch until the user closes the window or access or hardware fails.
@@ -469,20 +484,154 @@ struct AttemptEvidence {
     watch_started: Instant,
 }
 
-enum DecodeCommand {
-    Frame {
-        frame: Frame,
-        received: Instant,
-    },
-    ResetEpoch {
-        generation: u64,
-        codec: Codec,
-        expected_size: (u32, u32),
-    },
+struct PendingReset {
+    generation: u64,
+    codec: Codec,
+    expected_size: (u32, u32),
+}
+
+struct QueuedFrame {
+    generation: u64,
+    frame: Frame,
+    received: Instant,
+}
+
+enum NextDecodeWork {
+    ResetEpoch(PendingReset),
     Resize {
         width: u32,
         height: u32,
+        has_pending_frames: bool,
     },
+    Frame {
+        generation: u64,
+        frame: Frame,
+        received: Instant,
+        catch_up_only: bool,
+    },
+    Closed,
+}
+
+#[derive(Default)]
+struct DecodeQueueState {
+    closed: bool,
+    pending_reset: Option<PendingReset>,
+    pending_resize: Option<(u32, u32)>,
+    frames: VecDeque<QueuedFrame>,
+}
+
+/// Non-blocking prioritized mailbox between the async `receive`/`send` tasks
+/// and the blocking D3D11VA decode/present worker.
+///
+/// Prevents 60 Hz VSync `Present(1, 0)` blocking from stalling `receive` when
+/// frames arrive at 120 FPS: `ResetEpoch` preempts and discards stale frames,
+/// `Resize` coalesces to the latest dimensions, and intermediate burst frames
+/// are marked `catch_up_only = true` so the worker decodes them without calling
+/// `Present` and presents only the latest frame in the burst.
+#[derive(Clone, Default)]
+struct DecodeMailbox {
+    inner: Arc<(Mutex<DecodeQueueState>, Condvar)>,
+}
+
+impl DecodeMailbox {
+    fn push_reset(&self, generation: u64, codec: Codec, expected_size: (u32, u32)) -> bool {
+        let (lock, cv) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return false;
+        }
+        state.frames.clear();
+        state.pending_reset = Some(PendingReset {
+            generation,
+            codec,
+            expected_size,
+        });
+        cv.notify_one();
+        true
+    }
+
+    fn push_resize(&self, width: u32, height: u32) {
+        let (lock, cv) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return;
+        }
+        state.pending_resize = Some((width, height));
+        cv.notify_one();
+    }
+
+    /// Enqueue a video frame without ever blocking `receive`.
+    /// Returns `(accepted, overflowed)`.
+    fn push_frame(&self, generation: u64, frame: Frame, received: Instant) -> (bool, bool) {
+        let (lock, cv) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return (false, false);
+        }
+        if frame.random_access {
+            // A fresh IDR starts a new GOP and supersedes any older queued frames.
+            state.frames.clear();
+        } else if state.frames.len() >= MAX_DECODE_QUEUE_FRAMES {
+            // Pathological stall: drop stale frames and ask host for a recovery IDR
+            // rather than blocking `receive` or silently breaking P-frame references.
+            state.frames.clear();
+            cv.notify_one();
+            return (true, true);
+        }
+        state.frames.push_back(QueuedFrame {
+            generation,
+            frame,
+            received,
+        });
+        cv.notify_one();
+        (true, false)
+    }
+
+    fn close(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        state.frames.clear();
+        cv.notify_all();
+    }
+
+    fn recv_blocking(&self) -> NextDecodeWork {
+        let (lock, cv) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if state.closed {
+                return NextDecodeWork::Closed;
+            }
+            if let Some(reset) = state.pending_reset.take() {
+                return NextDecodeWork::ResetEpoch(reset);
+            }
+            if let Some((width, height)) = state.pending_resize.take() {
+                return NextDecodeWork::Resize {
+                    width,
+                    height,
+                    has_pending_frames: !state.frames.is_empty(),
+                };
+            }
+            if let Some(queued) = state.frames.pop_front() {
+                let catch_up_only = !state.frames.is_empty() || state.pending_reset.is_some();
+                return NextDecodeWork::Frame {
+                    generation: queued.generation,
+                    frame: queued.frame,
+                    received: queued.received,
+                    catch_up_only,
+                };
+            }
+            state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct CloseMailboxOnDrop(DecodeMailbox);
+
+impl Drop for CloseMailboxOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -514,7 +663,9 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     if let Some(evidence) = &evidence {
         window.start_paint_trace(evidence.watch_started);
     }
-    let (encoded, mut commands) = mpsc::channel::<DecodeCommand>(4);
+    let mailbox = DecodeMailbox::default();
+    let _close_mailbox = CloseMailboxOnDrop(mailbox.clone());
+    let worker_mailbox = mailbox.clone();
     let (keyframe_tx, mut keyframe_rx) = mpsc::channel::<(u64, KeyframeReason)>(4);
     let (presented_tx, mut presented_rx) = mpsc::channel::<(u64, u64)>(64);
     let presentation = window.presentation();
@@ -568,17 +719,20 @@ async fn play_attempt<P: WindowsVideoPresenter>(
             let mut decode_timings = BTreeMap::new();
             let mut first_input = None;
             let mut first_output = true;
+            let mut skipped_present_in_burst = false;
 
-            while let Some(command) = commands.blocking_recv() {
+            loop {
+                let work = worker_mailbox.recv_blocking();
                 if worker_stop.is_cancelled() {
                     break;
                 }
-                let (frame, received) = match command {
-                    DecodeCommand::ResetEpoch {
+                let (frame, received, catch_up_only) = match work {
+                    NextDecodeWork::Closed => break,
+                    NextDecodeWork::ResetEpoch(PendingReset {
                         generation,
                         codec: next_codec,
                         expected_size: next_size,
-                    } => {
+                    }) => {
                         active_codec = next_codec;
                         // Drop the old decoder before opening the next codec on the same
                         // shared D3D11VA device so the swap chain keeps its last frame intact.
@@ -599,9 +753,14 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         decode_timings.clear();
                         first_input = None;
                         first_output = true;
+                        skipped_present_in_burst = false;
                         continue;
                     }
-                    DecodeCommand::Resize { width, height } => {
+                    NextDecodeWork::Resize {
+                        width,
+                        height,
+                        has_pending_frames,
+                    } => {
                         let (cw, ch) = presentation.client_size();
                         let (w, h) = if cw > 0 && ch > 0 {
                             (cw, ch)
@@ -624,12 +783,14 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                                     let _ = worker_keyframe_tx
                                         .try_send((epoch, KeyframeReason::DecoderError));
                                     last_client_size = (w, h);
+                                    skipped_present_in_burst = false;
                                     continue;
                                 }
                                 return Err(err);
                             }
                             last_client_size = (w, h);
-                            if let Err(err) = presenter.present_last(vsync)
+                            if !has_pending_frames
+                                && let Err(err) = presenter.present_last(vsync)
                                 && is_device_lost(&err)
                             {
                                 drop(decoder);
@@ -645,7 +806,17 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         }
                         continue;
                     }
-                    DecodeCommand::Frame { frame, received } => (frame, received),
+                    NextDecodeWork::Frame {
+                        generation,
+                        frame,
+                        received,
+                        catch_up_only,
+                    } => {
+                        if generation != current_generation {
+                            continue;
+                        }
+                        (frame, received, catch_up_only)
+                    }
                 };
 
                 // Apply any coalesced window resize before blitting the next frame.
@@ -691,8 +862,13 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                 first_input.get_or_insert(sequence);
 
                 let vsync = worker_vsync.load(Ordering::Acquire);
+                let decode_result = if catch_up_only {
+                    decoder.decode_only(&mut presenter, frame)
+                } else {
+                    decoder.decode_and_present(&mut presenter, frame, vsync)
+                };
                 let presented_frames =
-                    match decoder.decode_and_present(&mut presenter, frame, vsync) {
+                    match decode_result {
                         Ok(frames) => frames,
                         Err(err) if is_device_lost(&err) => {
                             let (w, h) = presentation.client_size();
@@ -713,6 +889,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                             decode_timings.clear();
                             first_input = None;
                             first_output = true;
+                            skipped_present_in_burst = false;
                             let epoch = worker_epoch.load(Ordering::Acquire);
                             let _ =
                                 worker_keyframe_tx.try_send((epoch, KeyframeReason::DecoderError));
@@ -729,6 +906,10 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                             });
                         }
                     };
+                let mut any_presented = false;
+                if catch_up_only && !presented_frames.is_empty() {
+                    skipped_present_in_burst = true;
+                }
 
                 if let Some((_, timeline)) = &mut trace
                     && let Some(evidence) = &decode_evidence
@@ -804,16 +985,41 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                             },
                         }));
                     }
-                    if picture.presented
-                        && presentation.record_presented(
+                    if picture.presented {
+                        any_presented = true;
+                        skipped_present_in_burst = false;
+                        if presentation.record_presented(
                             current_generation,
                             picture.sequence,
                             expected_size,
                             decode_started.into_std(),
-                        )
+                        ) {
+                            let epoch = worker_epoch.load(Ordering::Acquire);
+                            let _ = presented_tx.try_send((epoch, picture.sequence));
+                        }
+                    }
+                }
+                if !catch_up_only && !any_presented && skipped_present_in_burst {
+                    // The burst tail produced no direct output frame; flush the
+                    // last catch-up frame sitting in `presenter->last_frame`.
+                    skipped_present_in_burst = false;
+                    if let Err(err) = presenter.present_last(vsync)
+                        && is_device_lost(&err)
                     {
+                        let (w, h) = presentation.client_size();
+                        drop(decoder);
+                        presenter.recover(w.max(1), h.max(1))?;
+                        decoder = open_dec(&presenter, active_codec)?;
+                        if product {
+                            decode_status.decoder(active_codec, &worker_stop);
+                        }
+                        last_client_size = (w.max(1), h.max(1));
+                        decode_timings.clear();
+                        first_input = None;
+                        first_output = true;
                         let epoch = worker_epoch.load(Ordering::Acquire);
-                        let _ = presented_tx.try_send((epoch, picture.sequence));
+                        let _ =
+                            worker_keyframe_tx.try_send((epoch, KeyframeReason::DecoderError));
                     }
                 }
             }
@@ -856,7 +1062,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     let (mut video, mut controls) = viewer.into_parts();
     let receive_generation = active_generation.clone();
     let receive_epoch = active_epoch.clone();
-    let receive_encoded = encoded.clone();
+    let receive_mailbox = mailbox.clone();
     let receive = async {
         let mut next_path_sample = Instant::now();
         let mut first = true;
@@ -869,27 +1075,22 @@ async fn play_attempt<P: WindowsVideoPresenter>(
             match event {
                 ViewerMediaEvent::EpochReset {
                     media_epoch,
+                    reason,
                     codec: next_codec,
                     backend: next_backend,
                     width,
                     height,
-                    ..
                 } => {
+                    if product {
+                        status.media_reset(reason);
+                    }
                     let next_gen = window.restart_epoch()?;
                     receive_generation.store(next_gen, Ordering::Release);
                     receive_epoch.store(media_epoch, Ordering::Release);
                     if product {
                         status.epoch_ready(next_codec, Some(next_backend));
                     }
-                    if receive_encoded
-                        .send(DecodeCommand::ResetEpoch {
-                            generation: next_gen,
-                            codec: next_codec,
-                            expected_size: (width, height),
-                        })
-                        .await
-                        .is_err()
-                    {
+                    if !receive_mailbox.push_reset(next_gen, next_codec, (width, height)) {
                         return std::future::pending::<io::Result<()>>().await;
                     }
                 }
@@ -927,12 +1128,15 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         }));
                         next_path_sample = received + Duration::from_secs(1);
                     }
-                    if receive_encoded
-                        .send(DecodeCommand::Frame { frame, received })
-                        .await
-                        .is_err()
-                    {
+                    let frame_gen = receive_generation.load(Ordering::Acquire);
+                    let (accepted, overflowed) =
+                        receive_mailbox.push_frame(frame_gen, frame, received);
+                    if !accepted {
                         return std::future::pending::<io::Result<()>>().await;
+                    }
+                    if overflowed {
+                        let epoch = receive_epoch.load(Ordering::Acquire);
+                        let _ = keyframe_tx.try_send((epoch, KeyframeReason::DecoderError));
                     }
                 }
             }
@@ -942,7 +1146,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     let mut sent = HeldControls::default();
     let mut writing = false;
     let send_generation = active_generation.clone();
-    let send_encoded = encoded.clone();
+    let send_mailbox = mailbox.clone();
     let send = async {
         let mut heartbeat = tokio::time::interval(Duration::from_millis(250));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1003,7 +1207,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     let Some(signal) = signal else { return Ok(()) };
                     match signal {
                         WindowSignal::Resized { width, height } => {
-                            let _ = send_encoded.try_send(DecodeCommand::Resize { width, height });
+                            send_mailbox.push_resize(width, height);
                             continue;
                         }
                         WindowSignal::UpdatePrefs(next_prefs) => {
@@ -1126,7 +1330,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     }
     let next_generation = window.next_generation();
     stop.cancel();
-    drop(encoded);
+    mailbox.close();
 
     let close_requested = async {
         tokio::select! {
@@ -1227,4 +1431,124 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     }
     *generation = next_generation;
     (result, returned_presenter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_frame(sequence: u64, random_access: bool) -> Frame {
+        Frame {
+            sequence,
+            capture_us: sequence * 8_333,
+            random_access,
+            data: vec![0xAA; 16],
+        }
+    }
+
+    #[test]
+    fn decode_mailbox_marks_burst_intermediate_frames_catch_up_only() {
+        let mailbox = DecodeMailbox::default();
+        let now = Instant::now();
+        assert_eq!(mailbox.push_frame(1, test_frame(1, true), now), (true, false));
+        assert_eq!(mailbox.push_frame(1, test_frame(2, false), now), (true, false));
+        assert_eq!(mailbox.push_frame(1, test_frame(3, false), now), (true, false));
+
+        match mailbox.recv_blocking() {
+            NextDecodeWork::Frame {
+                frame,
+                catch_up_only,
+                ..
+            } => {
+                assert_eq!(frame.sequence, 1);
+                assert!(catch_up_only);
+            }
+            _ => panic!("expected frame 1"),
+        }
+        match mailbox.recv_blocking() {
+            NextDecodeWork::Frame {
+                frame,
+                catch_up_only,
+                ..
+            } => {
+                assert_eq!(frame.sequence, 2);
+                assert!(catch_up_only);
+            }
+            _ => panic!("expected frame 2"),
+        }
+        match mailbox.recv_blocking() {
+            NextDecodeWork::Frame {
+                frame,
+                catch_up_only,
+                ..
+            } => {
+                assert_eq!(frame.sequence, 3);
+                assert!(!catch_up_only, "latest frame in burst must Present");
+            }
+            _ => panic!("expected frame 3"),
+        }
+    }
+
+    #[test]
+    fn decode_mailbox_reset_preempts_and_discards_stale_frames() {
+        let mailbox = DecodeMailbox::default();
+        let now = Instant::now();
+        mailbox.push_frame(1, test_frame(10, false), now);
+        mailbox.push_frame(1, test_frame(11, false), now);
+        assert!(mailbox.push_reset(2, Codec::Hevc, (2560, 1440)));
+        mailbox.push_frame(2, test_frame(0, true), now);
+
+        match mailbox.recv_blocking() {
+            NextDecodeWork::ResetEpoch(reset) => {
+                assert_eq!(reset.generation, 2);
+                assert_eq!(reset.codec, Codec::Hevc);
+                assert_eq!(reset.expected_size, (2560, 1440));
+            }
+            _ => panic!("expected ResetEpoch to preempt queued frames"),
+        }
+        match mailbox.recv_blocking() {
+            NextDecodeWork::Frame {
+                generation,
+                frame,
+                catch_up_only,
+                ..
+            } => {
+                assert_eq!(generation, 2);
+                assert_eq!(frame.sequence, 0);
+                assert!(!catch_up_only);
+            }
+            _ => panic!("expected new-epoch IDR frame 0"),
+        }
+    }
+
+    #[test]
+    fn decode_mailbox_idr_supersedes_older_queued_frames_and_overflow_signals_keyframe() {
+        let mailbox = DecodeMailbox::default();
+        let now = Instant::now();
+        for seq in 0..5 {
+            mailbox.push_frame(1, test_frame(seq, false), now);
+        }
+        // New IDR clears stale queued frames cleanly.
+        assert_eq!(mailbox.push_frame(1, test_frame(100, true), now), (true, false));
+        match mailbox.recv_blocking() {
+            NextDecodeWork::Frame {
+                frame,
+                catch_up_only,
+                ..
+            } => {
+                assert_eq!(frame.sequence, 100);
+                assert!(!catch_up_only);
+            }
+            _ => panic!("expected IDR 100"),
+        }
+
+        // Non-IDR overflow signals recovery keyframe without blocking.
+        for seq in 0..MAX_DECODE_QUEUE_FRAMES as u64 {
+            assert_eq!(mailbox.push_frame(1, test_frame(seq, false), now), (true, false));
+        }
+        assert_eq!(
+            mailbox.push_frame(1, test_frame(999, false), now),
+            (true, true)
+        );
+    }
 }

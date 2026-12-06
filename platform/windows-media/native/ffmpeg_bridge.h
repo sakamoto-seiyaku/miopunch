@@ -124,5 +124,8 @@ MIO_EXPORT void *mio_decoder_open_with_presenter(void *presenter, int codec,
 MIO_EXPORT int mio_decoder_receive_present(void *decoder, void *presenter,
     int vsync, MioPresentResult *result, MioSessionInfo *info,
     char *error, size_t error_size);
+MIO_EXPORT int mio_decoder_receive_only(void *decoder, void *presenter,
+    MioPresentResult *result, MioSessionInfo *info,
+    char *error, size_t error_size);
 
 #endif

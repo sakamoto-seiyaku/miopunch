@@ -36,6 +36,11 @@ pub struct ViewerPrefs {
     /// focused, `Win`, `Alt+Tab` and `Alt+Esc` go to the remote host.
     #[serde(default)]
     pub immersive_keys: bool,
+    /// Parsec-style constant FPS (`恒定帧率`): the host repeats the last
+    /// desktop frame (GPU-only) so the encoder keeps the target cadence on a
+    /// static desktop. Off by default.
+    #[serde(default)]
+    pub constant_fps: bool,
 }
 
 impl Default for ViewerPrefs {
@@ -50,6 +55,7 @@ impl Default for ViewerPrefs {
             host_display_mode: HostDisplayMode::KeepHost,
             display_id: None,
             immersive_keys: false,
+            constant_fps: false,
         }
     }
 }
@@ -64,6 +70,7 @@ impl ViewerPrefs {
             host_display_mode: self.host_display_mode,
             display_id: self.display_id,
             client_monitor_size: None,
+            constant_fps: self.constant_fps,
         }
     }
 
@@ -74,6 +81,7 @@ impl ViewerPrefs {
         self.max_bitrate = settings.max_bitrate;
         self.host_display_mode = settings.host_display_mode;
         self.display_id = settings.display_id;
+        self.constant_fps = settings.constant_fps;
         self
     }
 
@@ -192,6 +200,7 @@ mod tests {
         assert!(defaults.vsync);
         assert!(!defaults.hide_floating_button);
         assert!(!defaults.immersive_keys);
+        assert!(!defaults.constant_fps);
         assert_eq!(defaults.host_display_mode, HostDisplayMode::KeepHost);
         assert_eq!(defaults.stream_settings(), StreamSettings::default());
     }
@@ -209,6 +218,7 @@ mod tests {
             immersive_keys: true,
             host_display_mode: HostDisplayMode::UseClient,
             display_id: Some(2),
+            constant_fps: true,
         };
         first.save(dir.path()).expect("save first prefs");
         assert_eq!(ViewerPrefs::load(dir.path()), first);
@@ -223,6 +233,7 @@ mod tests {
             immersive_keys: false,
             host_display_mode: HostDisplayMode::KeepHost,
             display_id: None,
+            constant_fps: false,
         };
         second.save(dir.path()).expect("overwrite prefs atomically");
         assert_eq!(ViewerPrefs::load(dir.path()), second);
@@ -260,6 +271,7 @@ mod tests {
         assert_eq!(loaded.target_fps, TargetFps::Fps60);
         assert!(!loaded.hide_floating_button);
         assert!(!loaded.immersive_keys, "older prefs files default to Immersive off");
+        assert!(!loaded.constant_fps, "older prefs files default to Constant FPS off");
         assert_eq!(loaded.host_display_mode, HostDisplayMode::KeepHost);
 
         // Older files without `host_display_mode` keep loading with the default.

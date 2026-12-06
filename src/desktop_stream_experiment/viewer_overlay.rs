@@ -215,6 +215,8 @@ pub enum OverlayHit {
     ToggleHideFloatingButton,
     /// Optional immersive system-key passthrough (`沉浸热键`).
     ToggleImmersiveKeys,
+    /// Parsec-style constant FPS (`恒定帧率`), hot-applied via `UpdateSettings`.
+    ToggleConstantFps,
     ToggleFullscreen,
     Disconnect,
 }
@@ -234,6 +236,15 @@ pub fn immersive_keys_label(enabled: bool) -> &'static str {
         "沉浸热键 · 已开启"
     } else {
         "沉浸热键 · 已关闭"
+    }
+}
+
+/// Shared label of the constant-FPS toggle (overlay and NSH panel).
+pub fn constant_fps_label(enabled: bool) -> &'static str {
+    if enabled {
+        "恒定帧率 · 已开启"
+    } else {
+        "恒定帧率 · 已关闭"
     }
 }
 
@@ -271,6 +282,10 @@ pub fn apply_overlay_hit(mut prefs: ViewerPrefs, hit: OverlayHit) -> OverlayActi
         }
         OverlayHit::ToggleImmersiveKeys => {
             prefs.immersive_keys = !prefs.immersive_keys;
+            OverlayAction::UpdatePrefs(prefs)
+        }
+        OverlayHit::ToggleConstantFps => {
+            prefs.constant_fps = !prefs.constant_fps;
             OverlayAction::UpdatePrefs(prefs)
         }
         OverlayHit::ToggleFullscreen => OverlayAction::ToggleFullscreen,
@@ -626,6 +641,7 @@ impl OverlayLayout {
                     "隐藏悬浮 关"
                 };
                 let immersive_label = immersive_keys_label(prefs.immersive_keys);
+                let constant_label = constant_fps_label(prefs.constant_fps);
                 let full_label = if fullscreen {
                     "退出全屏 (F11)"
                 } else {
@@ -653,6 +669,12 @@ impl OverlayLayout {
                             immersive_label,
                             136,
                             tone_if(prefs.immersive_keys),
+                        ),
+                        (
+                            OverlayHit::ToggleConstantFps,
+                            constant_label,
+                            136,
+                            tone_if(prefs.constant_fps),
                         ),
                         (
                             OverlayHit::ToggleFullscreen,
@@ -723,6 +745,11 @@ pub fn format_overlay_telemetry(status: &ViewerStatus, fallback_codec: Codec) ->
     let route = match status.displays.mode_notice.as_deref() {
         Some(notice) => format!("{route} · {notice}"),
         None => route.to_owned(),
+    };
+    let route = if status.media_resets > 0 {
+        format!("{route} · 重置 {}", status.media_resets)
+    } else {
+        route
     };
     if let Some(issue) = status.last_issue {
         let note = match issue {
@@ -893,6 +920,17 @@ mod tests {
         assert!(telemetry.contains("RTT 1 ms"));
         assert!(telemetry.contains("直连"));
         assert!(telemetry.contains("Ctrl+Alt+~"));
+        assert!(!telemetry.contains("重置"), "no reset suffix without resets");
+        let with_resets = format_overlay_telemetry(
+            &ViewerStatus {
+                phase: ViewerPhase::Live,
+                route: Some(MemberPathKind::Direct),
+                media_resets: 3,
+                ..Default::default()
+            },
+            Codec::Av1,
+        );
+        assert!(with_resets.contains("直连 · 重置 3"));
 
         let displays = vec![
             test_display(1, 0, 0, true),
@@ -950,6 +988,7 @@ mod tests {
             OverlayHit::ToggleVsync,
             OverlayHit::ToggleHideFloatingButton,
             OverlayHit::ToggleImmersiveKeys,
+            OverlayHit::ToggleConstantFps,
             OverlayHit::ToggleFullscreen,
             OverlayHit::Disconnect,
         ];
@@ -980,6 +1019,15 @@ mod tests {
                 ..prefs
             })
         );
+        assert_eq!(
+            apply_overlay_hit(prefs, OverlayHit::ToggleConstantFps),
+            OverlayAction::UpdatePrefs(ViewerPrefs {
+                constant_fps: !prefs.constant_fps,
+                ..prefs
+            })
+        );
+        assert_eq!(constant_fps_label(false), "恒定帧率 · 已关闭");
+        assert_eq!(constant_fps_label(true), "恒定帧率 · 已开启");
         assert_eq!(immersive_keys_label(false), "沉浸热键 · 已关闭");
         assert_eq!(immersive_keys_label(true), "沉浸热键 · 已开启");
         assert_eq!(

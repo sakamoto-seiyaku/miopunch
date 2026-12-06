@@ -25,6 +25,29 @@ pub fn should_accept_acquired_frame(
     (accumulated_frames > 0 && last_present_qpc != 0) || accept_unchanged
 }
 
+/// `AcquireNextFrame` wait for constant-FPS capture. Once the GPU-only cached
+/// frame exists the wait is bounded by the time left until the frame deadline
+/// (whole milliseconds, never oversleeping) and by `fallback`; before the
+/// first cached frame the ordinary `fallback` wait applies.
+pub fn constant_fps_acquire_timeout(
+    cache_ready: bool,
+    remaining_to_deadline: Duration,
+    fallback: Duration,
+) -> Duration {
+    if cache_ready {
+        let whole_ms = remaining_to_deadline.as_millis() as u64;
+        Duration::from_millis(whole_ms).min(fallback)
+    } else {
+        fallback
+    }
+}
+
+/// A constant-FPS frame repeat is due once less than one millisecond (the
+/// `AcquireNextFrame` resolution) remains until the frame deadline.
+pub fn constant_fps_repeat_due(remaining_to_deadline: Duration) -> bool {
+    remaining_to_deadline < Duration::from_millis(1)
+}
+
 /// Tracks whether a desktop capture session is still waiting for its initial
 /// encoded keyframe and rate-limits synthetic DWM composition nudges.
 #[derive(Clone, Debug)]
@@ -49,6 +72,15 @@ impl InitialFrameWaiter {
 
     pub fn mark_emitted(&mut self) {
         self.emitted = true;
+    }
+
+    /// Re-arms initial-frame / keyframe recovery waiting (e.g. after a
+    /// `SendBacklog` or `RequestKeyframe` reset when no cached GPU snapshot is
+    /// available yet) so a static desktop never deadlocks waiting for an IDR.
+    pub fn rearm(&mut self, now: Instant) {
+        self.started = now;
+        self.last_nudge = None;
+        self.emitted = false;
     }
 
     /// Returns `true` when the capture loop should nudge DWM to produce an
@@ -76,6 +108,34 @@ impl InitialFrameWaiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constant_fps_timeout_is_bounded_by_deadline_only_with_cache() {
+        let fallback = Duration::from_millis(100);
+        assert_eq!(
+            constant_fps_acquire_timeout(false, Duration::from_millis(5), fallback),
+            fallback
+        );
+        assert_eq!(
+            constant_fps_acquire_timeout(true, Duration::from_micros(3_900), fallback),
+            Duration::from_millis(3)
+        );
+        assert_eq!(
+            constant_fps_acquire_timeout(true, Duration::ZERO, fallback),
+            Duration::ZERO
+        );
+        assert_eq!(
+            constant_fps_acquire_timeout(true, Duration::from_secs(1), fallback),
+            fallback
+        );
+    }
+
+    #[test]
+    fn constant_fps_repeat_is_due_within_one_millisecond_of_deadline() {
+        assert!(constant_fps_repeat_due(Duration::ZERO));
+        assert!(constant_fps_repeat_due(Duration::from_micros(999)));
+        assert!(!constant_fps_repeat_due(Duration::from_millis(1)));
+    }
 
     #[test]
     fn initial_frame_accepts_unchanged_dxgi_metadata_while_steady_state_skips_it() {
@@ -114,5 +174,20 @@ mod tests {
         waiter.mark_emitted();
         assert!(!waiter.accept_unchanged());
         assert!(!waiter.should_nudge(second + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn rearm_restores_accept_unchanged_and_nudge_schedule() {
+        let t0 = Instant::now();
+        let mut waiter = InitialFrameWaiter::new(t0);
+        waiter.mark_emitted();
+        assert!(!waiter.accept_unchanged());
+        assert!(!waiter.should_nudge(t0 + Duration::from_secs(1)));
+
+        let t1 = t0 + Duration::from_secs(2);
+        waiter.rearm(t1);
+        assert!(waiter.accept_unchanged());
+        assert!(!waiter.should_nudge(t1 + INITIAL_FRAME_NUDGE_DELAY - Duration::from_millis(1)));
+        assert!(waiter.should_nudge(t1 + INITIAL_FRAME_NUDGE_DELAY));
     }
 }

@@ -17,6 +17,12 @@ use crate::{
     path_selection::MemberPathKind,
 };
 
+/// A single telemetry interval with at least this many lost packets is a real
+/// burst and steps the bitrate down immediately.
+pub const LOSS_BURST_PACKETS: u64 = 4;
+/// Consecutive lossy / RTT-inflated telemetry intervals treated as sustained.
+pub const SUSTAINED_INTERVALS: u32 = 2;
+
 pub const MIN_BITRATE_KBPS: u32 = 2_000;
 pub const MAX_BITRATE_KBPS: u32 = 50_000;
 pub const AUTO_RELAY_CAP_KBPS: u32 = 8_000;
@@ -105,6 +111,10 @@ pub struct TransportSample {
     pub rtt_ms: Option<u64>,
     pub packet_loss_delta: u64,
     pub route: Option<MemberPathKind>,
+    /// Selected QUIC `PathId` (as `u32`). When the path changes, baseline RTT
+    /// and consecutive loss/RTT streaks are reset so switching from a 5 ms LAN
+    /// path to an 80 ms overlay/relay path is not misclassified as congestion.
+    pub path_id: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -127,6 +137,7 @@ pub struct CongestionRateController {
     width: u32,
     height: u32,
     route: Option<MemberPathKind>,
+    path_id: Option<u32>,
     ceiling_kbps: u32,
     target_bitrate_kbps: u32,
     effective_fps: TargetFps,
@@ -137,6 +148,10 @@ pub struct CongestionRateController {
     healthy_since: Option<Instant>,
     last_applied_at: Option<Instant>,
     force_immediate_apply: bool,
+    /// Consecutive telemetry intervals that reported any packet loss.
+    loss_streak: u32,
+    /// Consecutive telemetry intervals with RTT above the inflation threshold.
+    rtt_streak: u32,
 }
 
 impl CongestionRateController {
@@ -153,6 +168,7 @@ impl CongestionRateController {
             width,
             height,
             route,
+            path_id: None,
             ceiling_kbps,
             target_bitrate_kbps: ceiling_kbps,
             effective_fps: settings.target_fps,
@@ -163,6 +179,8 @@ impl CongestionRateController {
             healthy_since: Some(now),
             last_applied_at: Some(now),
             force_immediate_apply: false,
+            loss_streak: 0,
+            rtt_streak: 0,
         }
     }
 
@@ -230,9 +248,17 @@ impl CongestionRateController {
         self.trigger_congestion(now);
     }
 
-    /// Feed periodic transport telemetry (RTT, packet loss delta, route).
+    /// Feed periodic transport telemetry (RTT, packet loss delta, route, path id).
     pub fn on_transport_sample(&mut self, now: Instant, sample: TransportSample) {
-        if sample.route.is_some() && sample.route != self.route {
+        let path_switched = match (self.path_id, sample.path_id) {
+            (Some(prev), Some(next)) => prev != next,
+            _ => false,
+        };
+        let route_switched = sample.route.is_some() && sample.route != self.route;
+        if sample.path_id.is_some() {
+            self.path_id = sample.path_id;
+        }
+        if route_switched {
             self.route = sample.route;
             self.ceiling_kbps =
                 effective_ceiling_kbps(self.settings, self.width, self.height, self.route);
@@ -240,8 +266,25 @@ impl CongestionRateController {
                 self.target_bitrate_kbps = self.ceiling_kbps;
             }
         }
+        if path_switched || route_switched {
+            // Re-anchor RTT baseline and streaks on path/route change so a
+            // legitimate 5 ms LAN -> 80 ms Overlay/Relay switch never traps
+            // bitrate/FPS at the 2 Mbps / 30 FPS congestion floor.
+            self.baseline_rtt_ms = sample.rtt_ms;
+            self.loss_streak = 0;
+            self.rtt_streak = 0;
+        }
 
-        let mut congested = sample.packet_loss_delta > 0;
+        // Isolated Wi-Fi reordering/loss (1-2 packets in one interval) must
+        // not step the bitrate down: require a real burst or consecutive
+        // lossy intervals.
+        if sample.packet_loss_delta > 0 {
+            self.loss_streak = self.loss_streak.saturating_add(1);
+        } else {
+            self.loss_streak = 0;
+        }
+        let mut congested = sample.packet_loss_delta >= LOSS_BURST_PACKETS
+            || self.loss_streak >= SUSTAINED_INTERVALS;
         if let Some(rtt_ms) = sample.rtt_ms {
             match self.baseline_rtt_ms {
                 None => {
@@ -249,11 +292,17 @@ impl CongestionRateController {
                 }
                 Some(baseline) => {
                     let threshold = baseline.saturating_mul(2).max(baseline.saturating_add(40));
+                    let severe = baseline.saturating_mul(3).max(baseline.saturating_add(80));
                     if rtt_ms > threshold {
-                        congested = true;
+                        self.rtt_streak = self.rtt_streak.saturating_add(1);
+                        if rtt_ms > severe || self.rtt_streak >= SUSTAINED_INTERVALS {
+                            congested = true;
+                        }
                     } else if rtt_ms < baseline {
+                        self.rtt_streak = 0;
                         self.baseline_rtt_ms = Some(rtt_ms);
                     } else {
+                        self.rtt_streak = 0;
                         // Gentle upward drift for baseline so legitimate route changes settle.
                         let nudged = (baseline.saturating_mul(15).saturating_add(rtt_ms)) / 16;
                         self.baseline_rtt_ms = Some(nudged);
@@ -427,6 +476,7 @@ mod tests {
             host_display_mode: crate::desktop_stream_wire::HostDisplayMode::KeepHost,
             display_id: None,
             client_monitor_size: None,
+            constant_fps: false,
         };
         assert_eq!(
             effective_ceiling_kbps(s, 3840, 2160, Some(MemberPathKind::Direct)),
@@ -474,6 +524,7 @@ mod tests {
             host_display_mode: crate::desktop_stream_wire::HostDisplayMode::KeepHost,
             display_id: None,
             client_monitor_size: None,
+            constant_fps: false,
         };
         let mut rc =
             CongestionRateController::new(settings, 1920, 1080, Some(MemberPathKind::Direct), t0);
@@ -522,6 +573,7 @@ mod tests {
             host_display_mode: crate::desktop_stream_wire::HostDisplayMode::KeepHost,
             display_id: None,
             client_monitor_size: None,
+            constant_fps: false,
         };
         let mut rc =
             CongestionRateController::new(settings, 1920, 1080, Some(MemberPathKind::Direct), t0);
@@ -534,30 +586,35 @@ mod tests {
                 rtt_ms: Some(10),
                 packet_loss_delta: 0,
                 route: Some(MemberPathKind::Direct),
+                path_id: Some(1),
             },
         );
         assert_eq!(rc.target_bitrate_kbps(), 10_000);
 
-        // RTT spike to 80 ms (> max(20, 50)) triggers step-down to 7_000 kbps.
+        // RTT inflated to 80 ms (> max(20, 50), < severe max(30, 90)): the
+        // first interval is tolerated, the second consecutive one steps down.
         t += Duration::from_millis(600);
-        rc.on_transport_sample(
-            t,
-            TransportSample {
-                rtt_ms: Some(80),
-                packet_loss_delta: 0,
-                route: Some(MemberPathKind::Direct),
-            },
-        );
+        let spike = TransportSample {
+            rtt_ms: Some(80),
+            packet_loss_delta: 0,
+            route: Some(MemberPathKind::Direct),
+            path_id: Some(1),
+        };
+        rc.on_transport_sample(t, spike);
+        assert_eq!(rc.target_bitrate_kbps(), 10_000);
+        t += Duration::from_millis(250);
+        rc.on_transport_sample(t, spike);
         assert_eq!(rc.target_bitrate_kbps(), 7_000);
 
-        // Packet loss triggers another step-down to 4_900 kbps.
+        // A 4-packet loss burst triggers another step-down to 4_900 kbps.
         t += Duration::from_millis(600);
         rc.on_transport_sample(
             t,
             TransportSample {
                 rtt_ms: Some(12),
-                packet_loss_delta: 3,
+                packet_loss_delta: 4,
                 route: Some(MemberPathKind::Direct),
+                path_id: Some(1),
             },
         );
         assert_eq!(rc.target_bitrate_kbps(), 4_900);
@@ -570,6 +627,7 @@ mod tests {
                 rtt_ms: Some(11),
                 packet_loss_delta: 0,
                 route: Some(MemberPathKind::Direct),
+                path_id: Some(1),
             },
         );
         t += Duration::from_secs(2);
@@ -579,6 +637,7 @@ mod tests {
                 rtt_ms: Some(11),
                 packet_loss_delta: 0,
                 route: Some(MemberPathKind::Direct),
+                path_id: Some(1),
             },
         );
         assert_eq!(rc.target_bitrate_kbps(), 4_900);
@@ -591,6 +650,7 @@ mod tests {
                 rtt_ms: Some(11),
                 packet_loss_delta: 0,
                 route: Some(MemberPathKind::Direct),
+                path_id: Some(1),
             },
         );
         assert!(rc.target_bitrate_kbps() > 4_900);
@@ -605,10 +665,104 @@ mod tests {
                     rtt_ms: Some(10),
                     packet_loss_delta: 0,
                     route: Some(MemberPathKind::Direct),
+                    path_id: Some(1),
                 },
             );
         }
         assert_eq!(rc.target_bitrate_kbps(), 10_000);
+    }
+
+    fn constant_settings() -> StreamSettings {
+        StreamSettings {
+            codec: Codec::Hevc,
+            resolution_cap: EncodeResolutionCap::Original,
+            target_fps: TargetFps::Fps60,
+            max_bitrate: MaxBitrate::Mbps10,
+            host_display_mode: crate::desktop_stream_wire::HostDisplayMode::KeepHost,
+            display_id: None,
+            client_monitor_size: None,
+            constant_fps: false,
+        }
+    }
+
+    fn sample(rtt_ms: u64, packet_loss_delta: u64) -> TransportSample {
+        TransportSample {
+            rtt_ms: Some(rtt_ms),
+            packet_loss_delta,
+            route: Some(MemberPathKind::Direct),
+            path_id: Some(1),
+        }
+    }
+
+    #[test]
+    fn isolated_wifi_packet_loss_does_not_step_down_but_sustained_or_burst_loss_does() {
+        let t0 = Instant::now();
+        let mut rc = CongestionRateController::new(
+            constant_settings(),
+            1920,
+            1080,
+            Some(MemberPathKind::Direct),
+            t0,
+        );
+        let mut t = t0;
+        let tick = Duration::from_millis(250);
+        // Isolated 1- and 2-packet intervals separated by clean intervals.
+        for loss in [0, 1, 0, 2, 0, 1, 0] {
+            t += tick;
+            rc.on_transport_sample(t, sample(10, loss));
+            assert_eq!(rc.target_bitrate_kbps(), 10_000, "loss {loss}");
+        }
+        // Two consecutive lossy intervals are sustained loss.
+        t += tick;
+        rc.on_transport_sample(t, sample(10, 1));
+        assert_eq!(rc.target_bitrate_kbps(), 10_000);
+        t += tick;
+        rc.on_transport_sample(t, sample(10, 1));
+        assert_eq!(rc.target_bitrate_kbps(), 7_000);
+
+        // A single 4-packet burst steps down immediately (after debounce).
+        let mut rc = CongestionRateController::new(
+            constant_settings(),
+            1920,
+            1080,
+            Some(MemberPathKind::Direct),
+            t0,
+        );
+        rc.on_transport_sample(t0 + tick, sample(10, 4));
+        assert_eq!(rc.target_bitrate_kbps(), 7_000);
+    }
+
+    #[test]
+    fn rtt_spikes_need_two_intervals_unless_severe_and_backlog_reset_is_immediate() {
+        let t0 = Instant::now();
+        let tick = Duration::from_millis(250);
+        let new = || {
+            let mut rc = CongestionRateController::new(
+                constant_settings(),
+                1920,
+                1080,
+                Some(MemberPathKind::Direct),
+                t0,
+            );
+            rc.on_transport_sample(t0 + tick, sample(10, 0));
+            rc
+        };
+        // Severe spike (> max(30, 90)) is immediate.
+        let mut rc = new();
+        rc.on_transport_sample(t0 + tick * 2, sample(100, 0));
+        assert_eq!(rc.target_bitrate_kbps(), 7_000);
+
+        // A single inflated interval followed by recovery never steps down.
+        let mut rc = new();
+        rc.on_transport_sample(t0 + tick * 2, sample(80, 0));
+        rc.on_transport_sample(t0 + tick * 3, sample(10, 0));
+        rc.on_transport_sample(t0 + tick * 4, sample(80, 0));
+        assert_eq!(rc.target_bitrate_kbps(), 10_000);
+
+        // Backlog reset is always immediate.
+        let mut rc = new();
+        rc.on_backlog_reset(t0 + tick * 2);
+        assert_eq!(rc.target_bitrate_kbps(), 7_000);
     }
 
     #[test]
@@ -622,6 +776,7 @@ mod tests {
             host_display_mode: crate::desktop_stream_wire::HostDisplayMode::KeepHost,
             display_id: None,
             client_monitor_size: None,
+            constant_fps: false,
         };
         let mut rc =
             CongestionRateController::new(settings, 1920, 1080, Some(MemberPathKind::Direct), t0);
@@ -702,6 +857,7 @@ mod tests {
             host_display_mode: crate::desktop_stream_wire::HostDisplayMode::KeepHost,
             display_id: None,
             client_monitor_size: None,
+            constant_fps: false,
         };
         rc.on_settings_changed(t1, updated, 1920, 1080, Some(MemberPathKind::Direct));
         assert_eq!(
@@ -756,6 +912,7 @@ mod tests {
             host_display_mode: crate::desktop_stream_wire::HostDisplayMode::KeepHost,
             display_id: None,
             client_monitor_size: None,
+            constant_fps: false,
         };
         let mut rc =
             CongestionRateController::new(settings, 1920, 1080, Some(MemberPathKind::Direct), t0);
@@ -797,5 +954,84 @@ mod tests {
                 fps: TargetFps::Fps60,
             }
         );
+    }
+
+    #[test]
+    fn path_and_route_switch_resets_rtt_baseline_instead_of_trapping_at_floor() {
+        let t0 = Instant::now();
+        let settings = StreamSettings {
+            codec: Codec::Hevc,
+            resolution_cap: EncodeResolutionCap::Original,
+            target_fps: TargetFps::Fps120,
+            max_bitrate: MaxBitrate::Auto,
+            host_display_mode: crate::desktop_stream_wire::HostDisplayMode::KeepHost,
+            display_id: None,
+            client_monitor_size: None,
+            constant_fps: false,
+        };
+        let mut rc =
+            CongestionRateController::new(settings, 1920, 1080, Some(MemberPathKind::Direct), t0);
+        let mut t = t0;
+        let tick = Duration::from_millis(600);
+
+        // Warm up on a 5 ms LAN path (path_id = 1).
+        t += tick;
+        rc.on_transport_sample(
+            t,
+            TransportSample {
+                rtt_ms: Some(5),
+                packet_loss_delta: 0,
+                route: Some(MemberPathKind::Direct),
+                path_id: Some(1),
+            },
+        );
+        // Also accumulate a 1-interval loss/RTT streak right before switching.
+        t += tick;
+        rc.on_transport_sample(
+            t,
+            TransportSample {
+                rtt_ms: Some(50),
+                packet_loss_delta: 1,
+                route: Some(MemberPathKind::Direct),
+                path_id: Some(1),
+            },
+        );
+
+        // Switch to an 80 ms Overlay direct path (path_id = 2): baseline RTT
+        // must re-anchor to 80 ms and streaks clear, so sustained 80-85 ms
+        // samples never step bitrate/FPS down.
+        for _ in 0..8 {
+            t += tick;
+            rc.on_transport_sample(
+                t,
+                TransportSample {
+                    rtt_ms: Some(82),
+                    packet_loss_delta: 0,
+                    route: Some(MemberPathKind::Direct),
+                    path_id: Some(2),
+                },
+            );
+        }
+        assert_eq!(rc.target_bitrate_kbps(), rc.ceiling_kbps());
+        assert_eq!(rc.effective_fps(), TargetFps::Fps120);
+
+        // Now switch to an 80 ms Relay path (path_id = 3): ceiling caps at
+        // AUTO_RELAY_CAP_KBPS (8 Mbps), but steady 80 ms RTT never triggers
+        // congestion collapse down to 2 Mbps / 30 FPS.
+        for _ in 0..8 {
+            t += tick;
+            rc.on_transport_sample(
+                t,
+                TransportSample {
+                    rtt_ms: Some(80),
+                    packet_loss_delta: 0,
+                    route: Some(MemberPathKind::Relay),
+                    path_id: Some(3),
+                },
+            );
+        }
+        assert_eq!(rc.ceiling_kbps(), AUTO_RELAY_CAP_KBPS);
+        assert_eq!(rc.target_bitrate_kbps(), AUTO_RELAY_CAP_KBPS);
+        assert_eq!(rc.effective_fps(), TargetFps::Fps120);
     }
 }
