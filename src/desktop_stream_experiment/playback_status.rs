@@ -64,6 +64,32 @@ impl PlaybackStatus {
     pub(super) fn ready(&self, codec: Codec, backend: Option<EncoderBackend>) {
         let mut state = self.0.lock().unwrap();
         state.status.phase = ViewerPhase::WaitingForKeyframe;
+        state.status.codec = Some(codec);
+        state.status.encoder = Some(codec);
+        state.status.encoder_backend = backend;
+    }
+
+    pub(super) fn switching_in_session(&self, codec: Codec) {
+        let mut state = self.0.lock().unwrap();
+        state.status.phase = ViewerPhase::Switching;
+        state.status.codec = Some(codec);
+        state.status.decoder = None;
+        state.received.clear();
+        state.presented.clear();
+    }
+
+    pub(super) fn epoch_ready(&self, codec: Codec, backend: Option<EncoderBackend>) {
+        let mut state = self.0.lock().unwrap();
+        let codec_changed = state.status.codec != Some(codec);
+        if codec_changed || state.status.phase == ViewerPhase::Switching {
+            state.status.decoder = None;
+            state.received.clear();
+            state.presented.clear();
+        }
+        if state.status.phase != ViewerPhase::Live && state.status.phase != ViewerPhase::Switching {
+            state.status.phase = ViewerPhase::WaitingForKeyframe;
+        }
+        state.status.codec = Some(codec);
         state.status.encoder = Some(codec);
         state.status.encoder_backend = backend;
     }

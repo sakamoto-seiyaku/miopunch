@@ -100,7 +100,7 @@ impl HwBackend {
         // Keep module ownership even if symbol resolution or ABI validation fails.
         let mut library = Library { module, api: None };
         let api = unsafe { Api::load(module)? };
-        if unsafe { (api.abi)() } != 1 {
+        if unsafe { (api.abi)() } != 2 {
             return Err(io::Error::other(
                 "media bridge ABI does not match this adapter",
             ));
@@ -146,7 +146,9 @@ impl HwBackend {
                 parameters.height,
                 parameters.fps,
                 parameters.bitrate_kbps,
+                parameters.vbv_buffer_bits,
                 parameters.gop,
+                parameters.min_qp,
                 &mut raw,
                 error.as_mut_ptr(),
                 error.len(),
@@ -216,6 +218,28 @@ pub struct HwEncoder {
 impl HwEncoder {
     pub fn info(&self) -> &HardwareSessionInfo {
         &self.info
+    }
+
+    /// Update the active encoder bitrate and tight VBV buffer size in-place.
+    ///
+    /// Returns `Ok(true)` when the backend applied the update in-place (NVENC
+    /// and Intel QSV), or `Ok(false)` when a fast same-device encoder reopen
+    /// is required (AMD AMF).
+    pub fn set_bitrate(&mut self, bitrate_kbps: u32, vbv_buffer_bits: u32) -> io::Result<bool> {
+        let mut error = ErrorBuffer::default();
+        match unsafe {
+            (self.library.api().encoder_set_bitrate)(
+                self.pointer.as_ptr(),
+                bitrate_kbps,
+                vbv_buffer_bits,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        } {
+            1 => Ok(true),
+            0 => Ok(false),
+            _ => Err(error.into_error()),
+        }
     }
 
     pub fn encode(
@@ -438,11 +462,15 @@ type OpenEncoder = unsafe extern "C" fn(
     u32,
     u32,
     u32,
+    u32,
     i32,
+    u32,
     *mut RawSessionInfo,
     *mut c_char,
     usize,
 ) -> *mut c_void;
+type SetEncoderBitrate =
+    unsafe extern "C" fn(*mut c_void, u32, u32, *mut c_char, usize) -> i32;
 type SendEncoder =
     unsafe extern "C" fn(*mut c_void, *mut c_void, i64, i32, *mut c_char, usize) -> i32;
 type ReceiveEncoder = unsafe extern "C" fn(*mut c_void, *mut RawPacket, *mut c_char, usize) -> i32;
@@ -466,6 +494,7 @@ struct Api {
     license: unsafe extern "C" fn() -> *const c_char,
     buffer_free: unsafe extern "C" fn(*mut c_void),
     encoder_open: OpenEncoder,
+    encoder_set_bitrate: SetEncoderBitrate,
     encoder_send: SendEncoder,
     encoder_receive: ReceiveEncoder,
     encoder_close: CloseSession,
@@ -485,6 +514,7 @@ impl Api {
                 license: symbol(module, c"mio_ffmpeg_license")?,
                 buffer_free: symbol(module, c"mio_buffer_free")?,
                 encoder_open: symbol(module, c"mio_encoder_open")?,
+                encoder_set_bitrate: symbol(module, c"mio_encoder_set_bitrate")?,
                 encoder_send: symbol(module, c"mio_encoder_send")?,
                 encoder_receive: symbol(module, c"mio_encoder_receive")?,
                 encoder_close: symbol(module, c"mio_encoder_close")?,

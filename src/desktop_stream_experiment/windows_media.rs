@@ -126,6 +126,10 @@ impl WindowsVideoEncoder for HwEncoder {
     ) -> io::Result<Vec<BackendPacket>> {
         HwEncoder::encode(self, frame, pts_ms, force_random_access)
     }
+
+    fn set_bitrate(&mut self, bitrate_kbps: u32, vbv_buffer_bits: u32) -> io::Result<bool> {
+        HwEncoder::set_bitrate(self, bitrate_kbps, vbv_buffer_bits)
+    }
 }
 
 impl WindowsVideoDecoder for HwDecoder {

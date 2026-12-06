@@ -14,6 +14,7 @@ pub const MEDIA_HEADER_BYTES: usize = 26;
 pub const MEDIA_RESET_BACKLOG: u32 = 0x10;
 pub const MEDIA_RESET_KEYFRAME: u32 = 0x11;
 pub const MEDIA_RESET_STOPPED: u32 = 0x12;
+pub const MEDIA_RESET_SETTINGS: u32 = 0x13;
 
 pub(crate) const MAX_MEDIA_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_STREAM_WIDTH: u32 = 3840;
@@ -26,31 +27,46 @@ pub(crate) struct ReadySession {
     pub height: u32,
 }
 
+/// Choose even hardware-encoder dimensions matching the host display up to `cap`
+/// (and never exceeding 4K). Scales down proportionally on the host GPU without
+/// changing the host's physical display mode and never upscales.
+pub fn encode_dimensions_for_cap(
+    display_width: u32,
+    display_height: u32,
+    cap: EncodeResolutionCap,
+) -> io::Result<(u32, u32)> {
+    if display_width < 2 || display_height < 2 {
+        return Err(invalid("desktop display dimensions must be at least 2x2"));
+    }
+    let (max_w, max_h) = cap.max_dimensions();
+    let max_w = max_w.min(MAX_STREAM_WIDTH);
+    let max_h = max_h.min(MAX_STREAM_HEIGHT);
+    let (mut width, mut height) = if display_width <= max_w && display_height <= max_h {
+        (display_width, display_height)
+    } else {
+        let scale_w = f64::from(max_w) / f64::from(display_width);
+        let scale_h = f64::from(max_h) / f64::from(display_height);
+        let scale = scale_w.min(scale_h);
+        (
+            (f64::from(display_width) * scale).floor() as u32,
+            (f64::from(display_height) * scale).floor() as u32,
+        )
+    };
+    width &= !1;
+    height &= !1;
+    if width < 2 || height < 2 || width > MAX_STREAM_WIDTH || height > MAX_STREAM_HEIGHT {
+        return Err(invalid(
+            "normalized desktop stream dimensions are out of range",
+        ));
+    }
+    Ok((width, height))
+}
+
 /// Choose even hardware-encoder dimensions matching the host display up to 4K,
 /// scaling down proportionally only when the physical display exceeds 3840x2160.
 #[cfg(any(windows, test))]
 pub(crate) fn encode_dimensions(display_width: u32, display_height: u32) -> io::Result<(u32, u32)> {
-    if display_width < 2 || display_height < 2 {
-        return Err(invalid("desktop display dimensions must be at least 2x2"));
-    }
-    let (mut width, mut height) =
-        if display_width <= MAX_STREAM_WIDTH && display_height <= MAX_STREAM_HEIGHT {
-            (display_width, display_height)
-        } else {
-            let scale_w = f64::from(MAX_STREAM_WIDTH) / f64::from(display_width);
-            let scale_h = f64::from(MAX_STREAM_HEIGHT) / f64::from(display_height);
-            let scale = scale_w.min(scale_h);
-            (
-                (f64::from(display_width) * scale).floor() as u32,
-                (f64::from(display_height) * scale).floor() as u32,
-            )
-        };
-    width &= !1;
-    height &= !1;
-    if width < 2 || height < 2 || width > MAX_STREAM_WIDTH || height > MAX_STREAM_HEIGHT {
-        return Err(invalid("normalized desktop stream dimensions are out of range"));
-    }
-    Ok((width, height))
+    encode_dimensions_for_cap(display_width, display_height, EncodeResolutionCap::Original)
 }
 
 pub(crate) fn validate_stream_size(width: u32, height: u32) -> io::Result<(u32, u32)> {
@@ -131,17 +147,165 @@ pub struct DisplayDescriptor {
     pub primary: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncodeResolutionCap {
+    #[default]
+    Original,
+    P1440,
+    P1080,
+    P720,
+}
+
+impl EncodeResolutionCap {
+    pub fn max_dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Original => (MAX_STREAM_WIDTH, MAX_STREAM_HEIGHT),
+            Self::P1440 => (2560, 1440),
+            Self::P1080 => (1920, 1080),
+            Self::P720 => (1280, 720),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::P1440 => "1440p",
+            Self::P1080 => "1080p",
+            Self::P720 => "720p",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetFps {
+    Fps30,
+    #[default]
+    Fps60,
+    Fps120,
+}
+
+impl TargetFps {
+    pub fn as_u16(self) -> u16 {
+        match self {
+            Self::Fps30 => 30,
+            Self::Fps60 => 60,
+            Self::Fps120 => 120,
+        }
+    }
+
+    pub fn as_u32(self) -> u32 {
+        u32::from(self.as_u16())
+    }
+
+    pub fn from_u16(fps: u16) -> Option<Self> {
+        match fps {
+            30 => Some(Self::Fps30),
+            60 => Some(Self::Fps60),
+            120 => Some(Self::Fps120),
+            _ => None,
+        }
+    }
+
+    pub fn step_down(self) -> Option<Self> {
+        match self {
+            Self::Fps120 => Some(Self::Fps60),
+            Self::Fps60 => Some(Self::Fps30),
+            Self::Fps30 => None,
+        }
+    }
+
+    pub fn step_up(self) -> Option<Self> {
+        match self {
+            Self::Fps30 => Some(Self::Fps60),
+            Self::Fps60 => Some(Self::Fps120),
+            Self::Fps120 => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaxBitrate {
+    Auto,
+    Mbps3,
+    Mbps5,
+    #[default]
+    Mbps10,
+    Mbps20,
+    Mbps30,
+    Mbps50,
+}
+
+impl MaxBitrate {
+    pub fn cap_kbps(self) -> Option<u32> {
+        match self {
+            Self::Auto => None,
+            Self::Mbps3 => Some(3_000),
+            Self::Mbps5 => Some(5_000),
+            Self::Mbps10 => Some(10_000),
+            Self::Mbps20 => Some(20_000),
+            Self::Mbps30 => Some(30_000),
+            Self::Mbps50 => Some(50_000),
+        }
+    }
+}
+
+/// Viewer-selected streaming profile carried in `ClientHello` and live
+/// `ViewerControl::UpdateSettings`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StreamSettings {
+    pub codec: Codec,
+    #[serde(default)]
+    pub resolution_cap: EncodeResolutionCap,
+    #[serde(default)]
+    pub target_fps: TargetFps,
+    #[serde(default)]
+    pub max_bitrate: MaxBitrate,
+}
+
+impl StreamSettings {
+    pub fn with_codec(codec: Codec) -> Self {
+        Self {
+            codec,
+            resolution_cap: EncodeResolutionCap::default(),
+            target_fps: TargetFps::default(),
+            max_bitrate: MaxBitrate::default(),
+        }
+    }
+}
+
+impl Default for StreamSettings {
+    fn default() -> Self {
+        Self::with_codec(Codec::Av1)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ClientHello {
     pub version: u16,
     pub session_id: u64,
     pub codec: Codec,
     #[serde(default)]
-    pub max_fps: Option<u16>,
+    pub resolution_cap: EncodeResolutionCap,
     #[serde(default)]
-    pub target_bitrate_kbps: Option<u32>,
+    pub target_fps: TargetFps,
+    #[serde(default)]
+    pub max_bitrate: MaxBitrate,
     #[serde(default)]
     pub display_index: Option<u32>,
+}
+
+impl ClientHello {
+    pub fn stream_settings(&self) -> StreamSettings {
+        StreamSettings {
+            codec: self.codec,
+            resolution_cap: self.resolution_cap,
+            target_fps: self.target_fps,
+            max_bitrate: self.max_bitrate,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -179,9 +343,11 @@ pub enum ViewerControl {
         #[serde(default)]
         codec: Option<Codec>,
         #[serde(default)]
-        max_fps: Option<u16>,
+        resolution_cap: Option<EncodeResolutionCap>,
         #[serde(default)]
-        target_bitrate_kbps: Option<u32>,
+        target_fps: Option<TargetFps>,
+        #[serde(default)]
+        max_bitrate: Option<MaxBitrate>,
         #[serde(default)]
         display_index: Option<u32>,
     },
@@ -210,6 +376,14 @@ pub enum HostControl {
     MediaReset {
         media_epoch: u64,
         reason: MediaResetReason,
+        #[serde(default)]
+        codec: Option<Codec>,
+        #[serde(default)]
+        backend: Option<EncoderBackend>,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
     },
     KeepAlive,
     Error {
@@ -655,6 +829,55 @@ mod tests {
         assert_eq!(encode_dimensions(5120, 2880).unwrap(), (3840, 2160));
         assert_eq!(encode_dimensions(1365, 767).unwrap(), (1364, 766));
         assert!(encode_dimensions(0, 1080).is_err());
+
+        // EncodeResolutionCap downscales proportionally and never upscales.
+        assert_eq!(
+            encode_dimensions_for_cap(3840, 2160, EncodeResolutionCap::Original).unwrap(),
+            (3840, 2160)
+        );
+        assert_eq!(
+            encode_dimensions_for_cap(3840, 2160, EncodeResolutionCap::P1440).unwrap(),
+            (2560, 1440)
+        );
+        assert_eq!(
+            encode_dimensions_for_cap(3840, 2160, EncodeResolutionCap::P1080).unwrap(),
+            (1920, 1080)
+        );
+        assert_eq!(
+            encode_dimensions_for_cap(3840, 2160, EncodeResolutionCap::P720).unwrap(),
+            (1280, 720)
+        );
+        assert_eq!(
+            encode_dimensions_for_cap(3072, 1920, EncodeResolutionCap::P1080).unwrap(),
+            (1728, 1080)
+        );
+        assert_eq!(
+            encode_dimensions_for_cap(2560, 1080, EncodeResolutionCap::P1080).unwrap(),
+            (1920, 810)
+        );
+        // Never upscale smaller physical displays.
+        assert_eq!(
+            encode_dimensions_for_cap(1920, 1080, EncodeResolutionCap::P1440).unwrap(),
+            (1920, 1080)
+        );
+        assert_eq!(
+            encode_dimensions_for_cap(1280, 720, EncodeResolutionCap::P1080).unwrap(),
+            (1280, 720)
+        );
+
+        let defaults = StreamSettings::with_codec(Codec::Av1);
+        assert_eq!(defaults.resolution_cap, EncodeResolutionCap::Original);
+        assert_eq!(defaults.target_fps, TargetFps::Fps60);
+        assert_eq!(defaults.max_bitrate, MaxBitrate::Mbps10);
+        assert_eq!(TargetFps::Fps120.step_down(), Some(TargetFps::Fps60));
+        assert_eq!(TargetFps::Fps60.step_down(), Some(TargetFps::Fps30));
+        assert_eq!(TargetFps::Fps30.step_down(), None);
+        assert_eq!(TargetFps::Fps30.step_up(), Some(TargetFps::Fps60));
+        assert_eq!(TargetFps::Fps60.step_up(), Some(TargetFps::Fps120));
+        assert_eq!(TargetFps::Fps120.step_up(), None);
+        assert_eq!(MaxBitrate::Auto.cap_kbps(), None);
+        assert_eq!(MaxBitrate::Mbps10.cap_kbps(), Some(10_000));
+        assert_eq!(MaxBitrate::Mbps50.cap_kbps(), Some(50_000));
 
         let ready = HostReady {
             version: PROTOCOL_VERSION,

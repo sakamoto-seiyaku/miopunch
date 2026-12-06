@@ -194,7 +194,7 @@ static const char *decoder_name(int codec)
     }
 }
 
-uint32_t mio_ffmpeg_bridge_abi(void) { return 1; }
+uint32_t mio_ffmpeg_bridge_abi(void) { return 2; }
 const char *mio_ffmpeg_configuration(void) { return avcodec_configuration(); }
 const char *mio_ffmpeg_license(void) { return avcodec_license(); }
 void mio_buffer_free(void *data) { av_free(data); }
@@ -656,9 +656,24 @@ static void configure_encoder_options(MioHwVendor vendor, int codec,
     }
 }
 
+static uint32_t clamp_tight_vbv_bits(uint32_t bitrate_kbps, uint32_t fps, uint32_t requested_vbv_bits)
+{
+    const uint64_t min_vbv = 256000u;
+    const uint64_t max_vbv = 16u * 1024u * 1024u;
+    uint64_t vbv = requested_vbv_bits;
+    if (vbv == 0) {
+        uint64_t safe_fps = fps > 0 ? (uint64_t)fps : 60u;
+        vbv = ((uint64_t)bitrate_kbps * 1000u * 2u) / safe_fps;
+    }
+    if (vbv < min_vbv) vbv = min_vbv;
+    if (vbv > max_vbv) vbv = max_vbv;
+    return (uint32_t)vbv;
+}
+
 static MioEncoder *open_encoder_on_device(ID3D11Device *device, const DXGI_ADAPTER_DESC1 *desc,
     int cross_adapter, int codec, uint32_t input_width, uint32_t input_height,
-    uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps, int32_t gop,
+    uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps,
+    uint32_t vbv_buffer_bits, int32_t gop, uint32_t min_qp,
     MioSessionInfo *info, char *error, size_t size)
 {
     MioHwVendor vendor = vendor_from_id(desc->VendorId);
@@ -736,10 +751,17 @@ static MioEncoder *open_encoder_on_device(ID3D11Device *device, const DXGI_ADAPT
     context->height = height;
     context->time_base = (AVRational){1, 1000};
     context->framerate = (AVRational){fps, 1};
+    uint32_t effective_vbv = clamp_tight_vbv_bits(bitrate_kbps, fps, vbv_buffer_bits);
     context->bit_rate = (int64_t)bitrate_kbps * 1000;
     context->rc_max_rate = context->bit_rate;
+    context->rc_buffer_size = (int)effective_vbv;
+    context->rc_initial_buffer_occupancy = (int)(((uint64_t)effective_vbv * 3u) / 4u);
     context->gop_size = gop;
     context->max_b_frames = 0;
+    if (min_qp > 0 && min_qp <= (uint32_t)INT_MAX &&
+        (context->qmax <= 0 || (int)min_qp <= context->qmax)) {
+        context->qmin = (int)min_qp;
+    }
     context->flags |= AV_CODEC_FLAG_LOW_DELAY;
     context->color_range = AVCOL_RANGE_MPEG;
     context->colorspace = AVCOL_SPC_BT709;
@@ -786,13 +808,14 @@ failed:
 }
 
 void *mio_encoder_open(void *device, int codec, uint32_t input_width, uint32_t input_height,
-    uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps, int32_t gop,
+    uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps,
+    uint32_t vbv_buffer_bits, int32_t gop, uint32_t min_qp,
     MioSessionInfo *info, char *error, size_t size)
 {
     if (!device) { fail(error, size, "missing capture D3D11 device"); return NULL; }
     if (codec_id(codec) == AV_CODEC_ID_NONE) { fail(error, size, "unsupported codec %d", codec); return NULL; }
-    if (input_width == 0 || input_height == 0 || width == 0 || height == 0 || fps == 0) {
-        fail(error, size, "invalid encoder dimensions or fps");
+    if (input_width == 0 || input_height == 0 || width == 0 || height == 0 || fps == 0 || bitrate_kbps == 0) {
+        fail(error, size, "invalid encoder dimensions, fps, or bitrate");
         return NULL;
     }
 
@@ -815,7 +838,8 @@ void *mio_encoder_open(void *device, int codec, uint32_t input_width, uint32_t i
         char local_err[256] = {0};
         MioEncoder *encoder = open_encoder_on_device(
             capture_dev, &cap_desc, 0, codec, input_width, input_height,
-            width, height, fps, bitrate_kbps, gop, info, local_err, sizeof(local_err));
+            width, height, fps, bitrate_kbps, vbv_buffer_bits, gop, min_qp,
+            info, local_err, sizeof(local_err));
         if (encoder) return encoder;
         append_note(attempts, sizeof(attempts), "%s (0x%04x, %s): %s",
                     cap_name, cap_desc.VendorId,
@@ -842,7 +866,8 @@ void *mio_encoder_open(void *device, int codec, uint32_t input_width, uint32_t i
         }
         MioEncoder *encoder = open_encoder_on_device(
             cand_dev, &candidates[i].desc, 1, codec, input_width, input_height,
-            width, height, fps, bitrate_kbps, gop, info, local_err, sizeof(local_err));
+            width, height, fps, bitrate_kbps, vbv_buffer_bits, gop, min_qp,
+            info, local_err, sizeof(local_err));
         ID3D11Device_Release(cand_dev);
         if (encoder) {
             release_physical_hw_adapters(candidates, count);
@@ -864,6 +889,40 @@ void *mio_encoder_open(void *device, int codec, uint32_t input_width, uint32_t i
              codec_label(codec), cap_name, cap_desc.VendorId);
     }
     return NULL;
+}
+
+int mio_encoder_set_bitrate(void *opaque, uint32_t bitrate_kbps,
+                            uint32_t vbv_buffer_bits, char *error, size_t size)
+{
+    MioEncoder *encoder = opaque;
+    if (!encoder || !encoder->codec) {
+        return fail(error, size, "invalid encoder handle for bitrate update");
+    }
+    if (bitrate_kbps == 0) {
+        return fail(error, size, "bitrate must be non-zero");
+    }
+    if (bitrate_kbps > 500000u) {
+        bitrate_kbps = 500000u;
+    }
+    if (encoder->vendor == MIO_HW_VENDOR_AMD) {
+        return 0;
+    }
+    if (encoder->vendor != MIO_HW_VENDOR_NVIDIA && encoder->vendor != MIO_HW_VENDOR_INTEL) {
+        return 0;
+    }
+    uint32_t fps = 60u;
+    if (encoder->codec->framerate.num > 0 && encoder->codec->framerate.den > 0) {
+        int64_t computed = (int64_t)encoder->codec->framerate.num / encoder->codec->framerate.den;
+        if (computed > 0 && computed <= 1000) {
+            fps = (uint32_t)computed;
+        }
+    }
+    uint32_t effective_vbv = clamp_tight_vbv_bits(bitrate_kbps, fps, vbv_buffer_bits);
+    encoder->codec->bit_rate = (int64_t)bitrate_kbps * 1000;
+    encoder->codec->rc_max_rate = encoder->codec->bit_rate;
+    encoder->codec->rc_buffer_size = (int)effective_vbv;
+    encoder->codec->rc_initial_buffer_occupancy = (int)(((uint64_t)effective_vbv * 3u) / 4u);
+    return 1;
 }
 
 int mio_encoder_send(void *opaque, void *texture, int64_t pts_ms,

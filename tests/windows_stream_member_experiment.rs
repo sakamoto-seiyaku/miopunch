@@ -13,8 +13,9 @@ use std::{
 
 use miopunch_native_probe::{
     desktop_stream_experiment::{
-        Codec, DesktopStreamHost, Frame, HostSession, KeyframeReason, MediaResetReason,
-        ViewerEvent, ViewerMediaEvent,
+        BacklogSignal, Codec, DesktopStreamHost, EncodeResolutionCap, EncoderBackend, Frame,
+        HostSession, HostStreamItem, KeyframeReason, MaxBitrate, MediaResetReason, StreamSettings,
+        TargetFps, ViewerEvent, ViewerMediaEvent, encode_dimensions_for_cap,
     },
     manual_admission::AdmissionStage,
     native_client::NativeClient,
@@ -495,6 +496,389 @@ async fn desktop_stream_three_channel_quic_recovers_from_media_reset_and_routes_
     );
 
     drop(frame_tx);
+    drop(view);
+    assert_eq!(
+        tokio::time::timeout(BUDGET, events.recv()).await.unwrap(),
+        Some(Observed::Closed)
+    );
+    assert_eq!(viewer.ping(host.address()).await.unwrap()["reply"], "PONG");
+    viewer.close().await.unwrap();
+    host.close().await.unwrap();
+}
+
+fn valid_hevc_keyframe() -> Vec<u8> {
+    vec![
+        0, 0, 0, 1, 0x40, 0x01, 0x0c, // VPS (32)
+        0, 0, 0, 1, 0x42, 0x01, 0x01, // SPS (33)
+        0, 0, 0, 1, 0x44, 0x01, 0xc0, // PPS (34)
+        0, 0, 0, 1, 0x26, 0x01, 0xaf, // IDR_W_RADL (19)
+    ]
+}
+
+fn valid_h264_keyframe() -> Vec<u8> {
+    vec![
+        0, 0, 0, 1, 0x67, 0x42, // SPS (7)
+        0, 0, 0, 1, 0x68, 0xce, // PPS (8)
+        0, 0, 0, 1, 0x65, 0x88, // IDR (5)
+    ]
+}
+
+struct LiveSettingsHandles {
+    initial_settings: StreamSettings,
+    backlog: BacklogSignal,
+    keyframe: Arc<AtomicBool>,
+    item_tx: mpsc::Sender<io::Result<HostStreamItem>>,
+}
+
+struct LiveSettingsHost {
+    events: mpsc::UnboundedSender<Observed>,
+    observed_settings: mpsc::UnboundedSender<StreamSettings>,
+    handles_tx: Mutex<Option<tokio::sync::oneshot::Sender<LiveSettingsHandles>>>,
+}
+
+impl DesktopStreamHost for LiveSettingsHost {
+    fn serve(
+        &self,
+        codec: Codec,
+        session: HostSession,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        let handles_tx = self.handles_tx.lock().unwrap().take();
+        Box::pin(async move {
+            let _close = CloseNotice(self.events.clone());
+            self.events
+                .send(Observed::Opened(codec))
+                .map_err(io::Error::other)?;
+            let initial_settings = session.initial_settings();
+            let (init_w, init_h) =
+                encode_dimensions_for_cap(2560, 1440, initial_settings.resolution_cap)?;
+            let mut settings_rx = session.settings_updates();
+            let backlog = session.backlog_signal();
+            let keyframe = session.keyframe_request();
+            let (item_tx, item_rx) = mpsc::channel::<io::Result<HostStreamItem>>(8);
+
+            // Seed initial AV1 IDR frame.
+            item_tx
+                .send(Ok(HostStreamItem::Frame(Frame {
+                    sequence: 1,
+                    capture_us: 10_000,
+                    random_access: true,
+                    data: valid_av1_keyframe(),
+                })))
+                .await
+                .map_err(io::Error::other)?;
+
+            if let Some(tx) = handles_tx {
+                let _ = tx.send(LiveSettingsHandles {
+                    initial_settings,
+                    backlog,
+                    keyframe,
+                    item_tx: item_tx.clone(),
+                });
+            }
+
+            let settings_log = self.observed_settings.clone();
+            let reconfig_tx = item_tx.clone();
+            let watcher = tokio::spawn(async move {
+                let mut seq = 10u64;
+                while settings_rx.changed().await.is_ok() {
+                    let updated = *settings_rx.borrow_and_update();
+                    let _ = settings_log.send(updated);
+                    let Ok((w, h)) = encode_dimensions_for_cap(2560, 1440, updated.resolution_cap)
+                    else {
+                        break;
+                    };
+                    let (implementation, data) = match updated.codec {
+                        Codec::Av1 => ("av1_nvenc", valid_av1_keyframe()),
+                        Codec::Hevc => ("hevc_nvenc", valid_hevc_keyframe()),
+                        Codec::H264 => ("h264_amf", valid_h264_keyframe()),
+                    };
+                    let item = HostStreamItem::Reconfigured {
+                        codec: updated.codec,
+                        encoder_implementation: implementation.to_owned(),
+                        width: w,
+                        height: h,
+                        first_frame: Frame {
+                            sequence: seq,
+                            capture_us: seq * 10_000,
+                            random_access: true,
+                            data,
+                        },
+                    };
+                    seq += 10;
+                    if reconfig_tx.send(Ok(item)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let result = session
+                .serve_hardware_stream("av1_nvenc", init_w, init_h, item_rx, |event| {
+                    self.events
+                        .send(Observed::Input(event))
+                        .map_err(io::Error::other)
+                })
+                .await;
+            watcher.abort();
+            result
+        })
+    }
+}
+
+#[tokio::test]
+async fn desktop_stream_live_update_settings_and_non_blocking_backlog_preserve_control_session() {
+    let root = tempfile::tempdir().unwrap();
+    let config = local_config();
+    let host = NativeClient::create_with_resources(
+        root.path().join("host"),
+        Ipv4Addr::LOCALHOST,
+        config.clone(),
+    )
+    .await
+    .unwrap();
+    host.export_recovery_card(None).await.unwrap();
+    host.acknowledge_recovery_saved().await.unwrap();
+    let invite = host.issue_precode(now() + 300, Some(1)).await.unwrap();
+    let viewer = NativeClient::join_with_resources(
+        root.path().join("viewer"),
+        &invite,
+        Ipv4Addr::LOCALHOST,
+        config,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        viewer.request_admission(&invite).await.unwrap(),
+        AdmissionStage::Complete
+    );
+    host.sync_services(viewer.address()).await.unwrap();
+
+    let peer = VerifyingKey::from_bytes(viewer.address().id.as_bytes()).unwrap();
+    let (observed, mut events) = mpsc::unbounded_channel();
+    let (settings_log_tx, mut settings_log_rx) = mpsc::unbounded_channel();
+    let (handles_tx, handles_rx) = tokio::sync::oneshot::channel();
+    host.set_desktop_stream_member_allowed(peer, true)
+        .await
+        .unwrap();
+    host.set_desktop_stream_host_enabled(
+        true,
+        Some(Arc::new(LiveSettingsHost {
+            events: observed,
+            observed_settings: settings_log_tx,
+            handles_tx: Mutex::new(Some(handles_tx)),
+        })),
+    )
+    .await
+    .unwrap();
+
+    let initial_settings = StreamSettings {
+        codec: Codec::Av1,
+        resolution_cap: EncodeResolutionCap::P1080,
+        target_fps: TargetFps::Fps60,
+        max_bitrate: MaxBitrate::Mbps10,
+    };
+    let mut view = viewer
+        .open_desktop_stream_with_settings_at(host.address(), initial_settings)
+        .await
+        .unwrap();
+    let handles = tokio::time::timeout(BUDGET, handles_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(handles.initial_settings, initial_settings);
+    assert_eq!(view.frame_size(), (1920, 1080));
+    assert_eq!(view.encoder_backend(), Some(EncoderBackend::Nvenc));
+    assert_eq!(view.media_epoch(), 1);
+    assert_eq!(
+        tokio::time::timeout(BUDGET, events.recv()).await.unwrap(),
+        Some(Observed::Opened(Codec::Av1))
+    );
+
+    let (video, input) = view.parts();
+    assert!(matches!(
+        tokio::time::timeout(BUDGET, video.next_event())
+            .await
+            .unwrap()
+            .unwrap(),
+        ViewerMediaEvent::Frame {
+            media_epoch: 1,
+            frame: Frame { sequence: 1, random_access: true, .. }
+        }
+    ));
+    input
+        .send(ViewerEvent::Presented {
+            media_epoch: 1,
+            sequence: 1,
+        })
+        .await
+        .unwrap();
+    let first_key = ViewerEvent::Key {
+        usage: 4,
+        down: true,
+    };
+    input.send(first_key).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(BUDGET, events.recv()).await.unwrap(),
+        Some(Observed::Input(first_key))
+    );
+
+    // 1. Live in-session UpdateSettings: AV1 1080p60 10Mbps -> HEVC 720p120 20Mbps.
+    let hevc_settings = StreamSettings {
+        codec: Codec::Hevc,
+        resolution_cap: EncodeResolutionCap::P720,
+        target_fps: TargetFps::Fps120,
+        max_bitrate: MaxBitrate::Mbps20,
+    };
+    input.update_settings(hevc_settings).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(BUDGET, settings_log_rx.recv())
+            .await
+            .unwrap(),
+        Some(hevc_settings)
+    );
+    assert!(matches!(
+        tokio::time::timeout(BUDGET, video.next_event())
+            .await
+            .unwrap()
+            .unwrap(),
+        ViewerMediaEvent::EpochReset {
+            media_epoch: 2,
+            codec: Codec::Hevc,
+            backend: EncoderBackend::Nvenc,
+            width: 1280,
+            height: 720,
+            reason: Some(MediaResetReason::SettingsChanged),
+        }
+    ));
+    assert!(matches!(
+        tokio::time::timeout(BUDGET, video.next_event())
+            .await
+            .unwrap()
+            .unwrap(),
+        ViewerMediaEvent::Frame {
+            media_epoch: 2,
+            frame: Frame { sequence: 10, random_access: true, .. }
+        }
+    ));
+    assert_eq!(video.codec(), Codec::Hevc);
+    assert_eq!(video.frame_size(), (1280, 720));
+    assert_eq!(video.encoder_backend(), Some(EncoderBackend::Nvenc));
+    assert_eq!(host.desktop_stream_status().encoder, Some(Codec::Hevc));
+
+    // Control stream stayed live across the switch (ReleaseInput fires on epoch reset,
+    // followed by our new key once epoch 2 is Presented).
+    assert_eq!(
+        tokio::time::timeout(BUDGET, events.recv()).await.unwrap(),
+        Some(Observed::Input(ViewerEvent::ReleaseInput))
+    );
+    input
+        .send(ViewerEvent::Presented {
+            media_epoch: 2,
+            sequence: 10,
+        })
+        .await
+        .unwrap();
+    let second_key = ViewerEvent::Key {
+        usage: 5,
+        down: true,
+    };
+    input.send(second_key).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(BUDGET, events.recv()).await.unwrap(),
+        Some(Observed::Input(second_key))
+    );
+
+    // 2. Non-blocking capture backlog signal immediately resets only the media stream.
+    handles.backlog.signal();
+    assert!(matches!(
+        tokio::time::timeout(BUDGET, video.next_event())
+            .await
+            .unwrap()
+            .unwrap(),
+        ViewerMediaEvent::EpochReset {
+            media_epoch: 3,
+            codec: Codec::Hevc,
+            backend: EncoderBackend::Nvenc,
+            width: 1280,
+            height: 720,
+            reason: Some(MediaResetReason::SendBacklog),
+        }
+    ));
+    assert!(handles.keyframe.swap(false, Ordering::AcqRel));
+    assert_eq!(
+        tokio::time::timeout(BUDGET, events.recv()).await.unwrap(),
+        Some(Observed::Input(ViewerEvent::ReleaseInput))
+    );
+    handles
+        .item_tx
+        .send(Ok(HostStreamItem::Frame(Frame {
+            sequence: 11,
+            capture_us: 110_000,
+            random_access: true,
+            data: valid_hevc_keyframe(),
+        })))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(BUDGET, video.next_event())
+            .await
+            .unwrap()
+            .unwrap(),
+        ViewerMediaEvent::Frame {
+            media_epoch: 3,
+            frame: Frame { sequence: 11, random_access: true, .. }
+        }
+    ));
+
+    // 3. Second live in-session switch: HEVC NVENC 720p -> H.264 AMF Original (2560x1440) 30fps Auto.
+    let h264_settings = StreamSettings {
+        codec: Codec::H264,
+        resolution_cap: EncodeResolutionCap::Original,
+        target_fps: TargetFps::Fps30,
+        max_bitrate: MaxBitrate::Auto,
+    };
+    input.update_settings(h264_settings).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(BUDGET, settings_log_rx.recv())
+            .await
+            .unwrap(),
+        Some(h264_settings)
+    );
+    assert!(matches!(
+        tokio::time::timeout(BUDGET, video.next_event())
+            .await
+            .unwrap()
+            .unwrap(),
+        ViewerMediaEvent::EpochReset {
+            media_epoch: 4,
+            codec: Codec::H264,
+            backend: EncoderBackend::Amf,
+            width: 2560,
+            height: 1440,
+            reason: Some(MediaResetReason::SettingsChanged),
+        }
+    ));
+    assert!(matches!(
+        tokio::time::timeout(BUDGET, video.next_event())
+            .await
+            .unwrap()
+            .unwrap(),
+        ViewerMediaEvent::Frame {
+            media_epoch: 4,
+            frame: Frame { sequence: 20, random_access: true, .. }
+        }
+    ));
+    assert_eq!(video.codec(), Codec::H264);
+    assert_eq!(video.frame_size(), (2560, 1440));
+    assert_eq!(video.encoder_backend(), Some(EncoderBackend::Amf));
+    assert_eq!(host.desktop_stream_status().encoder, Some(Codec::H264));
+
+    assert_eq!(
+        tokio::time::timeout(BUDGET, events.recv()).await.unwrap(),
+        Some(Observed::Input(ViewerEvent::ReleaseInput))
+    );
+
+    // Control session was never torn down or re-opened (only one Observed::Opened ever arrived).
+    drop(handles.item_tx);
     drop(view);
     assert_eq!(
         tokio::time::timeout(BUDGET, events.recv()).await.unwrap(),

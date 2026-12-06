@@ -63,8 +63,11 @@ MIO_EXPORT void mio_buffer_free(void *data);
 
 MIO_EXPORT void *mio_encoder_open(void *device, int codec,
     uint32_t input_width, uint32_t input_height, uint32_t width, uint32_t height,
-    uint32_t fps, uint32_t bitrate_kbps, int32_t gop,
-    MioSessionInfo *info, char *error, size_t error_size);
+    uint32_t fps, uint32_t bitrate_kbps, uint32_t vbv_buffer_bits, int32_t gop,
+    uint32_t min_qp, MioSessionInfo *info, char *error, size_t error_size);
+MIO_EXPORT int mio_encoder_set_bitrate(void *encoder,
+    uint32_t bitrate_kbps, uint32_t vbv_buffer_bits,
+    char *error, size_t error_size);
 MIO_EXPORT int mio_encoder_send(void *encoder, void *texture, int64_t pts_ms,
     int force_keyframe, char *error, size_t error_size);
 MIO_EXPORT int mio_encoder_receive(void *encoder, MioPacket *packet,

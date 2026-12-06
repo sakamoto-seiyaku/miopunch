@@ -8,8 +8,46 @@
 use crate::Codec;
 use std::io;
 
-/// Inputs to the decoupled RustDesk hardware adapter. Bitrate follows the
-/// upstream resolution/quality curve; rate control remains constant bitrate.
+/// Default Parsec-style long GOP duration in seconds (periodic IDR bursts are
+/// disabled in favor of on-demand PLI / parameter-change IDR frames).
+pub const DEFAULT_LONG_GOP_SECONDS: u32 = 30;
+/// Lower bound for long GOP frame interval so even 30 FPS streams never emit
+/// frequent periodic IDR spikes.
+pub const MIN_LONG_GOP_FRAMES: u32 = 1800;
+/// Minimum tight VBV buffer size in bits (256 kbits = 32 KiB) so low-bitrate /
+/// high-FPS streams retain enough headroom for IDR headers without collapsing.
+pub const MIN_VBV_BUFFER_BITS: u32 = 256_000;
+/// Upper bound for tight VBV buffer size in bits (16 Mbits = 2 MiB).
+pub const MAX_VBV_BUFFER_BITS: u32 = 16 * 1024 * 1024;
+/// Safe minimum QP bound across H.264/HEVC/AV1 so flat/static desktop regions
+/// do not waste bits chasing imperceptible quantization noise.
+pub const DEFAULT_MIN_QP: u32 = 5;
+
+/// Compute the long GOP interval (in frames) for `fps`: at least `fps * 30` and
+/// at least `1800` frames, avoiding periodic 1-second IDR bandwidth spikes.
+pub fn long_gop_frames(fps: u32) -> i32 {
+    let fps = fps.max(1);
+    fps.saturating_mul(DEFAULT_LONG_GOP_SECONDS)
+        .max(MIN_LONG_GOP_FRAMES)
+        .min(i32::MAX as u32) as i32
+}
+
+/// Compute a tight Parsec-style ~2-frame VBV buffer size in bits:
+/// `max(bitrate_bps * 2 / fps, MIN_VBV_BUFFER_BITS)`, clamped to `MAX_VBV_BUFFER_BITS`.
+/// Never returns 0 (which would cause NVENC to default to a multi-second VBV buffer).
+pub fn tight_vbv_buffer_bits(bitrate_kbps: u32, fps: u32) -> u32 {
+    let fps = u64::from(fps.max(1));
+    let bitrate_bps = u64::from(bitrate_kbps).saturating_mul(1000);
+    let two_frames = bitrate_bps.saturating_mul(2) / fps;
+    two_frames.clamp(
+        u64::from(MIN_VBV_BUFFER_BITS),
+        u64::from(MAX_VBV_BUFFER_BITS),
+    ) as u32
+}
+
+/// Inputs to the hardware encoder adapter. Supports explicit target bitrates
+/// from the Parsec dynamic congestion controller as well as the legacy
+/// resolution/quality curve fallback.
 #[derive(Clone, Debug)]
 pub struct EncoderConfig {
     pub codec: Codec,
@@ -17,12 +55,14 @@ pub struct EncoderConfig {
     pub height: u32,
     pub fps: u32,
     pub quality: f32,
+    pub bitrate_kbps: Option<u32>,
     pub keyframe_interval: Option<u32>,
+    pub min_qp: u32,
 }
 
 impl EncoderConfig {
-    /// The streaming experiment targets 60 FPS and a one-second recovery GOP.
-    /// The upstream maximum-GOP behavior remains available via `None`.
+    /// Default desktop streaming config: 60 FPS, long GOP (`>= 1800`), tight
+    /// ~2-frame VBV, and safe min-QP bound.
     pub fn desktop(codec: Codec, width: u32, height: u32) -> Self {
         Self {
             codec,
@@ -30,12 +70,35 @@ impl EncoderConfig {
             height,
             fps: 60,
             quality: 0.67,
-            keyframe_interval: Some(60),
+            bitrate_kbps: None,
+            keyframe_interval: Some(long_gop_frames(60) as u32),
+            min_qp: DEFAULT_MIN_QP,
+        }
+    }
+
+    /// Parsec-aligned desktop stream config with explicit target FPS and
+    /// dynamic congestion bitrate (kbps), long GOP, tight VBV, and min-QP.
+    pub fn desktop_stream(
+        codec: Codec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+    ) -> Self {
+        Self {
+            codec,
+            width,
+            height,
+            fps,
+            quality: 0.67,
+            bitrate_kbps: Some(bitrate_kbps),
+            keyframe_interval: Some(long_gop_frames(fps) as u32),
+            min_qp: DEFAULT_MIN_QP,
         }
     }
 
     pub fn parameters(&self) -> io::Result<EncoderParameters> {
-        // Validate at the encoder boundary before calculating the upstream curve
+        // Validate at the encoder boundary before calculating bitrates
         // or narrowing values to FFmpeg's signed frame dimensions/GOP.
         if self.width == 0
             || self.height == 0
@@ -46,10 +109,11 @@ impl EncoderConfig {
             || self.fps > i32::MAX as u32
             || !self.quality.is_finite()
             || self.quality <= 0.0
+            || self.min_qp > 51
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "invalid hardware encoder dimensions, FPS or quality",
+                "invalid hardware encoder dimensions, FPS, quality or min_qp",
             ));
         }
         let gop = match self.keyframe_interval {
@@ -62,20 +126,26 @@ impl EncoderConfig {
                 ));
             }
         };
-        let bitrate_kbps = hardware_bitrate(self.codec, self.width, self.height, self.quality);
+        let bitrate_kbps = match self.bitrate_kbps {
+            Some(explicit) => explicit,
+            None => hardware_bitrate(self.codec, self.width, self.height, self.quality),
+        };
         if bitrate_kbps == 0 || bitrate_kbps > i32::MAX as u32 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "hardware bitrate is outside the backend range",
             ));
         }
+        let vbv_buffer_bits = tight_vbv_buffer_bits(bitrate_kbps, self.fps);
         Ok(EncoderParameters {
             codec: self.codec,
             width: self.width,
             height: self.height,
             fps: self.fps,
             bitrate_kbps,
+            vbv_buffer_bits,
             gop,
+            min_qp: self.min_qp,
         })
     }
 }
@@ -86,9 +156,13 @@ pub struct EncoderParameters {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// Kilobits per second, matching RustDesk's `EncodeContext::kbs`.
+    /// Kilobits per second.
     pub bitrate_kbps: u32,
+    /// Tight ~2-frame VBV buffer size in bits (never 0).
+    pub vbv_buffer_bits: u32,
     pub gop: i32,
+    /// Safe minimum QP bound to prevent bit waste on static/flat desktop regions.
+    pub min_qp: u32,
 }
 
 /// PCI vendor IDs for supported hardware video encoder backends.
@@ -301,17 +375,55 @@ mod tests {
     }
 
     #[test]
-    fn experiment_fps_and_recovery_gop_are_explicit() {
+    fn parsec_long_gop_tight_vbv_and_min_qp_are_explicit() {
         let mut config = EncoderConfig::desktop(Codec::H264, 1920, 1080);
         let parameters = config.parameters().unwrap();
         assert_eq!(parameters.fps, 60);
-        assert_eq!(parameters.gop, 60);
+        assert_eq!(parameters.gop, 1800);
         assert_eq!(parameters.bitrate_kbps, 2777);
+        assert_eq!(parameters.min_qp, DEFAULT_MIN_QP);
+        assert_eq!(
+            parameters.vbv_buffer_bits,
+            tight_vbv_buffer_bits(2777, 60)
+        );
+        assert!(parameters.vbv_buffer_bits >= MIN_VBV_BUFFER_BITS);
+
+        // Parsec explicit bitrate stream config at 30 / 60 / 120 FPS.
+        let p30 = EncoderConfig::desktop_stream(Codec::Av1, 1920, 1080, 30, 10_000)
+            .parameters()
+            .unwrap();
+        assert_eq!(p30.gop, 1800);
+        assert_eq!(p30.bitrate_kbps, 10_000);
+        assert_eq!(p30.vbv_buffer_bits, 666_666);
+
+        let p60 = EncoderConfig::desktop_stream(Codec::Hevc, 2560, 1440, 60, 10_000)
+            .parameters()
+            .unwrap();
+        assert_eq!(p60.gop, 1800);
+        assert_eq!(p60.vbv_buffer_bits, 333_333);
+
+        let p120 = EncoderConfig::desktop_stream(Codec::Av1, 1920, 1080, 120, 20_000)
+            .parameters()
+            .unwrap();
+        assert_eq!(p120.gop, 3600);
+        assert_eq!(p120.vbv_buffer_bits, 333_333);
+
+        // Low bitrate / high FPS clamps at MIN_VBV_BUFFER_BITS (never 0).
+        assert_eq!(tight_vbv_buffer_bits(2_000, 120), MIN_VBV_BUFFER_BITS);
+        assert_eq!(tight_vbv_buffer_bits(0, 60), MIN_VBV_BUFFER_BITS);
+        // Huge bitrate clamps at MAX_VBV_BUFFER_BITS.
+        assert_eq!(tight_vbv_buffer_bits(500_000, 10), MAX_VBV_BUFFER_BITS);
+
         config.keyframe_interval = None;
         assert_eq!(config.parameters().unwrap().gop, i32::MAX);
         config.quality = f32::NAN;
         assert_eq!(
             config.parameters().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let invalid_bitrate = EncoderConfig::desktop_stream(Codec::H264, 1920, 1080, 60, 0);
+        assert_eq!(
+            invalid_bitrate.parameters().unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
     }

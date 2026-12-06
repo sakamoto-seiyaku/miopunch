@@ -40,8 +40,8 @@ use crate::{
     data_stream::{DataReader, DataStream, DataWriter},
     desktop_stream_wire::{
         self as wire, ClientHello, HostControl, HostHandshake, HostReady, MEDIA_RESET_BACKLOG,
-        MEDIA_RESET_KEYFRAME, MEDIA_RESET_STOPPED, MediaHeader, POINTER_DATAGRAM_BYTES,
-        PROTOCOL_VERSION, ViewerControl,
+        MEDIA_RESET_KEYFRAME, MEDIA_RESET_SETTINGS, MEDIA_RESET_STOPPED, MediaHeader,
+        POINTER_DATAGRAM_BYTES, PROTOCOL_VERSION, ViewerControl,
     },
     native_client::{ClientError, NativeClient},
     native_member_services::{MemberService, ServiceDatagramSender, ServiceTransport},
@@ -51,8 +51,15 @@ use crate::{
 };
 
 pub use crate::desktop_stream_wire::{
-    Codec, DisplayDescriptor, EncoderBackend, Frame, KeyframeReason, MediaResetReason, MouseButton,
-    PointerDatagram, StreamIssue,
+    Codec, DisplayDescriptor, EncodeResolutionCap, EncoderBackend, Frame, KeyframeReason,
+    MaxBitrate, MediaResetReason, MouseButton, PointerDatagram, StreamIssue, StreamSettings,
+    TargetFps, encode_dimensions_for_cap,
+};
+
+pub mod rate_control;
+pub use rate_control::{
+    CongestionRateController, RateAction, TransportSample, effective_ceiling_kbps,
+    tight_vbv_buffer_bits,
 };
 
 #[cfg(windows)]
@@ -454,17 +461,141 @@ impl MotionFence {
     }
 }
 
+/// Non-blocking signal shared between the capture/encode producer and
+/// `HostSession`'s media loop to trigger an immediate backlog media reset
+/// without ever stalling desktop capture.
+#[derive(Clone, Default)]
+pub struct BacklogSignal {
+    pending: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl BacklogSignal {
+    pub fn signal(&self) {
+        self.pending.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+
+    pub fn take(&self) -> bool {
+        self.pending.swap(false, Ordering::AcqRel)
+    }
+
+    pub async fn notified(&self) {
+        if self.pending.load(Ordering::Acquire) {
+            return;
+        }
+        self.notify.notified().await;
+    }
+}
+
+/// Live QUIC transport telemetry snapshotter for host-side congestion control.
+pub struct ConnectionTelemetry {
+    connection: MemberConnection,
+    last_lost_packets: u64,
+    last_congestion_events: u64,
+    initialized: bool,
+}
+
+impl ConnectionTelemetry {
+    fn new(connection: MemberConnection) -> Self {
+        Self {
+            connection,
+            last_lost_packets: 0,
+            last_congestion_events: 0,
+            initialized: false,
+        }
+    }
+
+    pub fn route(&self) -> Option<MemberPathKind> {
+        self.connection
+            .paths()
+            .into_iter()
+            .find(|path| path.is_selected())
+            .map(|path| {
+                if path.is_relay() {
+                    MemberPathKind::Relay
+                } else {
+                    MemberPathKind::Direct
+                }
+            })
+    }
+
+    pub fn sample(&mut self) -> TransportSample {
+        let paths = self.connection.paths();
+        let Some(selected) = paths.into_iter().find(|path| path.is_selected()) else {
+            return TransportSample::default();
+        };
+        let stats = selected.stats();
+        let rtt_ms = u64::try_from(selected.rtt().as_millis()).ok();
+        let route = Some(if selected.is_relay() {
+            MemberPathKind::Relay
+        } else {
+            MemberPathKind::Direct
+        });
+        let lost = stats.lost_packets;
+        let ce = stats.congestion_events;
+        let delta = if self.initialized {
+            lost.saturating_sub(self.last_lost_packets)
+                .saturating_add(ce.saturating_sub(self.last_congestion_events))
+        } else {
+            self.initialized = true;
+            0
+        };
+        self.last_lost_packets = lost;
+        self.last_congestion_events = ce;
+        TransportSample {
+            rtt_ms,
+            packet_loss_delta: delta,
+            route,
+        }
+    }
+}
+
+/// Item produced by a desktop host encoder stream for `HostSession`.
+pub enum HostStreamItem {
+    Frame(Frame),
+    /// In-session encoder reconfiguration (codec, encode resolution cap, FPS,
+    /// or AMD AMF bitrate reopen). `HostSession` validates the hardware
+    /// implementation and first keyframe, resets only the media stream
+    /// (`media_epoch += 1`), and publishes updated stream metadata without
+    /// tearing down the control session.
+    Reconfigured {
+        codec: Codec,
+        encoder_implementation: String,
+        width: u32,
+        height: u32,
+        first_frame: Frame,
+    },
+}
+
+enum FrameSource {
+    Frames(mpsc::Receiver<io::Result<Frame>>),
+    Stream(mpsc::Receiver<io::Result<HostStreamItem>>),
+}
+
+impl FrameSource {
+    async fn recv(&mut self) -> Option<io::Result<HostStreamItem>> {
+        match self {
+            Self::Frames(rx) => rx.recv().await.map(|item| item.map(HostStreamItem::Frame)),
+            Self::Stream(rx) => rx.recv().await,
+        }
+    }
+}
+
 pub struct HostSession {
     control_tx: DataWriter,
     control_rx: DataReader,
     connection: MemberConnection,
     session_id: u64,
     codec: Codec,
+    initial_settings: StreamSettings,
+    settings_tx: watch::Sender<StreamSettings>,
     cancel: CancellationToken,
     encoder: Arc<Mutex<Option<(Codec, Option<EncoderBackend>)>>>,
     motion_fence: Arc<MotionFence>,
     motion_rx: mpsc::Receiver<(u16, u16)>,
     keyframe_requested: Arc<AtomicBool>,
+    backlog_signal: BacklogSignal,
     backlog_budget: Duration,
     #[cfg(windows)]
     lease: Arc<SessionLease>,
@@ -479,10 +610,29 @@ impl HostSession {
         self.session_id
     }
 
+    pub fn initial_settings(&self) -> StreamSettings {
+        self.initial_settings
+    }
+
+    /// Receive live viewer `UpdateSettings` changes over the active control stream.
+    pub fn settings_updates(&self) -> watch::Receiver<StreamSettings> {
+        self.settings_tx.subscribe()
+    }
+
     /// Shared flag raised whenever the transport requires a forced IDR from the
     /// encoder (backlog media-stream reset or viewer `RequestKeyframe`).
     pub fn keyframe_request(&self) -> Arc<AtomicBool> {
         self.keyframe_requested.clone()
+    }
+
+    /// Non-blocking backlog signal shared with the capture/encode worker.
+    pub fn backlog_signal(&self) -> BacklogSignal {
+        self.backlog_signal.clone()
+    }
+
+    /// Live QUIC path telemetry (RTT, packet loss, direct/relay) for rate control.
+    pub fn telemetry(&self) -> ConnectionTelemetry {
+        ConnectionTelemetry::new(self.connection.clone())
     }
 
     pub fn set_backlog_budget(&mut self, budget: Duration) {
@@ -499,8 +649,26 @@ impl HostSession {
         frames: mpsc::Receiver<io::Result<Frame>>,
         input: impl FnMut(ViewerEvent) -> io::Result<()>,
     ) -> io::Result<()> {
-        let ready = wire::validate_hardware_encoder(self.codec, encoder_implementation, width, height)?;
-        self.serve_validated(ready, frames, input).await
+        let ready =
+            wire::validate_hardware_encoder(self.codec, encoder_implementation, width, height)?;
+        self.serve_validated(ready, FrameSource::Frames(frames), input)
+            .await
+    }
+
+    /// Serve a hardware stream supporting live in-session encoder reconfigurations
+    /// (`HostStreamItem::Reconfigured`) in addition to regular video frames.
+    pub async fn serve_hardware_stream(
+        self,
+        encoder_implementation: &str,
+        width: u32,
+        height: u32,
+        items: mpsc::Receiver<io::Result<HostStreamItem>>,
+        input: impl FnMut(ViewerEvent) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let ready =
+            wire::validate_hardware_encoder(self.codec, encoder_implementation, width, height)?;
+        self.serve_validated(ready, FrameSource::Stream(items), input)
+            .await
     }
 
     /// Convenience helper for tests using default AMF backend at 1920x1080.
@@ -522,16 +690,16 @@ impl HostSession {
 
     async fn serve_validated(
         mut self,
-        ready: wire::ReadySession,
-        mut frames: mpsc::Receiver<io::Result<Frame>>,
+        initial_ready: wire::ReadySession,
+        mut frames: FrameSource,
         mut input: impl FnMut(ViewerEvent) -> io::Result<()>,
     ) -> io::Result<()> {
-        *self.encoder.lock().unwrap() = Some((self.codec, Some(ready.backend)));
-        let first_frame = tokio::select! {
+        *self.encoder.lock().unwrap() = Some((self.codec, Some(initial_ready.backend)));
+        let first_item = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => return Ok(()),
             received = tokio::time::timeout(OPEN_TIMEOUT, frames.recv()) => match received {
-                Ok(Some(Ok(frame))) => frame,
+                Ok(Some(Ok(item))) => item,
                 Ok(Some(Err(error))) => return Err(error),
                 Ok(None) => {
                     return Err(io::Error::new(
@@ -547,16 +715,31 @@ impl HostSession {
                 }
             },
         };
-        wire::validate_first(self.codec, &first_frame)?;
+        let (mut active_codec, mut active_ready, first_frame) = match first_item {
+            HostStreamItem::Frame(frame) => (self.codec, initial_ready, frame),
+            HostStreamItem::Reconfigured {
+                codec,
+                encoder_implementation,
+                width,
+                height,
+                first_frame,
+            } => {
+                let ready =
+                    wire::validate_hardware_encoder(codec, &encoder_implementation, width, height)?;
+                *self.encoder.lock().unwrap() = Some((codec, Some(ready.backend)));
+                (codec, ready, first_frame)
+            }
+        };
+        wire::validate_first(active_codec, &first_frame)?;
 
         let handshake = HostHandshake::Ready(HostReady {
             version: PROTOCOL_VERSION,
             session_id: self.session_id,
             media_epoch: 1,
-            codec: self.codec,
-            backend: ready.backend,
-            width: ready.width,
-            height: ready.height,
+            codec: active_codec,
+            backend: active_ready.backend,
+            width: active_ready.width,
+            height: active_ready.height,
             displays: Vec::new(),
         });
         tokio::time::timeout(OPEN_TIMEOUT, self.control_tx.write_control(&handshake))
@@ -566,10 +749,10 @@ impl HostSession {
         let initial_header = MediaHeader {
             session_id: self.session_id,
             media_epoch: 1,
-            codec: self.codec,
-            backend: ready.backend,
-            width: ready.width,
-            height: ready.height,
+            codec: active_codec,
+            backend: active_ready.backend,
+            width: active_ready.width,
+            height: active_ready.height,
         };
         let mut initial_writer = open_media_stream(&self.connection, &initial_header).await?;
         tokio::time::timeout(
@@ -588,6 +771,8 @@ impl HostSession {
         let control_done = session_done.clone();
         let control_fence = self.motion_fence.clone();
         let control_release = release_notify.clone();
+        let settings_tx = self.settings_tx;
+        let mut current_settings = self.initial_settings;
         let mut control_rx = self.control_rx;
         let mut motion_rx = self.motion_rx;
 
@@ -619,8 +804,27 @@ impl HostSession {
                             deadline = Instant::now() + CONTROL_IDLE;
                             let _ = reset_tx.try_send((media_epoch, MediaResetReason::KeyframeRequested));
                         }
-                        Ok(Some(ViewerControl::UpdateSettings { .. })) => {
+                        Ok(Some(ViewerControl::UpdateSettings {
+                            codec,
+                            resolution_cap,
+                            target_fps,
+                            max_bitrate,
+                            display_index: _,
+                        })) => {
                             deadline = Instant::now() + CONTROL_IDLE;
+                            if let Some(codec) = codec {
+                                current_settings.codec = codec;
+                            }
+                            if let Some(resolution_cap) = resolution_cap {
+                                current_settings.resolution_cap = resolution_cap;
+                            }
+                            if let Some(target_fps) = target_fps {
+                                current_settings.target_fps = target_fps;
+                            }
+                            if let Some(max_bitrate) = max_bitrate {
+                                current_settings.max_bitrate = max_bitrate;
+                            }
+                            settings_tx.send_replace(current_settings);
                         }
                         Ok(Some(ViewerControl::PointerFallback { x, y })) => {
                             deadline = Instant::now() + CONTROL_IDLE;
@@ -687,9 +891,10 @@ impl HostSession {
         let media_fence = self.motion_fence.clone();
         let media_release = release_notify;
         let keyframe_requested = self.keyframe_requested.clone();
+        let backlog_signal = self.backlog_signal.clone();
+        let encoder_status = self.encoder.clone();
         let connection = self.connection;
         let session_id = self.session_id;
-        let codec = self.codec;
         let backlog_budget = self.backlog_budget;
         let mut control_tx = self.control_tx;
 
@@ -705,15 +910,18 @@ impl HostSession {
                                epoch: &mut u64,
                                awaiting: &mut bool,
                                last_seq: &mut Option<u64>,
-                               code: u32| {
+                               code: u32,
+                               request_keyframe: bool| {
                 if let Some(mut old) = writer.take() {
                     old.reset(code);
                 }
                 *epoch = epoch.saturating_add(1);
                 media_fence.begin_reset(*epoch);
                 media_release.notify_one();
-                keyframe_requested.store(true, Ordering::Release);
-                *awaiting = true;
+                if request_keyframe {
+                    keyframe_requested.store(true, Ordering::Release);
+                }
+                *awaiting = request_keyframe;
                 *last_seq = None;
                 *epoch
             };
@@ -737,6 +945,37 @@ impl HostSession {
                             Err(error) => break Err(error),
                         }
                     }
+                    _ = backlog_signal.notified(), if !awaiting_idr => {
+                        if backlog_signal.take() {
+                            let new_epoch = reset_media(
+                                &mut media_writer,
+                                &mut media_epoch,
+                                &mut awaiting_idr,
+                                &mut last_sent_sequence,
+                                MEDIA_RESET_BACKLOG,
+                                true,
+                            );
+                            match write_host_control(
+                                &mut control_tx,
+                                &media_cancel,
+                                &media_done,
+                                &HostControl::MediaReset {
+                                    media_epoch: new_epoch,
+                                    reason: MediaResetReason::SendBacklog,
+                                    codec: Some(active_codec),
+                                    backend: Some(active_ready.backend),
+                                    width: Some(active_ready.width),
+                                    height: Some(active_ready.height),
+                                },
+                            )
+                            .await
+                            {
+                                Ok(true) => {}
+                                Ok(false) => break Ok(()),
+                                Err(error) => break Err(error),
+                            }
+                        }
+                    }
                     reset = reset_rx.recv() => {
                         if let Some((req_epoch, reason)) = reset
                             && req_epoch == media_epoch
@@ -748,6 +987,7 @@ impl HostSession {
                                 &mut awaiting_idr,
                                 &mut last_sent_sequence,
                                 MEDIA_RESET_KEYFRAME,
+                                true,
                             );
                             match write_host_control(
                                 &mut control_tx,
@@ -756,6 +996,10 @@ impl HostSession {
                                 &HostControl::MediaReset {
                                     media_epoch: new_epoch,
                                     reason,
+                                    codec: Some(active_codec),
+                                    backend: Some(active_ready.backend),
+                                    width: Some(active_ready.width),
+                                    height: Some(active_ready.height),
                                 },
                             )
                             .await
@@ -767,86 +1011,43 @@ impl HostSession {
                         }
                     }
                     next = frames.recv() => {
-                        let frame = match next {
-                            Some(Ok(frame)) => frame,
+                        let item = match next {
+                            Some(Ok(item)) => item,
                             Some(Err(error)) => break Err(error),
                             None => break Ok(()),
                         };
-                        if !awaiting_idr
-                            && let Some(prev) = last_sent_sequence
-                            && frame.sequence > prev.saturating_add(1)
-                        {
-                            // Producer dropped queued frames before reaching the writer.
-                            let new_epoch = reset_media(
-                                &mut media_writer,
-                                &mut media_epoch,
-                                &mut awaiting_idr,
-                                &mut last_sent_sequence,
-                                MEDIA_RESET_BACKLOG,
-                            );
-                            match write_host_control(
-                                &mut control_tx,
-                                &media_cancel,
-                                &media_done,
-                                &HostControl::MediaReset {
-                                    media_epoch: new_epoch,
-                                    reason: MediaResetReason::SendBacklog,
-                                },
-                            )
-                            .await
-                            {
-                                Ok(true) => {}
-                                Ok(false) => break Ok(()),
-                                Err(error) => break Err(error),
-                            }
-                        }
-                        if awaiting_idr {
-                            if !frame.random_access {
-                                continue;
-                            }
-                            if let Err(error) = wire::validate_first(codec, &frame) {
-                                break Err(error);
-                            }
-                            let header = MediaHeader {
-                                session_id,
-                                media_epoch,
+                        match item {
+                            HostStreamItem::Reconfigured {
                                 codec,
-                                backend: ready.backend,
-                                width: ready.width,
-                                height: ready.height,
-                            };
-                            let mut fresh = match open_media_stream(&connection, &header).await {
-                                Ok(writer) => writer,
-                                Err(error) => break Err(error),
-                            };
-                            let write_ok = tokio::select! {
-                                biased;
-                                _ = media_cancel.cancelled() => {
-                                    fresh.reset(MEDIA_RESET_STOPPED);
-                                    break Ok(());
+                                encoder_implementation,
+                                width,
+                                height,
+                                first_frame,
+                            } => {
+                                let next_ready = match wire::validate_hardware_encoder(
+                                    codec,
+                                    &encoder_implementation,
+                                    width,
+                                    height,
+                                ) {
+                                    Ok(ready) => ready,
+                                    Err(error) => break Err(error),
+                                };
+                                if let Err(error) = wire::validate_first(codec, &first_frame) {
+                                    break Err(error);
                                 }
-                                _ = media_done.cancelled() => {
-                                    fresh.reset(MEDIA_RESET_STOPPED);
-                                    break Ok(());
-                                }
-                                outcome = tokio::time::timeout(
-                                    backlog_budget,
-                                    wire::write_media_frame(&mut fresh.writer, &frame),
-                                ) => matches!(outcome, Ok(Ok(()))),
-                            };
-                            if write_ok {
-                                media_writer = Some(fresh);
-                                awaiting_idr = false;
-                                last_sent_sequence = Some(frame.sequence);
-                                media_fence.mark_first_frame_sent(media_epoch);
-                            } else {
-                                fresh.reset(MEDIA_RESET_BACKLOG);
+                                active_codec = codec;
+                                active_ready = next_ready;
+                                *encoder_status.lock().unwrap() =
+                                    Some((active_codec, Some(active_ready.backend)));
+                                let _ = backlog_signal.take();
                                 let new_epoch = reset_media(
                                     &mut media_writer,
                                     &mut media_epoch,
                                     &mut awaiting_idr,
                                     &mut last_sent_sequence,
-                                    MEDIA_RESET_BACKLOG,
+                                    MEDIA_RESET_SETTINGS,
+                                    false,
                                 );
                                 match write_host_control(
                                     &mut control_tx,
@@ -854,7 +1055,11 @@ impl HostSession {
                                     &media_done,
                                     &HostControl::MediaReset {
                                         media_epoch: new_epoch,
-                                        reason: MediaResetReason::SendBacklog,
+                                        reason: MediaResetReason::SettingsChanged,
+                                        codec: Some(active_codec),
+                                        backend: Some(active_ready.backend),
+                                        width: Some(active_ready.width),
+                                        height: Some(active_ready.height),
                                     },
                                 )
                                 .await
@@ -863,97 +1068,279 @@ impl HostSession {
                                     Ok(false) => break Ok(()),
                                     Err(error) => break Err(error),
                                 }
-                            }
-                            continue;
-                        }
-
-                        let Some(writer) = media_writer.as_mut() else {
-                            continue;
-                        };
-                        enum WriteOutcome {
-                            Written,
-                            Backlog,
-                            KeyframeReset,
-                            Cancelled,
-                        }
-                        let outcome = tokio::select! {
-                            biased;
-                            _ = media_cancel.cancelled() => WriteOutcome::Cancelled,
-                            _ = media_done.cancelled() => WriteOutcome::Cancelled,
-                            reset = async {
-                                loop {
-                                    match reset_rx.recv().await {
-                                        Some((req_epoch, _)) if req_epoch == media_epoch => {
-                                            break true;
-                                        }
-                                        Some(_) => continue,
-                                        None => break false,
+                                let header = MediaHeader {
+                                    session_id,
+                                    media_epoch: new_epoch,
+                                    codec: active_codec,
+                                    backend: active_ready.backend,
+                                    width: active_ready.width,
+                                    height: active_ready.height,
+                                };
+                                let mut fresh = match open_media_stream(&connection, &header).await {
+                                    Ok(writer) => writer,
+                                    Err(error) => break Err(error),
+                                };
+                                let write_ok = tokio::select! {
+                                    biased;
+                                    _ = media_cancel.cancelled() => {
+                                        fresh.reset(MEDIA_RESET_STOPPED);
+                                        break Ok(());
+                                    }
+                                    _ = media_done.cancelled() => {
+                                        fresh.reset(MEDIA_RESET_STOPPED);
+                                        break Ok(());
+                                    }
+                                    outcome = tokio::time::timeout(
+                                        backlog_budget.max(Duration::from_secs(2)),
+                                        wire::write_media_frame(&mut fresh.writer, &first_frame),
+                                    ) => matches!(outcome, Ok(Ok(()))),
+                                };
+                                if write_ok {
+                                    media_writer = Some(fresh);
+                                    awaiting_idr = false;
+                                    last_sent_sequence = Some(first_frame.sequence);
+                                    media_fence.mark_first_frame_sent(media_epoch);
+                                } else {
+                                    fresh.reset(MEDIA_RESET_BACKLOG);
+                                    let retry_epoch = reset_media(
+                                        &mut media_writer,
+                                        &mut media_epoch,
+                                        &mut awaiting_idr,
+                                        &mut last_sent_sequence,
+                                        MEDIA_RESET_BACKLOG,
+                                        true,
+                                    );
+                                    match write_host_control(
+                                        &mut control_tx,
+                                        &media_cancel,
+                                        &media_done,
+                                        &HostControl::MediaReset {
+                                            media_epoch: retry_epoch,
+                                            reason: MediaResetReason::SendBacklog,
+                                            codec: Some(active_codec),
+                                            backend: Some(active_ready.backend),
+                                            width: Some(active_ready.width),
+                                            height: Some(active_ready.height),
+                                        },
+                                    )
+                                    .await
+                                    {
+                                        Ok(true) => {}
+                                        Ok(false) => break Ok(()),
+                                        Err(error) => break Err(error),
                                     }
                                 }
-                            } => if reset {
-                                WriteOutcome::KeyframeReset
-                            } else {
-                                WriteOutcome::Cancelled
-                            },
-                            _ = tokio::time::sleep(backlog_budget) => WriteOutcome::Backlog,
-                            written = wire::write_media_frame(&mut writer.writer, &frame) => match written {
-                                Ok(()) => WriteOutcome::Written,
-                                Err(_) => WriteOutcome::Backlog,
-                            },
-                        };
-                        match outcome {
-                            WriteOutcome::Written => {
-                                last_sent_sequence = Some(frame.sequence);
                             }
-                            WriteOutcome::Backlog => {
-                                let new_epoch = reset_media(
-                                    &mut media_writer,
-                                    &mut media_epoch,
-                                    &mut awaiting_idr,
-                                    &mut last_sent_sequence,
-                                    MEDIA_RESET_BACKLOG,
-                                );
-                                match write_host_control(
-                                    &mut control_tx,
-                                    &media_cancel,
-                                    &media_done,
-                                    &HostControl::MediaReset {
-                                        media_epoch: new_epoch,
-                                        reason: MediaResetReason::SendBacklog,
-                                    },
-                                )
-                                .await
+                            HostStreamItem::Frame(frame) => {
+                                if !awaiting_idr
+                                    && let Some(prev) = last_sent_sequence
+                                    && frame.sequence > prev.saturating_add(1)
                                 {
-                                    Ok(true) => {}
-                                    Ok(false) => break Ok(()),
-                                    Err(error) => break Err(error),
+                                    // Producer dropped queued frames before reaching the writer.
+                                    let _ = backlog_signal.take();
+                                    let new_epoch = reset_media(
+                                        &mut media_writer,
+                                        &mut media_epoch,
+                                        &mut awaiting_idr,
+                                        &mut last_sent_sequence,
+                                        MEDIA_RESET_BACKLOG,
+                                        true,
+                                    );
+                                    match write_host_control(
+                                        &mut control_tx,
+                                        &media_cancel,
+                                        &media_done,
+                                        &HostControl::MediaReset {
+                                            media_epoch: new_epoch,
+                                            reason: MediaResetReason::SendBacklog,
+                                            codec: Some(active_codec),
+                                            backend: Some(active_ready.backend),
+                                            width: Some(active_ready.width),
+                                            height: Some(active_ready.height),
+                                        },
+                                    )
+                                    .await
+                                    {
+                                        Ok(true) => {}
+                                        Ok(false) => break Ok(()),
+                                        Err(error) => break Err(error),
+                                    }
+                                }
+                                if awaiting_idr {
+                                    if !frame.random_access {
+                                        continue;
+                                    }
+                                    if let Err(error) = wire::validate_first(active_codec, &frame) {
+                                        break Err(error);
+                                    }
+                                    let header = MediaHeader {
+                                        session_id,
+                                        media_epoch,
+                                        codec: active_codec,
+                                        backend: active_ready.backend,
+                                        width: active_ready.width,
+                                        height: active_ready.height,
+                                    };
+                                    let mut fresh =
+                                        match open_media_stream(&connection, &header).await {
+                                            Ok(writer) => writer,
+                                            Err(error) => break Err(error),
+                                        };
+                                    let write_ok = tokio::select! {
+                                        biased;
+                                        _ = media_cancel.cancelled() => {
+                                            fresh.reset(MEDIA_RESET_STOPPED);
+                                            break Ok(());
+                                        }
+                                        _ = media_done.cancelled() => {
+                                            fresh.reset(MEDIA_RESET_STOPPED);
+                                            break Ok(());
+                                        }
+                                        outcome = tokio::time::timeout(
+                                            backlog_budget,
+                                            wire::write_media_frame(&mut fresh.writer, &frame),
+                                        ) => matches!(outcome, Ok(Ok(()))),
+                                    };
+                                    if write_ok {
+                                        let _ = backlog_signal.take();
+                                        media_writer = Some(fresh);
+                                        awaiting_idr = false;
+                                        last_sent_sequence = Some(frame.sequence);
+                                        media_fence.mark_first_frame_sent(media_epoch);
+                                    } else {
+                                        fresh.reset(MEDIA_RESET_BACKLOG);
+                                        let new_epoch = reset_media(
+                                            &mut media_writer,
+                                            &mut media_epoch,
+                                            &mut awaiting_idr,
+                                            &mut last_sent_sequence,
+                                            MEDIA_RESET_BACKLOG,
+                                            true,
+                                        );
+                                        match write_host_control(
+                                            &mut control_tx,
+                                            &media_cancel,
+                                            &media_done,
+                                            &HostControl::MediaReset {
+                                                media_epoch: new_epoch,
+                                                reason: MediaResetReason::SendBacklog,
+                                                codec: Some(active_codec),
+                                                backend: Some(active_ready.backend),
+                                                width: Some(active_ready.width),
+                                                height: Some(active_ready.height),
+                                            },
+                                        )
+                                        .await
+                                        {
+                                            Ok(true) => {}
+                                            Ok(false) => break Ok(()),
+                                            Err(error) => break Err(error),
+                                        }
+                                    }
+                                    continue;
+                                }
+
+                                let Some(writer) = media_writer.as_mut() else {
+                                    continue;
+                                };
+                                enum WriteOutcome {
+                                    Written,
+                                    Backlog,
+                                    KeyframeReset,
+                                    Cancelled,
+                                }
+                                let outcome = tokio::select! {
+                                    biased;
+                                    _ = media_cancel.cancelled() => WriteOutcome::Cancelled,
+                                    _ = media_done.cancelled() => WriteOutcome::Cancelled,
+                                    reset = async {
+                                        loop {
+                                            match reset_rx.recv().await {
+                                                Some((req_epoch, _)) if req_epoch == media_epoch => {
+                                                    break true;
+                                                }
+                                                Some(_) => continue,
+                                                None => break false,
+                                            }
+                                        }
+                                    } => if reset {
+                                        WriteOutcome::KeyframeReset
+                                    } else {
+                                        WriteOutcome::Cancelled
+                                    },
+                                    _ = backlog_signal.notified() => WriteOutcome::Backlog,
+                                    _ = tokio::time::sleep(backlog_budget) => WriteOutcome::Backlog,
+                                    written = wire::write_media_frame(&mut writer.writer, &frame) => match written {
+                                        Ok(()) => WriteOutcome::Written,
+                                        Err(_) => WriteOutcome::Backlog,
+                                    },
+                                };
+                                match outcome {
+                                    WriteOutcome::Written => {
+                                        last_sent_sequence = Some(frame.sequence);
+                                    }
+                                    WriteOutcome::Backlog => {
+                                        let _ = backlog_signal.take();
+                                        let new_epoch = reset_media(
+                                            &mut media_writer,
+                                            &mut media_epoch,
+                                            &mut awaiting_idr,
+                                            &mut last_sent_sequence,
+                                            MEDIA_RESET_BACKLOG,
+                                            true,
+                                        );
+                                        match write_host_control(
+                                            &mut control_tx,
+                                            &media_cancel,
+                                            &media_done,
+                                            &HostControl::MediaReset {
+                                                media_epoch: new_epoch,
+                                                reason: MediaResetReason::SendBacklog,
+                                                codec: Some(active_codec),
+                                                backend: Some(active_ready.backend),
+                                                width: Some(active_ready.width),
+                                                height: Some(active_ready.height),
+                                            },
+                                        )
+                                        .await
+                                        {
+                                            Ok(true) => {}
+                                            Ok(false) => break Ok(()),
+                                            Err(error) => break Err(error),
+                                        }
+                                    }
+                                    WriteOutcome::KeyframeReset => {
+                                        let new_epoch = reset_media(
+                                            &mut media_writer,
+                                            &mut media_epoch,
+                                            &mut awaiting_idr,
+                                            &mut last_sent_sequence,
+                                            MEDIA_RESET_KEYFRAME,
+                                            true,
+                                        );
+                                        match write_host_control(
+                                            &mut control_tx,
+                                            &media_cancel,
+                                            &media_done,
+                                            &HostControl::MediaReset {
+                                                media_epoch: new_epoch,
+                                                reason: MediaResetReason::KeyframeRequested,
+                                                codec: Some(active_codec),
+                                                backend: Some(active_ready.backend),
+                                                width: Some(active_ready.width),
+                                                height: Some(active_ready.height),
+                                            },
+                                        )
+                                        .await
+                                        {
+                                            Ok(true) => {}
+                                            Ok(false) => break Ok(()),
+                                            Err(error) => break Err(error),
+                                        }
+                                    }
+                                    WriteOutcome::Cancelled => break Ok(()),
                                 }
                             }
-                            WriteOutcome::KeyframeReset => {
-                                let new_epoch = reset_media(
-                                    &mut media_writer,
-                                    &mut media_epoch,
-                                    &mut awaiting_idr,
-                                    &mut last_sent_sequence,
-                                    MEDIA_RESET_KEYFRAME,
-                                );
-                                match write_host_control(
-                                    &mut control_tx,
-                                    &media_cancel,
-                                    &media_done,
-                                    &HostControl::MediaReset {
-                                        media_epoch: new_epoch,
-                                        reason: MediaResetReason::KeyframeRequested,
-                                    },
-                                )
-                                .await
-                                {
-                                    Ok(true) => {}
-                                    Ok(false) => break Ok(()),
-                                    Err(error) => break Err(error),
-                                }
-                            }
-                            WriteOutcome::Cancelled => break Ok(()),
                         }
                     }
                 }
@@ -1189,6 +1576,10 @@ impl Viewer {
     pub async fn send(&mut self, event: ViewerEvent) -> io::Result<()> {
         self.input.send(event).await
     }
+
+    pub async fn update_settings(&mut self, settings: StreamSettings) -> io::Result<()> {
+        self.input.update_settings(settings).await
+    }
 }
 
 pub struct ViewerVideo {
@@ -1212,6 +1603,18 @@ impl ViewerVideo {
         self.active_epoch
     }
 
+    pub fn codec(&self) -> Codec {
+        self.codec
+    }
+
+    pub fn frame_size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn encoder_backend(&self) -> Option<EncoderBackend> {
+        Some(self.backend)
+    }
+
     /// Reads the next desktop media event: a video frame, a host-driven media
     /// epoch reset (carrying the new epoch metadata without tearing down the
     /// control session), or a detected sequence gap.
@@ -1228,13 +1631,32 @@ impl ViewerVideo {
                 }
                 control = self.control_rx.read_control::<HostControl>() => {
                     match control {
-                        Ok(HostControl::MediaReset { media_epoch, reason }) => {
+                        Ok(HostControl::MediaReset {
+                            media_epoch,
+                            reason,
+                            codec,
+                            backend,
+                            width,
+                            height,
+                        }) => {
                             deadline = Instant::now() + VIDEO_IDLE;
                             if media_epoch > self.active_epoch {
                                 if let Some(mut old) = self.current_media.take() {
                                     old.stop(MEDIA_RESET_STOPPED);
                                 }
                                 self.active_epoch = media_epoch;
+                                if let Some(codec) = codec {
+                                    self.codec = codec;
+                                }
+                                if let Some(backend) = backend {
+                                    self.backend = backend;
+                                }
+                                if let (Some(width), Some(height)) = (width, height)
+                                    && wire::validate_stream_size(width, height).is_ok()
+                                {
+                                    self.width = width;
+                                    self.height = height;
+                                }
                                 self.awaiting_idr = true;
                                 self.last_sequence = None;
                                 if media_epoch > self.emitted_reset_epoch {
@@ -1300,6 +1722,12 @@ impl ViewerVideo {
                             });
                         }
                     } else if self.current_media.is_none() {
+                        let metadata_changed = (
+                            incoming.header.codec,
+                            incoming.header.backend,
+                            incoming.header.width,
+                            incoming.header.height,
+                        ) != (self.codec, self.backend, self.width, self.height);
                         self.codec = incoming.header.codec;
                         self.backend = incoming.header.backend;
                         self.width = incoming.header.width;
@@ -1308,6 +1736,16 @@ impl ViewerVideo {
                             incoming.reader,
                             incoming._transport,
                         ));
+                        if metadata_changed {
+                            return Ok(ViewerMediaEvent::EpochReset {
+                                media_epoch: self.active_epoch,
+                                reason: None,
+                                codec: self.codec,
+                                backend: self.backend,
+                                width: self.width,
+                                height: self.height,
+                            });
+                        }
                     } else {
                         incoming.reader.stop(MEDIA_RESET_STOPPED);
                     }
@@ -1409,6 +1847,21 @@ impl ViewerInput {
             reason,
         })
         .await
+    }
+
+    /// Send live in-session streaming parameter updates over the active control
+    /// stream without tearing down or re-dialing the session.
+    pub async fn update_settings(&mut self, settings: StreamSettings) -> io::Result<()> {
+        self.control_tx
+            .write_control(&ViewerControl::UpdateSettings {
+                codec: Some(settings.codec),
+                resolution_cap: Some(settings.resolution_cap),
+                target_fps: Some(settings.target_fps),
+                max_bitrate: Some(settings.max_bitrate),
+                display_index: None,
+            })
+            .await
+            .map_err(remote_stream_error)
     }
 
     #[cfg(any(windows, test))]
@@ -1863,17 +2316,22 @@ impl Provider {
                     active.motion_fence = Some(motion_fence.clone());
                 }
             }
+            let initial_settings = hello.stream_settings();
+            let (settings_tx, _settings_rx) = watch::channel(initial_settings);
             Ok::<_, io::Error>(HostSession {
                 control_tx,
                 control_rx,
                 connection,
                 session_id: hello.session_id,
                 codec: hello.codec,
+                initial_settings,
+                settings_tx,
                 cancel: cancel.clone(),
                 encoder,
                 motion_fence,
                 motion_rx,
                 keyframe_requested: Arc::new(AtomicBool::new(false)),
+                backlog_signal: BacklogSignal::default(),
                 backlog_budget: DEFAULT_BACKLOG_BUDGET,
                 #[cfg(windows)]
                 lease: _lease.clone(),
@@ -2111,14 +2569,35 @@ impl NativeClient {
         peer: EndpointId,
         codec: Codec,
     ) -> Result<Viewer, ClientError> {
-        self.open_desktop_stream_at(EndpointAddr::new(peer), codec)
-            .await
+        self.open_desktop_stream_with_settings_at(
+            EndpointAddr::new(peer),
+            StreamSettings::with_codec(codec),
+        )
+        .await
     }
 
     pub async fn open_desktop_stream_at(
         &self,
         target: EndpointAddr,
         codec: Codec,
+    ) -> Result<Viewer, ClientError> {
+        self.open_desktop_stream_with_settings_at(target, StreamSettings::with_codec(codec))
+            .await
+    }
+
+    pub async fn open_desktop_stream_with_settings(
+        &self,
+        peer: EndpointId,
+        settings: StreamSettings,
+    ) -> Result<Viewer, ClientError> {
+        self.open_desktop_stream_with_settings_at(EndpointAddr::new(peer), settings)
+            .await
+    }
+
+    pub async fn open_desktop_stream_with_settings_at(
+        &self,
+        target: EndpointAddr,
+        settings: StreamSettings,
     ) -> Result<Viewer, ClientError> {
         let runtime = self.runtime();
         runtime.require_ready()?;
@@ -2141,9 +2620,10 @@ impl NativeClient {
         let hello = ClientHello {
             version: PROTOCOL_VERSION,
             session_id,
-            codec,
-            max_fps: None,
-            target_bitrate_kbps: None,
+            codec: settings.codec,
+            resolution_cap: settings.resolution_cap,
+            target_fps: settings.target_fps,
+            max_bitrate: settings.max_bitrate,
             display_index: None,
         };
         let ready = tokio::time::timeout(OPEN_TIMEOUT, async {
@@ -2157,7 +2637,7 @@ impl NativeClient {
                 .map_err(remote_stream_error)?;
             match response {
                 HostHandshake::Ready(ready) => {
-                    wire::validate_host_ready(session_id, codec, &ready)?;
+                    wire::validate_host_ready(session_id, settings.codec, &ready)?;
                     Ok::<_, io::Error>(ready)
                 }
                 HostHandshake::Rejected { issue, detail } => Err(issue_to_io(issue, detail)),
