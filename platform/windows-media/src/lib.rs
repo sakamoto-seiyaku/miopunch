@@ -28,6 +28,13 @@ pub use display_mode::{
 #[cfg(windows)]
 pub use display_mode::{GdiDisplayModeBackend, current_display_mode};
 
+mod pointer;
+pub use pointer::{
+    MAX_POINTER_SHAPE_BUFFER, POINTER_SHAPE_COLOR, POINTER_SHAPE_MASKED_COLOR,
+    POINTER_SHAPE_MONOCHROME, PointerObservation, PointerShape, PointerShapeKind, PointerUpdate,
+    is_pointer_only_frame, observe_pointer,
+};
+
 mod initial_frame;
 pub use initial_frame::{
     INITIAL_FRAME_NUDGE_DELAY, INITIAL_FRAME_NUDGE_INTERVAL, InitialFrameWaiter,

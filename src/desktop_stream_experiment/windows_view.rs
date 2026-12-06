@@ -34,25 +34,30 @@ use windows_sys::Win32::{
         Controls::WM_MOUSELEAVE,
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
-            GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_F11, VK_MENU,
-            VK_OEM_3, VK_PAUSE, VK_SHIFT, VK_SNAPSHOT,
+            GetAsyncKeyState, GetFocus, GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+            VK_CONTROL, VK_F11, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_OEM_3,
+            VK_PAUSE, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
         },
         WindowsAndMessaging::{
-            CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
+            CREATESTRUCTW, CW_USEDEFAULT, CallNextHookEx, CreateWindowExW, DefWindowProcW,
+            DestroyWindow,
             DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW,
-            GetWindowLongPtrW, GetWindowPlacement, HWND_TOP, IDC_ARROW, IsIconic, IsWindowVisible,
-            KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage,
-            RegisterClassW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW,
-            SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, ULW_ALPHA,
-            UnregisterClassW, UpdateLayeredWindow, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE,
+            GetWindowLongPtrW, GetWindowPlacement, HHOOK, HTCLIENT, HWND_TOP, IDC_ARROW, IsIconic,
+            IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_INJECTED,
+            LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+            SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetTimer, SetWindowLongPtrW,
+            SetWindowPlacement, SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowWindow,
+            ULW_ALPHA, UnhookWindowsHookEx, UnregisterClassW, UpdateLayeredWindow,
+            WH_KEYBOARD_LL, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE,
             WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
             WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
             WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
             WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT,
-            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SHOWWINDOW, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-            WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE,
+            WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, WindowFromPoint,
         },
     },
 };
@@ -61,7 +66,11 @@ use crate::native_desktop_input::StreamInputSuspension;
 
 use super::{
     Codec, DisplayTopology, MouseButton, PlaybackStatus, ViewerEvent,
+    cursor_sync::{CursorUpdate, EffectiveCursor, ViewerCursorState, WinCursorHandle},
     display_routing::next_display_id,
+    immersive_keys::{
+        ImmersiveKeyState, LlKeyDecision, PhysicalModifiers, decide_ll_keyboard_event,
+    },
     viewer_input::{Boundary, LocalAction, LocalKey, ViewerInputState},
     viewer_overlay::{
         ButtonTone, OverlayAction, OverlayDisplay, OverlayHit, OverlayLayout, OverlayState,
@@ -74,6 +83,12 @@ use super::{
 
 const WM_STREAM_SYNC: u32 = WM_APP + 1;
 const WM_STREAM_TITLE_LIVE: u32 = WM_APP + 2;
+/// A host cursor update is waiting in `PresentationSlot::cursor`.
+const WM_STREAM_CURSOR: u32 = WM_APP + 3;
+/// The Immersive low-level hook saw `Ctrl+Alt+~`; handled on the window proc.
+const WM_STREAM_IMMERSIVE_ESCAPE: u32 = WM_APP + 4;
+/// `HC_ACTION`: the hook code carrying a real keyboard event.
+const HC_ACTION: i32 = 0;
 const EVENT_CAPACITY: usize = 256;
 const DEFAULT_WINDOW_WIDTH: i32 = 1280;
 const DEFAULT_WINDOW_HEIGHT: i32 = 760;
@@ -221,6 +236,8 @@ struct PresentationSlot {
     live: bool,
     shown: Option<PresentedMeta>,
     paint_trace: Option<(tokio::time::Instant, Timeline<PaintPoint>)>,
+    /// Host cursor updates not yet applied by the window thread (coalesced).
+    cursor: Option<CursorUpdate>,
 }
 
 #[derive(Clone, Copy)]
@@ -235,6 +252,7 @@ impl PresentationSlot {
         self.generation += 1;
         self.live = false;
         self.shown = None;
+        self.cursor = None;
         (self.generation, self.paint_trace.take().map(|(_, t)| t))
     }
 
@@ -242,6 +260,7 @@ impl PresentationSlot {
         self.generation += 1;
         self.live = false;
         self.shown = None;
+        self.cursor = None;
         self.generation
     }
 }
@@ -353,6 +372,24 @@ impl ViewerWindow {
         if hwnd != 0 {
             unsafe {
                 let _ = PostMessageW(hwnd as HWND, WM_STREAM_SYNC, 0, 0);
+            }
+        }
+    }
+
+    /// Queue a host cursor update for the window thread. Updates coalesce, so
+    /// the latest visibility and shape always win and nothing is dropped.
+    pub fn apply_cursor(&self, update: CursorUpdate) {
+        let hwnd = {
+            let mut slot = self.shared.state.lock().unwrap();
+            match slot.cursor.as_mut() {
+                Some(pending) => pending.merge(update),
+                None => slot.cursor = Some(update),
+            }
+            slot.window
+        };
+        if hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(hwnd as HWND, WM_STREAM_CURSOR, 0, 0);
             }
         }
     }
@@ -490,6 +527,34 @@ struct WindowState {
     monitor_size: Cell<Option<(u32, u32)>>,
     windowed: Cell<Option<(isize, WINDOWPLACEMENT)>>,
     error: RefCell<Option<io::Error>>,
+    /// Shared `IDC_ARROW`: the local cursor restored outside the video.
+    arrow: Cell<*mut c_void>,
+    /// Viewport/focus/overlay-aware synced remote cursor state.
+    cursor: RefCell<ViewerCursorState>,
+    /// Current remote shape. Dropped (DestroyIcon) when replaced or on teardown.
+    cursor_handle: RefCell<Option<WinCursorHandle>>,
+    /// Optional immersive system-key routing (hook-side state machine).
+    immersive: RefCell<ImmersiveKeyState>,
+    /// `Ctrl+Alt+~` left Immersive until focus returns or the pref is toggled.
+    immersive_escaped: Cell<bool>,
+    immersive_pref_seen: Cell<bool>,
+    /// Installed `WH_KEYBOARD_LL` hook; only while Immersive is on and focused.
+    ll_hook: Cell<HHOOK>,
+}
+
+thread_local! {
+    /// The viewer window state served by this thread's `WH_KEYBOARD_LL` hook.
+    /// Low-level hooks are called on the installing thread, so a thread-local
+    /// is enough and needs no locking.
+    static HOOK_STATE: Cell<*const WindowState> = const { Cell::new(null()) };
+}
+
+impl Drop for WindowState {
+    fn drop(&mut self) {
+        // A panic or early return must never leave an `HHOOK` installed or
+        // `HOOK_STATE` pointing at this freed state.
+        self.uninstall_hook();
+    }
 }
 
 impl WindowState {
@@ -585,6 +650,265 @@ impl WindowState {
         rect.contains(point.x, point.y)
     }
 
+    /// Whether the OS pointer is over the video viewport itself (the live,
+    /// letterboxed picture), not the overlay, other windows or the borders.
+    fn pointer_over_viewport(&self, window: HWND) -> bool {
+        let Some(rect) = self.video_rect(window) else {
+            return false;
+        };
+        let mut point = POINT::default();
+        if unsafe { GetCursorPos(&mut point) } == 0 || unsafe { WindowFromPoint(point) } != window
+        {
+            return false;
+        }
+        let converted = unsafe { ScreenToClient(window, &mut point) } != 0;
+        converted && rect.contains(point.x, point.y)
+    }
+
+    fn pointer_over_overlay(&self) -> bool {
+        let overlay = self.overlay_hwnd.get();
+        if overlay.is_null() || !self.overlay_visible.get() {
+            return false;
+        }
+        let mut point = POINT::default();
+        unsafe { GetCursorPos(&mut point) != 0 && WindowFromPoint(point) == overlay }
+    }
+
+    /// Recompute viewport/overlay flags and return the cursor the pointer
+    /// should show right now. The local pointer is never moved.
+    fn effective_cursor(&self, window: HWND) -> EffectiveCursor {
+        let inside = self.pointer_over_viewport(window);
+        let over_overlay = self.pointer_over_overlay();
+        let mut cursor = self.cursor.borrow_mut();
+        cursor.set_in_viewport(inside);
+        cursor.set_overlay_hovered(over_overlay)
+    }
+
+    fn set_effective_cursor(&self, effective: EffectiveCursor) {
+        let raw = match effective {
+            EffectiveCursor::RemoteShape => self
+                .cursor_handle
+                .borrow()
+                .as_ref()
+                .map_or(self.arrow.get(), |handle| handle.as_raw()),
+            EffectiveCursor::Hidden => null_mut(),
+            EffectiveCursor::LocalDefault => self.arrow.get(),
+        };
+        unsafe {
+            SetCursor(raw);
+        }
+    }
+
+    /// Apply the effective cursor immediately (no mouse move needed) when the
+    /// pointer is inside this window's client area; elsewhere the owning
+    /// window restores its own cursor through `WM_SETCURSOR`.
+    fn refresh_cursor(&self, window: HWND) {
+        let effective = self.effective_cursor(window);
+        let mut point = POINT::default();
+        let mut client = RECT::default();
+        let over_client = unsafe {
+            GetCursorPos(&mut point) != 0
+                && (WindowFromPoint(point) == window || self.pointer_over_overlay())
+                && ScreenToClient(window, &mut point) != 0
+                && GetClientRect(window, &mut client) != 0
+                && point.x >= client.left
+                && point.x < client.right
+                && point.y >= client.top
+                && point.y < client.bottom
+        };
+        if over_client {
+            if self.pointer_over_overlay() {
+                unsafe {
+                    SetCursor(self.arrow.get());
+                }
+            } else {
+                self.set_effective_cursor(effective);
+            }
+        }
+    }
+
+    /// The expanded escape bar hands the pointer back to local Windows: mirror
+    /// the overlay display into the cursor state and apply it immediately.
+    fn sync_escape_bar_cursor(&self, window: HWND) {
+        let open = self.overlay.borrow().display() == OverlayDisplay::ExpandedBar;
+        self.cursor.borrow_mut().set_escape_bar_open(open);
+        self.refresh_cursor(window);
+    }
+
+    /// Drain the pending host cursor update on the window thread.
+    fn apply_pending_cursor(&self, window: HWND) {
+        let Some(update) = self.shared.state.lock().unwrap().cursor.take() else {
+            return;
+        };
+        let mut handle = None;
+        let mut applied = update.clone();
+        if let Some(shape) = update.shape.as_ref() {
+            match WinCursorHandle::from_shape(shape) {
+                Ok(created) => handle = Some(created),
+                Err(_) => {
+                    // Unusable shape: fall back to the local arrow, never a
+                    // stale or guessed image.
+                    applied.shape = None;
+                    applied.clear_shape = true;
+                }
+            }
+        }
+        self.cursor.borrow_mut().apply_remote_update(&applied);
+        let replaced = if applied.clear_shape && applied.shape.is_none() {
+            self.cursor_handle.borrow_mut().take()
+        } else if handle.is_some() {
+            self.cursor_handle.borrow_mut().replace(handle.take().unwrap())
+        } else {
+            None
+        };
+        self.refresh_cursor(window);
+        // Destroy the superseded HCURSOR only after it stopped being current.
+        drop(replaced);
+    }
+
+    /// New stream or epoch: forget the previous host's cursor.
+    fn reset_cursor(&self, window: HWND) {
+        self.cursor.borrow_mut().reset_remote();
+        let replaced = self.cursor_handle.borrow_mut().take();
+        self.refresh_cursor(window);
+        drop(replaced);
+    }
+
+    fn set_window_focus(&self, window: HWND, focused: bool) {
+        self.cursor.borrow_mut().set_window_focused(focused);
+        if focused {
+            // A previous escape only lasts until the viewer is focused again.
+            self.immersive_escaped.set(false);
+        }
+        self.sync_immersive();
+        self.refresh_cursor(window);
+    }
+
+    /// Install or remove the low-level keyboard hook to match: Immersive pref
+    /// on, viewer focused, and no `Ctrl+Alt+~` escape in effect.
+    fn sync_immersive(&self) {
+        let pref = self.current_prefs().immersive_keys;
+        if self.immersive_pref_seen.replace(pref) != pref {
+            self.immersive_escaped.set(false);
+        }
+        let focused = self.cursor.borrow().window_focused;
+        let wanted = pref && focused && !self.immersive_escaped.get();
+        let released = {
+            let mut immersive = self.immersive.borrow_mut();
+            let mut released = immersive.set_focused(focused);
+            released.extend(immersive.set_immersive(wanted));
+            released
+        };
+        if !released.is_empty() {
+            // Intercepted keys were forwarded down; send their remote ups.
+            self.release(Boundary::LocalControl);
+        }
+        if wanted {
+            self.install_hook();
+        } else {
+            self.uninstall_hook();
+        }
+    }
+
+    fn install_hook(&self) {
+        if !self.ll_hook.get().is_null() {
+            return;
+        }
+        HOOK_STATE.with(|slot| slot.set(self as *const WindowState));
+        // The hook missed every event while uninstalled: start from the real
+        // physical modifier state, not the one remembered from before.
+        {
+            let down = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) } < 0;
+            let mut immersive = self.immersive.borrow_mut();
+            immersive.reset_modifiers();
+            immersive.sync_modifiers(PhysicalModifiers {
+                ctrl_left: down(VK_LCONTROL),
+                ctrl_right: down(VK_RCONTROL),
+                alt_left: down(VK_LMENU),
+                alt_right: down(VK_RMENU),
+                win_left: down(VK_LWIN),
+                win_right: down(VK_RWIN),
+                shift_left: down(VK_LSHIFT),
+                shift_right: down(VK_RSHIFT),
+            });
+        }
+        let hook = unsafe {
+            SetWindowsHookExW(
+                WH_KEYBOARD_LL,
+                Some(ll_keyboard_proc),
+                GetModuleHandleW(null()),
+                0,
+            )
+        };
+        if hook.is_null() {
+            HOOK_STATE.with(|slot| slot.set(null()));
+        }
+        self.ll_hook.set(hook);
+    }
+
+    fn uninstall_hook(&self) {
+        let hook = self.ll_hook.replace(null_mut());
+        if !hook.is_null() {
+            unsafe {
+                UnhookWindowsHookEx(hook);
+            }
+        }
+        // Only clear the slot when it still serves this state.
+        HOOK_STATE.with(|slot| {
+            if std::ptr::eq(slot.get(), self) {
+                slot.set(null());
+            }
+        });
+        // Without the hook the state would go stale (a modifier or the escape
+        // key released meanwhile stays "held"), then misfire after reinstall.
+        if let Ok(mut immersive) = self.immersive.try_borrow_mut() {
+            immersive.reset_modifiers();
+        }
+    }
+
+    /// `Ctrl+Alt+~`: leave Immersive (the hook goes away at once) so system
+    /// keys act locally again. The `沉浸热键` pref is switched off too, so the
+    /// control bar and the NSH panel show `已关闭` and refocusing the viewer
+    /// does not silently re-enable Immersive.
+    fn escape_immersive(&self) {
+        self.immersive_escaped.set(true);
+        let turned_off = {
+            let mut slot = self.shared.state.lock().unwrap();
+            if slot.prefs.immersive_keys {
+                slot.prefs.immersive_keys = false;
+                Some(slot.prefs)
+            } else {
+                None
+            }
+        };
+        self.sync_immersive();
+        if let Some(next) = turned_off {
+            self.emit_signal(WindowSignal::UpdatePrefs(next));
+            let video = self.video_hwnd.get();
+            if !video.is_null() {
+                self.sync_overlay(video, true);
+            }
+        }
+    }
+
+    /// Forward one intercepted system key (Win, Tab/Esc with Alt) to the host.
+    fn forward_intercepted_key(&self, scan: u32, extended: bool, down: bool) {
+        let scan = (scan & 0x7f) as u16 | if extended { 0x100 } else { 0 };
+        let Some(usage) = scan_usage(scan) else {
+            return;
+        };
+        // The hook can re-enter while the input state is borrowed; skip then.
+        let Ok(mut input) = self.input.try_borrow_mut() else {
+            return;
+        };
+        let repeat = down && input.key_held(usage);
+        let event = input.key(usage, down, repeat);
+        drop(input);
+        if let Some(event) = event {
+            self.emit_input(event);
+        }
+    }
+
     fn set_fullscreen(&self, window: HWND, enabled: bool) {
         if enabled {
             if self.windowed.get().is_some() {
@@ -644,10 +968,13 @@ impl WindowState {
             LocalAction::None => {}
             LocalAction::ToggleBar => {
                 self.release(Boundary::LocalControl);
+                self.escape_immersive();
                 self.overlay.borrow_mut().toggle_expanded();
                 self.overlay_hovered.set(None);
                 self.overlay_pressed.set(None);
                 self.sync_overlay(window, true);
+                // The escape bar hands the pointer back to local Windows.
+                self.sync_escape_bar_cursor(window);
             }
             LocalAction::ToggleFullscreen => {
                 self.release(Boundary::LocalControl);
@@ -716,6 +1043,7 @@ impl WindowState {
                 self.overlay_hovered.set(None);
                 self.overlay_pressed.set(None);
                 self.sync_overlay(video, true);
+                self.sync_escape_bar_cursor(video);
             }
             OverlayAction::UpdatePrefs(next) => {
                 {
@@ -726,6 +1054,7 @@ impl WindowState {
                     .borrow_mut()
                     .set_hide_floating_button(next.hide_floating_button);
                 self.emit_signal(WindowSignal::UpdatePrefs(next));
+                self.sync_immersive();
                 self.sync_overlay(video, true);
             }
             OverlayAction::ToggleFullscreen => {
@@ -767,6 +1096,14 @@ impl WindowState {
             st.set_owner_visibility(visible, minimized);
             st.display()
         };
+        if display != OverlayDisplay::ExpandedBar {
+            let was_open = self.cursor.borrow().escape_bar_open;
+            self.cursor.borrow_mut().set_escape_bar_open(false);
+            if was_open {
+                // The bar closed (e.g. minimized): the synced cursor returns now.
+                self.refresh_cursor(video);
+            }
+        }
         if display == OverlayDisplay::Hidden {
             self.hide_overlay();
             return;
@@ -915,12 +1252,20 @@ fn run_window(
         monitor_size: Cell::new(None),
         windowed: Cell::new(None),
         error: RefCell::new(None),
+        arrow: Cell::new(null_mut()),
+        cursor: RefCell::new(ViewerCursorState::new()),
+        cursor_handle: RefCell::new(None),
+        immersive: RefCell::new(ImmersiveKeyState::new()),
+        immersive_escaped: Cell::new(false),
+        immersive_pref_seen: Cell::new(false),
+        ll_hook: Cell::new(null_mut()),
     });
     let instance = unsafe { GetModuleHandleW(null()) };
     let tid = unsafe { GetCurrentThreadId() };
     let video_class = wide(&format!("MioCubeStreamVideo-{tid}"));
     let overlay_class = wide(&format!("MioCubeStreamOverlay-{tid}"));
     let arrow = unsafe { LoadCursorW(null_mut(), IDC_ARROW) };
+    state.arrow.set(arrow);
 
     let video_def = WNDCLASSW {
         style: 0,
@@ -1057,6 +1402,8 @@ fn run_window(
         state.error.borrow_mut().take().map_or(Ok(()), Err)
     };
 
+    state.uninstall_hook();
+    drop(state.cursor_handle.borrow_mut().take());
     unsafe {
         UnregisterClassW(overlay_class.as_ptr(), instance);
         UnregisterClassW(video_class.as_ptr(), instance);
@@ -1130,8 +1477,37 @@ unsafe extern "system" fn window_proc(
                 unsafe {
                     SetWindowTextW(window, state.waiting_title.as_ptr());
                 }
+                state.reset_cursor(window);
             }
+            state.sync_immersive();
             state.sync_overlay(window, true);
+            return 0;
+        }
+        WM_STREAM_CURSOR => {
+            state.apply_pending_cursor(window);
+            return 0;
+        }
+        WM_STREAM_IMMERSIVE_ESCAPE => {
+            // Same path as the plain-window `Ctrl+Alt+~`: release everything,
+            // leave Immersive and toggle the bar. Key-up stays local too.
+            let action = state
+                .input
+                .borrow_mut()
+                .local_key(LocalKey::Grave, true, false, true, false);
+            if let Some(action) = action {
+                state.local_action(window, action);
+            }
+            return 0;
+        }
+        WM_SETCURSOR if (lparam & 0xffff) as u32 == HTCLIENT => {
+            // Synced remote cursor at zero latency: set from the cached
+            // handle, never rescaled and never warping the local pointer.
+            let effective = state.effective_cursor(window);
+            state.set_effective_cursor(effective);
+            return 1;
+        }
+        WM_SETFOCUS => {
+            state.set_window_focus(window, true);
             return 0;
         }
         WM_STREAM_TITLE_LIVE => {
@@ -1139,6 +1515,7 @@ unsafe extern "system" fn window_proc(
                 SetWindowTextW(window, state.title.as_ptr());
             }
             state.refresh_overlay_telemetry(window);
+            state.sync_escape_bar_cursor(window);
             return 0;
         }
         WM_ERASEBKGND => return 1,
@@ -1177,6 +1554,10 @@ unsafe extern "system" fn window_proc(
             } else {
                 Boundary::Cancelled
             });
+            if message == WM_KILLFOCUS {
+                // Hook off and local arrow back before another window gets keys.
+                state.set_window_focus(window, false);
+            }
             return 0;
         }
         WM_MOUSEMOVE => {
@@ -1197,6 +1578,7 @@ unsafe extern "system" fn window_proc(
         WM_MOUSELEAVE => {
             state.tracking_mouse.set(false);
             state.release(Boundary::PointerLeft);
+            state.refresh_cursor(window);
             return 0;
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_RBUTTONDOWN
@@ -1251,6 +1633,9 @@ unsafe extern "system" fn window_proc(
         }
         WM_DESTROY => {
             state.shared.stop.cancel();
+            state.cursor.borrow_mut().set_window_focused(false);
+            state.immersive_escaped.set(true);
+            state.sync_immersive();
             let overlay = state.overlay_hwnd.replace(null_mut());
             if !overlay.is_null() {
                 unsafe {
@@ -1278,6 +1663,70 @@ unsafe extern "system" fn window_proc(
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
+/// `WH_KEYBOARD_LL` callback. Runs on the viewer thread (it is the installing
+/// thread) and never lets a panic unwind into Windows.
+unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let consumed =
+        std::panic::catch_unwind(|| unsafe { ll_keyboard_event(code, wparam, lparam) })
+            .unwrap_or(false);
+    if consumed {
+        1
+    } else {
+        unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+    }
+}
+
+/// Returns `true` when the event was consumed locally.
+///
+/// # Safety
+/// `lparam` must point at a `KBDLLHOOKSTRUCT` when `code == HC_ACTION`, as
+/// Windows guarantees for `WH_KEYBOARD_LL`.
+unsafe fn ll_keyboard_event(code: i32, wparam: WPARAM, lparam: LPARAM) -> bool {
+    if code != HC_ACTION || lparam == 0 {
+        return false;
+    }
+    let event = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+    // Replayed input (ours or another tool's) is never intercepted.
+    if event.flags & LLKHF_INJECTED != 0 {
+        return false;
+    }
+    let down = match wparam as u32 {
+        WM_KEYDOWN | WM_SYSKEYDOWN => true,
+        WM_KEYUP | WM_SYSKEYUP => false,
+        _ => return false,
+    };
+    let state = HOOK_STATE.with(Cell::get);
+    if state.is_null() {
+        return false;
+    }
+    let state = unsafe { &*state };
+    let extended = event.flags & LLKHF_EXTENDED != 0;
+    let decision = {
+        // A nested callback while the state is borrowed must not panic.
+        let Ok(mut immersive) = state.immersive.try_borrow_mut() else {
+            return false;
+        };
+        decide_ll_keyboard_event(&mut immersive, event.vkCode, event.scanCode, extended, down)
+    };
+    match decision {
+        LlKeyDecision::PassThrough => false,
+        LlKeyDecision::Swallow => true,
+        LlKeyDecision::InterceptForward => {
+            state.forward_intercepted_key(event.scanCode, extended, down);
+            true
+        }
+        LlKeyDecision::EscapeTriggered => {
+            let video = state.video_hwnd.get();
+            if !video.is_null() {
+                unsafe {
+                    PostMessageW(video, WM_STREAM_IMMERSIVE_ESCAPE, 0, 0);
+                }
+            }
+            true
+        }
+    }
+}
+
 unsafe extern "system" fn overlay_proc(
     window: HWND,
     message: u32,
@@ -1299,6 +1748,12 @@ unsafe extern "system" fn overlay_proc(
     match message {
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
         WM_ERASEBKGND => return 1,
+        WM_SETCURSOR if (lparam & 0xffff) as u32 == HTCLIENT => {
+            unsafe {
+                SetCursor(state.arrow.get());
+            }
+            return 1;
+        }
         WM_MOUSEMOVE => {
             if !state.overlay_tracking_mouse.get() {
                 let mut tracking = TRACKMOUSEEVENT {
@@ -1323,17 +1778,23 @@ unsafe extern "system" fn overlay_proc(
                     state.sync_overlay(video, true);
                 }
             }
+            let video = state.video_hwnd.get();
+            if !video.is_null() {
+                // Pointer over the control bar: local cursor, immediately.
+                state.refresh_cursor(video);
+            }
             return 0;
         }
         WM_MOUSELEAVE => {
             state.overlay_tracking_mouse.set(false);
             let changed =
                 state.overlay_hovered.take().is_some() || state.overlay_pressed.take().is_some();
-            if changed {
-                let video = state.video_hwnd.get();
-                if !video.is_null() {
-                    state.sync_overlay(video, true);
-                }
+            let video = state.video_hwnd.get();
+            if changed && !video.is_null() {
+                state.sync_overlay(video, true);
+            }
+            if !video.is_null() {
+                state.refresh_cursor(video);
             }
             return 0;
         }
@@ -1870,6 +2331,10 @@ fn key_usage(virtual_key: WPARAM, data: LPARAM) -> Option<u16> {
         return Some(0x46);
     }
     let scan = ((data >> 16) & 0x7f) as u16 | if data & (1 << 24) != 0 { 0x100 } else { 0 };
+    scan_usage(scan)
+}
+
+fn scan_usage(scan: u16) -> Option<u16> {
     SCAN_USAGES
         .iter()
         .find_map(|&(code, usage)| (code == scan).then_some(usage))
@@ -2079,8 +2544,17 @@ mod tests {
             overlay_pressed: Cell::new(None),
             overlay_visible: Cell::new(false),
             overlay_last_telemetry: RefCell::new(String::new()),
+            pending_display: Cell::new(None),
+            monitor_size: Cell::new(None),
             windowed: Cell::new(None),
             error: RefCell::new(None),
+            arrow: Cell::new(null_mut()),
+            cursor: RefCell::new(ViewerCursorState::new()),
+            cursor_handle: RefCell::new(None),
+            immersive: RefCell::new(ImmersiveKeyState::new()),
+            immersive_escaped: Cell::new(false),
+            immersive_pref_seen: Cell::new(false),
+            ll_hook: Cell::new(null_mut()),
         };
         for _ in 0..5 {
             state.emit_input(ViewerEvent::Wheel { delta: 120 });

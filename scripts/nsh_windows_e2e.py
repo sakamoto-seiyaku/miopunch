@@ -25,6 +25,9 @@ Scenarios:
                 -> DesktopStream host allow -> per-codec viewer hardware decode
                 (`--stream-codecs`, e.g. `h264,hevc,av1` + `d3d11va` / FPS / kbps /
                 latency) -> optional `--stream-fullscreen` (`F11` + `Ctrl+Alt+~`)
+                -> optional `--stream-parsec` (steady D3D11 latency <= 15 ms, live
+                VSync / resolution / FPS / bitrate / host-display hot-switch,
+                `隐藏悬浮按钮` + `沉浸热键` toggles, F11 + `Ctrl+Alt+~` with Immersive on)
                 -> same-peer `已因桌面串流暂停` & restoration -> supports
                 `--stream-host {initiator,peer,both}`.
 """
@@ -360,6 +363,41 @@ $prev = [MioDisplayWake]::Wake()
 """
 
 
+def build_stream_motion_pulse_ps(duration_ms: int = 1600) -> str:
+    """PowerShell Session-1 script: briefly repaint a tiny non-activating 16x16 corner indicator on the host so DXGI emits steady-state frames even on an idle static desktop."""
+    ms = max(400, min(int(duration_ms), 5000))
+    return (
+        r"""
+Add-Type -AssemblyName System.Windows.Forms | Out-Null
+Add-Type -AssemblyName System.Drawing | Out-Null
+$form = New-Object System.Windows.Forms.Form
+$form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+$form.ShowInTaskbar = $false
+$form.TopMost = $true
+$form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+$form.Location = New-Object System.Drawing.Point(8, 8)
+$form.Size = New-Object System.Drawing.Size(24, 24)
+$form.BackColor = [System.Drawing.Color]::FromArgb(40, 120, 220)
+$form.Show()
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+$ticks = 0
+while ($sw.ElapsedMilliseconds -lt __DURATION_MS__) {
+    $v = ($ticks * 37) % 256
+    $form.BackColor = [System.Drawing.Color]::FromArgb($v, (255 - $v), (($v * 2) % 256))
+    $form.Refresh()
+    [System.Windows.Forms.Application]::DoEvents()
+    $ticks++
+    Start-Sleep -Milliseconds 33
+}
+$form.Close()
+$form.Dispose()
+[ordered]@{ ok = $true; ticks = $ticks; elapsedMs = [int64]$sw.ElapsedMilliseconds } | ConvertTo-Json -Compress
+""".replace(
+            "__DURATION_MS__", str(ms)
+        )
+    )
+
+
 def build_stream_fullscreen_ps(window_contains: str = "桌面串流") -> str:
     """PowerShell Session-1 script: toggle F11 fullscreen, trigger Ctrl+Alt+~, and restore viewer window."""
     template = r"""
@@ -603,6 +641,91 @@ function RectToObj($r) {
 } | ConvertTo-Json -Depth 5 -Compress
 """
     return template.replace("__WINDOW_CONTAINS__", ps_quote(window_contains))
+
+
+STREAM_PARSEC_LATENCY_BUDGET_MS = 15
+STREAM_PARSEC_LATENCY_SAMPLES = 5
+STREAM_DISPLAY_ANCHOR = "主机显示器 (Ctrl+Shift+D)"
+STREAM_RESOLUTION_LABELS = ("原画", "1440p", "1080p", "720p")
+STREAM_FPS_LABELS = ("30 FPS", "60 FPS", "120 FPS")
+STREAM_BITRATE_LABELS = ("自动", "3 Mbps", "5 Mbps", "10 Mbps", "20 Mbps", "30 Mbps", "50 Mbps")
+STREAM_VSYNC_LABEL = "垂直同步"
+STREAM_HIDE_BUTTON_LABEL = "隐藏悬浮按钮"
+STREAM_IMMERSIVE_LABEL = "沉浸热键"
+
+
+def toggle_label(base: str, enabled: bool) -> str:
+    """NSH desktop stream toggle text, e.g. `垂直同步 · 已开启`."""
+    return f"{base} · {'已开启' if enabled else '已关闭'}"
+
+
+def toggle_state(texts: list[str], base: str) -> bool | None:
+    """Current on/off state of a `<base> · 已开启/已关闭` toggle, or None when absent."""
+    texts = list(texts)
+    if toggle_label(base, True) in texts:
+        return True
+    if toggle_label(base, False) in texts:
+        return False
+    return None
+
+
+def selected_choice(texts: list[str], options: tuple[str, ...]) -> str | None:
+    """The option shown as `<option> · 已选`, or None."""
+    texts = list(texts)
+    for option in options:
+        if f"{option} · 已选" in texts:
+            return option
+    return None
+
+
+def alternate_choice(texts: list[str], options: tuple[str, ...]) -> str | None:
+    """Pick a visible, not-selected option to hot-switch to (None when unavailable)."""
+    texts = list(texts)
+    current = selected_choice(texts, options)
+    for option in options:
+        if option != current and option in texts:
+            return option
+    return None
+
+
+_DISPLAY_BUTTON_RE = re.compile(r"\d+\s*[×x]\s*\d+")
+
+
+def find_stream_display_buttons(texts: list[str]) -> list[dict]:
+    """Host display buttons listed after the `主机显示器 (Ctrl+Shift+D)` header.
+
+    Each entry is `{"label": <click text>, "selected": bool}`. Empty when the host
+    exposes a single display (the list is only rendered for more than one).
+    """
+    texts = list(texts)
+    if STREAM_DISPLAY_ANCHOR not in texts:
+        return []
+    found: list[dict] = []
+    for text in texts[texts.index(STREAM_DISPLAY_ANCHOR) + 1 :]:
+        if not _DISPLAY_BUTTON_RE.search(text):
+            break
+        selected = text.endswith(" · 已选")
+        found.append({"label": text, "selected": selected, "name": text[: -len(" · 已选")] if selected else text})
+    return found
+
+
+def steady_stream_latency_ms(samples: list) -> float | None:
+    """Median of the numeric latency samples (None when there are none)."""
+    values = sorted(float(v) for v in samples if isinstance(v, (int, float)))
+    if not values:
+        return None
+    mid = len(values) // 2
+    return values[mid] if len(values) % 2 else (values[mid - 1] + values[mid]) / 2
+
+
+def check_stream_latency_budget(latency_ms: float | None, budget_ms: float = STREAM_PARSEC_LATENCY_BUDGET_MS) -> None:
+    """Raise unless the steady D3D11 zero-copy decode+paint latency is within budget."""
+    if latency_ms is None:
+        raise RuntimeError("desktop stream status line carried no decode/paint latency to assert")
+    if latency_ms > budget_ms:
+        raise RuntimeError(
+            f"desktop stream steady latency {latency_ms:g} ms exceeds the {budget_ms:g} ms D3D11 zero-copy budget"
+        )
 
 
 def parse_stream_media_line(line: str) -> dict | None:
@@ -2021,6 +2144,164 @@ def _first_button_after(dump: dict, anchor: str | None) -> str | None:
     return None
 
 
+def _stream_panel_texts(peer: HostBinding) -> list[str]:
+    ui_click(peer.target, text="桌面串流")
+    return list(ui_dump(peer.target).get("texts") or [])
+
+
+def _sample_stream_latency(
+    peer: HostBinding,
+    codec: str,
+    *,
+    host: HostBinding | None = None,
+) -> float | None:
+    """Median steady-state decode+paint latency, nudging a tiny repaint pulse on idle hosts so cold frame #0 isn't sampled repeatedly."""
+    samples: list = []
+
+    def _collect() -> None:
+        # Let at least one steady post-keyframe picture render before sampling.
+        time.sleep(0.45)
+        deadline = time.monotonic() + 8.0
+        while len(samples) < STREAM_PARSEC_LATENCY_SAMPLES and time.monotonic() < deadline:
+            for text in ui_dump(peer.target).get("texts") or []:
+                if matches_stream_codec(text, codec):
+                    parsed = parse_stream_media_line(text)
+                    if parsed and parsed["latencyMs"] is not None:
+                        samples.append(parsed["latencyMs"])
+                    break
+            time.sleep(0.3)
+
+    if host is not None:
+        _parallel_two(
+            lambda: exec_ps_on_host(
+                host.target,
+                build_stream_motion_pulse_ps(1800),
+                session1=True,
+                sta=True,
+                timeout=20,
+            ),
+            _collect,
+        )
+    else:
+        _collect()
+    return steady_stream_latency_ms(samples)
+
+
+def _wait_stream_alive(peer: HostBinding, codec: str, *, timeout: float = 12.0) -> str:
+    """Wait until the viewer keeps reporting live media for `codec` (hot-switch survived)."""
+    ok, dump = _poll_ui(
+        peer.target,
+        lambda d: any(matches_stream_codec(t, codec) for t in d.get("texts") or []),
+        timeout=timeout,
+        interval=0.25,
+    )
+    if not ok:
+        raise RuntimeError(f"desktop stream stopped reporting {codec} media after a live setting change")
+    return next(t for t in dump.get("texts") or [] if matches_stream_codec(t, codec))
+
+
+def _set_stream_toggle(peer: HostBinding, base: str, enabled: bool) -> dict:
+    texts = _stream_panel_texts(peer)
+    state = toggle_state(texts, base)
+    if state is None:
+        raise RuntimeError(f"desktop stream toggle {base!r} not found in NSH panel")
+    if state != enabled:
+        ui_click(peer.target, text=toggle_label(base, state))
+        ok, _ = _poll_ui(
+            peer.target,
+            lambda d: toggle_state(d.get("texts") or [], base) == enabled,
+            timeout=4.0,
+        )
+        if not ok:
+            raise RuntimeError(f"desktop stream toggle {base!r} did not become {toggle_label(base, enabled)!r}")
+    return {"toggle": base, "from": state, "to": enabled}
+
+
+def _round_trip_stream_toggle(peer: HostBinding, base: str, codec: str) -> dict:
+    texts = _stream_panel_texts(peer)
+    original = toggle_state(texts, base)
+    if original is None:
+        raise RuntimeError(f"desktop stream toggle {base!r} not found in NSH panel")
+    _set_stream_toggle(peer, base, not original)
+    _wait_stream_alive(peer, codec)
+    _set_stream_toggle(peer, base, original)
+    _wait_stream_alive(peer, codec)
+    return {"toggle": base, "original": original, "roundTrip": True}
+
+
+def _hot_switch_stream_choice(peer: HostBinding, name: str, options: tuple[str, ...], codec: str) -> dict:
+    """Switch to another resolution/FPS/bitrate live, confirm media survives, then restore."""
+    texts = _stream_panel_texts(peer)
+    original = selected_choice(texts, options)
+    alt = alternate_choice(texts, options)
+    if original is None or alt is None:
+        raise RuntimeError(f"desktop stream {name} choices not available for hot-switch: selected={original!r} alt={alt!r}")
+    ui_click(peer.target, text=alt)
+    ok, _ = _poll_ui(
+        peer.target, lambda d: f"{alt} · 已选" in (d.get("texts") or []), timeout=4.0
+    )
+    if not ok:
+        raise RuntimeError(f"desktop stream {name} did not switch to {alt!r}")
+    switched_line = _wait_stream_alive(peer, codec)
+    ui_click(peer.target, text=original)
+    ok, _ = _poll_ui(
+        peer.target, lambda d: f"{original} · 已选" in (d.get("texts") or []), timeout=4.0
+    )
+    if not ok:
+        raise RuntimeError(f"desktop stream {name} did not restore to {original!r}")
+    _wait_stream_alive(peer, codec)
+    return {"setting": name, "original": original, "switchedTo": alt, "statusAfterSwitch": switched_line}
+
+
+def _hot_switch_stream_display(peer: HostBinding, codec: str) -> dict:
+    """Multi-monitor: list host displays and switch live when there is more than one."""
+    displays = find_stream_display_buttons(_stream_panel_texts(peer))
+    if len(displays) < 2:
+        return {"displays": [d["name"] for d in displays], "switched": False}
+    original = next((d for d in displays if d["selected"]), None)
+    target = next((d for d in displays if not d["selected"]), None)
+    if target is None:
+        return {"displays": [d["name"] for d in displays], "switched": False}
+    ui_click(peer.target, text=target["label"])
+    ok, _ = _poll_ui(
+        peer.target,
+        lambda d: f"{target['name']} · 已选" in (d.get("texts") or []),
+        timeout=8.0,
+    )
+    if not ok:
+        raise RuntimeError(f"desktop stream did not switch to host display {target['name']!r}")
+    _wait_stream_alive(peer, codec, timeout=15.0)
+    if original is not None:
+        ui_click(peer.target, text=original["name"])
+        ok, _ = _poll_ui(
+            peer.target,
+            lambda d: f"{original['name']} · 已选" in (d.get("texts") or []),
+            timeout=8.0,
+        )
+        if not ok:
+            raise RuntimeError(f"desktop stream did not restore host display {original['name']!r}")
+        _wait_stream_alive(peer, codec, timeout=15.0)
+    return {
+        "displays": [d["name"] for d in displays],
+        "switched": True,
+        "switchedTo": target["name"],
+        "restoredTo": original["name"] if original else None,
+    }
+
+
+def run_stream_parsec_checks(peer: HostBinding, codec: str) -> dict:
+    """Parsec-style live checks on an open viewer: every setting is restored afterwards."""
+    return {
+        "vsync": _round_trip_stream_toggle(peer, STREAM_VSYNC_LABEL, codec),
+        "resolution": _hot_switch_stream_choice(peer, "resolution", STREAM_RESOLUTION_LABELS, codec),
+        "fps": _hot_switch_stream_choice(peer, "fps", STREAM_FPS_LABELS, codec),
+        "bitrate": _hot_switch_stream_choice(peer, "bitrate", STREAM_BITRATE_LABELS, codec),
+        "display": _hot_switch_stream_display(peer, codec),
+        "hideFloatingButton": _round_trip_stream_toggle(peer, STREAM_HIDE_BUTTON_LABEL, codec),
+        "immersiveKeys": _round_trip_stream_toggle(peer, STREAM_IMMERSIVE_LABEL, codec),
+    }
+
+
 def run_stream_scenario(
     initiator: HostBinding,
     peer: HostBinding,
@@ -2030,11 +2311,14 @@ def run_stream_scenario(
     screenshots: bool,
     stream_codecs: list[str] | None = None,
     stream_fullscreen: bool = False,
+    stream_parsec: bool = False,
     shot_prefix: str = "stream",
 ) -> dict:
     init_name = names[initiator.target.name]
     peer_name = names[peer.target.name]
     codecs = stream_codecs or ["h264"]
+    # Parsec acceptance always covers F11 + Ctrl+Alt+~ (with Immersive on).
+    stream_fullscreen = stream_fullscreen or stream_parsec
 
     # Host = initiator, Viewer = peer. Prep host (display wake + grant) and viewer tab concurrently.
     def _prep_stream_host():
@@ -2079,6 +2363,7 @@ def run_stream_scenario(
     viewer_opened = False
     codec_results: list[dict] = []
     fullscreen_info: dict | None = None
+    parsec_info: dict | None = None
     suspended_seen = False
     restored_seen = False
     shot_list: list[str] = []
@@ -2154,6 +2439,10 @@ def run_stream_scenario(
             if not parsed:
                 raise RuntimeError(f"failed to parse desktop stream status line: {matched_line!r}")
 
+            steady_latency_ms = None
+            if stream_parsec:
+                steady_latency_ms = _sample_stream_latency(peer, codec, host=initiator)
+                check_stream_latency_budget(steady_latency_ms)
             codec_shots: list[str] = []
             ctrl_shot = _maybe_shot(screenshots, peer, run_dir, f"{shot_prefix}-{codec}-control.png")
             if ctrl_shot:
@@ -2180,6 +2469,7 @@ def run_stream_scenario(
                     "fps": parsed["fps"],
                     "kbps": parsed["kbps"],
                     "latencyMs": parsed["latencyMs"],
+                    "steadyLatencyMs": steady_latency_ms,
                     "rttMs": parsed["rttMs"],
                     "encoder": parsed["encoder"],
                     "decoder": parsed["decoder"],
@@ -2187,23 +2477,48 @@ def run_stream_scenario(
                 }
             )
 
-        if stream_fullscreen:
-            fullscreen_info = parse_exec_ps_json(
-                exec_ps_on_host(
-                    peer.target,
-                    build_stream_fullscreen_ps("桌面串流"),
-                    session1=True,
-                    sta=True,
-                    timeout=35,
-                ),
-                peer.target.name,
-            )
-            if not fullscreen_info.get("fullscreenEntered"):
-                raise RuntimeError(f"stream viewer did not enter fullscreen on F11: {fullscreen_info}")
-            if not fullscreen_info.get("aliveAfterHotkey"):
-                raise RuntimeError(f"stream viewer closed unexpectedly after Ctrl+Alt+~: {fullscreen_info}")
-            if not fullscreen_info.get("fullscreenExited"):
-                raise RuntimeError(f"stream viewer did not restore cleanly after exiting fullscreen: {fullscreen_info}")
+        if stream_parsec:
+            parsec_info = run_stream_parsec_checks(peer, codecs[-1])
+        try:
+            if stream_parsec:
+                _set_stream_toggle(peer, STREAM_IMMERSIVE_LABEL, True)
+            if stream_fullscreen:
+                fullscreen_info = parse_exec_ps_json(
+                    exec_ps_on_host(
+                        peer.target,
+                        build_stream_fullscreen_ps("桌面串流"),
+                        session1=True,
+                        sta=True,
+                        timeout=35,
+                    ),
+                    peer.target.name,
+                )
+                if not fullscreen_info.get("fullscreenEntered"):
+                    raise RuntimeError(f"stream viewer did not enter fullscreen on F11: {fullscreen_info}")
+                if not fullscreen_info.get("aliveAfterHotkey"):
+                    raise RuntimeError(f"stream viewer closed unexpectedly after Ctrl+Alt+~: {fullscreen_info}")
+                if not fullscreen_info.get("fullscreenExited"):
+                    raise RuntimeError(f"stream viewer did not restore cleanly after exiting fullscreen: {fullscreen_info}")
+                if stream_parsec:
+                    # Ctrl+Alt+~ must turn 沉浸热键 off in the viewer prefs and the NSH panel,
+                    # so refocusing the window cannot silently re-enable Immersive.
+                    _stream_panel_texts(peer)
+                    escaped_off, _ = _poll_ui(
+                        peer.target,
+                        lambda d: toggle_state(d.get("texts") or [], STREAM_IMMERSIVE_LABEL) is False,
+                        timeout=5.0,
+                    )
+                    if not escaped_off:
+                        raise RuntimeError("Ctrl+Alt+~ did not turn 沉浸热键 off in the NSH panel")
+                    if parsec_info is not None:
+                        parsec_info["immersiveEscapeTurnsOff"] = True
+        finally:
+            if stream_parsec:
+                # Always leave the pref off, even when fullscreen checks failed.
+                try:
+                    _set_stream_toggle(peer, STREAM_IMMERSIVE_LABEL, False)
+                except Exception:
+                    pass
 
         # Verify same-peer DesktopInput auto-suspension while viewer is open
         ui_click(peer.target, text="键鼠共享")
@@ -2261,6 +2576,9 @@ def run_stream_scenario(
     }
     if fullscreen_info is not None:
         result["fullscreen"] = fullscreen_info
+    if parsec_info is not None:
+        result["parsec"] = parsec_info
+        result["latencyBudgetMs"] = STREAM_PARSEC_LATENCY_BUDGET_MS
     return result
 
 
@@ -2315,6 +2633,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="exercise F11 fullscreen entry, Ctrl+Alt+~ control-bar hotkey, and clean windowed restore",
     )
+    parser.add_argument(
+        "--stream-parsec",
+        action="store_true",
+        help=(
+            "Parsec-style stream acceptance: assert steady D3D11 latency <= 15 ms, hot-switch VSync / resolution / "
+            "FPS / bitrate / host display, toggle 隐藏悬浮按钮 + 沉浸热键, and run F11 + Ctrl+Alt+~ (implies "
+            "--stream-fullscreen)"
+        ),
+    )
     parser.add_argument("--wait-direct", type=int, default=25, help="seconds to wait for direct path convergence")
     parser.add_argument("--keep-runs", type=int, default=DEFAULT_KEEP_RUNS, help=argparse.SUPPRESS)
     return parser
@@ -2347,7 +2674,8 @@ def main(argv: list[str] | None = None) -> int:
         "linkModes": link_modes,
         "streamHost": args.stream_host,
         "streamCodecs": stream_codecs,
-        "streamFullscreen": bool(args.stream_fullscreen),
+        "streamFullscreen": bool(args.stream_fullscreen or args.stream_parsec),
+        "streamParsec": bool(args.stream_parsec),
         "results": {},
         "ok": False,
     }
@@ -2460,6 +2788,7 @@ def main(argv: list[str] | None = None) -> int:
                             screenshots=args.screenshots,
                             stream_codecs=stream_codecs,
                             stream_fullscreen=args.stream_fullscreen,
+                            stream_parsec=args.stream_parsec,
                             shot_prefix=f"stream-{role}-host",
                         )
                         sub["role"] = role
@@ -2491,6 +2820,7 @@ def main(argv: list[str] | None = None) -> int:
                     screenshots=args.screenshots,
                     stream_codecs=stream_codecs,
                     stream_fullscreen=args.stream_fullscreen,
+                    stream_parsec=args.stream_parsec,
                 )
             res["seconds"] = round(time.monotonic() - t0, 2)
             if not res.get("ok", True):

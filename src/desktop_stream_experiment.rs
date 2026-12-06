@@ -56,7 +56,10 @@ pub use crate::desktop_stream_wire::{
     TargetFps, encode_dimensions_for_cap,
 };
 
+pub mod cursor_sync;
+pub use cursor_sync::CursorUpdate;
 pub mod display_routing;
+pub mod immersive_keys;
 pub mod rate_control;
 pub use rate_control::{
     CongestionRateController, RateAction, TransportSample, effective_ceiling_kbps,
@@ -408,6 +411,8 @@ pub enum ViewerMediaEvent {
         active_display_id: Option<u32>,
         mode_notice: Option<String>,
     },
+    /// Host pointer visibility and, when it changed, the hardware pointer shape.
+    Cursor(CursorUpdate),
 }
 
 pub trait DesktopStreamHost: Send + Sync {
@@ -600,6 +605,9 @@ pub enum HostStreamItem {
     },
     /// Display topology or host display-mode notice changed without a media reset.
     Displays(DisplayTopology),
+    /// Host pointer visibility or shape changed. Travels on the control
+    /// stream; pending updates may be merged with [`CursorUpdate::merge`].
+    Cursor(CursorUpdate),
 }
 
 enum FrameSource {
@@ -736,6 +744,7 @@ impl HostSession {
     ) -> io::Result<()> {
         *self.encoder.lock().unwrap() = Some((self.codec, Some(initial_ready.backend)));
         let mut topology = std::mem::take(&mut self.topology);
+        let mut pending_cursor: Option<CursorUpdate> = None;
         let first_item = loop {
             let item = tokio::select! {
             biased;
@@ -759,6 +768,10 @@ impl HostSession {
             };
             match item {
                 HostStreamItem::Displays(next) => topology = next,
+                HostStreamItem::Cursor(update) => match pending_cursor.as_mut() {
+                    Some(pending) => pending.merge(update),
+                    None => pending_cursor = Some(update),
+                },
                 item => break item,
             }
         };
@@ -780,7 +793,7 @@ impl HostSession {
                 *self.encoder.lock().unwrap() = Some((codec, Some(ready.backend)));
                 (codec, ready, first_frame)
             }
-            HostStreamItem::Displays(_) => {
+            HostStreamItem::Displays(_) | HostStreamItem::Cursor(_) => {
                 return Err(io::Error::other("unexpected display update before first frame"));
             }
         };
@@ -822,6 +835,15 @@ impl HostSession {
             io::Error::new(io::ErrorKind::TimedOut, "initial desktop frame timed out")
         })??;
         self.motion_fence.mark_first_frame_sent(1);
+        if let Some(update) = pending_cursor.take() {
+            tokio::time::timeout(
+                OPEN_TIMEOUT,
+                self.control_tx
+                    .write_control_limited(&HostControl::cursor(update), wire::HOST_CONTROL_BYTES),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "initial cursor update timed out"))??;
+        }
 
         let session_done = CancellationToken::new();
         let (reset_tx, mut reset_rx) = mpsc::channel::<(u64, MediaResetReason)>(8);
@@ -1217,6 +1239,20 @@ impl HostSession {
                                     }
                                 }
                             }
+                            HostStreamItem::Cursor(update) => {
+                                match write_host_control(
+                                    &mut control_tx,
+                                    &media_cancel,
+                                    &media_done,
+                                    &HostControl::cursor(update),
+                                )
+                                .await
+                                {
+                                    Ok(true) => {}
+                                    Ok(false) => break Ok(()),
+                                    Err(error) => break Err(error),
+                                }
+                            }
                             HostStreamItem::Displays(topology) => {
                                 match write_host_control(
                                     &mut control_tx,
@@ -1489,7 +1525,7 @@ async fn write_host_control(
         biased;
         _ = cancel.cancelled() => Ok(false),
         _ = done.cancelled() => Ok(false),
-        written = tokio::time::timeout(CONTROL_IDLE, control_tx.write_control(message)) => match written {
+        written = tokio::time::timeout(CONTROL_IDLE, control_tx.write_control_limited(message, wire::HOST_CONTROL_BYTES)) => match written {
             Ok(Ok(())) => Ok(true),
             Ok(Err(error)) => Err(remote_stream_error(error)),
             Err(_) => Err(io::Error::new(
@@ -1763,7 +1799,7 @@ impl ViewerVideo {
                         "desktop video stream timed out",
                     ));
                 }
-                control = self.control_rx.read_control::<HostControl>() => {
+                control = self.control_rx.read_control_limited::<HostControl>(wire::HOST_CONTROL_BYTES) => {
                     match control {
                         Ok(HostControl::MediaReset {
                             media_epoch,
@@ -1808,6 +1844,24 @@ impl ViewerVideo {
                         }
                         Ok(HostControl::KeepAlive) => {
                             deadline = Instant::now() + VIDEO_IDLE;
+                        }
+                        Ok(HostControl::CursorUpdate {
+                            visible,
+                            shape,
+                            clear_shape,
+                        }) => {
+                            deadline = Instant::now() + VIDEO_IDLE;
+                            let mut update = CursorUpdate {
+                                visible,
+                                shape,
+                                clear_shape,
+                            };
+                            if update.validate().is_err() {
+                                // Never trust peer geometry: fall back to the local cursor.
+                                update.shape = None;
+                                update.clear_shape = true;
+                            }
+                            return Ok(ViewerMediaEvent::Cursor(update));
                         }
                         Ok(HostControl::DisplaysUpdated {
                             displays,
@@ -1954,7 +2008,8 @@ impl ViewerVideo {
                 ViewerMediaEvent::Frame { frame, .. } => return Ok(frame),
                 ViewerMediaEvent::EpochReset { .. }
                 | ViewerMediaEvent::SequenceGap { .. }
-                | ViewerMediaEvent::DisplaysUpdated { .. } => {}
+                | ViewerMediaEvent::DisplaysUpdated { .. }
+                | ViewerMediaEvent::Cursor(_) => {}
             }
         }
     }
@@ -2253,6 +2308,10 @@ impl Provider {
     /// capture and restored any changed display mode, so shutdown never leaves
     /// a viewer-driven resolution behind. Bounded by [`CLOSE_BUDGET`].
     pub(crate) async fn close(&self) {
+        // Stop accepting viewers first so none can attach while shutdown waits
+        // for the active session to release capture.
+        let stopped_host = self.state.lock().unwrap().host.take();
+        drop(stopped_host);
         let mut released = self.released.subscribe();
         let deadline = tokio::time::Instant::now() + CLOSE_BUDGET;
         loop {

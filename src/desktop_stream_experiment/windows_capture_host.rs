@@ -13,7 +13,8 @@ use std::{
 use miocube_windows_media::{
     BackendPacket, CapturedFrame, DesktopCapture, DisplayInfo, DisplayModeController,
     DisplayRestoreStore, EncoderConfig, EncoderParameters, GdiDisplayModeBackend,
-    HardwareSessionInfo, InitialFrameWaiter, NO_DISPLAY_MESSAGE, map_encoded_video,
+    HardwareSessionInfo, InitialFrameWaiter, NO_DISPLAY_MESSAGE, PointerShape, PointerShapeKind,
+    PointerUpdate, map_encoded_video,
 };
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
@@ -33,6 +34,7 @@ use crate::{
 use super::{
     Codec, DesktopStreamHost, DisplayDescriptor, DisplayTopology, Frame, HostDisplayMode,
     HostSession, HostStreamItem, StreamSettings, WindowsInputSession,
+    cursor_sync::{CursorShape, CursorShapeDeduplicator, CursorShapeKind, CursorUpdate},
     display_routing::{descriptor_name, pick_display},
     rate_control::{CongestionRateController, RateAction, tight_vbv_buffer_bits},
     windows_control::{ActiveMonitor, STREAM_INPUT_MARKER},
@@ -377,6 +379,89 @@ impl DisplayHost {
     }
 }
 
+fn cursor_shape_from(shape: PointerShape) -> CursorShape {
+    CursorShape {
+        kind: match shape.kind {
+            PointerShapeKind::Monochrome => CursorShapeKind::Monochrome,
+            PointerShapeKind::Color => CursorShapeKind::Color,
+            PointerShapeKind::MaskedColor => CursorShapeKind::MaskedColor,
+        },
+        width: shape.width,
+        height: shape.height,
+        pitch: shape.pitch,
+        hotspot_x: shape.hotspot_x,
+        hotspot_y: shape.hotspot_y,
+        data: shape.data,
+    }
+}
+
+/// Host-side pointer forwarding state: DXGI pointer changes are deduplicated
+/// against what the viewer already has and coalesced while the session queue
+/// is full, so a cursor change is never dropped and never forces a video frame.
+struct CursorForwarder {
+    dedup: CursorShapeDeduplicator,
+    visible: bool,
+    pending: Option<CursorUpdate>,
+}
+
+impl CursorForwarder {
+    fn new() -> Self {
+        Self {
+            dedup: CursorShapeDeduplicator::new(),
+            visible: true,
+            pending: None,
+        }
+    }
+
+    /// New display or reopened duplication: the viewer must hear the next
+    /// shape even when it equals the previous one.
+    fn reset(&mut self) {
+        self.dedup.reset();
+        self.visible = true;
+        self.pending = None;
+    }
+
+    fn observe(&mut self, update: PointerUpdate) {
+        if let Some(visible) = update.visible {
+            self.visible = visible;
+        }
+        let emitted = if update.shape_unavailable {
+            self.dedup.observe_unsendable(self.visible)
+        } else {
+            match update.shape.map(cursor_shape_from) {
+                Some(shape) if CursorUpdate::fits_wire(&shape) => {
+                    self.dedup.observe(self.visible, Some(&shape))
+                }
+                Some(_) => self.dedup.observe_unsendable(self.visible),
+                None => self.dedup.observe(self.visible, None),
+            }
+        };
+        if let Some(emitted) = emitted {
+            match self.pending.as_mut() {
+                Some(pending) => pending.merge(emitted),
+                None => self.pending = Some(emitted),
+            }
+        }
+    }
+
+    /// Hand the pending update to the session queue without blocking.
+    /// Returns `false` once the session is gone.
+    fn flush(&mut self, frames: &mpsc::Sender<io::Result<HostStreamItem>>) -> bool {
+        let Some(update) = self.pending.take() else {
+            return true;
+        };
+        match frames.try_send(Ok(HostStreamItem::Cursor(update))) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(Ok(HostStreamItem::Cursor(update)))) => {
+                self.pending = Some(update);
+                true
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => true,
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+}
+
 fn open_capture(desktop: &Option<DesktopCapture>) -> io::Result<&DesktopCapture> {
     desktop
         .as_ref()
@@ -473,6 +558,7 @@ where
                 let mut lost_streak = 0u32;
                 let mut next_poll = Instant::now() + DISPLAY_POLL_INTERVAL;
                 let mut pending_displays: Option<DisplayTopology> = None;
+                let mut cursor = CursorForwarder::new();
                 // Encode at the primary display's native even resolution capped by
                 // the viewer's EncodeResolutionCap (default Original, capped at 4K).
                 // Pointer mapping always uses the physical display rectangle.
@@ -640,6 +726,7 @@ where
                             let (new_desktop, topology) =
                                 displays.open(request, &applied_settings, &worker_cancel)?;
                             desktop = Some(new_desktop);
+                            cursor.reset();
                             display = open_capture(&desktop)?.info().clone();
                             let (next_w, next_h) = wire::encode_dimensions_for_cap(
                                 display.width,
@@ -872,6 +959,10 @@ where
                             }
                         }
 
+                        if !cursor.flush(&frames) {
+                            return Ok(());
+                        }
+
                         // 3. High-resolution waitable pacing + event-driven DXGI capture.
                         let need_keyframe =
                             keyframe.load(Ordering::Acquire) || pending_reconfigure.is_some();
@@ -900,7 +991,23 @@ where
                             }
                             Err(error) => return Err(error),
                         };
-                        let Some(captured) = acquired else {
+                        let mut captured = match acquired {
+                            Some(captured) => captured,
+                            None => {
+                            // Release the (empty) capture borrow before reading the
+                            // pointer news back from the capture itself.
+                            drop(acquired);
+                            // Pointer-only acquisitions carry cursor news but no
+                            // pixels: forward it at once, never as a video frame.
+                            if let Some(update) = desktop
+                                .as_mut()
+                                .and_then(|capture| capture.take_pointer_update())
+                            {
+                                cursor.observe(update);
+                                if !cursor.flush(&frames) {
+                                    return Ok(());
+                                }
+                            }
                             if let Some(error) = lost {
                                 // ACCESS_LOST or geometry change: re-enumerate, fall back
                                 // to the primary display when needed, reopen everything.
@@ -915,8 +1022,16 @@ where
                                 nudge_initial_desktop_frame();
                             }
                             continue;
+                            }
                         };
                         lost_streak = 0;
+                        if let Some(update) = captured.take_pointer_update() {
+                            cursor.observe(update);
+                            if !cursor.flush(&frames) {
+                                let _ = captured.finish();
+                                return Ok(());
+                            }
+                        }
                         let acquire = acquire_started.elapsed();
                         if worker_cancel.is_cancelled() {
                             // ACCESS_LOST while leaving is irrelevant.

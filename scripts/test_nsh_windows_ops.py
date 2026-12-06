@@ -238,6 +238,75 @@ class NshWindowsOpsTests(unittest.TestCase):
         self.assertIn("MioCube — 桌面串流", fs_ps)
         self.assertIn("CoversMonitor", fs_ps)
 
+    def test_ui_screenshot_uses_opaque_24bpp_bitmaps(self):
+        for full_screen in (False, True):
+            ps = ops.build_ui_screenshot_ps("main", full_screen=full_screen, window_contains="桌面串流")
+            self.assertIn("[System.Drawing.Imaging.PixelFormat]::Format24bppRgb", ps)
+            self.assertNotIn("Format32bppArgb", ps)
+            self.assertNotIn("Bitmap($width, $height)", ps)
+            self.assertNotIn("Bitmap($bounds.Width, $bounds.Height)", ps)
+        window_ps = ops.build_ui_screenshot_ps("main", window_contains="桌面串流")
+        self.assertIn(
+            "System.Drawing.Bitmap($width, $height, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)", window_ps
+        )
+        self.assertIn("PrintWindow($w.Hwnd, $hdc, 2)", window_ps)
+
+    def test_parsec_flag_is_optional_and_other_stream_flags_stay_compatible(self):
+        parser = e2e.build_parser()
+        defaults = parser.parse_args([])
+        self.assertFalse(defaults.stream_parsec)
+        parsed = parser.parse_args(
+            ["--stream-host", "both", "--stream-codecs", "h264,hevc", "--stream-fullscreen", "--stream-parsec"]
+        )
+        self.assertTrue(parsed.stream_parsec)
+        self.assertTrue(parsed.stream_fullscreen)
+        self.assertEqual(parsed.stream_host, "both")
+
+    def test_parsec_latency_budget_uses_median_of_steady_samples(self):
+        self.assertEqual(e2e.STREAM_PARSEC_LATENCY_BUDGET_MS, 15)
+        self.assertEqual(e2e.steady_stream_latency_ms([2, None, 14, 3]), 3)
+        self.assertEqual(e2e.steady_stream_latency_ms([2, 4]), 3)
+        self.assertIsNone(e2e.steady_stream_latency_ms([None]))
+        e2e.check_stream_latency_budget(15)
+        e2e.check_stream_latency_budget(2.5)
+        with self.assertRaises(RuntimeError):
+            e2e.check_stream_latency_budget(15.5)
+        with self.assertRaises(RuntimeError):
+            e2e.check_stream_latency_budget(None)
+
+    def test_parsec_panel_helpers_read_toggles_choices_and_displays(self):
+        texts = [
+            "垂直同步 · 已开启",
+            "隐藏悬浮按钮 · 已关闭",
+            "沉浸热键 · 已关闭",
+            "原画",
+            "1440p",
+            "1080p · 已选",
+            "720p",
+            "30 FPS",
+            "60 FPS · 已选",
+            "自动 · 已选",
+            "10 Mbps",
+            "主机显示器 (Ctrl+Shift+D)",
+            "MAIN · 2560×1440 @144Hz · 主屏 · 已选",
+            "显示器 2 · 1920×1080 @60Hz",
+            "30 Mbps",
+        ]
+        self.assertEqual(e2e.toggle_label("沉浸热键", True), "沉浸热键 · 已开启")
+        self.assertTrue(e2e.toggle_state(texts, e2e.STREAM_VSYNC_LABEL))
+        self.assertFalse(e2e.toggle_state(texts, e2e.STREAM_IMMERSIVE_LABEL))
+        self.assertIsNone(e2e.toggle_state(texts, "不存在"))
+        self.assertEqual(e2e.selected_choice(texts, e2e.STREAM_RESOLUTION_LABELS), "1080p")
+        self.assertEqual(e2e.alternate_choice(texts, e2e.STREAM_RESOLUTION_LABELS), "原画")
+        self.assertEqual(e2e.selected_choice(texts, e2e.STREAM_FPS_LABELS), "60 FPS")
+        self.assertEqual(e2e.alternate_choice(texts, e2e.STREAM_FPS_LABELS), "30 FPS")
+        self.assertIsNone(e2e.alternate_choice(["自动 · 已选"], e2e.STREAM_BITRATE_LABELS))
+        displays = e2e.find_stream_display_buttons(texts)
+        self.assertEqual([d["selected"] for d in displays], [True, False])
+        self.assertEqual(displays[0]["name"], "MAIN · 2560×1440 @144Hz · 主屏")
+        self.assertEqual(displays[1]["label"], "显示器 2 · 1920×1080 @60Hz")
+        self.assertEqual(e2e.find_stream_display_buttons(["桌面串流"]), [])
+
     def test_stream_media_line_parsing_and_codec_matching(self):
         line_h264 = "实时观看 · H.264 · 编码 h264_nvenc · 解码 h264/d3d11va · 60 FPS · 4512 kbps · 解码及绘制 2 ms · 直连 · RTT 1 ms"
         self.assertTrue(e2e.matches_stream_codec(line_h264, "h264"))

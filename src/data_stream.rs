@@ -10,6 +10,10 @@ use serde::{Serialize, de::DeserializeOwned};
 pub const CHUNK_BYTES: usize = 64 * 1024;
 const IDLE: Duration = Duration::from_secs(60);
 const CONTROL_BYTES: usize = 4096;
+/// Hard ceiling of an explicitly bounded control record (`*_control_limited`).
+/// Default records stay at [`CHUNK_BYTES`]; only validated, bounded messages
+/// (a High-DPI cursor shape) may opt in to more.
+pub(crate) const CONTROL_LIMITED_MAX_BYTES: usize = 384 * 1024;
 
 pub struct DataStream {
     send: DataWriter,
@@ -146,18 +150,50 @@ impl DataStream {
     pub(crate) async fn read_control<T: DeserializeOwned>(&mut self) -> io::Result<T> {
         self.recv.read_control().await
     }
+
+    pub(crate) async fn write_control_limited(
+        &mut self,
+        value: &impl Serialize,
+        limit: usize,
+    ) -> io::Result<()> {
+        self.send.write_control_limited(value, limit).await
+    }
+
+    pub(crate) async fn read_control_limited<T: DeserializeOwned>(
+        &mut self,
+        limit: usize,
+    ) -> io::Result<T> {
+        self.recv.read_control_limited(limit).await
+    }
 }
 
 impl DataWriter {
     pub(crate) async fn write_control(&mut self, value: &impl Serialize) -> io::Result<()> {
+        self.write_control_limited(value, CONTROL_BYTES).await
+    }
+
+    /// Like [`Self::write_control`] with a caller chosen record budget, capped
+    /// at [`CONTROL_LIMITED_MAX_BYTES`]. Only for messages whose bounded size is
+    /// validated.
+    pub(crate) async fn write_control_limited(
+        &mut self,
+        value: &impl Serialize,
+        limit: usize,
+    ) -> io::Result<()> {
+        let limit = limit.min(CONTROL_LIMITED_MAX_BYTES);
         let bytes = serde_json::to_vec(value)?;
-        if bytes.len() > CONTROL_BYTES {
+        if bytes.len() > limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "control record too large",
             ));
         }
-        self.write_chunk(&bytes).await
+        if matches!(self.0, Writer::Local(_)) {
+            return self.write_record_without_timeout(&bytes, limit).await;
+        }
+        n0_future::time::timeout(IDLE, self.write_record_without_timeout(&bytes, limit))
+            .await
+            .map_err(transport)?
     }
 
     pub async fn write_chunk(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -169,7 +205,15 @@ impl DataWriter {
             .map_err(transport)?
     }
     pub(crate) async fn write_chunk_without_timeout(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if bytes.len() > CHUNK_BYTES {
+        self.write_record_without_timeout(bytes, CHUNK_BYTES).await
+    }
+
+    async fn write_record_without_timeout(
+        &mut self,
+        bytes: &[u8],
+        max_record: usize,
+    ) -> io::Result<()> {
+        if bytes.len() > max_record {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "record too large",
@@ -250,7 +294,14 @@ impl Reader {
 }
 
 pub(crate) fn decode_control<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
-    if bytes.len() > CONTROL_BYTES {
+    decode_control_limited(bytes, CONTROL_BYTES)
+}
+
+pub(crate) fn decode_control_limited<T: DeserializeOwned>(
+    bytes: &[u8],
+    limit: usize,
+) -> io::Result<T> {
+    if bytes.len() > limit.min(CONTROL_LIMITED_MAX_BYTES) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "control record too large",
@@ -263,6 +314,22 @@ impl DataReader {
     pub(crate) async fn read_control<T: DeserializeOwned>(&mut self) -> io::Result<T> {
         let bytes = self.read_chunk().await?;
         decode_control(&bytes)
+    }
+
+    pub(crate) async fn read_control_limited<T: DeserializeOwned>(
+        &mut self,
+        limit: usize,
+    ) -> io::Result<T> {
+        let limit = limit.min(CONTROL_LIMITED_MAX_BYTES);
+        let bytes = if matches!(self.0, Reader::Local(_)) {
+            self.read_record_without_timeout(limit).await?
+        } else {
+            n0_future::time::timeout(IDLE, self.read_record_without_timeout(limit))
+                .await
+                .map_err(transport)??
+        }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "application stream ended"))?;
+        decode_control_limited(&bytes, limit)
     }
 
     pub(crate) async fn read_control_or_end<T: DeserializeOwned>(
@@ -291,6 +358,13 @@ impl DataReader {
             .map_err(transport)?
     }
     pub(crate) async fn read_chunk_without_timeout(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.read_record_without_timeout(CHUNK_BYTES).await
+    }
+
+    async fn read_record_without_timeout(
+        &mut self,
+        max_record: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
         // Keep framing progress in the reader, rather than the read future.
         // Terminal completion can stop consuming input and then use this same
         // reader to drain the final input record before its empty receipt.
@@ -310,7 +384,7 @@ impl DataReader {
         }
         if record.bytes.is_none() {
             let length = u32::from_be_bytes(record.length) as usize;
-            if length > CHUNK_BYTES {
+            if length > max_record {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "record too large",
@@ -387,6 +461,39 @@ impl DataReader {
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn limited_control_carries_records_above_chunk_but_defaults_stay_bounded() {
+        let big = vec!["x".repeat(CHUNK_BYTES + 1024)];
+        let (mut stream, mut outbound, _peer) = DataStream::local(CONTROL_LIMITED_MAX_BYTES * 2);
+        assert!(stream.write_control(&big).await.is_err());
+        assert!(stream
+            .write_control_limited(&big, CONTROL_LIMITED_MAX_BYTES + 1)
+            .await
+            .is_ok());
+        let too_big = vec!["x".repeat(CONTROL_LIMITED_MAX_BYTES)];
+        assert!(stream
+            .write_control_limited(&too_big, usize::MAX)
+            .await
+            .is_err());
+        use tokio::io::AsyncReadExt;
+        let mut len = [0u8; 4];
+        outbound.read_exact(&mut len).await.unwrap();
+        let mut body = vec![0; u32::from_be_bytes(len) as usize];
+        outbound.read_exact(&mut body).await.unwrap();
+        // The default reader rejects an oversized record; the limited one accepts it.
+        let (stream2, _o, mut feed) = DataStream::local(CONTROL_LIMITED_MAX_BYTES * 2);
+        let (_, mut reader) = stream2.split();
+        let frame = [&(body.len() as u32).to_be_bytes()[..], &body].concat();
+        feed.write_all(&frame).await.unwrap();
+        let back: Vec<String> = reader
+            .read_control_limited(CONTROL_LIMITED_MAX_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(back, big);
+        feed.write_all(&frame).await.unwrap();
+        assert!(reader.read_control::<Vec<String>>().await.is_err());
+    }
 
     #[tokio::test]
     async fn cancelled_record_read_keeps_prefix_and_payload_progress() {

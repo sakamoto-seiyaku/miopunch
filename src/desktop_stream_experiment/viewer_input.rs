@@ -201,6 +201,11 @@ impl ViewerInputState {
         Some(event)
     }
 
+    /// Whether the keyboard usage is currently held down on the remote host.
+    pub fn key_held(&self, usage: u16) -> bool {
+        self.held.contains(ViewerEvent::Key { usage, down: true })
+    }
+
     pub fn button_held(&self, button: MouseButton) -> bool {
         self.held.contains(ViewerEvent::Button {
             button,

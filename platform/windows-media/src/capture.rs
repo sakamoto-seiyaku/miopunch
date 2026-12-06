@@ -28,9 +28,10 @@ use windows::{
                     DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
                 },
                 CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_ACCESS_LOST,
+                DXGI_ERROR_MORE_DATA,
                 DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT,
                 DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutput6,
-                IDXGIOutputDuplication,
+                DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIOutputDuplication,
             },
         },
     },
@@ -87,6 +88,7 @@ pub struct DesktopCapture {
     staging: Option<ID3D11Texture2D>,
     info: DisplayInfo,
     acquired: bool,
+    pointer: crate::PointerUpdate,
     _thread: PhantomData<Rc<()>>,
 }
 
@@ -295,6 +297,7 @@ impl DesktopCapture {
                 staging: None,
                 info,
                 acquired: false,
+                pointer: crate::PointerUpdate::default(),
                 _thread: PhantomData,
             })
         }
@@ -344,6 +347,10 @@ impl DesktopCapture {
                 Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
                 Err(err) => return Err(capture_error(err)),
             }
+            // Pointer visibility and shape ride on every acquisition, including
+            // pointer-only ones whose pixels are skipped below, and the shape
+            // is only readable until the frame is released.
+            self.observe_pointer(&metadata);
             if !crate::should_accept_acquired_frame(
                 accept_unchanged,
                 metadata.AccumulatedFrames,
@@ -388,6 +395,76 @@ impl DesktopCapture {
         }
     }
 
+    /// Take the pointer visibility/shape changes gathered by acquisitions since
+    /// the last call, including pointer-only frames that returned `None`.
+    pub fn take_pointer_update(&mut self) -> Option<crate::PointerUpdate> {
+        let update = std::mem::take(&mut self.pointer);
+        (!update.is_empty()).then_some(update)
+    }
+
+    fn observe_pointer(&mut self, metadata: &DXGI_OUTDUPL_FRAME_INFO) {
+        let observation = crate::observe_pointer(
+            metadata.LastMouseUpdateTime,
+            metadata.PointerPosition.Visible.as_bool(),
+            metadata.PointerShapeBufferSize,
+        );
+        let mut update = crate::PointerUpdate {
+            visible: observation.visible,
+            ..crate::PointerUpdate::default()
+        };
+        if observation.fetch_shape {
+            match self.fetch_pointer_shape(metadata.PointerShapeBufferSize) {
+                Some(shape) => update.shape = Some(shape),
+                None => update.shape_unavailable = true,
+            }
+        }
+        self.pointer.merge(update);
+    }
+
+    fn fetch_pointer_shape(&self, buffer_size: u32) -> Option<crate::PointerShape> {
+        if buffer_size > crate::MAX_POINTER_SHAPE_BUFFER {
+            return None;
+        }
+        let mut buffer = vec![0u8; buffer_size as usize];
+        let mut required = 0u32;
+        let mut info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+        // The shape may have grown since `PointerShapeBufferSize` was read:
+        // DXGI answers `DXGI_ERROR_MORE_DATA` with the size it needs. Retry
+        // exactly once, only within the bounded shape budget.
+        for attempt in 0..2 {
+            let result = unsafe {
+                self.duplication.GetFramePointerShape(
+                    buffer.len() as u32,
+                    buffer.as_mut_ptr().cast(),
+                    &mut required,
+                    &mut info,
+                )
+            };
+            match result {
+                Ok(()) => break,
+                Err(error)
+                    if attempt == 0
+                        && error.code() == DXGI_ERROR_MORE_DATA
+                        && required as usize > buffer.len()
+                        && required <= crate::MAX_POINTER_SHAPE_BUFFER =>
+                {
+                    buffer = vec![0u8; required as usize];
+                }
+                Err(_) => return None,
+            }
+        }
+        buffer.truncate((required as usize).min(buffer.len()));
+        crate::PointerShape::from_dxgi(
+            info.Type,
+            info.Width,
+            info.Height,
+            info.Pitch,
+            info.HotSpot.x,
+            info.HotSpot.y,
+            buffer,
+        )
+    }
+
     fn release_frame(&mut self) -> io::Result<()> {
         // RustDesk FrameState::Acquired -> Idle. Advance even on error so Drop
         // never releases the same acquisition twice.
@@ -415,6 +492,11 @@ pub struct CapturedFrame<'a> {
 }
 
 impl CapturedFrame<'_> {
+    /// Pointer changes gathered up to and including this acquisition.
+    pub fn take_pointer_update(&mut self) -> Option<crate::PointerUpdate> {
+        self.capture.take_pointer_update()
+    }
+
     /// Borrowed DXGI texture, valid only until this frame is finished or dropped.
     /// Copy it into an encoder-owned texture before retaining it asynchronously.
     pub fn texture(&self) -> &ID3D11Texture2D {

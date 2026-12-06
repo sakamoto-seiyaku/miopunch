@@ -2119,14 +2119,19 @@ Start-Sleep -Milliseconds 200
     return parse_exec_ps_json(res, target.name)
 
 
-def ui_screenshot(
-    target: WindowsTarget,
-    *,
-    out_path: Path,
-    full_screen: bool = False,
-    window_contains: str | None = None,
-    timeout: int = 45,
-) -> dict:
+# Opaque 24 bpp surface for screenshots: D3D11 flip-model swap chains created with
+# `DXGI_ALPHA_MODE_IGNORE` leave the alpha byte at 0, so a `Format32bppArgb` PrintWindow
+# capture would come out as transparent/white blocks in the PNG.
+SCREENSHOT_PIXEL_FORMAT = "Format24bppRgb"
+_SCREENSHOT_BITMAP_PS = (
+    "New-Object System.Drawing.Bitmap({w}, {h}, "
+    f"[System.Drawing.Imaging.PixelFormat]::{SCREENSHOT_PIXEL_FORMAT})"
+)
+
+
+def build_ui_screenshot_ps(
+    target_name: str, *, full_screen: bool = False, window_contains: str | None = None
+) -> str:
     full_expr = "$true" if full_screen else "$false"
     win_expr = ps_quote(window_contains) if window_contains else "$null"
     body = _ensure_ui_helpers_ps() + f"""
@@ -2135,7 +2140,7 @@ $bmp = $null
 $rectObj = $null
 if ($fullScreen) {{
     $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
-    $bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
+    $bmp = {_SCREENSHOT_BITMAP_PS.format(w="$bounds.Width", h="$bounds.Height")}
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bmp.Size)
     $g.Dispose()
@@ -2146,7 +2151,7 @@ if ($fullScreen) {{
     [void][MioWin32Ui]::GetWindowRect($w.Hwnd, [ref]$r)
     $width = [Math]::Max(1, $r.Right - $r.Left)
     $height = [Math]::Max(1, $r.Bottom - $r.Top)
-    $bmp = New-Object System.Drawing.Bitmap($width, $height)
+    $bmp = {_SCREENSHOT_BITMAP_PS.format(w="$width", h="$height")}
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     $hdc = $g.GetHdc()
     $printed = [MioWin32Ui]::PrintWindow($w.Hwnd, $hdc, 2)
@@ -2163,12 +2168,24 @@ $bytes = $ms.ToArray()
 $ms.Dispose()
 $bmp.Dispose()
 [ordered]@{{
-    host = {ps_quote(target.name)}
+    host = {ps_quote(target_name)}
     rect = $rectObj
     bytes = $bytes.Length
     pngBase64 = [Convert]::ToBase64String($bytes)
 }} | ConvertTo-Json -Compress
 """
+    return body
+
+
+def ui_screenshot(
+    target: WindowsTarget,
+    *,
+    out_path: Path,
+    full_screen: bool = False,
+    window_contains: str | None = None,
+    timeout: int = 45,
+) -> dict:
+    body = build_ui_screenshot_ps(target.name, full_screen=full_screen, window_contains=window_contains)
     res = exec_ps_on_host(target, body, session1=True, sta=True, timeout=timeout)
     data = parse_exec_ps_json(res, target.name)
     png_bytes = base64.b64decode(data.pop("pngBase64"))

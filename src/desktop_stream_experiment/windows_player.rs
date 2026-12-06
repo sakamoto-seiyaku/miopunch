@@ -910,6 +910,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                 ViewerMediaEvent::SequenceGap { media_epoch, .. } => {
                     let _ = keyframe_tx.try_send((media_epoch, KeyframeReason::SequenceGap));
                 }
+                ViewerMediaEvent::Cursor(update) => window.apply_cursor(update),
                 ViewerMediaEvent::Frame { frame, .. } => {
                     let received = Instant::now();
                     first = false;

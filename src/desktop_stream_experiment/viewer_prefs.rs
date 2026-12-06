@@ -32,6 +32,10 @@ pub struct ViewerPrefs {
     /// falls back to its primary display when this one is gone.
     #[serde(default)]
     pub display_id: Option<u32>,
+    /// Optional immersive system-key passthrough: while the viewer window is
+    /// focused, `Win`, `Alt+Tab` and `Alt+Esc` go to the remote host.
+    #[serde(default)]
+    pub immersive_keys: bool,
 }
 
 impl Default for ViewerPrefs {
@@ -45,6 +49,7 @@ impl Default for ViewerPrefs {
             hide_floating_button: false,
             host_display_mode: HostDisplayMode::KeepHost,
             display_id: None,
+            immersive_keys: false,
         }
     }
 }
@@ -186,6 +191,7 @@ mod tests {
         assert_eq!(defaults.max_bitrate, MaxBitrate::Mbps10);
         assert!(defaults.vsync);
         assert!(!defaults.hide_floating_button);
+        assert!(!defaults.immersive_keys);
         assert_eq!(defaults.host_display_mode, HostDisplayMode::KeepHost);
         assert_eq!(defaults.stream_settings(), StreamSettings::default());
     }
@@ -200,6 +206,7 @@ mod tests {
             max_bitrate: MaxBitrate::Mbps30,
             vsync: false,
             hide_floating_button: true,
+            immersive_keys: true,
             host_display_mode: HostDisplayMode::UseClient,
             display_id: Some(2),
         };
@@ -213,6 +220,7 @@ mod tests {
             max_bitrate: MaxBitrate::Auto,
             vsync: true,
             hide_floating_button: false,
+            immersive_keys: false,
             host_display_mode: HostDisplayMode::KeepHost,
             display_id: None,
         };
@@ -251,6 +259,7 @@ mod tests {
         assert_eq!(loaded.resolution_cap, EncodeResolutionCap::Original);
         assert_eq!(loaded.target_fps, TargetFps::Fps60);
         assert!(!loaded.hide_floating_button);
+        assert!(!loaded.immersive_keys, "older prefs files default to Immersive off");
         assert_eq!(loaded.host_display_mode, HostDisplayMode::KeepHost);
 
         // Older files without `host_display_mode` keep loading with the default.

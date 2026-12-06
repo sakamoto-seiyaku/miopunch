@@ -4,6 +4,7 @@ use miopunch_native_probe::{
     desktop_stream_experiment::{
         Codec, EncodeResolutionCap, EncoderBackend, HostDisplayMode, MaxBitrate, StreamIssue,
         TargetFps, ViewerPhase, ViewerPrefs, ViewerStatus, display_routing::display_label,
+        viewer_overlay::immersive_keys_label,
     },
     native_client::MemberPathKind,
 };
@@ -488,6 +489,12 @@ impl Panel {
                     apply_pref(|prefs| {
                         prefs.hide_floating_button = !prefs.hide_floating_button;
                     });
+                },
+            ))
+            .child(control(
+                move || immersive_keys_label(effective_prefs.get().immersive_keys),
+                move || {
+                    apply_pref(|prefs| prefs.immersive_keys = !prefs.immersive_keys);
                 },
             ));
 
@@ -988,6 +995,7 @@ mod tests {
                         hide_floating_button: false,
                         host_display_mode: HostDisplayMode::UseClient,
                         display_id: None,
+                        immersive_keys: false,
                     };
                     stream.prefs_revision += 1;
                     stream.playback = ViewerStatus {
@@ -1032,6 +1040,7 @@ mod tests {
             mbps30,
             vsync,
             hide_btn,
+            immersive_btn,
         ] = [
             "允许远程串流本机 · 已关闭",
             "开启被控授权",
@@ -1043,10 +1052,20 @@ mod tests {
             "30 Mbps",
             "垂直同步 · 已开启",
             "隐藏悬浮按钮 · 已关闭",
+            "沉浸热键 · 已关闭",
         ]
         .map(|label| find_press_node(&panel.items, label));
         for node in [
-            master, allow, peer, hevc, p1440, fps120, mbps30, vsync, hide_btn,
+            master,
+            allow,
+            peer,
+            hevc,
+            p1440,
+            fps120,
+            mbps30,
+            vsync,
+            hide_btn,
+            immersive_btn,
         ] {
             assert!(core.component_event(node, EventKind::Press, &EventPayload::None));
         }
@@ -1058,6 +1077,7 @@ mod tests {
             "30 Mbps · 已选",
             "垂直同步 · 已关闭",
             "隐藏悬浮按钮 · 已开启",
+            "沉浸热键 · 已开启",
         ] {
             assert!(
                 selected.items.iter().any(
@@ -1180,6 +1200,10 @@ mod tests {
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
+            node::Action::DesktopStream(Action::UpdatePrefs(p)) if p.immersive_keys
+        ));
+        assert!(matches!(
+            actions.try_recv().unwrap(),
             node::Action::DesktopStream(Action::Open(peer, p))
                 if peer == PEER
                     && p.codec == Codec::Hevc
@@ -1188,6 +1212,7 @@ mod tests {
                     && p.max_bitrate == MaxBitrate::Mbps30
                     && !p.vsync
                     && p.hide_floating_button
+                    && p.immersive_keys
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
@@ -1236,6 +1261,7 @@ mod tests {
             hide_floating_button: true,
             host_display_mode: Default::default(),
             display_id: None,
+            immersive_keys: true,
         };
         let ui = Ui {
             worker: WORKER.get_or_init(|| {
@@ -1288,6 +1314,7 @@ mod tests {
             "20 Mbps · 已选",
             "垂直同步 · 已关闭",
             "隐藏悬浮按钮 · 已开启",
+            "沉浸热键 · 已开启",
         ] {
             assert!(
                 restored.items.iter().any(

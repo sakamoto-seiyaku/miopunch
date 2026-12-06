@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     data_stream::{DataReader, DataWriter},
+    desktop_stream_experiment::cursor_sync::{CursorShape, CursorUpdate},
     native_member_services::DESKTOP_STREAM_DATAGRAM,
 };
 
@@ -16,6 +17,10 @@ pub const MEDIA_RESET_KEYFRAME: u32 = 0x11;
 pub const MEDIA_RESET_STOPPED: u32 = 0x12;
 pub const MEDIA_RESET_SETTINGS: u32 = 0x13;
 
+/// Record budget of one host-to-viewer control message. Only `CursorUpdate`
+/// needs more than the 4 KiB default: a 256 KiB shape is 342 KiB of base64
+/// plus the JSON envelope, below this 384 KiB bounded ceiling.
+pub(crate) const HOST_CONTROL_BYTES: usize = 384 * 1024;
 pub(crate) const MAX_MEDIA_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_STREAM_WIDTH: u32 = 3840;
 pub(crate) const MAX_STREAM_HEIGHT: u32 = 2160;
@@ -445,6 +450,16 @@ pub enum ViewerControl {
     KeepAlive,
 }
 
+impl HostControl {
+    pub(crate) fn cursor(update: CursorUpdate) -> Self {
+        Self::CursorUpdate {
+            visible: update.visible,
+            shape: update.shape,
+            clear_shape: update.clear_shape,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostControl {
@@ -461,6 +476,15 @@ pub enum HostControl {
         height: Option<u32>,
     },
     KeepAlive,
+    /// Host pointer visibility and, when it changed, the hardware pointer
+    /// shape. Carried over the control stream so it never waits behind video.
+    CursorUpdate {
+        visible: bool,
+        #[serde(default)]
+        shape: Option<CursorShape>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        clear_shape: bool,
+    },
     /// Host display topology or host display mode changed.
     DisplaysUpdated {
         displays: Vec<DisplayDescriptor>,
@@ -1140,5 +1164,64 @@ mod tests {
             read_media_frame(&mut reader).await.unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
         );
+    }
+
+    #[tokio::test]
+    async fn cursor_update_uses_the_bounded_control_budget() {
+        use crate::desktop_stream_experiment::cursor_sync::CursorShapeKind;
+
+        let shape = CursorShape {
+            kind: CursorShapeKind::MaskedColor,
+            width: 96,
+            height: 96,
+            pitch: 384,
+            hotspot_x: 3,
+            hotspot_y: 4,
+            data: (0..96 * 96 * 4).map(|i| (i % 251) as u8).collect(),
+        };
+        assert!(CursorUpdate::fits_wire(&shape));
+        let message = HostControl::cursor(CursorUpdate::new(true, Some(shape.clone())));
+        let json = serde_json::to_value(&message).unwrap();
+        assert_eq!(json["type"], "cursor_update");
+        assert_eq!(json["shape"]["format"], "masked_color");
+
+        let (client, mut server_read, mut server_write) = DataStream::local(256 * 1024);
+        let (mut writer, mut reader) = client.split();
+        assert!(writer.write_control(&message).await.is_err());
+        writer
+            .write_control_limited(&message, HOST_CONTROL_BYTES)
+            .await
+            .unwrap();
+        writer.finish().unwrap();
+        let mut wire = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut server_read, &mut wire)
+            .await
+            .unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut server_write, &wire)
+            .await
+            .unwrap();
+        tokio::io::AsyncWriteExt::shutdown(&mut server_write)
+            .await
+            .unwrap();
+        assert!(reader.read_control::<HostControl>().await.is_err());
+        let (client, mut server_read, mut server_write) = DataStream::local(256 * 1024);
+        let (mut writer, mut reader) = client.split();
+        writer
+            .write_control_limited(&message, HOST_CONTROL_BYTES)
+            .await
+            .unwrap();
+        writer.finish().unwrap();
+        let mut wire = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut server_read, &mut wire)
+            .await
+            .unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut server_write, &wire)
+            .await
+            .unwrap();
+        tokio::io::AsyncWriteExt::shutdown(&mut server_write)
+            .await
+            .unwrap();
+        let back: HostControl = reader.read_control_limited(HOST_CONTROL_BYTES).await.unwrap();
+        assert_eq!(back, message);
     }
 }

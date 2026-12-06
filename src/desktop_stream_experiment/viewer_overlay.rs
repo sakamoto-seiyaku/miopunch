@@ -213,6 +213,8 @@ pub enum OverlayHit {
     Display(u32),
     ToggleVsync,
     ToggleHideFloatingButton,
+    /// Optional immersive system-key passthrough (`沉浸热键`).
+    ToggleImmersiveKeys,
     ToggleFullscreen,
     Disconnect,
 }
@@ -224,6 +226,15 @@ pub enum OverlayAction {
     SelectDisplay(u32),
     ToggleFullscreen,
     Disconnect,
+}
+
+/// Shared label of the immersive system-key toggle (overlay and NSH panel).
+pub fn immersive_keys_label(enabled: bool) -> &'static str {
+    if enabled {
+        "沉浸热键 · 已开启"
+    } else {
+        "沉浸热键 · 已关闭"
+    }
 }
 
 pub fn apply_overlay_hit(mut prefs: ViewerPrefs, hit: OverlayHit) -> OverlayAction {
@@ -256,6 +267,10 @@ pub fn apply_overlay_hit(mut prefs: ViewerPrefs, hit: OverlayHit) -> OverlayActi
         }
         OverlayHit::ToggleHideFloatingButton => {
             prefs.hide_floating_button = !prefs.hide_floating_button;
+            OverlayAction::UpdatePrefs(prefs)
+        }
+        OverlayHit::ToggleImmersiveKeys => {
+            prefs.immersive_keys = !prefs.immersive_keys;
             OverlayAction::UpdatePrefs(prefs)
         }
         OverlayHit::ToggleFullscreen => OverlayAction::ToggleFullscreen,
@@ -610,6 +625,7 @@ impl OverlayLayout {
                 } else {
                     "隐藏悬浮 关"
                 };
+                let immersive_label = immersive_keys_label(prefs.immersive_keys);
                 let full_label = if fullscreen {
                     "退出全屏 (F11)"
                 } else {
@@ -631,6 +647,12 @@ impl OverlayLayout {
                             hide_label,
                             88,
                             tone_if(prefs.hide_floating_button),
+                        ),
+                        (
+                            OverlayHit::ToggleImmersiveKeys,
+                            immersive_label,
+                            136,
+                            tone_if(prefs.immersive_keys),
                         ),
                         (
                             OverlayHit::ToggleFullscreen,
@@ -927,6 +949,7 @@ mod tests {
             OverlayHit::Display(2),
             OverlayHit::ToggleVsync,
             OverlayHit::ToggleHideFloatingButton,
+            OverlayHit::ToggleImmersiveKeys,
             OverlayHit::ToggleFullscreen,
             OverlayHit::Disconnect,
         ];
@@ -950,6 +973,15 @@ mod tests {
                 ..prefs
             })
         );
+        assert_eq!(
+            apply_overlay_hit(prefs, OverlayHit::ToggleImmersiveKeys),
+            OverlayAction::UpdatePrefs(ViewerPrefs {
+                immersive_keys: true,
+                ..prefs
+            })
+        );
+        assert_eq!(immersive_keys_label(false), "沉浸热键 · 已关闭");
+        assert_eq!(immersive_keys_label(true), "沉浸热键 · 已开启");
         assert_eq!(
             apply_overlay_hit(prefs, OverlayHit::ToggleHideFloatingButton),
             OverlayAction::UpdatePrefs(ViewerPrefs {
