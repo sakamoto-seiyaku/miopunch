@@ -1,8 +1,15 @@
 //! Pending ordinary-member contacts owned by the host's existing maintenance loop.
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+    time::Duration,
+};
 
 use iroh::{EndpointAddr, EndpointId};
-use tokio::{task::JoinSet, time::Instant};
+use tokio::{
+    task::{Id as TaskId, JoinSet},
+    time::Instant,
+};
 
 use crate::{
     admission_gate::AdmissionGate,
@@ -12,6 +19,7 @@ use crate::{
 
 pub(crate) struct MemberStandby {
     tasks: JoinSet<EndpointId>,
+    task_peers: HashMap<TaskId, EndpointId>,
     pending: BTreeSet<EndpointId>,
     last: Option<EndpointId>,
     next: Option<Instant>,
@@ -21,6 +29,7 @@ impl MemberStandby {
     pub(crate) fn new(resources: &ResourceEndpoint) -> Self {
         Self {
             tasks: JoinSet::new(),
+            task_peers: HashMap::new(),
             pending: BTreeSet::new(),
             last: None,
             next: resources.member_fusion.as_ref().map(|_| Instant::now()),
@@ -40,13 +49,29 @@ impl MemberStandby {
     }
 
     pub(crate) async fn completed(&mut self) {
-        if let Some(Ok(id)) = self.tasks.join_next().await {
-            self.pending.remove(&id);
+        match self.tasks.join_next_with_id().await {
+            Some(Ok((task_id, id))) => {
+                self.task_peers.remove(&task_id);
+                self.pending.remove(&id);
+            }
+            Some(Err(error)) => {
+                if let Some(id) = self.task_peers.remove(&error.id()) {
+                    self.pending.remove(&id);
+                }
+                if error.is_panic() {
+                    eprintln!("MEMBER_STANDBY_TASK_PANICKED error={error}");
+                }
+            }
+            None => {
+                self.task_peers.clear();
+                self.pending.clear();
+            }
         }
     }
 
     pub(crate) async fn stop(&mut self) {
         self.tasks.shutdown().await;
+        self.task_peers.clear();
         self.pending.clear();
     }
 
@@ -80,7 +105,7 @@ impl MemberStandby {
             self.last = Some(id);
             self.pending.insert(id);
             let resources = resources.clone();
-            self.tasks.spawn(async move {
+            let handle = self.tasks.spawn(async move {
                 let deadline = Instant::now()
                     + Duration::from_millis(resources.maintenance_policy().contact_timeout_ms);
                 if let Err(error) = resources
@@ -91,6 +116,47 @@ impl MemberStandby {
                 }
                 id
             });
+            self.task_peers.insert(handle.id(), id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn panicked_and_aborted_standby_tasks_clear_pending_state() {
+        let mut standby = MemberStandby {
+            tasks: JoinSet::new(),
+            task_peers: HashMap::new(),
+            pending: BTreeSet::new(),
+            last: None,
+            next: None,
+        };
+        let peer_a = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let peer_b = iroh::SecretKey::from_bytes(&[2; 32]).public();
+
+        standby.pending.insert(peer_a);
+        let panic_handle = standby.tasks.spawn(async move {
+            panic!("simulated standby panic for {peer_a}");
+        });
+        standby.task_peers.insert(panic_handle.id(), peer_a);
+
+        standby.pending.insert(peer_b);
+        let abort_handle = standby.tasks.spawn(async move {
+            std::future::pending::<()>().await;
+            peer_b
+        });
+        standby.task_peers.insert(abort_handle.id(), peer_b);
+        abort_handle.abort();
+
+        assert_eq!(standby.len(), 2);
+        standby.completed().await;
+        assert_eq!(standby.len(), 1);
+        standby.completed().await;
+        assert_eq!(standby.len(), 0);
+        assert!(standby.pending.is_empty());
+        assert!(standby.task_peers.is_empty());
     }
 }

@@ -1087,7 +1087,7 @@ impl MemberFusionEndpoint {
                     local_attempt_id: dial.local_attempt_id,
                 };
                 let dial = Arc::new(dial);
-                let waiter = dial.join().expect("new member dial");
+                let waiter = dial.first_waiter();
                 state.dial = Some(dial.clone());
                 let endpoint = owner.endpoint.clone();
                 let alpn = owner.alpn.clone();
@@ -2175,6 +2175,7 @@ fn watch_streams(
     repair_budget: Duration,
 ) -> mpsc::Receiver<IncomingMemberStream> {
     const MAX_PENDING: usize = 100;
+    const STREAM_KIND_TIMEOUT: Duration = Duration::from_secs(60);
     let (outgoing, incoming) = mpsc::channel(MAX_PENDING);
     tokio::spawn(async move {
         let mut pending = FuturesUnordered::new();
@@ -2196,7 +2197,15 @@ fn watch_streams(
                     };
                     pending.push(async move {
                         let mut incoming = incoming;
-                        let Ok(kind) = read_stream_kind(&mut incoming.recv).await else { return; };
+                        let Ok(Ok(kind)) = time::timeout(
+                            STREAM_KIND_TIMEOUT,
+                            read_stream_kind(&mut incoming.recv),
+                        )
+                        .await
+                        else {
+                            let _ = incoming.recv.stop(0u32.into());
+                            return;
+                        };
                         if let Ok(known) = StreamKind::dispatched_kind(kind) {
                             if !matches!(known, StreamKind::Business | StreamKind::BusinessControl) {
                                 incoming.opening.disarm();

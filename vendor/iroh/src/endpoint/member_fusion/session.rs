@@ -187,6 +187,14 @@ impl Dial {
         Some(Waiter(self.clone()))
     }
 
+    /// Reserve the initial waiter slot for a freshly created dial without
+    /// panicking if shutdown cancelled its child token in the same instant.
+    pub(super) fn first_waiter(self: &Arc<Self>) -> Waiter {
+        let mut state = self.state.lock().expect("member dial lock");
+        state.waiters += 1;
+        Waiter(self.clone())
+    }
+
     pub(super) fn satisfy(&self) {
         self.state.lock().expect("member dial lock").satisfied = true;
     }
@@ -923,5 +931,26 @@ impl Drop for Selection {
             state.selection = None;
             self.peer.changed.send_modify(|_| {});
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dial_first_waiter_handles_pre_cancelled_shutdown_without_panicking() {
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        let dial = Arc::new(Dial::new(shutdown.child_token(), true));
+        assert!(
+            dial.join().is_none(),
+            "joining an already-cancelled dial returns None"
+        );
+        let waiter = dial.first_waiter();
+        assert_eq!(dial.state.lock().expect("dial lock").waiters, 1);
+        drop(waiter);
+        assert_eq!(dial.state.lock().expect("dial lock").waiters, 0);
+        assert!(dial.cancel.is_cancelled());
     }
 }

@@ -36,6 +36,7 @@ const MAX_WRITE_BUF_RETAIN_CAPACITY: usize = 128 * 1024;
 const MAX_WRITE_BATCH_FRAMES: usize = 64;
 const MAX_GSO_SEGMENTS: usize = MAX_WRITE_BATCH_FRAMES;
 const PARTIAL_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
 const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_CIRCUITS: usize = 64;
@@ -318,33 +319,32 @@ impl TcpTransport {
             .upgrade()
             .ok_or_else(|| io::Error::other("TCP endpoint unavailable"))?;
         let connection_id = original.stable_id();
-        let open_routes: BTreeSet<_> = original
-            .paths()
-            .iter()
-            .filter_map(|path| {
-                if let iroh::TransportAddr::Custom(address) = path.remote_addr() {
-                    decode_custom(address).ok()
-                } else {
-                    None
-                }
-            })
-            .collect();
-        {
-            let mut paths = shared.pending_paths.lock().unwrap();
-            paths.retain(|_, state| state.original.is_open());
-            paths
-                .entry(connection_id)
-                .and_modify(|state| state.qualified.retain(|route| open_routes.contains(route)))
-                .or_insert_with(|| ActiveTcpRoutes {
-                    original: original.weak_handle(),
-                    qualified: open_routes,
-                });
-        }
+        let local_opens = original.side().is_client();
+        register_pending_route(
+            &shared.pending_paths,
+            connection_id,
+            local_opens,
+            iroh::endpoint::WeakControlConnection::is_open,
+            || {
+                original
+                    .paths()
+                    .iter()
+                    .filter_map(|path| {
+                        if let iroh::TransportAddr::Custom(address) = path.remote_addr() {
+                            decode_custom(address).ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            },
+            || original.weak_handle(),
+        );
         Ok(PendingTcpPath {
             shared,
             connection_id,
             peer,
-            local_opens: original.side().is_client(),
+            local_opens,
         })
     }
 
@@ -387,6 +387,7 @@ impl TcpTransport {
             }
             retained.owners += 1;
             retained.established_data = true;
+            retained.abandon_requested = false;
         }
         Ok(TcpCircuitLease {
             shared,
@@ -541,6 +542,7 @@ struct Channel {
     owners: usize,
     pending_owners: usize,
     established_data: bool,
+    abandon_requested: bool,
 }
 
 #[derive(Debug)]
@@ -596,29 +598,41 @@ pub(crate) struct PendingTcpPath {
 
 impl PendingTcpPath {
     pub(crate) fn commit(self) {
-        if let Some(state) = self
-            .shared
-            .pending_paths
-            .lock()
-            .unwrap()
-            .get_mut(&self.connection_id)
-        {
-            state.qualified.insert(self.peer);
-        }
+        commit_pending_route(&self.shared.pending_paths, self.connection_id, self.peer);
     }
 }
 
 impl Drop for PendingTcpPath {
     fn drop(&mut self) {
-        // The opener can retire its exact allocation. The receiver may still
-        // see a late peer probe, so keep its per-M allowlist. A failed address
-        // adds no state and remains validation-only.
-        if self.local_opens {
-            self.shared
-                .pending_paths
-                .lock()
-                .unwrap()
-                .remove(&self.connection_id);
+        // The opener can retire its exact allocation once all parallel
+        // pending attempts on this connection have finished. The receiver may
+        // still see a late peer probe, so keep its per-M allowlist. A failed
+        // address adds no state and remains validation-only.
+        drop_pending_route(
+            &self.shared.pending_paths,
+            self.connection_id,
+            self.local_opens,
+        );
+    }
+}
+
+fn retire_channel_if_canceled(shared: &Shared, peer: SocketAddr, channel: &Arc<Mutex<Channel>>) {
+    let mut channels = shared.channels.lock().unwrap();
+    if let Some(current) = channels
+        .get(&peer)
+        .filter(|current| Arc::ptr_eq(current, channel))
+    {
+        let mut current = current.lock().unwrap();
+        let should_remove = (current.owners == 0 && !current.established_data)
+            || (current.pending_owners == 0 && *current.cancel.borrow());
+        if should_remove {
+            current.active = false;
+            current.abandon_requested = false;
+            current.dial_cancel.send_replace(true);
+            current.cancel.send_replace(true);
+            current.pending_queue.take();
+            drop(current);
+            channels.remove(&peer);
         }
     }
 }
@@ -633,6 +647,9 @@ impl TcpCircuitLease {
             self.pending = false;
         }
         channel.established_data = true;
+        // A validated path has now taken over this physical circuit, superseding
+        // any older path's abandon request that arrived while handshaking.
+        channel.abandon_requested = false;
     }
 
     /// A committed circuit is now a normal transport channel. Its existing
@@ -645,33 +662,28 @@ impl TcpCircuitLease {
 
 impl Drop for TcpCircuitLease {
     fn drop(&mut self) {
-        let last = {
+        let retire = {
             let mut channel = self.channel.lock().unwrap();
             if self.pending {
                 channel.pending_owners = channel.pending_owners.saturating_sub(1);
                 self.pending = false;
             }
             channel.owners = channel.owners.saturating_sub(1);
-            if channel.owners == 0 && !channel.established_data {
+            let should_retire = (channel.owners == 0 && !channel.established_data)
+                || (channel.pending_owners == 0 && channel.abandon_requested);
+            if should_retire {
+                channel.active = false;
+                channel.abandon_requested = false;
+                channel.dial_cancel.send_replace(true);
                 channel.cancel.send_replace(true);
+                channel.pending_queue.take();
                 true
             } else {
                 false
             }
         };
-        if last {
-            let mut channels = self.shared.channels.lock().unwrap();
-            if let Some(current) = channels
-                .get(&self.peer)
-                .filter(|channel| Arc::ptr_eq(channel, &self.channel))
-            {
-                let current = current.lock().unwrap();
-                if current.owners == 0 && !current.established_data {
-                    current.cancel.send_replace(true);
-                    drop(current);
-                    channels.remove(&self.peer);
-                }
-            }
+        if retire {
+            retire_channel_if_canceled(&self.shared, self.peer, &self.channel);
         }
     }
 }
@@ -693,6 +705,7 @@ fn channel(
         owners: 0,
         pending_owners: 0,
         established_data: false,
+        abandon_requested: false,
     }))
 }
 
@@ -773,7 +786,7 @@ struct Shared {
     locals: Vec<SocketAddr>,
     network_changed: Arc<tokio::sync::Notify>,
     channels: Mutex<HashMap<SocketAddr, Arc<Mutex<Channel>>>>,
-    pending_paths: Mutex<HashMap<usize, ActiveTcpRoutes>>,
+    pending_paths: Mutex<PendingPaths>,
     incoming: tokio::sync::mpsc::Sender<Packet>,
     inbound_limit: Arc<tokio::sync::Semaphore>,
     shutdown: tokio::sync::watch::Sender<bool>,
@@ -784,9 +797,87 @@ struct Shared {
 }
 
 #[derive(Debug)]
-struct ActiveTcpRoutes {
-    original: iroh::endpoint::WeakControlConnection,
+struct PendingPaths<C = iroh::endpoint::WeakControlConnection> {
+    routes: HashMap<usize, ActiveTcpRoutes<C>>,
+    generation: u64,
+}
+
+impl<C> Default for PendingPaths<C> {
+    fn default() -> Self {
+        Self {
+            routes: HashMap::new(),
+            generation: 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ActiveTcpRoutes<C = iroh::endpoint::WeakControlConnection> {
+    original: C,
     qualified: BTreeSet<SocketAddr>,
+    pending_openers: usize,
+}
+
+fn register_pending_route<C>(
+    pending_paths: &Mutex<PendingPaths<C>>,
+    connection_id: usize,
+    local_opens: bool,
+    is_open: impl Fn(&C) -> bool,
+    mut snapshot_open_routes: impl FnMut() -> BTreeSet<SocketAddr>,
+    make_original: impl FnOnce() -> C,
+) {
+    let mut make_original = Some(make_original);
+    loop {
+        let snapshot_gen = pending_paths.lock().unwrap().generation;
+        let open_routes = snapshot_open_routes();
+        let mut paths = pending_paths.lock().unwrap();
+        if paths.generation != snapshot_gen {
+            continue;
+        }
+        paths.routes.retain(|_, state| is_open(&state.original));
+        let state = paths
+            .routes
+            .entry(connection_id)
+            .and_modify(|state| state.qualified.retain(|route| open_routes.contains(route)))
+            .or_insert_with(|| ActiveTcpRoutes {
+                original: make_original.take().expect("created once")(),
+                qualified: open_routes,
+                pending_openers: 0,
+            });
+        if local_opens {
+            state.pending_openers += 1;
+        }
+        break;
+    }
+}
+
+fn commit_pending_route<C>(
+    pending_paths: &Mutex<PendingPaths<C>>,
+    connection_id: usize,
+    peer: SocketAddr,
+) {
+    let mut paths = pending_paths.lock().unwrap();
+    if let Some(state) = paths.routes.get_mut(&connection_id) {
+        state.qualified.insert(peer);
+        paths.generation = paths.generation.wrapping_add(1);
+    }
+}
+
+fn drop_pending_route<C>(
+    pending_paths: &Mutex<PendingPaths<C>>,
+    connection_id: usize,
+    local_opens: bool,
+) {
+    if local_opens {
+        let mut paths = pending_paths.lock().unwrap();
+        if let Some(state) = paths.routes.get_mut(&connection_id) {
+            state.pending_openers = state.pending_openers.saturating_sub(1);
+            if state.pending_openers == 0 {
+                paths.routes.remove(&connection_id);
+                paths.generation = paths.generation.wrapping_add(1);
+            }
+        }
+    }
 }
 
 impl Shared {
@@ -812,6 +903,7 @@ impl Shared {
             self.pending_paths
                 .lock()
                 .unwrap()
+                .routes
                 .get(&connection_id)
                 .is_none_or(|state| state.qualified.contains(&peer))
         })
@@ -824,9 +916,11 @@ impl Shared {
         };
         let mut guard = channel.lock().unwrap();
         if guard.pending_owners != 0 {
+            guard.abandon_requested = true;
             return;
         }
         guard.active = false;
+        guard.abandon_requested = false;
         guard.dial_cancel.send_replace(true);
         guard.cancel.send_replace(true);
         guard.pending_queue.take();
@@ -924,6 +1018,56 @@ fn unavailable_family(error: &io::Error) -> bool {
     false
 }
 
+fn is_transient_accept_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::OutOfMemory
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = error.raw_os_error() {
+        let errno = rustix::io::Errno::from_raw_os_error(code);
+        if matches!(
+            errno,
+            rustix::io::Errno::MFILE
+                | rustix::io::Errno::NFILE
+                | rustix::io::Errno::NOBUFS
+                | rustix::io::Errno::NOMEM
+                | rustix::io::Errno::PROTO
+                | rustix::io::Errno::CONNABORTED
+                | rustix::io::Errno::INTR
+                | rustix::io::Errno::AGAIN
+                | rustix::io::Errno::NETDOWN
+                | rustix::io::Errno::NOPROTOOPT
+                | rustix::io::Errno::HOSTDOWN
+                | rustix::io::Errno::HOSTUNREACH
+                | rustix::io::Errno::OPNOTSUPP
+                | rustix::io::Errno::NETUNREACH
+        ) {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if errno == rustix::io::Errno::NONET {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    if matches!(
+        error.raw_os_error(),
+        Some(10004 | 10024 | 10035 | 10053 | 10054 | 10055)
+    ) {
+        return true;
+    }
+    false
+}
+
 fn bind_listener(address: SocketAddr, reuse: bool) -> io::Result<TcpListener> {
     let socket = socket2::Socket::new(
         if address.is_ipv4() {
@@ -1011,7 +1155,7 @@ impl CustomTransport for TcpTransport {
             locals: locals.clone(),
             network_changed: Arc::new(tokio::sync::Notify::new()),
             channels: Mutex::new(HashMap::new()),
-            pending_paths: Mutex::new(HashMap::new()),
+            pending_paths: Mutex::new(PendingPaths::default()),
             incoming,
             inbound_limit: Arc::new(tokio::sync::Semaphore::new(MAX_CIRCUITS)),
             shutdown,
@@ -1029,10 +1173,33 @@ impl CustomTransport for TcpTransport {
                 tokio::spawn(async move {
                     loop {
                         let accepted = tokio::select! {
-                            accepted=listener.accept()=>accepted,
-                            _=accept_shutdown.changed()=>break,
+                            accepted = listener.accept() => accepted,
+                            _ = accept_shutdown.changed() => break,
                         };
-                        let Ok((stream, _)) = accepted else { break };
+                        let (stream, _) = match accepted {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                if *accept_shutdown.borrow() || weak.upgrade().is_none() {
+                                    break;
+                                }
+                                if is_transient_accept_error(&err) {
+                                    tracing::warn!(
+                                        %err,
+                                        "transient TCP listener accept error; backing off"
+                                    );
+                                    tokio::select! {
+                                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                        _ = accept_shutdown.changed() => break,
+                                    }
+                                    continue;
+                                }
+                                tracing::error!(
+                                    %err,
+                                    "fatal TCP listener accept error; stopping accept loop"
+                                );
+                                break;
+                            }
+                        };
                         let Some(shared) = weak.upgrade() else { break };
                         if let Ok(permit) = shared.inbound_limit.clone().try_acquire_owned() {
                             tokio::spawn(async move {
@@ -1335,6 +1502,7 @@ impl CustomEndpoint for TcpEndpoint {
                             continue;
                         }
                         bufs[delivered][..len].copy_from_slice(&packet.bytes);
+                        metas[delivered] = noq_udp::RecvMeta::default();
                         metas[delivered].len = len;
                         metas[delivered].stride = len;
                         infos[delivered] = RecvInfo::new(
@@ -1372,7 +1540,7 @@ impl CustomSender for TcpSender {
     fn guards_application_data(&self, addr: &CustomAddr) -> bool {
         self.0.punching
             && addr.id() == DATA_TRANSPORT_ID
-            && !self.0.pending_paths.lock().unwrap().is_empty()
+            && !self.0.pending_paths.lock().unwrap().routes.is_empty()
     }
 
     fn is_data_path_qualified(&self, addr: &CustomAddr, connection_id: usize) -> bool {
@@ -1422,6 +1590,9 @@ impl CustomSender for TcpSender {
             Err(error) => return Poll::Ready(Err(error)),
         };
         let mut channel = channel.lock().unwrap();
+        if channel.pending_owners == 0 && channel.active {
+            channel.abandon_requested = false;
+        }
         match Pin::new(&mut channel.sender).poll_ready(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
@@ -1523,9 +1694,9 @@ fn ensure_channel_from(
                             .await
                         }
                         result => {
-                            let channel=task_channel.lock().unwrap();
-                            if channel.active {return;}
-                            drop(channel);
+                            if !remove_inactive_channel(&shared, target, &task_channel) {
+                                return;
+                            }
                             let err = match result {
                                 Ok(Err(err)) => err,
                                 Err(_) => {
@@ -1540,7 +1711,6 @@ fn ensure_channel_from(
                             shared.traffic.failed_circuits
                                 .fetch_add(u64::from(err.kind()!=io::ErrorKind::Interrupted), Ordering::Relaxed);
                             eprintln!("TCP_CLOSE peer={target} result={err}");
-                            remove_channel(&shared, target, &task_channel);
                         }
                     }
                 });
@@ -1568,11 +1738,49 @@ fn remove_channel(shared: &Shared, peer: SocketAddr, channel: &Arc<Mutex<Channel
         drop(prepared);
         channels.remove(&peer);
     }
+    drop(channels);
     shared
         .pending_paths
         .lock()
         .unwrap()
+        .routes
         .retain(|_, state| state.original.is_open());
+}
+
+/// Atomically remove `channel` under the state lock only if it is still the
+/// installed entry for `peer` AND has not been activated (e.g. by a racing
+/// inbound simultaneous-open socket). Returns `true` if `channel` remained
+/// inactive, or `false` if it was already activated.
+fn remove_inactive_channel(shared: &Shared, peer: SocketAddr, channel: &Arc<Mutex<Channel>>) -> bool {
+    let still_inactive;
+    {
+        let mut channels = shared.channels.lock().unwrap();
+        if channels
+            .get(&peer)
+            .is_some_and(|current| Arc::ptr_eq(current, channel))
+        {
+            let mut prepared = channel.lock().unwrap();
+            if prepared.active {
+                return false;
+            }
+            still_inactive = true;
+            if prepared.owners != 0 && !prepared.established_data {
+                return true;
+            }
+            prepared.pending_queue.take();
+            drop(prepared);
+            channels.remove(&peer);
+        } else {
+            still_inactive = !channel.lock().unwrap().active;
+        }
+    }
+    shared
+        .pending_paths
+        .lock()
+        .unwrap()
+        .routes
+        .retain(|_, state| state.original.is_open());
+    still_inactive
 }
 
 async fn wait_flag(rx: &mut tokio::sync::watch::Receiver<bool>) {
@@ -1600,8 +1808,12 @@ async fn read_framed_packets<R: tokio::io::AsyncRead + Unpin>(
     incoming: &tokio::sync::mpsc::Sender<Packet>,
     traffic: &Arc<Traffic>,
     partial_frame_timeout: Duration,
+    first_frame_timeout: Option<Duration>,
+    mut is_associated: impl FnMut() -> bool,
 ) -> io::Result<()> {
     let mut read_buf = BytesMut::with_capacity(IO_BUFFER_CAPACITY);
+    let mut first_frame_deadline =
+        first_frame_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
     loop {
         while read_buf.len() >= 2 {
             let len = u16::from_be_bytes([read_buf[0], read_buf[1]]) as usize;
@@ -1614,6 +1826,7 @@ async fn read_framed_packets<R: tokio::io::AsyncRead + Unpin>(
             if read_buf.len() < 2 + len {
                 break;
             }
+            first_frame_deadline = None;
             read_buf.advance(2);
             let bytes = read_buf.split_to(len).freeze();
             traffic.received_packets.fetch_add(1, Ordering::Relaxed);
@@ -1646,20 +1859,43 @@ async fn read_framed_packets<R: tokio::io::AsyncRead + Unpin>(
             if read_buf.capacity() < IO_BUFFER_CAPACITY {
                 read_buf.reserve(IO_BUFFER_CAPACITY);
             }
-            // No fixed idle timeout while waiting for the next frame header:
-            // unidirectional bursts may stay silent on the reverse path while
-            // OS TCP Keepalive and QUIC path probes monitor liveness.
-            match reader.read_buf(&mut read_buf).await {
-                Ok(0) => return Ok(()),
-                Ok(_) => {}
-                Err(err) => return Err(err),
+            if let Some(deadline) = first_frame_deadline {
+                match tokio::time::timeout_at(deadline, reader.read_buf(&mut read_buf)).await {
+                    Ok(Ok(0)) => return Ok(()),
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => return Err(err),
+                    Err(_) => {
+                        if is_associated() {
+                            first_frame_deadline = None;
+                        } else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "TCP first frame timeout",
+                            ));
+                        }
+                    }
+                }
+            } else {
+                // No fixed idle timeout while waiting for the next frame header
+                // once associated or after receiving the first frame:
+                // unidirectional bursts may stay silent on the reverse path while
+                // OS TCP Keepalive and QUIC path probes monitor liveness.
+                match reader.read_buf(&mut read_buf).await {
+                    Ok(0) => return Ok(()),
+                    Ok(_) => {}
+                    Err(err) => return Err(err),
+                }
             }
         } else {
             if read_buf.capacity() - read_buf.len() < 2 + MAX_FRAME {
                 read_buf.reserve(2 + MAX_FRAME);
             }
-            match tokio::time::timeout(partial_frame_timeout, reader.read_buf(&mut read_buf)).await
-            {
+            let partial_deadline = tokio::time::Instant::now() + partial_frame_timeout;
+            let (deadline, waiting_first_frame) = match first_frame_deadline {
+                Some(first_deadline) if first_deadline < partial_deadline => (first_deadline, true),
+                _ => (partial_deadline, false),
+            };
+            match tokio::time::timeout_at(deadline, reader.read_buf(&mut read_buf)).await {
                 Ok(Ok(0)) => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -1669,9 +1905,17 @@ async fn read_framed_packets<R: tokio::io::AsyncRead + Unpin>(
                 Ok(Ok(_)) => {}
                 Ok(Err(err)) => return Err(err),
                 Err(_) => {
+                    if waiting_first_frame && is_associated() {
+                        first_frame_deadline = None;
+                        continue;
+                    }
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "TCP partial frame timeout",
+                        if waiting_first_frame {
+                            "TCP first frame timeout"
+                        } else {
+                            "TCP partial frame timeout"
+                        },
                     ));
                 }
             }
@@ -1730,6 +1974,7 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
             _ = async {match &mut early_cancel {Some(cancel)=>wait_flag(cancel).await,None=>std::future::pending::<()>().await}} => return Err(io::Error::new(io::ErrorKind::Interrupted, "TCP attempt canceled")),
         }
         let remote = decode(&preface)?;
+        let is_inbound = outbound.is_none();
         let (peer, channel) = if let Some(circuit) = outbound {
             // The dialed route may be a gateway mapping. Its private preface
             // is only an untrusted return hint, never endpoint authentication.
@@ -1752,14 +1997,23 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
             drop(channels);
             (peer, channel)
         };
-        let mut queue={
-            let mut channel=channel.lock().unwrap();
-            if *channel.cancel.borrow() {return Err(io::Error::new(io::ErrorKind::Interrupted,"TCP attempt canceled"));}
-            let queue=channel.pending_queue.take().ok_or_else(||io::Error::new(io::ErrorKind::AlreadyExists,"TCP circuit already active"))?;
-            channel.active=true;
-            channel.local_addr=Some(socket_local);
+        let (mut queue, first_frame_timeout) = {
+            let mut channel = channel.lock().unwrap();
+            if *channel.cancel.borrow() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "TCP attempt canceled",
+                ));
+            }
+            let queue = channel.pending_queue.take().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::AlreadyExists, "TCP circuit already active")
+            })?;
+            channel.active = true;
+            channel.local_addr = Some(socket_local);
             channel.dial_cancel.send_replace(true);
-            queue
+            let unassociated_inbound =
+                is_inbound && channel.owners == 0 && !channel.established_data;
+            (queue, unassociated_inbound.then_some(FIRST_FRAME_TIMEOUT))
         };
         owns_channel=true;
         let mut circuit_cancel = channel.lock().unwrap().cancel.subscribe();
@@ -1845,6 +2099,11 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
             &shared.incoming,
             &shared.traffic,
             PARTIAL_FRAME_TIMEOUT,
+            first_frame_timeout,
+            || {
+                let ch = channel.lock().unwrap();
+                ch.owners > 0 || ch.established_data
+            },
         );
         let mut writer_finished = false;
         let read_result = tokio::select! {
@@ -1870,8 +2129,10 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
     }
     .await;
     if let Some((peer, channel)) = outbound_cleanup {
-        if owns_channel || !channel.lock().unwrap().active {
+        if owns_channel {
             remove_channel(&shared, peer, &channel);
+        } else {
+            remove_inactive_channel(&shared, peer, &channel);
         }
     }
     match result {
@@ -2260,6 +2521,8 @@ mod tests {
                 &incoming_tx,
                 &traffic,
                 partial_timeout,
+                None,
+                || false,
             )
             .await
         });
@@ -2442,5 +2705,409 @@ mod tests {
             received += count;
         }
         assert_eq!(received, MAX_GSO_SEGMENTS);
+    }
+
+    #[tokio::test]
+    async fn unassociated_inbound_first_frame_times_out_while_bound_and_post_first_frame_survive_idle()
+    {
+        let peer = SocketAddr::from(([127, 0, 0, 1], 4011));
+        let local = SocketAddr::from(([127, 0, 0, 1], 4010));
+        let first_timeout = Duration::from_millis(80);
+        let partial_timeout = Duration::from_millis(80);
+
+        // 1. Silent unassociated inbound stream must time out at first_frame_timeout.
+        let (_writer_silent, mut reader_silent) = tokio::io::duplex(4096);
+        let (incoming_tx, _incoming_rx) = tokio::sync::mpsc::channel(8);
+        let traffic = Arc::new(Traffic::default());
+        let err = tokio::time::timeout(
+            first_timeout * 5,
+            read_framed_packets(
+                &mut reader_silent,
+                peer,
+                local,
+                &incoming_tx,
+                &traffic,
+                partial_timeout,
+                Some(first_timeout),
+                || false,
+            ),
+        )
+        .await
+        .expect("unassociated inbound stream should time out promptly")
+        .expect_err("silent unassociated inbound stream must return TimedOut");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            err.to_string().contains("first frame"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Once a first frame arrives, idle time far beyond first_frame_timeout must NOT time out.
+        let (mut writer_bound, mut reader_bound) = tokio::io::duplex(4096);
+        let (incoming_tx, mut incoming_rx) = tokio::sync::mpsc::channel(8);
+        let traffic = Arc::new(Traffic::default());
+        let task = tokio::spawn(async move {
+            read_framed_packets(
+                &mut reader_bound,
+                peer,
+                local,
+                &incoming_tx,
+                &traffic,
+                partial_timeout,
+                Some(first_timeout),
+                || false,
+            )
+            .await
+        });
+        let f1 = b"first-frame";
+        writer_bound
+            .write_all(&(f1.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
+        writer_bound.write_all(f1).await.unwrap();
+        let p1 = tokio::time::timeout(Duration::from_secs(1), incoming_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(p1.bytes.as_ref(), f1);
+
+        tokio::time::sleep(first_timeout * 4).await;
+        assert!(
+            !task.is_finished(),
+            "post-first-frame inbound stream must keep no idle read timeout"
+        );
+        let f2 = b"after-idle";
+        writer_bound
+            .write_all(&(f2.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
+        writer_bound.write_all(f2).await.unwrap();
+        let p2 = tokio::time::timeout(Duration::from_secs(1), incoming_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(p2.bytes.as_ref(), f2);
+        drop(writer_bound);
+        task.await.unwrap().unwrap();
+
+        // 3. If the channel becomes associated before/at timeout, it must survive idle.
+        let (mut writer_assoc, mut reader_assoc) = tokio::io::duplex(4096);
+        let (incoming_tx, mut incoming_rx) = tokio::sync::mpsc::channel(8);
+        let traffic = Arc::new(Traffic::default());
+        let task = tokio::spawn(async move {
+            read_framed_packets(
+                &mut reader_assoc,
+                peer,
+                local,
+                &incoming_tx,
+                &traffic,
+                partial_timeout,
+                Some(first_timeout),
+                || true,
+            )
+            .await
+        });
+        tokio::time::sleep(first_timeout * 3).await;
+        assert!(
+            !task.is_finished(),
+            "associated channel must survive idle beyond first_frame_timeout"
+        );
+        writer_assoc
+            .write_all(&(f2.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
+        writer_assoc.write_all(f2).await.unwrap();
+        let p = tokio::time::timeout(Duration::from_secs(1), incoming_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.bytes.as_ref(), f2);
+        drop(writer_assoc);
+        task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn remove_inactive_channel_preserves_active_and_replacement_channels() {
+        let (incoming, _rx) = tokio::sync::mpsc::channel(4);
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let shared = Shared {
+            locals: vec![SocketAddr::from(([127, 0, 0, 1], 4000))],
+            network_changed: Arc::new(tokio::sync::Notify::new()),
+            channels: Mutex::new(HashMap::new()),
+            pending_paths: Mutex::new(PendingPaths::default()),
+            incoming,
+            inbound_limit: Arc::new(tokio::sync::Semaphore::new(MAX_CIRCUITS)),
+            shutdown,
+            traffic: Arc::new(Traffic::default()),
+            punching: false,
+            reuse_local_port: false,
+            observations: Arc::new(TcpObservations::default()),
+        };
+        let peer = SocketAddr::from(([127, 0, 0, 1], 4500));
+
+        // Active channel must NOT be removed by an older inactive dial cleanup.
+        let (tx1, rx1) = mpsc::channel(4);
+        let active_ch = channel(tx1, rx1);
+        active_ch.lock().unwrap().active = true;
+        shared.channels.lock().unwrap().insert(peer, active_ch.clone());
+        assert!(!remove_inactive_channel(&shared, peer, &active_ch));
+        assert!(
+            shared
+                .channels
+                .lock()
+                .unwrap()
+                .get(&peer)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &active_ch))
+        );
+
+        // Dying older inactive channel must NOT remove a newly-installed replacement channel.
+        let (tx_old, rx_old) = mpsc::channel(4);
+        let old_ch = channel(tx_old, rx_old);
+        let (tx_new, rx_new) = mpsc::channel(4);
+        let new_ch = channel(tx_new, rx_new);
+        shared.channels.lock().unwrap().insert(peer, new_ch.clone());
+        assert!(remove_inactive_channel(&shared, peer, &old_ch));
+        assert!(
+            shared
+                .channels
+                .lock()
+                .unwrap()
+                .get(&peer)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &new_ch))
+        );
+
+        // Inactive channel that is still installed with no prep owners is removed cleanly.
+        assert!(remove_inactive_channel(&shared, peer, &new_ch));
+        assert!(!shared.channels.lock().unwrap().contains_key(&peer));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[tokio::test]
+    async fn path_abandoned_during_pending_lease_retires_circuit_when_lease_finishes() {
+        let server = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()))
+            .with_punching();
+        let client = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()))
+            .with_punching();
+        let _server_ep = server.bind().expect("bind server");
+        let client_ep = client.bind().expect("bind client");
+        let client_sender = client_ep.create_sender();
+
+        let server_addr = server.bound_socket_addr().expect("server addr");
+        let server_custom = TcpTransport::address(server_addr);
+
+        // Case 1: path_abandoned arrives while lease is pending; a newly committed
+        // path (retain_in_transport) takes over and keeps the circuit alive until a
+        // subsequent path_abandoned retires it.
+        let lease = client.prime(server_addr).expect("prime circuit");
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < ready_deadline
+            && (!client.has_circuit(server_addr) || server.active_circuits() == 0)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(client.has_circuit(server_addr));
+        assert_eq!(server.active_circuits(), 1);
+
+        client_sender.path_abandoned(&server_custom);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            client.has_circuit(server_addr),
+            "pending lease must stay alive until preparation finishes"
+        );
+
+        lease.retain_in_transport();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            client.has_circuit(server_addr),
+            "committed takeover must clear older pending abandon_requested"
+        );
+        assert_eq!(server.active_circuits(), 1);
+
+        client_sender.path_abandoned(&server_custom);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline
+            && (client.active_circuits() > 0 || server.active_circuits() > 0)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(client.active_circuits(), 0);
+        assert_eq!(server.active_circuits(), 0);
+
+        // Case 2: two pending leases both fail without opening/committing a path after
+        // path_abandoned on an established circuit. The second prime() must NOT clear
+        // abandon_requested, so dropping the last lease must immediately retire the circuit.
+        let lease1 = client.prime(server_addr).expect("first prime circuit");
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < ready_deadline
+            && (!client.has_circuit(server_addr) || server.active_circuits() == 0)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        lease1.channel.lock().unwrap().established_data = true;
+        client_sender.path_abandoned(&server_custom);
+        let lease2 = client.prime(server_addr).expect("second prime circuit");
+        drop(lease1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            client.has_circuit(server_addr),
+            "circuit must stay alive while second pending lease is still in flight"
+        );
+        drop(lease2);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline
+            && (client.active_circuits() > 0 || server.active_circuits() > 0)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(client.active_circuits(), 0);
+        assert_eq!(server.active_circuits(), 0);
+    }
+
+    #[test]
+    fn concurrent_pending_path_commit_is_not_clobbered_by_stale_snapshot() {
+        let pending_paths: Mutex<PendingPaths<bool>> = Mutex::new(PendingPaths::default());
+        let conn_id = 42;
+        let peer_a = SocketAddr::from(([127, 0, 0, 1], 4100));
+        let peer_b = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 4101));
+
+        // Opener A registers first with no open routes yet.
+        register_pending_route(
+            &pending_paths,
+            conn_id,
+            true,
+            |open| *open,
+            BTreeSet::new,
+            || true,
+        );
+
+        // Opener B snapshots open_routes before A commits; A commits before B takes the lock.
+        // The generation check must force B to re-snapshot so A's qualification is preserved.
+        let mut snapshot_calls = 0usize;
+        register_pending_route(
+            &pending_paths,
+            conn_id,
+            true,
+            |open| *open,
+            || {
+                snapshot_calls += 1;
+                if snapshot_calls == 1 {
+                    commit_pending_route(&pending_paths, conn_id, peer_a);
+                    BTreeSet::new()
+                } else {
+                    BTreeSet::from([peer_a])
+                }
+            },
+            || true,
+        );
+        assert_eq!(snapshot_calls, 2);
+        {
+            let paths = pending_paths.lock().unwrap();
+            let state = paths.routes.get(&conn_id).expect("entry preserved");
+            assert!(state.qualified.contains(&peer_a));
+            assert_eq!(state.pending_openers, 2);
+        }
+
+        // Dropping opener A while B is still pending must keep the entry and peer_a.
+        drop_pending_route(&pending_paths, conn_id, true);
+        {
+            let paths = pending_paths.lock().unwrap();
+            let state = paths.routes.get(&conn_id).expect("entry kept for B");
+            assert!(state.qualified.contains(&peer_a));
+            assert_eq!(state.pending_openers, 1);
+        }
+
+        // Dropping opener B (the last opener) removes the entry cleanly.
+        commit_pending_route(&pending_paths, conn_id, peer_b);
+        drop_pending_route(&pending_paths, conn_id, true);
+        assert!(!pending_paths.lock().unwrap().routes.contains_key(&conn_id));
+    }
+
+    #[tokio::test]
+    async fn poll_recv_resets_stale_ecn_and_metadata_fields() {
+        let server = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()));
+        let client = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()));
+        let mut server_ep = server.bind().expect("bind server");
+        let client_ep = client.bind().expect("bind client");
+        let client_sender = client_ep.create_sender();
+        let server_custom = TcpTransport::address(server.bound_socket_addr().expect("server addr"));
+
+        let payload = b"ecn-reset-check";
+        let transmit = Transmit::new(payload, None);
+        std::future::poll_fn(|cx| client_sender.poll_send(cx, &server_custom, None, &transmit))
+            .await
+            .expect("send payload");
+
+        let mut buf = [0u8; 64];
+        let mut bufs = [io::IoSliceMut::new(&mut buf)];
+        let mut stale = noq_udp::RecvMeta::default();
+        stale.ecn = Some(noq_udp::EcnCodepoint::Ce);
+        stale.dst_ip = Some(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+        stale.stride = 999;
+        let mut metas = [stale];
+        let mut infos = [RecvInfo::new(server_custom, None)];
+
+        let count = tokio::time::timeout(
+            Duration::from_secs(2),
+            std::future::poll_fn(|cx| server_ep.poll_recv(cx, &mut bufs, &mut metas, &mut infos)),
+        )
+        .await
+        .expect("poll_recv timeout")
+        .expect("poll_recv ok");
+        assert_eq!(count, 1);
+        assert_eq!(metas[0].len, payload.len());
+        assert_eq!(metas[0].stride, payload.len());
+        assert_eq!(metas[0].ecn, None);
+        assert_eq!(metas[0].dst_ip, None);
+        assert_eq!(&buf[..payload.len()], payload);
+    }
+
+    #[test]
+    fn transient_accept_errors_are_distinguished_from_fatal_errors() {
+        assert!(is_transient_accept_error(&io::Error::from(
+            io::ErrorKind::ConnectionAborted
+        )));
+        assert!(is_transient_accept_error(&io::Error::from(
+            io::ErrorKind::Interrupted
+        )));
+        assert!(is_transient_accept_error(&io::Error::from(
+            io::ErrorKind::WouldBlock
+        )));
+        assert!(is_transient_accept_error(&io::Error::from(
+            io::ErrorKind::ConnectionReset
+        )));
+        #[cfg(unix)]
+        {
+            for errno in [
+                rustix::io::Errno::MFILE,
+                rustix::io::Errno::NFILE,
+                rustix::io::Errno::NOBUFS,
+                rustix::io::Errno::NOMEM,
+                rustix::io::Errno::PROTO,
+                rustix::io::Errno::CONNABORTED,
+                rustix::io::Errno::INTR,
+                rustix::io::Errno::AGAIN,
+                rustix::io::Errno::NETDOWN,
+                rustix::io::Errno::NOPROTOOPT,
+                rustix::io::Errno::HOSTDOWN,
+                rustix::io::Errno::HOSTUNREACH,
+                rustix::io::Errno::OPNOTSUPP,
+                rustix::io::Errno::NETUNREACH,
+            ] {
+                assert!(
+                    is_transient_accept_error(&io::Error::from_raw_os_error(errno.raw_os_error())),
+                    "expected transient accept error for {errno:?}"
+                );
+            }
+            #[cfg(target_os = "linux")]
+            assert!(is_transient_accept_error(&io::Error::from_raw_os_error(
+                rustix::io::Errno::NONET.raw_os_error()
+            )));
+            assert!(!is_transient_accept_error(&io::Error::from_raw_os_error(
+                rustix::io::Errno::BADF.raw_os_error()
+            )));
+        }
+        assert!(!is_transient_accept_error(&io::Error::from(
+            io::ErrorKind::InvalidInput
+        )));
     }
 }

@@ -218,7 +218,7 @@ impl MemberFusionEndpoint {
                     Some(waiter) => waiter,
                     None => {
                         let dial = Arc::new(Dial::new(self.0.fusion.shutdown.child_token(), false));
-                        let waiter = dial.join().expect("new dial");
+                        let waiter = dial.first_waiter();
                         state.dial = Some(dial.clone());
                         let endpoint = self.clone();
                         let peer = peer.clone();

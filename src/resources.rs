@@ -671,6 +671,7 @@ fn same_contact_origin(left: &str, right: &str) -> bool {
                 "mqtts" => 8883,
                 "irc" => 6667,
                 "ircs" => 6697,
+                "stun" | "stun+tcp" => 3478,
                 _ => return Some(normalized),
             };
             url.set_port(Some(port)).ok()?;
@@ -1646,8 +1647,11 @@ impl ResourceEndpoint {
         if !restricted.is_empty() {
             connection.learn_repair_contacts(restricted);
         }
-        if let Some(contacts) = &self.member_contacts {
-            contacts.observe_member(&connection).await?;
+        if let Some(contacts) = &self.member_contacts
+            && let Err(error) = contacts.observe_member(&connection).await
+        {
+            tracing::warn!(%error, "could not save member data path");
+            eprintln!("could not save member data path: {error}");
         }
         Ok(connection)
     }

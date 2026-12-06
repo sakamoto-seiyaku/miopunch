@@ -63,7 +63,14 @@ fn prepared_permissions_keep_replacement_disables_and_startup_snapshot() {
 
 #[test]
 fn prepared_permissions_keep_contact_default_port_disable_semantics() {
-    for (scheme, port) in [("mqtt", 1883), ("mqtts", 8883), ("irc", 6667), ("ircs", 6697)] {
+    for (scheme, port) in [
+        ("mqtt", 1883),
+        ("mqtts", 8883),
+        ("irc", 6667),
+        ("ircs", 6697),
+        ("stun", 3478),
+        ("stun+tcp", 3478),
+    ] {
         let explicit = format!("{scheme}://broker.example:{port}/topic");
         let implicit = format!("{scheme}://BROKER.EXAMPLE./other");
         let mut config = fixture_config(&explicit, &[ResourceUse::Signaling, ResourceUse::Lookup]);
@@ -74,4 +81,51 @@ fn prepared_permissions_keep_contact_default_port_disable_semantics() {
         assert!(permits(&explicit, ResourceUse::Lookup));
         assert!(!permits(&implicit.parse().unwrap(), ResourceUse::Lookup), "configured resource origin spelling keeps its existing explicit-port distinction");
     }
+}
+
+#[test]
+fn stun_disable_without_explicit_port_matches_default_3478() {
+    let mut config = ResourceConfig::with_defaults(ResourceTable {
+        revision: 1,
+        resources: vec![
+            Resource {
+                url: "stun://stun.cloudflare.com:3478/".into(),
+                uses: [ResourceUse::Observation].into(),
+                limitation: "udp stun".into(),
+            },
+            Resource {
+                url: "stun+tcp://turn.cloudflare.com:3478/".into(),
+                uses: [ResourceUse::Observation].into(),
+                limitation: "tcp stun".into(),
+            },
+            Resource {
+                url: "stun://stun.cloudflare.com:5349/".into(),
+                uses: [ResourceUse::Observation].into(),
+                limitation: "non-default port".into(),
+            },
+        ],
+    });
+    config.disabled.insert((
+        "stun://stun.cloudflare.com".into(),
+        ResourceUse::Observation,
+    ));
+    config.disabled.insert((
+        "stun+tcp://turn.cloudflare.com/".into(),
+        ResourceUse::Observation,
+    ));
+    assert!(!config.allows(
+        "stun://stun.cloudflare.com:3478/",
+        ResourceUse::Observation
+    ));
+    assert!(!config.allows(
+        "stun+tcp://turn.cloudflare.com:3478/",
+        ResourceUse::Observation
+    ));
+    assert!(config.allows(
+        "stun://stun.cloudflare.com:5349/",
+        ResourceUse::Observation
+    ));
+    assert_eq!(config.udp_stun_resources().len(), 1);
+    assert_eq!(config.udp_stun_resources()[0].port(), Some(5349));
+    assert!(config.tcp_stun_resources().is_empty());
 }

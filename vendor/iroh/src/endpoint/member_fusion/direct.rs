@@ -730,7 +730,6 @@ async fn watch(
             previously_concurrent = concurrent_now;
             previously_healthy_direct = healthy_now;
 
-            let mut next_redial_wake: Option<time::Instant> = None;
             if candidates.dialer {
                 for path in connection.paths().iter() {
                     let addr = path.remote_addr();
@@ -746,35 +745,28 @@ async fn watch(
                     }
                 }
             }
-            if candidates.dialer
-                && !verified_direct_hints.is_empty()
-                && (business_reopened || concurrent_started || !healthy_now)
-            {
-                let open_paths = connection.paths();
-                for hint in &verified_direct_hints {
-                    if !candidates.permits(hint)
-                        || in_flight_addrs.contains(hint)
-                        || redial_queue.contains(hint)
-                        || open_paths.iter().any(|path| path.remote_addr() == hint)
-                    {
-                        continue;
-                    }
-                    if business_reopened || concurrent_started || healthy_dropped {
-                        redial_backoff.remove(hint);
-                    }
-                    if let Some((_, due)) = redial_backoff.get(hint)
-                        && *due > now
-                    {
-                        next_redial_wake = Some(match next_redial_wake {
-                            Some(existing) => existing.min(*due),
-                            None => *due,
-                        });
-                        continue;
-                    }
-                    attempted.remove(hint);
-                    redial_queue.push_back(hint.clone());
-                }
-            }
+            let open_paths = (candidates.dialer && !verified_direct_hints.is_empty())
+                .then(|| connection.paths());
+            let next_redial_wake = schedule_verified_direct_redials(
+                candidates.dialer,
+                &verified_direct_hints,
+                business_reopened,
+                concurrent_started,
+                concurrent_now,
+                healthy_now,
+                healthy_dropped,
+                now,
+                |hint| {
+                    candidates.permits(hint)
+                        && !open_paths
+                            .as_ref()
+                            .is_some_and(|paths| paths.iter().any(|path| path.remote_addr() == hint))
+                },
+                &in_flight_addrs,
+                &mut redial_queue,
+                &mut redial_backoff,
+                &mut attempted,
+            );
             if has_slot && let Some(address) = redial_queue.pop_front() {
                 if candidates.permits(&address) && attempted.insert(address.clone()) {
                     in_flight_addrs.insert(address.clone());
@@ -1118,4 +1110,113 @@ fn record_verified_direct_hint(
         backoff.remove(&evicted);
     }
     hints.push_back(addr);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn schedule_verified_direct_redials(
+    dialer: bool,
+    verified_direct_hints: &VecDeque<TransportAddr>,
+    business_reopened: bool,
+    concurrent_started: bool,
+    concurrent_now: bool,
+    healthy_now: bool,
+    healthy_dropped: bool,
+    now: time::Instant,
+    mut can_redial: impl FnMut(&TransportAddr) -> bool,
+    in_flight_addrs: &BTreeSet<TransportAddr>,
+    redial_queue: &mut VecDeque<TransportAddr>,
+    redial_backoff: &mut HashMap<TransportAddr, (u32, time::Instant)>,
+    attempted: &mut BTreeSet<TransportAddr>,
+) -> Option<time::Instant> {
+    let mut next_redial_wake: Option<time::Instant> = None;
+    if dialer
+        && !verified_direct_hints.is_empty()
+        && (business_reopened || concurrent_now || !healthy_now)
+    {
+        for hint in verified_direct_hints {
+            if !can_redial(hint)
+                || in_flight_addrs.contains(hint)
+                || redial_queue.contains(hint)
+            {
+                continue;
+            }
+            if business_reopened || concurrent_started || healthy_dropped {
+                redial_backoff.remove(hint);
+            }
+            if let Some((_, due)) = redial_backoff.get(hint)
+                && *due > now
+            {
+                next_redial_wake = Some(match next_redial_wake {
+                    Some(existing) => existing.min(*due),
+                    None => *due,
+                });
+                continue;
+            }
+            attempted.remove(hint);
+            redial_queue.push_back(hint.clone());
+        }
+    }
+    next_redial_wake
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_business_retries_verified_direct_hint_after_transient_backoff() {
+        let hint = TransportAddr::Custom(iroh_base::CustomAddr::from_parts(0x6d696f746370, &[127, 0, 0, 1, 0x10, 0x00]));
+        let mut verified = VecDeque::new();
+        verified.push_back(hint.clone());
+        let in_flight = BTreeSet::new();
+        let mut redial_queue = VecDeque::new();
+        let mut redial_backoff = HashMap::new();
+        let mut attempted = BTreeSet::new();
+        attempted.insert(hint.clone());
+
+        let t0 = time::Instant::now();
+        let due = t0 + Duration::from_secs(1);
+        redial_backoff.insert(hint.clone(), (1, due));
+
+        // While UDP is healthy and concurrent business remains steady (>=2), a transient
+        // failure must still schedule the backoff wake rather than being suppressed forever.
+        let wake = schedule_verified_direct_redials(
+            true,
+            &verified,
+            false,
+            false,
+            true,
+            true,
+            false,
+            t0,
+            |_| true,
+            &in_flight,
+            &mut redial_queue,
+            &mut redial_backoff,
+            &mut attempted,
+        );
+        assert_eq!(wake, Some(due));
+        assert!(redial_queue.is_empty());
+        assert!(attempted.contains(&hint));
+
+        // Once the backoff deadline passes, the hint is cleared from `attempted` and queued.
+        let wake_after = schedule_verified_direct_redials(
+            true,
+            &verified,
+            false,
+            false,
+            true,
+            true,
+            false,
+            due,
+            |_| true,
+            &in_flight,
+            &mut redial_queue,
+            &mut redial_backoff,
+            &mut attempted,
+        );
+        assert_eq!(wake_after, None);
+        assert!(!attempted.contains(&hint));
+        assert_eq!(redial_queue.pop_front(), Some(hint));
+    }
 }

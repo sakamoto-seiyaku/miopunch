@@ -13,7 +13,7 @@ use iroh::{
         Builder, Connection, ControlConfirmation, ControlConnection, ControlExchange,
         ControlHandle, ExportKeyingMaterialError, MemberConnection, MemberDirectCandidate,
         MemberDirectPaths, MemberFusionAdmission, MemberFusionEndpoint, MemberFusionEvent, MemberUdpConfig, PathId,
-        PortmapperConfig, RelayResourcePolicy, RelayResourceUse, RestrictedBuilder,
+        RelayResourcePolicy, RelayResourceUse, RestrictedBuilder,
         RestrictedEndpoint, presets,
     },
 };
@@ -74,7 +74,6 @@ impl NativeNetwork {
         let udp_config = self.udp.fusion_config(&resources)?;
         let endpoint = builder
             .secret_key(SecretKey::from_bytes(self.node_key.as_bytes()))
-            .portmapper_config(PortmapperConfig::Disabled)
             .relay_mode(RelayMode::Custom(relays))
             .observation_servers(resources.relay_map(ResourceUse::Observation)?)
             .relay_resource_policy(
