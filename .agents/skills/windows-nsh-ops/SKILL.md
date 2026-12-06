@@ -90,17 +90,19 @@ SSH hosts (`laptop`, `u22sz`) with prefix-matchable command shapes.
 
 8. **Run reusable dual-machine E2E feature debugging scenarios (`BypassSandbox: true`)**:
    ```sh
-   # Full bidirectional suite (multi-mode link + advanced clipboard/files/input + dual-direction multi-codec stream + fullscreen):
-   rtk proxy python3 scripts/nsh_windows_e2e.py --pair main-laptop --scenario all \
-     --link-modes channel-1,channel-4,raw-tcp-1 \
-     --stream-host both --stream-codecs h264,hevc,av1 --stream-fullscreen \
-     --file-mb 16 --screenshots
-   # Single-feature iteration (optionally chained with --deploy/--restart, or --reverse to swap direction):
-   rtk proxy python3 scripts/nsh_windows_e2e.py --pair main-laptop --deploy --release --scenario clipboard --file-mb 64
+   # Daily fast smoke across all 5 scenarios (~27s: 2 MiB + 2.0s link probe, skips screenshots):
+   rtk proxy python3 scripts/nsh_windows_e2e.py --pair main-laptop --scenario all --smoke
+   # Single-scenario iteration (~8-10s):
+   rtk proxy python3 scripts/nsh_windows_e2e.py --pair main-laptop --scenario stream
+   # Full evidence run with 16 MiB paste + screenshots (~35s; add --link-modes / --stream-host both / --stream-codecs / --stream-fullscreen for release sweeps):
+   rtk proxy python3 scripts/nsh_windows_e2e.py --pair main-laptop --scenario all --file-mb 16 --screenshots
+   # Single-feature iteration (optionally chained with --deploy --debug/--release, --restart, or --reverse):
+   rtk proxy python3 scripts/nsh_windows_e2e.py --pair main-laptop --deploy --debug --scenario clipboard --file-mb 16
    ```
    Supported `--scenario` values: `link`, `clipboard`, `files`, `input`, `stream`,
    `core` (`link,clipboard,files,input`), `all` (`core + stream`), or comma-separated
-   subsets:
+   subsets. Useful speed knobs: `--smoke` (sets 2 MiB + `--link-seconds 2.0` + no
+   screenshots) and `--link-seconds <float>` (default `5.0`):
    - `link`: Ping + continuous throughput probes across `--link-modes` (default
      `channel-1`; valid: `channel-1`, `channel-4`, `raw-tcp-1`, `raw-tcp-4`).
    - `clipboard`: plain text, lossless 4x4 RGBA PNG, `HTML Format` (`CF_HTML`),
@@ -127,19 +129,18 @@ SSH hosts (`laptop`, `u22sz`) with prefix-matchable command shapes.
      PowerShell shell per host for the lifetime of a Python run, and attaches a
      single run-scoped Session-1 `-Sta` bridge (`MioCube.OpsRun.<id>`, user-SID
      Named Pipe ACL, `UIAutomation` + `MioWin32Ui` preloaded once).
-   - When the E2E or CLI process exits (normal exit or Ctrl+C), the pipe closes
-     and the Session-1 helper exits immediately — zero leftover background daemons.
-   `.artifacts/runs/win-e2e-*` (latest 3 kept).
+   - When the E2E or CLI process exits (normal exit or Ctrl+C), the pipe/tunnel
+     closes and the Session-1 helper exits immediately — zero leftover background daemons.
 
-9. **Run ad-hoc UIAutomation / Clipboard / OLE COM PowerShell (`BypassSandbox: true`)**:
-   ```sh
-   rtk proxy python3 scripts/nsh_windows_ops.py exec-ps --host laptop --session1 --sta --script /path/to/probe.ps1
-   ```
-   Stages scripts with UTF-8 BOM (`utf-8-sig`), runs in `-Sta` apartment inside
-   interactive Console `Session 1`, deletes the temporary Scheduled Task
-   registration in `finally`, and cleans up staged files.
+10. **Run ad-hoc UIAutomation / Clipboard / OLE COM PowerShell (`BypassSandbox: true`)**:
+    ```sh
+    rtk proxy python3 scripts/nsh_windows_ops.py exec-ps --host laptop --session1 --sta --script /path/to/probe.ps1
+    ```
+    Stages scripts with UTF-8 BOM (`utf-8-sig`), runs in `-Sta` apartment inside
+    interactive Console `Session 1`, deletes the temporary Scheduled Task
+    registration in `finally`, and cleans up staged files.
 
-10. **Clean shutdown**:
+11. **Clean shutdown**:
     ```sh
     rtk proxy python3 scripts/nsh_windows_ops.py stop --pair main-laptop
     ```

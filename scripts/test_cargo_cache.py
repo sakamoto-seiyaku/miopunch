@@ -239,6 +239,21 @@ class CargoCacheTests(unittest.TestCase):
             self.assertIn('windows-nsh', steps)
             self.assertIn('windows-share-shell', steps)
 
+    def test_fast_disk_state_reuses_recent_stamp_and_invalidates_on_dirty(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / 'target'
+            target.mkdir()
+            (target / 'blob').write_bytes(b'x' * 4096)
+            first = cache.disk_state(target)
+            with patch.object(cache, 'directory_bytes', side_effect=AssertionError('must not re-walk when fresh')):
+                second = cache.fast_disk_state(target, ttl_seconds=60.0)
+            self.assertEqual(second['cacheBytes'], first['cacheBytes'])
+            self.assertTrue(second.get('cached'))
+            cache._invalidate_cache_size_stamp(target)
+            third = cache.fast_disk_state(target, ttl_seconds=60.0)
+            self.assertFalse(third.get('cached', False))
+            self.assertEqual(third['cacheBytes'], first['cacheBytes'])
+
 
 if __name__ == '__main__':
     unittest.main()

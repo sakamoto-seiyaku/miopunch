@@ -329,6 +329,24 @@ class NshWindowsOpsTests(unittest.TestCase):
         self.assertIn("if (-not ('MioDisplayWake' -as [type]))", e2e.build_display_wake_ps())
         self.assertIn("if (-not ('MioStreamFullscreen' -as [type]))", e2e.build_stream_fullscreen_ps())
 
+        # Verify row-scoped stream host button lookup does not spill onto the next peer row.
+        multi_peer_dump = {
+            "controls": [
+                {"name": "被控端", "controlType": "Text"},
+                {"name": "LAPTOP · aaaa", "controlType": "Text"},
+                {"name": "立即撤权", "controlType": "Button"},
+                {"name": "DESKTOP-NENAA6F · bbbb", "controlType": "Text"},
+                {"name": "开启被控授权", "controlType": "Button"},
+            ]
+        }
+        self.assertEqual(e2e._first_button_after(multi_peer_dump, "LAPTOP · aaaa"), "立即撤权")
+        self.assertEqual(e2e._first_button_after(multi_peer_dump, "DESKTOP-NENAA6F · bbbb"), "开启被控授权")
+        self.assertIn("computerName = $env:COMPUTERNAME", ops.build_status_ps(None))
+
+        smoke_args = e2e.build_parser().parse_args(["--pair", "main-laptop", "--scenario", "all", "--smoke"])
+        self.assertTrue(smoke_args.smoke)
+        self.assertEqual(smoke_args.link_seconds, 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

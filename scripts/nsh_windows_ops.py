@@ -556,8 +556,22 @@ def run_powershell(
 ) -> subprocess.CompletedProcess[str]:
     # Win32-OpenSSH wraps `cmd.exe /c powershell.exe` in a ConPTY that stops flushing
     # stdin after line 0, so persistent outer shells are used for WSL (`main`) while
-    # SSH targets multiplex over OpenSSH ControlMaster (and use `_SshSession1Bridge`
-    # over `ssh -W` for sub-5ms persistent Session-1 calls).
+    # SSH targets multiplex over OpenSSH ControlMaster — and whenever a run-scoped
+    # `_SshSession1Bridge` is already open for this host, piggyback on it (`~4ms`)
+    # instead of spawning a fresh cold `ssh powershell.exe` (~1.2s).
+    if USE_PERSISTENT_SHELL and target.transport == "ssh":
+        bridge = _get_open_ssh_bridge(target)
+        if bridge is not None:
+            try:
+                res = bridge.eval_script(script, timeout=timeout)
+                return subprocess.CompletedProcess(
+                    args=[target.name],
+                    returncode=int(res.get("exit") or 0),
+                    stdout=str(res.get("stdout") or ""),
+                    stderr=str(res.get("stderr") or ""),
+                )
+            except Exception:
+                pass
     if not USE_PERSISTENT_SHELL or target.transport != "wsl":
         return _run_powershell_oneshot(target, script, sta=sta, timeout=timeout)
     attempts = 3
@@ -1095,6 +1109,7 @@ def evaluate_doctor_once(bindings: list[HostBinding]) -> dict:
         if summary["selectedKind"] != "direct":
             issues.append(f"[{name}] selected path is {summary['selectedKind']!r}, not 'direct'")
         hosts_report[name] = {
+            "computerName": st.get("computerName"),
             "pid": pid,
             "sessionId": sid,
             "interactiveSessionId": st.get("interactiveSessionId"),
@@ -1666,6 +1681,10 @@ throw 'Session-1 TCP bridge did not publish a loopback port within 15s'
                 "sessionId": self.session_id,
             }
 
+    def is_open(self) -> bool:
+        proc = self._proc
+        return proc is not None and proc.poll() is None
+
     def eval_script(self, body: str, *, timeout: int) -> dict:
         self.ensure_open(timeout=max(30, timeout))
         with self._lock:
@@ -1719,6 +1738,15 @@ throw 'Session-1 TCP bridge did not publish a loopback port within 15s'
 
 _SSH_BRIDGE_LOCK = threading.Lock()
 _SSH_BRIDGE_POOL: dict[str, _SshSession1Bridge] = {}
+
+
+def _get_open_ssh_bridge(target: WindowsTarget) -> _SshSession1Bridge | None:
+    key = target.ssh_host or target.name
+    with _SSH_BRIDGE_LOCK:
+        bridge = _SSH_BRIDGE_POOL.get(key)
+    if bridge is not None and bridge.is_open():
+        return bridge
+    return None
 
 
 def _get_ssh_bridge(target: WindowsTarget) -> _SshSession1Bridge:

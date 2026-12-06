@@ -723,12 +723,52 @@ def _maybe_shot(
     return str(out)
 
 
+def _parallel_two(fn1, fn2):
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(fn1)
+        f2 = pool.submit(fn2)
+        return f1.result(), f2.result()
+
+
+def _poll_ui(target, predicate, *, timeout: float = 5.0, interval: float = 0.12) -> tuple[bool, dict]:
+    deadline = time.monotonic() + timeout
+    last: dict = {}
+    while True:
+        last = ui_dump(target)
+        if predicate(last):
+            return True, last
+        if time.monotonic() >= deadline:
+            return False, last
+        time.sleep(interval)
+
+
+def _maybe_shots_pair(
+    enabled: bool,
+    init_binding: HostBinding,
+    init_filename: str,
+    peer_binding: HostBinding,
+    peer_filename: str,
+    run_dir: Path,
+) -> tuple[str | None, str | None]:
+    if not enabled:
+        return None, None
+    return _parallel_two(
+        lambda: _maybe_shot(True, init_binding, run_dir, init_filename),
+        lambda: _maybe_shot(True, peer_binding, run_dir, peer_filename),
+    )
+
+
 def _ensure_toggle_on(binding: HostBinding, *, tab: str, enable_button: str) -> bool:
     ui_click(binding.target, text=tab)
     dump = ui_dump(binding.target)
     if any(t == enable_button for t in dump.get("texts") or []):
         ui_click(binding.target, text=enable_button)
-        time.sleep(0.8)
+        _poll_ui(
+            binding.target,
+            lambda d: not any(t == enable_button for t in d.get("texts") or []),
+            timeout=5.0,
+            interval=0.12,
+        )
         return True
     return False
 
@@ -782,6 +822,7 @@ def run_link_scenario(
     *,
     screenshots: bool,
     link_modes: list[str] | None = None,
+    link_seconds: float = 5.0,
 ) -> dict:
     peer_name = names[peer.target.name]
     modes = link_modes or ["channel-1"]
@@ -795,27 +836,28 @@ def run_link_scenario(
             ui_click(initiator.target, text="停止 Ping", after_text=anchor, after_exact=bool(anchor))
         except RuntimeError:
             ui_click(initiator.target, text="停止 Ping")
-        time.sleep(0.4)
+        _poll_ui(initiator.target, lambda d: not any(t == "停止 Ping" for t in d.get("texts") or []), timeout=3.0)
     if any(t == "停止测速" for t in dump0.get("texts") or []):
         try:
             ui_click(initiator.target, text="停止测速", after_text=anchor, after_exact=bool(anchor))
         except RuntimeError:
             ui_click(initiator.target, text="停止测速")
-        time.sleep(0.4)
+        _poll_ui(initiator.target, lambda d: not any(t == "停止测速" for t in d.get("texts") or []), timeout=3.0)
 
     # 1. Live Ping verification
     ui_click(initiator.target, text="Ping", after_text=anchor, after_exact=bool(anchor))
     ping_line = None
     shot_ping = None
     try:
+        time.sleep(0.15)
         deadline = time.monotonic() + 12.0
         while time.monotonic() < deadline:
-            time.sleep(1.2)
             d = ui_dump(initiator.target)
             hits = [t for t in d.get("texts") or [] if "Ping #" in t and "成功" in t]
             if hits:
                 ping_line = hits[0]
                 break
+            time.sleep(0.15)
         shot_ping = _maybe_shot(screenshots, initiator, run_dir, "link-ping.png")
     finally:
         try:
@@ -828,6 +870,7 @@ def run_link_scenario(
     # 2. Continuous throughput probe(s) + manual `停止测速`
     throughputs: list[dict] = []
     shot_list: list[str] = [s for s in (shot_ping,) if s]
+    probe_duration = max(1.0, float(link_seconds))
     for idx, mode in enumerate(modes):
         button_label = LINK_MODE_BUTTONS[mode]
         before_logs = fetch_logs(
@@ -849,9 +892,12 @@ def run_link_scenario(
         ui_click(initiator.target, text=button_label, after_text=anchor, after_exact=bool(anchor))
         shot_probe = None
         try:
-            time.sleep(5.5)
-            shot_name = "link-throughput.png" if len(modes) == 1 else f"link-throughput-{mode}.png"
-            shot_probe = _maybe_shot(screenshots, initiator, run_dir, shot_name)
+            if screenshots:
+                time.sleep(max(0.6, probe_duration - 0.5))
+                shot_name = "link-throughput.png" if len(modes) == 1 else f"link-throughput-{mode}.png"
+                shot_probe = _maybe_shot(True, initiator, run_dir, shot_name)
+            else:
+                time.sleep(probe_duration)
         finally:
             ui_click(initiator.target, text="停止测速", after_text=anchor, after_exact=bool(anchor))
         if shot_probe:
@@ -860,7 +906,6 @@ def run_link_scenario(
         tp_record = None
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
-            time.sleep(1.0)
             after_logs = fetch_logs(
                 initiator.target,
                 data_dir=initiator.data_dir,
@@ -879,6 +924,7 @@ def run_link_scenario(
                     break
             if tp_record is not None:
                 break
+            time.sleep(0.2)
 
         if tp_record is None:
             raise RuntimeError(f"link-throughput log event not recorded after stopping {button_label}")
@@ -907,7 +953,7 @@ def run_link_scenario(
             }
         )
         if idx + 1 < len(modes):
-            time.sleep(0.8)
+            time.sleep(0.25)
 
     return {
         "ok": True,
@@ -917,6 +963,38 @@ def run_link_scenario(
         "throughputs": throughputs,
         "screenshots": shot_list,
     }
+
+
+def _prep_clipboard_host(binding: HostBinding, *, peer_name: str | None = None) -> tuple[dict[str, bool], dict]:
+    ui_click(binding.target, text="剪贴板")
+    dump = ui_dump(binding.target)
+    texts = dump.get("texts") or []
+    toggled_clip = False
+    if any(t == "开启剪贴板接力" for t in texts):
+        ui_click(binding.target, text="开启剪贴板接力")
+        _, dump = _poll_ui(
+            binding.target,
+            lambda d: not any(t == "开启剪贴板接力" for t in d.get("texts") or []),
+            timeout=5.0,
+        )
+        texts = dump.get("texts") or []
+        toggled_clip = True
+    files_already_on = any("文件 开" in t for t in texts if t.startswith("服务："))
+    toggled_files = False
+    if not files_already_on:
+        toggled_files = _ensure_toggle_on(binding, tab="分享文件", enable_button="开启文件接收")
+        ui_click(binding.target, text="剪贴板")
+        dump = ui_dump(binding.target)
+    if peer_name:
+        pre_allow_btn = find_peer_action_button(dump.get("texts") or [], "允许 ", peer_name)
+        if pre_allow_btn:
+            ui_click(binding.target, text=pre_allow_btn)
+            _, dump = _poll_ui(
+                binding.target,
+                lambda d: bool(find_peer_action_button(d.get("texts") or [], "禁止 ", peer_name)),
+                timeout=5.0,
+            )
+    return {"clipboard": toggled_clip, "files": toggled_files}, dump
 
 
 def run_clipboard_scenario(
@@ -929,26 +1007,14 @@ def run_clipboard_scenario(
     screenshots: bool,
 ) -> dict:
     peer_name = names[peer.target.name]
+    (init_toggled, init_clip_dump), (peer_toggled, _) = _parallel_two(
+        lambda: _prep_clipboard_host(initiator, peer_name=peer_name),
+        lambda: _prep_clipboard_host(peer),
+    )
     toggled = {
-        initiator.target.name: {
-            "clipboard": _ensure_toggle_on(initiator, tab="剪贴板", enable_button="开启剪贴板接力"),
-            "files": _ensure_toggle_on(initiator, tab="分享文件", enable_button="开启文件接收"),
-        },
-        peer.target.name: {
-            "clipboard": _ensure_toggle_on(peer, tab="剪贴板", enable_button="开启剪贴板接力"),
-            "files": _ensure_toggle_on(peer, tab="分享文件", enable_button="开启文件接收"),
-        },
+        initiator.target.name: init_toggled,
+        peer.target.name: peer_toggled,
     }
-    ui_click(initiator.target, text="剪贴板")
-    ui_click(peer.target, text="剪贴板")
-    time.sleep(0.8)
-
-    # Ensure peer is initially allowed on initiator's clipboard tab before running relay checks.
-    init_clip_dump = ui_dump(initiator.target)
-    pre_allow_btn = find_peer_action_button(init_clip_dump.get("texts") or [], "允许 ", peer_name)
-    if pre_allow_btn:
-        ui_click(initiator.target, text=pre_allow_btn)
-        time.sleep(0.8)
 
     # 1. Plain-text relay
     nonce = f"miocube-e2e-text-{uuid.uuid4().hex[:12]}"
@@ -983,7 +1049,7 @@ if (-not $ok) {{
         received_text = _read_clipboard_text(peer)
         if received_text == nonce:
             break
-        time.sleep(0.5)
+        time.sleep(0.12)
     if received_text != nonce:
         raise RuntimeError(f"clipboard text relay mismatch: expected {nonce!r}, got {received_text!r}")
 
@@ -1001,7 +1067,7 @@ if (-not $ok) {{
         )
         if verify_rgba_png_result(png_recv):
             break
-        time.sleep(0.5)
+        time.sleep(0.12)
     if not verify_rgba_png_result(png_recv):
         raise RuntimeError(f"clipboard RGBA PNG relay mismatch: src={png_src}, recv={png_recv}")
 
@@ -1033,7 +1099,7 @@ if (-not $ok) {{
             and str(html_recv.get("plain") or "") == html_plain
         ):
             break
-        time.sleep(0.5)
+        time.sleep(0.12)
     if (
         not html_recv.get("hasHtml")
         or html_fragment not in str(html_recv.get("html") or "")
@@ -1267,10 +1333,11 @@ $mbps = if ($sw.Elapsed.TotalSeconds -gt 0) {{ ($copied / 1MB) / $sw.Elapsed.Tot
         )
 
     # 5. Revocation stop-leak check (`禁止 <peer>` -> secret not relayed -> re-allow `允许 <peer>`)
-    ui_click(initiator.target, text="剪贴板")
-    time.sleep(0.4)
-    revoke_dump = ui_dump(initiator.target)
-    revoke_btn = find_peer_action_button(revoke_dump.get("texts") or [], "禁止 ", peer_name)
+    revoke_btn = find_peer_action_button(init_clip_dump.get("texts") or [], "禁止 ", peer_name)
+    if not revoke_btn:
+        ui_click(initiator.target, text="剪贴板")
+        revoke_dump = ui_dump(initiator.target)
+        revoke_btn = find_peer_action_button(revoke_dump.get("texts") or [], "禁止 ", peer_name)
     if not revoke_btn:
         raise RuntimeError(
             f"clipboard peer revoke button '禁止 <{peer_name}>' not found on {initiator.target.name}"
@@ -1284,7 +1351,12 @@ $mbps = if ($sw.Elapsed.TotalSeconds -gt 0) {{ ($copied / 1MB) / $sw.Elapsed.Tot
     try:
         ui_click(initiator.target, text=revoke_btn)
         revoked_clicked = True
-        time.sleep(0.8)
+        _, after_revoke_dump = _poll_ui(
+            initiator.target,
+            lambda d: bool(find_peer_action_button(d.get("texts") or [], "允许 ", peer_name)),
+            timeout=5.0,
+        )
+        allow_btn = find_peer_action_button(after_revoke_dump.get("texts") or [], "允许 ", peer_name)
 
         set_secret_ps = f"""
 Add-Type -AssemblyName System.Windows.Forms
@@ -1306,28 +1378,28 @@ if (-not $ok) {{ throw 'Clipboard.SetText(revoked_secret) failed after retries' 
             exec_ps_on_host(initiator.target, set_secret_ps, session1=True, sta=True, timeout=30),
             initiator.target.name,
         )
-        time.sleep(1.8)
+        time.sleep(1.0)
         peer_after_revoke = _read_clipboard_text(peer)
         leaked_secret = revoked_secret in peer_after_revoke
     finally:
         if revoked_clicked:
             try:
-                ui_click(initiator.target, text="剪贴板")
-                time.sleep(0.3)
-                after_dump = ui_dump(initiator.target)
-                allow_btn = find_peer_action_button(after_dump.get("texts") or [], "允许 ", peer_name)
+                if not allow_btn:
+                    after_dump = ui_dump(initiator.target)
+                    allow_btn = find_peer_action_button(after_dump.get("texts") or [], "允许 ", peer_name)
                 if allow_btn:
                     ui_click(initiator.target, text=allow_btn)
-                    time.sleep(0.8)
-                    verify_dump = ui_dump(initiator.target)
-                    reallowed = bool(
-                        find_peer_action_button(verify_dump.get("texts") or [], "禁止 ", peer_name)
+                    reallowed, _ = _poll_ui(
+                        initiator.target,
+                        lambda d: bool(find_peer_action_button(d.get("texts") or [], "禁止 ", peer_name)),
+                        timeout=5.0,
                     )
             except Exception:
                 reallowed = False
 
-    shot_init = _maybe_shot(screenshots, initiator, run_dir, "clipboard-initiator.png")
-    shot_peer = _maybe_shot(screenshots, peer, run_dir, "clipboard-peer.png")
+    shot_init, shot_peer = _maybe_shots_pair(
+        screenshots, initiator, "clipboard-initiator.png", peer, "clipboard-peer.png", run_dir
+    )
 
     if leaked_secret:
         raise RuntimeError(f"clipboard revocation leaked secret {revoked_secret!r} to peer {peer.target.name}")
@@ -1369,8 +1441,9 @@ if (-not $ok) {{ throw 'Clipboard.SetText(revoked_secret) failed after retries' 
     }
 
 
-def _detect_peer_receive_dir(peer: HostBinding) -> str:
-    dump = ui_dump(peer.target)
+def _detect_peer_receive_dir(peer: HostBinding, *, dump: dict | None = None) -> str:
+    if dump is None:
+        dump = ui_dump(peer.target)
     for text in dump.get("texts") or []:
         m = re.search(r"([A-Za-z]:\\[^\r\n]+)", text)
         if m:
@@ -1397,8 +1470,21 @@ def _click_send_to_peer(initiator: HostBinding, peer_name: str, *, timeout: floa
         if hit:
             ui_click(initiator.target, text=hit)
             return hit
-        time.sleep(0.6)
+        time.sleep(0.15)
     raise RuntimeError(f"button matching {send_label!r} did not appear after --share handoff")
+
+
+def _prep_files_host(binding: HostBinding) -> dict:
+    ui_click(binding.target, text="分享文件")
+    dump = ui_dump(binding.target)
+    if any(t == "开启文件接收" for t in dump.get("texts") or []):
+        ui_click(binding.target, text="开启文件接收")
+        _, dump = _poll_ui(
+            binding.target,
+            lambda d: not any(t == "开启文件接收" for t in d.get("texts") or []),
+            timeout=5.0,
+        )
+    return dump
 
 
 def run_files_scenario(
@@ -1411,9 +1497,11 @@ def run_files_scenario(
     screenshots: bool,
 ) -> dict:
     peer_name = names[peer.target.name]
-    _ensure_toggle_on(initiator, tab="分享文件", enable_button="开启文件接收")
-    _ensure_toggle_on(peer, tab="分享文件", enable_button="开启文件接收")
-    receive_dir = _detect_peer_receive_dir(peer)
+    _, peer_files_dump = _parallel_two(
+        lambda: _prep_files_host(initiator),
+        lambda: _prep_files_host(peer),
+    )
+    receive_dir = _detect_peer_receive_dir(peer, dump=peer_files_dump)
 
     tag = f"miocube-e2e-share-{uuid.uuid4().hex[:8]}"
     share_mb = max(1, min(int(file_mb), 8))
@@ -1499,11 +1587,16 @@ while ($deadline.Elapsed.TotalSeconds -lt 60) {{
         }}
     }}
     if ($foundDir) {{ break }}
-    Start-Sleep -Milliseconds 500
+    Start-Sleep -Milliseconds 100
 }}
 if (-not $foundDir) {{ throw "received folder $folderName did not complete inside $recvRoot within 60s" }}
-Start-Sleep -Milliseconds 600
-$binSha = (Get-FileHash -LiteralPath (Join-Path $foundDir 'payload.bin') -Algorithm SHA256).Hash.ToLowerInvariant()
+$binPathOut = Join-Path $foundDir 'payload.bin'
+for ($r = 0; $r -lt 20; $r++) {{
+    try {{
+        $binSha = (Get-FileHash -LiteralPath $binPathOut -Algorithm SHA256).Hash.ToLowerInvariant()
+        break
+    }} catch {{ Start-Sleep -Milliseconds 50 }}
+}}
 $noteSha = (Get-FileHash -LiteralPath (Join-Path $foundDir 'sub\\note.txt') -Algorithm SHA256).Hash.ToLowerInvariant()
 $emptyDir = Join-Path $foundDir 'sub\\empty_nested'
 $emptyExists = Test-Path -LiteralPath $emptyDir -PathType Container
@@ -1524,27 +1617,36 @@ $emptyChildCount = if ($emptyExists) {{ @(Get-ChildItem -LiteralPath $emptyDir -
     try:
         recv_info = run_powershell_json(peer.target, verify_ps, timeout=80)
         # Verify directory-tree completion & task actions in peer UI before removing folder.
-        ui_click(peer.target, text="分享文件")
-        time.sleep(0.6)
-        peer_dir_dump = ui_dump(peer.target)
+        _, peer_dir_dump = _poll_ui(
+            peer.target,
+            lambda d: (
+                any(tag.lower() in t.lower() for t in d.get("texts") or [])
+                and any(t == "打开文件夹" for t in d.get("texts") or [])
+                and any(t == "打开所在目录" for t in d.get("texts") or [])
+            ),
+            timeout=5.0,
+        )
         peer_dir_texts = peer_dir_dump.get("texts") or []
         dir_ui_tree_seen = any(tag.lower() in t.lower() for t in peer_dir_texts)
         dir_open_folder_seen = any(t == "打开文件夹" for t in peer_dir_texts)
         dir_open_parent_seen = any(t == "打开所在目录" for t in peer_dir_texts)
     finally:
         cleanup_src_ps = f"Remove-Item -LiteralPath {ps_quote(src_info['dir'])} -Recurse -Force -ErrorAction SilentlyContinue; '[ok]'"
-        try:
-            exec_ps_on_host(initiator.target, cleanup_src_ps, session1=False, sta=False, timeout=20)
-        except Exception:
-            pass
-        if recv_info.get("receivedDir"):
-            cleanup_recv_ps = (
-                f"Remove-Item -LiteralPath {ps_quote(recv_info['receivedDir'])} -Recurse -Force -ErrorAction SilentlyContinue; '[ok]'"
-            )
+        def _clean_src():
             try:
-                exec_ps_on_host(peer.target, cleanup_recv_ps, session1=False, sta=False, timeout=20)
+                exec_ps_on_host(initiator.target, cleanup_src_ps, session1=False, sta=False, timeout=20)
             except Exception:
                 pass
+        def _clean_recv():
+            if recv_info.get("receivedDir"):
+                cleanup_recv_ps = (
+                    f"Remove-Item -LiteralPath {ps_quote(recv_info['receivedDir'])} -Recurse -Force -ErrorAction SilentlyContinue; '[ok]'"
+                )
+                try:
+                    exec_ps_on_host(peer.target, cleanup_recv_ps, session1=False, sta=False, timeout=20)
+                except Exception:
+                    pass
+        _parallel_two(_clean_src, _clean_recv)
     elapsed = round(time.monotonic() - started, 2)
 
     if recv_info["binSha"] != src_info["binSha"] or recv_info["noteSha"] != src_info["noteSha"]:
@@ -1604,11 +1706,16 @@ $target = Join-Path {ps_quote(receive_dir)} {ps_quote(dup_filename)}
 $deadline = [Diagnostics.Stopwatch]::StartNew()
 while ($deadline.Elapsed.TotalSeconds -lt 30) {{
     if (Test-Path -LiteralPath $target -PathType Leaf) {{ break }}
-    Start-Sleep -Milliseconds 300
+    Start-Sleep -Milliseconds 100
 }}
 if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {{ throw "first duplicate test file $target did not arrive" }}
-Start-Sleep -Milliseconds 300
-$sha = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+$sha = $null
+for ($r = 0; $r -lt 20; $r++) {{
+    try {{
+        $sha = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+        break
+    }} catch {{ Start-Sleep -Milliseconds 50 }}
+}}
 [ordered]@{{ path = $target; sha256 = $sha }} | ConvertTo-Json -Compress
 """
         first_recv = run_powershell_json(peer.target, wait_v1_ps, timeout=45)
@@ -1624,52 +1731,68 @@ $p2 = Join-Path {ps_quote(receive_dir)} {ps_quote(dup_collision_filename)}
 $deadline = [Diagnostics.Stopwatch]::StartNew()
 while ($deadline.Elapsed.TotalSeconds -lt 30) {{
     if (Test-Path -LiteralPath $p2 -PathType Leaf) {{ break }}
-    Start-Sleep -Milliseconds 300
+    Start-Sleep -Milliseconds 100
 }}
 if (-not (Test-Path -LiteralPath $p2 -PathType Leaf)) {{ throw "collision-renamed file $p2 did not arrive" }}
-Start-Sleep -Milliseconds 300
 $sha1 = (Get-FileHash -LiteralPath $p1 -Algorithm SHA256).Hash.ToLowerInvariant()
-$sha2 = (Get-FileHash -LiteralPath $p2 -Algorithm SHA256).Hash.ToLowerInvariant()
+$sha2 = $null
+for ($r = 0; $r -lt 20; $r++) {{
+    try {{
+        $sha2 = (Get-FileHash -LiteralPath $p2 -Algorithm SHA256).Hash.ToLowerInvariant()
+        break
+    }} catch {{ Start-Sleep -Milliseconds 50 }}
+}}
 [ordered]@{{ firstPath = $p1; firstSha = $sha1; secondPath = $p2; secondSha = $sha2 }} | ConvertTo-Json -Compress
 """
         dup_peer_check = run_powershell_json(peer.target, wait_v2_ps, timeout=45)
 
-        ui_click(peer.target, text="分享文件")
-        time.sleep(0.5)
-        peer_file_dump = ui_dump(peer.target)
+        (_, peer_file_dump), init_file_dump = _parallel_two(
+            lambda: _poll_ui(
+                peer.target,
+                lambda d: (
+                    any(t == "打开文件" for t in d.get("texts") or [])
+                    and any(t == "打开所在目录" for t in d.get("texts") or [])
+                ),
+                timeout=5.0,
+            ),
+            lambda: ui_dump(initiator.target),
+        )
         peer_file_texts = peer_file_dump.get("texts") or []
         file_open_seen = any(t == "打开文件" for t in peer_file_texts)
         file_open_parent_seen = any(t == "打开所在目录" for t in peer_file_texts)
 
-        init_file_dump = ui_dump(initiator.target)
         init_file_texts = init_file_dump.get("texts") or []
         collision_ui_arrow_seen = any(
             dup_filename in t and dup_collision_filename in t and "→" in t for t in init_file_texts
         )
     finally:
-        if dup_src_dir:
+        def _clean_dup_src():
+            if dup_src_dir:
+                try:
+                    exec_ps_on_host(
+                        initiator.target,
+                        f"Remove-Item -LiteralPath {ps_quote(dup_src_dir)} -Recurse -Force -ErrorAction SilentlyContinue; '[ok]'",
+                        session1=False,
+                        sta=False,
+                        timeout=20,
+                    )
+                except Exception:
+                    pass
+        def _clean_dup_recv():
+            cleanup_dups_ps = (
+                f"Remove-Item -LiteralPath (Join-Path {ps_quote(receive_dir)} {ps_quote(dup_filename)}) -Force -ErrorAction SilentlyContinue; "
+                f"Remove-Item -LiteralPath (Join-Path {ps_quote(receive_dir)} {ps_quote(dup_collision_filename)}) -Force -ErrorAction SilentlyContinue; "
+                "'[ok]'"
+            )
             try:
-                exec_ps_on_host(
-                    initiator.target,
-                    f"Remove-Item -LiteralPath {ps_quote(dup_src_dir)} -Recurse -Force -ErrorAction SilentlyContinue; '[ok]'",
-                    session1=False,
-                    sta=False,
-                    timeout=20,
-                )
+                exec_ps_on_host(peer.target, cleanup_dups_ps, session1=False, sta=False, timeout=20)
             except Exception:
                 pass
-        cleanup_dups_ps = (
-            f"Remove-Item -LiteralPath (Join-Path {ps_quote(receive_dir)} {ps_quote(dup_filename)}) -Force -ErrorAction SilentlyContinue; "
-            f"Remove-Item -LiteralPath (Join-Path {ps_quote(receive_dir)} {ps_quote(dup_collision_filename)}) -Force -ErrorAction SilentlyContinue; "
-            "'[ok]'"
-        )
-        try:
-            exec_ps_on_host(peer.target, cleanup_dups_ps, session1=False, sta=False, timeout=20)
-        except Exception:
-            pass
+        _parallel_two(_clean_dup_src, _clean_dup_recv)
 
-    shot_init = _maybe_shot(screenshots, initiator, run_dir, "files-initiator.png")
-    shot_peer = _maybe_shot(screenshots, peer, run_dir, "files-peer.png")
+    shot_init, shot_peer = _maybe_shots_pair(
+        screenshots, initiator, "files-initiator.png", peer, "files-peer.png", run_dir
+    )
 
     if dup_peer_check.get("firstSha") != dup_v1_info.get("sha256"):
         raise RuntimeError(f"duplicate-name collision overwrote first file: {dup_peer_check}")
@@ -1727,6 +1850,19 @@ def _find_monitor_layout_lines(texts: list[str]) -> list[str]:
     return [t for t in texts if "像素" in t and "台显示器" in t]
 
 
+def _prep_input_host(binding: HostBinding, expected_peer_name: str) -> tuple[bool, dict]:
+    toggled = _ensure_toggle_on(binding, tab="键鼠共享", enable_button="开启键鼠共享")
+    _, dump = _poll_ui(
+        binding.target,
+        lambda d: (
+            any(expected_peer_name.lower() in t.lower() for t in d.get("texts") or [])
+            and any(DESKTOP_INPUT_FORCE_RECLAIM_LABEL in t or "归还键鼠" in t for t in d.get("texts") or [])
+        ),
+        timeout=5.0,
+    )
+    return toggled, dump
+
+
 def run_input_scenario(
     initiator: HostBinding,
     peer: HostBinding,
@@ -1737,13 +1873,14 @@ def run_input_scenario(
 ) -> dict:
     peer_name = names[peer.target.name]
     init_name = names[initiator.target.name]
+    (init_toggled, d_init), (peer_toggled, d_peer) = _parallel_two(
+        lambda: _prep_input_host(initiator, peer_name),
+        lambda: _prep_input_host(peer, init_name),
+    )
     toggled = {
-        initiator.target.name: _ensure_toggle_on(initiator, tab="键鼠共享", enable_button="开启键鼠共享"),
-        peer.target.name: _ensure_toggle_on(peer, tab="键鼠共享", enable_button="开启键鼠共享"),
+        initiator.target.name: init_toggled,
+        peer.target.name: peer_toggled,
     }
-    time.sleep(1.0)
-    d_init = ui_dump(initiator.target)
-    d_peer = ui_dump(peer.target)
 
     init_texts = d_init.get("texts") or []
     peer_texts = d_peer.get("texts") or []
@@ -1761,6 +1898,7 @@ def run_input_scenario(
     # Layout save sync check (`编辑屏幕摆放` -> `保存布局`)
     opened_editor = False
     clicked_save = False
+    prev_layout_line = next((t for t in init_texts if t.startswith("布局 v")), None)
     try:
         if any(t == "保存布局" for t in init_texts):
             ui_click(initiator.target, text="保存布局")
@@ -1768,13 +1906,23 @@ def run_input_scenario(
         elif any(t == "编辑屏幕摆放" for t in init_texts):
             ui_click(initiator.target, text="编辑屏幕摆放")
             opened_editor = True
-            time.sleep(0.6)
-            edit_dump = ui_dump(initiator.target)
-            if any(t == "保存布局" for t in edit_dump.get("texts") or []):
+            has_save, _ = _poll_ui(
+                initiator.target,
+                lambda d: any(t == "保存布局" for t in d.get("texts") or []),
+                timeout=3.0,
+            )
+            if has_save:
                 ui_click(initiator.target, text="保存布局")
                 clicked_save = True
         if clicked_save:
-            time.sleep(1.2)
+            _poll_ui(
+                initiator.target,
+                lambda d: (
+                    not any(t == "保存布局" for t in d.get("texts") or [])
+                    or next((t for t in d.get("texts") or [] if t.startswith("布局 v")), None) != prev_layout_line
+                ),
+                timeout=4.0,
+            )
     finally:
         if opened_editor and not clicked_save:
             try:
@@ -1782,8 +1930,10 @@ def run_input_scenario(
             except Exception:
                 pass
 
-    d_init_after = ui_dump(initiator.target)
-    d_peer_after = ui_dump(peer.target)
+    d_init_after, d_peer_after = _parallel_two(
+        lambda: ui_dump(initiator.target),
+        lambda: ui_dump(peer.target),
+    )
     init_after_texts = d_init_after.get("texts") or []
     peer_after_texts = d_peer_after.get("texts") or []
     init_after_sees_peer = any(peer_name.lower() in t.lower() for t in init_after_texts)
@@ -1798,8 +1948,13 @@ def run_input_scenario(
     peer_layout_line = next((t for t in peer_after_texts if t.startswith("布局 v")), None)
 
     ui_click(initiator.target, text="复制诊断摘要")
-    time.sleep(0.4)
-    summary_text = _read_clipboard_text(initiator)
+    summary_text = ""
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        summary_text = _read_clipboard_text(initiator)
+        if "MioCube" in summary_text or "链路" in summary_text or "服务" in summary_text:
+            break
+        time.sleep(0.1)
     leaked = [pat for pat in SECRET_PATTERNS if pat.lower() in summary_text.lower()]
     if not summary_text.strip():
         raise RuntimeError("复制诊断摘要 produced empty clipboard text")
@@ -1824,8 +1979,9 @@ def run_input_scenario(
             f"DesktopInput monitor geometry missing after layout save: init={init_monitors}, peer={peer_monitors}"
         )
 
-    shot_init = _maybe_shot(screenshots, initiator, run_dir, "input-initiator.png")
-    shot_peer = _maybe_shot(screenshots, peer, run_dir, "input-peer.png")
+    shot_init, shot_peer = _maybe_shots_pair(
+        screenshots, initiator, "input-initiator.png", peer, "input-peer.png", run_dir
+    )
     return {
         "ok": True,
         "toggledOn": toggled,
@@ -1851,6 +2007,20 @@ def run_input_scenario(
     }
 
 
+def _first_button_after(dump: dict, anchor: str | None) -> str | None:
+    """Return the first Button label immediately following `anchor` (scoped to that row)."""
+    seen = anchor is None
+    for ctrl in dump.get("controls") or []:
+        cname = str(ctrl.get("name") or "")
+        if not seen:
+            if cname == anchor:
+                seen = True
+            continue
+        if ctrl.get("controlType") == "Button":
+            return cname
+    return None
+
+
 def run_stream_scenario(
     initiator: HostBinding,
     peer: HostBinding,
@@ -1866,24 +2036,34 @@ def run_stream_scenario(
     peer_name = names[peer.target.name]
     codecs = stream_codecs or ["h264"]
 
-    # Host = initiator, Viewer = peer
-    # Wake host display before opening viewer so static/DPMS-off screens emit DXGI frames immediately.
-    wake_info = parse_exec_ps_json(
-        exec_ps_on_host(initiator.target, build_display_wake_ps(), session1=True, sta=False, timeout=25),
-        initiator.target.name,
-    )
+    # Host = initiator, Viewer = peer. Prep host (display wake + grant) and viewer tab concurrently.
+    def _prep_stream_host():
+        wake = parse_exec_ps_json(
+            exec_ps_on_host(initiator.target, build_display_wake_ps(), session1=True, sta=False, timeout=25),
+            initiator.target.name,
+        )
+        ui_click(initiator.target, text="桌面串流")
+        h_dump = ui_dump(initiator.target)
+        h_anchor = _find_anchor(h_dump, peer_name)
+        granted = False
+        row_btn = _first_button_after(h_dump, h_anchor)
+        if row_btn == "开启被控授权":
+            ui_click(initiator.target, text="开启被控授权", after_text=h_anchor, after_exact=bool(h_anchor))
+            granted = True
+            _poll_ui(
+                initiator.target,
+                lambda d: _first_button_after(d, h_anchor) == "立即撤权",
+                timeout=4.0,
+            )
+            # Allow the updated grant record to replicate over the live member link.
+            time.sleep(0.35)
+        return wake, h_anchor, granted
 
-    ui_click(initiator.target, text="桌面串流")
-    host_dump = ui_dump(initiator.target)
-    host_anchor = _find_anchor(host_dump, peer_name)
-    granted_access = False
-    try:
-        ui_click(initiator.target, text="开启被控授权", after_text=host_anchor, after_exact=bool(host_anchor))
-        granted_access = True
-        time.sleep(0.8)
-    except RuntimeError:
-        # Already allowed (`立即撤权` shown)
-        pass
+    def _prep_stream_viewer():
+        ui_click(peer.target, text="桌面串流")
+        return ui_dump(peer.target)
+
+    (wake_info, host_anchor, granted_access), v_dump = _parallel_two(_prep_stream_host, _prep_stream_viewer)
 
     viewer_opened = False
     codec_results: list[dict] = []
@@ -1892,8 +2072,6 @@ def run_stream_scenario(
     restored_seen = False
     shot_list: list[str] = []
     try:
-        ui_click(peer.target, text="桌面串流")
-        v_dump = ui_dump(peer.target)
         # Ensure initiator peer is selected on viewer (peer button appears after "观看端" as "<NAME> · <short_id>").
         if not any(init_name.lower() in t.lower() and "已选" in t for t in v_dump.get("texts") or []):
             seen_viewer_section = False
@@ -1909,14 +2087,21 @@ def run_stream_scenario(
                     break
             if candidate:
                 ui_click(peer.target, text=candidate, after_text="观看端", after_exact=True)
-                time.sleep(0.5)
+                _, v_dump = _poll_ui(
+                    peer.target,
+                    lambda d: any(init_name.lower() in t.lower() and "已选" in t for t in d.get("texts") or []),
+                    timeout=3.0,
+                )
 
         first_button = STREAM_CODEC_META[codecs[0]]["button"]
-        v_dump_pre = ui_dump(peer.target)
-        if not any(t == f"{first_button} · 已选" for t in v_dump_pre.get("texts") or []):
+        if not any(t == f"{first_button} · 已选" for t in v_dump.get("texts") or []):
             try:
                 ui_click(peer.target, text=first_button, after_text="观看端", after_exact=True)
-                time.sleep(0.3)
+                _poll_ui(
+                    peer.target,
+                    lambda d: any(t == f"{first_button} · 已选" for t in d.get("texts") or []),
+                    timeout=3.0,
+                )
             except RuntimeError:
                 pass
 
@@ -1930,13 +2115,17 @@ def run_stream_scenario(
                 cur_dump = ui_dump(peer.target)
                 if not any(t == f"{btn_label} · 已选" for t in cur_dump.get("texts") or []):
                     ui_click(peer.target, text=btn_label, after_text="观看端", after_exact=True)
-                    time.sleep(0.5)
+                    _poll_ui(
+                        peer.target,
+                        lambda d: any(t == f"{btn_label} · 已选" for t in d.get("texts") or []),
+                        timeout=3.0,
+                    )
 
             wait_seconds = 15.0 if idx == 0 else 12.0
             matched_line = None
+            time.sleep(0.25)
             deadline = time.monotonic() + wait_seconds
             while time.monotonic() < deadline:
-                time.sleep(1.2)
                 d = ui_dump(peer.target)
                 for t in d.get("texts") or []:
                     if matches_stream_codec(t, codec):
@@ -1944,6 +2133,7 @@ def run_stream_scenario(
                         break
                 if matched_line:
                     break
+                time.sleep(0.25)
             if not matched_line:
                 raise RuntimeError(
                     f"desktop stream viewer did not report {codec} ({meta['encoderPrefix']}* + d3d11va + FPS/kbps) "
@@ -2006,20 +2196,23 @@ def run_stream_scenario(
 
         # Verify same-peer DesktopInput auto-suspension while viewer is open
         ui_click(peer.target, text="键鼠共享")
-        time.sleep(0.5)
-        di_dump = ui_dump(peer.target)
-        suspended_seen = any("已因桌面串流暂停" in t for t in di_dump.get("texts") or [])
+        suspended_seen, _ = _poll_ui(
+            peer.target,
+            lambda d: any("已因桌面串流暂停" in t for t in d.get("texts") or []),
+            timeout=4.0,
+        )
 
         # Close viewer cleanly and verify suspension clears
         ui_click(peer.target, text="桌面串流")
-        time.sleep(0.3)
+        _poll_ui(peer.target, lambda d: any(t == "关闭观看窗口" for t in d.get("texts") or []), timeout=3.0)
         ui_click(peer.target, text="关闭观看窗口")
         viewer_opened = False
-        time.sleep(1.0)
         ui_click(peer.target, text="键鼠共享")
-        time.sleep(0.5)
-        di_after = ui_dump(peer.target)
-        restored_seen = not any("已因桌面串流暂停" in t for t in di_after.get("texts") or [])
+        restored_seen, _ = _poll_ui(
+            peer.target,
+            lambda d: not any("已因桌面串流暂停" in t for t in d.get("texts") or []),
+            timeout=5.0,
+        )
     finally:
         if viewer_opened:
             try:
@@ -2071,6 +2264,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.set_defaults(mode="release")
     parser.add_argument("--restart", action="store_true", help="stop & start both hosts before running scenarios")
     parser.add_argument("--file-mb", type=int, default=16, help="virtual clipboard file size in MiB (default: 16)")
+    parser.add_argument(
+        "--link-seconds",
+        type=float,
+        default=5.0,
+        help="seconds to run each link throughput probe before clicking 停止测速 (default: 5.0)",
+    )
+    parser.add_argument(
+        "--smoke",
+        action="store_true",
+        help="fast routine verification preset (2 MiB payload, 2.0s link probe, no screenshots unless passed)",
+    )
     parser.add_argument("--screenshots", action="store_true", help="capture Session-1 window screenshots into run dir")
     parser.add_argument("--reverse", action="store_true", help="swap initiator and peer order")
     parser.add_argument(
@@ -2101,6 +2305,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.smoke:
+        if "--file-mb" not in (argv if argv is not None else sys.argv[1:]):
+            args.file_mb = 2
+        if "--link-seconds" not in (argv if argv is not None else sys.argv[1:]):
+            args.link_seconds = 2.0
 
     scenarios = parse_scenarios(args.scenario)
     link_modes = parse_link_modes(args.link_modes)
@@ -2160,17 +2369,28 @@ def main(argv: list[str] | None = None) -> int:
             }
             report["restart"] = {name: fut.result() for name, fut in sfuts.items()}
 
+    # Establish run-scoped Session-1 bridges first (parallel across hosts, ~1.8s),
+    # then run preDoctor over those already-open bridges (~0.4s) without SSH/PS contention.
     with ThreadPoolExecutor(max_workers=len(bindings)) as pool:
         bridge_futs = {b.target.name: pool.submit(ensure_session1_bridge, b.target) for b in bindings}
         report["sessionBridges"] = {name: fut.result() for name, fut in bridge_futs.items()}
-
     report["preDoctor"] = run_doctor(bindings, wait_direct=args.wait_direct)
     if not report["preDoctor"]["healthy"]:
         (run_dir / "summary.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 1
 
-    names = _host_computer_names(bindings)
+    names: dict[str, str] = {}
+    missing_name_bindings: list[HostBinding] = []
+    for b in bindings:
+        cname = (report["preDoctor"].get("hosts", {}).get(b.target.name) or {}).get("computerName")
+        if cname:
+            names[b.target.name] = str(cname)
+        else:
+            missing_name_bindings.append(b)
+    if missing_name_bindings:
+        names.update(_host_computer_names(missing_name_bindings))
+
     report["computerNames"] = names
     all_ok = True
     for name in scenarios:
@@ -2184,6 +2404,7 @@ def main(argv: list[str] | None = None) -> int:
                     run_dir,
                     screenshots=args.screenshots,
                     link_modes=link_modes,
+                    link_seconds=args.link_seconds,
                 )
             elif name == "clipboard":
                 res = run_clipboard_scenario(

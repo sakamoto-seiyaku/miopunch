@@ -12,6 +12,14 @@ incremental = true
 [profile.dev.package."*"]
 opt-level = 2
 
+# Optimize vendored p2panda workspace crates so 4096-record Groups DAG replay
+# tests do not stall at opt-level = 0.
+[profile.dev.package.p2panda-auth]
+opt-level = 2
+
+[profile.dev.package.p2panda-net]
+opt-level = 2
+
 # Keep cargo build/test on the same debug and incremental settings.
 [profile.test]
 debug = "line-tables-only"

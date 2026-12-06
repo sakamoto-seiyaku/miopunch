@@ -3,12 +3,14 @@
 import argparse
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 
@@ -111,13 +113,44 @@ def directory_bytes(path):
     return int(subprocess.check_output(["rtk", "proxy", "du", "-s", "-B1", str(path.resolve())], text=True).split()[0])
 
 
-def disk_state(target, artifacts=None):
-    target = target.resolve()
-    existing = target
+CACHE_SIZE_TTL_SECONDS = 300.0
+
+
+def _cache_size_stamp_path(target):
+    key = hashlib.sha256(str(Path(target).resolve()).encode("utf-8")).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / f"miopunch-cache-size-{key}.json"
+
+
+def _write_cache_size_stamp(target, cache_bytes):
+    if not Path(target).resolve().is_dir():
+        return
+    try:
+        _cache_size_stamp_path(target).write_text(
+            json.dumps({"ts": time.time(), "cacheBytes": int(cache_bytes)}) + "\n"
+        )
+    except OSError:
+        pass
+
+
+def _invalidate_cache_size_stamp(target):
+    try:
+        _cache_size_stamp_path(target).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _live_free_bytes(target):
+    existing = Path(target).resolve()
     while not existing.exists():
         existing = existing.parent
-    free = shutil.disk_usage(existing).free
+    return shutil.disk_usage(existing).free
+
+
+def disk_state(target, artifacts=None):
+    target = target.resolve()
+    free = _live_free_bytes(target)
     size = directory_bytes(target) if target.exists() else 0
+    _write_cache_size_stamp(target, size)
     state = {"freeBytes": free, "cacheBytes": size}
     if artifacts is not None:
         art = Path(artifacts)
@@ -125,6 +158,21 @@ def disk_state(target, artifacts=None):
         tools_bytes = directory_bytes(art / "tools") if (art / "tools").exists() else 0
         state.update(artifactsBytes=art_bytes, toolsBytes=tools_bytes, totalManagedBytes=size + art_bytes)
     return state
+
+
+def fast_disk_state(target, *, ttl_seconds=CACHE_SIZE_TTL_SECONDS):
+    """Return live freeBytes (<1ms) and cached target size when recent, avoiding repeated 3s du walks."""
+    stamp = _cache_size_stamp_path(target)
+    if stamp.is_file():
+        try:
+            payload = json.loads(stamp.read_text())
+            ts = float(payload["ts"])
+            cached = int(payload["cacheBytes"])
+            if cached >= 0 and (time.time() - ts) <= ttl_seconds:
+                return {"freeBytes": _live_free_bytes(target), "cacheBytes": cached, "cached": True}
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return disk_state(target)
 
 
 def allocate_receipt_directory(label="run", artifacts=ARTIFACTS, keep=DEFAULT_KEEP_VERSIONS):
@@ -167,7 +215,7 @@ def prune_receipts(artifacts=ARTIFACTS, keep=DEFAULT_KEEP_VERSIONS):
 
 
 @contextmanager
-def cache_lease(target, min_free=MIN_FREE, max_cache=None):
+def cache_lease(target, min_free=MIN_FREE, max_cache=None, *, allow_cached_size=True):
     if max_cache is None:
         try:
             max_cache = int(float(os.environ.get("MIOPUNCH_MAX_CACHE_GIB", MAX_CACHE / GIB)) * GIB)
@@ -178,7 +226,7 @@ def cache_lease(target, min_free=MIN_FREE, max_cache=None):
     target.mkdir(parents=True, exist_ok=True)
     with (target / ".miopunch-build.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        state = disk_state(target)
+        state = fast_disk_state(target) if allow_cached_size else disk_state(target)
         if state["freeBytes"] < min_free:
             raise CacheError(f"only {state['freeBytes'] / GIB:.2f} GiB free; need {min_free / GIB:.2f} GiB before compiling")
         if state["cacheBytes"] > max_cache:
@@ -408,7 +456,16 @@ def cargo_command(arguments, target):
     return ["rtk", "proxy", "cargo", *arguments]
 
 
-def run_cargo(arguments, target, output=None, min_free=MIN_FREE, max_cache=None, isolation_reason=None, label="run"):
+def run_cargo(
+    arguments,
+    target,
+    output=None,
+    min_free=MIN_FREE,
+    max_cache=None,
+    isolation_reason=None,
+    label="run",
+    measure_after=True,
+):
     command = cargo_command(arguments, target)
     environment = build_environment(target)
     if output is None:
@@ -437,11 +494,19 @@ def run_cargo(arguments, target, output=None, min_free=MIN_FREE, max_cache=None,
                         emitted_executables.append(entry["executable"])
             if command[3] in ("build", "test", "rustc"):
                 bound_profile_executables(target, keep_versions=DEFAULT_KEEP_VERSIONS, protected_paths=emitted_executables)
+            rebuilt_count = sum(entry["fresh"] is False for entry in artifacts)
+            if rebuilt_count == 0:
+                after_state = {"freeBytes": _live_free_bytes(target), "cacheBytes": before["cacheBytes"], "cached": True}
+            elif measure_after:
+                after_state = disk_state(target)
+            else:
+                _invalidate_cache_size_stamp(target)
+                after_state = {"freeBytes": _live_free_bytes(target), "cacheBytes": before["cacheBytes"], "cached": True}
             report.update(freshArtifacts=sum(entry["fresh"] is True for entry in artifacts),
-                          rebuiltArtifacts=sum(entry["fresh"] is False for entry in artifacts),
+                          rebuiltArtifacts=rebuilt_count,
                           rebuiltTargets=[{"package": entry["package_id"], "target": entry["target"]["name"]}
                                           for entry in artifacts if entry["fresh"] is False],
-                          diskAfter=disk_state(target))
+                          diskAfter=after_state)
     except (CacheError, OSError) as error:
         report["failure"] = str(error)
     (output / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -524,8 +589,15 @@ def gate_steps(with_windows=False, root=ROOT):
 
 
 def run_gate(target, with_windows=False):
-    for name, cargo_args in gate_steps(with_windows=with_windows, root=ROOT):
-        code = run_cargo(cargo_args, target, output=None, label=f"gate-{name}")
+    steps = gate_steps(with_windows=with_windows, root=ROOT)
+    for idx, (name, cargo_args) in enumerate(steps):
+        code = run_cargo(
+            cargo_args,
+            target,
+            output=None,
+            label=f"gate-{name}",
+            measure_after=(idx == len(steps) - 1),
+        )
         if code != 0:
             return code
     return 0
