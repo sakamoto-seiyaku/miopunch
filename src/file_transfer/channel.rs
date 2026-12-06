@@ -424,6 +424,7 @@ impl FileReader {
 // Keep file-specific terminal causes outside the carrier's 0..=3 codes.
 const FILE_STOP: u32 = 16;
 const FILE_END: u32 = FILE_STOP + 2;
+const MEMBER_ADMISSION_DENIED: &[u8] = b"member fusion admission denied";
 
 pub(crate) fn member_stop_code(code: u32) -> u32 {
     FILE_STOP + code
@@ -446,6 +447,33 @@ fn file_error(code: u64) -> Option<FileError> {
     code.checked_sub(u64::from(FILE_STOP)).and_then(stop_error)
 }
 
+fn admission_denied(error: &io::Error) -> bool {
+    use iroh::endpoint::{ConnectionError, ReadError, WriteError};
+
+    let Some(cause) = error.get_ref() else {
+        return false;
+    };
+    let connection = match cause.downcast_ref::<ReadError>() {
+        Some(ReadError::ConnectionLost(connection)) => Some(connection),
+        _ => match cause.downcast_ref::<WriteError>() {
+            Some(WriteError::ConnectionLost(connection)) => Some(connection),
+            _ => None,
+        },
+    };
+    matches!(
+        connection,
+        Some(ConnectionError::ApplicationClosed(closed))
+            if closed.reason.as_ref() == MEMBER_ADMISSION_DENIED
+    )
+}
+
+fn is_file_end(error: &ChannelFailure) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .and_then(business_channel::peer_stop)
+        .is_some_and(|code| code.into_inner() == u64::from(FILE_END))
+}
+
 fn failure(error: &ChannelFailure) -> Option<FileError> {
     if let Some(error) = error.downcast_ref::<FileError>() {
         return Some(*error);
@@ -456,6 +484,9 @@ fn failure(error: &ChannelFailure) -> Option<FileError> {
     let io = error
         .downcast_ref::<io::Error>()
         .or_else(|| error.downcast_ref::<OpenReceiptLost>().map(|lost| &lost.0))?;
+    if admission_denied(io) {
+        return Some(FileError::AccessRevoked);
+    }
     business_channel::peer_stop(io)
         .and_then(|code| file_error(code.into_inner()))
         .or_else(|| (io.kind() == io::ErrorKind::PermissionDenied).then_some(FileError::Rejected))
@@ -541,10 +572,11 @@ impl<T: FileTransport> Active<T> {
             .err()
             .and_then(failure)
             .or_else(|| stop.and_then(|code| file_error(u64::from(code))));
-        self.ended.send_replace(Some(End {
-            error,
-            interrupted: outcome.is_err() && error.is_none(),
-        }));
+        let interrupted = error.is_none()
+            && outcome
+                .as_ref()
+                .is_err_and(|err| err.is::<RecoveryExpired>() || is_file_end(err));
+        self.ended.send_replace(Some(End { error, interrupted }));
     }
 }
 
@@ -1143,5 +1175,60 @@ mod tests {
         assert_eq!(chunk, b"hello raw");
         let err = bad_stream.read_body_end().await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn admission_close_revokes_without_pausing_while_recovery_and_file_end_interrupt() {
+        #[derive(Clone)]
+        struct StubTransport;
+        impl FileTransport for StubTransport {
+            fn status(&self) -> serde_json::Value {
+                serde_json::Value::Null
+            }
+            fn abort(&self, _code: u32, _reason: &[u8]) {}
+            fn peer_error(&self) -> Option<FileError> {
+                None
+            }
+            async fn closed(&self) {}
+        }
+
+        let budget = ChannelContext::new(Default::default()).unwrap();
+
+        let denied = Active::new(StubTransport, budget.clone(), "denied".into(), Purpose::Transfer);
+        let denied_io: io::Error = iroh::endpoint::ReadError::ConnectionLost(
+            iroh::endpoint::ConnectionError::ApplicationClosed(
+                iroh::endpoint::ApplicationClose {
+                    error_code: 0u32.into(),
+                    reason: Bytes::from_static(b"member fusion admission denied"),
+                },
+            ),
+        )
+        .into();
+        denied.complete(Err(denied_io.into()));
+        let denied_flow = FileFlow::Member(denied);
+        assert_eq!(denied_flow.peer_error(), Some(FileError::AccessRevoked));
+        assert!(!denied_flow.finally_interrupted());
+
+        let local_close = Active::new(StubTransport, budget.clone(), "local".into(), Purpose::Transfer);
+        let local_io: io::Error =
+            iroh::endpoint::ReadError::ConnectionLost(iroh::endpoint::ConnectionError::LocallyClosed)
+                .into();
+        local_close.complete(Err(local_io.into()));
+        let local_flow = FileFlow::Member(local_close);
+        assert_eq!(local_flow.peer_error(), None);
+        assert!(!local_flow.finally_interrupted());
+
+        let expired = Active::new(StubTransport, budget.clone(), "expired".into(), Purpose::Transfer);
+        expired.complete(Err(RecoveryExpired.into()));
+        let expired_flow = FileFlow::Member(expired);
+        assert_eq!(expired_flow.peer_error(), None);
+        assert!(expired_flow.finally_interrupted());
+
+        let file_end = Active::new(StubTransport, budget, "file-end".into(), Purpose::Transfer);
+        let end_io: io::Error = iroh::endpoint::WriteError::Stopped(FILE_END.into()).into();
+        file_end.complete(Err(end_io.into()));
+        let end_flow = FileFlow::Member(file_end);
+        assert_eq!(end_flow.peer_error(), None);
+        assert!(end_flow.finally_interrupted());
     }
 }

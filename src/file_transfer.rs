@@ -1187,6 +1187,20 @@ pub(crate) async fn run_receive<S: FileSink>(
         futures_util::select_biased! { _ = cancelled => Err(tasks.stop_reason(&id)),
         reason = peer_stopped => Err(reason), result = work => result }
     };
+    const MEMBER_CLOSE_WAIT: Duration = Duration::from_secs(2);
+    if result == Err(FileError::Interrupted)
+        && partial.receipt.is_none()
+        && !cancel.is_cancelled()
+        && connection.member_file()
+        && connection.peer_error().is_none()
+        && !connection.finally_interrupted()
+    {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {}
+            _ = timeout(MEMBER_CLOSE_WAIT, connection.closed()) => {}
+        }
+    }
     let mut result = if let Some(receipt) = &partial.receipt {
         Ok(receipt.clone())
     } else if cancel.is_cancelled() {
@@ -1221,7 +1235,11 @@ pub(crate) async fn run_receive<S: FileSink>(
             result = Err(reason);
         }
     }
-    if result == Err(FileError::Interrupted) {
+    let pause = result == Err(FileError::Interrupted)
+        && (cancel.is_cancelled()
+            || !connection.member_file()
+            || connection.finally_interrupted());
+    if pause {
         let offset = partial.sink_offset();
         let saved = if partial.durable.is_some() {
             match partial.persist_progress(Some(tasks), true).await {

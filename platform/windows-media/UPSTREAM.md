@@ -52,7 +52,10 @@ scrap package declaration also cannot establish another project's license.
 
 `DesktopCapture::primary()` opens the unrotated primary display on a physical
 D3D11 adapter. `next_frame(Duration)` returns a borrowed `CapturedFrame`, or
-`None` for a timeout or pointer-only update. Drop the frame before acquiring
+`None` for a timeout or pointer-only update;
+`next_frame_with_initial(Duration, bool)` additionally accepts a successful
+unchanged DXGI surface while waiting for the initial keyframe of a session or
+codec switch. Drop the frame before acquiring
 another. `texture()` and `device()` expose D3D11 handles for a hardware backend;
 copy the borrowed desktop texture into backend-owned storage before queuing it.
 `copy_bgra()` provides an independent, tightly packed CPU readback.

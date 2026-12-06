@@ -249,6 +249,19 @@ impl DesktopCapture {
     /// Acquire the next changed desktop image; mouse-only updates and timeouts
     /// return `None`. The borrowed frame must be dropped before acquiring again.
     pub fn next_frame(&mut self, timeout: Duration) -> io::Result<Option<CapturedFrame<'_>>> {
+        self.next_frame_with_initial(timeout, false)
+    }
+
+    /// Acquire the next desktop image. When `accept_unchanged` is `true`
+    /// (waiting for the initial keyframe of a session or codec switch), a
+    /// successful DXGI acquisition whose `LastPresentTime` or
+    /// `AccumulatedFrames` is zero is still returned so static desktops do not
+    /// starve the viewer's initial keyframe.
+    pub fn next_frame_with_initial(
+        &mut self,
+        timeout: Duration,
+        accept_unchanged: bool,
+    ) -> io::Result<Option<CapturedFrame<'_>>> {
         self.release_frame()?;
         let timeout_ms = u32::try_from(timeout.as_millis()).map_err(|_| {
             io::Error::new(
@@ -269,7 +282,11 @@ impl DesktopCapture {
                 Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
                 Err(err) => return Err(capture_error(err)),
             }
-            if metadata.AccumulatedFrames == 0 || metadata.LastPresentTime == 0 {
+            if !crate::should_accept_acquired_frame(
+                accept_unchanged,
+                metadata.AccumulatedFrames,
+                metadata.LastPresentTime,
+            ) {
                 self.release_frame()?;
                 return Ok(None);
             }

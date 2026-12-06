@@ -10,17 +10,40 @@ use std::{
 
 use miocube_windows_media::{
     BackendPacket, CapturedFrame, DesktopCapture, EncoderConfig, EncoderParameters,
-    HardwareSessionInfo, map_encoded_video,
+    HardwareSessionInfo, InitialFrameWaiter, map_encoded_video,
 };
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::{
+    desktop_input::{Input, Point},
+    windows_desktop_input::inject_event,
+};
+
 use super::{
     Codec, DESKTOP_SIZE, DesktopStreamHost, Frame, HostSession, WindowsInputSession,
+    windows_control::STREAM_INPUT_MARKER,
     windows_evidence::{
         CapturePoint, QueuePoint, Timeline, attempt_directory, hardware_session, micros, write_json,
     },
 };
+
+/// Nudge display power state and DWM's duplication pipeline once a newly opened
+/// capture session has waited past `INITIAL_FRAME_NUDGE_DELAY` without any
+/// desktop change. Uses a one-shot `ES_DISPLAY_REQUIRED` timer reset (without
+/// `ES_CONTINUOUS`) and a zero-pixel relative `SendInput` mouse move so
+/// unresponsive top-level windows cannot stall the capture thread and the local
+/// cursor position never moves.
+fn nudge_initial_desktop_frame() {
+    use windows_sys::Win32::System::Power::{ES_DISPLAY_REQUIRED, SetThreadExecutionState};
+    // SAFETY: `SetThreadExecutionState` with `ES_DISPLAY_REQUIRED` (without
+    // `ES_CONTINUOUS`) is a thread-safe Win32 call taking a plain bitmask to
+    // reset the system display idle timer once.
+    unsafe {
+        let _ = SetThreadExecutionState(ES_DISPLAY_REQUIRED);
+    }
+    let _ = inject_event(STREAM_INPUT_MARKER, Input::Motion(Point::new(0, 0)));
+}
 
 pub trait WindowsVideoEncoder {
     fn hardware_session(&self) -> &HardwareSessionInfo;
@@ -143,6 +166,7 @@ where
                     return Ok(());
                 }
                 let clock = Instant::now();
+                let mut initial_frame = InitialFrameWaiter::new(clock);
                 let mut sequence = 0u64;
                 let mut next = clock;
                 let mut captures = evidence.as_ref().map(|_| Timeline::new());
@@ -153,7 +177,12 @@ where
                             std::thread::sleep(wait);
                         }
                         let acquire_started = Instant::now();
-                        let Some(captured) = desktop.next_frame(period)? else {
+                        let Some(captured) = desktop
+                            .next_frame_with_initial(period, initial_frame.accept_unchanged())?
+                        else {
+                            if initial_frame.should_nudge(Instant::now()) {
+                                nudge_initial_desktop_frame();
+                            }
                             continue;
                         };
                         let acquire = acquire_started.elapsed();
@@ -213,6 +242,7 @@ where
                             if !enqueued {
                                 return Ok(());
                             }
+                            initial_frame.mark_emitted();
                             sequence = sequence.checked_add(1).ok_or_else(|| {
                                 io::Error::other("desktop frame sequence exhausted")
                             })?;

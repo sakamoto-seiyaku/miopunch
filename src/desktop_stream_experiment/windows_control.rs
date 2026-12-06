@@ -7,7 +7,7 @@ use crate::{
 
 use super::{MouseButton, ViewerEvent, viewer_input::HeldControls};
 
-const STREAM_INPUT_MARKER: usize = 0x4d49_4f53;
+pub(super) const STREAM_INPUT_MARKER: usize = 0x4d49_4f53;
 
 /// Input owned by one authorized stream on one captured Windows monitor.
 pub struct WindowsInputSession {

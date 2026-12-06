@@ -15,6 +15,12 @@ pub use backend::{
     DecodedFrame, HardwareFrameEvidence, HardwareSessionInfo, HwBackend, HwDecoder, HwEncoder,
 };
 
+mod initial_frame;
+pub use initial_frame::{
+    INITIAL_FRAME_NUDGE_DELAY, INITIAL_FRAME_NUDGE_INTERVAL, InitialFrameWaiter,
+    should_accept_acquired_frame,
+};
+
 mod media;
 pub use media::{BackendPacket, Codec, EncodedAccessUnit, EncodedVideo, map_encoded_video};
 
