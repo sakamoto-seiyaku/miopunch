@@ -80,13 +80,20 @@ mod tests {
     const TEST_ALPN: &[u8] = b"miopunch/cipher-test/1";
 
     async fn roundtrip_between(client_provider: Arc<rustls::crypto::CryptoProvider>, server_provider: Arc<rustls::crypto::CryptoProvider>) {
+        use std::net::{Ipv4Addr, SocketAddrV4};
         let server = iroh::Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .expect("bind loopback server")
             .crypto_provider(server_provider)
             .alpns(vec![TEST_ALPN.to_vec()])
             .bind()
             .await
             .expect("bind server");
         let client = iroh::Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .expect("bind loopback client")
             .crypto_provider(client_provider)
             .bind()
             .await

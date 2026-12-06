@@ -24,11 +24,48 @@ async fn call(host: &ClientHost, mut request: Value) -> Result<Value, ClientErro
     Ok(response["result"].clone())
 }
 
-#[tokio::test]
-async fn native_host_retains_identity_excludes_duplicate_and_closes_pending_work()
+#[test]
+fn native_host_retains_identity_excludes_duplicate_and_closes_pending_work()
 -> Result<(), ClientError> {
-    let root = PathBuf::from(std::env::var_os("M121_HOST_PRIVATE").ok_or("owned root required")?);
-    let relay = std::env::var("M121_HOST_LOCAL_RELAY")?;
+    std::thread::Builder::new()
+        .name("client-host-test".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(8 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .expect("build tokio runtime")
+                .block_on(run_native_host_lifecycle())
+        })
+        .expect("spawn test thread")
+        .join()
+        .expect("join test thread")
+}
+
+async fn run_native_host_lifecycle() -> Result<(), ClientError> {
+    let (_temp, root) = match std::env::var_os("M121_HOST_PRIVATE") {
+        Some(path) => (None, PathBuf::from(path)),
+        None => {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().to_path_buf();
+            (Some(dir), path)
+        }
+    };
+    let (relay_server, relay) = match std::env::var("M121_HOST_LOCAL_RELAY") {
+        Ok(url) => (None, url),
+        Err(_) => {
+            let mut relay_config = iroh_relay::server::ServerConfig::default();
+            relay_config.relay = Some(iroh_relay::server::RelayConfig::new((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            )));
+            let server = iroh_relay::server::Server::spawn(relay_config).await?;
+            let addr = server.http_addr().ok_or("local relay missing http addr")?;
+            (Some(server), format!("http://{addr}/"))
+        }
+    };
     let config: ResourceConfig = serde_json::from_value(json!({
         "defaults":{"revision":2,"resources":[]},
         "replacement":[{"url":relay,"uses":["DataRelay"],"limitation":"owned platform host fixture"}],
@@ -39,7 +76,7 @@ async fn native_host_retains_identity_excludes_duplicate_and_closes_pending_work
     let source = Arc::new(ClientHost::default());
     let member = Arc::new(ClientHost::default());
     let duplicate = ClientHost::default();
-    let outcome = async {
+    let outcome = Box::pin(async {
         let ready = source.start(root.join("source"), StartMode::Create, config.clone()).await?;
         let source_address = ready["address"].clone();
         let source_id = ready["status"]["node"].clone();
@@ -97,11 +134,15 @@ async fn native_host_retains_identity_excludes_duplicate_and_closes_pending_work
         ensure(call(&member,json!({"op":"stop"})).await?["stopped"]==true, "stop response preceded close")?;
         println!("M121_HOST_CHAIN {}",json!({"duplicate_host_denied":true,"independent_saved_bytes":bytes.len(),"same_identity_reopened":true,"membership_retained":true,"explicit_stop_completed":true}));
         Ok::<_,ClientError>(())
-    }.await;
+    })
+    .await;
     // Cleanup always executes, including assertion/error paths.
     let member_close = member.stop().await;
     let source_close = source.stop().await;
     let duplicate_close = duplicate.stop().await;
+    if let Some(relay_server) = relay_server {
+        let _ = relay_server.shutdown().await;
+    }
     outcome?;
     member_close?;
     source_close?;

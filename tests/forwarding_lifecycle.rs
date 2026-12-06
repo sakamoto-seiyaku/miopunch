@@ -24,11 +24,46 @@ use tokio::{
     task::JoinSet,
 };
 
+async fn spawn_local_relay() -> Result<(iroh_relay::server::Server, String), ClientError> {
+    let mut config = iroh_relay::server::ServerConfig::default();
+    config.relay = Some(iroh_relay::server::RelayConfig::new((
+        Ipv4Addr::LOCALHOST,
+        0,
+    )));
+    let relay = iroh_relay::server::Server::spawn(config).await?;
+    let addr = relay.http_addr().ok_or("local relay missing http addr")?;
+    Ok((relay, format!("http://{addr}/")))
+}
+
+async fn resolve_fixture(
+    root_env: &str,
+    relay_env: &str,
+) -> Result<(Option<tempfile::TempDir>, PathBuf, Option<iroh_relay::server::Server>, String), ClientError> {
+    let (temp, root) = match std::env::var_os(root_env) {
+        Some(path) => (None, PathBuf::from(path)),
+        None => {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().to_path_buf();
+            (Some(dir), path)
+        }
+    };
+    let (relay_server, relay) = match std::env::var(relay_env) {
+        Ok(url) => (None, url),
+        Err(_) => {
+            let (server, url) = spawn_local_relay().await?;
+            (Some(server), url)
+        }
+    };
+    Ok((temp, root, relay_server, relay))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn configured_guest_resources_preserve_local_allow_list_after_reopen() {
     use miopunch_native_probe::{native_network::NativeNetwork, service_policy::Service};
-    let root = PathBuf::from(std::env::var_os("M118_FORWARD_PRIVATE").expect("owned root"));
-    let relay = std::env::var("M118_LOCAL_RELAY").expect("fresh owned loopback relay");
+    let (_temp, root, relay_server, relay) =
+        resolve_fixture("M118_FORWARD_PRIVATE", "M118_LOCAL_RELAY")
+            .await
+            .expect("owned fixture");
     let config = local_resources(relay.clone());
     let target = TcpListener::bind("[::1]:0").await.unwrap();
     let provider = NativeClient::create_with_resources(root.join("provider"), Ipv4Addr::LOCALHOST, config.clone()).await.unwrap();
@@ -62,6 +97,7 @@ async fn configured_guest_resources_preserve_local_allow_list_after_reopen() {
     if let Some(guest) = guest { if let Err(error) = guest.close().await { cleanup_errors.push(format!("guest: {error}")); } }
     if let Some(reopened) = reopened { if let Err(error) = reopened.close().await { cleanup_errors.push(format!("reopened: {error}")); } }
     if let Err(error) = provider.close().await { cleanup_errors.push(format!("provider: {error}")); }
+    if let Some(relay_server) = relay_server { let _ = relay_server.shutdown().await; }
     drop(target);
     assert!(result.is_ok() && cleanup_errors.is_empty(), "configured guest business={result:?}; cleanup={cleanup_errors:?}");
 }
@@ -103,8 +139,8 @@ struct Pair {
     consumer: Option<Arc<NativeClient>>,
 }
 impl Pair {
-    async fn create(root: &std::path::Path) -> Result<Self, ClientError> {
-        let config = local_resources(std::env::var("M118_LOCAL_RELAY").expect("fresh owned loopback relay"));
+    async fn create(root: &std::path::Path, relay: String) -> Result<Self, ClientError> {
+        let config = local_resources(relay);
         let mut pair = Self {
             provider: Some(
                 NativeClient::create_with_resources(root.join("provider"), Ipv4Addr::LOCALHOST, config.clone()).await?,
@@ -166,8 +202,11 @@ impl Pair {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actual_pending_forward_can_cancel_drop_and_reopen_without_late_effect() {
-    let root = PathBuf::from(std::env::var_os("M118_FORWARD_PRIVATE").expect("owned private root"));
-    let mut pair = Pair::create(&root)
+    let (_temp, root, relay_server, relay) =
+        resolve_fixture("M118_FORWARD_PRIVATE", "M118_LOCAL_RELAY")
+            .await
+            .expect("owned fixture");
+    let mut pair = Pair::create(&root, relay)
         .await
         .expect("real fresh admitted SDK pair");
     let listener = TcpListener::bind("[::1]:0").await.unwrap();
@@ -299,6 +338,9 @@ async fn actual_pending_forward_can_cancel_drop_and_reopen_without_late_effect()
     let sdk_cleanup = pair.close().await;
     let _ = finish.send(());
     let target_cleanup = server.await;
+    if let Some(relay_server) = relay_server {
+        let _ = relay_server.shutdown().await;
+    }
     assert!(
         result.is_ok() && sdk_cleanup.is_ok() && matches!(target_cleanup, Ok(Ok(()))),
         "public lifecycle business={result:?}; sdk_cleanup={sdk_cleanup:?}; target_cleanup={target_cleanup:?}"
@@ -307,8 +349,13 @@ async fn actual_pending_forward_can_cancel_drop_and_reopen_without_late_effect()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_drop_at_capacity_closes_both_sockets_without_late_effect() {
-    let root = PathBuf::from(std::env::var_os("M118_FORWARD_PRIVATE").expect("owned private root"));
-    let mut pair = Pair::create(&root).await.expect("real fresh admitted SDK pair");
+    let (_temp, root, relay_server, relay) =
+        resolve_fixture("M118_FORWARD_PRIVATE", "M118_LOCAL_RELAY")
+            .await
+            .expect("owned fixture");
+    let mut pair = Pair::create(&root, relay)
+        .await
+        .expect("real fresh admitted SDK pair");
     let target = TcpListener::bind("[::1]:0").await.unwrap();
     let address = target.local_addr().unwrap();
     let bytes = Arc::new(AtomicUsize::new(0));
@@ -419,6 +466,9 @@ async fn provider_drop_at_capacity_closes_both_sockets_without_late_effect() {
     let sdk_cleanup = pair.close().await;
     let _ = finish.send(());
     let target_cleanup = server.await;
+    if let Some(relay_server) = relay_server {
+        let _ = relay_server.shutdown().await;
+    }
     assert!(result.is_ok() && sdk_cleanup.is_ok() && matches!(target_cleanup, Ok(Ok(()))),
         "capacity drop business={result:?}; sdk_cleanup={sdk_cleanup:?}; target_cleanup={target_cleanup:?}");
 }

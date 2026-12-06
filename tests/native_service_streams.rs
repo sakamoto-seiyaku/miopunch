@@ -282,6 +282,7 @@ async fn native_ping_reuses_a_verified_member_address_after_reopen() {
     } = Box::pin(Pair::admit_with_resources(ResourceConfig {
         replacement: Some(vec![relay_resource(&relay)]),
         tcp_direct_disabled: true,
+        lan_discovery: miopunch_native_probe::resources::LanDiscovery::Disabled,
         ..ResourceConfig::default()
     }))
     .await;

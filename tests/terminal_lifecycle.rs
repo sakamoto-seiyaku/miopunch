@@ -15,25 +15,47 @@ use std::{
 use tokio::time::Instant;
 
 struct Pair {
+    relay: Option<iroh_relay::server::Server>,
     root: PathBuf,
     provider: Option<NativeClient>,
     consumer: Option<NativeClient>,
+    _temp: Option<tempfile::TempDir>,
 }
 impl Pair {
     async fn start(name: &str) -> Result<Self, ClientError> {
-        let root =
-            PathBuf::from(std::env::var_os("M120_TERMINAL_PRIVATE").ok_or("owned root required")?)
-                .join(name);
+        let (temp, base) = match std::env::var_os("M120_TERMINAL_PRIVATE") {
+            Some(path) => (None, PathBuf::from(path)),
+            None => {
+                let dir = tempfile::tempdir()?;
+                let path = dir.path().to_path_buf();
+                (Some(dir), path)
+            }
+        };
+        let root = base.join(name);
         std::fs::create_dir(&root)?;
-        let relay = std::env::var("M120_TERMINAL_LOCAL_RELAY")?;
+        let (relay_server, relay) = match std::env::var("M120_TERMINAL_LOCAL_RELAY") {
+            Ok(url) => (None, url),
+            Err(_) => {
+                let mut relay_config = iroh_relay::server::ServerConfig::default();
+                relay_config.relay = Some(iroh_relay::server::RelayConfig::new((
+                    Ipv4Addr::LOCALHOST,
+                    0,
+                )));
+                let server = iroh_relay::server::Server::spawn(relay_config).await?;
+                let addr = server.http_addr().ok_or("local relay missing http addr")?;
+                (Some(server), format!("http://{addr}/"))
+            }
+        };
         let configuration: ResourceConfig = serde_json::from_value(serde_json::json!({
             "defaults":{"revision":2,"resources":[]},"replacement":[{"url":relay,"uses":["DataRelay"],"limitation":"fresh owned terminal SDK fixture"}],
             "disabled":[],"disabled_uses":["Observation","Lookup","Signaling"],"lan_discovery":"Disabled","port_mapping":"Disabled"
         }))?;
         let mut pair = Self {
+            relay: relay_server,
             root,
             provider: None,
             consumer: None,
+            _temp: temp,
         };
         let result = async {
             pair.provider = Some(
@@ -163,6 +185,9 @@ impl Pair {
                 Ok(Ok(())) => {}
                 outcome => failures.push(format!("provider:{outcome:?}")),
             }
+        }
+        if let Some(relay) = self.relay.take() {
+            let _ = relay.shutdown().await;
         }
         if failures.is_empty() {
             Ok(())

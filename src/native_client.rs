@@ -980,6 +980,11 @@ impl NativeClient {
         let client_runtime = self.runtime();
         client_runtime.resources.addr()
     }
+
+    pub fn tcp_listen_addrs(&self) -> Vec<std::net::SocketAddr> {
+        let client_runtime = self.runtime();
+        client_runtime.resources.tcp_listen_addrs()
+    }
     /// Explicit local opt-in. Membership alone never starts the receiver.
     pub async fn enable_files(&self, directory: impl AsRef<Path>) -> Result<(), ClientError> {
         self.enable_file_receiver(crate::native_file_transfer::ReceiveDirectory::Fixed(

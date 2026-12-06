@@ -1336,6 +1336,13 @@ impl ResourceEndpoint {
         address
     }
 
+    /// Actual local TCP listener addresses bound by the direct TCP transport.
+    pub fn tcp_listen_addrs(&self) -> Vec<std::net::SocketAddr> {
+        self.tcp
+            .as_ref()
+            .map_or_else(Vec::new, crate::tcp_transport::TcpTransport::bound_socket_addrs)
+    }
+
     /// Candidate eligibility for an existing member data connection. Unknown
     /// custom/signaling carriers are never promoted by the repair coordinator.
     pub(crate) fn allows_data_path(&self, path: &iroh::TransportAddr) -> bool {

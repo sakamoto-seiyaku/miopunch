@@ -344,6 +344,7 @@ impl Dial<'_> {
                 if has_race {
                     let next_stage = split_deadline(self.deadline, 1 + u32::from(has_cold));
                     let end = if combined { self.deadline } else { next_stage };
+                    let direct_only = relays.is_empty() && restricted.is_empty();
                     let alternative = async {
                         if relays.is_empty() {
                             self.contact(id, restricted, end, &progress, contact_budget)
@@ -368,10 +369,18 @@ impl Dial<'_> {
                         }
                     };
                     tokio::pin!(primary);
-                    let result = if combined && has_cold {
+                    let result = if has_cold && (combined || direct_only) {
+                        let cold_start = if combined {
+                            next_stage
+                        } else {
+                            // Bound exclusive head-start for cached direct hints when no
+                            // relay/contact is racing alongside them, so a dead cached TCP
+                            // port cannot stall fresh explicit target hints for tens of seconds.
+                            next_stage.min(Instant::now() + Duration::from_secs(2))
+                        };
                         tokio::select! { biased;
                             result = &mut primary => result,
-                            _ = time::sleep_until(next_stage) => {
+                            _ = time::sleep_until(cold_start) => {
                                 return race(primary, self.cold(id, cold, &progress, first)).await;
                             }
                         }

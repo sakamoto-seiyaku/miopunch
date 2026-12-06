@@ -75,13 +75,10 @@ async fn restricted_first_reply_for_family(ipv6: bool) {
             .unwrap();
         let mut ports = Vec::new();
         for client in [&provider, &consumer] {
-            let addresses = client.address();
-            let listener = addresses.addrs.iter().find_map(|address| match address {
-                iroh::TransportAddr::Custom(route) => TcpTransport::socket_addr(route)
-                    .ok()
-                    .filter(|address| address.is_ipv6() == ipv6),
-                _ => None,
-            });
+            let listener = client
+                .tcp_listen_addrs()
+                .into_iter()
+                .find(|address| address.is_ipv6() == ipv6);
             assert_eq!(listener.is_none(), disabled);
             if let Some(listener) = listener {
                 assert_eq!(listener.is_ipv6(), ipv6);

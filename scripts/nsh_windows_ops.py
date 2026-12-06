@@ -264,7 +264,7 @@ def run_powershell(
             "powershell.exe",
             *ps_args,
         ]
-    attempts = 3 if target.transport == "ssh" else 1
+    attempts = 3
     proc: subprocess.CompletedProcess[str] | None = None
     for attempt in range(attempts):
         try:
@@ -282,7 +282,13 @@ def run_powershell(
                 raise
             time.sleep(1.5)
             continue
-        if proc.returncode != 255 or attempt + 1 >= attempts:
+        transient_ssh = target.transport == "ssh" and proc.returncode == 255
+        transient_wsl = (
+            target.transport == "wsl"
+            and proc.returncode != 0
+            and "UtilAcceptVsock" in (proc.stderr or "")
+        )
+        if (not transient_ssh and not transient_wsl) or attempt + 1 >= attempts:
             return proc
         time.sleep(1.5)
     assert proc is not None

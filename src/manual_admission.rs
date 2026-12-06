@@ -830,7 +830,15 @@ impl NativeNetwork {
                 request: wire_binding.request_id,
                 generation,
             };
-            let previous = if status == [3] { self.store.admission_history_checkpoint().await? } else { None };
+            let previous = if status == [3] {
+                let saved = self.store.admission_history_checkpoint().await?;
+                if let Some(checkpoint) = saved.as_ref() {
+                    checkpoint.seed_verified(&self.store.authorization());
+                }
+                saved
+            } else {
+                None
+            };
             let store = &self.store;
             let (authorization, raw, verified) = crate::admission_history_wire::receive(
                 &exchange, status[0], history_binding, previous,

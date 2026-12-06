@@ -129,6 +129,40 @@ impl HistoryCheckpoint {
         Ok(())
     }
 
+    /// Reuse an already-applied verified `ManagementAuth` from the same local
+    /// `ManagementStore` when this checkpoint matches its exact header prefix,
+    /// avoiding full Ed25519 replay on retry or reopen after authorization has
+    /// already been persisted. Caller must only pass the local store's own
+    /// applied authority for a checkpoint read from the same store.
+    pub(crate) fn seed_verified(&self, auth: &ManagementAuth) {
+        if self.binding.generation > i64::MAX as u64
+            || auth.headers().len() != self.records.len()
+        {
+            return;
+        }
+        let mut cached = self.prepared.lock().expect("history verifier");
+        if cached.as_ref().is_some_and(|value| value.count == self.records.len()) {
+            return;
+        }
+        if self
+            .records
+            .iter()
+            .zip(auth.headers())
+            .any(|((header, _), applied)| header != applied)
+        {
+            return;
+        }
+        let mut prefix = Prefix::default();
+        for (header, _) in self.records.iter() {
+            prefix.push(Hash::digest(header));
+        }
+        *cached = Some(PreparedHistory {
+            count: self.records.len(),
+            auth: auth.clone(),
+            prefix,
+        });
+    }
+
     fn verifier(&self) -> io::Result<Verifier> {
         let mut cached = self.prepared.lock().expect("history verifier");
         let value = match cached.take().filter(|value| value.count == self.records.len()) {
@@ -373,7 +407,12 @@ where Fut: Future<Output = io::Result<()>> {
             .await?;
     }
     let records = checkpoint.records.to_vec();
-    let verified = verifier.value.take().expect("prepared history").auth;
+    let verified = verifier
+        .value
+        .as_ref()
+        .expect("prepared history")
+        .auth
+        .clone();
     Ok((authorization, records, Some(verified)))
 }
 
@@ -670,10 +709,29 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(received.1, records);
-        assert_eq!(received.2.unwrap().headers().len(), records.len());
+        let verified_auth = received.2.unwrap();
+        assert_eq!(verified_auth.headers().len(), records.len());
         let completed = store.admission_history_checkpoint().await.unwrap().unwrap();
         assert!(completed.complete);
         assert_eq!(completed.records.to_vec(), records);
+        assert_eq!(
+            completed
+                .prepared
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|prepared| prepared.count),
+            Some(records.len()),
+            "completing paged receive must retain the verified cache for secret-stage retries"
+        );
+        // Also verify seeding a cold checkpoint from an already-applied ManagementAuth.
+        let cold = HistoryCheckpoint::new(binding, binding.anchor.genesis, records.clone(), true);
+        assert!(cold.prepared.lock().unwrap().is_none());
+        cold.seed_verified(&verified_auth);
+        assert_eq!(
+            cold.prepared.lock().unwrap().as_ref().map(|prepared| prepared.count),
+            Some(records.len())
+        );
         assert_eq!(store.applied_count(), 0);
         store.clear_admission_history().await.unwrap();
         assert!(

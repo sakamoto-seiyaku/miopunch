@@ -117,18 +117,103 @@ impl Target {
     }
 }
 
+struct PressureTarget {
+    url: String,
+    stop: watch::Sender<bool>,
+    task: JoinHandle<Result<(), ClientError>>,
+}
+impl PressureTarget {
+    async fn start(release: std::path::PathBuf) -> Result<Self, ClientError> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/", listener.local_addr()?);
+        let (stop, mut stopped) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let accept = tokio::select! {
+                _ = stopped.changed() => return Ok(()),
+                accepted = listener.accept() => accepted?,
+            };
+            let (mut stream, _) = accept;
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                if head.len() >= 8192 {
+                    return Err("owned WS pressure header bound".into());
+                }
+                let mut byte = [0];
+                stream.read_exact(&mut byte).await?;
+                head.push(byte[0]);
+            }
+            let text = String::from_utf8_lossy(&head);
+            let key = text
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| value.trim().to_owned())
+                })
+                .ok_or("missing Sec-WebSocket-Key")?;
+            let mut combined = key.into_bytes();
+            combined.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &combined);
+            let accept_key = STANDARD.encode(digest.as_ref());
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_key}\r\n\r\n"
+            );
+            stream.write_all(response.as_bytes()).await?;
+            let greeting = b"owned M119 ready";
+            let mut frame = Vec::with_capacity(2 + greeting.len());
+            frame.push(0x81);
+            frame.push(greeting.len() as u8);
+            frame.extend_from_slice(greeting);
+            stream.write_all(&frame).await?;
+            // Intentionally stop reading until released so outgoing backpressure builds.
+            loop {
+                if release.exists() {
+                    break;
+                }
+                tokio::select! {
+                    _ = stopped.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                }
+            }
+            drop(stream);
+            Ok::<_, ClientError>(())
+        });
+        Ok(Self { url, stop, task })
+    }
+    async fn close(self) -> Result<(), ClientError> {
+        let _ = self.stop.send(true);
+        tokio::time::timeout(Duration::from_secs(5), self.task).await???;
+        Ok(())
+    }
+}
+
 struct Pair {
+    relay: Option<iroh_relay::server::Server>,
     provider: Option<NativeClient>,
     consumer: Option<NativeClient>,
 }
 impl Pair {
     async fn create(root: &Path) -> Result<Self, ClientError> {
-        let relay = std::env::var("M119_WEB_LOCAL_RELAY")?;
+        let (relay_server, relay) = match std::env::var("M119_WEB_LOCAL_RELAY") {
+            Ok(url) => (None, url),
+            Err(_) => {
+                let mut relay_config = iroh_relay::server::ServerConfig::default();
+                relay_config.relay = Some(iroh_relay::server::RelayConfig::new((
+                    Ipv4Addr::LOCALHOST,
+                    0,
+                )));
+                let server = iroh_relay::server::Server::spawn(relay_config).await?;
+                let addr = server.http_addr().ok_or("local relay missing http addr")?;
+                (Some(server), format!("http://{addr}/"))
+            }
+        };
         let config: ResourceConfig = serde_json::from_value(serde_json::json!({
             "defaults":{"revision":2,"resources":[]},"replacement":[{"url":relay,"uses":["DataRelay"],"limitation":"fresh owned Web fixture"}],
             "disabled":[],"disabled_uses":["Observation","Lookup","Signaling"],"lan_discovery":"Disabled","port_mapping":"Disabled"
         }))?;
         let mut pair = Self {
+            relay: relay_server,
             provider: Some(
                 NativeClient::create_with_resources(
                     root.join("provider"),
@@ -191,6 +276,9 @@ impl Pair {
                 errors.push(format!("provider:{error}"));
             }
         }
+        if let Some(relay) = self.relay.take() {
+            let _ = relay.shutdown().await;
+        }
         if !errors.is_empty() {
             return Err(format!("SDK cleanup:{errors:?}").into());
         }
@@ -208,8 +296,14 @@ fn request(url: String) -> WebRequest {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owned_web_future_cancel_close_drop_and_reopen_are_bounded() {
-    let root =
-        std::path::PathBuf::from(std::env::var_os("M119_WEB_PRIVATE").expect("owned private root"));
+    let (_temp, root) = match std::env::var_os("M119_WEB_PRIVATE") {
+        Some(path) => (None, std::path::PathBuf::from(path)),
+        None => {
+            let dir = tempfile::tempdir().expect("owned private tempdir");
+            let path = dir.path().to_path_buf();
+            (Some(dir), path)
+        }
+    };
     let target = Target::start().await.expect("new owned HTTP target");
     let mut pair = Pair::create(&root).await.expect("actual admitted SDK pair");
     let result = async {
@@ -274,13 +368,28 @@ async fn owned_web_future_cancel_close_drop_and_reopen_are_bounded() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owned_web_socket_explicit_close_covers_outgoing_enqueue() {
     use miopunch_native_probe::web::WebSocketMessage;
-    let root =
-        std::path::PathBuf::from(std::env::var_os("M119_WEB_PRIVATE").expect("owned private root"));
-    let target =
-        std::env::var("M119_WEB_PRESSURE_TARGET").expect("fresh independently observed target");
-    let release = std::path::PathBuf::from(
-        std::env::var_os("M119_WEB_PRESSURE_RELEASE").expect("owned target release"),
-    );
+    let (_temp, root) = match std::env::var_os("M119_WEB_PRIVATE") {
+        Some(path) => (None, std::path::PathBuf::from(path)),
+        None => {
+            let dir = tempfile::tempdir().expect("owned private tempdir");
+            let path = dir.path().to_path_buf();
+            (Some(dir), path)
+        }
+    };
+    let release = std::env::var_os("M119_WEB_PRESSURE_RELEASE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| root.join("pressure-release"));
+    let (pressure_server, target) = match std::env::var("M119_WEB_PRESSURE_TARGET") {
+        Ok(url) => (None, url),
+        Err(_) => {
+            let _ = std::fs::remove_file(&release);
+            let server = PressureTarget::start(release.clone())
+                .await
+                .expect("owned WS pressure target");
+            let url = server.url.clone();
+            (Some(server), url)
+        }
+    };
     let mut pair = Pair::create(&root).await.expect("actual admitted SDK pair");
     let result = async {
         let provider = pair.provider.as_ref().unwrap();
@@ -326,9 +435,13 @@ async fn owned_web_socket_explicit_close_covers_outgoing_enqueue() {
     // Release after classifying the close observation, independently of that
     // primary result and SDK cleanup. A fixture I/O error cannot replace it.
     let release_result = std::fs::write(&release, b"owned scenario cleanup");
+    let pressure_cleanup = match pressure_server {
+        Some(server) => server.close().await,
+        None => Ok(()),
+    };
     let cleanup = pair.close().await;
     assert!(
-        result.is_ok() && cleanup.is_ok() && release_result.is_ok(),
-        "Web socket primary={result:?}; SDK cleanup={cleanup:?}; target release={release_result:?}"
+        result.is_ok() && cleanup.is_ok() && release_result.is_ok() && pressure_cleanup.is_ok(),
+        "Web socket primary={result:?}; SDK cleanup={cleanup:?}; target release={release_result:?}; pressure={pressure_cleanup:?}"
     );
 }

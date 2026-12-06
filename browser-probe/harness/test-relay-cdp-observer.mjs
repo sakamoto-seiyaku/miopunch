@@ -11,9 +11,18 @@ test('CDP diagnostics keep handshake status while dropping headers and all frame
   assert.deepEqual(networkObservation({ method: 'Network.webSocketHandshakeResponseReceived', params: {
     requestId, timestamp: 1, response: { status: 101, headers: { Authorization: 'private-value' } },
   } }, sockets), { event: 'handshake-response', socket: 1, origin: 'wss://example.com', timestamp: 1, status: 101 });
-  assert.equal(networkObservation({ method: 'Network.webSocketFrameSent', params: {
+  const frame = networkObservation({ method: 'Network.webSocketFrameSent', params: {
     requestId, response: { payloadData: 'private SDP or encrypted fixture material' },
-  } }, sockets), undefined);
+  } }, sockets);
+  assert.deepEqual(frame, {
+    event: 'frame-sent',
+    socket: 1,
+    origin: 'wss://example.com',
+    timestamp: undefined,
+    opcode: null,
+    bytes: 41,
+  });
+  assert.ok(!JSON.stringify(frame).includes('private SDP'));
 });
 
 test('socket errors retain fixed browser error codes rather than arbitrary error text', () => {
