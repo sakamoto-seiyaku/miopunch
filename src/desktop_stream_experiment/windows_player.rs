@@ -21,7 +21,8 @@ use tokio_util::sync::CancellationToken;
 use crate::native_client::{ClientError, NativeClient};
 
 use super::{
-    Codec, Frame, KeyframeReason, PlaybackStatus, StreamIssue, StreamSettings, Viewer, ViewerEvent,
+    Codec, DisplayTopology, Frame, HostDisplayMode, KeyframeReason, PlaybackStatus, StreamIssue,
+    StreamSettings, Viewer, ViewerEvent,
     ViewerMediaEvent, ViewerPhase, interrupted, retry_open,
     viewer_input::HeldControls,
     viewer_prefs::{ViewerPrefs, ViewerPrefsStore},
@@ -222,7 +223,7 @@ async fn play<P: WindowsVideoPresenter>(
     let mut issue = None;
     let resource = client.runtime();
     let classify = resource.resources.member_path_classifier();
-    let mut settings = initial_prefs.stream_settings();
+    let mut settings = session_settings(initial_prefs, window.monitor_size());
 
     let result = 'watch: loop {
         let codec = settings.codec;
@@ -267,7 +268,8 @@ async fn play<P: WindowsVideoPresenter>(
                     last_prefs_rev = rev;
                     vsync_flag.store(next_prefs.vsync, Ordering::Release);
                     window.set_prefs(next_prefs);
-                    let next_settings = next_prefs.stream_settings();
+                    let next_settings =
+                        session_settings(next_prefs, window.monitor_size());
                     if next_settings != settings {
                         settings = next_settings;
                         phase = ViewerPhase::Switching;
@@ -288,7 +290,7 @@ async fn play<P: WindowsVideoPresenter>(
                                 last_prefs_rev = rev;
                                 vsync_flag.store(saved.vsync, Ordering::Release);
                                 window.set_prefs(saved);
-                                let next_settings = saved.stream_settings();
+                                let next_settings = session_settings(saved, window.monitor_size());
                                 if next_settings != settings {
                                     settings = next_settings;
                                     phase = ViewerPhase::Switching;
@@ -297,6 +299,34 @@ async fn play<P: WindowsVideoPresenter>(
                                     deadline = Instant::now() + RECOVERY_BUDGET;
                                     continue 'watch;
                                 }
+                            }
+                        }
+                        WindowSignal::SelectDisplay(id) => {
+                            if settings.display_id != Some(id) {
+                                if let Ok((rev, saved)) =
+                                    prefs_store.update(|prefs| prefs.display_id = Some(id))
+                                {
+                                    last_prefs_rev = rev;
+                                    window.set_prefs(saved);
+                                }
+                                settings.display_id = Some(id);
+                                phase = ViewerPhase::Switching;
+                                issue = None;
+                                retrying = false;
+                                deadline = Instant::now() + RECOVERY_BUDGET;
+                                continue 'watch;
+                            }
+                        }
+                        WindowSignal::ClientMonitor { width, height } => {
+                            if settings.host_display_mode == HostDisplayMode::UseClient
+                                && settings.client_monitor_size != Some((width, height))
+                            {
+                                settings.client_monitor_size = Some((width, height));
+                                phase = ViewerPhase::Switching;
+                                issue = None;
+                                retrying = false;
+                                deadline = Instant::now() + RECOVERY_BUDGET;
+                                continue 'watch;
                             }
                         }
                         WindowSignal::Resized { width, height } => {
@@ -344,6 +374,7 @@ async fn play<P: WindowsVideoPresenter>(
         if product {
             status.ready(codec, viewer.encoder_backend());
         }
+        status.displays(viewer.displays().clone());
         let evidence = evidence_directory
             .map(|directory| attempt_directory(directory, generation))
             .transpose()?
@@ -412,6 +443,16 @@ async fn play<P: WindowsVideoPresenter>(
     result.and(finish)
 }
 
+/// Per-session settings: persisted prefs (including the picked host display) and,
+/// only for host `UseClient` mode, the viewer monitor's physical resolution.
+fn session_settings(prefs: ViewerPrefs, monitor: Option<(u32, u32)>) -> StreamSettings {
+    let mut settings = prefs.stream_settings();
+    settings.client_monitor_size = (settings.host_display_mode == HostDisplayMode::UseClient)
+        .then_some(monitor)
+        .flatten();
+    settings
+}
+
 enum End {
     Closed,
 }
@@ -464,6 +505,10 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     presented: &mut bool,
 ) -> (Result<End, AttemptError>, Option<P>) {
     let initial_codec = settings.codec;
+    // Display the host actually captures (HostReady / DisplaysUpdated). The send
+    // loop adopts it as the session request so a stale pick (unplugged display,
+    // host fallback) can neither be silently deduplicated nor re-trigger a switch.
+    let host_active = std::sync::Mutex::new(viewer.displays().active_display_id);
     let active_generation = Arc::new(AtomicU64::new(*generation));
     let active_epoch = Arc::new(AtomicU64::new(viewer.media_epoch()));
     if let Some(evidence) = &evidence {
@@ -848,6 +893,20 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         return std::future::pending::<io::Result<()>>().await;
                     }
                 }
+                ViewerMediaEvent::DisplaysUpdated {
+                    displays,
+                    active_display_id,
+                    mode_notice,
+                } => {
+                    if let Ok(mut active) = host_active.lock() {
+                        *active = active_display_id;
+                    }
+                    status.displays(DisplayTopology {
+                        displays,
+                        active_display_id,
+                        mode_notice,
+                    });
+                }
                 ViewerMediaEvent::SequenceGap { media_epoch, .. } => {
                     let _ = keyframe_tx.try_send((media_epoch, KeyframeReason::SequenceGap));
                 }
@@ -887,6 +946,18 @@ async fn play_attempt<P: WindowsVideoPresenter>(
         let mut heartbeat = tokio::time::interval(Duration::from_millis(250));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            let adopted = host_active.lock().ok().and_then(|mut active| active.take());
+            if let Some(active) = adopted
+                && settings.display_id != Some(active)
+            {
+                settings.display_id = Some(active);
+                if let Ok((rev, saved)) =
+                    prefs_store.update(|prefs| prefs.display_id = Some(active))
+                {
+                    *last_prefs_rev = rev;
+                    window.set_prefs(saved);
+                }
+            }
             enum Outgoing {
                 Event(ViewerEvent, Instant),
                 Keyframe(u64, KeyframeReason),
@@ -907,7 +978,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         *last_prefs_rev = rev;
                         vsync_flag.store(next_prefs.vsync, Ordering::Release);
                         window.set_prefs(next_prefs);
-                        let next_settings = next_prefs.stream_settings();
+                        let next_settings = session_settings(next_prefs, window.monitor_size());
                         if next_settings != *settings {
                             Outgoing::UpdateSettings(next_settings)
                         } else {
@@ -939,12 +1010,36 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                                 *last_prefs_rev = rev;
                                 vsync_flag.store(saved.vsync, Ordering::Release);
                                 window.set_prefs(saved);
-                                let next_settings = saved.stream_settings();
+                                let next_settings = session_settings(saved, window.monitor_size());
                                 if next_settings != *settings {
                                     Outgoing::UpdateSettings(next_settings)
                                 } else {
                                     continue;
                                 }
+                            } else {
+                                continue;
+                            }
+                        }
+                        WindowSignal::SelectDisplay(id) => {
+                            if let Ok((rev, saved)) =
+                                prefs_store.update(|prefs| prefs.display_id = Some(id))
+                            {
+                                *last_prefs_rev = rev;
+                                window.set_prefs(saved);
+                            }
+                            Outgoing::UpdateSettings(StreamSettings {
+                                display_id: Some(id),
+                                ..*settings
+                            })
+                        }
+                        WindowSignal::ClientMonitor { width, height } => {
+                            if settings.host_display_mode == HostDisplayMode::UseClient
+                                && settings.client_monitor_size != Some((width, height))
+                            {
+                                Outgoing::UpdateSettings(StreamSettings {
+                                    client_monitor_size: Some((width, height)),
+                                    ..*settings
+                                })
                             } else {
                                 continue;
                             }

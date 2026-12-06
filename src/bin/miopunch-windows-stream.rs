@@ -17,7 +17,7 @@ mod windows {
     use iroh::EndpointAddr;
     use miopunch_native_probe::{
         client_host::HostLease,
-        desktop_stream_experiment::{Codec, WindowsMedia},
+        desktop_stream_experiment::{Codec, WindowsMedia, recover_display_modes},
         native_client::{ClientError, NativeClient},
     };
     use p2panda_core::VerifyingKey;
@@ -73,11 +73,16 @@ mod windows {
         let peer: EndpointAddr = serde_json::from_slice(&std::fs::read(Path::new(peer_file))?)?;
         let media = WindowsMedia::load(Path::new(runtime))?;
         let lease = HostLease::acquire(Path::new(node))?;
+        if codec.is_none()
+            && let Err(error) = recover_display_modes(Path::new(node))
+        {
+            eprintln!("MioCube could not restore the host display mode: {error}");
+        }
         let client = NativeClient::open(lease.directory(), Ipv4Addr::UNSPECIFIED).await?;
         let result = if let Some(codec) = codec {
             media.watch(&client, peer, codec, evidence).await
         } else {
-            serve(&client, &media, peer.id.as_bytes(), evidence).await
+            serve(&client, &media, peer.id.as_bytes(), evidence, Path::new(node)).await
         };
         result.and(client.close().await)?;
         if codec.is_none() {
@@ -91,9 +96,10 @@ mod windows {
         media: &WindowsMedia,
         viewer: &[u8; 32],
         evidence: Option<&Path>,
+        data_dir: &Path,
     ) -> Result<(), ClientError> {
         let viewer = VerifyingKey::from_bytes(viewer)?;
-        let source = media.capture_host(evidence)?;
+        let source = media.capture_host(evidence, data_dir)?;
         client
             .set_desktop_stream_member_allowed(viewer, true)
             .await?;

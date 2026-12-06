@@ -66,11 +66,18 @@ impl WindowsMedia {
         .await
     }
 
-    pub fn capture_host(&self, evidence: Option<&Path>) -> io::Result<Arc<dyn DesktopStreamHost>> {
+    /// `display_restore` is the data directory that persists the original host
+    /// display mode (`desktop-stream-display-restore.json`) while `跟随观看端` is active.
+    pub fn capture_host(
+        &self,
+        evidence: Option<&Path>,
+        display_restore: &Path,
+    ) -> io::Result<Arc<dyn DesktopStreamHost>> {
         let backend = self.0.clone();
         let mut host = WindowsCaptureHost::new(move |capture: &DesktopCapture, parameters| {
             backend.open_encoder(capture, parameters)
-        });
+        })
+        .with_display_restore(display_restore);
         if let Some(directory) = evidence {
             host = host.record_to(directory)?;
         }

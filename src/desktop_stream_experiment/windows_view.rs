@@ -35,7 +35,7 @@ use windows_sys::Win32::{
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
             GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_F11, VK_MENU,
-            VK_OEM_3, VK_PAUSE, VK_SNAPSHOT,
+            VK_OEM_3, VK_PAUSE, VK_SHIFT, VK_SNAPSHOT,
         },
         WindowsAndMessaging::{
             CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
@@ -60,7 +60,8 @@ use windows_sys::Win32::{
 use crate::native_desktop_input::StreamInputSuspension;
 
 use super::{
-    Codec, MouseButton, PlaybackStatus, ViewerEvent,
+    Codec, DisplayTopology, MouseButton, PlaybackStatus, ViewerEvent,
+    display_routing::next_display_id,
     viewer_input::{Boundary, LocalAction, LocalKey, ViewerInputState},
     viewer_overlay::{
         ButtonTone, OverlayAction, OverlayDisplay, OverlayHit, OverlayLayout, OverlayState,
@@ -158,6 +159,39 @@ pub(super) enum WindowSignal {
         height: u32,
     },
     UpdatePrefs(ViewerPrefs),
+    /// Viewer picked a host display (`Ctrl+Shift+D` or the overlay bar).
+    SelectDisplay(u32),
+    /// Physical size of the monitor currently hosting the viewer window.
+    ClientMonitor {
+        width: u32,
+        height: u32,
+    },
+}
+
+/// How long an optimistic display selection is shown before the host's
+/// `DisplaysUpdated` confirmation is required.
+const DISPLAY_PENDING: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Physical resolution of the monitor that currently hosts `window`.
+fn monitor_size_of(window: HWND) -> Option<(u32, u32)> {
+    if window.is_null() {
+        return None;
+    }
+    // The host picks modes in physical pixels; query the monitor rectangle
+    // in the same space regardless of this thread's DPI awareness.
+    let _physical = crate::windows_desktop_input::PhysicalPixels::enter().ok()?;
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    if monitor.is_null() {
+        return None;
+    }
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return None;
+    }
+    let width = u32::try_from(info.rcMonitor.right - info.rcMonitor.left).ok()?;
+    let height = u32::try_from(info.rcMonitor.bottom - info.rcMonitor.top).ok()?;
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 pub(super) struct ViewerWindow {
@@ -289,6 +323,12 @@ impl ViewerWindow {
 
     pub fn client_size(&self) -> (u32, u32) {
         unpack_size(self.shared.client_size.load(Ordering::Acquire))
+    }
+
+    /// Physical monitor resolution of the viewer window (for host `UseClient` mode).
+    pub fn monitor_size(&self) -> Option<(u32, u32)> {
+        let hwnd = self.shared.state.lock().unwrap().window;
+        monitor_size_of(hwnd as HWND)
     }
 
     pub fn closed(&self) -> CancellationToken {
@@ -444,6 +484,10 @@ struct WindowState {
     overlay_pressed: Cell<Option<OverlayHit>>,
     overlay_visible: Cell<bool>,
     overlay_last_telemetry: RefCell<String>,
+    /// Optimistic display choice awaiting the host's confirmation.
+    pending_display: Cell<Option<(u32, Instant)>>,
+    /// Last monitor size reported to the session (for `UseClient`).
+    monitor_size: Cell<Option<(u32, u32)>>,
     windowed: Cell<Option<(isize, WINDOWPLACEMENT)>>,
     error: RefCell<Option<io::Error>>,
 }
@@ -611,7 +655,52 @@ impl WindowState {
                 self.input.borrow_mut().set_fullscreen(enabled);
                 self.set_fullscreen(window, enabled);
             }
+            LocalAction::NextDisplay => {
+                self.release(Boundary::LocalControl);
+                let topology = self.shared.playback.snapshot().displays;
+                let active = self.effective_display(&topology);
+                if let Some(next) = next_display_id(&topology.displays, active) {
+                    self.select_display(window, next);
+                }
+            }
         }
+    }
+
+    /// Active host display, preferring an unconfirmed local selection.
+    fn effective_display(&self, topology: &DisplayTopology) -> Option<u32> {
+        if let Some((id, at)) = self.pending_display.get() {
+            if topology.active_display_id == Some(id) || at.elapsed() > DISPLAY_PENDING {
+                self.pending_display.set(None);
+            } else {
+                return Some(id);
+            }
+        }
+        topology.active_display_id
+    }
+
+    fn select_display(&self, window: HWND, id: u32) {
+        self.pending_display.set(Some((id, Instant::now())));
+        self.emit_signal(WindowSignal::SelectDisplay(id));
+        self.sync_overlay(window, true);
+    }
+
+    /// Report the hosting monitor's physical size when it changed.
+    fn report_monitor(&self, window: HWND) {
+        let size = monitor_size_of(window);
+        if size.is_some() && self.monitor_size.replace(size) != size {
+            if let Some((width, height)) = size {
+                self.emit_signal(WindowSignal::ClientMonitor { width, height });
+            }
+        }
+    }
+
+    /// Overlay telemetry plus a redraw key that also covers host display changes.
+    fn overlay_state(&self, prefs: ViewerPrefs) -> (String, String, DisplayTopology, Option<u32>) {
+        let snapshot = self.shared.playback.snapshot();
+        let telemetry = format_overlay_telemetry(&snapshot, prefs.codec);
+        let active = self.effective_display(&snapshot.displays);
+        let key = format!("{telemetry}\u{1}{:?}\u{1}{active:?}", snapshot.displays);
+        (telemetry, key, snapshot.displays, active)
     }
 
     fn handle_overlay_hit(&self, hit: OverlayHit) {
@@ -644,6 +733,7 @@ impl WindowState {
                 self.input.borrow_mut().set_fullscreen(enabled);
                 self.set_fullscreen(video, enabled);
             }
+            OverlayAction::SelectDisplay(id) => self.select_display(video, id),
             OverlayAction::Disconnect => unsafe {
                 DestroyWindow(video);
             },
@@ -698,22 +788,26 @@ impl WindowState {
         }
         let dpi = unsafe { GetDpiForWindow(video) };
         let dpi = if dpi == 0 { 96 } else { dpi };
-        let telemetry = if display == OverlayDisplay::ExpandedBar {
-            format_overlay_telemetry(&self.shared.playback.snapshot(), prefs.codec)
+        let (telemetry, key, topology, active_display) = if display == OverlayDisplay::ExpandedBar {
+            self.overlay_state(prefs)
         } else {
-            String::new()
+            (String::new(), String::new(), DisplayTopology::default(), None)
         };
         if !force_redraw
             && self.overlay_visible.get()
             && ((display == OverlayDisplay::ExpandedBar
-                && *self.overlay_last_telemetry.borrow() == telemetry)
+                && *self.overlay_last_telemetry.borrow() == key)
                 || display == OverlayDisplay::FloatingPill)
         {
-            if let Some(layout) = self.overlay_layout.borrow().as_ref()
-                && layout.display == display
-            {
-                let dst_x = origin.x + layout.offset_x;
-                let dst_y = origin.y + layout.offset_y;
+            let cached = self
+                .overlay_layout
+                .borrow()
+                .as_ref()
+                .filter(|layout| layout.display == display)
+                .map(|layout| (layout.offset_x, layout.offset_y));
+            if let Some((offset_x, offset_y)) = cached {
+                let dst_x = origin.x + offset_x;
+                let dst_y = origin.y + offset_y;
                 unsafe {
                     SetWindowPos(
                         overlay,
@@ -738,6 +832,8 @@ impl WindowState {
             prefs,
             fullscreen,
             telemetry.clone(),
+            &topology.displays,
+            active_display,
         ) else {
             self.hide_overlay();
             return;
@@ -753,7 +849,7 @@ impl WindowState {
             self.overlay_pressed.get(),
             dpi,
         );
-        *self.overlay_last_telemetry.borrow_mut() = telemetry;
+        *self.overlay_last_telemetry.borrow_mut() = key;
         *self.overlay_layout.borrow_mut() = Some(layout);
         if !self.overlay_visible.replace(true) {
             unsafe {
@@ -781,8 +877,8 @@ impl WindowState {
         if self.overlay.borrow().display() != OverlayDisplay::ExpandedBar {
             return;
         }
-        let telemetry = format_overlay_telemetry(&self.shared.playback.snapshot(), prefs.codec);
-        if *self.overlay_last_telemetry.borrow() != telemetry {
+        let (_, key, _, _) = self.overlay_state(prefs);
+        if *self.overlay_last_telemetry.borrow() != key {
             self.sync_overlay(video, true);
         }
     }
@@ -815,6 +911,8 @@ fn run_window(
         overlay_pressed: Cell::new(None),
         overlay_visible: Cell::new(false),
         overlay_last_telemetry: RefCell::new(String::new()),
+        pending_display: Cell::new(None),
+        monitor_size: Cell::new(None),
         windowed: Cell::new(None),
         error: RefCell::new(None),
     });
@@ -989,6 +1087,7 @@ unsafe extern "system" fn window_proc(
         let key = match wparam as u16 {
             VK_OEM_3 => Some(LocalKey::Grave),
             VK_F11 => Some(LocalKey::Fullscreen),
+            0x44 => Some(LocalKey::Display),
             _ => None,
         };
         if let Some(key) = key {
@@ -996,10 +1095,15 @@ unsafe extern "system" fn window_proc(
             let repeat = lparam & (1 << 30) != 0;
             let ctrl_alt =
                 unsafe { GetKeyState(VK_CONTROL as i32) < 0 && GetKeyState(VK_MENU as i32) < 0 };
+            let ctrl_shift = unsafe {
+                GetKeyState(VK_CONTROL as i32) < 0
+                    && GetKeyState(VK_SHIFT as i32) < 0
+                    && GetKeyState(VK_MENU as i32) >= 0
+            };
             let action = state
                 .input
                 .borrow_mut()
-                .local_key(key, down, repeat, ctrl_alt);
+                .local_key(key, down, repeat, ctrl_alt, ctrl_shift);
             if let Some(action) = action {
                 state.local_action(window, action);
                 return 0;
@@ -1062,6 +1166,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_MOVE | WM_WINDOWPOSCHANGED | WM_SHOWWINDOW | WM_DISPLAYCHANGE => {
             state.sync_overlay(window, false);
+            state.report_monitor(window);
         }
         WM_DPICHANGED => {
             state.sync_overlay(window, true);

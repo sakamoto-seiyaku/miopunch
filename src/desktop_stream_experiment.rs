@@ -51,11 +51,12 @@ use crate::{
 };
 
 pub use crate::desktop_stream_wire::{
-    Codec, DisplayDescriptor, EncodeResolutionCap, EncoderBackend, Frame, KeyframeReason,
-    MaxBitrate, MediaResetReason, MouseButton, PointerDatagram, StreamIssue, StreamSettings,
+    Codec, DisplayDescriptor, DisplayTopology, EncodeResolutionCap, EncoderBackend, Frame,
+    HostDisplayMode, KeyframeReason, MaxBitrate, MediaResetReason, MouseButton, PointerDatagram, StreamIssue, StreamSettings,
     TargetFps, encode_dimensions_for_cap,
 };
 
+pub mod display_routing;
 pub mod rate_control;
 pub use rate_control::{
     CongestionRateController, RateAction, TransportSample, effective_ceiling_kbps,
@@ -95,7 +96,7 @@ mod windows_player;
 #[cfg(windows)]
 pub mod windows_view;
 #[cfg(windows)]
-pub use windows_capture_host::{WindowsCaptureHost, WindowsVideoEncoder};
+pub use windows_capture_host::{WindowsCaptureHost, WindowsVideoEncoder, recover_display_modes};
 #[cfg(windows)]
 pub use windows_control::WindowsInputSession;
 #[cfg(windows)]
@@ -106,6 +107,7 @@ pub use windows_player::{
     WindowsZeroCopyDecoder, play_windows_view,
 };
 
+const CLOSE_BUDGET: Duration = Duration::from_secs(5);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 const MEDIA_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_BACKLOG_BUDGET: Duration = Duration::from_millis(200);
@@ -120,6 +122,7 @@ const STOP_HOST_ERROR: u32 = 4;
 const STOP_RESTART: u32 = 5;
 const STOP_HARDWARE: u32 = 6;
 const STOP_INVALID_MEDIA: u32 = 7;
+const STOP_NO_DISPLAY: u32 = 8;
 
 impl StreamIssue {
     pub fn from_error(error: &ClientError) -> Self {
@@ -157,6 +160,7 @@ impl StreamIssue {
             io::ErrorKind::WouldBlock => Self::Busy,
             io::ErrorKind::InvalidData => Self::InvalidMedia,
             io::ErrorKind::Unsupported => Self::Hardware,
+            io::ErrorKind::NotFound => Self::NoDisplay,
             io::ErrorKind::TimedOut
             | io::ErrorKind::UnexpectedEof
             | io::ErrorKind::BrokenPipe
@@ -192,6 +196,7 @@ fn issue_to_io(issue: StreamIssue, detail: String) -> io::Error {
         StreamIssue::Denied => io::ErrorKind::PermissionDenied,
         StreamIssue::Busy => io::ErrorKind::WouldBlock,
         StreamIssue::Hardware => io::ErrorKind::Unsupported,
+        StreamIssue::NoDisplay => io::ErrorKind::NotFound,
         StreamIssue::InvalidMedia => io::ErrorKind::InvalidData,
         StreamIssue::Interrupted => io::ErrorKind::TimedOut,
         StreamIssue::HostFailed | StreamIssue::Connection | StreamIssue::Window => {
@@ -226,6 +231,8 @@ pub struct ViewerStatus {
     pub rtt_ms: Option<u64>,
     pub last_issue: Option<StreamIssue>,
     pub last_issue_at: Option<IssueTime>,
+    /// Host displays advertised by the connected session (empty when not connected).
+    pub displays: DisplayTopology,
 }
 
 impl ViewerStatus {
@@ -299,6 +306,10 @@ fn remote_stream_error(error: io::Error) -> io::Error {
                 StreamIssue::InvalidMedia,
                 "desktop stream did not produce the requested codec's initial keyframe with headers",
             ),
+        ),
+        Some(STOP_NO_DISPLAY) => io::Error::new(
+            io::ErrorKind::NotFound,
+            RemoteIssue(StreamIssue::NoDisplay, "被控端当前没有可用的活动显示器"),
         ),
         Some(STOP_RESTART) => io::Error::new(
             io::ErrorKind::TimedOut,
@@ -390,6 +401,12 @@ pub enum ViewerMediaEvent {
         media_epoch: u64,
         expected: u64,
         got: u64,
+    },
+    /// Host display topology, active display or host display-mode notice changed.
+    DisplaysUpdated {
+        displays: Vec<DisplayDescriptor>,
+        active_display_id: Option<u32>,
+        mode_notice: Option<String>,
     },
 }
 
@@ -577,7 +594,12 @@ pub enum HostStreamItem {
         width: u32,
         height: u32,
         first_frame: Frame,
+        /// Display topology to publish (`HostControl::DisplaysUpdated`) right
+        /// after the `MediaReset`; set when the captured display changed.
+        topology: Option<DisplayTopology>,
     },
+    /// Display topology or host display-mode notice changed without a media reset.
+    Displays(DisplayTopology),
 }
 
 enum FrameSource {
@@ -609,11 +631,17 @@ pub struct HostSession {
     keyframe_requested: Arc<AtomicBool>,
     backlog_signal: BacklogSignal,
     backlog_budget: Duration,
+    topology: DisplayTopology,
     #[cfg(windows)]
     lease: Arc<SessionLease>,
 }
 
 impl HostSession {
+    /// Display topology advertised in `HostReady` for this session.
+    pub fn set_displays(&mut self, topology: DisplayTopology) {
+        self.topology = topology;
+    }
+
     pub fn cancellation(&self) -> CancellationToken {
         self.cancel.clone()
     }
@@ -707,7 +735,9 @@ impl HostSession {
         mut input: impl FnMut(ViewerEvent) -> io::Result<()>,
     ) -> io::Result<()> {
         *self.encoder.lock().unwrap() = Some((self.codec, Some(initial_ready.backend)));
-        let first_item = tokio::select! {
+        let mut topology = std::mem::take(&mut self.topology);
+        let first_item = loop {
+            let item = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => return Ok(()),
             received = tokio::time::timeout(OPEN_TIMEOUT, frames.recv()) => match received {
@@ -726,6 +756,11 @@ impl HostSession {
                     ));
                 }
             },
+            };
+            match item {
+                HostStreamItem::Displays(next) => topology = next,
+                item => break item,
+            }
         };
         let (mut active_codec, mut active_ready, first_frame) = match first_item {
             HostStreamItem::Frame(frame) => (self.codec, initial_ready, frame),
@@ -735,11 +770,18 @@ impl HostSession {
                 width,
                 height,
                 first_frame,
+                topology: reconfigured_topology,
             } => {
+                if let Some(next) = reconfigured_topology {
+                    topology = next;
+                }
                 let ready =
                     wire::validate_hardware_encoder(codec, &encoder_implementation, width, height)?;
                 *self.encoder.lock().unwrap() = Some((codec, Some(ready.backend)));
                 (codec, ready, first_frame)
+            }
+            HostStreamItem::Displays(_) => {
+                return Err(io::Error::other("unexpected display update before first frame"));
             }
         };
         wire::validate_first(active_codec, &first_frame)?;
@@ -752,7 +794,9 @@ impl HostSession {
             backend: active_ready.backend,
             width: active_ready.width,
             height: active_ready.height,
-            displays: Vec::new(),
+            displays: topology.displays,
+            active_display_id: topology.active_display_id,
+            mode_notice: topology.mode_notice,
         });
         tokio::time::timeout(OPEN_TIMEOUT, self.control_tx.write_control(&handshake))
             .await
@@ -825,7 +869,9 @@ impl HostSession {
                             resolution_cap,
                             target_fps,
                             max_bitrate,
-                            display_index: _,
+                            host_display_mode,
+                            display_id,
+                            client_monitor_size,
                         })) => {
                             deadline = Instant::now() + CONTROL_IDLE;
                             if let Some(codec) = codec {
@@ -839,6 +885,15 @@ impl HostSession {
                             }
                             if let Some(max_bitrate) = max_bitrate {
                                 current_settings.max_bitrate = max_bitrate;
+                            }
+                            if let Some(host_display_mode) = host_display_mode {
+                                current_settings.host_display_mode = host_display_mode;
+                            }
+                            if let Some(display_id) = display_id {
+                                current_settings.display_id = Some(display_id);
+                            }
+                            if let Some(client_monitor_size) = client_monitor_size {
+                                current_settings.client_monitor_size = Some(client_monitor_size);
                             }
                             settings_tx.send_replace(current_settings);
                         }
@@ -1039,6 +1094,7 @@ impl HostSession {
                                 width,
                                 height,
                                 first_frame,
+                                topology: reconfigured_topology,
                             } => {
                                 let next_ready = match wire::validate_hardware_encoder(
                                     codec,
@@ -1083,6 +1139,20 @@ impl HostSession {
                                     Ok(true) => {}
                                     Ok(false) => break Ok(()),
                                     Err(error) => break Err(error),
+                                }
+                                if let Some(topology) = &reconfigured_topology {
+                                    match write_host_control(
+                                        &mut control_tx,
+                                        &media_cancel,
+                                        &media_done,
+                                        &displays_control(topology),
+                                    )
+                                    .await
+                                    {
+                                        Ok(true) => {}
+                                        Ok(false) => break Ok(()),
+                                        Err(error) => break Err(error),
+                                    }
                                 }
                                 let header = MediaHeader {
                                     session_id,
@@ -1145,6 +1215,20 @@ impl HostSession {
                                         Ok(false) => break Ok(()),
                                         Err(error) => break Err(error),
                                     }
+                                }
+                            }
+                            HostStreamItem::Displays(topology) => {
+                                match write_host_control(
+                                    &mut control_tx,
+                                    &media_cancel,
+                                    &media_done,
+                                    &displays_control(&topology),
+                                )
+                                .await
+                                {
+                                    Ok(true) => {}
+                                    Ok(false) => break Ok(()),
+                                    Err(error) => break Err(error),
                                 }
                             }
                             HostStreamItem::Frame(frame) => {
@@ -1387,6 +1471,14 @@ impl MediaStreamWriter {
     }
 }
 
+fn displays_control(topology: &DisplayTopology) -> HostControl {
+    HostControl::DisplaysUpdated {
+        displays: topology.displays.clone(),
+        active_display_id: topology.active_display_id,
+        mode_notice: topology.mode_notice.clone(),
+    }
+}
+
 async fn write_host_control(
     control_tx: &mut DataWriter,
     cancel: &CancellationToken,
@@ -1546,9 +1638,16 @@ pub struct Viewer {
     transport: ServiceTransport,
     encoder_backend: EncoderBackend,
     frame_size: (u32, u32),
+    displays: DisplayTopology,
 }
 
 impl Viewer {
+    /// Host displays advertised in `HostReady` (live updates arrive as
+    /// `ViewerMediaEvent::DisplaysUpdated`).
+    pub fn displays(&self) -> &DisplayTopology {
+        &self.displays
+    }
+
     pub fn session_id(&self) -> u64 {
         self.session_id
     }
@@ -1623,11 +1722,17 @@ pub struct ViewerVideo {
     height: u32,
     awaiting_idr: bool,
     last_sequence: Option<u64>,
+    displays: DisplayTopology,
     _registration: ViewerRegistration,
     _transport: ServiceTransport,
 }
 
 impl ViewerVideo {
+    /// Latest host display topology known to this viewer.
+    pub fn displays(&self) -> &DisplayTopology {
+        &self.displays
+    }
+
     pub fn current_media_epoch(&self) -> u64 {
         self.active_epoch
     }
@@ -1703,6 +1808,23 @@ impl ViewerVideo {
                         }
                         Ok(HostControl::KeepAlive) => {
                             deadline = Instant::now() + VIDEO_IDLE;
+                        }
+                        Ok(HostControl::DisplaysUpdated {
+                            displays,
+                            active_display_id,
+                            mode_notice,
+                        }) => {
+                            deadline = Instant::now() + VIDEO_IDLE;
+                            self.displays = DisplayTopology {
+                                displays: displays.clone(),
+                                active_display_id,
+                                mode_notice: mode_notice.clone(),
+                            };
+                            return Ok(ViewerMediaEvent::DisplaysUpdated {
+                                displays,
+                                active_display_id,
+                                mode_notice,
+                            });
                         }
                         Ok(HostControl::Error { issue, detail }) => {
                             return Err(issue_to_io(issue, detail));
@@ -1830,7 +1952,9 @@ impl ViewerVideo {
         loop {
             match self.next_event().await? {
                 ViewerMediaEvent::Frame { frame, .. } => return Ok(frame),
-                ViewerMediaEvent::EpochReset { .. } | ViewerMediaEvent::SequenceGap { .. } => {}
+                ViewerMediaEvent::EpochReset { .. }
+                | ViewerMediaEvent::SequenceGap { .. }
+                | ViewerMediaEvent::DisplaysUpdated { .. } => {}
             }
         }
     }
@@ -1887,7 +2011,9 @@ impl ViewerInput {
                 resolution_cap: Some(settings.resolution_cap),
                 target_fps: Some(settings.target_fps),
                 max_bitrate: Some(settings.max_bitrate),
-                display_index: None,
+                host_display_mode: Some(settings.host_display_mode),
+                display_id: settings.display_id,
+                client_monitor_size: settings.client_monitor_size,
             })
             .await
             .map_err(remote_stream_error)
@@ -2123,6 +2249,34 @@ impl Provider {
         self.state.lock().unwrap().host.is_some()
     }
 
+    /// Revokes the active session and waits until its host worker has released
+    /// capture and restored any changed display mode, so shutdown never leaves
+    /// a viewer-driven resolution behind. Bounded by [`CLOSE_BUDGET`].
+    pub(crate) async fn close(&self) {
+        let mut released = self.released.subscribe();
+        let deadline = tokio::time::Instant::now() + CLOSE_BUDGET;
+        loop {
+            released.borrow_and_update();
+            {
+                let state = self.state.lock().unwrap();
+                match &state.active {
+                    None => return,
+                    Some(active) => {
+                        if !active.cancel.is_cancelled() {
+                            active.revoke();
+                        }
+                    }
+                }
+            }
+            if !matches!(
+                tokio::time::timeout_at(deadline, released.changed()).await,
+                Ok(Ok(()))
+            ) {
+                return;
+            }
+        }
+    }
+
     pub(crate) fn persisted_enabled(&self) -> bool {
         let state = self.state.lock().unwrap();
         state.host.is_some() || state.access.as_ref().is_some_and(persisted_master_enabled)
@@ -2352,6 +2506,7 @@ impl Provider {
                 keyframe_requested: Arc::new(AtomicBool::new(false)),
                 backlog_signal: BacklogSignal::default(),
                 backlog_budget: DEFAULT_BACKLOG_BUDGET,
+                topology: DisplayTopology::default(),
                 #[cfg(windows)]
                 lease: _lease.clone(),
             })
@@ -2389,6 +2544,7 @@ impl Provider {
             Ok(()) => (STOP_RESTART, None),
             Err(error) => {
                 let issue = match error.kind() {
+                    io::ErrorKind::NotFound => StreamIssue::NoDisplay,
                     io::ErrorKind::Unsupported => StreamIssue::Hardware,
                     io::ErrorKind::InvalidData => StreamIssue::InvalidMedia,
                     _ if StreamIssue::from_io(&error) == StreamIssue::Interrupted => {
@@ -2402,6 +2558,7 @@ impl Provider {
                 let code = match issue {
                     StreamIssue::Interrupted => STOP_RESTART,
                     StreamIssue::Hardware => STOP_HARDWARE,
+                    StreamIssue::NoDisplay => STOP_NO_DISPLAY,
                     StreamIssue::InvalidMedia => STOP_INVALID_MEDIA,
                     _ => STOP_HOST_ERROR,
                 };
@@ -2647,7 +2804,9 @@ impl NativeClient {
             resolution_cap: settings.resolution_cap,
             target_fps: settings.target_fps,
             max_bitrate: settings.max_bitrate,
-            display_index: None,
+            host_display_mode: settings.host_display_mode,
+            display_id: settings.display_id,
+            client_monitor_size: settings.client_monitor_size,
         };
         let ready = tokio::time::timeout(OPEN_TIMEOUT, async {
             control_tx
@@ -2668,6 +2827,11 @@ impl NativeClient {
         })
         .await??;
 
+        let displays = DisplayTopology {
+            displays: ready.displays.clone(),
+            active_display_id: ready.active_display_id,
+            mode_notice: ready.mode_notice.clone(),
+        };
         let video = ViewerVideo {
             control_rx,
             media_rx,
@@ -2680,6 +2844,7 @@ impl NativeClient {
             height: ready.height,
             awaiting_idr: true,
             last_sequence: None,
+            displays: displays.clone(),
             _registration: registration,
             _transport: transport.clone(),
         };
@@ -2698,6 +2863,7 @@ impl NativeClient {
             transport,
             encoder_backend: ready.backend,
             frame_size: (ready.width, ready.height),
+            displays,
         })
     }
 }

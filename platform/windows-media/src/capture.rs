@@ -47,24 +47,39 @@ pub struct AdapterInfo {
 
 #[derive(Clone, Debug)]
 pub struct DisplayInfo {
+    /// Stable display id (trailing number of the GDI device name).
+    pub id: u32,
+    /// GDI device name, as accepted by ChangeDisplaySettingsExW (e.g. DISPLAY2).
     pub name: String,
     pub width: u32,
     pub height: u32,
+    pub refresh_hz: u32,
     pub origin: (i32, i32),
+    /// Whether this output holds the desktop origin (primary monitor).
+    pub primary: bool,
     pub color_space: i32,
     pub bits_per_color: u32,
     pub adapter: AdapterInfo,
 }
 
+/// Diagnostic text used when no active supported display exists.
+pub const NO_DISPLAY_MESSAGE: &str = "被控端当前没有可用的活动显示器（仅支持未旋转的 SDR 显示器）";
+
+struct OutputEntry {
+    info: DisplayInfo,
+    adapter: IDXGIAdapter1,
+    output: IDXGIOutput1,
+}
+
 /// Desktop Duplication on a physical D3D11 adapter. Create and use on one thread.
 ///
-/// This extraction supports a single unrotated SDR display. Capture prefers a
-/// physical D3D11 display adapter and only duplicates from a software-flagged
-/// virtual display adapter when no physical primary output exists, so the
-/// hardware bridge can stage frames onto a physical GPU encoder. There is no
-/// GDI, WARP, software-encoding, or HDR fallback; failures are returned to the
-/// session owner.
-/// An access-loss error requires opening a fresh capture after the desktop returns.
+/// Every active unrotated SDR display, physical or already-installed virtual
+/// (software-flagged adapter), can be enumerated and duplicated. Physical
+/// adapters win when the same output appears twice, so the hardware bridge can
+/// stage frames onto a physical GPU encoder. There is no GDI, WARP,
+/// software-encoding, or HDR fallback; failures are returned to the session
+/// owner. An access-loss error requires opening a fresh capture after the
+/// desktop returns.
 pub struct DesktopCapture {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -76,96 +91,143 @@ pub struct DesktopCapture {
 }
 
 impl DesktopCapture {
+    /// Duplicates the primary display (the output holding the desktop origin),
+    /// or the lowest-id display when none holds it.
     pub fn primary() -> io::Result<Self> {
-        // RustDesk Displays::new/read_and_invalidate enumerate adapters and
-        // outputs; selecting the output containing (0,0) preserves primary choice.
-        // Prefer a physical non-software display adapter first; only if the primary
-        // output lives exclusively on a software-flagged virtual display adapter
-        // (e.g. Microsoft Basic / virtual display driver) do we duplicate from it
-        // and stage frames onto a physical hardware GPU for encoding.
-        for allow_software_capture in [false, true] {
-            if let Some(capture) = Self::find_primary(allow_software_capture)? {
-                return Ok(capture);
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "no primary desktop output",
-        ))
+        let entries = Self::collect_outputs()?;
+        let index = entries
+            .iter()
+            .position(|entry| entry.info.primary)
+            .unwrap_or(0);
+        Self::open_entry(entries, index)
     }
 
-    fn find_primary(allow_software_capture: bool) -> io::Result<Option<Self>> {
+    /// Duplicates the display with the given stable id.
+    pub fn open_display(id: u32) -> io::Result<Self> {
+        let entries = Self::collect_outputs()?;
+        match entries.iter().position(|entry| entry.info.id == id) {
+            Some(index) => Self::open_entry(entries, index),
+            None => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("显示器 {id} 已不存在"),
+            )),
+        }
+    }
+
+    /// Lists every active unrotated SDR display ordered by id.
+    pub fn enumerate_displays() -> io::Result<Vec<DisplayInfo>> {
+        Ok(Self::collect_outputs()?
+            .into_iter()
+            .map(|entry| entry.info)
+            .collect())
+    }
+
+    fn open_entry(mut entries: Vec<OutputEntry>, index: usize) -> io::Result<Self> {
+        if index >= entries.len() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, NO_DISPLAY_MESSAGE));
+        }
+        let entry = entries.swap_remove(index);
+        Self::open(entry.adapter, entry.output, entry.info)
+    }
+
+    fn collect_outputs() -> io::Result<Vec<OutputEntry>> {
+        let mut entries: Vec<OutputEntry> = Vec::new();
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(capture_error)?;
-            let mut adapter_index = 0;
-            loop {
-                let adapter = match factory.EnumAdapters1(adapter_index) {
-                    Ok(adapter) => adapter,
-                    Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
-                    Err(err) => return Err(capture_error(err)),
-                };
-                adapter_index += 1;
-                let adapter_desc = adapter.GetDesc1().map_err(capture_error)?;
-                let is_software = adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
-                if is_software != allow_software_capture {
-                    continue;
-                }
-                let mut output_index = 0;
+            // Physical adapters first so a duplicated output name prefers them.
+            for allow_software_capture in [false, true] {
+                let mut adapter_index = 0;
                 loop {
-                    let output = match adapter.EnumOutputs(output_index) {
-                        Ok(output) => output,
+                    let adapter = match factory.EnumAdapters1(adapter_index) {
+                        Ok(adapter) => adapter,
                         Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
                         Err(err) => return Err(capture_error(err)),
                     };
-                    output_index += 1;
-                    let desc = output.GetDesc().map_err(capture_error)?;
-                    let rect = desc.DesktopCoordinates;
-                    if !desc.AttachedToDesktop.as_bool() || rect.left != 0 || rect.top != 0 {
+                    adapter_index += 1;
+                    let adapter_desc = adapter.GetDesc1().map_err(capture_error)?;
+                    let is_software =
+                        adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+                    if is_software != allow_software_capture {
                         continue;
                     }
-                    if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY
-                        && desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            "the media experiment requires an unrotated SDR primary display",
-                        ));
+                    let mut output_index = 0;
+                    loop {
+                        let output = match adapter.EnumOutputs(output_index) {
+                            Ok(output) => output,
+                            Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
+                            Err(err) => return Err(capture_error(err)),
+                        };
+                        output_index += 1;
+                        let desc = output.GetDesc().map_err(capture_error)?;
+                        if !desc.AttachedToDesktop.as_bool() {
+                            continue;
+                        }
+                        if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY
+                            && desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED
+                        {
+                            continue;
+                        }
+                        let Ok(color) = output
+                            .cast::<IDXGIOutput6>()
+                            .and_then(|output| output.GetDesc1())
+                        else {
+                            continue;
+                        };
+                        if color.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 {
+                            continue;
+                        }
+                        let name = utf16_name(&desc.DeviceName);
+                        if entries.iter().any(|entry| entry.info.name == name) {
+                            continue;
+                        }
+                        let rect = desc.DesktopCoordinates;
+                        // GDI reports the physical mode and desktop position;
+                        // DXGI coordinates can be DPI-virtualised, so only fall
+                        // back to them when GDI has no record.
+                        let (width, height, refresh_hz, origin) =
+                            match crate::display_mode::current_display_mode(&name) {
+                                Some(record) => (
+                                    record.mode.width,
+                                    record.mode.height,
+                                    record.mode.refresh_hz,
+                                    (record.position_x, record.position_y),
+                                ),
+                                None => (
+                                    (rect.right - rect.left).max(0) as u32,
+                                    (rect.bottom - rect.top).max(0) as u32,
+                                    0,
+                                    (rect.left, rect.top),
+                                ),
+                            };
+                        let info = DisplayInfo {
+                            id: crate::display_mode::display_id_from_device_name(&name),
+                            name,
+                            width,
+                            height,
+                            refresh_hz,
+                            origin,
+                            primary: origin == (0, 0),
+                            color_space: color.ColorSpace.0,
+                            bits_per_color: color.BitsPerColor,
+                            adapter: AdapterInfo {
+                                name: utf16_name(&adapter_desc.Description),
+                                luid: ((adapter_desc.AdapterLuid.HighPart as i64) << 32)
+                                    | adapter_desc.AdapterLuid.LowPart as i64,
+                                vendor_id: adapter_desc.VendorId,
+                                device_id: adapter_desc.DeviceId,
+                            },
+                        };
+                        entries.push(OutputEntry {
+                            info,
+                            adapter: adapter.clone(),
+                            output: output.cast().map_err(capture_error)?,
+                        });
                     }
-                    let color = output
-                        .cast::<IDXGIOutput6>()
-                        .map_err(capture_error)?
-                        .GetDesc1()
-                        .map_err(capture_error)?;
-                    if color.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            format!(
-                                "primary output must be SDR Rec.709; DXGI color space is {}",
-                                color.ColorSpace.0
-                            ),
-                        ));
-                    }
-                    let info = DisplayInfo {
-                        name: utf16_name(&desc.DeviceName),
-                        width: (rect.right - rect.left) as u32,
-                        height: (rect.bottom - rect.top) as u32,
-                        origin: (rect.left, rect.top),
-                        color_space: color.ColorSpace.0,
-                        bits_per_color: color.BitsPerColor,
-                        adapter: AdapterInfo {
-                            name: utf16_name(&adapter_desc.Description),
-                            luid: ((adapter_desc.AdapterLuid.HighPart as i64) << 32)
-                                | adapter_desc.AdapterLuid.LowPart as i64,
-                            vendor_id: adapter_desc.VendorId,
-                            device_id: adapter_desc.DeviceId,
-                        },
-                    };
-                    return Self::open(adapter, output.cast().map_err(capture_error)?, info)
-                        .map(Some);
                 }
             }
         }
-        Ok(None)
+        entries.sort_by_key(|entry| entry.info.id);
+        Ok(entries)
     }
 
     fn open(

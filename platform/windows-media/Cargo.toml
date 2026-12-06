@@ -7,6 +7,11 @@ publish = false
 license = "MIT"
 description = "Isolated RustDesk-derived Windows desktop capture for MioCube experiments"
 
+[dependencies]
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.151"
+thiserror = "2.0.18"
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "=0.62.2", features = [
     "Win32_Foundation",
@@ -15,6 +20,7 @@ windows = { version = "=0.62.2", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
     "Win32_UI_WindowsAndMessaging",
 ] }

@@ -1671,6 +1671,7 @@ impl NativeClientRuntime {
         let terminal = self.terminal.close().await;
         let web = self.web.close().await;
         let forwarding = self.forwarding.close().await;
+        self.desktop_stream.close().await;
         self.clipboard.close().await;
         self.files.close().await;
         let transport = self.stop_transport().await;
@@ -1685,6 +1686,7 @@ impl NativeClientRuntime {
         let terminal_stop = self.terminal.close().await;
         let web_stop = self.web.close().await;
         let forwarding_stop = self.forwarding.close().await;
+        self.desktop_stream.close().await;
         let clipboard_stop = self.disable_clipboard().await;
         self.clipboard.close().await;
         self.files.close().await;

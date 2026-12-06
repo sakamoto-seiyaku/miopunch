@@ -424,6 +424,9 @@ mod tests {
             resolution_cap: EncodeResolutionCap::Original,
             target_fps: TargetFps::Fps60,
             max_bitrate: MaxBitrate::Auto,
+            host_display_mode: crate::desktop_stream_wire::HostDisplayMode::KeepHost,
+            display_id: None,
+            client_monitor_size: None,
         };
         assert_eq!(
             effective_ceiling_kbps(s, 3840, 2160, Some(MemberPathKind::Direct)),
@@ -468,6 +471,9 @@ mod tests {
             resolution_cap: EncodeResolutionCap::Original,
             target_fps: TargetFps::Fps120,
             max_bitrate: MaxBitrate::Mbps10,
+            host_display_mode: crate::desktop_stream_wire::HostDisplayMode::KeepHost,
+            display_id: None,
+            client_monitor_size: None,
         };
         let mut rc =
             CongestionRateController::new(settings, 1920, 1080, Some(MemberPathKind::Direct), t0);
@@ -513,6 +519,9 @@ mod tests {
             resolution_cap: EncodeResolutionCap::Original,
             target_fps: TargetFps::Fps60,
             max_bitrate: MaxBitrate::Mbps10,
+            host_display_mode: crate::desktop_stream_wire::HostDisplayMode::KeepHost,
+            display_id: None,
+            client_monitor_size: None,
         };
         let mut rc =
             CongestionRateController::new(settings, 1920, 1080, Some(MemberPathKind::Direct), t0);
@@ -610,6 +619,9 @@ mod tests {
             resolution_cap: EncodeResolutionCap::Original,
             target_fps: TargetFps::Fps60,
             max_bitrate: MaxBitrate::Mbps10,
+            host_display_mode: crate::desktop_stream_wire::HostDisplayMode::KeepHost,
+            display_id: None,
+            client_monitor_size: None,
         };
         let mut rc =
             CongestionRateController::new(settings, 1920, 1080, Some(MemberPathKind::Direct), t0);
@@ -687,6 +699,9 @@ mod tests {
             resolution_cap: EncodeResolutionCap::Original,
             target_fps: TargetFps::Fps60,
             max_bitrate: MaxBitrate::Mbps20,
+            host_display_mode: crate::desktop_stream_wire::HostDisplayMode::KeepHost,
+            display_id: None,
+            client_monitor_size: None,
         };
         rc.on_settings_changed(t1, updated, 1920, 1080, Some(MemberPathKind::Direct));
         assert_eq!(
@@ -738,6 +753,9 @@ mod tests {
             resolution_cap: EncodeResolutionCap::Original,
             target_fps: TargetFps::Fps60,
             max_bitrate: MaxBitrate::Mbps10,
+            host_display_mode: crate::desktop_stream_wire::HostDisplayMode::KeepHost,
+            display_id: None,
+            client_monitor_size: None,
         };
         let mut rc =
             CongestionRateController::new(settings, 1920, 1080, Some(MemberPathKind::Direct), t0);

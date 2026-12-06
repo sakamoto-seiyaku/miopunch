@@ -95,6 +95,8 @@ pub(super) enum Boundary {
 pub(super) enum LocalKey {
     Grave,
     Fullscreen,
+    /// `D` key of the `Ctrl+Shift+D` host display switch hotkey.
+    Display,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,11 +104,13 @@ pub(super) enum LocalAction {
     None,
     ToggleBar,
     ToggleFullscreen,
+    NextDisplay,
 }
 
 pub(super) struct ViewerInputState {
     held: HeldControls,
     local_grave: bool,
+    local_display: bool,
     fullscreen: bool,
     bar_visible: bool,
 }
@@ -116,6 +120,7 @@ impl Default for ViewerInputState {
         Self {
             held: HeldControls::default(),
             local_grave: false,
+            local_display: false,
             fullscreen: false,
             bar_visible: true,
         }
@@ -133,14 +138,19 @@ impl ViewerInputState {
 
     /// Called before hit testing or mapping a Win32 key to a remote HID usage.
     /// The reserved grave press stays local through autorepeat and key-up,
-    /// even if Ctrl/Alt have already been released.
+    /// even if Ctrl/Alt have already been released. `Ctrl+Shift+D` follows the
+    /// same rule so the host display hotkey never leaks `D` to the remote host.
     pub fn local_key(
         &mut self,
         key: LocalKey,
         down: bool,
         repeat: bool,
         ctrl_alt: bool,
+        ctrl_shift: bool,
     ) -> Option<LocalAction> {
+        if matches!(key, LocalKey::Display) && down && !repeat {
+            self.local_display = false;
+        }
         // The break may have gone to another window after a focus change.
         if matches!(key, LocalKey::Grave) && down && !repeat {
             self.local_grave = false;
@@ -156,6 +166,16 @@ impl ViewerInputState {
             }
             LocalKey::Grave if down && ctrl_alt => Some(LocalAction::None),
             LocalKey::Grave => None,
+            LocalKey::Display if self.local_display => {
+                self.local_display = down;
+                Some(LocalAction::None)
+            }
+            LocalKey::Display if down && ctrl_shift && !repeat => {
+                self.local_display = true;
+                Some(LocalAction::NextDisplay)
+            }
+            LocalKey::Display if down && ctrl_shift => Some(LocalAction::None),
+            LocalKey::Display => None,
             LocalKey::Fullscreen if down && !repeat => Some(LocalAction::ToggleFullscreen),
             LocalKey::Fullscreen => Some(LocalAction::None),
         }
@@ -251,7 +271,7 @@ mod tests {
         let mut input = ViewerInputState::default();
         let expected = hold(&mut input);
         assert_eq!(
-            input.local_key(LocalKey::Grave, true, false, true),
+            input.local_key(LocalKey::Grave, true, false, true, false),
             Some(LocalAction::ToggleBar)
         );
         assert_eq!(
@@ -259,16 +279,56 @@ mod tests {
             expected
         );
         assert_eq!(
-            input.local_key(LocalKey::Grave, true, true, false),
+            input.local_key(LocalKey::Grave, true, true, false, false),
             Some(LocalAction::None)
         );
         assert_eq!(
-            input.local_key(LocalKey::Grave, false, false, false),
+            input.local_key(LocalKey::Grave, false, false, false, false),
             Some(LocalAction::None)
         );
-        assert_eq!(input.local_key(LocalKey::Grave, true, false, false), None);
+        assert_eq!(input.local_key(LocalKey::Grave, true, false, false, false), None);
         assert_eq!(input.key(0x35, true, false), Some(key(0x35, true)));
         assert_eq!(input.key(0x35, false, false), Some(key(0x35, false)));
+    }
+
+    #[test]
+    fn desktop_stream_ctrl_shift_d_is_local_and_never_reaches_host() {
+        let mut input = ViewerInputState::default();
+        // Plain `D` (or Ctrl+D) is ordinary remote input.
+        assert_eq!(input.local_key(LocalKey::Display, true, false, false, false), None);
+        assert_eq!(input.local_key(LocalKey::Display, false, false, false, false), None);
+        let expected = hold(&mut input);
+        assert_eq!(
+            input.local_key(LocalKey::Display, true, false, false, true),
+            Some(LocalAction::NextDisplay)
+        );
+        assert_eq!(
+            input.boundary(Boundary::LocalControl).collect::<Vec<_>>(),
+            expected
+        );
+        // Auto-repeat and key-up stay local even after Ctrl/Shift were released.
+        assert_eq!(
+            input.local_key(LocalKey::Display, true, true, false, true),
+            Some(LocalAction::None)
+        );
+        assert_eq!(
+            input.local_key(LocalKey::Display, true, true, false, false),
+            Some(LocalAction::None)
+        );
+        assert_eq!(
+            input.local_key(LocalKey::Display, false, false, false, false),
+            Some(LocalAction::None)
+        );
+        assert_eq!(input.local_key(LocalKey::Display, false, false, false, false), None);
+        // A repeat while Ctrl+Shift stay held does not cycle twice.
+        assert_eq!(
+            input.local_key(LocalKey::Display, true, false, false, true),
+            Some(LocalAction::NextDisplay)
+        );
+        assert_eq!(
+            input.local_key(LocalKey::Display, true, true, false, true),
+            Some(LocalAction::None)
+        );
     }
 
     #[test]
@@ -313,14 +373,14 @@ mod tests {
         let mut input = ViewerInputState::default();
         assert!(!input.fullscreen() && input.bar_visible());
         assert_eq!(
-            input.local_key(LocalKey::Fullscreen, true, false, false),
+            input.local_key(LocalKey::Fullscreen, true, false, false, false),
             Some(LocalAction::ToggleFullscreen)
         );
         input.set_fullscreen(true);
         assert!(input.fullscreen() && !input.bar_visible());
         let expected = hold(&mut input);
         assert_eq!(
-            input.local_key(LocalKey::Grave, true, false, true),
+            input.local_key(LocalKey::Grave, true, false, true, false),
             Some(LocalAction::ToggleBar)
         );
         assert_eq!(
@@ -330,7 +390,7 @@ mod tests {
         input.toggle_bar();
         assert!(input.fullscreen() && input.bar_visible());
         assert_eq!(
-            input.local_key(LocalKey::Grave, false, false, false),
+            input.local_key(LocalKey::Grave, false, false, false, false),
             Some(LocalAction::None)
         );
         input.toggle_bar();

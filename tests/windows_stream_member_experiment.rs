@@ -603,6 +603,7 @@ impl DesktopStreamHost for LiveSettingsHost {
                             random_access: true,
                             data,
                         },
+                        topology: None,
                     };
                     seq += 10;
                     if reconfig_tx.send(Ok(item)).await.is_err() {
@@ -675,6 +676,9 @@ async fn desktop_stream_live_update_settings_and_non_blocking_backlog_preserve_c
         resolution_cap: EncodeResolutionCap::P1080,
         target_fps: TargetFps::Fps60,
         max_bitrate: MaxBitrate::Mbps10,
+        host_display_mode: Default::default(),
+        display_id: None,
+        client_monitor_size: None,
     };
     let mut view = viewer
         .open_desktop_stream_with_settings_at(host.address(), initial_settings)
@@ -727,6 +731,9 @@ async fn desktop_stream_live_update_settings_and_non_blocking_backlog_preserve_c
         resolution_cap: EncodeResolutionCap::P720,
         target_fps: TargetFps::Fps120,
         max_bitrate: MaxBitrate::Mbps20,
+        host_display_mode: Default::default(),
+        display_id: None,
+        client_monitor_size: None,
     };
     input.update_settings(hevc_settings).await.unwrap();
     assert_eq!(
@@ -835,6 +842,9 @@ async fn desktop_stream_live_update_settings_and_non_blocking_backlog_preserve_c
         resolution_cap: EncodeResolutionCap::Original,
         target_fps: TargetFps::Fps30,
         max_bitrate: MaxBitrate::Auto,
+        host_display_mode: Default::default(),
+        display_id: None,
+        client_monitor_size: None,
     };
     input.update_settings(h264_settings).await.unwrap();
     assert_eq!(

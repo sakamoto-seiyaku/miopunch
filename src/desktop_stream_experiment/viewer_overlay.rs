@@ -5,8 +5,8 @@
 use crate::path_selection::MemberPathKind;
 
 use super::{
-    Codec, EncodeResolutionCap, MaxBitrate, StreamIssue, TargetFps, ViewerPhase, ViewerPrefs,
-    ViewerStatus,
+    Codec, DisplayDescriptor, EncodeResolutionCap, HostDisplayMode, MaxBitrate, StreamIssue,
+    TargetFps, ViewerPhase, ViewerPrefs, ViewerStatus, display_routing::short_display_label,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -208,6 +208,9 @@ pub enum OverlayHit {
     ResolutionCap(EncodeResolutionCap),
     TargetFps(TargetFps),
     MaxBitrate(MaxBitrate),
+    HostDisplayMode(HostDisplayMode),
+    /// Switch the captured host display (`DisplayDescriptor::id`).
+    Display(u32),
     ToggleVsync,
     ToggleHideFloatingButton,
     ToggleFullscreen,
@@ -218,6 +221,7 @@ pub enum OverlayHit {
 pub enum OverlayAction {
     ToggleBar,
     UpdatePrefs(ViewerPrefs),
+    SelectDisplay(u32),
     ToggleFullscreen,
     Disconnect,
 }
@@ -241,6 +245,11 @@ pub fn apply_overlay_hit(mut prefs: ViewerPrefs, hit: OverlayHit) -> OverlayActi
             prefs.max_bitrate = bitrate;
             OverlayAction::UpdatePrefs(prefs)
         }
+        OverlayHit::HostDisplayMode(mode) => {
+            prefs.host_display_mode = mode;
+            OverlayAction::UpdatePrefs(prefs)
+        }
+        OverlayHit::Display(id) => OverlayAction::SelectDisplay(id),
         OverlayHit::ToggleVsync => {
             prefs.vsync = !prefs.vsync;
             OverlayAction::UpdatePrefs(prefs)
@@ -298,6 +307,8 @@ impl OverlayLayout {
         prefs: ViewerPrefs,
         fullscreen: bool,
         telemetry_text: String,
+        displays: &[DisplayDescriptor],
+        active_display_id: Option<u32>,
     ) -> Option<Self> {
         if display == OverlayDisplay::Hidden || client_w <= 0 || client_h <= 0 {
             return None;
@@ -448,8 +459,8 @@ impl OverlayLayout {
                 );
                 place_group(
                     false,
-                    "分辨率",
-                    46,
+                    "分辨率上限",
+                    70,
                     &[
                         (
                             OverlayHit::ResolutionCap(EncodeResolutionCap::Original),
@@ -553,6 +564,42 @@ impl OverlayLayout {
                         ),
                     ],
                 );
+                place_group(
+                    true,
+                    "主机分辨率",
+                    70,
+                    &[
+                        (
+                            OverlayHit::HostDisplayMode(HostDisplayMode::KeepHost),
+                            HostDisplayMode::KeepHost.label(),
+                            72,
+                            tone_if(prefs.host_display_mode == HostDisplayMode::KeepHost),
+                        ),
+                        (
+                            OverlayHit::HostDisplayMode(HostDisplayMode::UseClient),
+                            HostDisplayMode::UseClient.label(),
+                            88,
+                            tone_if(prefs.host_display_mode == HostDisplayMode::UseClient),
+                        ),
+                    ],
+                );
+                if !displays.is_empty() {
+                    let display_labels: Vec<String> =
+                        displays.iter().map(short_display_label).collect();
+                    let display_items: Vec<(OverlayHit, &str, i32, ButtonTone)> = displays
+                        .iter()
+                        .zip(&display_labels)
+                        .map(|(display, label)| {
+                            (
+                                OverlayHit::Display(display.id),
+                                label.as_str(),
+                                112,
+                                tone_if(active_display_id == Some(display.id)),
+                            )
+                        })
+                        .collect();
+                    place_group(true, "显示器 (Ctrl+Shift+D)", 124, &display_items);
+                }
                 let vsync_label = if prefs.vsync {
                     "VSync 开"
                 } else {
@@ -651,6 +698,10 @@ pub fn format_overlay_telemetry(status: &ViewerStatus, fallback_codec: Codec) ->
             ViewerPhase::Closed => "已关闭",
         },
     };
+    let route = match status.displays.mode_notice.as_deref() {
+        Some(notice) => format!("{route} · {notice}"),
+        None => route.to_owned(),
+    };
     if let Some(issue) = status.last_issue {
         let note = match issue {
             StreamIssue::Denied => "未获授权",
@@ -661,6 +712,7 @@ pub fn format_overlay_telemetry(status: &ViewerStatus, fallback_codec: Codec) ->
             StreamIssue::HostFailed => "远端异常",
             StreamIssue::Connection => "连接失败",
             StreamIssue::Window => "窗口异常",
+            StreamIssue::NoDisplay => "被控端无可用显示器",
         };
         return format!(
             "{codec} · {fps} · {bitrate} · {dp_ms} · {rtt} · {route} · {note} | Ctrl+Alt+~"
@@ -820,6 +872,10 @@ mod tests {
         assert!(telemetry.contains("直连"));
         assert!(telemetry.contains("Ctrl+Alt+~"));
 
+        let displays = vec![
+            test_display(1, 0, 0, true),
+            test_display(2, 1920, 0, false),
+        ];
         let pill = OverlayLayout::build(
             OverlayDisplay::FloatingPill,
             1280,
@@ -828,6 +884,8 @@ mod tests {
             prefs,
             false,
             telemetry.clone(),
+            &[],
+            None,
         )
         .expect("pill layout");
         assert_eq!(pill.hit_test(10, 10), Some(OverlayHit::ToggleBar));
@@ -840,6 +898,8 @@ mod tests {
             prefs,
             false,
             telemetry,
+            &displays,
+            Some(2),
         )
         .expect("expanded bar layout");
         let expected_hits = [
@@ -861,6 +921,10 @@ mod tests {
             OverlayHit::MaxBitrate(MaxBitrate::Mbps20),
             OverlayHit::MaxBitrate(MaxBitrate::Mbps30),
             OverlayHit::MaxBitrate(MaxBitrate::Mbps50),
+            OverlayHit::HostDisplayMode(HostDisplayMode::KeepHost),
+            OverlayHit::HostDisplayMode(HostDisplayMode::UseClient),
+            OverlayHit::Display(1),
+            OverlayHit::Display(2),
             OverlayHit::ToggleVsync,
             OverlayHit::ToggleHideFloatingButton,
             OverlayHit::ToggleFullscreen,
@@ -904,5 +968,43 @@ mod tests {
             apply_overlay_hit(prefs, OverlayHit::Disconnect),
             OverlayAction::Disconnect
         );
+        // Host resolution mode is independent of the encode-resolution cap.
+        assert_eq!(
+            apply_overlay_hit(prefs, OverlayHit::HostDisplayMode(HostDisplayMode::UseClient)),
+            OverlayAction::UpdatePrefs(ViewerPrefs {
+                host_display_mode: HostDisplayMode::UseClient,
+                ..prefs
+            })
+        );
+        assert_eq!(
+            apply_overlay_hit(prefs, OverlayHit::Display(2)),
+            OverlayAction::SelectDisplay(2)
+        );
+        let active = bar
+            .buttons
+            .iter()
+            .find(|button| button.hit == OverlayHit::Display(2))
+            .expect("display button");
+        assert_eq!(active.tone, ButtonTone::Selected);
+        assert!(
+            bar.labels
+                .iter()
+                .any(|label| label.text == "主机分辨率")
+        );
+        assert!(bar.labels.iter().any(|label| label.text == "分辨率上限"));
+    }
+
+    fn test_display(id: u32, x: i32, y: i32, primary: bool) -> DisplayDescriptor {
+        DisplayDescriptor {
+            id,
+            name: format!("显示器 {id}"),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            origin_x: x,
+            origin_y: y,
+            primary,
+            device_name: format!("\\\\.\\DISPLAY{id}"),
+        }
     }
 }

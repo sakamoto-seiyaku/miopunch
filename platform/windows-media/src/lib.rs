@@ -6,7 +6,9 @@
 #[cfg(windows)]
 mod capture;
 #[cfg(windows)]
-pub use capture::{AdapterInfo, BgraFrame, CapturedFrame, DesktopCapture, DisplayInfo};
+pub use capture::{
+    AdapterInfo, BgraFrame, CapturedFrame, DesktopCapture, DisplayInfo, NO_DISPLAY_MESSAGE,
+};
 
 #[cfg(windows)]
 mod backend;
@@ -16,6 +18,15 @@ pub use backend::{
     HwDecoder, HwEncoder, HwPresenter, HwZeroCopyDecoder, PresentedFrame, PresenterInfo,
     is_device_lost,
 };
+
+mod display_mode;
+pub use display_mode::{
+    DISPLAY_RESTORE_FILE_NAME, DisplayMode, DisplayModeBackend, DisplayModeController,
+    DisplayModeError, DisplayModeRecord, DisplayRestoreStore, ModeChoice, ModeOutcome,
+    display_id_from_device_name, select_closest_mode,
+};
+#[cfg(windows)]
+pub use display_mode::{GdiDisplayModeBackend, current_display_mode};
 
 mod initial_frame;
 pub use initial_frame::{

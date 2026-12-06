@@ -48,11 +48,28 @@ fn desktop_stream_retries_wrapped_member_transport_drops_but_not_rejections() {
         STOP_HARDWARE,
         STOP_INVALID_MEDIA,
         STOP_HOST_ERROR,
+        STOP_NO_DISPLAY,
     ] {
         let rejection = remote_stream_error(ReadError::Reset(code.into()).into());
         assert!(!interrupted(&rejection), "{rejection}");
         assert!(!retry_open(&rejection.into()));
     }
+}
+
+#[test]
+fn desktop_stream_no_display_is_a_distinct_diagnostic_not_a_timeout() {
+    let missing = io::Error::new(io::ErrorKind::NotFound, "no display");
+    assert_eq!(StreamIssue::from_io(&missing), StreamIssue::NoDisplay);
+    assert_eq!(
+        issue_to_io(StreamIssue::NoDisplay, "x".into()).kind(),
+        io::ErrorKind::NotFound
+    );
+    let remote = remote_stream_error(ReadError::Reset(STOP_NO_DISPLAY.into()).into());
+    assert_eq!(
+        StreamIssue::from_error(&remote.into()),
+        StreamIssue::NoDisplay
+    );
+    assert_ne!(StreamIssue::NoDisplay, StreamIssue::Interrupted);
 }
 
 #[test]
@@ -1078,4 +1095,12 @@ async fn desktop_stream_accepts_amf_nvenc_qsv_and_rejects_software_encoders() {
 
     viewer.close().await.unwrap();
     host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn desktop_stream_provider_close_returns_at_once_without_a_session() {
+    let provider = Provider::default();
+    tokio::time::timeout(Duration::from_secs(1), provider.close())
+        .await
+        .expect("closing an idle provider must not wait");
 }

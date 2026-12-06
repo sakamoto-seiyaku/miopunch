@@ -119,6 +119,8 @@ pub enum StreamIssue {
     HostFailed,
     Connection,
     Window,
+    /// The host has no active unrotated SDR display to capture.
+    NoDisplay,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -140,11 +142,58 @@ pub enum MediaResetReason {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DisplayDescriptor {
+    /// Stable host display id (trailing number of the GDI name, e.g. 2 for DISPLAY2).
     pub id: u32,
     pub name: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub refresh_hz: u32,
+    /// Physical desktop-rectangle origin (may be negative).
+    #[serde(default)]
+    pub origin_x: i32,
+    #[serde(default)]
+    pub origin_y: i32,
     pub primary: bool,
+    /// Windows GDI device name used for display-mode changes.
+    #[serde(default)]
+    pub device_name: String,
+}
+
+/// Host display topology advertised in `HostReady` and `HostControl::DisplaysUpdated`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DisplayTopology {
+    pub displays: Vec<DisplayDescriptor>,
+    pub active_display_id: Option<u32>,
+    pub mode_notice: Option<String>,
+}
+
+/// Host display mode, independent from `EncodeResolutionCap`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostDisplayMode {
+    /// Keep the host's physical resolution; only GPU-scale the encode.
+    #[default]
+    KeepHost,
+    /// Switch the captured host display to the closest mode not larger than the
+    /// viewer window's physical monitor.
+    UseClient,
+}
+
+impl HostDisplayMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::KeepHost => "保持主机",
+            Self::UseClient => "跟随观看端",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::KeepHost => Self::UseClient,
+            Self::UseClient => Self::KeepHost,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -263,6 +312,14 @@ pub struct StreamSettings {
     pub target_fps: TargetFps,
     #[serde(default)]
     pub max_bitrate: MaxBitrate,
+    #[serde(default)]
+    pub host_display_mode: HostDisplayMode,
+    /// Requested host display id; `None` selects the primary display.
+    #[serde(default)]
+    pub display_id: Option<u32>,
+    /// Viewer window's physical monitor size, used by `HostDisplayMode::UseClient`.
+    #[serde(default)]
+    pub client_monitor_size: Option<(u32, u32)>,
 }
 
 impl StreamSettings {
@@ -272,6 +329,9 @@ impl StreamSettings {
             resolution_cap: EncodeResolutionCap::default(),
             target_fps: TargetFps::default(),
             max_bitrate: MaxBitrate::default(),
+            host_display_mode: HostDisplayMode::default(),
+            display_id: None,
+            client_monitor_size: None,
         }
     }
 }
@@ -294,7 +354,11 @@ pub struct ClientHello {
     #[serde(default)]
     pub max_bitrate: MaxBitrate,
     #[serde(default)]
-    pub display_index: Option<u32>,
+    pub host_display_mode: HostDisplayMode,
+    #[serde(default)]
+    pub display_id: Option<u32>,
+    #[serde(default)]
+    pub client_monitor_size: Option<(u32, u32)>,
 }
 
 impl ClientHello {
@@ -304,6 +368,9 @@ impl ClientHello {
             resolution_cap: self.resolution_cap,
             target_fps: self.target_fps,
             max_bitrate: self.max_bitrate,
+            host_display_mode: self.host_display_mode,
+            display_id: self.display_id,
+            client_monitor_size: self.client_monitor_size,
         }
     }
 }
@@ -319,6 +386,10 @@ pub struct HostReady {
     pub height: u32,
     #[serde(default)]
     pub displays: Vec<DisplayDescriptor>,
+    #[serde(default)]
+    pub active_display_id: Option<u32>,
+    #[serde(default)]
+    pub mode_notice: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -349,7 +420,11 @@ pub enum ViewerControl {
         #[serde(default)]
         max_bitrate: Option<MaxBitrate>,
         #[serde(default)]
-        display_index: Option<u32>,
+        host_display_mode: Option<HostDisplayMode>,
+        #[serde(default)]
+        display_id: Option<u32>,
+        #[serde(default)]
+        client_monitor_size: Option<(u32, u32)>,
     },
     PointerFallback {
         x: u16,
@@ -386,6 +461,14 @@ pub enum HostControl {
         height: Option<u32>,
     },
     KeepAlive,
+    /// Host display topology or host display mode changed.
+    DisplaysUpdated {
+        displays: Vec<DisplayDescriptor>,
+        #[serde(default)]
+        active_display_id: Option<u32>,
+        #[serde(default)]
+        mode_notice: Option<String>,
+    },
     Error {
         issue: StreamIssue,
         detail: String,
@@ -818,6 +901,8 @@ mod tests {
                 width: ready.width,
                 height: ready.height,
                 displays: Vec::new(),
+                active_display_id: None,
+                mode_notice: None,
             };
             assert_eq!(validate_host_ready(42, codec, &wire).unwrap(), ready);
             assert_eq!(ready.backend.implementation_name(codec), name);
@@ -888,6 +973,8 @@ mod tests {
             width: 3072,
             height: 1920,
             displays: Vec::new(),
+            active_display_id: None,
+            mode_notice: None,
         };
         assert!(validate_host_ready(7, Codec::Hevc, &ready).is_err());
         assert!(validate_host_ready(8, Codec::Av1, &ready).is_err());

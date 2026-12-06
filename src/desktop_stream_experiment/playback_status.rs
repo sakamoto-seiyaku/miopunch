@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::path_selection::MemberPathKind;
 
-use super::{Codec, EncoderBackend, StreamIssue, ViewerPhase, ViewerStatus};
+use super::{Codec, DisplayTopology, EncoderBackend, StreamIssue, ViewerPhase, ViewerStatus};
 
 #[derive(Default)]
 struct Playback {
@@ -55,10 +55,19 @@ impl PlaybackStatus {
             codec,
             last_issue: issue.or(state.status.last_issue),
             last_issue_at: issue.map(|_| Instant::now()).or(state.status.last_issue_at),
+            displays: if matches!(phase, ViewerPhase::Closed | ViewerPhase::Connecting) {
+                DisplayTopology::default()
+            } else {
+                state.status.displays.clone()
+            },
             ..Default::default()
         };
         state.received.clear();
         state.presented.clear();
+    }
+
+    pub(super) fn displays(&self, topology: DisplayTopology) {
+        self.0.lock().unwrap().status.displays = topology;
     }
 
     pub(super) fn ready(&self, codec: Codec, backend: Option<EncoderBackend>) {

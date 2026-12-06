@@ -9,7 +9,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use super::{Codec, EncodeResolutionCap, MaxBitrate, StreamSettings, TargetFps};
+use super::{Codec, EncodeResolutionCap, HostDisplayMode, MaxBitrate, StreamSettings, TargetFps};
 
 pub const VIEWER_PREFS_FILE_NAME: &str = "desktop-stream-viewer-prefs.json";
 
@@ -24,6 +24,14 @@ pub struct ViewerPrefs {
     pub max_bitrate: MaxBitrate,
     pub vsync: bool,
     pub hide_floating_button: bool,
+    /// Host display resolution policy (`保持主机` / `跟随观看端`), independent
+    /// of the encode-resolution cap.
+    #[serde(default)]
+    pub host_display_mode: HostDisplayMode,
+    /// Last viewer-picked host display (`None` = host primary). The host
+    /// falls back to its primary display when this one is gone.
+    #[serde(default)]
+    pub display_id: Option<u32>,
 }
 
 impl Default for ViewerPrefs {
@@ -35,6 +43,8 @@ impl Default for ViewerPrefs {
             max_bitrate: MaxBitrate::Mbps10,
             vsync: true,
             hide_floating_button: false,
+            host_display_mode: HostDisplayMode::KeepHost,
+            display_id: None,
         }
     }
 }
@@ -46,6 +56,9 @@ impl ViewerPrefs {
             resolution_cap: self.resolution_cap,
             target_fps: self.target_fps,
             max_bitrate: self.max_bitrate,
+            host_display_mode: self.host_display_mode,
+            display_id: self.display_id,
+            client_monitor_size: None,
         }
     }
 
@@ -54,6 +67,8 @@ impl ViewerPrefs {
         self.resolution_cap = settings.resolution_cap;
         self.target_fps = settings.target_fps;
         self.max_bitrate = settings.max_bitrate;
+        self.host_display_mode = settings.host_display_mode;
+        self.display_id = settings.display_id;
         self
     }
 
@@ -171,6 +186,7 @@ mod tests {
         assert_eq!(defaults.max_bitrate, MaxBitrate::Mbps10);
         assert!(defaults.vsync);
         assert!(!defaults.hide_floating_button);
+        assert_eq!(defaults.host_display_mode, HostDisplayMode::KeepHost);
         assert_eq!(defaults.stream_settings(), StreamSettings::default());
     }
 
@@ -184,6 +200,8 @@ mod tests {
             max_bitrate: MaxBitrate::Mbps30,
             vsync: false,
             hide_floating_button: true,
+            host_display_mode: HostDisplayMode::UseClient,
+            display_id: Some(2),
         };
         first.save(dir.path()).expect("save first prefs");
         assert_eq!(ViewerPrefs::load(dir.path()), first);
@@ -195,6 +213,8 @@ mod tests {
             max_bitrate: MaxBitrate::Auto,
             vsync: true,
             hide_floating_button: false,
+            host_display_mode: HostDisplayMode::KeepHost,
+            display_id: None,
         };
         second.save(dir.path()).expect("overwrite prefs atomically");
         assert_eq!(ViewerPrefs::load(dir.path()), second);
@@ -231,6 +251,19 @@ mod tests {
         assert_eq!(loaded.resolution_cap, EncodeResolutionCap::Original);
         assert_eq!(loaded.target_fps, TargetFps::Fps60);
         assert!(!loaded.hide_floating_button);
+        assert_eq!(loaded.host_display_mode, HostDisplayMode::KeepHost);
+
+        // Older files without `host_display_mode` keep loading with the default.
+        fs::write(&path, br#"{"codec": "h264", "hide_floating_button": true}"#).expect("write legacy");
+        let legacy = ViewerPrefs::load(dir.path());
+        assert_eq!(legacy.codec, Codec::H264);
+        assert_eq!(legacy.host_display_mode, HostDisplayMode::KeepHost);
+
+        fs::write(&path, br#"{"host_display_mode": "use_client"}"#).expect("write use_client");
+        assert_eq!(
+            ViewerPrefs::load(dir.path()).host_display_mode,
+            HostDisplayMode::UseClient
+        );
     }
 
     #[test]

@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use miopunch_native_probe::{
     desktop_stream_experiment::{
-        Codec, EncodeResolutionCap, EncoderBackend, MaxBitrate, StreamIssue, TargetFps,
-        ViewerPhase, ViewerPrefs, ViewerStatus,
+        Codec, EncodeResolutionCap, EncoderBackend, HostDisplayMode, MaxBitrate, StreamIssue,
+        TargetFps, ViewerPhase, ViewerPrefs, ViewerStatus, display_routing::display_label,
     },
     native_client::MemberPathKind,
 };
@@ -83,6 +83,17 @@ impl ViewState {
                     .map_or("—".into(), |ms| format!("{ms} ms")),
             ));
         }
+        if let Some(active) = self.playback.displays.active_display_id
+            && let Some(display) = self
+                .playback
+                .displays
+                .displays
+                .iter()
+                .find(|display| display.id == active)
+        {
+            line.push_str(" · ");
+            line.push_str(&display_label(display));
+        }
         if let Some(path) = self.playback.route {
             line.push_str(" · ");
             line.push_str(route_label(path));
@@ -150,6 +161,7 @@ fn issue_text(issue: StreamIssue) -> &'static str {
         StreamIssue::HostFailed => "被控设备采集或远控失败；请查看被控端诊断",
         StreamIssue::Connection => "无法连接桌面串流",
         StreamIssue::Window => "无法打开或绘制观看窗口",
+        StreamIssue::NoDisplay => "被控端当前没有可用的活动显示器",
     }
 }
 
@@ -331,6 +343,56 @@ impl Panel {
                 ))
             },
         );
+
+        // Host display resolution policy, independent of the encode cap above.
+        let host_modes = [HostDisplayMode::KeepHost, HostDisplayMode::UseClient]
+            .into_iter()
+            .fold(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(text("主机分辨率")),
+                |row, mode| {
+                    row.child(control(
+                        move || {
+                            selected_label(
+                                mode.label(),
+                                effective_prefs.get().host_display_mode == mode,
+                            )
+                        },
+                        move || {
+                            let revision = ui
+                                .state
+                                .with_untracked(|state| state.desktop_stream.prefs_revision);
+                            let mut next = effective_prefs.get_untracked();
+                            next.host_display_mode = mode;
+                            self.pending_prefs.set(Some((revision, next)));
+                            ui.send(node::Action::DesktopStream(Action::UpdatePrefs(next)));
+                        },
+                    ))
+                },
+            );
+        let host_displays = computed(move || {
+            ui.state
+                .with(|state| state.desktop_stream.playback.displays.displays.clone())
+        });
+        let active_display = computed(move || {
+            ui.state
+                .with(|state| state.desktop_stream.playback.displays.active_display_id)
+        });
+        let mode_notice = computed(move || {
+            ui.state.with(|state| {
+                state
+                    .desktop_stream
+                    .playback
+                    .displays
+                    .mode_notice
+                    .clone()
+                    .unwrap_or_default()
+            })
+        });
 
         let frame_rates = [TargetFps::Fps30, TargetFps::Fps60, TargetFps::Fps120]
             .into_iter()
@@ -528,6 +590,51 @@ impl Panel {
             ))
             .child(codecs)
             .child(resolutions)
+            .child(host_modes)
+            .child(when(
+                move || !mode_notice.with(String::is_empty),
+                move || text(move || mode_notice.get()),
+            ))
+            .child(when(
+                move || host_displays.with(|displays| displays.len() > 1),
+                move || {
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(text("主机显示器 (Ctrl+Shift+D)"))
+                        .child(each(
+                            host_displays,
+                            |display| display.id,
+                            move |display, _| {
+                                control(
+                                    move || {
+                                        display.with(|display| {
+                                            selected_label(
+                                                &display_label(display),
+                                                active_display.get() == Some(display.id),
+                                            )
+                                        })
+                                    },
+                                    move || {
+                                        let id = display.with_untracked(|display| display.id);
+                                        let revision = ui.state.with_untracked(|state| {
+                                            state.desktop_stream.prefs_revision
+                                        });
+                                        let mut next = effective_prefs.get_untracked();
+                                        next.display_id = Some(id);
+                                        self.pending_prefs.set(Some((revision, next)));
+                                        ui.send(node::Action::DesktopStream(Action::UpdatePrefs(
+                                            next,
+                                        )));
+                                    },
+                                )
+                            },
+                        ))
+                        .into_element()
+                },
+            ))
             .child(frame_rates)
             .child(bitrates)
             .child(toggles)
@@ -571,10 +678,16 @@ impl Panel {
 
 #[cfg(windows)]
 mod windows {
-    use std::{path::Path, sync::Arc, time::Instant};
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+        time::Instant,
+    };
 
     use miopunch_native_probe::{
-        desktop_stream_experiment::{PlaybackStatus, ViewerPrefsStore, WindowsMedia},
+        desktop_stream_experiment::{
+            PlaybackStatus, ViewerPrefsStore, WindowsMedia, recover_display_modes,
+        },
         native_client::{ClientError, NativeClient},
     };
     use tokio::{sync::watch, task::JoinHandle};
@@ -582,6 +695,7 @@ mod windows {
     use super::*;
 
     pub(crate) struct Controller {
+        data_dir: PathBuf,
         media: Option<WindowsMedia>,
         prefs: ViewerPrefsStore,
         running: Option<Running>,
@@ -600,7 +714,16 @@ mod windows {
     impl Controller {
         pub(crate) fn new(data_dir: &Path) -> Self {
             let prefs = ViewerPrefsStore::open(data_dir.to_path_buf());
+            // A crashed host may have left a monitor on a viewer-driven mode.
+            match recover_display_modes(data_dir) {
+                Ok(0) => {}
+                Ok(restored) => {
+                    eprintln!("MioCube restored {restored} host display mode(s) after a crash")
+                }
+                Err(error) => eprintln!("MioCube host display mode recovery failed: {error}"),
+            }
             Self {
+                data_dir: data_dir.to_path_buf(),
                 media: None,
                 prefs,
                 running: None,
@@ -642,7 +765,8 @@ mod windows {
                 return;
             }
             let result = async {
-                let host = self.media()?.capture_host(None)?;
+                let data_dir = self.data_dir.clone();
+                let host = self.media()?.capture_host(None, &data_dir)?;
                 client.restore_desktop_stream_host(host).await
             }
             .await;
@@ -662,7 +786,8 @@ mod windows {
             match action {
                 Action::HostEnabled(true) => {
                     self.restore_failed = false;
-                    let host = self.media()?.capture_host(None)?;
+                    let data_dir = self.data_dir.clone();
+                    let host = self.media()?.capture_host(None, &data_dir)?;
                     client
                         .set_desktop_stream_host_enabled(true, Some(host))
                         .await?;
@@ -861,6 +986,8 @@ mod tests {
                         max_bitrate: MaxBitrate::Mbps20,
                         vsync: true,
                         hide_floating_button: false,
+                        host_display_mode: HostDisplayMode::UseClient,
+                        display_id: None,
                     };
                     stream.prefs_revision += 1;
                     stream.playback = ViewerStatus {
@@ -984,6 +1111,7 @@ mod tests {
             "1080p · 已选",
             "30 FPS · 已选",
             "20 Mbps · 已选",
+            "跟随观看端 · 已选",
             "垂直同步 · 已开启",
             "隐藏悬浮按钮 · 已关闭",
         ] {
@@ -1106,6 +1234,8 @@ mod tests {
             max_bitrate: MaxBitrate::Mbps20,
             vsync: false,
             hide_floating_button: true,
+            host_display_mode: Default::default(),
+            display_id: None,
         };
         let ui = Ui {
             worker: WORKER.get_or_init(|| {
