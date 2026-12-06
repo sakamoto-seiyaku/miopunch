@@ -271,7 +271,9 @@ class NshWindowsOpsTests(unittest.TestCase):
 
     def test_find_desktop_input_errors_ignores_no_error_placeholder(self):
         self.assertEqual(
-            e2e._find_desktop_input_errors(["布局 v3", "最近错误：无", "最近错误: 无"]),
+            e2e._find_desktop_input_errors(
+                ["布局 v3", "最近错误：无", "最近错误: 无", "最近错误：剪贴板传输中断或超时"]
+            ),
             [],
         )
         self.assertEqual(

@@ -1707,6 +1707,10 @@ def _find_desktop_input_errors(texts: list[str]) -> list[str]:
         stripped = t.strip()
         if stripped in ("最近错误：无", "最近错误: 无", "最近错误:无", "最近错误："):
             continue
+        if stripped.startswith(("最近错误：", "最近错误:")) and any(
+            other in stripped for other in ("剪贴板", "文件", "桌面串流")
+        ):
+            continue
         if any(marker in stripped for marker in DESKTOP_INPUT_ERROR_MARKERS):
             errors.append(t)
     return errors
