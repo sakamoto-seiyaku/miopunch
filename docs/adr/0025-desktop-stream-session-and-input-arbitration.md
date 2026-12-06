@@ -8,4 +8,4 @@
 
 现行规范：[桌面串流与窗口远控](../specs/services/stream.md) · [桌面键鼠与跨屏拖放](../specs/services/input.md) · [NSH 客户端与平台宿主](../specs/client/hosts.md)。
 
-决策与实测来源：[MIOPUNCH-257](http://192.168.4.22:2080/work/projects/aa58cd82-2afc-404b-a097-58ef553c7ca4/issues/9db0ef5a-b559-4667-94cb-6a0e06e38218) · [Windows 串流原型实测](../evidence/windows-streaming-prototype/README.md)。
+决策与实测来源：[MIOPUNCH-257](http://192.168.4.22:2080/work/projects/aa58cd82-2afc-404b-a097-58ef553c7ca4/issues/9db0ef5a-b559-4667-94cb-6a0e06e38218) · [Windows 串流原型实测](../evidence/windows-streaming-prototype/README.md) · 后续低延迟与多屏演进见 [ADR 0027](0027-parsec-aligned-desktop-stream-pipeline.md)。

@@ -65,7 +65,9 @@
 - **Clipboard relay** advertises the source’s current entry for retrieval by authorized participants.
 - **Paste lease** preserves a receiver’s committed clipboard file selection across transient path switches or reconnects until completion, cancellation or access revocation.
 - **File task** tracks a transfer to a particular recipient.
-- **Desktop stream session** is a live view and input-control attachment to a peer’s desktop, distinct from a recoverable business channel and from edge-crossing desktop input.
+- **Desktop stream session** is a live view and input-control attachment to one of a peer’s desktop displays, distinct from a recoverable business channel and from edge-crossing desktop input.
+- **Host display mode** determines whether a desktop stream session leaves the host display’s physical resolution unchanged or temporarily matches the viewer’s display resolution with automatic restoration.
+- **Encode resolution cap** limits the video stream’s encoded dimensions without altering the host’s physical display mode.
 - **Remote shell session** is the remote workspace, distinct from its current terminal attachment.
 - **Product ping** is a request to the peer’s ping service.
 - **Link information** is the local view of members, sessions and their paths.
