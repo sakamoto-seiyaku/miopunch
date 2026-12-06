@@ -220,6 +220,25 @@ class CargoCacheTests(unittest.TestCase):
             self.assertIn('E0425', summary)
             self.assertIn('could not compile', summary)
 
+    def test_gate_steps_scope_rtc_probe_only_to_matching_tests_and_tools(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'tests').mkdir()
+            (root / 'tests/alpha_plain.rs').write_text('fn plain() {}\n')
+            (root / 'tests/beta_rtc.rs').write_text('#![cfg(feature = "rtc-probe")]\n')
+            (root / 'tests/gamma_helper.rs').write_text('use crate::rtc_probe;\n')
+            self.assertEqual(cache.discover_rtc_probe_tests(root), ['beta_rtc', 'gamma_helper'])
+            steps = dict(cache.gate_steps(with_windows=True, root=root))
+            self.assertIn('--tests', steps['workspace'])
+            self.assertIn('--profile', steps['rtc-probe'])
+            self.assertIn('--lib', steps['rtc-probe'])
+            self.assertIn('beta_rtc', steps['rtc-probe'])
+            self.assertIn('gamma_helper', steps['rtc-probe'])
+            self.assertNotIn('alpha_plain', steps['rtc-probe'])
+            self.assertIn('miopunch-native-tools', steps['rtc-probe-tools'])
+            self.assertIn('windows-nsh', steps)
+            self.assertIn('windows-share-shell', steps)
+
 
 if __name__ == '__main__':
     unittest.main()

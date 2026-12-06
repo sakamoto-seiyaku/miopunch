@@ -35,9 +35,9 @@ scripts and test gates do not apply by default.
   - NSH 桌面宿主：`rtk proxy python3 scripts/cargo_cache.py quick --nsh`（Windows 目标检查用 `--win`）
   - 浏览器 WASM：`rtk proxy python3 scripts/cargo_cache.py quick --wasm`
 - **合并测试与 Windows 构建**：
-  - 同特性的单测与多个集成测试合并为单次调用：`rtk proxy python3 scripts/cargo_cache.py run -- test --locked --offline --lib --test <t1> --test <t2>`
-  - Windows `MioCube-Onboarding.exe` 构建统一走：`rtk proxy python3 scripts/build_nsh_windows.py [--check | --debug | --release]`
-- **终验门禁与缓存维护**：提交前跑一次全门禁 `rtk proxy python3 scripts/cargo_cache.py gate --with-windows`；查看或主动瘦身用 `cargo_cache.py inspect` / `cargo_cache.py prune`。
+  - 同特性的单测与多个集成测试合并为单次调用：`rtk proxy python3 scripts/cargo_cache.py run -- test --locked --offline --lib --test <t1> --test <t2>`（三方依赖已在 `[profile.dev.package."*"]` 启用 `opt-level = 2`）
+  - Windows `MioCube-Onboarding.exe` 构建统一走：`rtk proxy python3 scripts/build_nsh_windows.py [--check | --debug | --release]`；**日常功能调试与回归默认用 `--debug` 增量构建，仅吞吐／帧率性能测试或终验发布时打 `--release`**
+- **终验门禁与缓存维护**：提交前跑一次全门禁 `rtk proxy python3 scripts/cargo_cache.py gate --with-windows`（`rtc-probe` 自动仅校验含该特性的库与集成测试，避免重编其余 90 个无关测试）；查看或主动瘦身用 `cargo_cache.py inspect` / `cargo_cache.py prune`。
 - **防指纹乒乓**：共享单一 `target/` 禁止源码树或路径依赖不一致的多个 worktree 交替跑 `cargo`；并行仅用于只读预研、无编译编码与只读双审，编译测试在同一工作树合并执行。
 
 ## 实施与验证

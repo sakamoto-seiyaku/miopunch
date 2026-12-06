@@ -15,16 +15,20 @@ and remote SSH Windows machines (e.g. `laptop`, `u22sz`) with identical semantic
 from __future__ import annotations
 
 import argparse
+import atexit
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path, PureWindowsPath
+import queue
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import zipfile
@@ -38,6 +42,10 @@ WSL_POWERSHELL = Path("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell
 SKIP_WIN_USERS = {"Public", "Default", "Default User", "All Users"}
 DEFAULT_INSTALL_SUBPATH = r"AppData\Local\Temp\miocube-manual-live"
 DEFAULT_PAIRS_FILE = ARTIFACTS / "tools/windows-pairs.json"
+SSH_CONTROL_DIR = Path("/tmp/miocube-ssh-cm")
+PS_RESP_PREFIX = "__MIOCUBE_PS_RESP__ "
+USE_PERSISTENT_SHELL = True
+USE_SESSION1_BRIDGE = True
 
 
 @dataclass(frozen=True)
@@ -192,6 +200,26 @@ def windows_to_wsl_path(win_path: str) -> Path:
     return Path("/mnt") / drive / rel
 
 
+def wsl_interop_env(run_wsl: Path = Path("/run/WSL")) -> dict[str, str]:
+    """Return process env with a live WSL_INTEROP socket so stale shell sockets never hit UtilAcceptVsock."""
+    env = dict(os.environ)
+    cur = env.get("WSL_INTEROP")
+    if cur and Path(cur).exists():
+        return env
+    if run_wsl.is_dir():
+        candidates = []
+        for path in run_wsl.glob("*_interop"):
+            try:
+                if not path.is_symlink():
+                    candidates.append((path.stat().st_mtime, path))
+            except OSError:
+                continue
+        if candidates:
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            env["WSL_INTEROP"] = str(candidates[0][1])
+    return env
+
+
 def detect_wsl_user_home() -> Path:
     if WSL_POWERSHELL.is_file():
         proc = subprocess.run(
@@ -200,6 +228,7 @@ def detect_wsl_user_home() -> Path:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=wsl_interop_env(),
             timeout=15,
         )
         if proc.returncode == 0:
@@ -229,8 +258,248 @@ STDIN_RUNNER_COMMAND = (
     "& ([scriptblock]::Create($s))"
 )
 
+PERSISTENT_SHELL_COMMAND = (
+    "[Console]::InputEncoding=[Text.Encoding]::UTF8;"
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+    "$OutputEncoding=[Text.Encoding]::UTF8;"
+    "$ProgressPreference='SilentlyContinue';"
+    "while($true){"
+    "$line=[Console]::In.ReadLine();"
+    "if($null -eq $line){break}"
+    "if([string]::IsNullOrWhiteSpace($line)){continue}"
+    "$req=$line|ConvertFrom-Json;"
+    "if($req.op -eq 'exit'){"
+    "try{if($global:MioS1Writer){$global:MioS1Writer.WriteLine('{\"op\":\"exit\"}')}}catch{}"
+    "try{if($global:MioS1Client){$global:MioS1Client.Dispose()}}catch{}"
+    "break}"
+    "$id=[string]$req.id;$code=0;$outBuf=New-Object Text.StringBuilder;$errBuf=New-Object Text.StringBuilder;"
+    "try{"
+    "$ErrorActionPreference='Stop';$global:LASTEXITCODE=0;"
+    "$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$req.b64));"
+    "$sb=[scriptblock]::Create($s);"
+    "foreach($it in (& $sb 2>&1)){"
+    "if($it -is [Management.Automation.ErrorRecord]){[void]$errBuf.AppendLine(($it|Out-String).TrimEnd())}"
+    "elseif($it -is [string]){[void]$outBuf.AppendLine($it)}"
+    "elseif($null -ne $it){[void]$outBuf.AppendLine(($it|Out-String).TrimEnd())}"
+    "}"
+    "if($null -ne $global:LASTEXITCODE -and [int]$global:LASTEXITCODE -ne 0){$code=[int]$global:LASTEXITCODE}"
+    "}catch{$code=1;[void]$errBuf.AppendLine(($_|Out-String).TrimEnd())}"
+    "$resp=[ordered]@{id=$id;exit=$code;"
+    "stdoutB64=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($outBuf.ToString().TrimEnd(\"`r\",\"`n\")));"
+    "stderrB64=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($errBuf.ToString().TrimEnd(\"`r\",\"`n\")))"
+    "}|ConvertTo-Json -Compress;"
+    f"[Console]::Out.WriteLine('{PS_RESP_PREFIX}'+$resp);[Console]::Out.Flush()"
+    "}"
+)
 
-def run_powershell(
+
+def ssh_control_options(control_dir: Path = SSH_CONTROL_DIR) -> list[str]:
+    """Return OpenSSH ControlMaster flags so repeated SSH commands reuse one multiplexed TCP/TLS link."""
+    try:
+        control_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(control_dir, 0o700)
+    except OSError:
+        pass
+    return [
+        "-o",
+        "ControlMaster=auto",
+        "-o",
+        f"ControlPath={control_dir}/%C",
+        "-o",
+        "ControlPersist=10m",
+    ]
+
+
+def _build_ps_command(target: WindowsTarget, ps_args: list[str]) -> list[str]:
+    if target.transport == "wsl":
+        if not WSL_POWERSHELL.is_file():
+            raise RuntimeError(f"WSL Windows PowerShell not found at {WSL_POWERSHELL}")
+        return ["rtk", "proxy", str(WSL_POWERSHELL), *ps_args]
+    assert target.ssh_host is not None
+    return [
+        "rtk",
+        "proxy",
+        "ssh",
+        *SSH_OPTIONS,
+        *ssh_control_options(),
+        "-o",
+        "ServerAliveInterval=10",
+        "-o",
+        "ServerAliveCountMax=4",
+        target.ssh_host,
+        "powershell.exe",
+        *ps_args,
+    ]
+
+
+class _PersistentPsSession:
+    """Reusable outer PowerShell process (over WSL interop or SSH ControlMaster) for a single host."""
+
+    def __init__(self, target: WindowsTarget, sta: bool) -> None:
+        self.target = target
+        self.sta = sta
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._queue: queue.Queue[str | None] | None = None
+        self._stderr_lines: list[str] = []
+
+    def _start(self) -> None:
+        encoded = base64.b64encode(PERSISTENT_SHELL_COMMAND.encode("utf-16le")).decode("ascii")
+        ps_args = ["-NoLogo", "-NoProfile", "-NonInteractive"]
+        if self.sta:
+            ps_args.append("-Sta")
+        ps_args.extend(["-EncodedCommand", encoded])
+        cmd = _build_ps_command(self.target, ps_args)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=wsl_interop_env() if self.target.transport == "wsl" else None,
+            bufsize=1,
+        )
+        out_q: queue.Queue[str | None] = queue.Queue()
+        stderr_lines: list[str] = []
+
+        def _pump_stdout() -> None:
+            assert proc.stdout is not None
+            try:
+                for line in proc.stdout:
+                    out_q.put(line)
+            finally:
+                out_q.put(None)
+
+        def _pump_stderr() -> None:
+            assert proc.stderr is not None
+            for line in proc.stderr:
+                stderr_lines.append(line)
+                if len(stderr_lines) > 200:
+                    del stderr_lines[:100]
+
+        threading.Thread(target=_pump_stdout, daemon=True).start()
+        threading.Thread(target=_pump_stderr, daemon=True).start()
+        self._proc = proc
+        self._queue = out_q
+        self._stderr_lines = stderr_lines
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._queue = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                proc.stdin.write('{"op":"exit"}\n')
+                proc.stdin.flush()
+                proc.stdin.close()
+                proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except Exception:
+                    pass
+
+    def run(self, script: str, *, timeout: int) -> subprocess.CompletedProcess[str]:
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                self.close()
+                self._start()
+            assert self._proc is not None and self._proc.stdin is not None and self._queue is not None
+            req_id = uuid.uuid4().hex[:12]
+            payload = json.dumps(
+                {
+                    "id": req_id,
+                    "op": "eval",
+                    "b64": base64.b64encode(script.encode("utf-8")).decode("ascii"),
+                },
+                separators=(",", ":"),
+            )
+            try:
+                self._proc.stdin.write(payload + "\n")
+                self._proc.stdin.flush()
+            except OSError as exc:
+                self.close()
+                raise RuntimeError(f"persistent shell write failed: {exc}") from exc
+
+            deadline = time.monotonic() + timeout
+            extra_out: list[str] = []
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.close()
+                    raise subprocess.TimeoutExpired(cmd=f"persistent-ps:{self.target.name}", timeout=timeout)
+                try:
+                    line = self._queue.get(timeout=remaining)
+                except queue.Empty:
+                    self.close()
+                    raise subprocess.TimeoutExpired(cmd=f"persistent-ps:{self.target.name}", timeout=timeout)
+                if line is None:
+                    rc = self._proc.wait(timeout=3) if self._proc is not None else 1
+                    err_txt = "".join(self._stderr_lines).strip()
+                    self.close()
+                    return subprocess.CompletedProcess(
+                        args=[self.target.name],
+                        returncode=rc if rc != 0 else 1,
+                        stdout="".join(extra_out),
+                        stderr=err_txt or "persistent PowerShell session closed unexpectedly",
+                    )
+                if line.startswith(PS_RESP_PREFIX):
+                    resp = json.loads(line[len(PS_RESP_PREFIX):])
+                    if resp.get("id") != req_id:
+                        continue
+                    stdout = base64.b64decode(resp.get("stdoutB64") or "").decode("utf-8", errors="replace")
+                    stderr = base64.b64decode(resp.get("stderrB64") or "").decode("utf-8", errors="replace")
+                    return subprocess.CompletedProcess(
+                        args=[self.target.name],
+                        returncode=int(resp.get("exit") or 0),
+                        stdout=stdout,
+                        stderr=stderr,
+                    )
+                extra_out.append(line)
+
+
+_PS_POOL_LOCK = threading.Lock()
+_PS_POOL: dict[tuple[str, bool], _PersistentPsSession] = {}
+
+
+def close_persistent_sessions() -> None:
+    with _PS_POOL_LOCK:
+        sessions = list(_PS_POOL.values())
+        _PS_POOL.clear()
+    for sess in sessions:
+        sess.close()
+    with _SSH_BRIDGE_LOCK:
+        bridges = list(_SSH_BRIDGE_POOL.values())
+        _SSH_BRIDGE_POOL.clear()
+    for bridge in bridges:
+        bridge.close()
+
+
+atexit.register(close_persistent_sessions)
+
+
+def _get_persistent_session(target: WindowsTarget, sta: bool) -> _PersistentPsSession:
+    key = (f"{target.transport}:{target.ssh_host or target.name}", sta)
+    with _PS_POOL_LOCK:
+        sess = _PS_POOL.get(key)
+        if sess is None:
+            sess = _PersistentPsSession(target, sta)
+            _PS_POOL[key] = sess
+        return sess
+
+
+def _run_powershell_oneshot(
     target: WindowsTarget,
     script: str,
     *,
@@ -245,25 +514,7 @@ def run_powershell(
     if sta:
         ps_args.append("-Sta")
     ps_args.extend(["-EncodedCommand", encoded_runner])
-    if target.transport == "wsl":
-        if not WSL_POWERSHELL.is_file():
-            raise RuntimeError(f"WSL Windows PowerShell not found at {WSL_POWERSHELL}")
-        cmd = ["rtk", "proxy", str(WSL_POWERSHELL), *ps_args]
-    else:
-        assert target.ssh_host is not None
-        cmd = [
-            "rtk",
-            "proxy",
-            "ssh",
-            *SSH_OPTIONS,
-            "-o",
-            "ServerAliveInterval=10",
-            "-o",
-            "ServerAliveCountMax=4",
-            target.ssh_host,
-            "powershell.exe",
-            *ps_args,
-        ]
+    cmd = _build_ps_command(target, ps_args)
     attempts = 3
     proc: subprocess.CompletedProcess[str] | None = None
     for attempt in range(attempts):
@@ -275,6 +526,7 @@ def run_powershell(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=wsl_interop_env() if target.transport == "wsl" else None,
                 timeout=timeout,
             )
         except subprocess.TimeoutExpired:
@@ -293,6 +545,48 @@ def run_powershell(
         time.sleep(1.5)
     assert proc is not None
     return proc
+
+
+def run_powershell(
+    target: WindowsTarget,
+    script: str,
+    *,
+    sta: bool = False,
+    timeout: int = 120,
+) -> subprocess.CompletedProcess[str]:
+    # Win32-OpenSSH wraps `cmd.exe /c powershell.exe` in a ConPTY that stops flushing
+    # stdin after line 0, so persistent outer shells are used for WSL (`main`) while
+    # SSH targets multiplex over OpenSSH ControlMaster (and use `_SshSession1Bridge`
+    # over `ssh -W` for sub-5ms persistent Session-1 calls).
+    if not USE_PERSISTENT_SHELL or target.transport != "wsl":
+        return _run_powershell_oneshot(target, script, sta=sta, timeout=timeout)
+    attempts = 3
+    last_proc: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(attempts):
+        sess = _get_persistent_session(target, sta)
+        try:
+            proc = sess.run(script, timeout=timeout)
+        except (subprocess.TimeoutExpired, RuntimeError):
+            sess.close()
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(1.0)
+            continue
+        last_proc = proc
+        transient_ssh = target.transport == "ssh" and (
+            proc.returncode == 255 or "closed unexpectedly" in (proc.stderr or "")
+        )
+        transient_wsl = (
+            target.transport == "wsl"
+            and proc.returncode != 0
+            and ("UtilAcceptVsock" in (proc.stderr or "") or "closed unexpectedly" in (proc.stderr or ""))
+        )
+        if (not transient_ssh and not transient_wsl) or attempt + 1 >= attempts:
+            return proc
+        sess.close()
+        time.sleep(1.0)
+    assert last_proc is not None
+    return last_proc
 
 
 def run_powershell_json(target: WindowsTarget, script: str, *, sta: bool = False, timeout: int = 120) -> dict:
@@ -463,7 +757,7 @@ $zipPath = Join-Path $env:LOCALAPPDATA ('Temp\\miocube-stage-' + [guid]::NewGuid
             timeout=30,
         )
         remote_zip = prep["zipPath"].replace("\\", "/")
-        scp_cmd = ["rtk", "proxy", "scp", *SSH_OPTIONS, str(bundle), f"{target.ssh_host}:{remote_zip}"]
+        scp_cmd = ["rtk", "proxy", "scp", *SSH_OPTIONS, *ssh_control_options(), str(bundle), f"{target.ssh_host}:{remote_zip}"]
         scp = subprocess.run(scp_cmd, capture_output=True, text=True, timeout=300)
         if scp.returncode != 0:
             raise RuntimeError(f"[{target.name}] scp failed: {scp.stderr.strip()}")
@@ -637,7 +931,7 @@ if (-not $latest) {{
         latestPanicUtc = $latestPanicUtc
         lines = @()
     }} | ConvertTo-Json -Compress
-    exit 0
+    return
 }}
 $fs = [IO.File]::Open($latest.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
 $sr = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)
@@ -826,29 +1120,14 @@ def run_doctor(bindings: list[HostBinding], *, wait_direct: int) -> dict:
     return last
 
 
-def exec_ps_on_host(
+def _exec_ps_oneshot_session1(
     target: WindowsTarget,
     body: str,
     *,
-    session1: bool,
     sta: bool,
     timeout: int,
 ) -> dict:
-    # Stage with UTF-8 BOM (`utf-8-sig`) so Windows PowerShell 5.1 preserves CJK literals.
     payload_b64 = base64.b64encode(body.encode("utf-8-sig")).decode("ascii")
-    if not session1:
-        runner = f"""
-$tmpPs1 = Join-Path $env:LOCALAPPDATA ('Temp\\miocube-exec-' + [guid]::NewGuid().ToString('N') + '.ps1')
-[IO.File]::WriteAllBytes($tmpPs1, [Convert]::FromBase64String({ps_quote(payload_b64)}))
-try {{
-    $out = & powershell.exe -NoLogo -NoProfile {'-Sta' if sta else ''} -ExecutionPolicy Bypass -File $tmpPs1 2>&1 | Out-String
-    [ordered]@{{ host = {ps_quote(target.name)}; exit = $LASTEXITCODE; output = $out.TrimEnd() }} | ConvertTo-Json -Compress
-}} finally {{
-    Remove-Item -LiteralPath $tmpPs1 -Force -ErrorAction SilentlyContinue
-}}
-"""
-        return run_powershell_json(target, runner, sta=sta, timeout=timeout + 15)
-
     task_name = "miocube-ps-" + uuid.uuid4().hex[:12]
     runner = f"""
 $stem = Join-Path $env:LOCALAPPDATA ('Temp\\miocube-s1ps-' + [guid]::NewGuid().ToString('N'))
@@ -890,7 +1169,7 @@ try {{
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($sw.Elapsed.TotalSeconds -lt {int(timeout)}) {{
         if (Test-Path -LiteralPath $codeFile) {{ break }}
-        Start-Sleep -Milliseconds 200
+        Start-Sleep -Milliseconds 150
     }}
     if (-not (Test-Path -LiteralPath $codeFile)) {{
         try {{ $task.Stop(0) }} catch {{}}
@@ -913,16 +1192,631 @@ try {{
     return run_powershell_json(target, runner, timeout=timeout + 20)
 
 
+def build_session1_worker_ps(pipe_name: str) -> str:
+    """Run-scoped Session-1 -Sta PowerShell bridge over a 1-to-1 user-ACL Named Pipe.
+
+    Exits immediately on pipe EOF or `{"op":"exit"}` so no background daemon persists
+    after the driving Python command finishes.
+    """
+    return (
+        build_ui_helpers_ps()
+        + f"""
+Add-Type -AssemblyName System.Core
+$pipeName = {ps_quote(pipe_name)}
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+$pipeSec = New-Object System.IO.Pipes.PipeSecurity
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$rule = New-Object System.IO.Pipes.PipeAccessRule(
+    $me,
+    [System.IO.Pipes.PipeAccessRights]::FullControl,
+    [System.Security.AccessControl.AccessControlType]::Allow
+)
+$pipeSec.AddAccessRule($rule)
+$sessionId = (Get-Process -Id $PID).SessionId
+$server = New-Object System.IO.Pipes.NamedPipeServerStream(
+    $pipeName,
+    [System.IO.Pipes.PipeDirection]::InOut,
+    1,
+    [System.IO.Pipes.PipeTransmissionMode]::Byte,
+    [System.IO.Pipes.PipeOptions]::Asynchronous,
+    65536,
+    65536,
+    $pipeSec
+)
+try {{
+    $ar = $server.BeginWaitForConnection($null, $null)
+    if (-not $ar.AsyncWaitHandle.WaitOne(30000)) {{
+        return
+    }}
+    $server.EndWaitForConnection($ar)
+    $sr = New-Object System.IO.StreamReader($server, $utf8, $false, 65536, $true)
+    $sw = New-Object System.IO.StreamWriter($server, $utf8, 65536, $true)
+    $sw.NewLine = "`n"
+    $sw.AutoFlush = $true
+    try {{
+        $hello = [ordered]@{{ ready = $true; pid = $PID; sessionId = $sessionId; pipeName = $pipeName }} | ConvertTo-Json -Compress
+        $sw.WriteLine($hello)
+        while ($true) {{
+            $reqLine = $sr.ReadLine()
+            if ($null -eq $reqLine) {{ break }}
+            if ([string]::IsNullOrWhiteSpace($reqLine)) {{ continue }}
+            $req = $reqLine | ConvertFrom-Json
+            $op = [string]$req.op
+            if ($op -eq 'exit') {{ break }}
+            $reqId = [string]$req.id
+            $exitCode = 0
+            $outBuf = New-Object System.Text.StringBuilder
+            $errBuf = New-Object System.Text.StringBuilder
+            try {{
+                $ErrorActionPreference = 'Stop'
+                $global:LASTEXITCODE = 0
+                $scriptText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$req.b64))
+                $sb = [scriptblock]::Create($scriptText)
+                foreach ($item in (& $sb 2>&1)) {{
+                    if ($item -is [System.Management.Automation.ErrorRecord]) {{
+                        [void]$errBuf.AppendLine(($item | Out-String).TrimEnd())
+                    }} elseif ($item -is [string]) {{
+                        [void]$outBuf.AppendLine($item)
+                    }} elseif ($null -ne $item) {{
+                        [void]$outBuf.AppendLine(($item | Out-String).TrimEnd())
+                    }}
+                }}
+                if ($null -ne $global:LASTEXITCODE -and [int]$global:LASTEXITCODE -ne 0) {{
+                    $exitCode = [int]$global:LASTEXITCODE
+                }}
+            }} catch {{
+                $exitCode = 1
+                [void]$errBuf.AppendLine(($_ | Out-String).TrimEnd())
+            }}
+            $resp = [ordered]@{{
+                id = $reqId
+                pid = $PID
+                sessionId = $sessionId
+                exit = $exitCode
+                stdoutB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($outBuf.ToString().TrimEnd("`r", "`n")))
+                stderrB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($errBuf.ToString().TrimEnd("`r", "`n")))
+            }} | ConvertTo-Json -Compress
+            $sw.WriteLine($resp)
+        }}
+    }} finally {{
+        $sr.Dispose()
+        $sw.Dispose()
+    }}
+}} finally {{
+    try {{ $server.Dispose() }} catch {{}}
+    if ($PSCommandPath) {{
+        Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+    }}
+}}
+"""
+    )
+
+
+def build_session1_bridge_open_ps(pipe_name: str) -> str:
+    """Outer PS snippet that opens (or reuses) the 1-to-1 Session-1 Named Pipe bridge for this run."""
+    worker_b64 = base64.b64encode(build_session1_worker_ps(pipe_name).encode("utf-8-sig")).decode("ascii")
+    task_name = "miocube-s1run-" + uuid.uuid4().hex[:10]
+    return f"""
+if ($global:MioS1Client -and $global:MioS1Client.IsConnected) {{
+    [ordered]@{{ ready = $true; reused = $true; pid = $global:MioS1Pid; sessionId = $global:MioS1SessionId }} | ConvertTo-Json -Compress
+    return
+}}
+Add-Type -AssemblyName System.Core
+$pipeName = {ps_quote(pipe_name)}
+$workerPath = Join-Path $env:LOCALAPPDATA ('Temp\\miocube-s1run-' + $pipeName + '.ps1')
+[IO.File]::WriteAllBytes($workerPath, [Convert]::FromBase64String({ps_quote(worker_b64)}))
+$scheduler = New-Object -ComObject Schedule.Service
+$scheduler.Connect()
+$folder = $scheduler.GetFolder('\\')
+$def = $scheduler.NewTask(0)
+$def.Principal.UserId = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$def.Principal.LogonType = 3
+$def.Principal.RunLevel = 0
+$def.Settings.DisallowStartIfOnBatteries = $false
+$def.Settings.StopIfGoingOnBatteries = $false
+$def.Settings.ExecutionTimeLimit = 'PT0S'
+$action = $def.Actions.Create(0)
+$action.Path = Join-Path $env:WINDIR 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+$action.Arguments = '-NoLogo -NoProfile -Sta -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $workerPath + '"'
+$taskName = {ps_quote(task_name)}
+$task = $folder.RegisterTaskDefinition($taskName, $def, 2, $null, $null, 3, $null)
+try {{
+    $null = $task.Run($null)
+}} finally {{
+    try {{ $folder.DeleteTask($taskName, 0) }} catch {{}}
+}}
+$client = $null
+$swBoot = [Diagnostics.Stopwatch]::StartNew()
+while ($swBoot.Elapsed.TotalSeconds -lt 15) {{
+    $cand = New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipeName, [System.IO.Pipes.PipeDirection]::InOut)
+    try {{
+        $cand.Connect(250)
+        $client = $cand
+        break
+    }} catch {{
+        $cand.Dispose()
+        Start-Sleep -Milliseconds 100
+    }}
+}}
+if ($null -eq $client) {{
+    Remove-Item -LiteralPath $workerPath -Force -ErrorAction SilentlyContinue
+    throw "failed to connect to run-scoped Session-1 bridge on $pipeName"
+}}
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+$reader = New-Object System.IO.StreamReader($client, $utf8, $false, 65536, $true)
+$writer = New-Object System.IO.StreamWriter($client, $utf8, 65536, $true)
+$writer.NewLine = "`n"
+$writer.AutoFlush = $true
+$helloTask = $reader.ReadLineAsync()
+if (-not $helloTask.Wait(15000)) {{
+    $client.Dispose()
+    throw 'timed out waiting for Session-1 bridge handshake'
+}}
+$hello = $helloTask.Result | ConvertFrom-Json
+$global:MioS1Client = $client
+$global:MioS1Reader = $reader
+$global:MioS1Writer = $writer
+$global:MioS1Pid = $hello.pid
+$global:MioS1SessionId = $hello.sessionId
+[ordered]@{{ ready = $true; reused = $false; pid = $hello.pid; sessionId = $hello.sessionId; pipeName = $pipeName }} | ConvertTo-Json -Compress
+"""
+
+
+def build_session1_bridge_eval_ps(body_b64: str, timeout_seconds: int) -> str:
+    """Tiny outer PS snippet forwarding one eval payload over the already-open Session-1 pipe."""
+    req_id = uuid.uuid4().hex[:12]
+    req_json = json.dumps({"id": req_id, "op": "eval", "b64": body_b64}, separators=(",", ":"))
+    return f"""
+if (-not $global:MioS1Client -or -not $global:MioS1Client.IsConnected) {{
+    throw 'S1_BRIDGE_DISCONNECTED'
+}}
+$timeoutMs = {int(max(5, timeout_seconds) * 1000)}
+$global:MioS1Writer.WriteLine({ps_quote(req_json)})
+$readTask = $global:MioS1Reader.ReadLineAsync()
+if (-not $readTask.Wait($timeoutMs)) {{
+    try {{ if ($global:MioS1Pid) {{ Stop-Process -Id $global:MioS1Pid -Force -ErrorAction SilentlyContinue }} }} catch {{}}
+    try {{ $global:MioS1Client.Dispose() }} catch {{}}
+    $global:MioS1Client = $null
+    throw "Session-1 bridge request timed out after {int(timeout_seconds)}s"
+}}
+$respLine = $readTask.Result
+if ([string]::IsNullOrWhiteSpace($respLine)) {{
+    try {{ $global:MioS1Client.Dispose() }} catch {{}}
+    $global:MioS1Client = $null
+    throw 'S1_BRIDGE_DISCONNECTED'
+}}
+Write-Output $respLine
+"""
+
+
+def build_ssh_session1_tcp_worker_ps(port_file: str, auth_token: str) -> str:
+    """Run-scoped Session-1 -Sta PowerShell bridge over 127.0.0.1:0 + single-use token (for `ssh -W`).
+
+    Accepts exactly one authenticated client connection, serves eval JSON lines, and
+    exits immediately on EOF or `{"op":"exit"}` with zero background residue.
+    """
+    return (
+        build_ui_helpers_ps()
+        + f"""
+$portFile = {ps_quote(port_file)}
+$authToken = {ps_quote(auth_token)}
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+$sessionId = (Get-Process -Id $PID).SessionId
+$listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+$listener.Start()
+$port = $listener.LocalEndpoint.Port
+[IO.File]::WriteAllText($portFile, [string]$port, [System.Text.Encoding]::ASCII)
+try {{
+    $acceptTask = $listener.AcceptTcpClientAsync()
+    if (-not $acceptTask.Wait(20000)) {{
+        return
+    }}
+    $client = $acceptTask.Result
+    $listener.Stop()
+    try {{
+        $client.NoDelay = $true
+        $stream = $client.GetStream()
+        $sr = New-Object System.IO.StreamReader($stream, $utf8, $false, 65536, $true)
+        $sw = New-Object System.IO.StreamWriter($stream, $utf8, 65536, $true)
+        $sw.NewLine = "`n"
+        $sw.AutoFlush = $true
+        try {{
+            $authLine = $sr.ReadLine()
+            if ($null -eq $authLine) {{ return }}
+            $auth = $authLine | ConvertFrom-Json
+            if ([string]$auth.token -ne $authToken) {{ return }}
+            $hello = [ordered]@{{ ready = $true; pid = $PID; sessionId = $sessionId; port = $port }} | ConvertTo-Json -Compress
+            $sw.WriteLine($hello)
+            while ($true) {{
+                $reqLine = $sr.ReadLine()
+                if ($null -eq $reqLine) {{ break }}
+                if ([string]::IsNullOrWhiteSpace($reqLine)) {{ continue }}
+                $req = $reqLine | ConvertFrom-Json
+                $op = [string]$req.op
+                if ($op -eq 'exit') {{ break }}
+                $reqId = [string]$req.id
+                $exitCode = 0
+                $outBuf = New-Object System.Text.StringBuilder
+                $errBuf = New-Object System.Text.StringBuilder
+                try {{
+                    $ErrorActionPreference = 'Stop'
+                    $global:LASTEXITCODE = 0
+                    $scriptText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$req.b64))
+                    $sb = [scriptblock]::Create($scriptText)
+                    foreach ($item in (& $sb 2>&1)) {{
+                        if ($item -is [System.Management.Automation.ErrorRecord]) {{
+                            [void]$errBuf.AppendLine(($item | Out-String).TrimEnd())
+                        }} elseif ($item -is [string]) {{
+                            [void]$outBuf.AppendLine($item)
+                        }} elseif ($null -ne $item) {{
+                            [void]$outBuf.AppendLine(($item | Out-String).TrimEnd())
+                        }}
+                    }}
+                    if ($null -ne $global:LASTEXITCODE -and [int]$global:LASTEXITCODE -ne 0) {{
+                        $exitCode = [int]$global:LASTEXITCODE
+                    }}
+                }} catch {{
+                    $exitCode = 1
+                    [void]$errBuf.AppendLine(($_ | Out-String).TrimEnd())
+                }}
+                $resp = [ordered]@{{
+                    id = $reqId
+                    pid = $PID
+                    sessionId = $sessionId
+                    exit = $exitCode
+                    stdoutB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($outBuf.ToString().TrimEnd("`r", "`n")))
+                    stderrB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($errBuf.ToString().TrimEnd("`r", "`n")))
+                }} | ConvertTo-Json -Compress
+                $sw.WriteLine($resp)
+            }}
+        }} finally {{
+            $sr.Dispose()
+            $sw.Dispose()
+        }}
+    }} finally {{
+        try {{ $client.Close() }} catch {{}}
+    }}
+}} finally {{
+    try {{ $listener.Stop() }} catch {{}}
+    Remove-Item -LiteralPath $portFile -Force -ErrorAction SilentlyContinue
+    if ($PSCommandPath) {{
+        Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+    }}
+}}
+"""
+    )
+
+
+class _SshSession1Bridge:
+    """Direct `ssh -W 127.0.0.1:<port>` tunnel to a run-scoped Session-1 -Sta worker (~4ms RTT)."""
+
+    def __init__(self, target: WindowsTarget) -> None:
+        self.target = target
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._queue: queue.Queue[str | None] | None = None
+        self._stderr_lines: list[str] = []
+        self.pid: int | None = None
+        self.session_id: int | None = None
+
+    def _is_alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._queue = None
+        self.pid = None
+        self.session_id = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                proc.stdin.write('{"op":"exit"}\n')
+                proc.stdin.flush()
+                proc.stdin.close()
+                proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except Exception:
+                    pass
+
+    def ensure_open(self, *, timeout: int = 30) -> dict:
+        with self._lock:
+            if self._is_alive():
+                return {
+                    "host": self.target.name,
+                    "ready": True,
+                    "reused": True,
+                    "pid": self.pid,
+                    "sessionId": self.session_id,
+                }
+            self.close()
+            assert self.target.ssh_host is not None
+            run_id = uuid.uuid4().hex[:12]
+            auth_token = uuid.uuid4().hex
+            # Resolve %LOCALAPPDATA%\Temp paths on target, stage worker script, and launch once in Session 1.
+            placeholder_port = f"__MIOCUBE_PORT_FILE_{run_id}__"
+            worker_template = build_ssh_session1_tcp_worker_ps(placeholder_port, auth_token)
+            worker_b64 = base64.b64encode(worker_template.encode("utf-8")).decode("ascii")
+            task_name = "miocube-s1tcp-" + run_id[:10]
+            boot_ps = f"""
+$stem = Join-Path $env:LOCALAPPDATA ('Temp\\miocube-s1tcp-' + {ps_quote(run_id)})
+$workerPath = $stem + '.ps1'
+$portFile = $stem + '.port'
+Remove-Item -LiteralPath $portFile -Force -ErrorAction SilentlyContinue
+$body = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String({ps_quote(worker_b64)}))
+$body = $body.Replace({ps_quote(placeholder_port)}, $portFile.Replace("'", "''"))
+[IO.File]::WriteAllText($workerPath, $body, (New-Object System.Text.UTF8Encoding($true)))
+$scheduler = New-Object -ComObject Schedule.Service
+$scheduler.Connect()
+$folder = $scheduler.GetFolder('\\')
+$def = $scheduler.NewTask(0)
+$def.Principal.UserId = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$def.Principal.LogonType = 3
+$def.Principal.RunLevel = 0
+$def.Settings.DisallowStartIfOnBatteries = $false
+$def.Settings.StopIfGoingOnBatteries = $false
+$def.Settings.ExecutionTimeLimit = 'PT0S'
+$action = $def.Actions.Create(0)
+$action.Path = Join-Path $env:WINDIR 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+$action.Arguments = '-NoLogo -NoProfile -Sta -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $workerPath + '"'
+$taskName = {ps_quote(task_name)}
+$task = $folder.RegisterTaskDefinition($taskName, $def, 2, $null, $null, 3, $null)
+try {{
+    $null = $task.Run($null)
+}} finally {{
+    try {{ $folder.DeleteTask($taskName, 0) }} catch {{}}
+}}
+$sw = [Diagnostics.Stopwatch]::StartNew()
+while ($sw.Elapsed.TotalSeconds -lt 15) {{
+    if (Test-Path -LiteralPath $portFile) {{
+        $txt = (Get-Content -LiteralPath $portFile -Raw -ErrorAction SilentlyContinue)
+        if ($txt -and $txt.Trim() -match '^\\d+$') {{
+            [ordered]@{{ port = [int]$txt.Trim() }} | ConvertTo-Json -Compress
+            return
+        }}
+    }}
+    Start-Sleep -Milliseconds 100
+}}
+Remove-Item -LiteralPath $workerPath,$portFile -Force -ErrorAction SilentlyContinue
+throw 'Session-1 TCP bridge did not publish a loopback port within 15s'
+"""
+            boot = run_powershell_json(self.target, boot_ps, timeout=timeout)
+            port = int(boot["port"])
+            cmd = [
+                "rtk",
+                "proxy",
+                "ssh",
+                *SSH_OPTIONS,
+                *ssh_control_options(),
+                "-o",
+                "ServerAliveInterval=10",
+                "-o",
+                "ServerAliveCountMax=4",
+                "-W",
+                f"127.0.0.1:{port}",
+                self.target.ssh_host,
+            ]
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+            out_q: queue.Queue[str | None] = queue.Queue()
+            stderr_lines: list[str] = []
+
+            def _pump_stdout() -> None:
+                assert proc.stdout is not None
+                try:
+                    for line in proc.stdout:
+                        out_q.put(line)
+                finally:
+                    out_q.put(None)
+
+            def _pump_stderr() -> None:
+                assert proc.stderr is not None
+                for line in proc.stderr:
+                    stderr_lines.append(line)
+                    if len(stderr_lines) > 200:
+                        del stderr_lines[:100]
+
+            threading.Thread(target=_pump_stdout, daemon=True).start()
+            threading.Thread(target=_pump_stderr, daemon=True).start()
+            self._proc = proc
+            self._queue = out_q
+            self._stderr_lines = stderr_lines
+
+            assert proc.stdin is not None
+            proc.stdin.write(json.dumps({"token": auth_token}, separators=(",", ":")) + "\n")
+            proc.stdin.flush()
+            try:
+                hello_line = out_q.get(timeout=min(15, timeout))
+            except queue.Empty as exc:
+                self.close()
+                raise RuntimeError(f"[{self.target.name}] timed out waiting for ssh -W Session-1 handshake") from exc
+            if not hello_line:
+                err_txt = "".join(stderr_lines).strip()
+                self.close()
+                raise RuntimeError(f"[{self.target.name}] ssh -W Session-1 bridge closed during handshake: {err_txt}")
+            hello = json.loads(hello_line)
+            if not hello.get("ready"):
+                self.close()
+                raise RuntimeError(f"[{self.target.name}] unexpected Session-1 handshake: {hello!r}")
+            self.pid = hello.get("pid")
+            self.session_id = hello.get("sessionId")
+            return {
+                "host": self.target.name,
+                "ready": True,
+                "reused": False,
+                "pid": self.pid,
+                "sessionId": self.session_id,
+            }
+
+    def eval_script(self, body: str, *, timeout: int) -> dict:
+        self.ensure_open(timeout=max(30, timeout))
+        with self._lock:
+            assert self._proc is not None and self._proc.stdin is not None and self._queue is not None
+            req_id = uuid.uuid4().hex[:12]
+            req = json.dumps(
+                {
+                    "id": req_id,
+                    "op": "eval",
+                    "b64": base64.b64encode(body.encode("utf-8")).decode("ascii"),
+                },
+                separators=(",", ":"),
+            )
+            try:
+                self._proc.stdin.write(req + "\n")
+                self._proc.stdin.flush()
+            except OSError as exc:
+                self.close()
+                raise RuntimeError(f"[{self.target.name}] Session-1 bridge write failed: {exc}") from exc
+
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.close()
+                    raise RuntimeError(f"[{self.target.name}] Session-1 bridge request timed out after {timeout}s")
+                try:
+                    line = self._queue.get(timeout=remaining)
+                except queue.Empty as exc:
+                    self.close()
+                    raise RuntimeError(f"[{self.target.name}] Session-1 bridge request timed out after {timeout}s") from exc
+                if line is None:
+                    err_txt = "".join(self._stderr_lines).strip()
+                    self.close()
+                    raise RuntimeError(f"[{self.target.name}] Session-1 bridge closed unexpectedly: {err_txt}")
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                resp = json.loads(line)
+                if resp.get("id") != req_id:
+                    continue
+                return {
+                    "host": self.target.name,
+                    "exit": int(resp.get("exit") or 0),
+                    "stdout": base64.b64decode(resp.get("stdoutB64") or "").decode("utf-8", errors="replace"),
+                    "stderr": base64.b64decode(resp.get("stderrB64") or "").decode("utf-8", errors="replace"),
+                    "workerPid": resp.get("pid"),
+                    "sessionId": resp.get("sessionId"),
+                }
+
+
+_SSH_BRIDGE_LOCK = threading.Lock()
+_SSH_BRIDGE_POOL: dict[str, _SshSession1Bridge] = {}
+
+
+def _get_ssh_bridge(target: WindowsTarget) -> _SshSession1Bridge:
+    key = target.ssh_host or target.name
+    with _SSH_BRIDGE_LOCK:
+        bridge = _SSH_BRIDGE_POOL.get(key)
+        if bridge is None:
+            bridge = _SshSession1Bridge(target)
+            _SSH_BRIDGE_POOL[key] = bridge
+        return bridge
+
+
+def ensure_session1_bridge(target: WindowsTarget, *, timeout: int = 30) -> dict:
+    """Ensure the current Python process has an open run-scoped Session-1 bridge to `target`."""
+    if target.transport == "ssh":
+        return _get_ssh_bridge(target).ensure_open(timeout=timeout)
+    pipe_name = "MioCube.OpsRun." + uuid.uuid4().hex[:12]
+    data = run_powershell_json(target, build_session1_bridge_open_ps(pipe_name), timeout=timeout)
+    return {
+        "host": target.name,
+        "ready": bool(data.get("ready")),
+        "reused": bool(data.get("reused")),
+        "pid": data.get("pid"),
+        "sessionId": data.get("sessionId"),
+    }
+
+
+def exec_ps_on_host(
+    target: WindowsTarget,
+    body: str,
+    *,
+    session1: bool,
+    sta: bool,
+    timeout: int,
+    use_bridge: bool = True,
+) -> dict:
+    # Stage with UTF-8 BOM (`utf-8-sig`) so Windows PowerShell 5.1 preserves CJK literals.
+    payload_b64 = base64.b64encode(body.encode("utf-8-sig")).decode("ascii")
+    if not session1:
+        runner = f"""
+$tmpPs1 = Join-Path $env:LOCALAPPDATA ('Temp\\miocube-exec-' + [guid]::NewGuid().ToString('N') + '.ps1')
+[IO.File]::WriteAllBytes($tmpPs1, [Convert]::FromBase64String({ps_quote(payload_b64)}))
+try {{
+    $out = & powershell.exe -NoLogo -NoProfile {'-Sta' if sta else ''} -ExecutionPolicy Bypass -File $tmpPs1 2>&1 | Out-String
+    [ordered]@{{ host = {ps_quote(target.name)}; exit = $LASTEXITCODE; output = $out.TrimEnd() }} | ConvertTo-Json -Compress
+}} finally {{
+    Remove-Item -LiteralPath $tmpPs1 -Force -ErrorAction SilentlyContinue
+}}
+"""
+        return run_powershell_json(target, runner, sta=sta, timeout=timeout + 15)
+
+    if use_bridge and USE_PERSISTENT_SHELL and USE_SESSION1_BRIDGE:
+        if target.transport == "ssh":
+            bridge = _get_ssh_bridge(target)
+            for attempt in range(2):
+                try:
+                    return bridge.eval_script(body, timeout=timeout)
+                except RuntimeError as exc:
+                    if "timed out" in str(exc).lower():
+                        raise
+                    bridge.close()
+                    if attempt >= 1:
+                        break
+        else:
+            body_utf8_b64 = base64.b64encode(body.encode("utf-8")).decode("ascii")
+            eval_ps = build_session1_bridge_eval_ps(body_utf8_b64, timeout)
+            for attempt in range(2):
+                try:
+                    raw = run_powershell_json(target, eval_ps, timeout=timeout + 20)
+                    return {
+                        "host": target.name,
+                        "exit": int(raw.get("exit") or 0),
+                        "stdout": base64.b64decode(raw.get("stdoutB64") or "").decode("utf-8", errors="replace"),
+                        "stderr": base64.b64decode(raw.get("stderrB64") or "").decode("utf-8", errors="replace"),
+                        "workerPid": raw.get("pid"),
+                        "sessionId": raw.get("sessionId"),
+                    }
+                except RuntimeError as exc:
+                    if "timed out" in str(exc).lower():
+                        raise
+                    if attempt >= 1:
+                        break
+                    ensure_session1_bridge(target, timeout=30)
+    return _exec_ps_oneshot_session1(target, body, sta=sta, timeout=timeout)
+
+
 def build_ui_helpers_ps() -> str:
     return r"""
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
+if (-not ('MioWin32Ui' -as [type])) {
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
 public static class MioWin32Ui {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
@@ -932,6 +1826,7 @@ public static class MioWin32Ui {
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 }
 "@ -ErrorAction SilentlyContinue
+}
 
 function Get-MioCubeMainWindow([string]$windowContains = $null) {
     $procs = @(Get-Process -Name 'MioCube-Onboarding' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Sort-Object StartTime -Descending)
@@ -993,9 +1888,11 @@ function Get-MioCubeMainWindow([string]$windowContains = $null) {
     if ($hwnd -eq [IntPtr]::Zero) {
         $hwnd = $p.MainWindowHandle
     }
-    [MioWin32Ui]::ShowWindow($hwnd, 9) | Out-Null
-    [MioWin32Ui]::SetForegroundWindow($hwnd) | Out-Null
-    Start-Sleep -Milliseconds 150
+    if ([MioWin32Ui]::GetForegroundWindow() -ne $hwnd) {
+        [MioWin32Ui]::ShowWindow($hwnd, 9) | Out-Null
+        [MioWin32Ui]::SetForegroundWindow($hwnd) | Out-Null
+        Start-Sleep -Milliseconds 120
+    }
     return @{ Proc = $p; Root = $chosen; Hwnd = $hwnd; Title = [string]$chosen.Current.Name }
 }
 
@@ -1065,6 +1962,14 @@ def parse_exec_ps_json(result: dict, host: str) -> dict:
     return json.loads(lines[-1])
 
 
+def _ensure_ui_helpers_ps() -> str:
+    return (
+        "if (-not (Get-Command Get-MioCubeMainWindow -ErrorAction SilentlyContinue)) {\n"
+        + build_ui_helpers_ps()
+        + "\n}\n"
+    )
+
+
 def ui_dump(
     target: WindowsTarget,
     *,
@@ -1072,7 +1977,7 @@ def ui_dump(
     timeout: int = 45,
 ) -> dict:
     win_expr = ps_quote(window_contains) if window_contains else "$null"
-    body = build_ui_helpers_ps() + f"""
+    body = _ensure_ui_helpers_ps() + f"""
 $w = Get-MioCubeMainWindow {win_expr}
 $items = Walk-UiElements $w.Root
 $rect = New-Object MioWin32Ui+RECT
@@ -1125,7 +2030,7 @@ def ui_click(
     win_expr = ps_quote(window_contains) if window_contains else "$null"
     contains_expr = "$true" if contains else "$false"
     after_exact_expr = "$true" if after_exact else "$false"
-    body = build_ui_helpers_ps() + f"""
+    body = _ensure_ui_helpers_ps() + f"""
 $needle = {ps_quote(text)}
 $contains = {contains_expr}
 $afterText = {after_expr}
@@ -1196,7 +2101,7 @@ def ui_screenshot(
 ) -> dict:
     full_expr = "$true" if full_screen else "$false"
     win_expr = ps_quote(window_contains) if window_contains else "$null"
-    body = build_ui_helpers_ps() + f"""
+    body = _ensure_ui_helpers_ps() + f"""
 $fullScreen = {full_expr}
 $bmp = $null
 $rectObj = $null

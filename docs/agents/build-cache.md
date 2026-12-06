@@ -74,12 +74,21 @@ rtk proxy python3 scripts/cargo_cache.py run -- \
   test --locked --offline -p miopunch-native-probe --lib --test admission_completion --jobs 2
 
 # Windows MioCube-Onboarding.exe via host mingw-w64 + lld (no Docker required):
+# Use --debug for daily functional debugging/verification; reserve --release for
+# throughput/FPS performance measurements or final release sign-off.
 rtk proxy python3 scripts/build_nsh_windows.py --debug
 rtk proxy python3 scripts/build_nsh_windows.py --release
 
-# Pre-commit full check matrix:
+# Pre-commit full check matrix (default workspace tests + dynamically discovered
+# rtc-probe tests/tools + NSH host + browser WASM + optional Windows targets):
 rtk proxy python3 scripts/cargo_cache.py gate --with-windows
 ```
+
+`.cargo/config.toml` sets `[profile.dev.package."*"] opt-level = 2` so
+third-party cryptographic and transport dependencies (`ring`, `ed25519`,
+`iroh`, `noq`, `tokio`) execute at near-release speed during `cargo test` and
+Windows `--debug` runs while local workspace crates stay at `opt-level = 0`
+with `incremental = true` for fast rebuilds.
 
 The entry point serializes compilation, checks free space and cache size,
 automatically bounds linked executables per profile to the 3 newest outputs

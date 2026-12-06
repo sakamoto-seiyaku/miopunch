@@ -19,9 +19,10 @@ SSH hosts (`laptop`, `u22sz`) with prefix-matchable command shapes.
 
 1. **Build binary (sandbox-safe, no Docker)**:
    ```sh
-   rtk proxy python3 scripts/build_nsh_windows.py --release
-   # Or faster debug build during iteration:
+   # Daily functional iteration / E2E debugging (fast incremental; third-party deps are -O2):
    rtk proxy python3 scripts/build_nsh_windows.py --debug
+   # Throughput / FPS performance benchmarks or final acceptance only:
+   rtk proxy python3 scripts/build_nsh_windows.py --release
    ```
    If `media-runtime/` DLLs have not been staged yet, `nsh_windows_ops.py deploy`
    automatically invokes [build_windows_media_backend.py](../../../scripts/build_windows_media_backend.py)
@@ -118,6 +119,16 @@ SSH hosts (`laptop`, `u22sz`) with prefix-matchable command shapes.
      restore, and `--stream-host {initiator,peer,both}` (`both` exercises NVENC/AMF
      in both directions).
    Results, logs, and screenshots automatically rotate inside
+   `.artifacts/runs/win-e2e-*` (keeping 3 newest runs).
+
+9. **Run-scoped Session-1 bridge & SSH multiplexing (zero background daemons)**:
+   - `nsh_windows_ops.py` automatically multiplexes SSH via `ControlMaster`
+     (`/tmp/miocube-ssh-cm/%C`, `ControlPersist=10m`), keeps one outer persistent
+     PowerShell shell per host for the lifetime of a Python run, and attaches a
+     single run-scoped Session-1 `-Sta` bridge (`MioCube.OpsRun.<id>`, user-SID
+     Named Pipe ACL, `UIAutomation` + `MioWin32Ui` preloaded once).
+   - When the E2E or CLI process exits (normal exit or Ctrl+C), the pipe closes
+     and the Session-1 helper exits immediately — zero leftover background daemons.
    `.artifacts/runs/win-e2e-*` (latest 3 kept).
 
 9. **Run ad-hoc UIAutomation / Clipboard / OLE COM PowerShell (`BypassSandbox: true`)**:

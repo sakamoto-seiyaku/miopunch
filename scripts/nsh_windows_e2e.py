@@ -51,6 +51,7 @@ from nsh_windows_ops import (
     build_status_ps,
     deploy_host,
     ensure_media_runtime,
+    ensure_session1_bridge,
     exec_ps_on_host,
     fetch_logs,
     parse_exec_ps_json,
@@ -206,7 +207,7 @@ Add-Type -AssemblyName System.Drawing
 $hasPng = [System.Windows.Forms.Clipboard]::ContainsData('PNG')
 if (-not $hasPng) {
     [ordered]@{ hasPng = $false } | ConvertTo-Json -Compress
-    exit 0
+    return
 }
 $raw = [System.Windows.Forms.Clipboard]::GetData('PNG')
 $bytes = $null
@@ -218,7 +219,7 @@ if ($raw -is [System.IO.MemoryStream]) {
 }
 if (-not $bytes -or $bytes.Length -lt 8) {
     [ordered]@{ hasPng = $true; bytes = 0; pngMagic = $false } | ConvertTo-Json -Compress
-    exit 0
+    return
 }
 $pngMagic = ($bytes[0] -eq 0x89 -and $bytes[1] -eq 0x50 -and $bytes[2] -eq 0x4E -and $bytes[3] -eq 0x47)
 $inMs = New-Object System.IO.MemoryStream(,$bytes)
@@ -327,6 +328,7 @@ if ([System.Windows.Forms.Clipboard]::ContainsText()) {
 def build_display_wake_ps() -> str:
     """PowerShell Session-1 script: wake display via SetThreadExecutionState + 1px relative mouse move."""
     return r"""
+if (-not ('MioDisplayWake' -as [type])) {
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -352,6 +354,7 @@ public static class MioDisplayWake {
     }
 }
 "@ -ErrorAction SilentlyContinue
+}
 $prev = [MioDisplayWake]::Wake()
 [ordered]@{ ok = $true; prevExecutionState = [int64]$prev } | ConvertTo-Json -Compress
 """
@@ -360,6 +363,7 @@ $prev = [MioDisplayWake]::Wake()
 def build_stream_fullscreen_ps(window_contains: str = "桌面串流") -> str:
     """PowerShell Session-1 script: toggle F11 fullscreen, trigger Ctrl+Alt+~, and restore viewer window."""
     template = r"""
+if (-not ('MioStreamFullscreen' -as [type])) {
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -533,6 +537,7 @@ public static class MioStreamFullscreen {
     }
 }
 "@ -ErrorAction SilentlyContinue
+}
 
 $needle = __WINDOW_CONTAINS__
 $title = ''
@@ -1082,6 +1087,7 @@ if (-not $ok) {{ throw 'Clipboard.SetFileDropList failed' }}
 
     paste_ps = f"""
 Add-Type -AssemblyName System.Windows.Forms
+if (-not ('MioClipPaste' -as [type])) {{
 Add-Type -TypeDefinition @"
 using System;
 using System.IO;
@@ -1205,6 +1211,7 @@ public static class MioClipPaste {{
     }}
 }}
 "@ -ErrorAction SilentlyContinue
+}}
 
 $deadline = [Diagnostics.Stopwatch]::StartNew()
 $ready = $false
@@ -2152,6 +2159,10 @@ def main(argv: list[str] | None = None) -> int:
                 for b in bindings
             }
             report["restart"] = {name: fut.result() for name, fut in sfuts.items()}
+
+    with ThreadPoolExecutor(max_workers=len(bindings)) as pool:
+        bridge_futs = {b.target.name: pool.submit(ensure_session1_bridge, b.target) for b in bindings}
+        report["sessionBridges"] = {name: fut.result() for name, fut in bridge_futs.items()}
 
     report["preDoctor"] = run_doctor(bindings, wait_direct=args.wait_direct)
     if not report["preDoctor"]["healthy"]:

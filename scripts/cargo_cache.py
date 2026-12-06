@@ -479,11 +479,34 @@ def quick_arguments(args):
     return base + (extra if extra else ["--lib"])
 
 
-def run_gate(target, with_windows=False):
+def discover_rtc_probe_tests(root=ROOT):
+    tests_dir = Path(root) / "tests"
+    if not tests_dir.is_dir():
+        return []
+    matched = []
+    for path in sorted(tests_dir.glob("*.rs")):
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if "rtc-probe" in text or "rtc_probe" in text:
+            matched.append(path.stem)
+    return matched
+
+
+def gate_steps(with_windows=False, root=ROOT):
+    rtc_tests = discover_rtc_probe_tests(root=root)
+    rtc_probe_args = [
+        "check", "--locked", "--offline", "--profile", "test",
+        "-p", "miopunch-native-probe", "--features", "rtc-probe", "--lib",
+    ]
+    for name in rtc_tests:
+        rtc_probe_args.extend(["--test", name])
     steps = [
         ("workspace", ["check", "--locked", "--offline", "--workspace", "--tests"]),
-        ("rtc-probe", ["check", "--locked", "--offline", "-p", "miopunch-native-probe", "-p", "miopunch-native-tools",
-                       "--features", "rtc-probe", "--tests"]),
+        ("rtc-probe", rtc_probe_args),
+        ("rtc-probe-tools", ["check", "--locked", "--offline", "-p", "miopunch-native-tools",
+                             "--features", "rtc-probe", "--bins", "--tests"]),
         ("nsh-host", ["check", "--locked", "--offline", "--manifest-path", "platform/nsh-onboarding/Cargo.toml",
                       "--lib", "--bins"]),
         ("browser-wasm", ["check", "--locked", "--offline", "--manifest-path", "browser-probe/Cargo.toml",
@@ -497,7 +520,11 @@ def run_gate(target, with_windows=False):
             ("windows-share-shell", ["check", "--locked", "--offline", "--manifest-path",
                                      "platform/windows-share-shell/Cargo.toml", "--target", "x86_64-pc-windows-gnu"]),
         ])
-    for name, cargo_args in steps:
+    return steps
+
+
+def run_gate(target, with_windows=False):
+    for name, cargo_args in gate_steps(with_windows=with_windows, root=ROOT):
         code = run_cargo(cargo_args, target, output=None, label=f"gate-{name}")
         if code != 0:
             return code

@@ -281,6 +281,54 @@ class NshWindowsOpsTests(unittest.TestCase):
             ["最近错误：布局同步失败"],
         )
 
+    def test_run_scoped_session1_bridge_and_ssh_control_master_helpers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cm_opts = ops.ssh_control_options(Path(tmp) / "cm")
+            joined = " ".join(cm_opts)
+            self.assertIn("ControlMaster=auto", joined)
+            self.assertIn("ControlPersist=10m", joined)
+
+        worker_ps = ops.build_session1_worker_ps("MioCube.OpsRun.test12345678")
+        self.assertIn("NamedPipeServerStream", worker_ps)
+        self.assertIn("PipeAccessRule", worker_ps)
+        self.assertIn("Get-MioCubeMainWindow", worker_ps)
+        self.assertIn("GetForegroundWindow", worker_ps)
+        self.assertIn("if ($null -eq $reqLine) { break }", worker_ps)
+        self.assertIn("if ($op -eq 'exit') { break }", worker_ps)
+
+        open_ps = ops.build_session1_bridge_open_ps("MioCube.OpsRun.test12345678")
+        self.assertIn("NamedPipeClientStream", open_ps)
+        self.assertIn("Schedule.Service", open_ps)
+        self.assertIn("$global:MioS1Client", open_ps)
+
+        eval_ps = ops.build_session1_bridge_eval_ps("YQ==", 30)
+        self.assertIn("ReadLineAsync()", eval_ps)
+        self.assertIn("S1_BRIDGE_DISCONNECTED", eval_ps)
+
+        tcp_worker_ps = ops.build_ssh_session1_tcp_worker_ps(r"C:\Temp\port.txt", "tok-123")
+        self.assertIn("TcpListener([System.Net.IPAddress]::Loopback, 0)", tcp_worker_ps)
+        self.assertIn("tok-123", tcp_worker_ps)
+        self.assertIn("if ($null -eq $reqLine) { break }", tcp_worker_ps)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_wsl = Path(tmp)
+            s1 = run_wsl / "100_interop"
+            s2 = run_wsl / "200_interop"
+            s1.write_text("")
+            s2.write_text("")
+            import os
+            os.utime(s1, (1000, 1000))
+            os.utime(s2, (2000, 2000))
+            from unittest.mock import patch
+            with patch.dict(os.environ, {"WSL_INTEROP": str(run_wsl / "dead_interop")}):
+                resolved = ops.wsl_interop_env(run_wsl=run_wsl)
+            self.assertEqual(resolved["WSL_INTEROP"], str(s2))
+
+        # Verify reusable bridge scripts never kill the host shell or fail on repeated Add-Type.
+        self.assertNotIn("exit 0", e2e.build_read_png_clipboard_ps())
+        self.assertIn("if (-not ('MioDisplayWake' -as [type]))", e2e.build_display_wake_ps())
+        self.assertIn("if (-not ('MioStreamFullscreen' -as [type]))", e2e.build_stream_fullscreen_ps())
+
 
 if __name__ == "__main__":
     unittest.main()

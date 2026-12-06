@@ -6,6 +6,12 @@ target-dir = "target"
 debug = "line-tables-only"
 incremental = true
 
+# Optimize third-party / non-workspace dependencies (ring, ed25519, iroh, noq, tokio)
+# in dev/test builds so Rust integration tests and Windows --debug runs stay fast
+# while local workspace crates remain opt-level = 0 for fast incremental rebuilds.
+[profile.dev.package."*"]
+opt-level = 2
+
 # Keep cargo build/test on the same debug and incremental settings.
 [profile.test]
 debug = "line-tables-only"
