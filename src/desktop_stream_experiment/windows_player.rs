@@ -484,8 +484,51 @@ struct AttemptEvidence {
     watch_started: Instant,
 }
 
+const DISPLAY_SWITCH_ADOPT_GRACE: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LatestHostDisplays {
+    active_display_id: Option<u32>,
+    display_ids: Vec<u32>,
+}
+
+/// Guards viewer-side adoption of `DisplaysUpdated` against reverting an
+/// in-flight `SelectDisplay` request with a stale topology notification.
+#[derive(Default)]
+struct DisplayAdoptionGuard {
+    requested: Option<(u32, Instant)>,
+    pending_host: Option<LatestHostDisplays>,
+}
+
+impl DisplayAdoptionGuard {
+    fn request(&mut self, display_id: u32, now: Instant) {
+        self.requested = Some((display_id, now));
+    }
+
+    fn observe(&mut self, latest: LatestHostDisplays) {
+        self.pending_host = Some(latest);
+    }
+
+    fn next_adoptable(&mut self, now: Instant) -> Option<u32> {
+        let latest = self.pending_host.as_ref()?;
+        if let Some((requested_id, since)) = self.requested {
+            let confirmed = latest.active_display_id == Some(requested_id);
+            let disappeared =
+                !latest.display_ids.is_empty() && !latest.display_ids.contains(&requested_id);
+            let expired = now.saturating_duration_since(since) >= DISPLAY_SWITCH_ADOPT_GRACE;
+            if confirmed || disappeared || expired {
+                self.requested = None;
+            } else {
+                return None;
+            }
+        }
+        self.pending_host.take()?.active_display_id
+    }
+}
+
 struct PendingReset {
     generation: u64,
+    epoch: u64,
     codec: Codec,
     expected_size: (u32, u32),
 }
@@ -534,7 +577,13 @@ struct DecodeMailbox {
 }
 
 impl DecodeMailbox {
-    fn push_reset(&self, generation: u64, codec: Codec, expected_size: (u32, u32)) -> bool {
+    fn push_reset(
+        &self,
+        generation: u64,
+        epoch: u64,
+        codec: Codec,
+        expected_size: (u32, u32),
+    ) -> bool {
         let (lock, cv) = &*self.inner;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
@@ -543,6 +592,7 @@ impl DecodeMailbox {
         state.frames.clear();
         state.pending_reset = Some(PendingReset {
             generation,
+            epoch,
             codec,
             expected_size,
         });
@@ -657,9 +707,12 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     // Display the host actually captures (HostReady / DisplaysUpdated). The send
     // loop adopts it as the session request so a stale pick (unplugged display,
     // host fallback) can neither be silently deduplicated nor re-trigger a switch.
-    let host_active = std::sync::Mutex::new(viewer.displays().active_display_id);
+    let host_displays = std::sync::Mutex::new(Some(LatestHostDisplays {
+        active_display_id: viewer.displays().active_display_id,
+        display_ids: viewer.displays().displays.iter().map(|d| d.id).collect(),
+    }));
     let active_generation = Arc::new(AtomicU64::new(*generation));
-    let active_epoch = Arc::new(AtomicU64::new(viewer.media_epoch()));
+    let initial_epoch = viewer.media_epoch();
     if let Some(evidence) = &evidence {
         window.start_paint_trace(evidence.watch_started);
     }
@@ -675,7 +728,6 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     let decode_evidence = evidence.clone();
     let decode_status = status.clone();
     let worker_vsync = vsync_flag.clone();
-    let worker_epoch = active_epoch.clone();
     let worker_keyframe_tx = keyframe_tx.clone();
     let initial_expected_size = viewer.frame_size();
     let initial_generation = *generation;
@@ -714,6 +766,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                 decode_status.decoder(active_codec, &worker_stop);
             }
             let mut current_generation = initial_generation;
+            let mut current_epoch = initial_epoch;
             let mut expected_size = initial_expected_size;
             let mut last_client_size = presentation.client_size();
             let mut decode_timings = BTreeMap::new();
@@ -730,6 +783,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     NextDecodeWork::Closed => break,
                     NextDecodeWork::ResetEpoch(PendingReset {
                         generation,
+                        epoch,
                         codec: next_codec,
                         expected_size: next_size,
                     }) => {
@@ -749,6 +803,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                             decode_status.decoder(active_codec, &worker_stop);
                         }
                         current_generation = generation;
+                        current_epoch = epoch;
                         expected_size = next_size;
                         decode_timings.clear();
                         first_input = None;
@@ -779,9 +834,8 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                                     if product {
                                         decode_status.decoder(active_codec, &worker_stop);
                                     }
-                                    let epoch = worker_epoch.load(Ordering::Acquire);
                                     let _ = worker_keyframe_tx
-                                        .try_send((epoch, KeyframeReason::DecoderError));
+                                        .try_send((current_epoch, KeyframeReason::DecoderError));
                                     last_client_size = (w, h);
                                     skipped_present_in_burst = false;
                                     continue;
@@ -799,9 +853,8 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                                 if product {
                                     decode_status.decoder(active_codec, &worker_stop);
                                 }
-                                let epoch = worker_epoch.load(Ordering::Acquire);
                                 let _ = worker_keyframe_tx
-                                    .try_send((epoch, KeyframeReason::DecoderError));
+                                    .try_send((current_epoch, KeyframeReason::DecoderError));
                             }
                         }
                         continue;
@@ -830,9 +883,8 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                             if product {
                                 decode_status.decoder(active_codec, &worker_stop);
                             }
-                            let epoch = worker_epoch.load(Ordering::Acquire);
-                            let _ =
-                                worker_keyframe_tx.try_send((epoch, KeyframeReason::DecoderError));
+                            let _ = worker_keyframe_tx
+                                .try_send((current_epoch, KeyframeReason::DecoderError));
                             last_client_size = latest_size;
                             continue;
                         }
@@ -890,9 +942,8 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                             first_input = None;
                             first_output = true;
                             skipped_present_in_burst = false;
-                            let epoch = worker_epoch.load(Ordering::Acquire);
-                            let _ =
-                                worker_keyframe_tx.try_send((epoch, KeyframeReason::DecoderError));
+                            let _ = worker_keyframe_tx
+                                .try_send((current_epoch, KeyframeReason::DecoderError));
                             continue;
                         }
                         Err(error) => {
@@ -994,8 +1045,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                             expected_size,
                             decode_started.into_std(),
                         ) {
-                            let epoch = worker_epoch.load(Ordering::Acquire);
-                            let _ = presented_tx.try_send((epoch, picture.sequence));
+                            let _ = presented_tx.try_send((current_epoch, picture.sequence));
                         }
                     }
                 }
@@ -1017,9 +1067,8 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         decode_timings.clear();
                         first_input = None;
                         first_output = true;
-                        let epoch = worker_epoch.load(Ordering::Acquire);
-                        let _ =
-                            worker_keyframe_tx.try_send((epoch, KeyframeReason::DecoderError));
+                        let _ = worker_keyframe_tx
+                            .try_send((current_epoch, KeyframeReason::DecoderError));
                     }
                 }
             }
@@ -1061,9 +1110,9 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     };
     let (mut video, mut controls) = viewer.into_parts();
     let receive_generation = active_generation.clone();
-    let receive_epoch = active_epoch.clone();
     let receive_mailbox = mailbox.clone();
     let receive = async {
+        let mut receive_epoch = initial_epoch;
         let mut next_path_sample = Instant::now();
         let mut first = true;
         loop {
@@ -1086,11 +1135,16 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     }
                     let next_gen = window.restart_epoch()?;
                     receive_generation.store(next_gen, Ordering::Release);
-                    receive_epoch.store(media_epoch, Ordering::Release);
+                    receive_epoch = media_epoch;
                     if product {
                         status.epoch_ready(next_codec, Some(next_backend));
                     }
-                    if !receive_mailbox.push_reset(next_gen, next_codec, (width, height)) {
+                    if !receive_mailbox.push_reset(
+                        next_gen,
+                        media_epoch,
+                        next_codec,
+                        (width, height),
+                    ) {
                         return std::future::pending::<io::Result<()>>().await;
                     }
                 }
@@ -1099,8 +1153,11 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     active_display_id,
                     mode_notice,
                 } => {
-                    if let Ok(mut active) = host_active.lock() {
-                        *active = active_display_id;
+                    if let Ok(mut latest) = host_displays.lock() {
+                        *latest = Some(LatestHostDisplays {
+                            active_display_id,
+                            display_ids: displays.iter().map(|d| d.id).collect(),
+                        });
                     }
                     status.displays(DisplayTopology {
                         displays,
@@ -1135,8 +1192,8 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         return std::future::pending::<io::Result<()>>().await;
                     }
                     if overflowed {
-                        let epoch = receive_epoch.load(Ordering::Acquire);
-                        let _ = keyframe_tx.try_send((epoch, KeyframeReason::DecoderError));
+                        let _ =
+                            keyframe_tx.try_send((receive_epoch, KeyframeReason::DecoderError));
                     }
                 }
             }
@@ -1150,9 +1207,12 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     let send = async {
         let mut heartbeat = tokio::time::interval(Duration::from_millis(250));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut display_guard = DisplayAdoptionGuard::default();
         loop {
-            let adopted = host_active.lock().ok().and_then(|mut active| active.take());
-            if let Some(active) = adopted
+            if let Some(latest) = host_displays.lock().ok().and_then(|mut slot| slot.take()) {
+                display_guard.observe(latest);
+            }
+            if let Some(active) = display_guard.next_adoptable(Instant::now())
                 && settings.display_id != Some(active)
             {
                 settings.display_id = Some(active);
@@ -1185,6 +1245,11 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         window.set_prefs(next_prefs);
                         let next_settings = session_settings(next_prefs, window.monitor_size());
                         if next_settings != *settings {
+                            if next_settings.display_id != settings.display_id
+                                && let Some(id) = next_settings.display_id
+                            {
+                                display_guard.request(id, Instant::now());
+                            }
                             Outgoing::UpdateSettings(next_settings)
                         } else {
                             continue;
@@ -1217,6 +1282,11 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                                 window.set_prefs(saved);
                                 let next_settings = session_settings(saved, window.monitor_size());
                                 if next_settings != *settings {
+                                    if next_settings.display_id != settings.display_id
+                                        && let Some(id) = next_settings.display_id
+                                    {
+                                        display_guard.request(id, Instant::now());
+                                    }
                                     Outgoing::UpdateSettings(next_settings)
                                 } else {
                                     continue;
@@ -1226,6 +1296,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                             }
                         }
                         WindowSignal::SelectDisplay(id) => {
+                            display_guard.request(id, Instant::now());
                             if let Ok((rev, saved)) =
                                 prefs_store.update(|prefs| prefs.display_id = Some(id))
                             {
@@ -1495,12 +1566,13 @@ mod tests {
         let now = Instant::now();
         mailbox.push_frame(1, test_frame(10, false), now);
         mailbox.push_frame(1, test_frame(11, false), now);
-        assert!(mailbox.push_reset(2, Codec::Hevc, (2560, 1440)));
+        assert!(mailbox.push_reset(2, 7, Codec::Hevc, (2560, 1440)));
         mailbox.push_frame(2, test_frame(0, true), now);
 
         match mailbox.recv_blocking() {
             NextDecodeWork::ResetEpoch(reset) => {
                 assert_eq!(reset.generation, 2);
+                assert_eq!(reset.epoch, 7);
                 assert_eq!(reset.codec, Codec::Hevc);
                 assert_eq!(reset.expected_size, (2560, 1440));
             }
@@ -1519,6 +1591,78 @@ mod tests {
             }
             _ => panic!("expected new-epoch IDR frame 0"),
         }
+    }
+
+    #[test]
+    fn decode_mailbox_coalesces_back_to_back_epoch_transitions_to_latest_epoch() {
+        let mailbox = DecodeMailbox::default();
+        let now = Instant::now();
+        mailbox.push_frame(1, test_frame(1, true), now);
+        // Simulate worker already having popped epoch 1 frame while epochs 2 and 3 arrive.
+        match mailbox.recv_blocking() {
+            NextDecodeWork::Frame { generation, frame, .. } => {
+                assert_eq!(generation, 1);
+                assert_eq!(frame.sequence, 1);
+            }
+            _ => panic!("expected epoch 1 frame"),
+        }
+        assert!(mailbox.push_reset(2, 2, Codec::H264, (1920, 1080)));
+        mailbox.push_frame(2, test_frame(0, true), now);
+        assert!(mailbox.push_reset(3, 3, Codec::Av1, (2560, 1440)));
+        mailbox.push_frame(3, test_frame(0, true), now);
+
+        match mailbox.recv_blocking() {
+            NextDecodeWork::ResetEpoch(reset) => {
+                assert_eq!(reset.generation, 3);
+                assert_eq!(reset.epoch, 3);
+                assert_eq!(reset.codec, Codec::Av1);
+                assert_eq!(reset.expected_size, (2560, 1440));
+            }
+            _ => panic!("expected coalesced ResetEpoch for epoch 3"),
+        }
+        match mailbox.recv_blocking() {
+            NextDecodeWork::Frame { generation, frame, .. } => {
+                assert_eq!(generation, 3);
+                assert_eq!(frame.sequence, 0);
+            }
+            _ => panic!("expected epoch 3 IDR"),
+        }
+    }
+
+    #[test]
+    fn display_adoption_guard_skips_stale_updates_until_confirmed_removed_or_expired() {
+        let mut guard = DisplayAdoptionGuard::default();
+        let t0 = Instant::now();
+        guard.request(2, t0);
+
+        // Stale update still reporting display 1 while display 2 is present: skipped.
+        guard.observe(LatestHostDisplays {
+            active_display_id: Some(1),
+            display_ids: vec![1, 2],
+        });
+        assert_eq!(guard.next_adoptable(t0 + Duration::from_secs(1)), None);
+
+        // Once grace expires with no confirmation, adopts the host's actual display.
+        assert_eq!(
+            guard.next_adoptable(t0 + DISPLAY_SWITCH_ADOPT_GRACE),
+            Some(1)
+        );
+
+        // New request confirmed immediately clears the guard and adopts 2.
+        guard.request(2, t0);
+        guard.observe(LatestHostDisplays {
+            active_display_id: Some(2),
+            display_ids: vec![1, 2],
+        });
+        assert_eq!(guard.next_adoptable(t0 + Duration::from_millis(50)), Some(2));
+
+        // Requested display removed from topology immediately clears the guard and adopts 1.
+        guard.request(3, t0);
+        guard.observe(LatestHostDisplays {
+            active_display_id: Some(1),
+            display_ids: vec![1, 2],
+        });
+        assert_eq!(guard.next_adoptable(t0 + Duration::from_millis(50)), Some(1));
     }
 
     #[test]

@@ -1157,6 +1157,36 @@ void *mio_decoder_open(int codec, MioSessionInfo *info, char *error, size_t size
     return open_decoder_internal(NULL, codec, info, error, size);
 }
 
+static int is_device_lost_hr(HRESULT hr)
+{
+    return hr == DXGI_ERROR_DEVICE_REMOVED ||
+           hr == DXGI_ERROR_DEVICE_RESET ||
+           hr == DXGI_ERROR_DEVICE_HUNG ||
+           hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+}
+
+static int fail_hr_or_lost(char *error, size_t size, const char *operation, HRESULT hr)
+{
+    fail_hr(error, size, operation, hr);
+    return is_device_lost_hr(hr) ? MIO_ERR_DEVICE_LOST : -1;
+}
+
+static int fail_decoder_av(MioDecoder *decoder, char *error, size_t size,
+                           const char *operation, int result)
+{
+    if (decoder && decoder->device) {
+        AVD3D11VADeviceContext *d3d = device_context(decoder->device);
+        if (d3d && d3d->device) {
+            HRESULT reason = ID3D11Device_GetDeviceRemovedReason(d3d->device);
+            if (FAILED(reason)) {
+                (void)fail_hr_or_lost(error, size, operation, reason);
+                return MIO_ERR_DEVICE_LOST;
+            }
+        }
+    }
+    return fail_av(error, size, operation, result);
+}
+
 int mio_decoder_send(void *opaque, const uint8_t *data, size_t data_size,
                      uint64_t seq, int64_t pts_ms, char *error, size_t size)
 {
@@ -1176,7 +1206,7 @@ int mio_decoder_send(void *opaque, const uint8_t *data, size_t data_size,
     result = avcodec_send_packet(decoder->codec, packet);
     av_packet_free(&packet);
     if (result == AVERROR(EAGAIN)) return 1;
-    if (result < 0) return fail_av(error, size, "submit compressed access unit", result);
+    if (result < 0) return fail_decoder_av(decoder, error, size, "submit compressed access unit", result);
     return 0;
 }
 
@@ -1186,6 +1216,7 @@ int mio_decoder_receive(void *opaque, MioDecodedFrame *output,
     MioDecoder *decoder = opaque;
     AVFrame *hardware = av_frame_alloc();
     AVFrame *cpu = av_frame_alloc();
+    int status = -1;
     if (!hardware || !cpu) {
         av_frame_free(&hardware); av_frame_free(&cpu); return fail(error, size, "allocate decoder frames");
     }
@@ -1193,7 +1224,10 @@ int mio_decoder_receive(void *opaque, MioDecodedFrame *output,
     if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) {
         av_frame_free(&hardware); av_frame_free(&cpu); return 1;
     }
-    if (result < 0) { fail_av(error, size, "receive hardware decoded frame", result); goto failed; }
+    if (result < 0) {
+        status = fail_decoder_av(decoder, error, size, "receive hardware decoded frame", result);
+        goto failed;
+    }
     if (hardware->format != AV_PIX_FMT_D3D11 || !hardware->hw_frames_ctx || !hardware->data[0]) {
         fail(error, size, "decoder returned a software or non-D3D11 frame; forbidden"); goto failed;
     }
@@ -1220,7 +1254,10 @@ int mio_decoder_receive(void *opaque, MioDecodedFrame *output,
              av_get_pix_fmt_name(frame_context->sw_format));
     // This is readback of an already-proven hardware frame, not software decoding.
     result = av_hwframe_transfer_data(cpu, hardware, 0);
-    if (result < 0) { fail_av(error, size, "read back hardware decoded frame", result); goto failed; }
+    if (result < 0) {
+        status = fail_decoder_av(decoder, error, size, "read back hardware decoded frame", result);
+        goto failed;
+    }
     output->width = hardware->width;
     output->height = hardware->height;
     output->stride = output->width * 4;
@@ -1254,7 +1291,7 @@ failed:
     av_freep(&output->data);
     av_frame_free(&hardware);
     av_frame_free(&cpu);
-    return -1;
+    return status;
 }
 
 void mio_decoder_close(void *opaque)
@@ -1265,19 +1302,6 @@ void mio_decoder_close(void *opaque)
     av_buffer_unref(&decoder->device);
     sws_freeContext(decoder->scaler);
     av_free(decoder);
-}
-
-static int is_device_lost_hr(HRESULT hr)
-{
-    return hr == DXGI_ERROR_DEVICE_REMOVED ||
-           hr == DXGI_ERROR_DEVICE_RESET ||
-           hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
-}
-
-static int fail_hr_or_lost(char *error, size_t size, const char *operation, HRESULT hr)
-{
-    fail_hr(error, size, operation, hr);
-    return is_device_lost_hr(hr) ? MIO_ERR_DEVICE_LOST : -1;
 }
 
 static void lock_d3d11(AVD3D11VADeviceContext *d3d)
@@ -1890,7 +1914,7 @@ static int decoder_receive_zero_copy(void *decoder_opaque, void *presenter_opaqu
     }
     if (result < 0) {
         av_frame_free(&hardware);
-        return fail_av(error, size, "receive hardware decoded frame", result);
+        return fail_decoder_av(decoder, error, size, "receive hardware decoded frame", result);
     }
     if (hardware->format != AV_PIX_FMT_D3D11 || !hardware->hw_frames_ctx || !hardware->data[0]) {
         av_frame_free(&hardware);

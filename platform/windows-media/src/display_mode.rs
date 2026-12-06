@@ -226,7 +226,7 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
 
     /// Device whose mode this controller changed and has not yet restored.
     pub fn changed_device(&self) -> Option<&str> {
-        self.saved.first().map(|record| record.device_name.as_str())
+        self.saved.last().map(|record| record.device_name.as_str())
     }
 
     /// Startup recovery: restores whatever a previous (crashed) run left in the
@@ -300,10 +300,19 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
             }
             ModeChoice::Change(mode) => {
                 let newly_saved = self.saved.is_empty();
+                let mut preexisting = Vec::new();
                 if newly_saved {
+                    // Seed from the restore store so an unrecovered original
+                    // mode left by a failed `recover()` is never overwritten.
+                    preexisting = self.store.load().unwrap_or_default();
+                    let mut records = preexisting.clone();
+                    if !records
+                        .iter()
+                        .any(|record| record.device_name == current.device_name)
+                    {
+                        records.push(current.clone());
+                    }
                     // Persist the original BEFORE touching the display.
-                    let mut records = self.saved.clone();
-                    records.push(current.clone());
                     if let Err(error) = self.store.save(&records) {
                         return ModeOutcome {
                             changed: false,
@@ -325,7 +334,11 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
                     Err(error) => {
                         if newly_saved {
                             self.saved.clear();
-                            let _ = self.store.clear();
+                            if preexisting.is_empty() {
+                                let _ = self.store.clear();
+                            } else {
+                                let _ = self.store.save(&preexisting);
+                            }
                         }
                         failed_notice(error)
                     }
@@ -830,6 +843,42 @@ mod tests {
             let mut controller = DisplayModeController::new(fake.clone(), store.clone());
             assert!(controller.apply_client_size("D1", (1920, 1080)).changed);
         }
+        assert_eq!(fake.mode_of("D1"), mode(3840, 2160, 60));
+        assert!(store.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn controller_preserves_unrecovered_original_record_on_same_and_other_display() {
+        let store = temp_store("preserve-unrecovered");
+        let original_d1 = DisplayModeRecord {
+            device_name: "D1".into(),
+            mode: mode(3840, 2160, 60),
+            bits_per_pel: 32,
+            position_x: 0,
+            position_y: 0,
+        };
+        store.save(std::slice::from_ref(&original_d1)).unwrap();
+
+        // Simulate startup after a failed `recover()`: D1 is still at 2560x1440,
+        // while the store retains the true original 3840x2160 record.
+        let fake = Fake::with(
+            &[("D1", mode(2560, 1440, 60)), ("D2", mode(2560, 1440, 60))],
+            modes(),
+        );
+        // Failed apply on D2 must not wipe D1's pending original record.
+        fake.0.borrow_mut().fail_apply = true;
+        let mut controller = DisplayModeController::new(fake.clone(), store.clone());
+        assert!(!controller.apply_client_size("D2", (1920, 1080)).changed);
+        assert_eq!(store.load().unwrap(), vec![original_d1.clone()]);
+
+        // Successful apply on D1 must preserve 3840x2160 as the restore target
+        // rather than overwriting it with the intermediate 2560x1440 mode.
+        fake.0.borrow_mut().fail_apply = false;
+        assert!(controller.apply_client_size("D1", (1920, 1080)).changed);
+        assert_eq!(store.load().unwrap(), vec![original_d1.clone()]);
+        assert_eq!(fake.mode_of("D1"), mode(1920, 1080, 60));
+
+        controller.restore().unwrap();
         assert_eq!(fake.mode_of("D1"), mode(3840, 2160, 60));
         assert!(store.load().unwrap().is_empty());
     }

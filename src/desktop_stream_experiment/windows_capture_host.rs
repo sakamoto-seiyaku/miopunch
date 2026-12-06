@@ -842,7 +842,7 @@ where
                                     implementation: new_impl,
                                     width: active_width,
                                     height: active_height,
-                                    topology: None,
+                                    topology: pending_reconfigure.take().and_then(|p| p.topology),
                                 });
                                 next = now;
                             } else if next_kbps != active_bitrate_kbps {
@@ -878,7 +878,9 @@ where
                                         implementation: new_impl,
                                         width: active_width,
                                         height: active_height,
-                                        topology: None,
+                                        topology: pending_reconfigure
+                                            .take()
+                                            .and_then(|p| p.topology),
                                     });
                                     next = now;
                                 }
@@ -951,7 +953,9 @@ where
                                         implementation: new_impl,
                                         width: active_width,
                                         height: active_height,
-                                        topology: None,
+                                        topology: pending_reconfigure
+                                            .take()
+                                            .and_then(|p| p.topology),
                                     });
                                     next = now;
                                 }
@@ -1159,6 +1163,7 @@ where
                                 output_packets: packets.len(),
                             });
                         }
+                        let is_repeat = captured.is_repeat();
                         match captured.finish() {
                             Ok(()) => {}
                             Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
@@ -1171,6 +1176,7 @@ where
                         if packets.is_empty() {
                             continue;
                         }
+                        let mut repeat_hit_full = false;
                         for unit in map_encoded_video(media_codec, packets)?.frames {
                             let time = u64::try_from(unit.pts_ms).map_err(io::Error::other)?;
                             let frame = Frame {
@@ -1232,6 +1238,9 @@ where
                                             keyframe.store(true, Ordering::Release);
                                             backlog.signal();
                                             rate_ctrl.on_backlog_reset(Instant::now());
+                                            if is_repeat {
+                                                repeat_hit_full = true;
+                                            }
                                             (false, false)
                                         }
                                         Err(mpsc::error::TrySendError::Closed(_)) => (false, true),
@@ -1256,6 +1265,13 @@ where
                             sequence = sequence.checked_add(1).ok_or_else(|| {
                                 io::Error::other("desktop frame sequence exhausted")
                             })?;
+                        }
+                        if repeat_hit_full && !worker_cancel.is_cancelled() {
+                            // Back off one frame period when a cached repeat hit a full
+                            // video queue during IDR recovery so a static desktop never
+                            // spins at hundreds of Hz while the media loop drains.
+                            pacer.wait(period);
+                            next = Instant::now() + period;
                         }
                     }
                     Ok::<_, io::Error>(())

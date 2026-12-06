@@ -357,7 +357,7 @@ impl HwEncoder {
             ));
         }
         if status != 0 {
-            return Err(error.into_error());
+            return Err(status_to_error(status, error));
         }
         self.receive_packets(&mut output)?;
         Ok(output)
@@ -385,7 +385,7 @@ impl HwEncoder {
                     });
                 }
                 1 => return Ok(()),
-                _ => return Err(error.into_error()),
+                status => return Err(status_to_error(status, error)),
             }
         }
     }
@@ -443,7 +443,7 @@ impl HwDecoder {
             ));
         }
         if status != 0 {
-            return Err(error.into_error());
+            return Err(status_to_error(status, error));
         }
         self.receive_frames(&mut output)?;
         Ok(output)
@@ -485,7 +485,7 @@ impl HwDecoder {
                     });
                 }
                 1 => return Ok(()),
-                _ => return Err(error.into_error()),
+                status => return Err(status_to_error(status, error)),
             }
         }
     }

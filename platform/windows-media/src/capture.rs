@@ -28,7 +28,7 @@ use windows::{
                     DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
                 },
                 CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_ACCESS_LOST,
-                DXGI_ERROR_MORE_DATA,
+                DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_MORE_DATA,
                 DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT,
                 DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutput6,
                 DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIOutputDuplication,
@@ -86,8 +86,9 @@ pub struct DesktopCapture {
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
     staging: Option<ID3D11Texture2D>,
-    /// GPU-only copy of the last accepted desktop frame, kept only while
-    /// constant FPS is on (`next_frame_constant`); never read back to the CPU.
+    /// GPU-only copy of the last accepted desktop frame, backing both constant
+    /// FPS (`next_frame_constant`) and static-desktop IDR recovery
+    /// (`next_frame_or_cached_recovery`); never read back to the CPU.
     cached_frame: Option<ID3D11Texture2D>,
     info: DisplayInfo,
     acquired: bool,
@@ -776,7 +777,9 @@ fn capture_error(error: Error) -> io::Error {
     // Keep the HRESULT, unlike RustDesk's ErrorKind-only mapping, so access-loss
     // and unsupported environments can be independently diagnosed in run logs.
     let kind = match error.code() {
-        DXGI_ERROR_ACCESS_LOST => io::ErrorKind::ConnectionReset,
+        DXGI_ERROR_ACCESS_LOST | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET => {
+            io::ErrorKind::ConnectionReset
+        }
         DXGI_ERROR_SESSION_DISCONNECTED => io::ErrorKind::ConnectionAborted,
         E_ACCESSDENIED => io::ErrorKind::PermissionDenied,
         DXGI_ERROR_WAIT_TIMEOUT => io::ErrorKind::TimedOut,

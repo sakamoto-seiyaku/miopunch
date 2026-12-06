@@ -233,6 +233,9 @@ struct PresentationSlot {
     window: usize,
     prefs: ViewerPrefs,
     generation: u64,
+    /// Incremented only when a new stream/reconnect starts (not on in-session
+    /// media epoch resets), so hardware cursor shape persists across IDR resets.
+    stream_generation: u64,
     live: bool,
     shown: Option<PresentedMeta>,
     paint_trace: Option<(tokio::time::Instant, Timeline<PaintPoint>)>,
@@ -250,6 +253,7 @@ struct PresentedMeta {
 impl PresentationSlot {
     fn bump_generation(&mut self) -> (u64, Option<Timeline<PaintPoint>>) {
         self.generation += 1;
+        self.stream_generation += 1;
         self.live = false;
         self.shown = None;
         self.cursor = None;
@@ -260,7 +264,6 @@ impl PresentationSlot {
         self.generation += 1;
         self.live = false;
         self.shown = None;
-        self.cursor = None;
         self.generation
     }
 }
@@ -512,6 +515,7 @@ struct WindowState {
     title: Vec<u16>,
     waiting_title: Vec<u16>,
     generation: Cell<u64>,
+    stream_generation: Cell<u64>,
     tracking_mouse: Cell<bool>,
     overlay_tracking_mouse: Cell<bool>,
     input: RefCell<ViewerInputState>,
@@ -620,6 +624,9 @@ impl WindowState {
         let Some(rect) = self.video_rect(window) else {
             return false;
         };
+        if !self.cursor.borrow().window_focused {
+            return false;
+        }
         let inside = rect.contains(point.x, point.y);
         let any_held = {
             let input = self.input.borrow();
@@ -635,19 +642,6 @@ impl WindowState {
         };
         self.emit_input(ViewerEvent::Pointer { x, y });
         true
-    }
-
-    fn cursor_in_image(&self, window: HWND) -> bool {
-        let Some(rect) = self.video_rect(window) else {
-            return false;
-        };
-        let mut point = POINT::default();
-        if unsafe { GetCursorPos(&mut point) } == 0
-            || unsafe { ScreenToClient(window, &mut point) } == 0
-        {
-            return false;
-        }
-        rect.contains(point.x, point.y)
     }
 
     /// Whether the OS pointer is over the video viewport itself (the live,
@@ -1239,6 +1233,7 @@ fn run_window(
         title,
         waiting_title,
         generation: Cell::new(0),
+        stream_generation: Cell::new(0),
         tracking_mouse: Cell::new(false),
         overlay_tracking_mouse: Cell::new(false),
         input: RefCell::default(),
@@ -1470,13 +1465,19 @@ unsafe extern "system" fn window_proc(
             return 0;
         }
         WM_STREAM_SYNC => {
-            let generation = state.shared.state.lock().unwrap().generation;
+            let (generation, stream_generation) = {
+                let slot = state.shared.state.lock().unwrap();
+                (slot.generation, slot.stream_generation)
+            };
             if state.generation.get() != generation {
                 state.release(Boundary::StreamEnded);
                 state.generation.set(generation);
                 unsafe {
                     SetWindowTextW(window, state.waiting_title.as_ptr());
                 }
+            }
+            if state.stream_generation.get() != stream_generation {
+                state.stream_generation.set(stream_generation);
                 state.reset_cursor(window);
             }
             state.sync_immersive();
@@ -1590,12 +1591,17 @@ unsafe extern "system" fn window_proc(
                 WM_MBUTTONDOWN | WM_MBUTTONUP => MouseButton::Middle,
                 _ => MouseButton::Right,
             };
-            let forward = down || state.input.borrow().button_held(button);
-            if forward
-                && state.pointer(window, point)
-                && let Some(event) = state.input.borrow_mut().button(button, down)
-            {
-                state.emit_input(event);
+            if down {
+                if state.pointer(window, point)
+                    && let Some(event) = state.input.borrow_mut().button(button, true)
+                {
+                    state.emit_input(event);
+                }
+            } else if state.input.borrow().button_held(button) {
+                let _ = state.pointer(window, point);
+                if let Some(event) = state.input.borrow_mut().button(button, false) {
+                    state.emit_input(event);
+                }
             }
             return 0;
         }
@@ -1610,7 +1616,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
             let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
-            if (!down || state.cursor_in_image(window))
+            if (!down || state.pointer_over_viewport(window))
                 && let Some(usage) = key_usage(wparam, lparam)
             {
                 let repeat = lparam & (1 << 30) != 0;
@@ -2535,6 +2541,7 @@ mod tests {
             title: Vec::new(),
             waiting_title: Vec::new(),
             generation: Cell::new(3),
+            stream_generation: Cell::new(1),
             tracking_mouse: Cell::new(false),
             overlay_tracking_mouse: Cell::new(false),
             input: RefCell::default(),
@@ -2561,5 +2568,30 @@ mod tests {
         }
         assert!(state.shared.stop.is_cancelled());
         assert!(state.error.borrow().is_some());
+    }
+
+    #[test]
+    fn presentation_slot_restart_epoch_preserves_stream_generation_and_cursor() {
+        let mut slot = PresentationSlot::default();
+        let (gen1, _) = slot.bump_generation();
+        assert_eq!(gen1, 1);
+        assert_eq!(slot.stream_generation, 1);
+        slot.cursor = Some(CursorUpdate {
+            visible: false,
+            clear_shape: false,
+            shape: None,
+        });
+
+        // Media epoch reset bumps generation but keeps stream_generation and cursor intact.
+        let gen2 = slot.restart_epoch();
+        assert_eq!(gen2, 2);
+        assert_eq!(slot.stream_generation, 1);
+        assert!(slot.cursor.is_some());
+
+        // New stream / reconnect bumps stream_generation and clears cursor.
+        let (gen3, _) = slot.bump_generation();
+        assert_eq!(gen3, 3);
+        assert_eq!(slot.stream_generation, 2);
+        assert!(slot.cursor.is_none());
     }
 }
