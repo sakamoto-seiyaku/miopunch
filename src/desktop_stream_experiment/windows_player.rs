@@ -352,6 +352,7 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
     let worker_stop = stop.clone();
     let decode_evidence = evidence.clone();
     let decode_status = status.clone();
+    let expected_size = viewer.frame_size();
     let mut decode = tokio::task::spawn_blocking(move || {
         let mut trace = decode_evidence
             .as_ref()
@@ -487,6 +488,7 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
                     presentation.present(
                         this_generation,
                         codec,
+                        expected_size,
                         pixels,
                         decode_started.into_std(),
                     )?;

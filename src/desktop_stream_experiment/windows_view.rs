@@ -54,7 +54,7 @@ use windows_sys::Win32::{
 };
 
 use super::{
-    Codec, DESKTOP_SIZE, MouseButton, PlaybackStatus, ViewerEvent, ViewerStatus,
+    Codec, MouseButton, PlaybackStatus, ViewerEvent, ViewerStatus,
     presentation::Presentation,
     viewer_input::{BarCodecChoice, Boundary, LocalAction, LocalKey, ViewerInputState},
     windows_evidence::{PaintPoint, Timeline, micros},
@@ -96,21 +96,31 @@ impl BgraFrame {
         }
     }
 
-    fn desktop_picture(&mut self, codec: Codec) -> io::Result<()> {
+    fn desktop_picture(&mut self, codec: Codec, expected: (u32, u32)) -> io::Result<()> {
         self.validate()?;
-        let (width, height) = DESKTOP_SIZE;
+        let (width, height) = expected;
         match (codec, self.width, self.height) {
             (_, w, h) if (w, h) == (width, height) => Ok(()),
-            // AMD AMF can code 1080p AV1 content with two extra rows at the
-            // bottom. Present and address only the original desktop pixels.
-            (Codec::Av1, w, h) if (w, h) == (width, height + 2) => {
+            // Hardware AV1 encoders (notably AMD AMF 1080p/64x16 alignment) can
+            // pad coded pictures at the right/bottom edges. Present and address
+            // only the negotiated visible desktop rectangle.
+            (Codec::Av1, w, h)
+                if w >= width
+                    && w < width.saturating_add(64)
+                    && h >= height
+                    && h < height.saturating_add(16) =>
+            {
                 self.pixels.truncate(self.stride as usize * height as usize);
+                self.width = width;
                 self.height = height;
                 Ok(())
             }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "decoded picture does not match the experimental desktop resolution",
+                format!(
+                    "decoded picture {}x{} does not match negotiated desktop resolution {}x{}",
+                    self.width, self.height, width, height
+                ),
             )),
         }
     }
@@ -252,10 +262,11 @@ impl ViewerPresentation {
         &self,
         generation: u64,
         codec: Codec,
+        expected_size: (u32, u32),
         mut frame: BgraFrame,
         decode_started: std::time::Instant,
     ) -> io::Result<()> {
-        frame.desktop_picture(codec)?;
+        frame.desktop_picture(codec, expected_size)?;
         let mut slot = self.0.image.lock().unwrap();
         if self.0.stop.is_cancelled() || self.0.closed.is_cancelled() {
             return Ok(());
@@ -1356,8 +1367,8 @@ mod tests {
     }
 
     #[test]
-    fn av1_alignment_removes_two_rows_without_touching_desktop_pixels() {
-        let (width, height) = DESKTOP_SIZE;
+    fn av1_alignment_removes_padding_without_touching_desktop_pixels() {
+        let (width, height) = (1920, 1080);
         let stride = width * 4;
         let last_content_byte = (stride * height - 1) as usize;
         let mut frame = BgraFrame {
@@ -1369,14 +1380,36 @@ mod tests {
         };
         frame.pixels[last_content_byte] = 123;
         frame.pixels[last_content_byte + 1] = 45;
-        assert!(frame.desktop_picture(Codec::Hevc).is_err());
-        frame.desktop_picture(Codec::Av1).unwrap();
+        assert!(frame.desktop_picture(Codec::Hevc, (width, height)).is_err());
+        frame.desktop_picture(Codec::Av1, (width, height)).unwrap();
         assert_eq!(
             (frame.width, frame.height, frame.stride),
             (width, height, stride)
         );
         assert_eq!(frame.pixels.len(), last_content_byte + 1);
         assert_eq!(frame.pixels.last(), Some(&123));
+
+        // Dynamic non-1080p resolution (e.g. 2560x1440 exact and 1366x768 padded to 1408x768).
+        let mut qhd = BgraFrame {
+            sequence: 2,
+            width: 2560,
+            height: 1440,
+            stride: 2560 * 4,
+            pixels: vec![7; (2560 * 4 * 1440) as usize],
+        };
+        qhd.desktop_picture(Codec::H264, (2560, 1440)).unwrap();
+        let mut padded_av1 = BgraFrame {
+            sequence: 3,
+            width: 1408,
+            height: 768,
+            stride: 1408 * 4,
+            pixels: vec![9; (1408 * 4 * 768) as usize],
+        };
+        padded_av1.desktop_picture(Codec::Av1, (1366, 768)).unwrap();
+        assert_eq!(
+            (padded_av1.width, padded_av1.height, padded_av1.stride),
+            (1366, 768, 1408 * 4)
+        );
     }
 
     #[test]

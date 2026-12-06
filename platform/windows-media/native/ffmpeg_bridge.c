@@ -598,6 +598,7 @@ static int convert_texture(MioEncoder *encoder, ID3D11Texture2D *source,
 }
 
 static void configure_encoder_options(MioHwVendor vendor, int codec,
+                                      uint32_t width, uint32_t height,
                                       MioSessionInfo *info, AVDictionary **options)
 {
     switch (vendor) {
@@ -608,9 +609,14 @@ static void configure_encoder_options(MioHwVendor vendor, int codec,
         av_dict_set(options, "bf", "0", 0);
         av_dict_set(options, "forced_idr", "1", 0);
         if (codec == 2) {
-            av_dict_set(options, "align", "1080p", 0);
+            if (width == 1920 && height == 1080) {
+                av_dict_set(options, "align", "1080p", 0);
+                snprintf(info->alignment, sizeof(info->alignment), "1080p");
+            } else {
+                av_dict_set(options, "align", "64x16", 0);
+                snprintf(info->alignment, sizeof(info->alignment), "64x16");
+            }
             av_dict_set(options, "header_insertion_mode", "frame", 0);
-            snprintf(info->alignment, sizeof(info->alignment), "1080p");
         } else if (codec == 1) {
             av_dict_set(options, "header_insertion_mode", "idr", 0);
         }
@@ -678,9 +684,18 @@ static MioEncoder *open_encoder_on_device(ID3D11Device *device, const DXGI_ADAPT
     encoder->input_height = input_height;
     encoder->info.visible_width = width;
     encoder->info.visible_height = height;
-    encoder->info.coded_width = width;
-    encoder->info.coded_height = height +
-        (vendor == MIO_HW_VENDOR_AMD && codec == 2 && width == 1920 && height == 1080 ? 2 : 0);
+    if (vendor == MIO_HW_VENDOR_AMD && codec == 2) {
+        if (width == 1920 && height == 1080) {
+            encoder->info.coded_width = width;
+            encoder->info.coded_height = height + 2;
+        } else {
+            encoder->info.coded_width = (width + 63u) & ~63u;
+            encoder->info.coded_height = (height + 15u) & ~15u;
+        }
+    } else {
+        encoder->info.coded_width = width;
+        encoder->info.coded_height = height;
+    }
     fill_adapter_info(&encoder->info, desc);
 
     encoder->device = wrap_device(device, error, size);
@@ -747,7 +762,7 @@ static MioEncoder *open_encoder_on_device(ID3D11Device *device, const DXGI_ADAPT
         goto failed;
     }
 
-    configure_encoder_options(vendor, codec, &encoder->info, &options);
+    configure_encoder_options(vendor, codec, width, height, &encoder->info, &options);
     result = avcodec_open2(context, implementation, &options);
     if (result < 0) {
         fail_av(error, size, impl_name, result);

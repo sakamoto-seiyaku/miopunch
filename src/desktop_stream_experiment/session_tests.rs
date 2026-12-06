@@ -76,7 +76,7 @@ impl DesktopStreamHost for TestHost {
             .await
             .unwrap();
             tokio::select! {
-                result = session.serve_hardware_frames(codec.hardware_encoder_name(), source, |event| {
+                result = session.serve_hardware_frames(codec.hardware_encoder_name(), (2560, 1440), source, |event| {
                     self.events.send(Observed::Input(event)).map_err(io::Error::other)
                 }) => result,
                 _ = self.interrupt.notified() => Err(io::ErrorKind::TimedOut.into()),
@@ -328,7 +328,7 @@ impl DesktopStreamHost for NamedEncoderHost {
             .await
             .unwrap();
             session
-                .serve_hardware_frames(implementation, source, |_| Ok(()))
+                .serve_hardware_frames(implementation, (3072, 1920), source, |_| Ok(()))
                 .await
         })
     }
@@ -377,6 +377,7 @@ async fn desktop_stream_accepts_amf_nvenc_qsv_and_rejects_software_encoders() {
             .await
             .unwrap();
         assert_eq!(live.encoder_backend(), Some(expected_backend));
+        assert_eq!(live.frame_size(), (3072, 1920));
         let status = host.desktop_stream_status();
         assert_eq!(status.encoder, Some(codec));
         assert_eq!(status.encoder_backend, Some(expected_backend));

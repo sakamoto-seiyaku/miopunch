@@ -67,8 +67,7 @@ const INPUT_IDLE: Duration = Duration::from_millis(1200);
 const VIDEO_IDLE: Duration = Duration::from_millis(1400);
 const VIDEO_HEARTBEAT: Duration = Duration::from_millis(400);
 const IN_FLIGHT: usize = 4;
-#[cfg(windows)]
-const DESKTOP_SIZE: (u32, u32) = (1920, 1080);
+const DEFAULT_DESKTOP_SIZE: (u32, u32) = (1920, 1080);
 
 const STOP_VIEWER: u32 = 1;
 const STOP_DENIED: u32 = 2;
@@ -308,18 +307,23 @@ impl HostSession {
     /// Legacy experiment readiness byte. Product sessions require a named
     /// hardware encoder and validate a fresh first access unit.
     pub async fn ready(self) -> io::Result<(HostVideo, HostInput)> {
-        self.ready_with(None).await
+        self.ready_with(None, DEFAULT_DESKTOP_SIZE).await
     }
 
     async fn ready_with(
         mut self,
         implementation: Option<&str>,
+        frame_size: (u32, u32),
     ) -> io::Result<(HostVideo, HostInput)> {
         let backend = if self.version == Version::Session {
-            let (header, backend) =
-                wire::hardware_ready(self.codec, implementation.unwrap_or_default())?;
+            let (header, ready) = wire::hardware_ready(
+                self.codec,
+                implementation.unwrap_or_default(),
+                frame_size.0,
+                frame_size.1,
+            )?;
             self.video.send.write_all(&header).await?;
-            Some(backend)
+            Some(ready.backend)
         } else {
             self.video.send.write_all(&[1]).await?;
             implementation.and_then(|name| self.codec.hardware_encoder_backend(name))
@@ -335,16 +339,18 @@ impl HostSession {
         frames: mpsc::Receiver<Frame>,
         input: impl FnMut(ViewerEvent) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.serve(None, frames, input).await
+        self.serve(None, DEFAULT_DESKTOP_SIZE, frames, input).await
     }
 
     pub async fn serve_hardware_frames(
         self,
         implementation: &str,
+        frame_size: (u32, u32),
         frames: mpsc::Receiver<Frame>,
         input: impl FnMut(ViewerEvent) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.serve(Some(implementation), frames, input).await
+        self.serve(Some(implementation), frame_size, frames, input)
+            .await
     }
 
     /// Retire the epoch on any timeout, including all pending inputs. The
@@ -352,6 +358,7 @@ impl HostSession {
     async fn serve(
         self,
         implementation: Option<&str>,
+        frame_size: (u32, u32),
         mut frames: mpsc::Receiver<Frame>,
         mut input: impl FnMut(ViewerEvent) -> io::Result<()>,
     ) -> io::Result<()> {
@@ -361,7 +368,7 @@ impl HostSession {
         let (mut video, mut actions) = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
-            ready = self.ready_with(implementation) => ready?,
+            ready = self.ready_with(implementation, frame_size) => ready?,
         };
         let (acknowledge, mut presented) = mpsc::channel(IN_FLIGHT);
         let sent = Mutex::new(None::<(u64, u64)>);
@@ -510,6 +517,7 @@ pub struct Viewer {
     input: ViewerInput,
     transport: ServiceTransport,
     encoder_backend: Option<EncoderBackend>,
+    frame_size: (u32, u32),
 }
 impl Viewer {
     pub fn parts(&mut self) -> (&mut ViewerVideo, &mut ViewerInput) {
@@ -518,6 +526,10 @@ impl Viewer {
 
     pub fn encoder_backend(&self) -> Option<EncoderBackend> {
         self.encoder_backend
+    }
+
+    pub fn frame_size(&self) -> (u32, u32) {
+        self.frame_size
     }
 }
 
@@ -1086,17 +1098,20 @@ impl NativeClient {
             input: ViewerInput { send },
             transport,
             encoder_backend: None,
+            frame_size: DEFAULT_DESKTOP_SIZE,
         };
         tokio::time::timeout(OPEN_TIMEOUT, async {
             wire::write_request(&mut viewer.input.send, version, codec)
                 .await
                 .map_err(remote_stream_error)?;
             if version == Version::Session {
-                let mut header = [0; 3];
+                let mut header = [0; 7];
                 AsyncReadExt::read_exact(&mut viewer.video.recv, &mut header)
                     .await
                     .map_err(remote_stream_error)?;
-                viewer.encoder_backend = Some(wire::validate_ready(codec, header)?);
+                let ready = wire::validate_ready(codec, header)?;
+                viewer.encoder_backend = Some(ready.backend);
+                viewer.frame_size = (ready.width, ready.height);
             } else if viewer
                 .video
                 .recv

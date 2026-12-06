@@ -9,6 +9,56 @@ pub(crate) enum Version {
     Session = 2,
 }
 const MAX_FRAME: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_STREAM_WIDTH: u32 = 3840;
+pub(crate) const MAX_STREAM_HEIGHT: u32 = 2160;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ReadySession {
+    pub backend: EncoderBackend,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Choose even hardware-encoder dimensions matching the host display up to 4K,
+/// scaling down proportionally only when the physical display exceeds 3840x2160.
+#[cfg(any(windows, test))]
+pub(crate) fn encode_dimensions(display_width: u32, display_height: u32) -> io::Result<(u32, u32)> {
+    if display_width < 2 || display_height < 2 {
+        return Err(invalid("desktop display dimensions must be at least 2x2"));
+    }
+    let (mut width, mut height) = if display_width <= MAX_STREAM_WIDTH
+        && display_height <= MAX_STREAM_HEIGHT
+    {
+        (display_width, display_height)
+    } else {
+        let scale_w = f64::from(MAX_STREAM_WIDTH) / f64::from(display_width);
+        let scale_h = f64::from(MAX_STREAM_HEIGHT) / f64::from(display_height);
+        let scale = scale_w.min(scale_h);
+        (
+            (f64::from(display_width) * scale).floor() as u32,
+            (f64::from(display_height) * scale).floor() as u32,
+        )
+    };
+    width &= !1;
+    height &= !1;
+    if width < 2 || height < 2 || width > MAX_STREAM_WIDTH || height > MAX_STREAM_HEIGHT {
+        return Err(invalid("normalized desktop stream dimensions are out of range"));
+    }
+    Ok((width, height))
+}
+
+fn validate_stream_size(width: u32, height: u32) -> io::Result<(u32, u32)> {
+    if width < 2
+        || height < 2
+        || width > MAX_STREAM_WIDTH
+        || height > MAX_STREAM_HEIGHT
+        || width % 2 != 0
+        || height % 2 != 0
+    {
+        return Err(invalid("desktop stream announced invalid frame dimensions"));
+    }
+    Ok((width, height))
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -112,21 +162,41 @@ pub(crate) async fn read_request(
 pub(crate) fn hardware_ready(
     codec: Codec,
     implementation: &str,
-) -> io::Result<([u8; 3], EncoderBackend)> {
+    width: u32,
+    height: u32,
+) -> io::Result<([u8; 7], ReadySession)> {
     let backend = codec.hardware_encoder_backend(implementation).ok_or_else(|| {
         invalid("desktop encoder is not a supported hardware implementation")
     })?;
-    Ok(([1, codec as u8, backend as u8], backend))
+    let (width, height) = validate_stream_size(width, height)?;
+    let [w_hi, w_lo] = (width as u16).to_be_bytes();
+    let [h_hi, h_lo] = (height as u16).to_be_bytes();
+    Ok((
+        [1, codec as u8, backend as u8, w_hi, w_lo, h_hi, h_lo],
+        ReadySession {
+            backend,
+            width,
+            height,
+        },
+    ))
 }
 
-pub(crate) fn validate_ready(codec: Codec, header: [u8; 3]) -> io::Result<EncoderBackend> {
+pub(crate) fn validate_ready(codec: Codec, header: [u8; 7]) -> io::Result<ReadySession> {
     if header[0] != 1 || header[1] != codec as u8 {
         return Err(invalid(
             "desktop stream announced a different codec or a non-hardware encoder",
         ));
     }
-    EncoderBackend::from_wire(header[2]).ok_or_else(|| {
+    let backend = EncoderBackend::from_wire(header[2]).ok_or_else(|| {
         invalid("desktop stream announced a different codec or a non-hardware encoder")
+    })?;
+    let width = u32::from(u16::from_be_bytes([header[3], header[4]]));
+    let height = u32::from(u16::from_be_bytes([header[5], header[6]]));
+    let (width, height) = validate_stream_size(width, height)?;
+    Ok(ReadySession {
+        backend,
+        width,
+        height,
     })
 }
 
@@ -339,17 +409,33 @@ mod tests {
             (Codec::Hevc, "hevc_qsv", EncoderBackend::Qsv),
             (Codec::Av1, "av1_qsv", EncoderBackend::Qsv),
         ] {
-            let (header, backend) = hardware_ready(codec, name).unwrap();
-            assert_eq!(backend, expected_backend);
-            assert_eq!(validate_ready(codec, header).unwrap(), expected_backend);
-            assert_eq!(backend.implementation_name(codec), name);
+            let (header, ready) = hardware_ready(codec, name, 2560, 1440).unwrap();
+            assert_eq!(
+                ready,
+                ReadySession {
+                    backend: expected_backend,
+                    width: 2560,
+                    height: 1440,
+                }
+            );
+            assert_eq!(validate_ready(codec, header).unwrap(), ready);
+            assert_eq!(ready.backend.implementation_name(codec), name);
         }
-        let (header, _) = hardware_ready(Codec::Av1, "av1_amf").unwrap();
+        assert_eq!(encode_dimensions(1920, 1080).unwrap(), (1920, 1080));
+        assert_eq!(encode_dimensions(2560, 1440).unwrap(), (2560, 1440));
+        assert_eq!(encode_dimensions(3072, 1920).unwrap(), (3072, 1920));
+        assert_eq!(encode_dimensions(3840, 2160).unwrap(), (3840, 2160));
+        assert_eq!(encode_dimensions(5120, 2880).unwrap(), (3840, 2160));
+        assert_eq!(encode_dimensions(1365, 767).unwrap(), (1364, 766));
+        assert!(encode_dimensions(0, 1080).is_err());
+        let (header, _) = hardware_ready(Codec::Av1, "av1_amf", 3072, 1920).unwrap();
         assert!(validate_ready(Codec::Hevc, header).is_err());
-        assert!(validate_ready(Codec::Av1, [1, Codec::Av1 as u8, 0]).is_err());
-        assert!(validate_ready(Codec::Av1, [1, Codec::Av1 as u8, 4]).is_err());
+        assert!(validate_ready(Codec::Av1, [1, Codec::Av1 as u8, 0, 0x07, 0x80, 0x04, 0x38]).is_err());
+        assert!(validate_ready(Codec::Av1, [1, Codec::Av1 as u8, 4, 0x07, 0x80, 0x04, 0x38]).is_err());
+        assert!(validate_ready(Codec::Av1, [1, Codec::Av1 as u8, 1, 0, 0, 0x04, 0x38]).is_err());
+        assert!(validate_ready(Codec::Av1, [1, Codec::Av1 as u8, 1, 0x07, 0x81, 0x04, 0x38]).is_err());
         for rejected in ["libx264", "libx265", "libaom-av1", "libsvtav1", "libopenh264", "hevc_nvenc"] {
-            assert!(hardware_ready(Codec::H264, rejected).is_err());
+            assert!(hardware_ready(Codec::H264, rejected, 1920, 1080).is_err());
         }
         assert!(validate_decoder(Codec::Av1, Codec::Av1, "av1/d3d11va", "d3d11/nv12").is_ok());
         assert!(validate_decoder(Codec::Av1, Codec::Av1, "av1/d3d11va", "yuv420p").is_err());

@@ -21,11 +21,12 @@ use crate::{
 };
 
 use super::{
-    Codec, DESKTOP_SIZE, DesktopStreamHost, Frame, HostSession, WindowsInputSession,
+    Codec, DesktopStreamHost, Frame, HostSession, WindowsInputSession,
     windows_control::STREAM_INPUT_MARKER,
     windows_evidence::{
         CapturePoint, QueuePoint, Timeline, attempt_directory, hardware_session, micros, write_json,
     },
+    wire,
 };
 
 /// Nudge display power state and DWM's duplication pipeline once a newly opened
@@ -114,10 +115,10 @@ where
                     return Ok(());
                 }
                 let mut desktop = DesktopCapture::primary()?;
-                // Encode at the same experimental output resolution regardless
-                // of the physical monitor's pixels. Pointer mapping uses the
-                // physical display rectangle, not the encoded image rectangle.
-                let (width, height) = DESKTOP_SIZE;
+                let display = desktop.info().clone();
+                // Encode at the primary display's native even resolution (capped at 4K).
+                // Pointer mapping always uses the physical display rectangle.
+                let (width, height) = wire::encode_dimensions(display.width, display.height)?;
                 let settings = EncoderConfig::desktop(media_codec, width, height).parameters()?;
                 let period = Duration::from_secs_f64(1.0 / f64::from(settings.fps));
                 let mut encoder = open(&desktop, settings.clone()).map_err(|error| {
@@ -136,7 +137,6 @@ where
                         "desktop encoder has no hardware NV12 input",
                     ));
                 }
-                let display = desktop.info();
                 if let Some(directory) = &evidence {
                     write_json(
                         &directory.join("capture-source.json"),
@@ -159,6 +159,8 @@ where
                         display.origin,
                         display.width,
                         display.height,
+                        width,
+                        height,
                         implementation,
                     ))
                     .is_err()
@@ -261,12 +263,19 @@ where
                 }
                 run
             });
-            let Ok((origin, width, height, implementation)) = ready.await else {
+            let Ok((origin, display_width, display_height, encode_width, encode_height, implementation)) =
+                ready.await
+            else {
                 return worker.await.map_err(io::Error::other)?;
             };
-            let mut input = WindowsInputSession::new(origin, width, height)?;
+            let mut input = WindowsInputSession::new(origin, display_width, display_height)?;
             let result = session
-                .serve_hardware_frames(&implementation, source, |event| input.apply(event))
+                .serve_hardware_frames(
+                    &implementation,
+                    (encode_width, encode_height),
+                    source,
+                    |event| input.apply(event),
+                )
                 .await;
             cancel.cancel();
             let released = input.release();
