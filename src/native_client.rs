@@ -387,7 +387,6 @@ impl NativeClientRuntime {
         )?);
         let desktop_input = crate::native_desktop_input::NativeDesktopInput::open(node.directory.join("desktop-input.json"))?;
         let desktop_stream = Arc::new(crate::desktop_stream_experiment::Provider::default());
-        services.clear_desktop_stream_declaration(&node, &files).await?;
         services.declare_desktop_input(&node, &files, desktop_input.capability()).await?;
         services.declare_files(&node, &files, false).await?;
         services

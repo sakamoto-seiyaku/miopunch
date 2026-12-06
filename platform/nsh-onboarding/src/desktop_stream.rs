@@ -16,6 +16,7 @@ use crate::{
 };
 
 pub enum Action {
+    HostEnabled(bool),
     Access(String, bool),
     Open(String, Codec),
     Switch(Codec),
@@ -24,6 +25,8 @@ pub enum Action {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ViewState {
+    host_enabled: bool,
+    host_ready: bool,
     allowed: BTreeSet<String>,
     viewer: Option<String>,
     encoder: Option<Codec>,
@@ -92,10 +95,13 @@ impl ViewState {
                 format!("被控 1/1 · 编码 {}", self.encoder.unwrap().label())
             }
             None if self.viewer.is_some() => "被控 1/1 · 正在准备".into(),
-            None if !self.allowed.is_empty() => {
-                format!("允许 {} 台设备 · 被控 0/1", self.allowed.len())
+            None if self.host_enabled => {
+                format!("总开关已开启 · 允许 {} 台设备 · 被控 0/1", self.allowed.len())
             }
-            None => "被控授权关闭".into(),
+            None if !self.allowed.is_empty() => {
+                format!("总开关已关闭 · 保留 {} 台白名单设备", self.allowed.len())
+            }
+            None => "总开关已关闭".into(),
         };
         if let Some(path) = self.host_route {
             active.push_str(" · ");
@@ -177,15 +183,25 @@ impl Panel {
                 ui.state.with(|state| state.desktop_stream.open_requests == requests)
             })
         });
+        let host_enabled =
+            computed(move || ui.state.with(|state| state.desktop_stream.host_enabled));
         let host_line = computed(move || {
             ui.state.with(|state| {
                 let stream = &state.desktop_stream;
                 if let Some(viewer) = &stream.viewer {
                     format!("正在被观看 · {}", crate::peer_label(&state.devices, viewer))
+                } else if !stream.host_enabled {
+                    if stream.allowed.is_empty() {
+                        "总开关已关闭".into()
+                    } else {
+                        format!("总开关已关闭 · 已保留 {} 台白名单设备", stream.allowed.len())
+                    }
+                } else if !stream.host_ready {
+                    "总开关已开启 · 正在准备本机采集".into()
                 } else if stream.allowed.is_empty() {
-                    "被控授权关闭".into()
+                    "总开关已开启 · 尚未授权成员".into()
                 } else {
-                    "空闲 · 等待获准设备连接".into()
+                    format!("总开关已开启 · 等待 {} 台获准设备连接", stream.allowed.len())
                 }
             })
         });
@@ -217,6 +233,20 @@ impl Panel {
         view()
             .gap_3()
             .child(text("被控端").text_size(px(20.0)))
+            .child(control(
+                move || {
+                    if host_enabled.get() {
+                        "允许远程串流本机 · 已开启"
+                    } else {
+                        "允许远程串流本机 · 已关闭"
+                    }
+                },
+                move || {
+                    ui.send(node::Action::DesktopStream(Action::HostEnabled(
+                        !host_enabled.get_untracked(),
+                    )));
+                },
+            ))
             .child(text(move || host_line.get()))
             .child(each(
                 peers,
@@ -354,6 +384,7 @@ mod windows {
         playback: PlaybackStatus,
         action_issue: Option<(Instant, StreamIssue)>,
         open_requests: u64,
+        restore_failed: bool,
     }
 
     struct Running {
@@ -382,22 +413,45 @@ mod windows {
             Ok(self.media.as_ref().unwrap())
         }
 
+        pub(crate) async fn restore_host(&mut self, client: &NativeClient) {
+            let status = client.desktop_stream_status();
+            if !status.enabled || status.host_ready || self.restore_failed {
+                return;
+            }
+            let result = async {
+                let host = self.media()?.capture_host(None)?;
+                client.restore_desktop_stream_host(host).await
+            }
+            .await;
+            if let Err(error) = result {
+                let issue = StreamIssue::from_error(&error);
+                eprintln!("MioCube desktop stream host restore failed: {error}");
+                self.action_issue = Some((Instant::now(), issue));
+                self.restore_failed = true;
+            }
+        }
+
         async fn apply(
             &mut self,
             client: Arc<NativeClient>,
             action: Action,
         ) -> Result<(), ClientError> {
             match action {
-                Action::Access(peer, true) => {
+                Action::HostEnabled(true) => {
+                    self.restore_failed = false;
                     let host = self.media()?.capture_host(None)?;
                     client
-                        .set_desktop_stream_access(peer.parse()?, Some(host))
+                        .set_desktop_stream_host_enabled(true, Some(host))
                         .await?;
                 }
-                Action::Access(peer, false) => {
+                Action::HostEnabled(false) => {
+                    self.restore_failed = false;
+                    client.set_desktop_stream_host_enabled(false, None).await?;
+                }
+                Action::Access(peer, allowed) => {
                     client
-                        .set_desktop_stream_access(peer.parse()?, None)
-                        .await?
+                        .set_desktop_stream_member_allowed(peer.parse()?, allowed)
+                        .await?;
                 }
                 Action::Open(peer, codec) if self.running.is_none() => {
                     let member = peer.parse()?;
@@ -458,6 +512,8 @@ mod windows {
             let host = client.desktop_stream_status();
             let playback = self.playback.snapshot();
             let mut view = ViewState {
+                host_enabled: host.enabled,
+                host_ready: host.host_ready,
                 allowed: host
                     .allowed
                     .into_iter()
@@ -560,6 +616,8 @@ mod tests {
                 let stream = &mut state.desktop_stream;
                 if tick.get() == 1 {
                     state.devices[0].display_name = Some("已重命名桌面".into());
+                    stream.host_enabled = true;
+                    stream.host_ready = true;
                     stream.allowed.insert(state.devices[0].id.clone());
                 } else {
                     stream.open_requests += 1;
@@ -598,10 +656,15 @@ mod tests {
             .map(|label| find_press_node(&initial.items, label));
         assert!(core.component_event(tab, EventKind::Press, &EventPayload::None));
         let panel = core.commit().unwrap();
-        let [allow, peer, hevc, h264] =
-            ["开启被控授权", "测试桌面 · 0123456789ab", "HEVC", "H.264"]
-                .map(|label| find_press_node(&panel.items, label));
-        for node in [allow, peer, hevc] {
+        let [master, allow, peer, hevc, h264] = [
+            "允许远程串流本机 · 已关闭",
+            "开启被控授权",
+            "测试桌面 · 0123456789ab",
+            "HEVC",
+            "H.264",
+        ]
+        .map(|label| find_press_node(&panel.items, label));
+        for node in [master, allow, peer, hevc] {
             assert!(core.component_event(node, EventKind::Press, &EventPayload::None));
         }
         let selected = core.commit().unwrap();
@@ -610,7 +673,11 @@ mod tests {
         clock.advance_to(clock.now() + Duration::from_secs(1));
         core.run_component_tasks();
         let refreshed = core.commit().unwrap();
-        for label in ["已重命名桌面 · 0123456789ab · 已选", "立即撤权"] {
+        for label in [
+            "允许远程串流本机 · 已开启",
+            "已重命名桌面 · 0123456789ab · 已选",
+            "立即撤权",
+        ] {
             assert!(
                 refreshed
                     .items
@@ -619,7 +686,7 @@ mod tests {
             );
         }
         assert!(!refreshed.items.iter().any(|item| matches!(item,
-            MountItem::Delete { id } | MountItem::Remove { id } if [peer, hevc, allow, open].contains(id))));
+            MountItem::Delete { id } | MountItem::Remove { id } if [master, peer, hevc, allow, open].contains(id))));
         assert!(core.component_event(open, EventKind::Press, &EventPayload::None));
         assert!(core.component_event(h264, EventKind::Press, &EventPayload::None));
         let switching = core.commit().unwrap();
@@ -649,7 +716,7 @@ mod tests {
                 .any(|item| matches!(item, MountItem::Text { text, .. }
             if text.text == "HEVC · 已选"))
         );
-        for node in [hevc, allow, open, clipboard] {
+        for node in [master, hevc, allow, open, clipboard] {
             assert!(core.component_event(node, EventKind::Press, &EventPayload::None));
         }
         core.commit();
@@ -671,6 +738,10 @@ mod tests {
         let actions = actions.as_mut().unwrap();
         assert!(matches!(
             actions.try_recv().unwrap(),
+            node::Action::DesktopStream(Action::HostEnabled(true))
+        ));
+        assert!(matches!(
+            actions.try_recv().unwrap(),
             node::Action::DesktopStream(Action::Access(peer, true)) if peer == PEER
         ));
         assert!(matches!(
@@ -680,6 +751,10 @@ mod tests {
         assert!(matches!(
             actions.try_recv().unwrap(),
             node::Action::DesktopStream(Action::Switch(Codec::H264))
+        ));
+        assert!(matches!(
+            actions.try_recv().unwrap(),
+            node::Action::DesktopStream(Action::HostEnabled(false))
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
@@ -693,6 +768,102 @@ mod tests {
             actions.try_recv().unwrap(),
             node::Action::DesktopStream(Action::Close)
         ));
+    }
+
+    #[component]
+    fn RestoredStreamPanel() -> impl IntoElement {
+        static WORKER: OnceLock<Worker> = OnceLock::new();
+        let mut initial = Snapshot {
+            stage: Stage::Ready,
+            devices: vec![node::Device {
+                id: PEER.into(),
+                display_name: Some("远端桌面".into()),
+                own: false,
+                administrator: false,
+            }],
+            ..Default::default()
+        };
+        initial.desktop_stream.host_enabled = true;
+        initial.desktop_stream.host_ready = true;
+        initial.desktop_stream.allowed.insert(PEER.into());
+        let ui = Ui {
+            worker: WORKER.get_or_init(|| {
+                let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+                Worker {
+                    sender,
+                    state: Arc::new(Mutex::new(Snapshot::default())),
+                    #[cfg(windows)]
+                    active_client: Default::default(),
+                }
+            }),
+            owner: Owner::current(),
+            state: signal(initial),
+            draft: signal(String::new()),
+            initial_alias: signal(String::new()),
+            alias_edit: signal(None),
+            message: signal(String::new()),
+            tab: signal(Tab::DesktopStream),
+            confirmation: signal(None),
+            desktop_input: crate::desktop_input::Panel::new(),
+            desktop_stream: Panel::new(),
+            links: crate::links::Panel::new(),
+            #[cfg(target_os = "android")]
+            recovery_exported: signal(false),
+        };
+        element::set_interval(Duration::from_secs(1), move || {
+            ui.state.update(|state| {
+                // Turning master toggle OFF preserves the saved member allowlist.
+                state.desktop_stream.host_enabled = false;
+                state.desktop_stream.host_ready = false;
+            });
+        });
+        ui.screen_region()
+    }
+
+    #[test]
+    fn desktop_stream_restored_host_renders_on_startup_and_preserves_allowlist_when_toggled_off() {
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _clock = clock.enter();
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.), Points(760.)));
+        core.mount_root(&Root::of::<RestoredStreamPanel>());
+        let restored = core.commit().unwrap();
+        for expected in [
+            "允许远程串流本机 · 已开启",
+            "总开关已开启 · 等待 1 台获准设备连接",
+            "立即撤权",
+        ] {
+            assert!(
+                restored
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, MountItem::Text { text, .. } if text.text == expected)),
+                "missing {expected} on startup restored panel"
+            );
+        }
+        let revoke = find_press_node(&restored.items, "立即撤权");
+        core.run_component_tasks();
+        clock.advance_to(clock.now() + Duration::from_secs(1));
+        core.run_component_tasks();
+        let toggled_off = core.commit().unwrap();
+        for expected in [
+            "允许远程串流本机 · 已关闭",
+            "总开关已关闭 · 已保留 1 台白名单设备",
+        ] {
+            assert!(
+                toggled_off
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, MountItem::Text { text, .. } if text.text == expected)),
+                "missing {expected} after master toggle off"
+            );
+        }
+        assert!(
+            !toggled_off.items.iter().any(|item| matches!(
+                item,
+                MountItem::Delete { id } | MountItem::Remove { id } if *id == revoke
+            )),
+            "turning master toggle off must preserve per-member allowlist button"
+        );
     }
 
     #[test]

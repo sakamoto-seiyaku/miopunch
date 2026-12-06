@@ -1,33 +1,59 @@
-//! Opt-in desktop stream over the admitted member session. Video has no byte recovery.
+//! Persistent-authorization, three-channel low-latency desktop stream over the
+//! admitted member QUIC connection.
+//!
+//! Channels:
+//! 1. Control stream (`MemberService::DesktopStream`, QUIC priority 2): versioned
+//!    handshake, `Presented`, `RequestKeyframe`, `MediaReset`, reliable discrete
+//!    inputs, `PointerFallback`, `ReleaseInput`, `KeepAlive`, `Error`.
+//! 2. Pointer-motion `DATAGRAM` (`b"DS"`): 18-byte binary packets with monotonic
+//!    `motion_seq`, stale drop, active `session_id` + `input_ready` gate, and
+//!    automatic control-stream fallback.
+//! 3. Resettable video media stream (`MemberService::DesktopStreamMedia`, QUIC
+//!    priority 0): host-opened per `media_epoch` stream carrying 26-byte header
+//!    + framed access units; reset on send backlog (`~200 ms`) or keyframe
+//!    request while keeping the control session alive.
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     io,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant as IssueTime},
 };
 
+use bytes::Bytes;
 use iroh::{
     EndpointAddr, EndpointId,
-    endpoint::{ReadError, RecvStream, SendStream, WriteError},
+    endpoint::{MemberConnection, MemberStreamLease, ReadError, WriteError},
 };
 use p2panda_core::VerifyingKey;
-use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt;
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    desktop_stream_wire::{self as wire, Version},
+    data_stream::{DataReader, DataStream, DataWriter},
+    desktop_stream_wire::{
+        self as wire, ClientHello, HostControl, HostHandshake, HostReady, MEDIA_RESET_BACKLOG,
+        MEDIA_RESET_KEYFRAME, MEDIA_RESET_STOPPED, MediaHeader, POINTER_DATAGRAM_BYTES,
+        PROTOCOL_VERSION, ViewerControl,
+    },
     native_client::{ClientError, NativeClient},
-    native_member_services::{MemberService, ServiceTransport},
+    native_member_services::{MemberService, ServiceDatagramSender, ServiceTransport},
     native_services::NativeServices,
     path_selection::MemberPathKind,
     service_policy::{Service, ServiceAccess, ServiceAction, ServiceRule},
 };
 
-pub use crate::desktop_stream_wire::{Codec, EncoderBackend, Frame};
+pub use crate::desktop_stream_wire::{
+    Codec, DisplayDescriptor, EncoderBackend, Frame, KeyframeReason, MediaResetReason, MouseButton,
+    PointerDatagram, StreamIssue,
+};
 
 #[cfg(windows)]
 mod playback_status;
@@ -61,15 +87,13 @@ pub use windows_media::WindowsMedia;
 pub use windows_player::{DecodedPicture, WindowsVideoDecoder, play_windows_view};
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
-const FRAME_WRITE_TIMEOUT: Duration = Duration::from_millis(750);
-const PRESENT_TIMEOUT: Duration = Duration::from_millis(900);
-const INPUT_IDLE: Duration = Duration::from_millis(1200);
-const VIDEO_IDLE: Duration = Duration::from_millis(1400);
-const VIDEO_HEARTBEAT: Duration = Duration::from_millis(400);
-const IN_FLIGHT: usize = 4;
+const MEDIA_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_BACKLOG_BUDGET: Duration = Duration::from_millis(200);
+const CONTROL_IDLE: Duration = Duration::from_secs(6);
+const VIDEO_IDLE: Duration = Duration::from_secs(6);
+const CONTROL_HEARTBEAT: Duration = Duration::from_millis(1000);
 const DEFAULT_DESKTOP_SIZE: (u32, u32) = (1920, 1080);
 
-const STOP_VIEWER: u32 = 1;
 const STOP_DENIED: u32 = 2;
 const STOP_BUSY: u32 = 3;
 const STOP_HOST_ERROR: u32 = 4;
@@ -77,23 +101,16 @@ const STOP_RESTART: u32 = 5;
 const STOP_HARDWARE: u32 = 6;
 const STOP_INVALID_MEDIA: u32 = 7;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StreamIssue {
-    Denied,
-    Busy,
-    Interrupted,
-    Hardware,
-    InvalidMedia,
-    HostFailed,
-    Connection,
-    Window,
-}
-
 impl StreamIssue {
     pub fn from_error(error: &ClientError) -> Self {
         error
             .downcast_ref::<RemoteIssue>()
             .map(|issue| issue.0)
+            .or_else(|| {
+                error
+                    .downcast_ref::<RemoteIssueOwned>()
+                    .map(|issue| issue.0)
+            })
             .or_else(|| error.downcast_ref::<io::Error>().map(Self::from_io))
             .unwrap_or(if error.is::<tokio::time::error::Elapsed>() {
                 Self::Interrupted
@@ -102,10 +119,16 @@ impl StreamIssue {
             })
     }
 
-    fn from_io(error: &io::Error) -> Self {
+    pub(crate) fn from_io(error: &io::Error) -> Self {
         if let Some(issue) = error
             .get_ref()
             .and_then(|error| error.downcast_ref::<RemoteIssue>())
+        {
+            return issue.0;
+        }
+        if let Some(issue) = error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<RemoteIssueOwned>())
         {
             return issue.0;
         }
@@ -134,6 +157,29 @@ impl std::fmt::Display for RemoteIssue {
     }
 }
 impl std::error::Error for RemoteIssue {}
+
+#[derive(Debug)]
+struct RemoteIssueOwned(StreamIssue, String);
+impl std::fmt::Display for RemoteIssueOwned {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.1)
+    }
+}
+impl std::error::Error for RemoteIssueOwned {}
+
+fn issue_to_io(issue: StreamIssue, detail: String) -> io::Error {
+    let kind = match issue {
+        StreamIssue::Denied => io::ErrorKind::PermissionDenied,
+        StreamIssue::Busy => io::ErrorKind::WouldBlock,
+        StreamIssue::Hardware => io::ErrorKind::Unsupported,
+        StreamIssue::InvalidMedia => io::ErrorKind::InvalidData,
+        StreamIssue::Interrupted => io::ErrorKind::TimedOut,
+        StreamIssue::HostFailed | StreamIssue::Connection | StreamIssue::Window => {
+            io::ErrorKind::Other
+        }
+    };
+    io::Error::new(kind, RemoteIssueOwned(issue, detail))
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ViewerPhase {
@@ -170,6 +216,11 @@ impl ViewerStatus {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DesktopStreamStatus {
+    /// Persisted host master toggle (`Service::DesktopStream` declaration).
+    pub enabled: bool,
+    /// Whether the local capture provider is actively attached and accepting peers.
+    pub host_ready: bool,
+    /// Persisted per-member allowlist (preserved even while master toggle is OFF).
     pub allowed: BTreeSet<VerifyingKey>,
     pub viewer: Option<VerifyingKey>,
     pub encoder: Option<Codec>,
@@ -199,7 +250,10 @@ fn remote_stream_error(error: io::Error) -> io::Error {
     match code.and_then(|code| u32::try_from(code.into_inner()).ok()) {
         Some(STOP_DENIED) => io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "desktop sharing is not available to this viewer",
+            RemoteIssue(
+                StreamIssue::Denied,
+                "desktop sharing is not available to this viewer",
+            ),
         ),
         Some(STOP_BUSY) => io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -211,11 +265,17 @@ fn remote_stream_error(error: io::Error) -> io::Error {
         )),
         Some(STOP_HARDWARE) => io::Error::new(
             io::ErrorKind::Unsupported,
-            "the controlled device cannot open the requested hardware encoder",
+            RemoteIssue(
+                StreamIssue::Hardware,
+                "the controlled device cannot open the requested hardware encoder",
+            ),
         ),
         Some(STOP_INVALID_MEDIA) => io::Error::new(
             io::ErrorKind::InvalidData,
-            "desktop stream did not produce the requested codec's initial keyframe with headers",
+            RemoteIssue(
+                StreamIssue::InvalidMedia,
+                "desktop stream did not produce the requested codec's initial keyframe with headers",
+            ),
         ),
         Some(STOP_RESTART) => io::Error::new(
             io::ErrorKind::TimedOut,
@@ -229,16 +289,15 @@ fn remote_stream_error(error: io::Error) -> io::Error {
 fn retry_open(error: &ClientError) -> bool {
     error.is::<tokio::time::error::Elapsed>()
         || error.downcast_ref::<io::Error>().is_some_and(interrupted)
-        || error.downcast_ref::<WriteError>()
+        || error
+            .downcast_ref::<WriteError>()
             .is_some_and(|error| matches!(error, WriteError::ConnectionLost(_)))
 }
 
 #[cfg(any(windows, test))]
 fn interrupted(error: &io::Error) -> bool {
-    // A desktop rejection is definitive, unlike member-layer contention or
-    // connection failures that arrive wrapped in io::ErrorKind::Other.
     let cause = error.get_ref();
-    if cause.is_some_and(|cause| cause.is::<RemoteIssue>()) {
+    if cause.is_some_and(|cause| cause.is::<RemoteIssue>() || cause.is::<RemoteIssueOwned>()) {
         return false;
     }
     if let Some(inner) = cause.and_then(|cause| cause.downcast_ref::<io::Error>()) {
@@ -261,23 +320,54 @@ fn interrupted(error: &io::Error) -> bool {
     )
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ViewerEvent {
-    Presented { sequence: u64 },
-    Pointer { x: u16, y: u16 },
-    Button { button: MouseButton, down: bool },
-    Key { usage: u16, down: bool },
-    Wheel { delta: i16 },
+    Presented {
+        media_epoch: u64,
+        sequence: u64,
+    },
+    RequestKeyframe {
+        media_epoch: u64,
+        reason: KeyframeReason,
+    },
+    Pointer {
+        x: u16,
+        y: u16,
+    },
+    Button {
+        button: MouseButton,
+        down: bool,
+    },
+    Key {
+        usage: u16,
+        down: bool,
+    },
+    Wheel {
+        delta: i16,
+    },
+    ReleaseInput,
     KeepAlive,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MouseButton {
-    Left,
-    Middle,
-    Right,
+#[derive(Debug, Eq, PartialEq)]
+pub enum ViewerMediaEvent {
+    Frame {
+        media_epoch: u64,
+        frame: Frame,
+    },
+    EpochReset {
+        media_epoch: u64,
+        reason: Option<MediaResetReason>,
+        codec: Codec,
+        backend: EncoderBackend,
+        width: u32,
+        height: u32,
+    },
+    SequenceGap {
+        media_epoch: u64,
+        expected: u64,
+        got: u64,
+    },
 }
 
 pub trait DesktopStreamHost: Send + Sync {
@@ -288,13 +378,94 @@ pub trait DesktopStreamHost: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>>;
 }
 
+struct MotionFenceState {
+    peer_bytes: [u8; 32],
+    session_id: u64,
+    current_epoch: u64,
+    first_frame_sent: bool,
+    input_ready: bool,
+    last_motion_seq: u32,
+    motion_tx: mpsc::Sender<(u16, u16)>,
+}
+
+struct MotionFence {
+    inner: Mutex<MotionFenceState>,
+}
+
+impl MotionFence {
+    fn new(
+        peer_bytes: [u8; 32],
+        session_id: u64,
+        motion_tx: mpsc::Sender<(u16, u16)>,
+    ) -> Self {
+        Self {
+            inner: Mutex::new(MotionFenceState {
+                peer_bytes,
+                session_id,
+                current_epoch: 1,
+                first_frame_sent: false,
+                input_ready: false,
+                last_motion_seq: 0,
+                motion_tx,
+            }),
+        }
+    }
+
+    fn on_datagram(&self, peer_bytes: [u8; 32], packet: PointerDatagram) -> bool {
+        let mut state = self.inner.lock().unwrap();
+        if state.peer_bytes != peer_bytes
+            || state.session_id != packet.session_id
+            || !state.input_ready
+            || packet.motion_seq <= state.last_motion_seq
+        {
+            return false;
+        }
+        state.last_motion_seq = packet.motion_seq;
+        let _ = state.motion_tx.try_send((packet.x, packet.y));
+        true
+    }
+
+    fn mark_first_frame_sent(&self, epoch: u64) {
+        let mut state = self.inner.lock().unwrap();
+        if state.current_epoch == epoch {
+            state.first_frame_sent = true;
+        }
+    }
+
+    fn mark_presented(&self, epoch: u64) -> bool {
+        let mut state = self.inner.lock().unwrap();
+        if state.current_epoch == epoch && state.first_frame_sent {
+            state.input_ready = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn begin_reset(&self, new_epoch: u64) {
+        let mut state = self.inner.lock().unwrap();
+        state.current_epoch = new_epoch;
+        state.first_frame_sent = false;
+        state.input_ready = false;
+    }
+
+    fn is_input_ready(&self) -> bool {
+        self.inner.lock().unwrap().input_ready
+    }
+}
+
 pub struct HostSession {
-    video: HostVideo,
-    input: HostInput,
-    cancel: CancellationToken,
-    version: Version,
+    control_tx: DataWriter,
+    control_rx: DataReader,
+    connection: MemberConnection,
+    session_id: u64,
     codec: Codec,
+    cancel: CancellationToken,
     encoder: Arc<Mutex<Option<(Codec, Option<EncoderBackend>)>>>,
+    motion_fence: Arc<MotionFence>,
+    motion_rx: mpsc::Receiver<(u16, u16)>,
+    keyframe_requested: Arc<AtomicBool>,
+    backlog_budget: Duration,
     #[cfg(windows)]
     lease: Arc<SessionLease>,
 }
@@ -304,308 +475,1039 @@ impl HostSession {
         self.cancel.clone()
     }
 
-    /// Legacy experiment readiness byte. Product sessions require a named
-    /// hardware encoder and validate a fresh first access unit.
-    pub async fn ready(self) -> io::Result<(HostVideo, HostInput)> {
-        self.ready_with(None, DEFAULT_DESKTOP_SIZE).await
+    pub fn session_id(&self) -> u64 {
+        self.session_id
     }
 
-    async fn ready_with(
-        mut self,
-        implementation: Option<&str>,
-        frame_size: (u32, u32),
-    ) -> io::Result<(HostVideo, HostInput)> {
-        let backend = if self.version == Version::Session {
-            let (header, ready) = wire::hardware_ready(
-                self.codec,
-                implementation.unwrap_or_default(),
-                frame_size.0,
-                frame_size.1,
-            )?;
-            self.video.send.write_all(&header).await?;
-            Some(ready.backend)
-        } else {
-            self.video.send.write_all(&[1]).await?;
-            implementation.and_then(|name| self.codec.hardware_encoder_backend(name))
-        };
-        if implementation.is_some() {
-            *self.encoder.lock().unwrap() = Some((self.codec, backend));
-        }
-        Ok((self.video, self.input))
+    /// Shared flag raised whenever the transport requires a forced IDR from the
+    /// encoder (backlog media-stream reset or viewer `RequestKeyframe`).
+    pub fn keyframe_request(&self) -> Arc<AtomicBool> {
+        self.keyframe_requested.clone()
     }
 
-    pub async fn serve_frames(
-        self,
-        frames: mpsc::Receiver<Frame>,
-        input: impl FnMut(ViewerEvent) -> io::Result<()>,
-    ) -> io::Result<()> {
-        self.serve(None, DEFAULT_DESKTOP_SIZE, frames, input).await
+    pub fn set_backlog_budget(&mut self, budget: Duration) {
+        self.backlog_budget = budget;
     }
 
+    /// Serve validated hardware frames over the resettable media stream while
+    /// concurrently handling reliable controls and `b"DS"` pointer datagrams.
     pub async fn serve_hardware_frames(
         self,
-        implementation: &str,
-        frame_size: (u32, u32),
-        frames: mpsc::Receiver<Frame>,
+        encoder_implementation: &str,
+        width: u32,
+        height: u32,
+        frames: mpsc::Receiver<io::Result<Frame>>,
         input: impl FnMut(ViewerEvent) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.serve(Some(implementation), frame_size, frames, input)
-            .await
+        let ready = wire::validate_hardware_encoder(self.codec, encoder_implementation, width, height)?;
+        self.serve_validated(ready, frames, input).await
     }
 
-    /// Retire the epoch on any timeout, including all pending inputs. The
-    /// sender never allows input before the initial picture is acknowledged.
-    async fn serve(
+    /// Convenience helper for tests using default AMF backend at 1920x1080.
+    pub async fn serve_frames(
         self,
-        implementation: Option<&str>,
-        frame_size: (u32, u32),
-        mut frames: mpsc::Receiver<Frame>,
+        frames: mpsc::Receiver<io::Result<Frame>>,
+        input: impl FnMut(ViewerEvent) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let implementation = self.codec.hardware_encoder_name();
+        self.serve_hardware_frames(
+            implementation,
+            DEFAULT_DESKTOP_SIZE.0,
+            DEFAULT_DESKTOP_SIZE.1,
+            frames,
+            input,
+        )
+        .await
+    }
+
+    async fn serve_validated(
+        mut self,
+        ready: wire::ReadySession,
+        mut frames: mpsc::Receiver<io::Result<Frame>>,
         mut input: impl FnMut(ViewerEvent) -> io::Result<()>,
     ) -> io::Result<()> {
-        let version = self.version;
-        let codec = self.codec;
-        let cancel = self.cancel.clone();
-        let (mut video, mut actions) = tokio::select! {
+        *self.encoder.lock().unwrap() = Some((self.codec, Some(ready.backend)));
+        let first_frame = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Ok(()),
-            ready = self.ready_with(implementation, frame_size) => ready?,
-        };
-        let (acknowledge, mut presented) = mpsc::channel(IN_FLIGHT);
-        let sent = Mutex::new(None::<(u64, u64)>);
-        let receive_actions = async {
-            let mut input_ready = version == Version::Experiment;
-            loop {
-                let Some(event) = tokio::time::timeout(INPUT_IDLE, actions.next_event()).await??
-                else {
-                    return Ok(()); // The viewer finished the input half at a record boundary.
-                };
-                if cancel.is_cancelled() {
-                    return Ok(());
+            _ = self.cancel.cancelled() => return Ok(()),
+            received = tokio::time::timeout(OPEN_TIMEOUT, frames.recv()) => match received {
+                Ok(Some(Ok(frame))) => frame,
+                Ok(Some(Err(error))) => return Err(error),
+                Ok(None) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "desktop encoder stopped before producing a keyframe",
+                    ));
                 }
-                match event {
-                    ViewerEvent::Presented { sequence } => {
-                        let Some((first, _)) = (*sent.lock().unwrap())
-                            .filter(|&(first, latest)| (first..=latest).contains(&sequence))
-                        else {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "presentation acknowledged an unsent frame",
-                            ));
-                        };
-                        if version == Version::Session && !input_ready && sequence != first {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "initial desktop keyframe was not presented",
-                            ));
-                        }
-                        input_ready = true;
-                        acknowledge
-                            .send(sequence)
-                            .await
-                            .map_err(|_| io::ErrorKind::BrokenPipe)?;
-                    }
-                    ViewerEvent::KeepAlive => {}
-                    event if input_ready => input(event)?,
-                    _ => {}
+                Err(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "desktop encoder timed out before producing a keyframe",
+                    ));
                 }
-            }
+            },
         };
-        let send_frames = async {
-            let mut in_flight = VecDeque::<(u64, Instant)>::new();
-            let mut last_sent = None;
-            let mut heartbeat =
-                tokio::time::interval_at(Instant::now() + VIDEO_HEARTBEAT, VIDEO_HEARTBEAT);
-            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                let expires_at = in_flight.front().map(|(_, deadline)| *deadline);
+        wire::validate_first(self.codec, &first_frame)?;
+
+        let handshake = HostHandshake::Ready(HostReady {
+            version: PROTOCOL_VERSION,
+            session_id: self.session_id,
+            media_epoch: 1,
+            codec: self.codec,
+            backend: ready.backend,
+            width: ready.width,
+            height: ready.height,
+            displays: Vec::new(),
+        });
+        tokio::time::timeout(OPEN_TIMEOUT, self.control_tx.write_control(&handshake))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "desktop stream ready timed out"))??;
+
+        let initial_header = MediaHeader {
+            session_id: self.session_id,
+            media_epoch: 1,
+            codec: self.codec,
+            backend: ready.backend,
+            width: ready.width,
+            height: ready.height,
+        };
+        let mut initial_writer = open_media_stream(&self.connection, &initial_header).await?;
+        tokio::time::timeout(
+            OPEN_TIMEOUT,
+            wire::write_media_frame(&mut initial_writer.writer, &first_frame),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "initial desktop frame timed out"))??;
+        self.motion_fence.mark_first_frame_sent(1);
+
+        let session_done = CancellationToken::new();
+        let (reset_tx, mut reset_rx) = mpsc::channel::<(u64, MediaResetReason)>(8);
+        let release_notify = Arc::new(tokio::sync::Notify::new());
+
+        let control_cancel = self.cancel.clone();
+        let control_done = session_done.clone();
+        let control_fence = self.motion_fence.clone();
+        let control_release = release_notify.clone();
+        let mut control_rx = self.control_rx;
+        let mut motion_rx = self.motion_rx;
+
+        let control_loop = async {
+            let mut deadline = Instant::now() + CONTROL_IDLE;
+            let result: io::Result<()> = loop {
                 tokio::select! {
                     biased;
-                    _ = async {
-                        if let Some(deadline) = expires_at {
-                            tokio::time::sleep_until(deadline).await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    } => return Err(io::Error::new(io::ErrorKind::TimedOut, "desktop frame was not presented in time")),
-                    ack = presented.recv() => {
-                        let sequence = ack.ok_or(io::ErrorKind::BrokenPipe)?;
-                        if last_sent.is_none_or(|last| sequence > last) {
-                            return Err(io::Error::new(io::ErrorKind::InvalidData, "presentation acknowledged an unsent frame"));
-                        }
-                        while in_flight.front().is_some_and(|(sent, _)| *sent <= sequence) {
-                            in_flight.pop_front();
+                    _ = control_cancel.cancelled() => break Ok(()),
+                    _ = control_done.cancelled() => break Ok(()),
+                    _ = control_release.notified() => {
+                        if let Err(error) = input(ViewerEvent::ReleaseInput) {
+                            break Err(error);
                         }
                     }
-                    frame = frames.recv(), if in_flight.len() < IN_FLIGHT => {
-                        let frame = frame.ok_or(io::ErrorKind::UnexpectedEof)?;
-                        if last_sent.map_or(!frame.random_access, |last: u64| last.checked_add(1) != Some(frame.sequence)) {
-                            return Err(io::Error::new(io::ErrorKind::InvalidData, "desktop stream lost its codec reference sequence"));
-                        }
-                        let started = Instant::now();
-                        if last_sent.is_none() && version == Version::Session {
-                            wire::validate_first(codec, &frame)?;
-                        }
-                        video.send(&frame).await?;
-                        {
-                            let mut sent = sent.lock().unwrap();
-                            *sent = Some((sent.map_or(frame.sequence, |(first, _)| first), frame.sequence));
-                        }
-                        last_sent = Some(frame.sequence);
-                        in_flight.push_back((frame.sequence, started + PRESENT_TIMEOUT));
-                        heartbeat.reset();
+                    _ = tokio::time::sleep_until(deadline) => {
+                        break Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "desktop viewer control stream timed out",
+                        ));
                     }
+                    incoming = control_rx.read_control_or_end::<ViewerControl>() => match incoming {
+                        Ok(None) => break Ok(()),
+                        Ok(Some(ViewerControl::Presented { media_epoch, .. })) => {
+                            deadline = Instant::now() + CONTROL_IDLE;
+                            let _ = control_fence.mark_presented(media_epoch);
+                        }
+                        Ok(Some(ViewerControl::RequestKeyframe { media_epoch, .. })) => {
+                            deadline = Instant::now() + CONTROL_IDLE;
+                            let _ = reset_tx.try_send((media_epoch, MediaResetReason::KeyframeRequested));
+                        }
+                        Ok(Some(ViewerControl::UpdateSettings { .. })) => {
+                            deadline = Instant::now() + CONTROL_IDLE;
+                        }
+                        Ok(Some(ViewerControl::PointerFallback { x, y })) => {
+                            deadline = Instant::now() + CONTROL_IDLE;
+                            if control_fence.is_input_ready() {
+                                if let Err(error) = input(ViewerEvent::Pointer { x, y }) {
+                                    break Err(error);
+                                }
+                            }
+                        }
+                        Ok(Some(ViewerControl::Button { button, down })) => {
+                            deadline = Instant::now() + CONTROL_IDLE;
+                            if !down || control_fence.is_input_ready() {
+                                if let Err(error) = input(ViewerEvent::Button { button, down }) {
+                                    break Err(error);
+                                }
+                            }
+                        }
+                        Ok(Some(ViewerControl::Key { usage, down })) => {
+                            deadline = Instant::now() + CONTROL_IDLE;
+                            if !down || control_fence.is_input_ready() {
+                                if let Err(error) = input(ViewerEvent::Key { usage, down }) {
+                                    break Err(error);
+                                }
+                            }
+                        }
+                        Ok(Some(ViewerControl::Wheel { delta })) => {
+                            deadline = Instant::now() + CONTROL_IDLE;
+                            if control_fence.is_input_ready() {
+                                if let Err(error) = input(ViewerEvent::Wheel { delta }) {
+                                    break Err(error);
+                                }
+                            }
+                        }
+                        Ok(Some(ViewerControl::ReleaseInput)) => {
+                            deadline = Instant::now() + CONTROL_IDLE;
+                            if let Err(error) = input(ViewerEvent::ReleaseInput) {
+                                break Err(error);
+                            }
+                        }
+                        Ok(Some(ViewerControl::KeepAlive)) => {
+                            deadline = Instant::now() + CONTROL_IDLE;
+                        }
+                        Err(error) => break Err(remote_stream_error(error)),
+                    },
+                    motion = motion_rx.recv() => match motion {
+                        Some((x, y)) => {
+                            deadline = Instant::now() + CONTROL_IDLE;
+                            if control_fence.is_input_ready() {
+                                if let Err(error) = input(ViewerEvent::Pointer { x, y }) {
+                                    break Err(error);
+                                }
+                            }
+                        }
+                        None => break Ok(()),
+                    },
+                }
+            };
+            control_done.cancel();
+            result
+        };
+
+        let media_cancel = self.cancel.clone();
+        let media_done = session_done.clone();
+        let media_fence = self.motion_fence.clone();
+        let media_release = release_notify;
+        let keyframe_requested = self.keyframe_requested.clone();
+        let connection = self.connection;
+        let session_id = self.session_id;
+        let codec = self.codec;
+        let backlog_budget = self.backlog_budget;
+        let mut control_tx = self.control_tx;
+
+        let media_loop = async {
+            let mut media_writer: Option<MediaStreamWriter> = Some(initial_writer);
+            let mut media_epoch: u64 = 1;
+            let mut awaiting_idr = false;
+            let mut last_sent_sequence: Option<u64> = Some(first_frame.sequence);
+            let mut heartbeat = tokio::time::interval(CONTROL_HEARTBEAT);
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            let reset_media = |writer: &mut Option<MediaStreamWriter>,
+                               epoch: &mut u64,
+                               awaiting: &mut bool,
+                               last_seq: &mut Option<u64>,
+                               code: u32| {
+                if let Some(mut old) = writer.take() {
+                    old.reset(code);
+                }
+                *epoch = epoch.saturating_add(1);
+                media_fence.begin_reset(*epoch);
+                media_release.notify_one();
+                keyframe_requested.store(true, Ordering::Release);
+                *awaiting = true;
+                *last_seq = None;
+                *epoch
+            };
+
+            let result: io::Result<()> = loop {
+                tokio::select! {
+                    biased;
+                    _ = media_cancel.cancelled() => break Ok(()),
+                    _ = media_done.cancelled() => break Ok(()),
                     _ = heartbeat.tick() => {
-                        video.keep_alive().await?;
+                        match write_host_control(
+                            &mut control_tx,
+                            &media_cancel,
+                            &media_done,
+                            &HostControl::KeepAlive,
+                        )
+                        .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => break Ok(()),
+                            Err(error) => break Err(error),
+                        }
+                    }
+                    reset = reset_rx.recv() => {
+                        if let Some((req_epoch, reason)) = reset
+                            && req_epoch == media_epoch
+                            && !awaiting_idr
+                        {
+                            let new_epoch = reset_media(
+                                &mut media_writer,
+                                &mut media_epoch,
+                                &mut awaiting_idr,
+                                &mut last_sent_sequence,
+                                MEDIA_RESET_KEYFRAME,
+                            );
+                            match write_host_control(
+                                &mut control_tx,
+                                &media_cancel,
+                                &media_done,
+                                &HostControl::MediaReset {
+                                    media_epoch: new_epoch,
+                                    reason,
+                                },
+                            )
+                            .await
+                            {
+                                Ok(true) => {}
+                                Ok(false) => break Ok(()),
+                                Err(error) => break Err(error),
+                            }
+                        }
+                    }
+                    next = frames.recv() => {
+                        let frame = match next {
+                            Some(Ok(frame)) => frame,
+                            Some(Err(error)) => break Err(error),
+                            None => break Ok(()),
+                        };
+                        if !awaiting_idr
+                            && let Some(prev) = last_sent_sequence
+                            && frame.sequence > prev.saturating_add(1)
+                        {
+                            // Producer dropped queued frames before reaching the writer.
+                            let new_epoch = reset_media(
+                                &mut media_writer,
+                                &mut media_epoch,
+                                &mut awaiting_idr,
+                                &mut last_sent_sequence,
+                                MEDIA_RESET_BACKLOG,
+                            );
+                            match write_host_control(
+                                &mut control_tx,
+                                &media_cancel,
+                                &media_done,
+                                &HostControl::MediaReset {
+                                    media_epoch: new_epoch,
+                                    reason: MediaResetReason::SendBacklog,
+                                },
+                            )
+                            .await
+                            {
+                                Ok(true) => {}
+                                Ok(false) => break Ok(()),
+                                Err(error) => break Err(error),
+                            }
+                        }
+                        if awaiting_idr {
+                            if !frame.random_access {
+                                continue;
+                            }
+                            if let Err(error) = wire::validate_first(codec, &frame) {
+                                break Err(error);
+                            }
+                            let header = MediaHeader {
+                                session_id,
+                                media_epoch,
+                                codec,
+                                backend: ready.backend,
+                                width: ready.width,
+                                height: ready.height,
+                            };
+                            let mut fresh = match open_media_stream(&connection, &header).await {
+                                Ok(writer) => writer,
+                                Err(error) => break Err(error),
+                            };
+                            let write_ok = tokio::select! {
+                                biased;
+                                _ = media_cancel.cancelled() => {
+                                    fresh.reset(MEDIA_RESET_STOPPED);
+                                    break Ok(());
+                                }
+                                _ = media_done.cancelled() => {
+                                    fresh.reset(MEDIA_RESET_STOPPED);
+                                    break Ok(());
+                                }
+                                outcome = tokio::time::timeout(
+                                    backlog_budget,
+                                    wire::write_media_frame(&mut fresh.writer, &frame),
+                                ) => matches!(outcome, Ok(Ok(()))),
+                            };
+                            if write_ok {
+                                media_writer = Some(fresh);
+                                awaiting_idr = false;
+                                last_sent_sequence = Some(frame.sequence);
+                                media_fence.mark_first_frame_sent(media_epoch);
+                            } else {
+                                fresh.reset(MEDIA_RESET_BACKLOG);
+                                let new_epoch = reset_media(
+                                    &mut media_writer,
+                                    &mut media_epoch,
+                                    &mut awaiting_idr,
+                                    &mut last_sent_sequence,
+                                    MEDIA_RESET_BACKLOG,
+                                );
+                                match write_host_control(
+                                    &mut control_tx,
+                                    &media_cancel,
+                                    &media_done,
+                                    &HostControl::MediaReset {
+                                        media_epoch: new_epoch,
+                                        reason: MediaResetReason::SendBacklog,
+                                    },
+                                )
+                                .await
+                                {
+                                    Ok(true) => {}
+                                    Ok(false) => break Ok(()),
+                                    Err(error) => break Err(error),
+                                }
+                            }
+                            continue;
+                        }
+
+                        let Some(writer) = media_writer.as_mut() else {
+                            continue;
+                        };
+                        enum WriteOutcome {
+                            Written,
+                            Backlog,
+                            KeyframeReset,
+                            Cancelled,
+                        }
+                        let outcome = tokio::select! {
+                            biased;
+                            _ = media_cancel.cancelled() => WriteOutcome::Cancelled,
+                            _ = media_done.cancelled() => WriteOutcome::Cancelled,
+                            reset = async {
+                                loop {
+                                    match reset_rx.recv().await {
+                                        Some((req_epoch, _)) if req_epoch == media_epoch => {
+                                            break true;
+                                        }
+                                        Some(_) => continue,
+                                        None => break false,
+                                    }
+                                }
+                            } => if reset {
+                                WriteOutcome::KeyframeReset
+                            } else {
+                                WriteOutcome::Cancelled
+                            },
+                            _ = tokio::time::sleep(backlog_budget) => WriteOutcome::Backlog,
+                            written = wire::write_media_frame(&mut writer.writer, &frame) => match written {
+                                Ok(()) => WriteOutcome::Written,
+                                Err(_) => WriteOutcome::Backlog,
+                            },
+                        };
+                        match outcome {
+                            WriteOutcome::Written => {
+                                last_sent_sequence = Some(frame.sequence);
+                            }
+                            WriteOutcome::Backlog => {
+                                let new_epoch = reset_media(
+                                    &mut media_writer,
+                                    &mut media_epoch,
+                                    &mut awaiting_idr,
+                                    &mut last_sent_sequence,
+                                    MEDIA_RESET_BACKLOG,
+                                );
+                                match write_host_control(
+                                    &mut control_tx,
+                                    &media_cancel,
+                                    &media_done,
+                                    &HostControl::MediaReset {
+                                        media_epoch: new_epoch,
+                                        reason: MediaResetReason::SendBacklog,
+                                    },
+                                )
+                                .await
+                                {
+                                    Ok(true) => {}
+                                    Ok(false) => break Ok(()),
+                                    Err(error) => break Err(error),
+                                }
+                            }
+                            WriteOutcome::KeyframeReset => {
+                                let new_epoch = reset_media(
+                                    &mut media_writer,
+                                    &mut media_epoch,
+                                    &mut awaiting_idr,
+                                    &mut last_sent_sequence,
+                                    MEDIA_RESET_KEYFRAME,
+                                );
+                                match write_host_control(
+                                    &mut control_tx,
+                                    &media_cancel,
+                                    &media_done,
+                                    &HostControl::MediaReset {
+                                        media_epoch: new_epoch,
+                                        reason: MediaResetReason::KeyframeRequested,
+                                    },
+                                )
+                                .await
+                                {
+                                    Ok(true) => {}
+                                    Ok(false) => break Ok(()),
+                                    Err(error) => break Err(error),
+                                }
+                            }
+                            WriteOutcome::Cancelled => break Ok(()),
+                        }
                     }
                 }
+            };
+            if let Some(mut writer) = media_writer.take() {
+                writer.reset(MEDIA_RESET_STOPPED);
             }
+            media_done.cancel();
+            result
         };
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Ok(()),
-            result = send_frames => result,
-            result = receive_actions => result,
+
+        let (control_result, media_result) = tokio::join!(control_loop, media_loop);
+        if self.cancel.is_cancelled() {
+            return Ok(());
+        }
+        media_result.and(control_result)
+    }
+}
+
+struct MediaStreamWriter {
+    writer: DataWriter,
+    _lease: MemberStreamLease,
+}
+
+impl MediaStreamWriter {
+    fn reset(&mut self, code: u32) {
+        self.writer.reset(code);
+    }
+}
+
+async fn write_host_control(
+    control_tx: &mut DataWriter,
+    cancel: &CancellationToken,
+    done: &CancellationToken,
+    message: &HostControl,
+) -> io::Result<bool> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Ok(false),
+        _ = done.cancelled() => Ok(false),
+        written = tokio::time::timeout(CONTROL_IDLE, control_tx.write_control(message)) => match written {
+            Ok(Ok(())) => Ok(true),
+            Ok(Err(error)) => Err(remote_stream_error(error)),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "desktop host control write timed out",
+            )),
+        },
+    }
+}
+
+async fn open_media_stream(
+    connection: &MemberConnection,
+    header: &MediaHeader,
+) -> io::Result<MediaStreamWriter> {
+    let stream = tokio::time::timeout(OPEN_TIMEOUT, MemberService::DesktopStreamMedia.open(connection))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "opening desktop media stream timed out"))??;
+    let (send, recv, lease) = stream.into_parts();
+    let (mut writer, _reader) = DataStream::from_parts(send, recv).split();
+    tokio::time::timeout(OPEN_TIMEOUT, wire::write_media_header(&mut writer, header))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "writing desktop media header timed out"))??;
+    Ok(MediaStreamWriter {
+        writer,
+        _lease: lease,
+    })
+}
+
+struct IncomingMedia {
+    header: MediaHeader,
+    reader: DataReader,
+    _transport: ServiceTransport,
+}
+
+struct ViewerRegistration {
+    provider: Arc<Provider>,
+    key: (VerifyingKey, u64),
+}
+
+impl Drop for ViewerRegistration {
+    fn drop(&mut self) {
+        self.provider.unregister_viewer(self.key);
+    }
+}
+
+/// Cancellation-safe reader for `[len: u32 BE, sequence: u64 BE, capture_us: u64 BE, random_access: u8] + payload`.
+struct MediaStreamReader {
+    reader: DataReader,
+    _transport: ServiceTransport,
+    header: [u8; 21],
+    header_read: usize,
+    payload: Option<Vec<u8>>,
+    payload_read: usize,
+}
+
+impl MediaStreamReader {
+    fn new(reader: DataReader, transport: ServiceTransport) -> Self {
+        Self {
+            reader,
+            _transport: transport,
+            header: [0u8; 21],
+            header_read: 0,
+            payload: None,
+            payload_read: 0,
         }
     }
-}
 
-pub struct HostVideo {
-    send: SendStream,
-}
-impl HostVideo {
-    /// Treat a write timeout as permanent for this stream: it may have
-    /// written part of the frame. Start a fresh session at a random-access unit.
-    pub async fn send(&mut self, frame: &Frame) -> io::Result<()> {
-        tokio::time::timeout(
-            FRAME_WRITE_TIMEOUT,
-            wire::write_frame(&mut self.send, frame),
-        )
-        .await?
+    fn stop(&mut self, code: u32) {
+        self.reader.stop(code);
     }
 
-    async fn keep_alive(&mut self) -> io::Result<()> {
-        tokio::time::timeout(FRAME_WRITE_TIMEOUT, wire::write_keep_alive(&mut self.send)).await?
-    }
-}
-
-pub struct HostInput {
-    recv: RecvStream,
-}
-impl HostInput {
-    pub async fn next(&mut self) -> io::Result<ViewerEvent> {
-        self.next_event()
-            .await?
-            .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
-    }
-
-    async fn next_event(&mut self) -> io::Result<Option<ViewerEvent>> {
-        let mut len = [0];
-        if self.recv.read(&mut len).await?.is_none() {
-            return Ok(None);
+    async fn read_frame(&mut self) -> io::Result<Option<Frame>> {
+        while self.header_read < self.header.len() {
+            let n = self
+                .reader
+                .read_raw(&mut self.header[self.header_read..])
+                .await?;
+            if n == 0 {
+                return if self.header_read == 0 {
+                    Ok(None)
+                } else {
+                    Err(io::ErrorKind::UnexpectedEof.into())
+                };
+            }
+            self.header_read += n;
         }
-        let len = usize::from(len[0]);
-        let mut bytes = [0; u8::MAX as usize];
-        AsyncReadExt::read_exact(&mut self.recv, &mut bytes[..len]).await?;
-        serde_json::from_slice(&bytes[..len])
-            .map(Some)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        if self.payload.is_none() {
+            let length = u32::from_be_bytes(self.header[..4].try_into().unwrap()) as usize;
+            if !(1..=wire::MAX_MEDIA_FRAME_BYTES).contains(&length) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "desktop frame length out of range",
+                ));
+            }
+            if self.header[20] > 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid desktop frame header",
+                ));
+            }
+            self.payload = Some(vec![0u8; length]);
+        }
+        let payload = self.payload.as_mut().expect("payload initialized");
+        while self.payload_read < payload.len() {
+            let n = self
+                .reader
+                .read_raw(&mut payload[self.payload_read..])
+                .await?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.payload_read += n;
+        }
+        let data = self.payload.take().expect("payload complete");
+        let frame = Frame {
+            sequence: u64::from_be_bytes(self.header[4..12].try_into().unwrap()),
+            capture_us: u64::from_be_bytes(self.header[12..20].try_into().unwrap()),
+            random_access: self.header[20] != 0,
+            data,
+        };
+        self.header_read = 0;
+        self.payload_read = 0;
+        Ok(Some(frame))
     }
 }
 
 pub struct Viewer {
+    session_id: u64,
+    media_epoch: u64,
+    codec: Codec,
     video: ViewerVideo,
     input: ViewerInput,
     transport: ServiceTransport,
-    encoder_backend: Option<EncoderBackend>,
+    encoder_backend: EncoderBackend,
     frame_size: (u32, u32),
 }
+
 impl Viewer {
-    pub fn parts(&mut self) -> (&mut ViewerVideo, &mut ViewerInput) {
-        (&mut self.video, &mut self.input)
+    pub fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    pub fn initial_media_epoch(&self) -> u64 {
+        self.media_epoch
+    }
+
+    pub fn media_epoch(&self) -> u64 {
+        self.video.current_media_epoch()
+    }
+
+    pub fn codec(&self) -> Codec {
+        self.codec
     }
 
     pub fn encoder_backend(&self) -> Option<EncoderBackend> {
-        self.encoder_backend
+        Some(self.encoder_backend)
     }
 
     pub fn frame_size(&self) -> (u32, u32) {
         self.frame_size
     }
-}
 
-impl Drop for Viewer {
-    fn drop(&mut self) {
-        self.transport.abort(STOP_VIEWER, b"desktop stream closed");
+    pub fn route(&self) -> Option<(MemberPathKind, Option<u64>)> {
+        let connection = self.transport.member_connection()?;
+        let paths = connection.paths();
+        let selected = paths.into_iter().find(|path| path.is_selected())?;
+        let rtt = u64::try_from(selected.rtt().as_millis()).ok();
+        let kind = if selected.is_relay() {
+            MemberPathKind::Relay
+        } else {
+            MemberPathKind::Direct
+        };
+        Some((kind, rtt))
+    }
+
+    pub fn parts(&mut self) -> (&mut ViewerVideo, &mut ViewerInput) {
+        (&mut self.video, &mut self.input)
+    }
+
+    pub fn into_parts(self) -> (ViewerVideo, ViewerInput) {
+        (self.video, self.input)
+    }
+
+    pub async fn next(&mut self) -> io::Result<Frame> {
+        self.video.next().await
+    }
+
+    pub async fn next_event(&mut self) -> io::Result<ViewerMediaEvent> {
+        self.video.next_event().await
+    }
+
+    pub async fn send(&mut self, event: ViewerEvent) -> io::Result<()> {
+        self.input.send(event).await
     }
 }
 
 pub struct ViewerVideo {
-    recv: RecvStream,
-    previous: Option<u64>,
-    validate_codec: Option<Codec>,
+    control_rx: DataReader,
+    media_rx: mpsc::Receiver<IncomingMedia>,
+    current_media: Option<MediaStreamReader>,
+    active_epoch: u64,
+    emitted_reset_epoch: u64,
+    codec: Codec,
+    backend: EncoderBackend,
+    width: u32,
+    height: u32,
+    awaiting_idr: bool,
+    last_sequence: Option<u64>,
+    _registration: ViewerRegistration,
+    _transport: ServiceTransport,
 }
+
 impl ViewerVideo {
+    pub fn current_media_epoch(&self) -> u64 {
+        self.active_epoch
+    }
+
+    /// Reads the next desktop media event: a video frame, a host-driven media
+    /// epoch reset (carrying the new epoch metadata without tearing down the
+    /// control session), or a detected sequence gap.
+    pub async fn next_event(&mut self) -> io::Result<ViewerMediaEvent> {
+        let mut deadline = Instant::now() + VIDEO_IDLE;
+        loop {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "desktop video stream timed out",
+                    ));
+                }
+                control = self.control_rx.read_control::<HostControl>() => {
+                    match control {
+                        Ok(HostControl::MediaReset { media_epoch, reason }) => {
+                            deadline = Instant::now() + VIDEO_IDLE;
+                            if media_epoch > self.active_epoch {
+                                if let Some(mut old) = self.current_media.take() {
+                                    old.stop(MEDIA_RESET_STOPPED);
+                                }
+                                self.active_epoch = media_epoch;
+                                self.awaiting_idr = true;
+                                self.last_sequence = None;
+                                if media_epoch > self.emitted_reset_epoch {
+                                    self.emitted_reset_epoch = media_epoch;
+                                    return Ok(ViewerMediaEvent::EpochReset {
+                                        media_epoch,
+                                        reason: Some(reason),
+                                        codec: self.codec,
+                                        backend: self.backend,
+                                        width: self.width,
+                                        height: self.height,
+                                    });
+                                }
+                            }
+                        }
+                        Ok(HostControl::KeepAlive) => {
+                            deadline = Instant::now() + VIDEO_IDLE;
+                        }
+                        Ok(HostControl::Error { issue, detail }) => {
+                            return Err(issue_to_io(issue, detail));
+                        }
+                        Err(error) => {
+                            return Err(remote_stream_error(error));
+                        }
+                    }
+                }
+                incoming = self.media_rx.recv() => {
+                    let Some(mut incoming) = incoming else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "desktop media receiver closed",
+                        ));
+                    };
+                    deadline = Instant::now() + VIDEO_IDLE;
+                    if incoming.header.media_epoch < self.active_epoch {
+                        incoming.reader.stop(MEDIA_RESET_STOPPED);
+                        continue;
+                    }
+                    if incoming.header.media_epoch > self.active_epoch {
+                        if let Some(mut old) = self.current_media.take() {
+                            old.stop(MEDIA_RESET_STOPPED);
+                        }
+                        self.active_epoch = incoming.header.media_epoch;
+                        self.codec = incoming.header.codec;
+                        self.backend = incoming.header.backend;
+                        self.width = incoming.header.width;
+                        self.height = incoming.header.height;
+                        self.current_media = Some(MediaStreamReader::new(
+                            incoming.reader,
+                            incoming._transport,
+                        ));
+                        self.awaiting_idr = true;
+                        self.last_sequence = None;
+                        if self.active_epoch > self.emitted_reset_epoch {
+                            self.emitted_reset_epoch = self.active_epoch;
+                            return Ok(ViewerMediaEvent::EpochReset {
+                                media_epoch: self.active_epoch,
+                                reason: None,
+                                codec: self.codec,
+                                backend: self.backend,
+                                width: self.width,
+                                height: self.height,
+                            });
+                        }
+                    } else if self.current_media.is_none() {
+                        self.codec = incoming.header.codec;
+                        self.backend = incoming.header.backend;
+                        self.width = incoming.header.width;
+                        self.height = incoming.header.height;
+                        self.current_media = Some(MediaStreamReader::new(
+                            incoming.reader,
+                            incoming._transport,
+                        ));
+                    } else {
+                        incoming.reader.stop(MEDIA_RESET_STOPPED);
+                    }
+                }
+                frame = async {
+                    self.current_media
+                        .as_mut()
+                        .expect("guarded by is_some")
+                        .read_frame()
+                        .await
+                }, if self.current_media.is_some() => {
+                    match frame {
+                        Ok(Some(frame)) => {
+                            if self.awaiting_idr {
+                                wire::validate_first(self.codec, &frame)?;
+                                self.awaiting_idr = false;
+                                self.last_sequence = Some(frame.sequence);
+                                return Ok(ViewerMediaEvent::Frame {
+                                    media_epoch: self.active_epoch,
+                                    frame,
+                                });
+                            }
+                            if let Some(prev) = self.last_sequence
+                                && frame.sequence != prev.saturating_add(1)
+                            {
+                                let expected = prev.saturating_add(1);
+                                self.last_sequence = Some(frame.sequence);
+                                return Ok(ViewerMediaEvent::SequenceGap {
+                                    media_epoch: self.active_epoch,
+                                    expected,
+                                    got: frame.sequence,
+                                });
+                            }
+                            self.last_sequence = Some(frame.sequence);
+                            return Ok(ViewerMediaEvent::Frame {
+                                media_epoch: self.active_epoch,
+                                frame,
+                            });
+                        }
+                        Ok(None) | Err(_) => {
+                            // Media stream ended or was reset by host; wait for
+                            // MediaReset / replacement DesktopStreamMedia or control EOF.
+                            self.current_media = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads the next video frame, skipping past non-fatal epoch resets.
     pub async fn next(&mut self) -> io::Result<Frame> {
         loop {
-            let item = tokio::time::timeout(VIDEO_IDLE, wire::read_frame(&mut self.recv))
-                .await?
-                .map_err(remote_stream_error)?;
-            let Some(frame) = item else { continue };
-            if self.previous.map_or(!frame.random_access, |last| {
-                last.checked_add(1) != Some(frame.sequence)
-            }) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "desktop stream lost its codec reference sequence",
-                ));
+            match self.next_event().await? {
+                ViewerMediaEvent::Frame { frame, .. } => return Ok(frame),
+                ViewerMediaEvent::EpochReset { .. } | ViewerMediaEvent::SequenceGap { .. } => {}
             }
-            if self.previous.is_none()
-                && let Some(codec) = self.validate_codec
-            {
-                wire::validate_first(codec, &frame)?;
-            }
-            self.previous = Some(frame.sequence);
-            return Ok(frame);
         }
     }
 }
 
 pub struct ViewerInput {
-    send: SendStream,
+    control_tx: DataWriter,
+    datagrams: Option<ServiceDatagramSender>,
+    session_id: u64,
+    motion_seq: u32,
 }
+
 impl ViewerInput {
+    pub fn uses_datagrams(&self) -> bool {
+        self.datagrams.is_some()
+    }
+
+    pub fn disable_datagrams(&mut self) {
+        self.datagrams = None;
+    }
+
+    pub fn send_raw_pointer_datagram(&self, packet: PointerDatagram) -> io::Result<()> {
+        let Some(datagrams) = &self.datagrams else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        datagrams.send(&packet.encode())
+    }
+
+    pub async fn send_pointer_fallback(&mut self, x: u16, y: u16) -> io::Result<()> {
+        self.control_tx
+            .write_control(&ViewerControl::PointerFallback { x, y })
+            .await
+            .map_err(remote_stream_error)
+    }
+
+    pub async fn request_keyframe(
+        &mut self,
+        media_epoch: u64,
+        reason: KeyframeReason,
+    ) -> io::Result<()> {
+        self.send(ViewerEvent::RequestKeyframe {
+            media_epoch,
+            reason,
+        })
+        .await
+    }
+
     #[cfg(any(windows, test))]
-    async fn release_and_finish(&mut self, held: &viewer_input::HeldControls) -> io::Result<()> {
+    async fn release_and_finish(
+        &mut self,
+        held: &viewer_input::HeldControls,
+    ) -> io::Result<()> {
         for event in held.releases() {
             self.send(event).await?;
         }
-        self.send.finish().map_err(io::Error::other)
+        self.send(ViewerEvent::ReleaseInput).await?;
+        self.control_tx.finish()
     }
 
     pub async fn send(&mut self, event: ViewerEvent) -> io::Result<()> {
-        let body = serde_json::to_vec(&event).map_err(io::Error::other)?;
-        let len = u8::try_from(body.len()).map_err(io::Error::other)?;
-        self.send
-            .write_all(&[len])
-            .await
-            .map_err(|error| remote_stream_error(error.into()))?;
-        self.send
-            .write_all(&body)
-            .await
-            .map_err(|error| remote_stream_error(error.into()))
+        match event {
+            ViewerEvent::Pointer { x, y } => {
+                if let Some(datagrams) = &self.datagrams {
+                    let seq = self.motion_seq.wrapping_add(1).max(1);
+                    self.motion_seq = seq;
+                    let packet = PointerDatagram {
+                        session_id: self.session_id,
+                        motion_seq: seq,
+                        x,
+                        y,
+                    };
+                    if datagrams.send(&packet.encode()).is_ok() {
+                        return Ok(());
+                    }
+                    self.datagrams = None;
+                }
+                self.control_tx
+                    .write_control(&ViewerControl::PointerFallback { x, y })
+                    .await
+                    .map_err(remote_stream_error)
+            }
+            ViewerEvent::Presented {
+                media_epoch,
+                sequence,
+            } => self
+                .control_tx
+                .write_control(&ViewerControl::Presented {
+                    media_epoch,
+                    sequence,
+                })
+                .await
+                .map_err(remote_stream_error),
+            ViewerEvent::RequestKeyframe {
+                media_epoch,
+                reason,
+            } => self
+                .control_tx
+                .write_control(&ViewerControl::RequestKeyframe {
+                    media_epoch,
+                    reason,
+                })
+                .await
+                .map_err(remote_stream_error),
+            ViewerEvent::Button { button, down } => self
+                .control_tx
+                .write_control(&ViewerControl::Button { button, down })
+                .await
+                .map_err(remote_stream_error),
+            ViewerEvent::Key { usage, down } => self
+                .control_tx
+                .write_control(&ViewerControl::Key { usage, down })
+                .await
+                .map_err(remote_stream_error),
+            ViewerEvent::Wheel { delta } => self
+                .control_tx
+                .write_control(&ViewerControl::Wheel { delta })
+                .await
+                .map_err(remote_stream_error),
+            ViewerEvent::ReleaseInput => self
+                .control_tx
+                .write_control(&ViewerControl::ReleaseInput)
+                .await
+                .map_err(remote_stream_error),
+            ViewerEvent::KeepAlive => self
+                .control_tx
+                .write_control(&ViewerControl::KeepAlive)
+                .await
+                .map_err(remote_stream_error),
+        }
     }
 }
 
 pub(crate) struct Provider {
     state: Mutex<State>,
-    released: tokio::sync::watch::Sender<u64>,
+    viewers: Mutex<BTreeMap<(VerifyingKey, u64), mpsc::Sender<IncomingMedia>>>,
+    released: watch::Sender<u64>,
 }
 
 impl Default for Provider {
     fn default() -> Self {
-        let (released, _) = tokio::sync::watch::channel(0);
+        let (released, _) = watch::channel(0);
         Self {
-            state: Mutex::new(State::default()),
+            state: Mutex::default(),
+            viewers: Mutex::default(),
             released,
         }
     }
@@ -622,7 +1524,6 @@ struct State {
 #[derive(Clone)]
 struct InstalledHost {
     provider: Arc<dyn DesktopStreamHost>,
-    version: Version,
 }
 
 struct Active {
@@ -630,48 +1531,78 @@ struct Active {
     transport: ServiceTransport,
     cancel: CancellationToken,
     encoder: Arc<Mutex<Option<(Codec, Option<EncoderBackend>)>>>,
+    motion_fence: Option<Arc<MotionFence>>,
 }
 
 impl Active {
     fn revoke(&self) {
         self.cancel.cancel();
         self.transport
-            .abort(STOP_DENIED, b"desktop sharing revoked");
+            .abort(STOP_DENIED, b"desktop stream access revoked");
+    }
+
+    fn handoff(&self) {
+        self.cancel.cancel();
+        self.transport
+            .abort(STOP_RESTART, b"desktop stream handed off to new session");
     }
 }
 
-struct SessionLease(Arc<Provider>);
+pub(crate) struct SessionLease(Arc<Provider>);
+
 impl Drop for SessionLease {
     fn drop(&mut self) {
-        if let Some(active) = self.0.state.lock().unwrap().active.take() {
-            active.cancel.cancel();
-        }
-        self.0
-            .released
-            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        let mut state = self.0.state.lock().unwrap();
+        state.active = None;
+        let _ = self.0.released.send_modify(|count| *count += 1);
     }
 }
 
-fn permitted(access: &ServiceAccess, peer: VerifyingKey) -> bool {
+fn persisted_master_enabled(access: &ServiceAccess) -> bool {
     access.member(access.local)
-        && access.member(peer)
-        && {
-            let rule = access
-                .ledger
-                .rule(access.local, Service::DesktopStream)
-                .rule;
-            rule.allowed.contains(&peer) && !rule.denied.contains(&peer)
-        }
         && access
             .ledger
             .declaration(access.local, Service::DesktopStream)
-            .is_some_and(|decl| {
-                decl.capable && decl.enabled && access.declaration_is_current(&decl)
-            })
+            .is_some_and(|declaration| declaration.enabled)
+}
+
+fn persisted_allowed_members(access: &ServiceAccess) -> BTreeSet<VerifyingKey> {
+    if !access.member(access.local) {
+        return BTreeSet::new();
+    }
+    let rule = access
+        .ledger
+        .rule(access.local, Service::DesktopStream)
+        .rule;
+    rule.allowed
+        .into_iter()
+        .filter(|peer| *peer != access.local && access.member(*peer) && !rule.denied.contains(peer))
+        .collect()
+}
+
+fn permitted(access: &ServiceAccess, peer: VerifyingKey) -> bool {
+    if !access.member(access.local) || !access.member(peer) || peer == access.local {
+        return false;
+    }
+    let rule = access
+        .ledger
+        .rule(access.local, Service::DesktopStream)
+        .rule;
+    if !rule.allowed.contains(&peer) || rule.denied.contains(&peer) {
+        return false;
+    }
+    access
+        .ledger
+        .declaration(access.local, Service::DesktopStream)
+        .is_some_and(|declaration| {
+            declaration.capable
+                && declaration.enabled
+                && access.declaration_is_current(&declaration)
+        })
 }
 
 impl Provider {
-    fn status(
+    pub(crate) fn status(
         &self,
         classify: impl Fn(&iroh::TransportAddr) -> Option<MemberPathKind>,
     ) -> DesktopStreamStatus {
@@ -680,21 +1611,19 @@ impl Provider {
             .active
             .as_ref()
             .and_then(|active| *active.encoder.lock().unwrap());
+        let enabled = state
+            .access
+            .as_ref()
+            .is_some_and(persisted_master_enabled);
+        let allowed = state
+            .access
+            .as_ref()
+            .map(persisted_allowed_members)
+            .unwrap_or_default();
         DesktopStreamStatus {
-            allowed: state
-                .access
-                .as_ref()
-                .map(|access| {
-                    access
-                        .ledger
-                        .rule(access.local, Service::DesktopStream)
-                        .rule
-                        .allowed
-                        .into_iter()
-                        .filter(|peer| permitted(access, *peer))
-                        .collect()
-                })
-                .unwrap_or_default(),
+            enabled,
+            host_ready: state.host.is_some(),
+            allowed,
             viewer: state.active.as_ref().map(|active| active.peer),
             encoder: active_encoder.map(|(codec, _)| codec),
             encoder_backend: active_encoder.and_then(|(_, backend)| backend),
@@ -714,16 +1643,27 @@ impl Provider {
         }
     }
 
-    pub(crate) fn enabled(&self) -> bool {
+    pub(crate) fn host_ready(&self) -> bool {
         self.state.lock().unwrap().host.is_some()
+    }
+
+    pub(crate) fn persisted_enabled(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.host.is_some()
+            || state
+                .access
+                .as_ref()
+                .is_some_and(persisted_master_enabled)
     }
 
     fn set_host(&self, host: Option<InstalledHost>, access: Arc<ServiceAccess>) {
         let mut state = self.state.lock().unwrap();
-        if let Some(active) = &state.active {
+        if host.is_none()
+            && let Some(active) = &state.active
+        {
             active.revoke();
         }
-        state.access = host.as_ref().map(|_| access.as_ref().clone());
+        state.access = Some(access.as_ref().clone());
         state.host = host;
     }
 
@@ -736,8 +1676,80 @@ impl Provider {
             active.revoke();
             state.last_issue = Some((StreamIssue::Denied, IssueTime::now()));
         }
-        if state.host.is_some() {
-            state.access = Some(access.clone());
+        state.access = Some(access.clone());
+    }
+
+    fn register_viewer(
+        self: &Arc<Self>,
+        peer: VerifyingKey,
+        session_id: u64,
+    ) -> (ViewerRegistration, mpsc::Receiver<IncomingMedia>) {
+        let (tx, rx) = mpsc::channel(8);
+        self.viewers.lock().unwrap().insert((peer, session_id), tx);
+        (
+            ViewerRegistration {
+                provider: self.clone(),
+                key: (peer, session_id),
+            },
+            rx,
+        )
+    }
+
+    fn unregister_viewer(&self, key: (VerifyingKey, u64)) {
+        self.viewers.lock().unwrap().remove(&key);
+    }
+
+    pub(crate) fn receive_datagram(&self, peer_id: EndpointId, packet: Bytes) {
+        let Some(parsed) = PointerDatagram::decode(&packet) else {
+            return;
+        };
+        let fence = {
+            let state = self.state.lock().unwrap();
+            state
+                .active
+                .as_ref()
+                .and_then(|active| active.motion_fence.clone())
+        };
+        if let Some(fence) = fence {
+            fence.on_datagram(*peer_id.as_bytes(), parsed);
+        }
+    }
+
+    pub(crate) async fn receive_media(self: &Arc<Self>, transport: ServiceTransport) {
+        let Ok(peer) = VerifyingKey::from_bytes(transport.remote_id().as_bytes()) else {
+            transport.abort(STOP_DENIED, b"invalid desktop media peer");
+            return;
+        };
+        let Ok(data) = transport.stream(false).await else {
+            return;
+        };
+        let (_writer, mut reader) = data.split();
+        let Ok(Ok(header)) =
+            tokio::time::timeout(MEDIA_HEADER_TIMEOUT, wire::read_media_header(&mut reader)).await
+        else {
+            reader.stop(MEDIA_RESET_STOPPED);
+            return;
+        };
+        let sender = self
+            .viewers
+            .lock()
+            .unwrap()
+            .get(&(peer, header.session_id))
+            .cloned();
+        let Some(sender) = sender else {
+            reader.stop(MEDIA_RESET_STOPPED);
+            return;
+        };
+        if sender
+            .send(IncomingMedia {
+                header,
+                reader,
+                _transport: transport,
+            })
+            .await
+            .is_err()
+        {
+            // Viewer already closed; reader dropped cleanly.
         }
     }
 
@@ -766,9 +1778,15 @@ impl Provider {
                 {
                     return Err(STOP_DENIED);
                 }
+                if state.host.is_none() {
+                    return Err(STOP_DENIED);
+                }
                 if let Some(active) = &state.active {
-                    if active.peer != peer || !active.cancel.is_cancelled() {
+                    if active.peer != peer {
                         return Err(STOP_BUSY);
+                    }
+                    if !active.cancel.is_cancelled() {
+                        active.handoff();
                     }
                     released.borrow_and_update();
                     true
@@ -782,6 +1800,7 @@ impl Provider {
                         transport: transport.clone(),
                         cancel: cancel.clone(),
                         encoder: encoder.clone(),
+                        motion_fence: None,
                     });
                     return Ok((host, cancel, encoder, Arc::new(SessionLease(self.clone()))));
                 }
@@ -797,6 +1816,10 @@ impl Provider {
     }
 
     pub(crate) async fn receive(self: &Arc<Self>, transport: ServiceTransport) {
+        let Some(connection) = transport.member_connection() else {
+            transport.abort(STOP_DENIED, b"desktop stream requires a member connection");
+            return;
+        };
         let peer = match VerifyingKey::from_bytes(transport.remote_id().as_bytes()) {
             Ok(peer) => peer,
             Err(_) => {
@@ -812,22 +1835,46 @@ impl Provider {
             }
         };
         let request = async {
-            let (send, mut recv) = transport.stream_halves(false).await?;
-            let (version, codec) =
-                tokio::time::timeout(OPEN_TIMEOUT, wire::read_request(&mut recv)).await??;
-            if version != host.version {
+            let data = transport.stream(false).await?;
+            let (mut control_tx, mut control_rx) = data.split();
+            let hello: ClientHello =
+                tokio::time::timeout(OPEN_TIMEOUT, control_rx.read_control()).await??;
+            if hello.version != PROTOCOL_VERSION || hello.session_id == 0 {
+                let _ = control_tx
+                    .write_control(&HostHandshake::Rejected {
+                        issue: StreamIssue::InvalidMedia,
+                        detail: "unsupported desktop stream protocol version or session id".into(),
+                    })
+                    .await;
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "desktop stream protocol is not supported by this host",
                 ));
             }
+            let (motion_tx, motion_rx) = mpsc::channel(64);
+            let motion_fence = Arc::new(MotionFence::new(
+                *transport.remote_id().as_bytes(),
+                hello.session_id,
+                motion_tx,
+            ));
+            {
+                let mut state = self.state.lock().unwrap();
+                if let Some(active) = state.active.as_mut() {
+                    active.motion_fence = Some(motion_fence.clone());
+                }
+            }
             Ok::<_, io::Error>(HostSession {
-                video: HostVideo { send },
-                input: HostInput { recv },
+                control_tx,
+                control_rx,
+                connection,
+                session_id: hello.session_id,
+                codec: hello.codec,
                 cancel: cancel.clone(),
-                version,
-                codec,
                 encoder,
+                motion_fence,
+                motion_rx,
+                keyframe_requested: Arc::new(AtomicBool::new(false)),
+                backlog_budget: DEFAULT_BACKLOG_BUDGET,
                 #[cfg(windows)]
                 lease: _lease.clone(),
             })
@@ -840,25 +1887,18 @@ impl Provider {
         };
         let result = match request {
             Ok(session) => {
-                let version = session.version;
                 let run = host.provider.serve(session.codec, session);
                 tokio::pin!(run);
                 tokio::select! {
                     biased;
                     result = &mut run => result,
                     _ = cancel.cancelled() => {
-                        if version == Version::Session {
-                            // The product host joins capture and releases input
-                            // before another viewer can claim the display.
-                            let _ = run.await;
-                        }
+                        let _ = run.await;
                         return;
                     }
                     _ = transport.peer_end() => {
                         cancel.cancel();
-                        if version == Version::Session {
-                            let _ = run.await;
-                        }
+                        let _ = run.await;
                         return;
                     }
                 }
@@ -910,35 +1950,62 @@ impl NativeClient {
             .status(runtime.resources.member_path_classifier())
     }
 
-    /// Add just this member, installing a capture provider on the first grant
-    /// of this process. A prior process's dormant grants do not reopen.
-    pub async fn set_desktop_stream_access(
+    /// Persist the host master toggle (`Service::DesktopStream` declaration).
+    ///
+    /// Turning OFF disconnects any active viewer, rejects new incoming sessions,
+    /// and preserves `rule.allowed`. Turning ON attaches `host` and immediately
+    /// accepts peers in `rule.allowed`.
+    pub async fn set_desktop_stream_host_enabled(
+        &self,
+        enabled: bool,
+        host: Option<Arc<dyn DesktopStreamHost>>,
+    ) -> Result<(), ClientError> {
+        if enabled && host.is_none() {
+            return Err("enabling desktop stream host requires a capture provider".into());
+        }
+        self.update_desktop_stream_policy(move |access, _| {
+            if !access.member(access.local) {
+                return Err("desktop sharing requires a member node".into());
+            }
+            let service = Service::DesktopStream;
+            let action = access
+                .declaration_change(service, enabled, enabled)
+                .or_else(|| access.refresh_declaration(service, enabled, enabled));
+            let installed = if enabled {
+                Some(host.map(|provider| InstalledHost { provider }))
+            } else {
+                Some(None)
+            };
+            Ok((action.into_iter().collect(), installed))
+        })
+        .await
+    }
+
+    /// Persistently add or remove a member in the `Service::DesktopStream`
+    /// allowlist (`ServiceRule { members: false, guests: false, allowed, denied }`).
+    ///
+    /// Revoking an actively viewing member immediately disconnects that viewer
+    /// and releases held inputs.
+    pub async fn set_desktop_stream_member_allowed(
         &self,
         peer: VerifyingKey,
-        grant: Option<Arc<dyn DesktopStreamHost>>,
+        allowed: bool,
     ) -> Result<(), ClientError> {
-        self.update_desktop_stream_policy(move |access, running| {
+        self.update_desktop_stream_policy(move |access, _| {
             if !access.member(access.local)
-                || (grant.is_some() && (peer == access.local || !access.member(peer)))
+                || (allowed && (peer == access.local || !access.member(peer)))
             {
                 return Err("desktop sharing requires another admitted member".into());
-            }
-            if !running && grant.is_none() {
-                return Ok((Vec::new(), None));
             }
             let service = Service::DesktopStream;
             let current = access.ledger.rule(access.local, service);
             let mut rule = ServiceRule {
                 members: false,
                 guests: false,
-                allowed: if running {
-                    current.rule.allowed.clone()
-                } else {
-                    BTreeSet::new()
-                },
+                allowed: current.rule.allowed.clone(),
                 denied: current.rule.denied.clone(),
             };
-            if grant.is_some() {
+            if allowed {
                 rule.denied.remove(&peer);
                 rule.allowed.insert(peer);
             } else {
@@ -953,15 +2020,90 @@ impl NativeClient {
                     rule,
                 });
             }
-            let host = grant.filter(|_| !running).map(|provider| {
-                actions.extend(access.declaration_change(service, true, true));
-                Some(InstalledHost {
-                    provider,
-                    version: Version::Session,
-                })
-            });
-            Ok((actions, host))
-        }).await
+            Ok((actions, None))
+        })
+        .await
+    }
+
+    /// Restore `InstalledHost` on startup when the persisted service policy has
+    /// the desktop stream host master toggle enabled.
+    pub async fn restore_desktop_stream_host(
+        &self,
+        host: Arc<dyn DesktopStreamHost>,
+    ) -> Result<bool, ClientError> {
+        let restored = Arc::new(AtomicBool::new(false));
+        let restored_flag = restored.clone();
+        self.update_desktop_stream_policy(move |access, _| {
+            if !persisted_master_enabled(access) {
+                return Ok((Vec::new(), None));
+            }
+            let service = Service::DesktopStream;
+            let action = access
+                .declaration_change(service, true, true)
+                .or_else(|| access.refresh_declaration(service, true, true));
+            restored_flag.store(true, Ordering::Release);
+            Ok((
+                action.into_iter().collect(),
+                Some(Some(InstalledHost { provider: host })),
+            ))
+        })
+        .await?;
+        Ok(restored.load(Ordering::Acquire))
+    }
+
+    async fn update_desktop_stream_policy(
+        &self,
+        prepare: impl FnOnce(
+                &ServiceAccess,
+                bool,
+            ) -> Result<(Vec<ServiceAction>, Option<Option<InstalledHost>>), ClientError>
+            + Send
+            + 'static,
+    ) -> Result<(), ClientError> {
+        let runtime = self.runtime();
+        runtime.require_ready()?;
+        let commits = runtime.removal_commits.clone();
+        commits
+            .spawn(async move {
+                let _writer = NativeServices::lock_policy_writer(&runtime.services).await;
+                runtime.require_ready()?;
+                let (pending, host) = {
+                    let node = runtime.node.lock().await;
+                    let services = runtime.services.lock().await;
+                    let access = services.access_shared(&node)?;
+                    let (actions, host) = prepare(&access, runtime.desktop_stream.host_ready())?;
+                    (services.prepare_policy_update(&node, &access, actions)?, host)
+                };
+                let saved = if let Some((path, records)) = pending {
+                    Some(
+                        tokio::task::spawn_blocking(move || {
+                            crate::native_files::write_private_atomic(
+                                &path,
+                                &serde_json::to_vec(&records)?,
+                            )?;
+                            Ok::<_, ClientError>(records)
+                        })
+                        .await??,
+                    )
+                } else {
+                    None
+                };
+                if saved.is_some() || host.is_some() {
+                    let node = runtime.node.lock().await;
+                    let mut services = runtime.services.lock().await;
+                    let access = match saved {
+                        Some(records) => {
+                            services.publish_saved_policy(&node, &runtime.files, records)?
+                        }
+                        None => services.access_shared(&node)?,
+                    };
+                    if let Some(host) = host {
+                        runtime.desktop_stream.set_host(host, access);
+                    }
+                }
+                Ok(())
+            })
+            .await?
     }
 
     pub async fn open_desktop_stream(
@@ -969,165 +2111,90 @@ impl NativeClient {
         peer: EndpointId,
         codec: Codec,
     ) -> Result<Viewer, ClientError> {
-        self.open_desktop_stream_at(EndpointAddr::new(peer), codec, Version::Session)
+        self.open_desktop_stream_at(EndpointAddr::new(peer), codec)
             .await
     }
 
-    /// Restrict the experiment to one admitted receiver, or revoke all
-    /// receivers. This updates the same signed rule enforced by the host.
-    pub async fn set_experimental_desktop_stream_viewer(
-        &self,
-        viewer: Option<VerifyingKey>,
-    ) -> Result<(), ClientError> {
-        self.update_desktop_stream_policy(move |access, _| {
-            if !access.member(access.local) {
-                return Err("desktop sharing requires a member node".into());
-            }
-            if viewer.is_some_and(|viewer| !access.member(viewer)) {
-                return Err("desktop viewer is not an admitted member".into());
-            }
-            let service = Service::DesktopStream;
-            let current = access.ledger.rule(access.local, service);
-            let rule = ServiceRule {
-                members: false,
-                guests: false,
-                allowed: viewer.into_iter().collect(),
-                denied: Default::default(),
-            };
-            let action = (current.rule != rule).then_some(ServiceAction::SetRule {
-                provider: access.local,
-                service,
-                previous: current.revision,
-                rule,
-            });
-            Ok((action.into_iter().collect(), None))
-        }).await
-    }
-
-    pub async fn set_experimental_desktop_stream_host(
-        &self,
-        host: Option<Arc<dyn DesktopStreamHost>>,
-    ) -> Result<(), ClientError> {
-        self.update_desktop_stream_policy(move |access, _| {
-            if !access.member(access.local) {
-                return Err("desktop sharing requires a member node".into());
-            }
-            let enabled = host.is_some();
-            let action = access.declaration_change(Service::DesktopStream, enabled, enabled);
-            let host = host.map(|provider| InstalledHost {
-                provider,
-                version: Version::Experiment,
-            });
-            Ok((action.into_iter().collect(), Some(host)))
-        }).await
-    }
-
-    async fn update_desktop_stream_policy(
-        &self,
-        prepare: impl FnOnce(&ServiceAccess, bool) -> Result<
-            (Vec<ServiceAction>, Option<Option<InstalledHost>>),
-            ClientError,
-        > + Send + 'static,
-    ) -> Result<(), ClientError> {
-        let runtime = self.runtime();
-        runtime.require_ready()?;
-        let commits = runtime.removal_commits.clone();
-        // Once started, finish publishing the committed policy even if the
-        // caller stops waiting. The writer reservation spans disk and publish.
-        commits.spawn(async move {
-            let _writer = NativeServices::lock_policy_writer(&runtime.services).await;
-            runtime.require_ready()?;
-            let (pending, host) = {
-                let node = runtime.node.lock().await;
-                let services = runtime.services.lock().await;
-                let access = services.access_shared(&node)?;
-                let (actions, host) = prepare(&access, runtime.desktop_stream.enabled())?;
-                (services.prepare_policy_update(&node, &access, actions)?, host)
-            };
-            let saved = if let Some((path, records)) = pending {
-                Some(tokio::task::spawn_blocking(move || {
-                    crate::native_files::write_private_atomic(&path, &serde_json::to_vec(&records)?)?;
-                    Ok::<_, ClientError>(records)
-                }).await??)
-            } else {
-                None
-            };
-            if saved.is_some() || host.is_some() {
-                let node = runtime.node.lock().await;
-                let mut services = runtime.services.lock().await;
-                let access = match saved {
-                    Some(records) => services.publish_saved_policy(&node, &runtime.files, records)?,
-                    None => services.access_shared(&node)?,
-                };
-                if let Some(host) = host {
-                    runtime.desktop_stream.set_host(host, access);
-                }
-            }
-            Ok(())
-        }).await?
-    }
-
-    pub async fn open_experimental_desktop_stream(
+    pub async fn open_desktop_stream_at(
         &self,
         target: EndpointAddr,
         codec: Codec,
     ) -> Result<Viewer, ClientError> {
-        self.open_desktop_stream_at(target, codec, Version::Experiment)
-            .await
-    }
-
-    async fn open_desktop_stream_at(
-        &self,
-        target: EndpointAddr,
-        codec: Codec,
-        version: Version,
-    ) -> Result<Viewer, ClientError> {
         let runtime = self.runtime();
         runtime.require_ready()?;
+        let peer_key = VerifyingKey::from_bytes(target.id.as_bytes())?;
+        let session_id = loop {
+            let id = rand::random::<u64>();
+            if id != 0 {
+                break id;
+            }
+        };
+        let (registration, media_rx) = runtime.desktop_stream.register_viewer(peer_key, session_id);
         let transport = runtime
             .resources
             .connect_service(target, MemberService::DesktopStream)
             .await?;
-        let (send, recv) = transport.stream_halves(true).await?;
-        let mut viewer = Viewer {
-            video: ViewerVideo {
-                recv,
-                previous: None,
-                validate_codec: (version == Version::Session).then_some(codec),
-            },
-            input: ViewerInput { send },
-            transport,
-            encoder_backend: None,
-            frame_size: DEFAULT_DESKTOP_SIZE,
+        let datagrams = transport.datagram_sender(POINTER_DATAGRAM_BYTES);
+        let data = transport.stream(true).await?;
+        let (mut control_tx, mut control_rx) = data.split();
+
+        let hello = ClientHello {
+            version: PROTOCOL_VERSION,
+            session_id,
+            codec,
+            max_fps: None,
+            target_bitrate_kbps: None,
+            display_index: None,
         };
-        tokio::time::timeout(OPEN_TIMEOUT, async {
-            wire::write_request(&mut viewer.input.send, version, codec)
+        let ready = tokio::time::timeout(OPEN_TIMEOUT, async {
+            control_tx
+                .write_control(&hello)
                 .await
                 .map_err(remote_stream_error)?;
-            if version == Version::Session {
-                let mut header = [0; 7];
-                AsyncReadExt::read_exact(&mut viewer.video.recv, &mut header)
-                    .await
-                    .map_err(remote_stream_error)?;
-                let ready = wire::validate_ready(codec, header)?;
-                viewer.encoder_backend = Some(ready.backend);
-                viewer.frame_size = (ready.width, ready.height);
-            } else if viewer
-                .video
-                .recv
-                .read_u8()
+            let response: HostHandshake = control_rx
+                .read_control()
                 .await
-                .map_err(remote_stream_error)?
-                != 1
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid desktop stream response",
-                ));
+                .map_err(remote_stream_error)?;
+            match response {
+                HostHandshake::Ready(ready) => {
+                    wire::validate_host_ready(session_id, codec, &ready)?;
+                    Ok::<_, io::Error>(ready)
+                }
+                HostHandshake::Rejected { issue, detail } => Err(issue_to_io(issue, detail)),
             }
-            Ok::<_, io::Error>(())
         })
         .await??;
-        Ok(viewer)
+
+        let video = ViewerVideo {
+            control_rx,
+            media_rx,
+            current_media: None,
+            active_epoch: ready.media_epoch,
+            emitted_reset_epoch: ready.media_epoch,
+            codec: ready.codec,
+            backend: ready.backend,
+            width: ready.width,
+            height: ready.height,
+            awaiting_idr: true,
+            last_sequence: None,
+            _registration: registration,
+            _transport: transport.clone(),
+        };
+        let input = ViewerInput {
+            control_tx,
+            datagrams,
+            session_id,
+            motion_seq: 0,
+        };
+        Ok(Viewer {
+            session_id,
+            media_epoch: ready.media_epoch,
+            codec: ready.codec,
+            video,
+            input,
+            transport,
+            encoder_backend: ready.backend,
+            frame_size: (ready.width, ready.height),
+        })
     }
 }

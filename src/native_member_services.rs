@@ -30,11 +30,10 @@ use crate::{
 pub(crate) use crate::member_service::MemberService;
 
 pub(crate) const DESKTOP_INPUT_DATAGRAM: [u8; 2] = *b"DI";
+pub(crate) const DESKTOP_STREAM_DATAGRAM: [u8; 2] = *b"DS";
 
-#[cfg(any(windows, test))]
 pub(crate) struct ServiceDatagramSender(MemberConnection);
 
-#[cfg(any(windows, test))]
 impl ServiceDatagramSender {
     pub(crate) fn send(&self, bytes: &[u8]) -> io::Result<()> {
         let connection = self.0.connection();
@@ -182,7 +181,12 @@ impl ResourceEndpoint {
         };
         let deadline = Instant::now() + crate::connection_budget::DEFAULT;
         tokio::time::timeout_at(deadline, async {
-            if !matches!(service, MemberService::DesktopInput | MemberService::DesktopStream)
+            if !matches!(
+                service,
+                MemberService::DesktopInput
+                    | MemberService::DesktopStream
+                    | MemberService::DesktopStreamMedia
+            )
                 && !gate.member_contact_allowed(target.id)
                 && gate.scoped_guest_contact_allowed(target.id, alpn)
             {
@@ -354,7 +358,6 @@ impl ServiceTransport {
         }
     }
 
-    #[cfg(any(windows, test))]
     pub(crate) fn datagram_sender(&self, size: usize) -> Option<ServiceDatagramSender> {
         let member = self.member_connection()?;
         (member.connection().max_datagram_size()? >= size).then_some(ServiceDatagramSender(member))
@@ -633,6 +636,10 @@ pub(crate) async fn receive(
         while let Ok(packet) = connection.connection().read_datagram().await {
             if packet.starts_with(&DESKTOP_INPUT_DATAGRAM) {
                 let _ = desktop_datagrams.send(packet);
+            } else if packet.starts_with(&DESKTOP_STREAM_DATAGRAM) {
+                services
+                    .desktop_stream
+                    .receive_datagram(connection.remote_id(), packet);
             }
         }
     };
@@ -705,6 +712,7 @@ pub(crate) async fn receive(
                             }
                             MemberService::DesktopInput => { let _ = services.desktop_input.receive(stream, &desktop_datagrams).await; }
                             MemberService::DesktopStream => services.desktop_stream.receive(stream).await,
+                            MemberService::DesktopStreamMedia => services.desktop_stream.receive_media(stream).await,
                             MemberService::LinkThroughputChannel => services.link_probes.serve_channel(stream).await,
                             MemberService::Ping | MemberService::LinkThroughput => unreachable!("handled before service stream dispatch"),
                         }

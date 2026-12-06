@@ -88,7 +88,10 @@ impl WindowsInputSession {
                     delta,
                 },
             ),
-            ViewerEvent::Presented { .. } | ViewerEvent::KeepAlive => Ok(()),
+            ViewerEvent::ReleaseInput => self.release(),
+            ViewerEvent::Presented { .. }
+            | ViewerEvent::RequestKeyframe { .. }
+            | ViewerEvent::KeepAlive => Ok(()),
         }
     }
 

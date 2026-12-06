@@ -1,14 +1,21 @@
-//! Desktop media epochs on an admitted member stream, without replay.
+//! Versioned three-channel desktop stream wire protocol, without legacy framing.
 use std::io;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub(crate) enum Version {
-    Experiment = 1,
-    Session = 2,
-}
-const MAX_FRAME: usize = 4 * 1024 * 1024;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    data_stream::{DataReader, DataWriter},
+    native_member_services::DESKTOP_STREAM_DATAGRAM,
+};
+
+pub const PROTOCOL_VERSION: u16 = 1;
+pub const POINTER_DATAGRAM_BYTES: usize = 18;
+pub const MEDIA_HEADER_BYTES: usize = 26;
+pub const MEDIA_RESET_BACKLOG: u32 = 0x10;
+pub const MEDIA_RESET_KEYFRAME: u32 = 0x11;
+pub const MEDIA_RESET_STOPPED: u32 = 0x12;
+
+pub(crate) const MAX_MEDIA_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_STREAM_WIDTH: u32 = 3840;
 pub(crate) const MAX_STREAM_HEIGHT: u32 = 2160;
 
@@ -26,19 +33,18 @@ pub(crate) fn encode_dimensions(display_width: u32, display_height: u32) -> io::
     if display_width < 2 || display_height < 2 {
         return Err(invalid("desktop display dimensions must be at least 2x2"));
     }
-    let (mut width, mut height) = if display_width <= MAX_STREAM_WIDTH
-        && display_height <= MAX_STREAM_HEIGHT
-    {
-        (display_width, display_height)
-    } else {
-        let scale_w = f64::from(MAX_STREAM_WIDTH) / f64::from(display_width);
-        let scale_h = f64::from(MAX_STREAM_HEIGHT) / f64::from(display_height);
-        let scale = scale_w.min(scale_h);
-        (
-            (f64::from(display_width) * scale).floor() as u32,
-            (f64::from(display_height) * scale).floor() as u32,
-        )
-    };
+    let (mut width, mut height) =
+        if display_width <= MAX_STREAM_WIDTH && display_height <= MAX_STREAM_HEIGHT {
+            (display_width, display_height)
+        } else {
+            let scale_w = f64::from(MAX_STREAM_WIDTH) / f64::from(display_width);
+            let scale_h = f64::from(MAX_STREAM_HEIGHT) / f64::from(display_height);
+            let scale = scale_w.min(scale_h);
+            (
+                (f64::from(display_width) * scale).floor() as u32,
+                (f64::from(display_height) * scale).floor() as u32,
+            )
+        };
     width &= !1;
     height &= !1;
     if width < 2 || height < 2 || width > MAX_STREAM_WIDTH || height > MAX_STREAM_HEIGHT {
@@ -47,7 +53,7 @@ pub(crate) fn encode_dimensions(display_width: u32, display_height: u32) -> io::
     Ok((width, height))
 }
 
-fn validate_stream_size(width: u32, height: u32) -> io::Result<(u32, u32)> {
+pub(crate) fn validate_stream_size(width: u32, height: u32) -> io::Result<(u32, u32)> {
     if width < 2
         || height < 2
         || width > MAX_STREAM_WIDTH
@@ -60,7 +66,8 @@ fn validate_stream_size(width: u32, height: u32) -> io::Result<(u32, u32)> {
     Ok((width, height))
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum Codec {
     H264 = 1,
@@ -68,12 +75,236 @@ pub enum Codec {
     Av1 = 3,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum EncoderBackend {
     Amf = 1,
     Nvenc = 2,
     Qsv = 3,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamIssue {
+    Denied,
+    Busy,
+    Interrupted,
+    Hardware,
+    InvalidMedia,
+    HostFailed,
+    Connection,
+    Window,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyframeReason {
+    SequenceGap,
+    DecoderError,
+    EpochMismatch,
+    Explicit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaResetReason {
+    SendBacklog,
+    KeyframeRequested,
+    SettingsChanged,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DisplayDescriptor {
+    pub id: u32,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClientHello {
+    pub version: u16,
+    pub session_id: u64,
+    pub codec: Codec,
+    #[serde(default)]
+    pub max_fps: Option<u16>,
+    #[serde(default)]
+    pub target_bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    pub display_index: Option<u32>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HostReady {
+    pub version: u16,
+    pub session_id: u64,
+    pub media_epoch: u64,
+    pub codec: Codec,
+    pub backend: EncoderBackend,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub displays: Vec<DisplayDescriptor>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HostHandshake {
+    Ready(HostReady),
+    Rejected { issue: StreamIssue, detail: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ViewerControl {
+    Presented {
+        media_epoch: u64,
+        sequence: u64,
+    },
+    RequestKeyframe {
+        media_epoch: u64,
+        reason: KeyframeReason,
+    },
+    UpdateSettings {
+        #[serde(default)]
+        codec: Option<Codec>,
+        #[serde(default)]
+        max_fps: Option<u16>,
+        #[serde(default)]
+        target_bitrate_kbps: Option<u32>,
+        #[serde(default)]
+        display_index: Option<u32>,
+    },
+    PointerFallback {
+        x: u16,
+        y: u16,
+    },
+    Button {
+        button: MouseButton,
+        down: bool,
+    },
+    Key {
+        usage: u16,
+        down: bool,
+    },
+    Wheel {
+        delta: i16,
+    },
+    ReleaseInput,
+    KeepAlive,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HostControl {
+    MediaReset {
+        media_epoch: u64,
+        reason: MediaResetReason,
+    },
+    KeepAlive,
+    Error {
+        issue: StreamIssue,
+        detail: String,
+    },
+}
+
+/// 18-byte pointer-motion QUIC DATAGRAM (`b"DS"`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PointerDatagram {
+    pub session_id: u64,
+    pub motion_seq: u32,
+    pub x: u16,
+    pub y: u16,
+}
+
+impl PointerDatagram {
+    pub fn encode(self) -> [u8; POINTER_DATAGRAM_BYTES] {
+        let mut bytes = [0u8; POINTER_DATAGRAM_BYTES];
+        bytes[..2].copy_from_slice(&DESKTOP_STREAM_DATAGRAM);
+        bytes[2..10].copy_from_slice(&self.session_id.to_be_bytes());
+        bytes[10..14].copy_from_slice(&self.motion_seq.to_be_bytes());
+        bytes[14..16].copy_from_slice(&self.x.to_be_bytes());
+        bytes[16..18].copy_from_slice(&self.y.to_be_bytes());
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != POINTER_DATAGRAM_BYTES || bytes[..2] != DESKTOP_STREAM_DATAGRAM {
+            return None;
+        }
+        let session_id = u64::from_be_bytes(bytes[2..10].try_into().ok()?);
+        let motion_seq = u32::from_be_bytes(bytes[10..14].try_into().ok()?);
+        if session_id == 0 || motion_seq == 0 {
+            return None;
+        }
+        Some(Self {
+            session_id,
+            motion_seq,
+            x: u16::from_be_bytes(bytes[14..16].try_into().ok()?),
+            y: u16::from_be_bytes(bytes[16..18].try_into().ok()?),
+        })
+    }
+}
+
+/// 26-byte header prefixed to every `MemberService::DesktopStreamMedia` stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MediaHeader {
+    pub session_id: u64,
+    pub media_epoch: u64,
+    pub codec: Codec,
+    pub backend: EncoderBackend,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl MediaHeader {
+    pub fn encode(self) -> io::Result<[u8; MEDIA_HEADER_BYTES]> {
+        if self.session_id == 0 || self.media_epoch == 0 {
+            return Err(invalid("desktop media header requires non-zero session and epoch"));
+        }
+        let (width, height) = validate_stream_size(self.width, self.height)?;
+        let mut bytes = [0u8; MEDIA_HEADER_BYTES];
+        bytes[..8].copy_from_slice(&self.session_id.to_be_bytes());
+        bytes[8..16].copy_from_slice(&self.media_epoch.to_be_bytes());
+        bytes[16] = self.codec as u8;
+        bytes[17] = self.backend as u8;
+        bytes[18..22].copy_from_slice(&width.to_be_bytes());
+        bytes[22..26].copy_from_slice(&height.to_be_bytes());
+        Ok(bytes)
+    }
+
+    pub fn decode(bytes: &[u8; MEDIA_HEADER_BYTES]) -> io::Result<Self> {
+        let session_id = u64::from_be_bytes(bytes[..8].try_into().unwrap());
+        let media_epoch = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
+        if session_id == 0 || media_epoch == 0 {
+            return Err(invalid("desktop media header requires non-zero session and epoch"));
+        }
+        let codec = Codec::from_wire(bytes[16])
+            .ok_or_else(|| invalid("unknown desktop stream codec in media header"))?;
+        let backend = EncoderBackend::from_wire(bytes[17])
+            .ok_or_else(|| invalid("unknown desktop encoder backend in media header"))?;
+        let width = u32::from_be_bytes(bytes[18..22].try_into().unwrap());
+        let height = u32::from_be_bytes(bytes[22..26].try_into().unwrap());
+        let (width, height) = validate_stream_size(width, height)?;
+        Ok(Self {
+            session_id,
+            media_epoch,
+            codec,
+            backend,
+            width,
+            height,
+        })
+    }
 }
 
 impl EncoderBackend {
@@ -102,6 +333,15 @@ impl EncoderBackend {
 }
 
 impl Codec {
+    pub fn from_wire(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::H264),
+            2 => Some(Self::Hevc),
+            3 => Some(Self::Av1),
+            _ => None,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::H264 => "H.264",
@@ -129,72 +369,42 @@ impl Codec {
     }
 }
 
-pub(crate) async fn write_request(
-    out: &mut (impl AsyncWrite + Unpin),
-    version: Version,
-    codec: Codec,
-) -> io::Result<()> {
-    out.write_all(&[version as u8, codec as u8]).await
-}
-
-pub(crate) async fn read_request(
-    input: &mut (impl AsyncRead + Unpin),
-) -> io::Result<(Version, Codec)> {
-    let mut request = [0; 2];
-    input.read_exact(&mut request).await?;
-    let version = match request[0] {
-        1 => Version::Experiment,
-        2 => Version::Session,
-        _ => return Err(invalid("unknown desktop stream version")),
-    };
-    let codec = match request[1] {
-        1 => Codec::H264,
-        2 => Codec::Hevc,
-        3 => Codec::Av1,
-        _ => return Err(invalid("unknown desktop stream codec")),
-    };
-    Ok((version, codec))
-}
-
 // Only registered hardware implementations (AMF, NVENC, QSV) may advertise
-// readiness. Software encoders are rejected. A byte stream alone cannot attest
-// what hardware a remote peer actually ran.
-pub(crate) fn hardware_ready(
+// readiness. Software encoders are rejected.
+pub(crate) fn validate_hardware_encoder(
     codec: Codec,
     implementation: &str,
     width: u32,
     height: u32,
-) -> io::Result<([u8; 7], ReadySession)> {
+) -> io::Result<ReadySession> {
     let backend = codec.hardware_encoder_backend(implementation).ok_or_else(|| {
         invalid("desktop encoder is not a supported hardware implementation")
     })?;
     let (width, height) = validate_stream_size(width, height)?;
-    let [w_hi, w_lo] = (width as u16).to_be_bytes();
-    let [h_hi, h_lo] = (height as u16).to_be_bytes();
-    Ok((
-        [1, codec as u8, backend as u8, w_hi, w_lo, h_hi, h_lo],
-        ReadySession {
-            backend,
-            width,
-            height,
-        },
-    ))
-}
-
-pub(crate) fn validate_ready(codec: Codec, header: [u8; 7]) -> io::Result<ReadySession> {
-    if header[0] != 1 || header[1] != codec as u8 {
-        return Err(invalid(
-            "desktop stream announced a different codec or a non-hardware encoder",
-        ));
-    }
-    let backend = EncoderBackend::from_wire(header[2]).ok_or_else(|| {
-        invalid("desktop stream announced a different codec or a non-hardware encoder")
-    })?;
-    let width = u32::from(u16::from_be_bytes([header[3], header[4]]));
-    let height = u32::from(u16::from_be_bytes([header[5], header[6]]));
-    let (width, height) = validate_stream_size(width, height)?;
     Ok(ReadySession {
         backend,
+        width,
+        height,
+    })
+}
+
+pub(crate) fn validate_host_ready(
+    expected_session_id: u64,
+    expected_codec: Codec,
+    ready: &HostReady,
+) -> io::Result<ReadySession> {
+    if ready.version != PROTOCOL_VERSION {
+        return Err(invalid("unsupported desktop stream protocol version"));
+    }
+    if ready.session_id != expected_session_id || ready.media_epoch == 0 {
+        return Err(invalid("desktop stream ready header mismatched session"));
+    }
+    if ready.codec != expected_codec {
+        return Err(invalid("desktop stream announced a different codec"));
+    }
+    let (width, height) = validate_stream_size(ready.width, ready.height)?;
+    Ok(ReadySession {
+        backend: ready.backend,
         width,
         height,
     })
@@ -330,7 +540,7 @@ fn obu_size(mut bytes: &[u8]) -> Option<(usize, &[u8])> {
     None
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Frame {
     pub sequence: u64,
     /// Sender monotonic capture time, relative to this session's origin.
@@ -339,55 +549,61 @@ pub struct Frame {
     pub data: Vec<u8>,
 }
 
-pub(crate) async fn write_frame(
-    out: &mut (impl AsyncWrite + Unpin),
-    frame: &Frame,
+pub(crate) async fn write_media_header(
+    out: &mut DataWriter,
+    header: &MediaHeader,
 ) -> io::Result<()> {
-    if !(1..=MAX_FRAME).contains(&frame.data.len()) {
+    let bytes = header.encode()?;
+    out.write_raw(&bytes).await
+}
+
+pub(crate) async fn read_media_header(input: &mut DataReader) -> io::Result<MediaHeader> {
+    let mut bytes = [0u8; MEDIA_HEADER_BYTES];
+    input.read_raw_exact(&mut bytes).await?;
+    MediaHeader::decode(&bytes)
+}
+
+pub(crate) async fn write_media_frame(out: &mut DataWriter, frame: &Frame) -> io::Result<()> {
+    if !(1..=MAX_MEDIA_FRAME_BYTES).contains(&frame.data.len()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "desktop frame length out of range",
         ));
     }
-    let mut header = [0; 21];
+    let mut header = [0u8; 21];
     header[..4].copy_from_slice(&(frame.data.len() as u32).to_be_bytes());
     header[4..12].copy_from_slice(&frame.sequence.to_be_bytes());
     header[12..20].copy_from_slice(&frame.capture_us.to_be_bytes());
     header[20] = u8::from(frame.random_access);
-    out.write_all(&header).await?;
-    out.write_all(&frame.data).await
+    out.write_raw(&header).await?;
+    out.write_raw(&frame.data).await
 }
 
-pub(crate) async fn write_keep_alive(out: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
-    // A length of zero is a pulse, never an encoded access unit.
-    out.write_u32(0).await
-}
-
-pub(crate) async fn read_frame(input: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<Frame>> {
-    let length = input.read_u32().await? as usize;
-    if length == 0 {
+#[cfg(test)]
+pub(crate) async fn read_media_frame(input: &mut DataReader) -> io::Result<Option<Frame>> {
+    let mut header = [0u8; 21];
+    if !input.read_raw_or_eof(&mut header).await? {
         return Ok(None);
     }
-    if length > MAX_FRAME {
+    let length = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+    if !(1..=MAX_MEDIA_FRAME_BYTES).contains(&length) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "desktop frame length out of range",
         ));
     }
-    let mut header = [0; 17];
-    input.read_exact(&mut header).await?;
-    if header[16] > 1 {
+    if header[20] > 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid desktop frame header",
         ));
     }
     let mut data = vec![0; length];
-    input.read_exact(&mut data).await?;
+    input.read_raw_exact(&mut data).await?;
     Ok(Some(Frame {
-        sequence: u64::from_be_bytes(header[..8].try_into().unwrap()),
-        capture_us: u64::from_be_bytes(header[8..16].try_into().unwrap()),
-        random_access: header[16] != 0,
+        sequence: u64::from_be_bytes(header[4..12].try_into().unwrap()),
+        capture_us: u64::from_be_bytes(header[12..20].try_into().unwrap()),
+        random_access: header[20] != 0,
         data,
     }))
 }
@@ -395,6 +611,7 @@ pub(crate) async fn read_frame(input: &mut (impl AsyncRead + Unpin)) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data_stream::DataStream;
 
     #[test]
     fn desktop_stream_validates_hardware_codec_and_first_random_access_unit() {
@@ -409,7 +626,7 @@ mod tests {
             (Codec::Hevc, "hevc_qsv", EncoderBackend::Qsv),
             (Codec::Av1, "av1_qsv", EncoderBackend::Qsv),
         ] {
-            let (header, ready) = hardware_ready(codec, name, 2560, 1440).unwrap();
+            let ready = validate_hardware_encoder(codec, name, 2560, 1440).unwrap();
             assert_eq!(
                 ready,
                 ReadySession {
@@ -418,7 +635,17 @@ mod tests {
                     height: 1440,
                 }
             );
-            assert_eq!(validate_ready(codec, header).unwrap(), ready);
+            let wire = HostReady {
+                version: PROTOCOL_VERSION,
+                session_id: 42,
+                media_epoch: 1,
+                codec,
+                backend: ready.backend,
+                width: ready.width,
+                height: ready.height,
+                displays: Vec::new(),
+            };
+            assert_eq!(validate_host_ready(42, codec, &wire).unwrap(), ready);
             assert_eq!(ready.backend.implementation_name(codec), name);
         }
         assert_eq!(encode_dimensions(1920, 1080).unwrap(), (1920, 1080));
@@ -428,14 +655,35 @@ mod tests {
         assert_eq!(encode_dimensions(5120, 2880).unwrap(), (3840, 2160));
         assert_eq!(encode_dimensions(1365, 767).unwrap(), (1364, 766));
         assert!(encode_dimensions(0, 1080).is_err());
-        let (header, _) = hardware_ready(Codec::Av1, "av1_amf", 3072, 1920).unwrap();
-        assert!(validate_ready(Codec::Hevc, header).is_err());
-        assert!(validate_ready(Codec::Av1, [1, Codec::Av1 as u8, 0, 0x07, 0x80, 0x04, 0x38]).is_err());
-        assert!(validate_ready(Codec::Av1, [1, Codec::Av1 as u8, 4, 0x07, 0x80, 0x04, 0x38]).is_err());
-        assert!(validate_ready(Codec::Av1, [1, Codec::Av1 as u8, 1, 0, 0, 0x04, 0x38]).is_err());
-        assert!(validate_ready(Codec::Av1, [1, Codec::Av1 as u8, 1, 0x07, 0x81, 0x04, 0x38]).is_err());
-        for rejected in ["libx264", "libx265", "libaom-av1", "libsvtav1", "libopenh264", "hevc_nvenc"] {
-            assert!(hardware_ready(Codec::H264, rejected, 1920, 1080).is_err());
+
+        let ready = HostReady {
+            version: PROTOCOL_VERSION,
+            session_id: 7,
+            media_epoch: 1,
+            codec: Codec::Av1,
+            backend: EncoderBackend::Amf,
+            width: 3072,
+            height: 1920,
+            displays: Vec::new(),
+        };
+        assert!(validate_host_ready(7, Codec::Hevc, &ready).is_err());
+        assert!(validate_host_ready(8, Codec::Av1, &ready).is_err());
+        let bad_version = HostReady { version: 99, ..ready.clone() };
+        assert!(validate_host_ready(7, Codec::Av1, &bad_version).is_err());
+        let bad_epoch = HostReady { media_epoch: 0, ..ready.clone() };
+        assert!(validate_host_ready(7, Codec::Av1, &bad_epoch).is_err());
+        let odd_width = HostReady { width: 1921, ..ready };
+        assert!(validate_host_ready(7, Codec::Av1, &odd_width).is_err());
+
+        for rejected in [
+            "libx264",
+            "libx265",
+            "libaom-av1",
+            "libsvtav1",
+            "libopenh264",
+            "hevc_nvenc",
+        ] {
+            assert!(validate_hardware_encoder(Codec::H264, rejected, 1920, 1080).is_err());
         }
         assert!(validate_decoder(Codec::Av1, Codec::Av1, "av1/d3d11va", "d3d11/nv12").is_ok());
         assert!(validate_decoder(Codec::Av1, Codec::Av1, "av1/d3d11va", "yuv420p").is_err());
@@ -490,53 +738,96 @@ mod tests {
         assert!(validate_first(Codec::Av1, &false_key_flag).is_err());
     }
 
+    #[test]
+    fn pointer_datagram_uses_exact_18_byte_binary_layout() {
+        let packet = PointerDatagram {
+            session_id: 0x0102_0304_0506_0708,
+            motion_seq: 0x1122_3344,
+            x: 0x5566,
+            y: 0x7788,
+        };
+        let encoded = packet.encode();
+        assert_eq!(encoded.len(), POINTER_DATAGRAM_BYTES);
+        assert_eq!(
+            encoded,
+            *b"DS\x01\x02\x03\x04\x05\x06\x07\x08\x11\x22\x33\x44\x55\x66\x77\x88"
+        );
+        assert_eq!(PointerDatagram::decode(&encoded), Some(packet));
+        assert_eq!(PointerDatagram::decode(&encoded[..17]), None);
+        let mut wrong_tag = encoded;
+        wrong_tag[1] = b'I';
+        assert_eq!(PointerDatagram::decode(&wrong_tag), None);
+        let zero_seq = PointerDatagram { motion_seq: 0, ..packet }.encode();
+        assert_eq!(PointerDatagram::decode(&zero_seq), None);
+        let zero_session = PointerDatagram { session_id: 0, ..packet }.encode();
+        assert_eq!(PointerDatagram::decode(&zero_session), None);
+    }
+
     #[tokio::test]
-    async fn all_codecs_round_trip_a_frame_and_preserve_its_boundaries() {
+    async fn media_header_and_frames_round_trip_and_reject_invalid_data() {
         for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+            let (client, mut server_read, mut server_write) = DataStream::local(4096);
+            let (mut writer, mut reader) = client.split();
+            let header = MediaHeader {
+                session_id: 99,
+                media_epoch: 3,
+                codec,
+                backend: EncoderBackend::Nvenc,
+                width: 1920,
+                height: 1080,
+            };
             let frame = Frame {
                 sequence: 35,
                 capture_us: 82913,
                 random_access: true,
                 data: vec![1, 0, 0, 9],
             };
+            write_media_header(&mut writer, &header).await.unwrap();
+            write_media_frame(&mut writer, &frame).await.unwrap();
+            writer.finish().unwrap();
+
             let mut wire = Vec::new();
-            write_request(&mut wire, Version::Session, codec)
+            tokio::io::AsyncReadExt::read_to_end(&mut server_read, &mut wire)
                 .await
                 .unwrap();
-            write_frame(&mut wire, &frame).await.unwrap();
-            write_keep_alive(&mut wire).await.unwrap();
-            write_frame(&mut wire, &frame).await.unwrap();
-            let mut received = wire.as_slice();
-            assert_eq!(
-                read_request(&mut received).await.unwrap(),
-                (Version::Session, codec)
-            );
-            assert_eq!(
-                read_frame(&mut received).await.unwrap().as_ref(),
-                Some(&frame)
-            );
-            assert_eq!(read_frame(&mut received).await.unwrap(), None);
-            assert_eq!(read_frame(&mut received).await.unwrap(), Some(frame));
-            assert!(received.is_empty());
-        }
-    }
+            tokio::io::AsyncWriteExt::write_all(&mut server_write, &wire)
+                .await
+                .unwrap();
+            tokio::io::AsyncWriteExt::shutdown(&mut server_write)
+                .await
+                .unwrap();
 
-    #[tokio::test]
-    async fn rejects_unknown_codecs_oversized_frames_and_truncation() {
-        let mut unknown_codec = [1, 4].as_slice();
+            assert_eq!(read_media_header(&mut reader).await.unwrap(), header);
+            assert_eq!(read_media_frame(&mut reader).await.unwrap(), Some(frame));
+            assert_eq!(read_media_frame(&mut reader).await.unwrap(), None);
+        }
+
+        // Oversized frame rejected
+        let (client, _server_read, mut server_write) = DataStream::local(256);
+        let (_, mut reader) = client.split();
+        let mut bad = [0u8; 21];
+        bad[..4].copy_from_slice(&((MAX_MEDIA_FRAME_BYTES + 1) as u32).to_be_bytes());
+        tokio::io::AsyncWriteExt::write_all(&mut server_write, &bad)
+            .await
+            .unwrap();
         assert_eq!(
-            read_request(&mut unknown_codec).await.unwrap_err().kind(),
+            read_media_frame(&mut reader).await.unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
-        let mut header = [0; 21];
-        header[..4].copy_from_slice(&((MAX_FRAME + 1) as u32).to_be_bytes());
+
+        // Truncated frame rejected
+        let (client, _server_read, mut server_write) = DataStream::local(256);
+        let (_, mut reader) = client.split();
+        let mut truncated = [0u8; 21];
+        truncated[..4].copy_from_slice(&4u32.to_be_bytes());
+        tokio::io::AsyncWriteExt::write_all(&mut server_write, &truncated)
+            .await
+            .unwrap();
+        tokio::io::AsyncWriteExt::shutdown(&mut server_write)
+            .await
+            .unwrap();
         assert_eq!(
-            read_frame(&mut header.as_slice()).await.unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-        header[..4].copy_from_slice(&1u32.to_be_bytes());
-        assert_eq!(
-            read_frame(&mut header.as_slice()).await.unwrap_err().kind(),
+            read_media_frame(&mut reader).await.unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
         );
     }

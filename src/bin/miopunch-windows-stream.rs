@@ -95,10 +95,10 @@ mod windows {
         let viewer = VerifyingKey::from_bytes(viewer)?;
         let source = media.capture_host(evidence)?;
         client
-            .set_experimental_desktop_stream_viewer(Some(viewer))
+            .set_desktop_stream_member_allowed(viewer, true)
             .await?;
         client
-            .set_experimental_desktop_stream_host(Some(source))
+            .set_desktop_stream_host_enabled(true, Some(source))
             .await?;
         let commands = async {
             emit(json!({"event": "ready", "address": client.address()}))?;
@@ -115,13 +115,15 @@ mod windows {
                         "expected revoke or stop on the local control pipe".into(),
                     );
                 }
-                client.set_experimental_desktop_stream_viewer(None).await?;
+                client
+                    .set_desktop_stream_member_allowed(viewer, false)
+                    .await?;
                 emit(json!({"event": "revoked"}))?;
             }
             Ok(())
         }
         .await;
-        let disabled = client.set_experimental_desktop_stream_host(None).await;
+        let disabled = client.set_desktop_stream_host_enabled(false, None).await;
         commands.and(disabled)
     }
 }

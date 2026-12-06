@@ -207,6 +207,30 @@ impl DataWriter {
             }
         }
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reset(&mut self, code: u32) {
+        match &mut self.0 {
+            Writer::Quic(stream) => {
+                let _ = stream.reset(code.into());
+            }
+            Writer::Local(stream) => {
+                stream.take();
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn write_raw(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match &mut self.0 {
+            Writer::Quic(stream) => stream.write_all(bytes).await.map_err(Into::into),
+            Writer::Local(Some(stream)) => {
+                use tokio::io::AsyncWriteExt;
+                stream.write_all(bytes).await
+            }
+            Writer::Local(None) => Err(io::ErrorKind::BrokenPipe.into()),
+        }
+    }
 }
 
 impl Reader {
@@ -239,6 +263,15 @@ impl DataReader {
     pub(crate) async fn read_control<T: DeserializeOwned>(&mut self) -> io::Result<T> {
         let bytes = self.read_chunk().await?;
         decode_control(&bytes)
+    }
+
+    pub(crate) async fn read_control_or_end<T: DeserializeOwned>(
+        &mut self,
+    ) -> io::Result<Option<T>> {
+        let Some(bytes) = self.read_chunk_or_end().await? else {
+            return Ok(None);
+        };
+        decode_control(&bytes).map(Some)
     }
 
     pub async fn read_chunk(&mut self) -> io::Result<Vec<u8>> {
@@ -303,6 +336,50 @@ impl DataReader {
         if let Reader::Quic(stream) = &mut self.0 {
             let _ = stream.stop(1u32.into());
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn stop(&mut self, code: u32) {
+        if let Reader::Quic(stream) = &mut self.0 {
+            let _ = stream.stop(code.into());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn read_raw(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf).await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn read_raw_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        let mut read = 0;
+        while read < buf.len() {
+            let count = self.0.read(&mut buf[read..]).await?;
+            if count == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            read += count;
+        }
+        Ok(())
+    }
+
+    /// Reads an exact `buf.len()` prefix; returns `Ok(false)` on clean EOF at
+    /// byte 0, `Ok(true)` when filled, or `UnexpectedEof` on a truncated read.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) async fn read_raw_or_eof(&mut self, buf: &mut [u8]) -> io::Result<bool> {
+        let mut read = 0;
+        while read < buf.len() {
+            let count = self.0.read(&mut buf[read..]).await?;
+            if count == 0 {
+                return if read == 0 {
+                    Ok(false)
+                } else {
+                    Err(io::ErrorKind::UnexpectedEof.into())
+                };
+            }
+            read += count;
+        }
+        Ok(true)
     }
 }
 

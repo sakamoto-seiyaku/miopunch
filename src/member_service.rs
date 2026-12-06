@@ -49,6 +49,7 @@ pub(crate) enum MemberService {
     LinkThroughput = 12,
     LinkThroughputChannel = 13,
     ClipboardFileChannel = 14,
+    DesktopStreamMedia = 15,
 }
 
 impl MemberService {
@@ -106,6 +107,7 @@ impl MemberService {
             12 => Some(Self::LinkThroughput),
             13 => Some(Self::LinkThroughputChannel),
             14 => Some(Self::ClipboardFileChannel),
+            15 => Some(Self::DesktopStreamMedia),
             _ => Self::ALL.into_iter().find(|service| *service as u8 == tag),
         }
     }
@@ -133,6 +135,7 @@ impl MemberService {
 
     pub(crate) fn send_priority(self) -> i32 {
         match self {
+            Self::DesktopStream => 2,
             Self::Ping | Self::Terminal | Self::DesktopInput | Self::TerminalChannel => 1,
             Self::Files
             | Self::Clipboard
@@ -141,7 +144,7 @@ impl MemberService {
             | Self::Web
             | Self::TcpChannel
             | Self::FileChannel
-            | Self::DesktopStream
+            | Self::DesktopStreamMedia
             | Self::LinkThroughput
             | Self::LinkThroughputChannel
             | Self::ClipboardFileChannel => 0,
@@ -170,7 +173,8 @@ impl MemberService {
             Self::Web => crate::web::WEB_ALPN,
             Self::DesktopInput => b"miopunch/desktop-input/1",
             Self::LinkThroughput | Self::LinkThroughputChannel => b"miopunch/link-throughput/1",
-            Self::DesktopStream => b"miopunch/desktop-stream-experiment/1",
+            Self::DesktopStream => b"miopunch/desktop-stream/1",
+            Self::DesktopStreamMedia => b"miopunch/desktop-stream-media/1",
         }
     }
 }

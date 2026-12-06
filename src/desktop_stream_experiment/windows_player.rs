@@ -2,7 +2,10 @@ use std::{
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -18,8 +21,8 @@ use tokio_util::sync::CancellationToken;
 use crate::native_client::{ClientError, NativeClient};
 
 use super::{
-    Codec, Frame, PlaybackStatus, StreamIssue, Viewer, ViewerEvent, ViewerPhase, interrupted,
-    retry_open,
+    Codec, Frame, KeyframeReason, PlaybackStatus, StreamIssue, Viewer, ViewerEvent,
+    ViewerMediaEvent, ViewerPhase, interrupted, retry_open,
     viewer_input::{BarCodecChoice, HeldControls},
     windows_evidence::{
         DecodePoint, Sample, Timeline, attempt_directory, hardware_session, micros, write_json,
@@ -156,7 +159,7 @@ async fn play<D: WindowsVideoDecoder + 'static>(
                 client.open_desktop_stream(dial_target.id, codec).await
             } else {
                 client
-                    .open_experimental_desktop_stream(dial_target.clone(), codec)
+                    .open_desktop_stream_at(dial_target.clone(), codec)
                     .await
             }
         };
@@ -321,13 +324,19 @@ struct AttemptEvidence {
     watch_started: Instant,
 }
 
-struct ReceivedFrame {
-    frame: Frame,
-    received: Instant,
+enum DecodeCommand {
+    Frame {
+        frame: Frame,
+        received: Instant,
+    },
+    ResetEpoch {
+        generation: u64,
+        expected_size: (u32, u32),
+    },
 }
 
 async fn play_attempt<D: WindowsVideoDecoder + 'static>(
-    mut viewer: Viewer,
+    viewer: Viewer,
     codec: Codec,
     window: &ViewerWindow,
     events: &mut mpsc::Receiver<WindowEvent>,
@@ -341,18 +350,20 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
     classify: &(impl Fn(&iroh::TransportAddr) -> Option<crate::path_selection::MemberPathKind> + Sync),
     presented: &mut bool,
 ) -> Result<End, AttemptError> {
-    let this_generation = *generation;
+    let active_generation = Arc::new(AtomicU64::new(*generation));
+    let active_epoch = Arc::new(AtomicU64::new(viewer.media_epoch()));
     if let Some(evidence) = &evidence {
         window.start_paint_trace(evidence.watch_started);
     }
-    let (encoded, mut frames) = mpsc::channel(1);
+    let (encoded, mut commands) = mpsc::channel(2);
     let presentation = window.presentation();
     let stop = CancellationToken::new();
     let _stop_worker = stop.clone().drop_guard();
     let worker_stop = stop.clone();
     let decode_evidence = evidence.clone();
     let decode_status = status.clone();
-    let expected_size = viewer.frame_size();
+    let initial_expected_size = viewer.frame_size();
+    let initial_generation = *generation;
     let mut decode = tokio::task::spawn_blocking(move || {
         let mut trace = decode_evidence
             .as_ref()
@@ -362,16 +373,19 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
             if worker_stop.is_cancelled() {
                 return Ok(());
             }
-            let mut decoder = if product {
-                open_decoder(codec).map_err(|error| {
-                    io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        format!("{} hardware decode: {error}", codec.label()),
-                    )
-                })?
-            } else {
-                open_decoder(codec)?
+            let open = |codec: Codec| {
+                if product {
+                    open_decoder(codec).map_err(|error| {
+                        io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!("{} hardware decode: {error}", codec.label()),
+                        )
+                    })
+                } else {
+                    open_decoder(codec)
+                }
             };
+            let mut decoder = open(codec)?;
             if product {
                 let info = decoder.hardware_session();
                 super::wire::validate_decoder(
@@ -382,13 +396,40 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
                 )?;
                 decode_status.decoder(codec, &worker_stop);
             }
+            let mut current_generation = initial_generation;
+            let mut expected_size = initial_expected_size;
             let mut decode_timings = BTreeMap::new();
             let mut first_input = None;
             let mut first_output = true;
-            while let Some(ReceivedFrame { frame, received }) = frames.blocking_recv() {
+            while let Some(command) = commands.blocking_recv() {
                 if worker_stop.is_cancelled() {
                     break;
                 }
+                let (frame, received) = match command {
+                    DecodeCommand::ResetEpoch {
+                        generation,
+                        expected_size: next_size,
+                    } => {
+                        decoder = open(codec)?;
+                        if product {
+                            let info = decoder.hardware_session();
+                            super::wire::validate_decoder(
+                                codec,
+                                info.codec.into(),
+                                &info.implementation,
+                                &info.hardware_frame_format,
+                            )?;
+                            decode_status.decoder(codec, &worker_stop);
+                        }
+                        current_generation = generation;
+                        expected_size = next_size;
+                        decode_timings.clear();
+                        first_input = None;
+                        first_output = true;
+                        continue;
+                    }
+                    DecodeCommand::Frame { frame, received } => (frame, received),
+                };
                 let sequence = frame.sequence;
                 let capture = frame.capture_us;
                 let length = frame.data.len();
@@ -396,7 +437,7 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
                     sample.record(&frame);
                 }
                 let started = Instant::now();
-                let presented_seq = presentation.presented_sequence(this_generation);
+                let presented_seq = presentation.presented_sequence(current_generation);
                 while decode_timings.first_key_value().is_some_and(|(&seq, _)|
                     presented_seq.is_some_and(|presented| seq <= presented)
                 ) {
@@ -486,7 +527,7 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
                         }));
                     }
                     presentation.present(
-                        this_generation,
+                        current_generation,
                         codec,
                         expected_size,
                         pixels,
@@ -529,65 +570,136 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
             }
         }
     };
-    let (video, controls) = viewer.parts();
-    let receive = async move {
+    let (mut video, mut controls) = viewer.into_parts();
+    let (keyframe_tx, mut keyframe_rx) = mpsc::channel::<(u64, KeyframeReason)>(4);
+    let receive_generation = active_generation.clone();
+    let receive_epoch = active_epoch.clone();
+    let receive = async {
         let mut next_path_sample = Instant::now();
         let mut first = true;
         loop {
-            let frame = ReceivedFrame {
-                frame: if first && product {
-                    tokio::time::timeout(Duration::from_secs(3), video.next()).await??
-                } else {
-                    video.next().await?
-                },
-                received: Instant::now(),
+            let event = if first && product {
+                tokio::time::timeout(Duration::from_secs(3), video.next_event()).await??
+            } else {
+                video.next_event().await?
             };
-            first = false;
-            status.received(frame.frame.data.len());
-            if frame.received >= next_path_sample
-                && let (Some((transport, started)), Some(paths)) = (&path_evidence, &mut *paths)
-            {
-                let status = transport.status();
-                paths.record(json!({
-                    "viewer_received_us": micros(frame.received.duration_since(*started)),
-                    "sequence": frame.frame.sequence,
-                    "paths": status["paths"],
-                }));
-                next_path_sample = frame.received + Duration::from_secs(1);
-            }
-            if encoded.send(frame).await.is_err() {
-                // The worker is authoritative about why decode ended.
-                return std::future::pending::<io::Result<()>>().await;
+            match event {
+                ViewerMediaEvent::EpochReset {
+                    media_epoch,
+                    width,
+                    height,
+                    ..
+                } => {
+                    let next_gen = window.restart_epoch()?;
+                    receive_generation.store(next_gen, Ordering::Release);
+                    receive_epoch.store(media_epoch, Ordering::Release);
+                    if encoded
+                        .send(DecodeCommand::ResetEpoch {
+                            generation: next_gen,
+                            expected_size: (width, height),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return std::future::pending::<io::Result<()>>().await;
+                    }
+                }
+                ViewerMediaEvent::SequenceGap { media_epoch, .. } => {
+                    let _ = keyframe_tx.try_send((media_epoch, KeyframeReason::SequenceGap));
+                }
+                ViewerMediaEvent::Frame { frame, .. } => {
+                    let received = Instant::now();
+                    first = false;
+                    status.received(frame.data.len());
+                    if received >= next_path_sample
+                        && let (Some((transport, started)), Some(paths)) =
+                            (&path_evidence, &mut *paths)
+                    {
+                        let status = transport.status();
+                        paths.record(json!({
+                            "viewer_received_us": micros(received.duration_since(*started)),
+                            "sequence": frame.sequence,
+                            "paths": status["paths"],
+                        }));
+                        next_path_sample = received + Duration::from_secs(1);
+                    }
+                    if encoded
+                        .send(DecodeCommand::Frame { frame, received })
+                        .await
+                        .is_err()
+                    {
+                        // The worker is authoritative about why decode ended.
+                        return std::future::pending::<io::Result<()>>().await;
+                    }
+                }
             }
         }
     };
     let mut sent = HeldControls::default();
     let mut writing = false;
+    let send_generation = active_generation.clone();
+    let send_epoch = active_epoch.clone();
     let send = async {
         let mut heartbeat = tokio::time::interval(Duration::from_millis(250));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let (event, created) = tokio::select! {
-                _ = heartbeat.tick() => (ViewerEvent::KeepAlive, Instant::now()),
+            enum Outgoing {
+                Event(ViewerEvent, Instant),
+                Keyframe(u64, KeyframeReason),
+            }
+            let outgoing = tokio::select! {
+                _ = heartbeat.tick() => Outgoing::Event(ViewerEvent::KeepAlive, Instant::now()),
+                request = keyframe_rx.recv() => {
+                    let Some((media_epoch, reason)) = request else { continue };
+                    Outgoing::Keyframe(media_epoch, reason)
+                }
                 event = events.recv() => {
                     let Some(event) = event else { return Ok(()) };
-                    if event.generation != this_generation { continue }
-                    (event.event, event.created)
+                    let is_release = matches!(
+                        event.event,
+                        ViewerEvent::ReleaseInput
+                            | ViewerEvent::Key { down: false, .. }
+                            | ViewerEvent::Button { down: false, .. }
+                    );
+                    if event.generation != send_generation.load(Ordering::Acquire) && !is_release {
+                        continue;
+                    }
+                    let mapped = match event.event {
+                        ViewerEvent::Presented { sequence, .. } => ViewerEvent::Presented {
+                            media_epoch: send_epoch.load(Ordering::Acquire),
+                            sequence,
+                        },
+                        other => other,
+                    };
+                    Outgoing::Event(mapped, event.created)
                 },
             };
-            let deadline = created + CONTROL_BUDGET;
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "desktop input expired",
-                ));
+            match outgoing {
+                Outgoing::Keyframe(media_epoch, reason) => {
+                    writing = true;
+                    tokio::time::timeout(
+                        CONTROL_BUDGET,
+                        controls.request_keyframe(media_epoch, reason),
+                    )
+                    .await??;
+                    writing = false;
+                }
+                Outgoing::Event(event, created) => {
+                    let deadline = created + CONTROL_BUDGET;
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "desktop input expired",
+                        ));
+                    }
+                    // A partial write cannot be reused. Ending the stream also
+                    // releases any input held by this viewer at the sender.
+                    writing = true;
+                    tokio::time::timeout_at(deadline, controls.send(event)).await??;
+                    writing = false;
+                    sent.record(event);
+                }
             }
-            // A partial write cannot be reused. Ending the stream also
-            // releases any input held by this viewer at the sender.
-            writing = true;
-            tokio::time::timeout_at(deadline, controls.send(event)).await??;
-            writing = false;
-            sent.record(event);
         }
     };
     let (result, worker_ended) = tokio::select! {
@@ -610,6 +722,7 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
     }
     let next_generation = window.next_generation();
     stop.cancel();
+    drop(encoded);
     // Observe Close while retiring without consuming the next codec request.
     let mut closing = requested.clone();
     let close_requested = async {
@@ -639,7 +752,7 @@ async fn play_attempt<D: WindowsVideoDecoder + 'static>(
             _ = drain => {}
         }
     }
-    drop(viewer);
+    drop((video, controls));
     let (next_generation, paints) = match next_generation {
         Ok(next) => next,
         Err(error) => {

@@ -8,6 +8,25 @@ use crate::{native_client::MemberAcquisition, resources::ResourceConfig, service
 
 use super::{presentation::Presentation, *};
 
+fn sample_keyframe(codec: Codec) -> Vec<u8> {
+    match codec {
+        Codec::Av1 => vec![0x0a, 1, 4, 0x32, 1, 0x10],
+        Codec::H264 => vec![0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 1],
+        Codec::Hevc => vec![
+            0, 0, 1, 0x40, 1, 1, 0, 0, 1, 0x42, 1, 1, 0, 0, 1, 0x44, 1, 1, 0, 0, 1, 0x28, 1, 1,
+        ],
+    }
+}
+
+fn local_test_config() -> ResourceConfig {
+    serde_json::from_value(serde_json::json!({
+        "defaults": {"revision": 2, "resources": []}, "replacement": [],
+        "disabled": [], "disabled_uses": ["Observation", "Lookup", "Signaling", "DataRelay"],
+        "lan_discovery": "Disabled", "port_mapping": "Disabled"
+    }))
+    .unwrap()
+}
+
 #[test]
 fn desktop_stream_retries_wrapped_member_transport_drops_but_not_rejections() {
     use iroh::endpoint::ConnectionError;
@@ -21,11 +40,131 @@ fn desktop_stream_retries_wrapped_member_transport_drops_but_not_rejections() {
         ConnectionError::TimedOut,
     ))));
     assert!(retry_open(&io::Error::from(io::ErrorKind::WouldBlock).into()));
-    for code in [STOP_DENIED, STOP_BUSY, STOP_HARDWARE, STOP_INVALID_MEDIA, STOP_HOST_ERROR] {
+    for code in [
+        STOP_DENIED,
+        STOP_BUSY,
+        STOP_HARDWARE,
+        STOP_INVALID_MEDIA,
+        STOP_HOST_ERROR,
+    ] {
         let rejection = remote_stream_error(ReadError::Reset(code.into()).into());
         assert!(!interrupted(&rejection), "{rejection}");
         assert!(!retry_open(&rejection.into()));
     }
+}
+
+#[test]
+fn desktop_stream_motion_fence_rejects_unready_wrong_session_and_stale_sequences() {
+    let peer = *p2panda_core::SigningKey::generate().verifying_key().as_bytes();
+    let other_peer = *p2panda_core::SigningKey::generate().verifying_key().as_bytes();
+    let (motion_tx, mut motion_rx) = mpsc::channel(8);
+    let fence = MotionFence::new(peer, 42, motion_tx);
+    // Input is fenced before first frame + Presented.
+    assert!(!fence.is_input_ready());
+    assert!(!fence.on_datagram(
+        peer,
+        PointerDatagram {
+            session_id: 42,
+            motion_seq: 1,
+            x: 100,
+            y: 200,
+        },
+    ));
+
+    fence.mark_first_frame_sent(1);
+    assert!(!fence.is_input_ready());
+    // Wrong epoch Presented is ignored.
+    assert!(!fence.mark_presented(2));
+    assert!(!fence.is_input_ready());
+    // Matching epoch opens the fence.
+    assert!(fence.mark_presented(1));
+    assert!(fence.is_input_ready());
+
+    // Wrong peer or wrong session_id is dropped.
+    assert!(!fence.on_datagram(
+        other_peer,
+        PointerDatagram {
+            session_id: 42,
+            motion_seq: 1,
+            x: 100,
+            y: 200,
+        },
+    ));
+    assert!(!fence.on_datagram(
+        peer,
+        PointerDatagram {
+            session_id: 99,
+            motion_seq: 1,
+            x: 100,
+            y: 200,
+        },
+    ));
+    // Valid monotonic sequence accepted; duplicate/older dropped.
+    assert!(fence.on_datagram(
+        peer,
+        PointerDatagram {
+            session_id: 42,
+            motion_seq: 5,
+            x: 100,
+            y: 200,
+        },
+    ));
+    assert_eq!(motion_rx.try_recv().ok(), Some((100, 200)));
+    assert!(!fence.on_datagram(
+        peer,
+        PointerDatagram {
+            session_id: 42,
+            motion_seq: 5,
+            x: 101,
+            y: 201,
+        },
+    ));
+    assert!(!fence.on_datagram(
+        peer,
+        PointerDatagram {
+            session_id: 42,
+            motion_seq: 3,
+            x: 102,
+            y: 202,
+        },
+    ));
+    assert!(fence.on_datagram(
+        peer,
+        PointerDatagram {
+            session_id: 42,
+            motion_seq: 6,
+            x: 103,
+            y: 203,
+        },
+    ));
+    assert_eq!(motion_rx.try_recv().ok(), Some((103, 203)));
+
+    // Media reset immediately re-fences input until epoch 2 first frame + Presented.
+    fence.begin_reset(2);
+    assert!(!fence.is_input_ready());
+    assert!(!fence.on_datagram(
+        peer,
+        PointerDatagram {
+            session_id: 42,
+            motion_seq: 7,
+            x: 104,
+            y: 204,
+        },
+    ));
+    assert!(!fence.mark_presented(1));
+    fence.mark_first_frame_sent(2);
+    assert!(fence.mark_presented(2));
+    assert!(fence.is_input_ready());
+    assert!(fence.on_datagram(
+        peer,
+        PointerDatagram {
+            session_id: 42,
+            motion_seq: 8,
+            x: 105,
+            y: 205,
+        },
+    ));
+    assert_eq!(motion_rx.try_recv().ok(), Some((105, 205)));
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -57,28 +196,26 @@ impl DesktopStreamHost for TestHost {
         Box::pin(async move {
             let _release = Release(self.events.clone());
             self.events.send(Observed::Started(codec)).unwrap();
-            let (send, source) = mpsc::channel(1);
+            let (send, source) = mpsc::channel(2);
             let sequence = self.next_sequence.fetch_add(10, Ordering::Relaxed) + 10;
-            let data = match codec {
-                Codec::Av1 => vec![0x0a, 1, 4, 0x32, 1, 0x10],
-                Codec::H264 => vec![0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 1],
-                Codec::Hevc => vec![
-                    0, 0, 1, 0x40, 1, 1, 0, 0, 1, 0x42, 1, 1, 0, 0, 1, 0x44, 1, 1, 0, 0, 1, 0x28,
-                    1, 1,
-                ],
-            };
-            send.send(Frame {
+            send.send(Ok(Frame {
                 sequence,
                 capture_us: 0,
                 random_access: true,
-                data,
-            })
+                data: sample_keyframe(codec),
+            }))
             .await
             .unwrap();
             tokio::select! {
-                result = session.serve_hardware_frames(codec.hardware_encoder_name(), (2560, 1440), source, |event| {
-                    self.events.send(Observed::Input(event)).map_err(io::Error::other)
-                }) => result,
+                result = session.serve_hardware_frames(
+                    codec.hardware_encoder_name(),
+                    2560,
+                    1440,
+                    source,
+                    |event| {
+                        self.events.send(Observed::Input(event)).map_err(io::Error::other)
+                    },
+                ) => result,
                 _ = self.interrupt.notified() => Err(io::ErrorKind::TimedOut.into()),
             }
         })
@@ -115,12 +252,7 @@ async fn refused(viewer: &NativeClient, host: &NativeClient, issue: StreamIssue)
 #[tokio::test]
 async fn desktop_stream_product_rules_and_fresh_epochs_on_admitted_member_nodes() {
     let root = tempfile::tempdir().unwrap();
-    let config: ResourceConfig = serde_json::from_value(serde_json::json!({
-        "defaults": {"revision": 2, "resources": []}, "replacement": [],
-        "disabled": [], "disabled_uses": ["Observation", "Lookup", "Signaling", "DataRelay"],
-        "lan_discovery": "Disabled", "port_mapping": "Disabled"
-    }))
-    .unwrap();
+    let config = local_test_config();
     let host = NativeClient::create_with_resources(
         root.path().join("host"),
         Ipv4Addr::LOCALHOST,
@@ -144,27 +276,30 @@ async fn desktop_stream_product_rules_and_fresh_epochs_on_admitted_member_nodes(
         next_sequence: AtomicU64::new(0),
         interrupt: interrupt.clone(),
     });
-    host.set_desktop_stream_access(viewer_key, Some(source.clone()))
+
+    // Adding a member while master toggle is OFF persists the allowlist but keeps host closed.
+    host.set_desktop_stream_member_allowed(viewer_key, true)
         .await
         .unwrap();
-    let Err(legacy_error) = viewer
-        .open_experimental_desktop_stream(host.address(), Codec::Av1)
-        .await
-    else {
-        panic!("legacy viewer bypassed the product handshake")
-    };
+    assert!(!host.desktop_stream_status().enabled);
+    assert!(!host.desktop_stream_status().host_ready);
     assert_eq!(
-        StreamIssue::from_error(&legacy_error),
-        StreamIssue::InvalidMedia
+        host.desktop_stream_status().allowed,
+        BTreeSet::from([viewer_key])
     );
-    assert!(
-        events.try_recv().is_err(),
-        "legacy request reached the product capture host"
-    );
+    refused(&viewer, &host, StreamIssue::Denied).await;
+    assert!(events.try_recv().is_err());
+
+    // Enabling master toggle activates host for allowlisted members only.
+    host.set_desktop_stream_host_enabled(true, Some(source.clone()))
+        .await
+        .unwrap();
+    assert!(host.desktop_stream_status().enabled);
+    assert!(host.desktop_stream_status().host_ready);
     refused(&other, &host, StreamIssue::Denied).await;
     assert!(
         events.try_recv().is_err(),
-        "unauthorized input never reached the host"
+        "unauthorized viewer reached the host"
     );
 
     let target = host.address().id;
@@ -190,7 +325,7 @@ async fn desktop_stream_product_rules_and_fresh_epochs_on_admitted_member_nodes(
         assert_eq!(observation(&mut events).await, Observed::Started(codec));
         assert_eq!(host.desktop_stream_status().viewer, Some(viewer_key));
         if sample_id == 10 {
-            host.set_desktop_stream_access(other_key, Some(source.clone()))
+            host.set_desktop_stream_member_allowed(other_key, true)
                 .await
                 .unwrap();
             refused(&other, &host, StreamIssue::Busy).await;
@@ -199,6 +334,7 @@ async fn desktop_stream_product_rules_and_fresh_epochs_on_admitted_member_nodes(
                 BTreeSet::from([viewer_key, other_key])
             );
         }
+        let media_epoch = view.media_epoch();
         let (video, controls) = view.parts();
         let key = ViewerEvent::Key {
             usage: 4,
@@ -208,7 +344,12 @@ async fn desktop_stream_product_rules_and_fresh_epochs_on_admitted_member_nodes(
             usage: 5,
             down: true,
         };
+        // Early input before Presented is silently dropped, never replayed.
         controls.send(early).await.unwrap();
+        controls
+            .send(ViewerEvent::Pointer { x: 123, y: 456 })
+            .await
+            .unwrap();
         let frame = video.next().await.unwrap();
         assert_eq!(frame.sequence, sample_id);
         assert!(frame.random_access);
@@ -226,6 +367,7 @@ async fn desktop_stream_product_rules_and_fresh_epochs_on_admitted_member_nodes(
         assert!(!slot.accepts_input(epoch - 1));
         controls
             .send(ViewerEvent::Presented {
+                media_epoch,
                 sequence: frame.sequence,
             })
             .await
@@ -236,19 +378,32 @@ async fn desktop_stream_product_rules_and_fresh_epochs_on_admitted_member_nodes(
             Observed::Input(key),
             "early input must not be replayed"
         );
+        // Pointer motion via b"DS" datagram (or fallback) arrives after Presented.
+        controls
+            .send(ViewerEvent::Pointer { x: 32000, y: 16000 })
+            .await
+            .unwrap();
+        assert_eq!(
+            observation(&mut events).await,
+            Observed::Input(ViewerEvent::Pointer { x: 32000, y: 16000 }),
+        );
+        // Explicit control fallback also delivers pointer motion cleanly.
+        controls.send_pointer_fallback(1111, 2222).await.unwrap();
+        assert_eq!(
+            observation(&mut events).await,
+            Observed::Input(ViewerEvent::Pointer { x: 1111, y: 2222 }),
+        );
 
         if simulate_outage {
             interrupt.notify_one();
             assert!(video.next().await.is_err(), "interrupted epoch must retire");
             assert_eq!(observation(&mut events).await, Observed::Released);
-            // Model ~3 seconds without a usable video stream. No old events or
-            // frames can cross into the new stream; the member QUIC stays up.
             slot.restart();
             assert_eq!(slot.image(slot.generation).as_deref().copied(), previous);
             assert!(!slot.accepts_input(slot.generation));
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
         } else if sample_id == 40 {
-            host.set_desktop_stream_access(viewer_key, None)
+            host.set_desktop_stream_member_allowed(viewer_key, false)
                 .await
                 .unwrap();
             assert_eq!(observation(&mut events).await, Observed::Released);
@@ -272,6 +427,10 @@ async fn desktop_stream_product_rules_and_fresh_epochs_on_admitted_member_nodes(
                     down: false,
                 })
             );
+            assert_eq!(
+                observation(&mut events).await,
+                Observed::Input(ViewerEvent::ReleaseInput)
+            );
             assert_eq!(observation(&mut events).await, Observed::Released);
             let stopped = video.next().await.unwrap_err();
             assert!(stopped.to_string().contains("fresh keyframe"), "{stopped}");
@@ -284,6 +443,499 @@ async fn desktop_stream_product_rules_and_fresh_epochs_on_admitted_member_nodes(
     assert_eq!(ping.session_id.as_deref(), Some(session_id.as_str()));
     assert_eq!(ping.acquisition, Some(MemberAcquisition::Reused));
     other.close().await.unwrap();
+    viewer.close().await.unwrap();
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn desktop_stream_persists_master_toggle_and_allowlist_across_host_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let config = local_test_config();
+    let host_dir = root.path().join("host");
+    let host = NativeClient::create_with_resources(&host_dir, Ipv4Addr::LOCALHOST, config.clone())
+        .await
+        .unwrap();
+    host.export_recovery_card(None).await.unwrap();
+    host.acknowledge_recovery_saved().await.unwrap();
+    let viewer = admit(&host, &root.path().join("viewer"), config.clone()).await;
+    let viewer_key = VerifyingKey::from_bytes(viewer.address().id.as_bytes()).unwrap();
+    let (observed, mut events) = mpsc::unbounded_channel();
+    let source = Arc::new(TestHost {
+        events: observed.clone(),
+        next_sequence: AtomicU64::new(0),
+        interrupt: Arc::new(tokio::sync::Notify::new()),
+    });
+
+    // Enable master toggle + allow viewer, verify live session opens.
+    host.set_desktop_stream_member_allowed(viewer_key, true)
+        .await
+        .unwrap();
+    host.set_desktop_stream_host_enabled(true, Some(source.clone()))
+        .await
+        .unwrap();
+    let mut live = viewer
+        .open_desktop_stream(host.address().id, Codec::Av1)
+        .await
+        .unwrap();
+    assert_eq!(observation(&mut events).await, Observed::Started(Codec::Av1));
+    let epoch = live.media_epoch();
+    let (video, input) = live.parts();
+    let first = video.next().await.unwrap();
+    assert!(first.random_access);
+    input
+        .send(ViewerEvent::Presented {
+            media_epoch: epoch,
+            sequence: first.sequence,
+        })
+        .await
+        .unwrap();
+    let held_key = ViewerEvent::Key {
+        usage: 4,
+        down: true,
+    };
+    input.send(held_key).await.unwrap();
+    assert_eq!(observation(&mut events).await, Observed::Input(held_key));
+
+    // Turning master toggle OFF immediately disconnects active viewer, releases held input, AND preserves allowlist.
+    host.set_desktop_stream_host_enabled(false, None)
+        .await
+        .unwrap();
+    assert_eq!(observation(&mut events).await, Observed::Released);
+    assert_eq!(
+        StreamIssue::from_io(&video.next().await.unwrap_err()),
+        StreamIssue::Denied
+    );
+    drop(live);
+    let status_off = host.desktop_stream_status();
+    assert!(!status_off.enabled);
+    assert!(!status_off.host_ready);
+    assert_eq!(status_off.allowed, BTreeSet::from([viewer_key]));
+    refused(&viewer, &host, StreamIssue::Denied).await;
+
+    // Restart host while master toggle is OFF: allowlist survives, restore_host keeps it OFF.
+    host.close().await.unwrap();
+    let host = NativeClient::open(&host_dir, Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    assert!(!host.desktop_stream_status().enabled);
+    assert_eq!(
+        host.desktop_stream_status().allowed,
+        BTreeSet::from([viewer_key])
+    );
+    host.restore_desktop_stream_host(source.clone())
+        .await
+        .unwrap();
+    assert!(!host.desktop_stream_status().host_ready);
+    host.sync_services(viewer.address()).await.unwrap();
+    refused(&viewer, &host, StreamIssue::Denied).await;
+
+    // Turn master toggle back ON (no re-grant needed!), verify persisted across restart.
+    host.set_desktop_stream_host_enabled(true, Some(source.clone()))
+        .await
+        .unwrap();
+    host.close().await.unwrap();
+
+    // Simulated restart with master toggle ON: restore_desktop_stream_host restores hosting
+    // so the previously allowed viewer connects immediately with zero clicks.
+    let host = NativeClient::open(&host_dir, Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    let restored_before = host.desktop_stream_status();
+    assert!(restored_before.enabled);
+    assert!(!restored_before.host_ready);
+    assert_eq!(restored_before.allowed, BTreeSet::from([viewer_key]));
+
+    host.restore_desktop_stream_host(source.clone())
+        .await
+        .unwrap();
+    assert!(host.desktop_stream_status().host_ready);
+    host.sync_services(viewer.address()).await.unwrap();
+
+    let mut reconnected = viewer
+        .open_desktop_stream(host.address().id, Codec::Hevc)
+        .await
+        .unwrap();
+    assert_eq!(
+        observation(&mut events).await,
+        Observed::Started(Codec::Hevc)
+    );
+    let (video, _input) = reconnected.parts();
+    assert!(video.next().await.unwrap().random_access);
+    drop(reconnected);
+    assert_eq!(observation(&mut events).await, Observed::Released);
+
+    viewer.close().await.unwrap();
+    host.close().await.unwrap();
+}
+
+struct ResettableTestHost {
+    events: mpsc::UnboundedSender<Observed>,
+    frames_rx: Mutex<Option<mpsc::Receiver<io::Result<Frame>>>>,
+    keyframe_out: Mutex<Option<tokio::sync::oneshot::Sender<Arc<AtomicBool>>>>,
+    backlog_budget: Duration,
+}
+
+impl DesktopStreamHost for ResettableTestHost {
+    fn serve(
+        &self,
+        codec: Codec,
+        mut session: HostSession,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        let frames = self.frames_rx.lock().unwrap().take().unwrap();
+        let keyframe_tx = self.keyframe_out.lock().unwrap().take();
+        let budget = self.backlog_budget;
+        Box::pin(async move {
+            let _release = Release(self.events.clone());
+            self.events.send(Observed::Started(codec)).unwrap();
+            session.set_backlog_budget(budget);
+            if let Some(tx) = keyframe_tx {
+                let _ = tx.send(session.keyframe_request());
+            }
+            session
+                .serve_hardware_frames(
+                    codec.hardware_encoder_name(),
+                    1920,
+                    1080,
+                    frames,
+                    |event| {
+                        self.events
+                            .send(Observed::Input(event))
+                            .map_err(io::Error::other)
+                    },
+                )
+                .await
+        })
+    }
+}
+
+#[tokio::test]
+async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_same_session() {
+    let root = tempfile::tempdir().unwrap();
+    let config = local_test_config();
+    let host = NativeClient::create_with_resources(
+        root.path().join("host"),
+        Ipv4Addr::LOCALHOST,
+        config.clone(),
+    )
+    .await
+    .unwrap();
+    host.export_recovery_card(None).await.unwrap();
+    host.acknowledge_recovery_saved().await.unwrap();
+    let viewer = admit(&host, &root.path().join("viewer"), config).await;
+    let viewer_key = VerifyingKey::from_bytes(viewer.address().id.as_bytes()).unwrap();
+
+    let (observed, mut events) = mpsc::unbounded_channel();
+    let (frame_tx, frame_rx) = mpsc::channel::<io::Result<Frame>>(8);
+    let (kf_tx, kf_rx) = tokio::sync::oneshot::channel();
+    let source = Arc::new(ResettableTestHost {
+        events: observed,
+        frames_rx: Mutex::new(Some(frame_rx)),
+        keyframe_out: Mutex::new(Some(kf_tx)),
+        backlog_budget: Duration::from_millis(80),
+    });
+
+    host.set_desktop_stream_member_allowed(viewer_key, true)
+        .await
+        .unwrap();
+    host.set_desktop_stream_host_enabled(true, Some(source))
+        .await
+        .unwrap();
+
+    // Prime epoch 1 IDR so handshake completes immediately.
+    frame_tx
+        .send(Ok(Frame {
+            sequence: 1,
+            capture_us: 1_000,
+            random_access: true,
+            data: sample_keyframe(Codec::Av1),
+        }))
+        .await
+        .unwrap();
+
+    let mut view = viewer
+        .open_desktop_stream(host.address().id, Codec::Av1)
+        .await
+        .unwrap();
+    let session_id = view.session_id();
+    assert_eq!(view.media_epoch(), 1);
+    assert_eq!(observation(&mut events).await, Observed::Started(Codec::Av1));
+    let keyframe_flag = tokio::time::timeout(Duration::from_secs(5), kf_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let (video, controls) = view.parts();
+
+    // Receive epoch 1 IDR, present it, confirm input works.
+    let ev1 = video.next_event().await.unwrap();
+    assert!(matches!(
+        ev1,
+        ViewerMediaEvent::Frame {
+            media_epoch: 1,
+            frame: Frame { sequence: 1, random_access: true, .. }
+        }
+    ));
+    controls
+        .send(ViewerEvent::Presented {
+            media_epoch: 1,
+            sequence: 1,
+        })
+        .await
+        .unwrap();
+    let key1 = ViewerEvent::Key {
+        usage: 4,
+        down: true,
+    };
+    controls.send(key1).await.unwrap();
+    assert_eq!(observation(&mut events).await, Observed::Input(key1));
+
+    // Scenario A: Viewer requests a keyframe -> host resets media stream to epoch 2,
+    // raises keyframe_flag, drops stale non-IDR frames, and opens a fresh media stream
+    // inside the SAME control session!
+    controls
+        .request_keyframe(1, KeyframeReason::SequenceGap)
+        .await
+        .unwrap();
+    let reset_event = tokio::time::timeout(Duration::from_secs(5), video.next_event())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            reset_event,
+            ViewerMediaEvent::EpochReset {
+                media_epoch: 2,
+                reason: Some(MediaResetReason::KeyframeRequested),
+                ..
+            }
+        ),
+        "unexpected event: {reset_event:?}"
+    );
+    assert!(
+        keyframe_flag.swap(false, Ordering::AcqRel),
+        "host must request forced IDR from encoder on media reset"
+    );
+    // B1: Host must immediately release held keys/buttons on media epoch reset.
+    assert_eq!(
+        observation(&mut events).await,
+        Observed::Input(ViewerEvent::ReleaseInput),
+        "media reset must immediately release held controls on the host"
+    );
+
+    // Late key-UP sent while epoch 2 is fenced must STILL pass through,
+    // while new key-DOWN (usage 9) is dropped and never replayed.
+    let key1_up = ViewerEvent::Key {
+        usage: 4,
+        down: false,
+    };
+    controls.send(key1_up).await.unwrap();
+    assert_eq!(observation(&mut events).await, Observed::Input(key1_up));
+    controls
+        .send(ViewerEvent::Key {
+            usage: 9,
+            down: true,
+        })
+        .await
+        .unwrap();
+
+    // Stale non-IDR frame is dropped by host; forced IDR opens epoch 2 media stream.
+    frame_tx
+        .send(Ok(Frame {
+            sequence: 2,
+            capture_us: 17_000,
+            random_access: false,
+            data: vec![0x32, 1, 0x22],
+        }))
+        .await
+        .unwrap();
+    frame_tx
+        .send(Ok(Frame {
+            sequence: 3,
+            capture_us: 33_000,
+            random_access: true,
+            data: sample_keyframe(Codec::Av1),
+        }))
+        .await
+        .unwrap();
+
+    let ev2 = tokio::time::timeout(Duration::from_secs(5), video.next_event())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            ev2,
+            ViewerMediaEvent::Frame {
+                media_epoch: 2,
+                frame: Frame { sequence: 3, random_access: true, .. }
+            }
+        ),
+        "expected epoch 2 IDR, got {ev2:?}"
+    );
+    controls
+        .send(ViewerEvent::Presented {
+            media_epoch: 2,
+            sequence: 3,
+        })
+        .await
+        .unwrap();
+    let key2 = ViewerEvent::Key {
+        usage: 6,
+        down: true,
+    };
+    controls.send(key2).await.unwrap();
+    assert_eq!(
+        observation(&mut events).await,
+        Observed::Input(key2),
+        "fenced epoch-2 early input (usage 9) must not be replayed"
+    );
+
+    // Scenario B: Queued frame drop (sequence jump 3 -> 7) simulates send backlog ->
+    // host proactively resets media stream to epoch 3 with SendBacklog and recovers on IDR.
+    frame_tx
+        .send(Ok(Frame {
+            sequence: 7,
+            capture_us: 100_000,
+            random_access: false,
+            data: vec![0x32, 1, 0x33],
+        }))
+        .await
+        .unwrap();
+    let backlog_reset = tokio::time::timeout(Duration::from_secs(5), video.next_event())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            backlog_reset,
+            ViewerMediaEvent::EpochReset {
+                media_epoch: 3,
+                reason: Some(MediaResetReason::SendBacklog),
+                ..
+            }
+        ),
+        "expected SendBacklog epoch 3 reset, got {backlog_reset:?}"
+    );
+    assert!(
+        keyframe_flag.swap(false, Ordering::AcqRel),
+        "host must request forced IDR on backlog reset"
+    );
+    assert_eq!(
+        observation(&mut events).await,
+        Observed::Input(ViewerEvent::ReleaseInput),
+        "backlog reset must immediately release held controls on the host"
+    );
+    frame_tx
+        .send(Ok(Frame {
+            sequence: 8,
+            capture_us: 116_000,
+            random_access: true,
+            data: sample_keyframe(Codec::Av1),
+        }))
+        .await
+        .unwrap();
+    let ev3 = tokio::time::timeout(Duration::from_secs(5), video.next_event())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            ev3,
+            ViewerMediaEvent::Frame {
+                media_epoch: 3,
+                frame: Frame { sequence: 8, random_access: true, .. }
+            }
+        ),
+        "expected epoch 3 IDR, got {ev3:?}"
+    );
+    controls
+        .send(ViewerEvent::Presented {
+            media_epoch: 3,
+            sequence: 8,
+        })
+        .await
+        .unwrap();
+    let held_button = ViewerEvent::Button {
+        button: MouseButton::Left,
+        down: true,
+    };
+    controls.send(held_button).await.unwrap();
+    assert_eq!(observation(&mut events).await, Observed::Input(held_button));
+
+    // Scenario C: Genuine time-based backlog write-stall (consecutive sequence numbers,
+    // NO sequence jump): stall viewer reads while pumping multi-MiB frames until QUIC flow
+    // control stalls write_media_frame past backlog_budget (80 ms), resetting to epoch 4.
+    let mut seq = 9u64;
+    let stall_deadline = Instant::now() + Duration::from_secs(5);
+    while !keyframe_flag.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < stall_deadline,
+            "expected time-based backlog_budget write stall to trigger media reset"
+        );
+        let mut big = vec![0x32u8; 2 * 1024 * 1024];
+        big[0] = 0x32;
+        big[1] = 1;
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            frame_tx.send(Ok(Frame {
+                sequence: seq,
+                capture_us: seq * 16_000,
+                random_access: false,
+                data: big,
+            })),
+        )
+        .await;
+        seq += 1;
+    }
+    assert!(keyframe_flag.swap(false, Ordering::AcqRel));
+    assert_eq!(
+        observation(&mut events).await,
+        Observed::Input(ViewerEvent::ReleaseInput),
+        "time-based backlog reset must release held button on the host"
+    );
+
+    // Now supply epoch 4 forced IDR and resume reading on the viewer.
+    frame_tx
+        .send(Ok(Frame {
+            sequence: seq,
+            capture_us: seq * 16_000,
+            random_access: true,
+            data: sample_keyframe(Codec::Av1),
+        }))
+        .await
+        .unwrap();
+    let mut saw_epoch4_reset = false;
+    let mut saw_epoch4_idr = false;
+    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_epoch4_idr {
+        assert!(Instant::now() < drain_deadline, "timed out waiting for epoch 4 IDR");
+        match tokio::time::timeout(Duration::from_secs(2), video.next_event())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            ViewerMediaEvent::EpochReset {
+                media_epoch: 4,
+                reason: Some(MediaResetReason::SendBacklog),
+                ..
+            } => {
+                saw_epoch4_reset = true;
+            }
+            ViewerMediaEvent::Frame {
+                media_epoch: 4,
+                frame: Frame { random_access: true, .. },
+            } => {
+                saw_epoch4_idr = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_epoch4_reset, "expected EpochReset(4, SendBacklog)");
+    assert_eq!(view.session_id(), session_id, "control session never tore down");
+    assert_eq!(view.media_epoch(), 4);
+
+    drop(frame_tx);
+    drop(view);
+    assert_eq!(observation(&mut events).await, Observed::Released);
     viewer.close().await.unwrap();
     host.close().await.unwrap();
 }
@@ -311,24 +963,16 @@ impl DesktopStreamHost for NamedEncoderHost {
         Box::pin(async move {
             let _drop = NotifyDrop(released);
             let (send, source) = mpsc::channel(1);
-            let data = match codec {
-                Codec::Av1 => vec![0x0a, 1, 4, 0x32, 1, 0x10],
-                Codec::H264 => vec![0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 1],
-                Codec::Hevc => vec![
-                    0, 0, 1, 0x40, 1, 1, 0, 0, 1, 0x42, 1, 1, 0, 0, 1, 0x44, 1, 1, 0, 0, 1, 0x28,
-                    1, 1,
-                ],
-            };
-            send.send(Frame {
+            send.send(Ok(Frame {
                 sequence: 1,
                 capture_us: 0,
                 random_access: true,
-                data,
-            })
+                data: sample_keyframe(codec),
+            }))
             .await
             .unwrap();
             session
-                .serve_hardware_frames(implementation, (3072, 1920), source, |_| Ok(()))
+                .serve_hardware_frames(implementation, 3072, 1920, source, |_| Ok(()))
                 .await
         })
     }
@@ -337,12 +981,7 @@ impl DesktopStreamHost for NamedEncoderHost {
 #[tokio::test]
 async fn desktop_stream_accepts_amf_nvenc_qsv_and_rejects_software_encoders() {
     let root = tempfile::tempdir().unwrap();
-    let config: ResourceConfig = serde_json::from_value(serde_json::json!({
-        "defaults": {"revision": 2, "resources": []}, "replacement": [],
-        "disabled": [], "disabled_uses": ["Observation", "Lookup", "Signaling", "DataRelay"],
-        "lan_discovery": "Disabled", "port_mapping": "Disabled"
-    }))
-    .unwrap();
+    let config = local_test_config();
     let host = NativeClient::create_with_resources(
         root.path().join("host"),
         Ipv4Addr::LOCALHOST,
@@ -356,8 +995,11 @@ async fn desktop_stream_accepts_amf_nvenc_qsv_and_rejects_software_encoders() {
     let viewer_key = VerifyingKey::from_bytes(viewer.address().id.as_bytes()).unwrap();
     let implementation = Arc::new(Mutex::new("h264_nvenc"));
     let (released_tx, mut released_rx) = mpsc::unbounded_channel();
-    host.set_desktop_stream_access(
-        viewer_key,
+    host.set_desktop_stream_member_allowed(viewer_key, true)
+        .await
+        .unwrap();
+    host.set_desktop_stream_host_enabled(
+        true,
         Some(Arc::new(NamedEncoderHost {
             implementation: implementation.clone(),
             released: released_tx,

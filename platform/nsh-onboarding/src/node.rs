@@ -618,9 +618,11 @@ impl Controller {
         if status.admission == AdmissionStage::Complete
             && status.recovery_saved
             && status.replacement_ready
-            && (!client.desktop_input_status().capable || self.desktop_input_error)
         {
-            self.desktop_input_error = client.install_desktop_input().await.is_err();
+            if !client.desktop_input_status().capable || self.desktop_input_error {
+                self.desktop_input_error = client.install_desktop_input().await.is_err();
+            }
+            self.desktop_stream.restore_host(client).await;
         }
         if let Some(invitation) = &self.invitation {
             if status.admission == AdmissionStage::Complete {

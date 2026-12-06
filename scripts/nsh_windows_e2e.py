@@ -2044,6 +2044,15 @@ def run_stream_scenario(
         )
         ui_click(initiator.target, text="桌面串流")
         h_dump = ui_dump(initiator.target)
+        toggled_master = False
+        if any(t == "允许远程串流本机 · 已关闭" for t in h_dump.get("texts") or []):
+            ui_click(initiator.target, text="允许远程串流本机 · 已关闭")
+            toggled_master = True
+            _, h_dump = _poll_ui(
+                initiator.target,
+                lambda d: any(t == "允许远程串流本机 · 已开启" for t in d.get("texts") or []),
+                timeout=5.0,
+            )
         h_anchor = _find_anchor(h_dump, peer_name)
         granted = False
         row_btn = _first_button_after(h_dump, h_anchor)
@@ -2057,13 +2066,15 @@ def run_stream_scenario(
             )
             # Allow the updated grant record to replicate over the live member link.
             time.sleep(0.35)
-        return wake, h_anchor, granted
+        elif toggled_master:
+            time.sleep(0.35)
+        return wake, h_anchor, granted, toggled_master
 
     def _prep_stream_viewer():
         ui_click(peer.target, text="桌面串流")
         return ui_dump(peer.target)
 
-    (wake_info, host_anchor, granted_access), v_dump = _parallel_two(_prep_stream_host, _prep_stream_viewer)
+    (wake_info, host_anchor, granted_access, toggled_master), v_dump = _parallel_two(_prep_stream_host, _prep_stream_viewer)
 
     viewer_opened = False
     codec_results: list[dict] = []
@@ -2224,6 +2235,12 @@ def run_stream_scenario(
             try:
                 ui_click(initiator.target, text="桌面串流")
                 ui_click(initiator.target, text="立即撤权", after_text=host_anchor, after_exact=bool(host_anchor))
+            except Exception:
+                pass
+        if toggled_master:
+            try:
+                ui_click(initiator.target, text="桌面串流")
+                ui_click(initiator.target, text="允许远程串流本机 · 已开启")
             except Exception:
                 pass
 

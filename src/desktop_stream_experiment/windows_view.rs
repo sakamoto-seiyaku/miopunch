@@ -234,6 +234,13 @@ impl ViewerWindow {
         ))
     }
 
+    pub fn restart_epoch(&self) -> io::Result<u64> {
+        let mut slot = self.shared.image.lock().unwrap();
+        slot.presentation.restart();
+        slot.notify()?;
+        Ok(slot.presentation.generation)
+    }
+
     pub fn close(&self) {
         self.shared.stop.cancel();
         let slot = self.shared.image.lock().unwrap();
@@ -843,7 +850,10 @@ impl WindowState {
                     SetWindowTextW(window, self.title.as_ptr());
                 }
             }
-            self.emit(ViewerEvent::Presented { sequence });
+            self.emit(ViewerEvent::Presented {
+                media_epoch: 0,
+                sequence,
+            });
         }
     }
 }

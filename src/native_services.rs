@@ -170,21 +170,6 @@ impl NativeServices {
         }
         Ok(())
     }
-
-    /// An opted-in experiment never silently resumes capture after a restart.
-    pub(crate) async fn clear_desktop_stream_declaration(
-        &mut self,
-        node: &NativeNetwork,
-        files: &Arc<NativeFiles>,
-    ) -> Result<(), ClientError> {
-        let access = self.access_shared(node)?;
-        if access.ledger.declaration(access.local, Service::DesktopStream).is_some()
-            && let Some(change) = access.declaration_change(Service::DesktopStream, false, false)
-        {
-            self.apply(node, files, change).await?;
-        }
-        Ok(())
-    }
     pub async fn load(node: &NativeNetwork) -> Result<Self, ClientError> {
         let path = node.directory.join("services.records");
         let records = match std::fs::read(&path) {
@@ -280,7 +265,7 @@ impl NativeServices {
             }
         }
         let enabled = self.desktop_stream.as_ref().and_then(Weak::upgrade)
-            .is_some_and(|stream| stream.enabled());
+            .is_some_and(|stream| stream.persisted_enabled());
         if let Some(change) = access.refresh_declaration(Service::DesktopStream, enabled, enabled) {
             self.apply(node, files, change).await?;
         }

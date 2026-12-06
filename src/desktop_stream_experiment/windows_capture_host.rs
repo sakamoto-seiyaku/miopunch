@@ -104,6 +104,7 @@ where
             let cancel = session.cancellation().child_token();
             let _stop_on_drop = cancel.clone().drop_guard();
             let worker_cancel = cancel.clone();
+            let keyframe = session.keyframe_request();
             let lease = session.lease.clone();
             let (opened, ready) = oneshot::channel();
             let (frames, source) = mpsc::channel(1);
@@ -179,8 +180,11 @@ where
                             std::thread::sleep(wait);
                         }
                         let acquire_started = Instant::now();
-                        let Some(captured) = desktop
-                            .next_frame_with_initial(period, initial_frame.accept_unchanged())?
+                        let need_keyframe = keyframe.load(Ordering::Acquire);
+                        let Some(captured) = desktop.next_frame_with_initial(
+                            period,
+                            initial_frame.accept_unchanged() || need_keyframe,
+                        )?
                         else {
                             if initial_frame.should_nudge(Instant::now()) {
                                 nudge_initial_desktop_frame();
@@ -202,7 +206,9 @@ where
                             i64::try_from(captured.captured_at.duration_since(clock).as_millis())
                                 .map_err(io::Error::other)?;
                         let encode_started = Instant::now();
-                        let packets = encoder.encode(&captured, pts_ms, sequence == 0)?;
+                        let force_random_access =
+                            sequence == 0 || keyframe.swap(false, Ordering::AcqRel);
+                        let packets = encoder.encode(&captured, pts_ms, force_random_access)?;
                         if let Some(captures) = &mut captures {
                             captures.record(CapturePoint {
                                 sender_capture_us: (pts_ms as u64).saturating_mul(1000),
@@ -230,7 +236,7 @@ where
                             let occupied_slots_before = frames.max_capacity() - frames.capacity();
                             let encoded_bytes = frame.data.len();
                             let sender_capture_us = frame.capture_us;
-                            let enqueued = frames.blocking_send(frame).is_ok();
+                            let enqueued = frames.blocking_send(Ok(frame)).is_ok();
                             if let Some(queue) = &mut queue {
                                 queue.record(QueuePoint {
                                     video_sequence: sequence,
@@ -272,7 +278,8 @@ where
             let result = session
                 .serve_hardware_frames(
                     &implementation,
-                    (encode_width, encode_height),
+                    encode_width,
+                    encode_height,
                     source,
                     |event| input.apply(event),
                 )
