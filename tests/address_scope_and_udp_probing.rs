@@ -564,3 +564,100 @@ async fn real_endpoints_probe_native_udp_after_direct_tcp_connects_first() {
 fn member_udp_anti_starvation_when_overlay_or_tcp_connects_first() {
     iroh::address_scope::verify_private_lan_anti_starvation_invariants();
 }
+
+#[test]
+fn member_udp_additional_direct_advances_past_failing_candidate() {
+    iroh::address_scope::verify_additional_direct_advances_past_failing_candidate();
+}
+
+#[test]
+fn new_ip_path_probe_budget_protects_baseline_upgrade_window() {
+    iroh::address_scope::verify_new_ip_path_probe_budget_covers_baseline_upgrade_delay();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dynamic_relay_updates_sync_implicit_observation_servers_only() {
+    use iroh::{
+        RelayConfig, RelayMap, RelayMode, RelayUrl,
+        endpoint::{RelayResourcePolicy, RelayResourceUse},
+    };
+
+    let relay_a: RelayUrl = "https://relay-a.example.com".parse().unwrap();
+    let relay_b: RelayUrl = "https://relay-b.example.com".parse().unwrap();
+    let relay_blocked: RelayUrl = "https://relay-blocked.example.com".parse().unwrap();
+    let explicit_obs: RelayUrl = "https://observer-only.example.com".parse().unwrap();
+
+    let policy = RelayResourcePolicy::new({
+        let relay_blocked = relay_blocked.clone();
+        move |url: &RelayUrl, resource_use: RelayResourceUse| {
+            !(matches!(resource_use, RelayResourceUse::Observation) && url == &relay_blocked)
+        }
+    });
+
+    // 1. Implicit observation servers mirror insert_relay / remove_relay while honoring policy.
+    let implicit_ep = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Custom(RelayMap::from(relay_a.clone())))
+        .relay_resource_policy(policy.clone())
+        .portmapper_config(PortmapperConfig::Disabled)
+        .bind()
+        .await
+        .expect("bind implicit QAD endpoint");
+
+    assert!(implicit_ep.test_observation_servers().contains(&relay_a));
+    assert!(!implicit_ep.test_observation_servers().contains(&relay_b));
+
+    implicit_ep
+        .insert_relay(relay_b.clone(), Arc::new(RelayConfig::from(relay_b.clone())))
+        .await;
+    assert!(
+        implicit_ep.test_observation_servers().contains(&relay_b),
+        "implicit observation servers must pick up dynamically inserted allowed relay"
+    );
+
+    implicit_ep
+        .insert_relay(
+            relay_blocked.clone(),
+            Arc::new(RelayConfig::from(relay_blocked.clone())),
+        )
+        .await;
+    assert!(
+        !implicit_ep
+            .test_observation_servers()
+            .contains(&relay_blocked),
+        "implicit observation servers must respect RelayResourceUse::Observation policy"
+    );
+
+    implicit_ep.remove_relay(&relay_a).await;
+    assert!(
+        !implicit_ep.test_observation_servers().contains(&relay_a),
+        "implicit observation servers must drop dynamically removed relay"
+    );
+    implicit_ep.close().await;
+
+    // 2. Explicit observation servers must remain untouched by insert_relay / remove_relay.
+    let explicit_ep = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Custom(RelayMap::from(relay_a.clone())))
+        .observation_servers(RelayMap::from(explicit_obs.clone()))
+        .relay_resource_policy(policy)
+        .portmapper_config(PortmapperConfig::Disabled)
+        .bind()
+        .await
+        .expect("bind explicit QAD endpoint");
+
+    assert!(explicit_ep.test_observation_servers().contains(&explicit_obs));
+    assert!(!explicit_ep.test_observation_servers().contains(&relay_a));
+
+    explicit_ep
+        .insert_relay(relay_b.clone(), Arc::new(RelayConfig::from(relay_b.clone())))
+        .await;
+    explicit_ep.remove_relay(&explicit_obs).await;
+    assert!(
+        explicit_ep.test_observation_servers().contains(&explicit_obs),
+        "explicit observation servers must not be removed by remove_relay"
+    );
+    assert!(
+        !explicit_ep.test_observation_servers().contains(&relay_b),
+        "explicit observation servers must not be mutated by insert_relay"
+    );
+    explicit_ep.close().await;
+}

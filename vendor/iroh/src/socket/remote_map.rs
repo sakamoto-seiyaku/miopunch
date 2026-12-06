@@ -49,7 +49,11 @@ use crate::{
 };
 
 #[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
-pub use self::remote_state::verify_private_lan_anti_starvation_invariants;
+pub use self::remote_state::{
+    verify_additional_direct_advances_past_failing_candidate,
+    verify_new_ip_path_probe_budget_covers_baseline_upgrade_delay,
+    verify_private_lan_anti_starvation_invariants,
+};
 mod remote_state;
 
 // TODO: use this

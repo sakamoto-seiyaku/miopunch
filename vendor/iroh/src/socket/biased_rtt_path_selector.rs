@@ -279,7 +279,7 @@ mod tests {
         BiasedRttPathSelector::default()
             .select(&ctx)
             .selected()
-            .cloned()
+            .map(|b| b.address.clone())
     }
 
     #[test]

@@ -332,13 +332,13 @@ struct PathMemory {
     prev_tx: u64,
     prev_lost: u64,
     prev_genuine_congestion: u64,
-    prev_pto: u32,
     last_sample_at: Instant,
     bad_streak: u8,
     degraded_until: Option<Instant>,
     degrade_count: u8,
     clean_since: Option<Instant>,
     last_remote_status_seq: u64,
+    pending_peer_veto: Option<(u64, Instant)>,
 }
 
 impl PathMemory {
@@ -348,13 +348,13 @@ impl PathMemory {
             prev_tx: candidate.tx_datagrams,
             prev_lost: candidate.lost_packets,
             prev_genuine_congestion: candidate.genuine_congestion_events,
-            prev_pto: candidate.pto_count,
             last_sample_at: now,
             bad_streak: 0,
             degraded_until: None,
             degrade_count: 0,
             clean_since: Some(now),
             last_remote_status_seq: candidate.remote_status_seq,
+            pending_peer_veto: None,
         }
     }
 
@@ -367,6 +367,7 @@ impl PathMemory {
         self.degraded_until = None;
         self.degrade_count = 0;
         self.clean_since = Some(now);
+        self.pending_peer_veto = None;
     }
 
     fn mark_degraded(&mut self, now: Instant) {
@@ -378,6 +379,7 @@ impl PathMemory {
         self.degraded_until = Some(now + backoff);
         self.bad_streak = 0;
         self.clean_since = None;
+        self.pending_peer_veto = None;
     }
 }
 
@@ -561,23 +563,24 @@ fn evaluate_member_fusion(
             let delta_genuine_cong = current
                 .genuine_congestion_events
                 .saturating_sub(entry.prev_genuine_congestion);
-            let delta_pto = current.pto_count.saturating_sub(entry.prev_pto);
+            // Noq resets `pto_count` to 0 upon ACK, so it is a consecutive PTO level
+            // rather than a monotonic counter.
+            let pto_level = current.pto_count;
 
             entry.prev_tx = current.tx_datagrams;
             entry.prev_lost = current.lost_packets;
             entry.prev_genuine_congestion = current.genuine_congestion_events;
-            entry.prev_pto = current.pto_count;
             entry.last_sample_at = now;
 
-            if current.is_direct {
-                if delta_pto >= 3 {
+            if current.is_direct && !entry.is_degraded(now) {
+                if pto_level >= 3 {
                     // Hard PTO burst: zero extra wait, immediately demote so traffic escapes.
                     entry.mark_degraded(now);
-                } else if delta_tx >= DEGRADATION_MIN_TX_DATAGRAMS || delta_pto >= 2 {
+                } else if delta_tx >= DEGRADATION_MIN_TX_DATAGRAMS || pto_level >= 2 {
                     let severe_loss = delta_lost >= DEGRADATION_MIN_LOST_PACKETS
                         && delta_lost.saturating_mul(DEGRADATION_LOSS_NUMERATOR) >= delta_tx
-                        && (delta_genuine_cong >= 2 || delta_pto >= 1);
-                    let pto_stall = delta_pto >= 2;
+                        && (delta_genuine_cong >= 2 || pto_level >= 1);
+                    let pto_stall = pto_level >= 2;
                     let extreme_bloat = current.rtt >= DEGRADATION_BLOAT_FLOOR
                         && current.rtt >= current.baseline_rtt.saturating_mul(4)
                         && best_peer_rtt.is_some_and(|peer_rtt| {
@@ -593,8 +596,7 @@ fn evaluate_member_fusion(
                     } else {
                         entry.bad_streak = 0;
                         let clean_since = *entry.clean_since.get_or_insert(now);
-                        if !entry.is_degraded(now)
-                            && entry.degrade_count > 0
+                        if entry.degrade_count > 0
                             && now.saturating_duration_since(clean_since)
                                 >= DEGRADATION_CLEAN_RESET_AFTER
                         {
@@ -606,6 +608,7 @@ fn evaluate_member_fusion(
         }
     }
 
+    let mut deferred_veto_path: Option<u32> = None;
     // Bidirectional health veto via peer PATH_STATUS_BACKUP edge on the active primary path.
     if let Some(current) = candidates.iter().find(|c| c.is_current && !c.is_suspect)
         && current.remote_status == Some(PathStatus::Backup)
@@ -668,21 +671,42 @@ fn evaluate_member_fusion(
                                     .cmp(&b.remote_status_seq)
                                     .then_with(|| compare_initial_candidates(b, a))
                             });
-                        let is_normal_upgrade = client_adv.is_some_and(|adv| {
+                        if let Some(adv) = client_adv {
                             let same_scope_udp_replacement = adv.is_direct
                                 && current.is_direct
                                 && current.is_tcp
                                 && !adv.is_tcp
                                 && adv.address_scope == current.address_scope;
-                            adv.tier < current.tier
+                            let is_normal_upgrade = adv.tier < current.tier
                                 || same_scope_udp_replacement
                                 || (adv.tier == current.tier
-                                    && compare_initial_candidates(adv, current).is_lt())
-                        });
-                        if !is_normal_upgrade
-                            && let Some(entry) = conn.paths.get_mut(&current.path_id)
-                        {
-                            entry.mark_degraded(now);
+                                    && compare_initial_candidates(adv, current).is_lt());
+                            if let Some(entry) = conn.paths.get_mut(&current.path_id) {
+                                entry.pending_peer_veto = None;
+                                if !is_normal_upgrade {
+                                    entry.mark_degraded(now);
+                                }
+                            }
+                        } else if let Some(entry) = conn.paths.get_mut(&current.path_id) {
+                            // Backup(current) arrived before any Available(new) is visible:
+                            // defer degradation for PEER_VETO_INFLIGHT_MIN so a split-packet
+                            // normal upgrade does not put the healthy old path into 30s backoff.
+                            let pending_since = match entry.pending_peer_veto {
+                                Some((seq, since)) if seq == current.remote_status_seq => since,
+                                _ => {
+                                    entry.pending_peer_veto =
+                                        Some((current.remote_status_seq, now));
+                                    now
+                                }
+                            };
+                            if now.saturating_duration_since(pending_since)
+                                >= PEER_VETO_INFLIGHT_MIN
+                            {
+                                entry.pending_peer_veto = None;
+                                entry.mark_degraded(now);
+                            } else {
+                                deferred_veto_path = Some(current.path_id);
+                            }
                         }
                     }
                     None => {}
@@ -692,7 +716,10 @@ fn evaluate_member_fusion(
     }
 
     for c in candidates {
-        if let Some(entry) = conn.paths.get_mut(&c.path_id) {
+        if let Some(entry) = conn.paths.get_mut(&c.path_id)
+            && deferred_veto_path != Some(c.path_id)
+        {
+            entry.pending_peer_veto = None;
             entry.last_remote_status_seq = entry.last_remote_status_seq.max(c.remote_status_seq);
         }
     }
@@ -2004,5 +2031,223 @@ mod member_fusion_selector_tests {
             }
         }
         assert_eq!(escaped, Some(1), "bloated sole direct must escape to healthy relay");
+    }
+
+    #[test]
+    fn server_defers_split_packet_backup_before_available_without_false_backoff() {
+        let mut mem = MemberFusionMemory::default();
+        let t0 = Instant::now();
+        let pub_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 20));
+
+        // Server starts converged on healthy Public TCP (30); same-scope native UDP (31) is open.
+        let mut tcp = make_candidate(0, 30, pub_ip, true, 12, 12);
+        tcp.is_current = true;
+        tcp.remote_status = Some(PathStatus::Available);
+        tcp.remote_status_seq = 1;
+        let mut udp = make_candidate(1, 31, pub_ip, false, 20, 20);
+        udp.remote_status = Some(PathStatus::Backup);
+        udp.remote_status_seq = 1;
+
+        assert_eq!(
+            evaluate_member_fusion(
+                &mut mem,
+                90,
+                0,
+                Some(false),
+                false,
+                t0,
+                &[tcp.clone(), udp.clone()],
+            )
+            .switch_to,
+            None
+        );
+
+        // Tick 1 (t1): PATH_STATUS_BACKUP(TCP) arrives BEFORE PATH_STATUS_AVAILABLE(UDP).
+        // Server must defer the veto without putting healthy TCP into 30s backoff.
+        let t1 = t0 + Duration::from_secs(1);
+        tcp.remote_status = Some(PathStatus::Backup);
+        tcp.remote_status_seq = 2;
+        let d_tick1 = evaluate_member_fusion(
+            &mut mem,
+            90,
+            0,
+            Some(false),
+            false,
+            t1,
+            &[tcp.clone(), udp.clone()],
+        );
+        assert!(
+            !mem.connections[&90].paths[&30].is_degraded(t1 + Duration::from_secs(1)),
+            "split-packet Backup(TCP) arriving before Available(UDP) must not immediately degrade TCP"
+        );
+        assert_eq!(
+            mem.connections[&90].paths[&30].last_remote_status_seq, 1,
+            "deferred veto must not advance last_remote_status_seq"
+        );
+        let _ = d_tick1;
+
+        // Tick 2 (t1 + 30ms): PATH_STATUS_AVAILABLE(UDP) arrives.
+        // Server mirrors UDP and recognizes normal same-scope upgrade, keeping TCP healthy!
+        let t2 = t1 + Duration::from_millis(30);
+        udp.remote_status = Some(PathStatus::Available);
+        udp.remote_status_seq = 3;
+        let d_tick2 = evaluate_member_fusion(
+            &mut mem,
+            90,
+            0,
+            Some(false),
+            false,
+            t2,
+            &[tcp.clone(), udp.clone()],
+        );
+        assert_eq!(d_tick2.switch_to, Some(1));
+        assert!(
+            !mem.connections[&90].paths[&30].is_degraded(t2 + Duration::from_secs(1)),
+            "TCP must NOT be in 30s backoff once Available(UDP) completes the normal upgrade"
+        );
+        assert_eq!(
+            d_tick2.stream_indices,
+            vec![1, 0],
+            "healthy TCP must stay eligible in Top-K split pool"
+        );
+
+        // Contrast: solo Backup(current) with NO Available alternative arriving within
+        // PEER_VETO_INFLIGHT_MIN DOES mark current degraded once the grace window expires.
+        let mut mem_solo = MemberFusionMemory::default();
+        let mut s_udp = make_candidate(0, 40, pub_ip, false, 15, 15);
+        s_udp.is_current = true;
+        s_udp.remote_status = Some(PathStatus::Available);
+        s_udp.remote_status_seq = 1;
+        let s_relay = make_relay(1, 41, 30);
+        assert_eq!(
+            evaluate_member_fusion(
+                &mut mem_solo,
+                91,
+                0,
+                Some(false),
+                false,
+                t0,
+                &[s_udp.clone(), s_relay.clone()],
+            )
+            .switch_to,
+            None
+        );
+
+        s_udp.remote_status = Some(PathStatus::Backup);
+        s_udp.remote_status_seq = 2;
+        evaluate_member_fusion(
+            &mut mem_solo,
+            91,
+            0,
+            Some(false),
+            false,
+            t1,
+            &[s_udp.clone(), s_relay.clone()],
+        );
+        assert!(!mem_solo.connections[&91].paths[&40].is_degraded(t1 + Duration::from_millis(1)));
+
+        let d_expired = evaluate_member_fusion(
+            &mut mem_solo,
+            91,
+            0,
+            Some(false),
+            false,
+            t1 + PEER_VETO_INFLIGHT_MIN,
+            &[s_udp, s_relay],
+        );
+        assert_eq!(d_expired.switch_to, Some(1));
+        assert!(
+            mem_solo.connections[&91].paths[&40]
+                .is_degraded(t1 + PEER_VETO_INFLIGHT_MIN + Duration::from_secs(1)),
+            "unpaired Backup(current) must mark degraded after PEER_VETO_INFLIGHT_MIN"
+        );
+    }
+
+    #[test]
+    fn pto_count_level_escalates_stepwise_and_does_not_re_escalate_while_degraded() {
+        let mut mem = MemberFusionMemory::default();
+        let t0 = Instant::now();
+        let pub_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 44));
+
+        let mut udp = make_candidate(0, 50, pub_ip, false, 10, 10);
+        udp.is_current = true;
+        let tcp = make_candidate(1, 51, pub_ip, true, 30, 30);
+
+        assert_eq!(
+            evaluate_member_fusion(&mut mem, 92, 0, Some(true), false, t0, &[udp.clone(), tcp.clone()])
+                .switch_to,
+            None
+        );
+
+        // Step-wise PTO escalation: 0 -> 1 -> 2 -> 3 across consecutive 1s samples.
+        udp.pto_count = 1;
+        assert_eq!(
+            evaluate_member_fusion(
+                &mut mem,
+                92,
+                0,
+                Some(true),
+                false,
+                t0 + Duration::from_secs(1),
+                &[udp.clone(), tcp.clone()],
+            )
+            .switch_to,
+            None
+        );
+        assert!(!mem.connections[&92].paths[&50].is_degraded(t0 + Duration::from_secs(1)));
+
+        udp.pto_count = 2;
+        assert_eq!(
+            evaluate_member_fusion(
+                &mut mem,
+                92,
+                0,
+                Some(true),
+                false,
+                t0 + Duration::from_secs(2),
+                &[udp.clone(), tcp.clone()],
+            )
+            .switch_to,
+            None
+        );
+        assert_eq!(
+            mem.connections[&92].paths[&50].bad_streak, 1,
+            "pto_count == 2 must count as a stall tick even when delta from prev_pto is 1"
+        );
+        assert!(!mem.connections[&92].paths[&50].is_degraded(t0 + Duration::from_secs(2)));
+
+        udp.pto_count = 3;
+        let d_hard = evaluate_member_fusion(
+            &mut mem,
+            92,
+            0,
+            Some(true),
+            false,
+            t0 + Duration::from_secs(3),
+            &[udp.clone(), tcp.clone()],
+        );
+        assert_eq!(
+            d_hard.switch_to,
+            Some(1),
+            "pto_count reaching 3 step-wise (1 -> 2 -> 3) must immediately trigger hard PTO escape"
+        );
+        assert!(mem.connections[&92].paths[&50].is_degraded(t0 + Duration::from_secs(4)));
+        assert_eq!(mem.connections[&92].paths[&50].degrade_count, 1);
+
+        // If the degraded path remains current on the next tick with pto_count still >= 3,
+        // it must NOT re-escalate degrade_count every tick.
+        let _ = evaluate_member_fusion(
+            &mut mem,
+            92,
+            0,
+            Some(true),
+            false,
+            t0 + Duration::from_secs(4),
+            &[udp],
+        );
+        assert_eq!(
+            mem.connections[&92].paths[&50].degrade_count, 1,
+            "already-degraded path must not re-escalate degrade_count on every tick"
+        );
     }
 }

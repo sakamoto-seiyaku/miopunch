@@ -1796,6 +1796,40 @@ impl Bbr3 {
         }
     }
 
+    /// Marks a discarded packet (e.g. lost PLPMTUD probe or discarded Initial/Handshake
+    /// space) reclaimed without triggering any congestion penalty, and immediately pops
+    /// any newly unblocked acknowledged/discarded prefix from `self.packets`.
+    fn on_packet_discarded(&mut self, packet_number: u64, space: SpaceKind) {
+        let packets = &mut self.packets[space as usize];
+        let idx = match packets.binary_search_by_key(&packet_number, |p| p.packet_number) {
+            Ok(mut idx) => {
+                while idx > 0 && packets[idx - 1].packet_number == packet_number {
+                    idx -= 1;
+                }
+                if packets[idx].acknowledged {
+                    packets
+                        .iter()
+                        .position(|p| p.packet_number == packet_number && !p.acknowledged)
+                } else {
+                    Some(idx)
+                }
+            }
+            Err(_) => packets
+                .iter()
+                .position(|p| p.packet_number == packet_number && !p.acknowledged),
+        };
+        if let Some(idx) = idx {
+            packets[idx].acknowledged = true;
+            while let Some(front) = packets.front() {
+                if front.acknowledged {
+                    packets.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
     /// equivalent to GenerateRateSample + BBRUpdateOnACK <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-4.1.2.4>
     fn on_end_acks(
         &mut self,
@@ -1962,7 +1996,18 @@ impl Bbr3 {
         );
         self.min_pipe_cwnd = 4 * self.smss;
         self.set_send_quantum();
+        // `on_mtu_update` can run mid-ACK-batch when an MTU probe is ACKed, before
+        // `on_end_acks` invokes `set_cwnd()`. Temporarily zero `rs.newly_acked` so
+        // `set_cwnd()` only re-clamps cwnd for the updated SMSS without double-counting
+        // `newly_acked` when `on_end_acks` runs.
+        let saved_newly_acked = self
+            .rs
+            .as_mut()
+            .map(|rs| std::mem::take(&mut rs.newly_acked));
         self.set_cwnd();
+        if let (Some(rs), Some(newly_acked)) = (self.rs.as_mut(), saved_newly_acked) {
+            rs.newly_acked = newly_acked;
+        }
     }
 
     fn on_ack_frequency_update(
@@ -2101,6 +2146,10 @@ impl Controller for Bbr3 {
 
     fn on_packet_lost(&mut self, lost_bytes: u16, pn: u64, now: Instant) {
         Self::on_packet_lost(self, lost_bytes, pn, SpaceKind::Data, now);
+    }
+
+    fn on_packet_discarded(&mut self, packet_number: u64) {
+        Self::on_packet_discarded(self, packet_number, SpaceKind::Data);
     }
 
     fn on_spurious_congestion_event(&mut self) {
@@ -7621,5 +7670,84 @@ mod test {
         assert_eq!(bbr.cwnd, cwnd_before);
         assert_eq!(bbr.app_limited, app_limited_before);
         assert!(!bbr.ack_pending);
+    }
+
+    #[test]
+    fn on_mtu_update_mid_ack_batch_does_not_double_consume_newly_acked() {
+        let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), 1200);
+        let rtt = RttEstimator::new(Duration::from_millis(20));
+        let t0 = Instant::now();
+
+        // Send two packets: one regular data packet and one larger MTU probe.
+        bbr.on_packet_sent(t0, 1200, 0, SpaceKind::Data);
+        bbr.on_packet_sent(t0, 1452, 1, SpaceKind::Data);
+
+        let cwnd_before = bbr.cwnd;
+        let t1 = t0 + Duration::from_millis(20);
+
+        // Simulate ACK batch: packet 0 and MTU probe packet 1 are ACKed, and
+        // `on_mtu_update` fires mid-batch before `on_end_acks`.
+        bbr.on_ack(t1, t0, 1200, 0, SpaceKind::Data, false, &rtt);
+        bbr.on_ack(t1, t0, 1452, 1, SpaceKind::Data, false, &rtt);
+        assert_eq!(bbr.rs.unwrap().newly_acked, 1200 + 1452);
+
+        bbr.on_mtu_update(1452);
+        // `on_mtu_update` must neither grow cwnd by `newly_acked` nor clear it.
+        assert_eq!(
+            bbr.cwnd, cwnd_before,
+            "on_mtu_update must not consume rs.newly_acked before on_end_acks"
+        );
+        assert_eq!(bbr.rs.unwrap().newly_acked, 1200 + 1452);
+
+        bbr.on_end_acks(t1, 0, false, Some(1), SpaceKind::Data);
+        assert_eq!(
+            bbr.cwnd,
+            cwnd_before + 1200 + 1452,
+            "on_end_acks must add newly_acked exactly once"
+        );
+        assert_eq!(bbr.rs.unwrap().newly_acked, 0);
+    }
+
+    #[test]
+    fn on_packet_discarded_unblocks_head_of_line_without_congestion_penalty() {
+        let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), 1452);
+        let t0 = Instant::now();
+
+        // Packet 0 is a PLPMTUD probe at the head of `self.packets`; packets 1..=3
+        // follow it and are acknowledged via cross-path fallback (`on_ack_without_sample`).
+        bbr.on_packet_sent(t0, 1452, 0, SpaceKind::Data);
+        for pn in 1..=3 {
+            bbr.on_packet_sent(t0 + Duration::from_millis(1), 1200, pn, SpaceKind::Data);
+        }
+        assert_eq!(bbr.packets[SpaceKind::Data as usize].len(), 4);
+
+        let lost_before = bbr.lost;
+        let cwnd_before = bbr.cwnd;
+        let in_recovery_before = bbr.in_recovery;
+
+        for pn in 1..=3 {
+            bbr.on_ack_without_sample(pn, SpaceKind::Data);
+        }
+        // Before discarding packet 0, packets 1..=3 are head-of-line blocked behind packet 0.
+        bbr.on_end_acks(
+            t0 + Duration::from_millis(10),
+            1452,
+            false,
+            Some(3),
+            SpaceKind::Data,
+        );
+        assert_eq!(bbr.packets[SpaceKind::Data as usize].len(), 4);
+
+        // Discarding the abandoned MTU probe unblocks and pops packet 0 plus packets 1..=3
+        // without triggering any congestion penalty.
+        bbr.on_packet_discarded(0, SpaceKind::Data);
+        assert_eq!(
+            bbr.packets[SpaceKind::Data as usize].len(),
+            0,
+            "discarding head packet must unblock pruning of subsequent acknowledged entries"
+        );
+        assert_eq!(bbr.lost, lost_before);
+        assert_eq!(bbr.cwnd, cwnd_before);
+        assert_eq!(bbr.in_recovery, in_recovery_before);
     }
 }

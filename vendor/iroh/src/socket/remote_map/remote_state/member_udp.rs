@@ -284,8 +284,11 @@ impl MemberUdpProbes {
             known.contains(remote) || update.now - *last < HOLEPUNCH_ATTEMPTS_INTERVAL
         });
         if let Some(previous) = self.additional_direct
-            && !known.contains(&previous)
-            && !self.known_probes.contains_key(&previous)
+            && ((!known.contains(&previous) && !self.known_probes.contains_key(&previous))
+                || self
+                    .known_probes
+                    .get(&previous)
+                    .is_some_and(|last| update.now - *last >= HOLEPUNCH_ATTEMPTS_INTERVAL))
         {
             self.additional_direct = None;
         }
@@ -301,11 +304,21 @@ impl MemberUdpProbes {
 
         let additional = if balancing {
             self.additional_direct.or_else(|| {
-                ordered_explicit
+                let candidates: Vec<SocketAddr> = ordered_explicit
                     .iter()
                     .chain(ordered_known.iter())
                     .copied()
-                    .find(|addr| update.can_probe(addr))
+                    .filter(|addr| update.can_probe(addr))
+                    .collect();
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|addr| !self.known_probes.contains_key(addr))
+                    .or_else(|| {
+                        candidates
+                            .into_iter()
+                            .min_by_key(|addr| self.known_probes.get(addr).copied())
+                    })
             })
         } else {
             None
@@ -712,11 +725,94 @@ pub fn verify_private_lan_anti_starvation_invariants() {
     assert_eq!(window_docker, BTreeSet::from([docker_bridge]));
 }
 
+#[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+#[doc(hidden)]
+pub fn verify_additional_direct_advances_past_failing_candidate() {
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        time::Duration,
+    };
+
+    let cand_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 4000);
+    let cand_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)), 4000);
+    let cand_c = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3)), 4000);
+    let known = BTreeSet::from([cand_a, cand_b, cand_c]);
+    let explicit = BTreeSet::new();
+
+    let direct = DirectPaths {
+        ready: vec![PathId::ZERO],
+        good_udp: true,
+        good_private_lan_udp: true,
+        healthy_tcp: false,
+        verified: BTreeSet::new(),
+    };
+    let t0 = Instant::now();
+    let make_cond = |now| ProbeConditions {
+        direct: &direct,
+        interfaces: None,
+        peer_ip: None,
+        refresh: [false, false],
+        adding_direct: true,
+        paused: [false, false],
+        now,
+    };
+
+    let mut probes = MemberUdpProbes::default();
+
+    // t0: starts with first candidate A.
+    assert_eq!(
+        probes.known_targets(&known, &explicit, true, &make_cond(t0)),
+        vec![cand_a]
+    );
+    probes.probe_started(cand_a, t0, true);
+
+    // Before HOLEPUNCH_ATTEMPTS_INTERVAL: stays pinned to A, no new probe fired.
+    assert!(
+        probes
+            .known_targets(
+                &known,
+                &explicit,
+                true,
+                &make_cond(t0 + Duration::from_secs(1))
+            )
+            .is_empty()
+    );
+
+    // After HOLEPUNCH_ATTEMPTS_INTERVAL: A timed out, advances to unprobed B.
+    let t1 = t0 + HOLEPUNCH_ATTEMPTS_INTERVAL;
+    assert_eq!(
+        probes.known_targets(&known, &explicit, true, &make_cond(t1)),
+        vec![cand_b]
+    );
+    probes.probe_started(cand_b, t1, true);
+
+    // Next interval: B timed out, advances to unprobed C.
+    let t2 = t1 + HOLEPUNCH_ATTEMPTS_INTERVAL;
+    assert_eq!(
+        probes.known_targets(&known, &explicit, true, &make_cond(t2)),
+        vec![cand_c]
+    );
+    probes.probe_started(cand_c, t2, true);
+
+    // Next interval: all candidates have been probed, falls back to oldest (A).
+    let t3 = t2 + HOLEPUNCH_ATTEMPTS_INTERVAL;
+    assert_eq!(
+        probes.known_targets(&known, &explicit, true, &make_cond(t3)),
+        vec![cand_a]
+    );
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(not(wasm_browser))]
     #[test]
     fn address_scope_and_private_lan_anti_starvation() {
         super::verify_private_lan_anti_starvation_invariants();
+    }
+
+    #[cfg(not(wasm_browser))]
+    #[test]
+    fn additional_direct_advances_past_failing_candidate_after_interval() {
+        super::verify_additional_direct_advances_past_failing_candidate();
     }
 }

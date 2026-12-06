@@ -26,7 +26,10 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tracing::{Instrument, Level, Span, debug, error, event, info_span, instrument, trace, warn};
 
 #[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
-pub use self::member_udp::verify_private_lan_anti_starvation_invariants;
+pub use self::member_udp::{
+    verify_additional_direct_advances_past_failing_candidate,
+    verify_private_lan_anti_starvation_invariants,
+};
 use self::path_state::RemotePathState;
 pub(crate) use self::path_watcher::PathStateReceiver;
 pub use self::{
@@ -60,6 +63,23 @@ mod remote_info;
 /// attempted more frequently than at this interval.
 const HOLEPUNCH_ATTEMPTS_INTERVAL: Duration = Duration::from_secs(5);
 const MEMBER_REEVALUATION_INTERVAL: Duration = Duration::from_secs(1);
+/// Minimum standby protection window for a newly-opened direct IP path so a
+/// superior candidate (e.g. PrivateLan UDP) survives the 5s `BASELINE_UPGRADE_UP_DELAY`
+/// before standby pruning can close secondary IP paths.
+const NEW_IP_PATH_UPGRADE_PROTECTION: Duration = Duration::from_secs(6);
+
+fn new_path_probe_budget(
+    is_ip: bool,
+    reevaluation_interval: Duration,
+    probe_timeout: Duration,
+) -> Duration {
+    let base = 2 * reevaluation_interval.max(probe_timeout);
+    if is_ip {
+        base.max(NEW_IP_PATH_UPGRADE_PROTECTION)
+    } else {
+        base
+    }
+}
 const MEMBER_DIRECT_ACK_STALL_MIN: Duration = Duration::from_secs(1);
 const LOCAL_PROBE_GRACE: Duration = Duration::from_millis(250);
 
@@ -503,13 +523,17 @@ impl MemberPaths {
                         .to_transport_tuple(network)
                         .is_some_and(|binding| binding.is_ip())
             });
+        // Snapshot Noq connection probe flags before locking `self.physical` so
+        // lock ordering never inverts `gate_physical_probes` (which runs under
+        // Noq's connection lock and then acquires `self.physical`).
+        let family_active = [false, true].map(|ipv6| {
+            !conn.nat_traversal_probes_paused(ipv6)
+                && conn.nat_traversal_probes_pending_for_family(ipv6)
+        });
         self.physical
             .lock()
             .expect("ordinary physical leases")
-            .retain(|scope, _| {
-                !conn.nat_traversal_probes_paused(scope.is_ipv6())
-                    && conn.nat_traversal_probes_pending_for_family(scope.is_ipv6())
-            });
+            .retain(|scope, _| family_active[usize::from(scope.is_ipv6())]);
         // The QUIC client owns the extra outbound probe. A server with the
         // same demand acquires its own budget only after the authenticated
         // off-path challenge actually arrives.
@@ -1729,31 +1753,9 @@ impl RemoteStateActor {
             None => false,
         });
         if let Some(policy) = member {
-            // A wildcard first dial learns its source IP during the handshake.
-            // Complete that initial binding before exact member-path checks.
-            for (id, binding) in &mut state.paths {
-                if !matches!(
-                    binding.address,
-                    transports::FourTuple::Ip { local: None, .. }
-                ) {
-                    continue;
-                }
-                let Some(path) = conn.path(*id) else { continue };
-                let Some(actual) = path
-                    .network_path()
-                    .ok()
-                    .and_then(|live| self.state.mapped_addrs.to_transport_tuple(&live))
-                else {
-                    continue;
-                };
-                if actual.remote() == binding.remote()
-                    && actual.local_socket == binding.local_socket
-                    && actual != *binding
-                {
-                    *binding = actual.clone();
-                    state.path_state.record_opened(path.weak_handle(), actual);
-                }
-            }
+            // Sync tracked bindings with Noq's live 4-tuples (wildcard source-IP
+            // resolution or NAT rebind on the same local socket) before policy checks.
+            Self::refresh_live_path_bindings(&self.state.mapped_addrs, state, &conn, false);
             // The admitted member planner decides which newly advertised
             // addresses to probe, even if a bootstrap round is still retrying.
             conn.defer_probes_for_new_nat_addresses();
@@ -2282,19 +2284,25 @@ impl RemoteStateActor {
             reason=?closed.reason,
         );
 
-        let mut abandoned_custom = Vec::new();
+        let mut abandoned_remotes = Vec::new();
         if let Some(conn_state) = self.connections.remove(&conn_id) {
             self.state.metrics.num_conns_closed.inc();
             for binding in conn_state.paths.values() {
-                if matches!(binding.remote(), transports::Addr::Custom(_))
-                    && !abandoned_custom.contains(&binding.remote())
-                {
-                    abandoned_custom.push(binding.remote());
+                let remote = binding.remote();
+                if !abandoned_remotes.contains(&remote) {
+                    abandoned_remotes.push(remote);
                 }
             }
             conn_state.path_state.close(closed);
         }
-        for remote in &abandoned_custom {
+        for remote in &abandoned_remotes {
+            let still_referenced = self
+                .connections
+                .values()
+                .any(|state| state.paths.values().any(|tuple| tuple.remote() == *remote));
+            if !still_referenced {
+                self.state.paths.abandoned_path(remote);
+            }
             self.notify_abandoned_custom_if_unused(remote);
         }
         // A per-connection winner can disappear while another M is still open.
@@ -2432,7 +2440,7 @@ impl RemoteStateActor {
                 let member_return_path = binding
                     .as_ref()
                     .is_some_and(|binding| conn_state.is_native_member_path(binding));
-                if let (Some(member), Some(_)) = (&mut conn_state.member_paths, binding) {
+                if let (Some(member), Some(binding)) = (&mut conn_state.member_paths, binding) {
                     if member_return_path {
                         // Keep the new carrier's qualification ACKs on its own binding.
                         // Either side can release when its new path becomes Available.
@@ -2441,7 +2449,11 @@ impl RemoteStateActor {
                                 .state
                                 .reevaluation_interval
                                 .unwrap_or(MEMBER_REEVALUATION_INTERVAL);
-                            let budget = 2 * interval.max(path.stats().probe_timeout);
+                            let budget = new_path_probe_budget(
+                                binding.is_ip(),
+                                interval,
+                                path.stats().probe_timeout,
+                            );
                             member
                                 .new_path_probes
                                 .insert(path_id, (Instant::now() + budget, probe));
@@ -2615,12 +2627,58 @@ impl RemoteStateActor {
         }
     }
 
+    /// Synchronizes tracked path bindings with Noq's live 4-tuples on the same local socket
+    /// (covering wildcard source-IP completion and legitimate NAT rebinding on the same `PathId`).
+    /// When `close_forbidden` is true, any path whose updated binding is now forbidden by policy
+    /// is closed immediately.
+    fn refresh_live_path_bindings(
+        mapped_addrs: &MappedAddrs,
+        state: &mut ConnectionState,
+        conn: &noq::Connection,
+        close_forbidden: bool,
+    ) {
+        let mut updated = Vec::new();
+        for (id, binding) in &mut state.paths {
+            let Some(path) = conn.path(*id) else { continue };
+            let Some(actual) = path
+                .network_path()
+                .ok()
+                .and_then(|live| mapped_addrs.to_transport_tuple(&live))
+            else {
+                continue;
+            };
+            if actual.local_socket == binding.local_socket && actual != *binding {
+                *binding = actual.clone();
+                state.path_state.record_opened(path.weak_handle(), actual.clone());
+                if close_forbidden {
+                    updated.push((*id, actual));
+                }
+            }
+        }
+        for (id, binding) in updated {
+            if state.forbids(&binding)
+                && let Some(path) = conn.path(id)
+            {
+                let _ = path.close();
+            }
+        }
+    }
+
     /// Selects the preferred path by invoking the configured [`PathSelector`].
     ///
     /// Legacy selectors run once over the peer aggregate. Explicit connection
     /// selectors run later, once for each live connection's qualified paths.
     #[instrument(skip_all)]
     fn select_path(&mut self) {
+        for state in self.connections.values_mut() {
+            if let Some(conn) = state
+                .handle
+                .upgrade()
+                .filter(|conn| conn.close_reason().is_none())
+            {
+                Self::refresh_live_path_bindings(&self.state.mapped_addrs, state, &conn, true);
+            }
+        }
         self.retire_unavailable_custom_paths();
         if self.state.connection_path_selector.is_some() {
             // An explicit connection-scoped selector owns path routing; do not run
@@ -4634,5 +4692,46 @@ async fn maybe_next<S: Stream + Unpin>(maybe_stream: Option<&mut S>) -> Option<O
     match maybe_stream {
         None => None,
         Some(s) => Some(s.next().await),
+    }
+}
+
+#[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+#[doc(hidden)]
+pub fn verify_new_ip_path_probe_budget_covers_baseline_upgrade_delay() {
+    // Default 1s reevaluation interval and fast LAN PTO must still protect newly-opened
+    // IP paths for at least 6s (5s BASELINE_UPGRADE_UP_DELAY + 1s).
+    let ip_budget = new_path_probe_budget(
+        true,
+        MEMBER_REEVALUATION_INTERVAL,
+        Duration::from_millis(200),
+    );
+    assert!(
+        ip_budget >= Duration::from_secs(6),
+        "IP path probe protection must cover 5s baseline upgrade window, got {ip_budget:?}"
+    );
+
+    // Larger PTO/interval still scales above the 6s floor.
+    let slow_ip_budget = new_path_probe_budget(
+        true,
+        Duration::from_secs(5),
+        Duration::from_millis(200),
+    );
+    assert_eq!(slow_ip_budget, Duration::from_secs(10));
+
+    // Non-IP carriers (relay/custom) retain the tighter 2x interval budget.
+    let non_ip_budget = new_path_probe_budget(
+        false,
+        MEMBER_REEVALUATION_INTERVAL,
+        Duration::from_millis(200),
+    );
+    assert_eq!(non_ip_budget, Duration::from_secs(2));
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(not(wasm_browser))]
+    #[test]
+    fn new_ip_path_probe_budget_covers_baseline_upgrade_delay() {
+        super::verify_new_ip_path_probe_budget_covers_baseline_upgrade_delay();
     }
 }

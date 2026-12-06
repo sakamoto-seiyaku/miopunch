@@ -1451,6 +1451,13 @@ impl Endpoint {
         self.inner.test_force_traversal_ttl_unavailable().await;
     }
 
+    /// Test-only snapshot of the QAD observation `RelayMap`.
+    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+    #[doc(hidden)]
+    pub fn test_observation_servers(&self) -> RelayMap {
+        self.inner.test_observation_servers()
+    }
+
     /// Register a bounded raw traversal round on this authenticated connection.
     /// The lease receives on and sends from the Endpoint's existing UDP socket.
     #[cfg(not(wasm_browser))]

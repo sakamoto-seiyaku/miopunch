@@ -4115,3 +4115,197 @@ fn cross_path_ack_isolates_rtt_and_bbr3_without_packet_leak() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn path_status_seq_survives_cross_ip_migration() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+
+    // Advance both local and remote PATH_STATUS sequences on PathId::ZERO before migration.
+    pair.set_path_status(Server, PathId::ZERO, PathStatus::Backup)?;
+    pair.drive();
+    pair.set_path_status(Server, PathId::ZERO, PathStatus::Available)?;
+    pair.drive();
+    pair.set_path_status(Server, PathId::ZERO, PathStatus::Backup)?;
+    pair.drive();
+
+    pair.set_path_status(Client, PathId::ZERO, PathStatus::Backup)?;
+    pair.drive();
+    pair.set_path_status(Client, PathId::ZERO, PathStatus::Available)?;
+    pair.drive();
+
+    assert_eq!(
+        pair.remote_path_status(Client, PathId::ZERO),
+        Some(PathStatus::Backup)
+    );
+    assert_eq!(
+        pair.remote_path_status(Server, PathId::ZERO),
+        Some(PathStatus::Available)
+    );
+
+    // Deliver an authenticated packet from a different client IP to Server, forcing
+    // Server's `migrate()` onto the cross-IP `PathData::new` branch.
+    let prior = pair.network_path(Server, PathId::ZERO)?;
+    let migrated_ip = match prior.remote().ip() {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, c, d] = v4.octets();
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d.wrapping_add(1)))
+        }
+        std::net::IpAddr::V6(_) => "::2".parse()?,
+    };
+    let migrated_remote = SocketAddr::new(migrated_ip, prior.remote().port());
+    let migrated_tuple = FourTuple::new(migrated_remote, prior.local_ip());
+    assert_ne!(prior.remote().ip(), migrated_remote.ip());
+
+    pair.conn_mut(Client).ping_path(PathId::ZERO)?;
+    let now = pair.time;
+    let mut ping_wire = Vec::new();
+    let ping_tx = pair
+        .conn_mut(Client)
+        .poll_transmit_with_socket(now, NonZeroUsize::MIN, &mut ping_wire)
+        .expect("client ping packet");
+    let mut response = Vec::new();
+    let Some(crate::DatagramEvent::ConnectionEvent(_, event)) = pair.server.endpoint.handle(
+        now,
+        migrated_tuple,
+        ping_tx.transmit().ecn,
+        bytes::BytesMut::from(&ping_wire[..ping_tx.transmit().size]),
+        &mut response,
+    ) else {
+        panic!("expected authenticated connection event on migrated client IP");
+    };
+    pair.conn_mut(Server).handle_event(event);
+    assert_eq!(
+        pair.network_path(Server, PathId::ZERO)?.remote(),
+        migrated_remote
+    );
+
+    // Server must preserve both local and remote PATH_STATUS state across cross-IP migration.
+    assert_eq!(
+        pair.path_status(Server, PathId::ZERO)?,
+        PathStatus::Backup
+    );
+    assert_eq!(
+        pair.remote_path_status(Server, PathId::ZERO),
+        Some(PathStatus::Available)
+    );
+
+    // Subsequent status update from Server must carry a higher sequence number than the
+    // pre-migration sequence so Client accepts it rather than dropping it as stale.
+    // Exchange Server's PATH_CHALLENGE and Client's PATH_RESPONSE so the migrated address
+    // passes validation and lifts anti-amplification before Server sends PATH_STATUS_AVAILABLE.
+    pair.set_path_status(Server, PathId::ZERO, PathStatus::Available)?;
+    let client_incoming = pair.network_path(Client, PathId::ZERO)?;
+    for _round in 0..4 {
+        let mut progressed = false;
+        while let Some(tx) = {
+            let mut wire = Vec::new();
+            pair.conn_mut(Server)
+                .poll_transmit_with_socket(now, NonZeroUsize::MIN, &mut wire)
+                .map(|t| (t.transmit().size, t.transmit().ecn, wire))
+        } {
+            let (size, ecn, wire) = tx;
+            let mut resp = Vec::new();
+            if let Some(crate::DatagramEvent::ConnectionEvent(_, ev)) = pair.client.endpoint.handle(
+                now,
+                client_incoming,
+                ecn,
+                bytes::BytesMut::from(&wire[..size]),
+                &mut resp,
+            ) {
+                pair.conn_mut(Client).handle_event(ev);
+                progressed = true;
+            }
+        }
+        while let Some(tx) = {
+            let mut wire = Vec::new();
+            pair.conn_mut(Client)
+                .poll_transmit_with_socket(now, NonZeroUsize::MIN, &mut wire)
+                .map(|t| (t.transmit().size, t.transmit().ecn, wire))
+        } {
+            let (size, ecn, wire) = tx;
+            let mut resp = Vec::new();
+            if let Some(crate::DatagramEvent::ConnectionEvent(_, ev)) = pair.server.endpoint.handle(
+                now,
+                migrated_tuple,
+                ecn,
+                bytes::BytesMut::from(&wire[..size]),
+                &mut resp,
+            ) {
+                pair.conn_mut(Server).handle_event(ev);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    assert_eq!(
+        pair.remote_path_status(Client, PathId::ZERO),
+        Some(PathStatus::Available),
+        "post-migration PATH_STATUS update must not be dropped due to reset local_seq"
+    );
+    Ok(())
+}
+
+#[test]
+fn independent_family_out_of_order_reach_out_arms_retry_timer() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder()
+        .enable_multipath()
+        .enable_nat_traversal()
+        .connect();
+    pair.conn_mut(Client).defer_probes_for_new_nat_addresses();
+    pair.conn_mut(Server).defer_probes_for_new_nat_addresses();
+
+    let client_v6: SocketAddr = "[2001:db8::10]:4000".parse()?;
+    let client_v4: SocketAddr = "198.51.100.10:4000".parse()?;
+    pair.add_nat_traversal_address(Client, client_v6)?;
+    pair.add_nat_traversal_address(Client, client_v4)?;
+    pair.drive();
+
+    // Round 1 (IPv6): capture the wire datagram carrying REACH_OUT(round=1, v6) without
+    // delivering it to Server yet.
+    let now = pair.time;
+    pair.conn_mut(Client)
+        .initiate_nat_traversal_round_for_family(now, true, |_| false)?;
+    let mut delayed_v6_wire = Vec::new();
+    let delayed_v6_tx = pair
+        .conn_mut(Client)
+        .poll_transmit_with_socket(now, NonZeroUsize::MIN, &mut delayed_v6_wire)
+        .expect("client must transmit round-1 IPv6 REACH_OUT");
+    let delayed_v6_size = delayed_v6_tx.transmit().size;
+    let delayed_v6_ecn = delayed_v6_tx.transmit().ecn;
+
+    // Round 2 (IPv4): let Server receive REACH_OUT(round=2, v4) first and exhaust its
+    // IPv4 probe retries so `server.current_round() == 2` and retry timer is disarmed.
+    pair.conn_mut(Client)
+        .initiate_nat_traversal_round_for_family(now, false, |_| false)?;
+    pair.drive();
+    let server_challenges_after_v4 = pair.stats(Server).frame_tx.path_challenge;
+
+    // Deliver the delayed round-1 IPv6 REACH_OUT out of order to Server.
+    let server_incoming = pair.network_path(Server, PathId::ZERO)?;
+    let deliver_time = pair.time;
+    let mut response = Vec::new();
+    let Some(crate::DatagramEvent::ConnectionEvent(_, event)) = pair.server.endpoint.handle(
+        deliver_time,
+        server_incoming,
+        delayed_v6_ecn,
+        bytes::BytesMut::from(&delayed_v6_wire[..delayed_v6_size]),
+        &mut response,
+    ) else {
+        panic!("expected authenticated connection event for delayed REACH_OUT");
+    };
+    pair.conn_mut(Server).handle_event(event);
+
+    // Server must send the initial probe AND arm NatTraversalProbeRetry so all retry
+    // attempts fire for the out-of-order IPv6 family round.
+    pair.drive();
+    let v6_probes_sent = pair.stats(Server).frame_tx.path_challenge - server_challenges_after_v4;
+    assert!(
+        v6_probes_sent > 1,
+        "out-of-order family REACH_OUT must arm NatTraversalProbeRetry and send retries, got {v6_probes_sent}"
+    );
+    Ok(())
+}

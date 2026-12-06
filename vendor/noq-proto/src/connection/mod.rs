@@ -4609,7 +4609,9 @@ impl Connection {
                 .get_mut(&path_id)
                 .unwrap()
                 .remove_in_flight(&info);
-            self.path_data_mut(path_id).mtud.on_probe_lost();
+            let path_data = self.path_data_mut(path_id);
+            path_data.congestion.on_packet_discarded(packet);
+            path_data.mtud.on_probe_lost();
             self.path_stats.get_mut(path_id).lost_plpmtud_probes += 1;
         }
     }
@@ -5230,8 +5232,11 @@ impl Connection {
             .paths
             .get_mut(&PathId::ZERO)
             .expect("PathId::ZERO is alive while Initial/Handshake spaces exist");
-        for (_, packet) in sent_packets.into_iter() {
+        for (pn, packet) in sent_packets.into_iter() {
             path.data.remove_in_flight(&packet);
+            if packet.ack_eliciting && packet.size != 0 {
+                path.data.congestion.on_packet_discarded(pn);
+            }
         }
 
         self.set_loss_detection_timer(now, PathId::ZERO)
@@ -6723,8 +6728,15 @@ impl Connection {
                         TransportError::PROTOCOL_VIOLATION(format!("Nat traversal(REACH_OUT): {err}"))
                     })?;
 
-                    if server_state.current_round() > round_before {
-                        // A new round was started, reset the NAT probe retry timer.
+                    if server_state.current_round() > round_before
+                        || (added.is_some()
+                            && self
+                                .timers
+                                .get(Timer::Conn(ConnTimer::NatTraversalProbeRetry))
+                                .is_none())
+                    {
+                        // A new round was started, or an independent-family REACH_OUT added
+                        // an address while the NAT probe retry timer was not armed.
                         if let Some(delay) =
                             self.n0_nat_traversal.retry_delay(self.config.initial_rtt)
                         {
@@ -7010,6 +7022,7 @@ impl Connection {
                 &self.config,
             )
         };
+        new_path_data.status = path.data.status.clone();
         new_path_data.last_observed_addr_report = path.data.last_observed_addr_report.clone();
         if let Some(report) = observed_addr
             && let Some(updated) = new_path_data.update_observed_addr_report(report)

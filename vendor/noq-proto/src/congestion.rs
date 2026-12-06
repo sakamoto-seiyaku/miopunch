@@ -92,6 +92,14 @@ pub trait Controller: Send + Sync + std::fmt::Debug {
     #[allow(unused_variables)]
     fn on_packet_lost(&mut self, lost_bytes: u16, pn: u64, now: Instant) {}
 
+    /// A previously sent packet was discarded without being acknowledged or triggering
+    /// congestion loss (e.g., a lost PLPMTUD probe or a discarded Initial/Handshake space).
+    ///
+    /// Implementations may reclaim internal per-packet tracking entries without altering
+    /// delivery rate, loss counters, or congestion window.
+    #[allow(unused_variables)]
+    fn on_packet_discarded(&mut self, _packet_number: u64) {}
+
     /// Packets were incorrectly deemed lost
     ///
     /// This function is called when all packets that were deemed lost (for instance because

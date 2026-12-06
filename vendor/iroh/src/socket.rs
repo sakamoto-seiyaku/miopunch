@@ -230,6 +230,10 @@ pub(crate) struct EndpointInner {
     runtime: Arc<Runtime>,
     /// Static configuration for the endpoint.
     pub(crate) static_config: StaticConfig,
+    /// Shared QAD observation server map (either explicit or mirrored from `relay_map`).
+    observation_servers: RelayMap,
+    /// Whether `observation_servers` was configured explicitly rather than derived from `relay_map`.
+    explicit_qad_servers: bool,
     #[cfg(not(wasm_browser))]
     local_interfaces_watcher: n0_watcher::Direct<netmon::State>,
 }
@@ -2245,6 +2249,11 @@ impl EndpointInner {
             .test_force_ttl_unavailable();
     }
 
+    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+    pub(crate) fn test_observation_servers(&self) -> RelayMap {
+        self.observation_servers.clone()
+    }
+
     #[cfg(not(wasm_browser))]
     pub(crate) async fn register_udp_traversal(
         &self,
@@ -2754,7 +2763,7 @@ impl EndpointInner {
             sock.clone(),
             port_mapper,
             Arc::new(AsyncMutex::new(net_reporter)),
-            observation_servers,
+            observation_servers.clone(),
             explicit_qad_servers,
             direct_addr_done_tx,
             sock.shutdown.at_close_start.child_token(),
@@ -2803,6 +2812,8 @@ impl EndpointInner {
             qad_client,
             runtime,
             static_config,
+            observation_servers,
+            explicit_qad_servers,
             #[cfg(not(wasm_browser))]
             local_interfaces_watcher,
         })
@@ -2940,6 +2951,18 @@ impl EndpointInner {
         relay: RelayUrl,
         endpoint: Arc<RelayConfig>,
     ) -> Option<Arc<RelayConfig>> {
+        if !self.explicit_qad_servers {
+            if self
+                .static_config
+                .relay_resource_policy
+                .allows(&relay, crate::endpoint::RelayResourceUse::Observation)
+            {
+                self.observation_servers
+                    .insert(relay.clone(), endpoint.clone());
+            } else {
+                self.observation_servers.remove(&relay);
+            }
+        }
         let res = self.relay_map.insert(relay, endpoint);
         self.actor_sender
             .send(ActorMessage::RelayMapChange)
@@ -2949,6 +2972,9 @@ impl EndpointInner {
     }
 
     pub(crate) async fn remove_relay(&self, relay: &RelayUrl) -> Option<Arc<RelayConfig>> {
+        if !self.explicit_qad_servers {
+            self.observation_servers.remove(relay);
+        }
         let res = self.relay_map.remove(relay);
         self.actor_sender
             .send(ActorMessage::RelayMapChange)
@@ -4891,5 +4917,120 @@ mod tests {
 
         // TODO: could remove the addresses again, send, add it back and see it recover.
         // But we don't have that much private access to the RemoteMap.  This will do for now.
+    }
+
+    #[tokio::test]
+    async fn dynamic_relay_updates_sync_implicit_observation_servers_only() -> Result<()> {
+        let allowed_url: RelayUrl = "https://allowed-qad.example.com".parse().unwrap();
+        let denied_url: RelayUrl = "https://denied-qad.example.com".parse().unwrap();
+        let explicit_url: RelayUrl = "https://explicit-qad.example.com".parse().unwrap();
+
+        let make_ep = |observation_servers: Option<RelayMap>,
+                       policy: crate::endpoint::RelayResourcePolicy| async move {
+            let secret_key = SecretKey::generate(&mut rand::rng());
+            let crypto_provider = default_provider();
+            let tls_config = tls::TlsConfig::new(
+                secret_key.clone(),
+                DEFAULT_MAX_TLS_TICKETS,
+                crypto_provider.clone(),
+            );
+            let static_config = StaticConfig {
+                #[cfg(feature = "miopunch-test-hooks")]
+                suppress_member_direct_announcements: false,
+                relay_resource_policy: policy,
+                admission: None,
+                server_config: tls_config.make_server_config(false).unwrap(),
+                client_config: tls_config.make_client_config(false).unwrap(),
+                tls_config,
+                token_key: Arc::new(
+                    RustlsTokenKey::new(&mut rand::rng(), &crypto_provider).unwrap(),
+                ),
+                token_store: Arc::new(noq::TokenMemoryCache::default()),
+                transport_config: QuicTransportConfig::default(),
+            };
+            let server_config = static_config.create_server_config(vec![ALPN.to_vec()]);
+            let opts = Options {
+                transports: vec![TransportConfig::default_ipv4()],
+                secret_key,
+                address_lookup_user_data: None,
+                dns_resolver: DnsResolver::new(),
+                proxy_url: None,
+                server_config,
+                tls_config: CaTlsConfig::default()
+                    .client_config(crypto_provider.clone())
+                    .unwrap(),
+                metrics: Default::default(),
+                hooks: Default::default(),
+                path_selector: Arc::new(BiasedRttPathSelector::default()),
+                connection_path_selector: None,
+                portmapper_config: Default::default(),
+                net_report_config: Default::default(),
+                #[cfg(not(wasm_browser))]
+                qad_tls_config: CaTlsConfig::default()
+                    .client_config(crypto_provider)
+                    .unwrap(),
+                observation_servers,
+                static_config,
+                configured_addrs: Default::default(),
+            };
+            EndpointInner::bind(opts).await
+        };
+
+        // Case 1: Implicit observation servers mirror insert_relay / remove_relay subject to policy.
+        let denied_for_policy = denied_url.clone();
+        let implicit_policy = crate::endpoint::RelayResourcePolicy::new(move |url, use_kind| {
+            !(matches!(use_kind, crate::endpoint::RelayResourceUse::Observation)
+                && *url == denied_for_policy)
+        });
+        let implicit_ep = make_ep(None, implicit_policy).await?;
+        assert!(!implicit_ep.explicit_qad_servers);
+        assert!(implicit_ep.observation_servers.is_empty());
+
+        implicit_ep
+            .insert_relay(allowed_url.clone(), Arc::new(allowed_url.clone().into()))
+            .await;
+        assert!(
+            implicit_ep.observation_servers.contains(&allowed_url),
+            "implicit observation_servers must mirror allowed insert_relay"
+        );
+
+        implicit_ep
+            .insert_relay(denied_url.clone(), Arc::new(denied_url.clone().into()))
+            .await;
+        assert!(
+            !implicit_ep.observation_servers.contains(&denied_url),
+            "implicit observation_servers must respect Observation policy on insert_relay"
+        );
+        assert!(implicit_ep.relay_map.contains(&denied_url));
+
+        implicit_ep.remove_relay(&allowed_url).await;
+        assert!(
+            !implicit_ep.observation_servers.contains(&allowed_url),
+            "implicit observation_servers must mirror remove_relay"
+        );
+        implicit_ep.close().await;
+
+        // Case 2: Explicit observation servers remain untouched across insert_relay / remove_relay.
+        let explicit_map = RelayMap::from_iter([explicit_url.clone()]);
+        let explicit_ep = make_ep(Some(explicit_map), Default::default()).await?;
+        assert!(explicit_ep.explicit_qad_servers);
+        assert!(explicit_ep.observation_servers.contains(&explicit_url));
+
+        explicit_ep
+            .insert_relay(allowed_url.clone(), Arc::new(allowed_url.clone().into()))
+            .await;
+        assert!(
+            !explicit_ep.observation_servers.contains(&allowed_url),
+            "explicit observation_servers must not be modified by insert_relay"
+        );
+
+        explicit_ep.remove_relay(&explicit_url).await;
+        assert!(
+            explicit_ep.observation_servers.contains(&explicit_url),
+            "explicit observation_servers must not be modified by remove_relay"
+        );
+        explicit_ep.close().await;
+
+        Ok(())
     }
 }
