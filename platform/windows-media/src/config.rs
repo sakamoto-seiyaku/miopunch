@@ -295,10 +295,9 @@ pub fn select_hardware_encoder(
             .is_some()
     };
     if capture_adapter_luid != 0 {
-        if let Some(same_adapter) = candidates
-            .iter()
-            .find(|candidate| qualified(candidate) && candidate.adapter_luid == capture_adapter_luid)
-        {
+        if let Some(same_adapter) = candidates.iter().find(|candidate| {
+            qualified(candidate) && candidate.adapter_luid == capture_adapter_luid
+        }) {
             return Some(same_adapter);
         }
     }
@@ -382,10 +381,7 @@ mod tests {
         assert_eq!(parameters.gop, 1800);
         assert_eq!(parameters.bitrate_kbps, 2777);
         assert_eq!(parameters.min_qp, DEFAULT_MIN_QP);
-        assert_eq!(
-            parameters.vbv_buffer_bits,
-            tight_vbv_buffer_bits(2777, 60)
-        );
+        assert_eq!(parameters.vbv_buffer_bits, tight_vbv_buffer_bits(2777, 60));
         assert!(parameters.vbv_buffer_bits >= MIN_VBV_BUFFER_BITS);
 
         // Parsec explicit bitrate stream config at 30 / 60 / 120 FPS.

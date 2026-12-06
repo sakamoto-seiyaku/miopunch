@@ -1,14 +1,19 @@
 use std::collections::BTreeSet;
 
+#[cfg(test)]
 use tokio::sync::watch;
 
-use super::{Codec, MouseButton, ViewerEvent};
+#[cfg(test)]
+use super::Codec;
+use super::{MouseButton, ViewerEvent};
 
+#[cfg(test)]
 pub(super) struct BarCodecChoice {
     codec: Codec,
     nsh_at_choice: watch::Receiver<Option<Codec>>,
 }
 
+#[cfg(test)]
 impl BarCodecChoice {
     pub fn new(codec: Codec, nsh: &watch::Receiver<Option<Codec>>) -> Self {
         let mut nsh_at_choice = nsh.clone();

@@ -8,6 +8,8 @@
 #include <d3d10.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <dxgi1_3.h>
+#include <dxgi1_5.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -69,6 +71,27 @@ typedef struct MioDecoder {
     struct SwsContext *scaler;
     MioSessionInfo info;
 } MioDecoder;
+
+typedef struct MioPresenter {
+    HWND hwnd;
+    AVBufferRef *device;
+    IDXGISwapChain1 *swap_chain;
+    IDXGISwapChain2 *swap_chain2;
+    HANDLE frame_latency_waitable;
+    ID3D11VideoProcessorEnumerator *processor_enum;
+    ID3D11VideoProcessor *processor;
+    uint32_t vp_in_width;
+    uint32_t vp_in_height;
+    uint32_t vp_out_width;
+    uint32_t vp_out_height;
+    uint32_t width;
+    uint32_t height;
+    UINT swap_chain_flags;
+    int allow_tearing;
+    AVFrame *last_frame;
+    MioPresenterInfo info;
+    LARGE_INTEGER qpc_freq;
+} MioPresenter;
 
 typedef struct MioPacketIdentity {
     uint64_t seq;
@@ -194,7 +217,7 @@ static const char *decoder_name(int codec)
     }
 }
 
-uint32_t mio_ffmpeg_bridge_abi(void) { return 2; }
+uint32_t mio_ffmpeg_bridge_abi(void) { return 3; }
 const char *mio_ffmpeg_configuration(void) { return avcodec_configuration(); }
 const char *mio_ffmpeg_license(void) { return avcodec_license(); }
 void mio_buffer_free(void *data) { av_free(data); }
@@ -1061,7 +1084,8 @@ static ID3D11Device *local_hardware_device(char *error, size_t size)
     return device;
 }
 
-void *mio_decoder_open(int codec, MioSessionInfo *info, char *error, size_t size)
+static void *open_decoder_internal(AVBufferRef *shared_device, int codec,
+                                   MioSessionInfo *info, char *error, size_t size)
 {
     MioDecoder *decoder = av_mallocz(sizeof(*decoder));
     if (!decoder) { fail(error, size, "allocate decoder"); return NULL; }
@@ -1079,28 +1103,58 @@ void *mio_decoder_open(int codec, MioSessionInfo *info, char *error, size_t size
             (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) supports_d3d11 = 1;
     }
     if (!supports_d3d11) { fail(error, size, "decoder has no D3D11 hardware configuration"); goto failed; }
-    ID3D11Device *device = local_hardware_device(error, size);
-    if (!device) goto failed;
-    int result = describe_device(device, &decoder->info, error, size);
-    if (result == 0) decoder->device = wrap_device(device, error, size);
-    ID3D11Device_Release(device);
-    if (result < 0 || !decoder->device) goto failed;
+    int result = 0;
+    if (shared_device) {
+        AVD3D11VADeviceContext *d3d = device_context(shared_device);
+        if (!d3d || !d3d->device) {
+            fail(error, size, "shared presenter D3D11VA device context is invalid");
+            goto failed;
+        }
+        result = describe_device(d3d->device, &decoder->info, error, size);
+        if (result < 0) goto failed;
+        decoder->device = av_buffer_ref(shared_device);
+        if (!decoder->device) {
+            fail(error, size, "reference shared D3D11VA device context");
+            goto failed;
+        }
+    } else {
+        ID3D11Device *device = local_hardware_device(error, size);
+        if (!device) goto failed;
+        result = describe_device(device, &decoder->info, error, size);
+        if (result == 0) decoder->device = wrap_device(device, error, size);
+        ID3D11Device_Release(device);
+        if (result < 0 || !decoder->device) goto failed;
+    }
     decoder->codec = avcodec_alloc_context3(implementation);
     if (!decoder->codec) { fail(error, size, "allocate D3D11 decoder context"); goto failed; }
     decoder->codec->hw_device_ctx = av_buffer_ref(decoder->device);
+    if (!decoder->codec->hw_device_ctx) {
+        fail(error, size, "attach shared D3D11VA device context to decoder");
+        goto failed;
+    }
     decoder->codec->get_format = hardware_only_format;
     decoder->codec->thread_count = 1;
     decoder->codec->flags |= AV_CODEC_FLAG_LOW_DELAY | AV_CODEC_FLAG_COPY_OPAQUE;
+    if (shared_device) {
+        /* Reserve spare pool slots so caching the last presented frame for resize re-blit
+           never starves H.264/HEVC/AV1 DPB allocation. */
+        decoder->codec->extra_hw_frames = 2;
+    }
     decoder->codec->pkt_timebase = (AVRational){1, 1000};
     result = avcodec_open2(decoder->codec, implementation, NULL);
     if (result < 0) { fail_av(error, size, "open hardware-only D3D11 decoder", result); goto failed; }
     snprintf(decoder->info.implementation, sizeof(decoder->info.implementation), "%s/d3d11va", implementation->name);
     snprintf(decoder->info.hardware_format, sizeof(decoder->info.hardware_format), "d3d11");
-    *info = decoder->info;
+    if (info) *info = decoder->info;
     return decoder;
 failed:
     mio_decoder_close(decoder);
     return NULL;
+}
+
+void *mio_decoder_open(int codec, MioSessionInfo *info, char *error, size_t size)
+{
+    return open_decoder_internal(NULL, codec, info, error, size);
 }
 
 int mio_decoder_send(void *opaque, const uint8_t *data, size_t data_size,
@@ -1211,4 +1265,693 @@ void mio_decoder_close(void *opaque)
     av_buffer_unref(&decoder->device);
     sws_freeContext(decoder->scaler);
     av_free(decoder);
+}
+
+static int is_device_lost_hr(HRESULT hr)
+{
+    return hr == DXGI_ERROR_DEVICE_REMOVED ||
+           hr == DXGI_ERROR_DEVICE_RESET ||
+           hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+}
+
+static int fail_hr_or_lost(char *error, size_t size, const char *operation, HRESULT hr)
+{
+    fail_hr(error, size, operation, hr);
+    return is_device_lost_hr(hr) ? MIO_ERR_DEVICE_LOST : -1;
+}
+
+static void lock_d3d11(AVD3D11VADeviceContext *d3d)
+{
+    if (d3d && d3d->lock) d3d->lock(d3d->lock_ctx);
+}
+
+static void unlock_d3d11(AVD3D11VADeviceContext *d3d)
+{
+    if (d3d && d3d->unlock) d3d->unlock(d3d->lock_ctx);
+}
+
+static uint32_t qpc_elapsed_us(LARGE_INTEGER start, LARGE_INTEGER end, LARGE_INTEGER freq)
+{
+    if (freq.QuadPart <= 0 || end.QuadPart <= start.QuadPart) return 0;
+    uint64_t ticks = (uint64_t)(end.QuadPart - start.QuadPart);
+    uint64_t us = (ticks * 1000000ULL) / (uint64_t)freq.QuadPart;
+    return us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
+}
+
+static RECT compute_letterbox_rect(uint32_t client_w, uint32_t client_h,
+                                   uint32_t visible_w, uint32_t visible_h)
+{
+    RECT rect = {0, 0, (LONG)client_w, (LONG)client_h};
+    if (client_w == 0 || client_h == 0 || visible_w == 0 || visible_h == 0) {
+        return rect;
+    }
+    uint32_t out_w = client_w;
+    uint32_t out_h = client_h;
+    if ((uint64_t)client_w * (uint64_t)visible_h >= (uint64_t)client_h * (uint64_t)visible_w) {
+        out_h = client_h;
+        out_w = (uint32_t)(((uint64_t)client_h * (uint64_t)visible_w) / (uint64_t)visible_h);
+        if (out_w < 1) out_w = 1;
+        if (out_w > client_w) out_w = client_w;
+    } else {
+        out_w = client_w;
+        out_h = (uint32_t)(((uint64_t)client_w * (uint64_t)visible_h) / (uint64_t)visible_w);
+        if (out_h < 1) out_h = 1;
+        if (out_h > client_h) out_h = client_h;
+    }
+    rect.left = (LONG)((client_w - out_w) / 2);
+    rect.top = (LONG)((client_h - out_h) / 2);
+    rect.right = rect.left + (LONG)out_w;
+    rect.bottom = rect.top + (LONG)out_h;
+    return rect;
+}
+
+static void presenter_release_video_processor(MioPresenter *presenter)
+{
+    if (presenter->processor) {
+        ID3D11VideoProcessor_Release(presenter->processor);
+        presenter->processor = NULL;
+    }
+    if (presenter->processor_enum) {
+        ID3D11VideoProcessorEnumerator_Release(presenter->processor_enum);
+        presenter->processor_enum = NULL;
+    }
+    presenter->vp_in_width = 0;
+    presenter->vp_in_height = 0;
+    presenter->vp_out_width = 0;
+    presenter->vp_out_height = 0;
+}
+
+static void presenter_release_resources(MioPresenter *presenter)
+{
+    av_frame_free(&presenter->last_frame);
+    presenter_release_video_processor(presenter);
+    if (presenter->frame_latency_waitable) {
+        CloseHandle(presenter->frame_latency_waitable);
+        presenter->frame_latency_waitable = NULL;
+    }
+    if (presenter->swap_chain2) {
+        IDXGISwapChain2_Release(presenter->swap_chain2);
+        presenter->swap_chain2 = NULL;
+    }
+    if (presenter->swap_chain) {
+        IDXGISwapChain1_Release(presenter->swap_chain);
+        presenter->swap_chain = NULL;
+    }
+    av_buffer_unref(&presenter->device);
+}
+
+static int presenter_init_device_and_swapchain(MioPresenter *presenter,
+                                               uint32_t width, uint32_t height,
+                                               char *error, size_t size)
+{
+    ID3D11Device *device = local_hardware_device(error, size);
+    if (!device) return -1;
+
+    DXGI_ADAPTER_DESC1 desc;
+    if (inspect_device_desc(device, &desc, error, size) < 0) {
+        ID3D11Device_Release(device);
+        return -1;
+    }
+    if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
+        ID3D11Device_Release(device);
+        return fail(error, size, "a software D3D11 adapter is forbidden");
+    }
+
+    presenter->device = wrap_device(device, error, size);
+    ID3D11Device_Release(device);
+    if (!presenter->device) return -1;
+
+    AVD3D11VADeviceContext *d3d = device_context(presenter->device);
+    if (!d3d || !d3d->device || !d3d->device_context || !d3d->video_device ||
+        !d3d->video_context || !d3d->lock || !d3d->unlock) {
+        return fail(error, size, "D3D11VA device context lacks required video or lock interfaces");
+    }
+
+    IDXGIDevice *dxgi_device = NULL;
+    IDXGIAdapter *adapter = NULL;
+    IDXGIFactory2 *factory2 = NULL;
+    IDXGIFactory5 *factory5 = NULL;
+    HRESULT hr = ID3D11Device_QueryInterface(d3d->device, &IID_IDXGIDevice, (void **)&dxgi_device);
+    if (FAILED(hr) || !dxgi_device) {
+        return fail_hr(error, size, "presenter QueryInterface IDXGIDevice", hr);
+    }
+    hr = IDXGIDevice_GetAdapter(dxgi_device, &adapter);
+    IDXGIDevice_Release(dxgi_device);
+    if (FAILED(hr) || !adapter) {
+        return fail_hr(error, size, "presenter DXGI GetAdapter", hr);
+    }
+    hr = IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory2, (void **)&factory2);
+    IDXGIAdapter_Release(adapter);
+    if (FAILED(hr) || !factory2) {
+        return fail_hr(error, size, "presenter DXGI GetParent IDXGIFactory2", hr);
+    }
+
+    int allow_tearing = 0;
+    if (SUCCEEDED(IDXGIFactory2_QueryInterface(factory2, &IID_IDXGIFactory5, (void **)&factory5)) &&
+        factory5) {
+        BOOL supported = FALSE;
+        if (SUCCEEDED(IDXGIFactory5_CheckFeatureSupport(
+                factory5, DXGI_FEATURE_PRESENT_ALLOW_TEARING, &supported, sizeof(supported))) &&
+            supported) {
+            allow_tearing = 1;
+        }
+        IDXGIFactory5_Release(factory5);
+    }
+
+    uint32_t sc_w = width > 0 ? width : 1;
+    uint32_t sc_h = height > 0 ? height : 1;
+
+    DXGI_SWAP_CHAIN_DESC1 sc_desc;
+    memset(&sc_desc, 0, sizeof(sc_desc));
+    sc_desc.Width = sc_w;
+    sc_desc.Height = sc_h;
+    sc_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sc_desc.Stereo = FALSE;
+    sc_desc.SampleDesc.Count = 1;
+    sc_desc.SampleDesc.Quality = 0;
+    sc_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sc_desc.BufferCount = 2;
+    sc_desc.Scaling = DXGI_SCALING_STRETCH;
+    sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    sc_desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    sc_desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+                    (allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
+
+    hr = IDXGIFactory2_CreateSwapChainForHwnd(
+        factory2, (IUnknown *)d3d->device, presenter->hwnd, &sc_desc, NULL, NULL,
+        &presenter->swap_chain);
+    if (FAILED(hr) && allow_tearing) {
+        allow_tearing = 0;
+        sc_desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        hr = IDXGIFactory2_CreateSwapChainForHwnd(
+            factory2, (IUnknown *)d3d->device, presenter->hwnd, &sc_desc, NULL, NULL,
+            &presenter->swap_chain);
+    }
+    if (SUCCEEDED(hr) && presenter->swap_chain) {
+        IDXGIFactory2_MakeWindowAssociation(
+            factory2, presenter->hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+    }
+    IDXGIFactory2_Release(factory2);
+    if (FAILED(hr) || !presenter->swap_chain) {
+        return fail_hr_or_lost(error, size, "DXGI CreateSwapChainForHwnd", hr);
+    }
+
+    presenter->swap_chain_flags = sc_desc.Flags;
+    presenter->allow_tearing = allow_tearing;
+    presenter->width = width;
+    presenter->height = height;
+
+    hr = IDXGISwapChain1_QueryInterface(
+        presenter->swap_chain, &IID_IDXGISwapChain2, (void **)&presenter->swap_chain2);
+    if (SUCCEEDED(hr) && presenter->swap_chain2) {
+        (void)IDXGISwapChain2_SetMaximumFrameLatency(presenter->swap_chain2, 1);
+        presenter->frame_latency_waitable =
+            IDXGISwapChain2_GetFrameLatencyWaitableObject(presenter->swap_chain2);
+    }
+
+    memset(&presenter->info, 0, sizeof(presenter->info));
+    presenter->info.adapter_luid = luid_to_i64(desc.AdapterLuid);
+    presenter->info.vendor_id = desc.VendorId;
+    presenter->info.device_id = desc.DeviceId;
+    presenter->info.allow_tearing = (uint32_t)allow_tearing;
+    presenter->info.width = width;
+    presenter->info.height = height;
+    WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, presenter->info.adapter_name,
+                        sizeof(presenter->info.adapter_name), NULL, NULL);
+    snprintf(presenter->info.ffmpeg_version, sizeof(presenter->info.ffmpeg_version),
+             "%s", av_version_info());
+    return 0;
+}
+
+static int presenter_ensure_video_processor(MioPresenter *presenter,
+                                            AVD3D11VADeviceContext *d3d,
+                                            uint32_t in_w, uint32_t in_h,
+                                            uint32_t out_w, uint32_t out_h,
+                                            char *error, size_t size)
+{
+    if (presenter->processor && presenter->processor_enum &&
+        presenter->vp_in_width == in_w && presenter->vp_in_height == in_h &&
+        presenter->vp_out_width == out_w && presenter->vp_out_height == out_h) {
+        return 0;
+    }
+    presenter_release_video_processor(presenter);
+
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC content_desc;
+    memset(&content_desc, 0, sizeof(content_desc));
+    content_desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    content_desc.InputFrameRate.Numerator = 60;
+    content_desc.InputFrameRate.Denominator = 1;
+    content_desc.InputWidth = in_w;
+    content_desc.InputHeight = in_h;
+    content_desc.OutputFrameRate.Numerator = 60;
+    content_desc.OutputFrameRate.Denominator = 1;
+    content_desc.OutputWidth = out_w;
+    content_desc.OutputHeight = out_h;
+    content_desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+
+    HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorEnumerator(
+        d3d->video_device, &content_desc, &presenter->processor_enum);
+    if (FAILED(hr) || !presenter->processor_enum) {
+        return fail_hr_or_lost(error, size, "presenter CreateVideoProcessorEnumerator", hr);
+    }
+    hr = ID3D11VideoDevice_CreateVideoProcessor(
+        d3d->video_device, presenter->processor_enum, 0, &presenter->processor);
+    if (FAILED(hr) || !presenter->processor) {
+        presenter_release_video_processor(presenter);
+        return fail_hr_or_lost(error, size, "presenter CreateVideoProcessor", hr);
+    }
+    presenter->vp_in_width = in_w;
+    presenter->vp_in_height = in_h;
+    presenter->vp_out_width = out_w;
+    presenter->vp_out_height = out_h;
+    return 0;
+}
+
+static int presenter_do_present(MioPresenter *presenter, int vsync, char *error, size_t size)
+{
+    UINT sync_interval = vsync ? 1u : 0u;
+    UINT flags = (!vsync && presenter->allow_tearing) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+    HRESULT hr = IDXGISwapChain1_Present(presenter->swap_chain, sync_interval, flags);
+    if (hr == DXGI_ERROR_INVALID_CALL && flags == DXGI_PRESENT_ALLOW_TEARING) {
+        hr = IDXGISwapChain1_Present(presenter->swap_chain, 0u, 0u);
+    }
+    if (FAILED(hr)) {
+        return fail_hr_or_lost(error, size, "DXGI Present", hr);
+    }
+    return 0;
+}
+
+static int presenter_blit_and_present_frame(MioPresenter *presenter, AVFrame *frame,
+                                            int vsync, uint32_t *out_presented,
+                                            uint32_t *out_present_us,
+                                            char *error, size_t size)
+{
+    if (out_presented) *out_presented = 0;
+    if (out_present_us) *out_present_us = 0;
+    if (!presenter || !presenter->swap_chain || !presenter->device) {
+        return fail(error, size, "presenter is not initialized");
+    }
+    if (presenter->width == 0 || presenter->height == 0) {
+        /* Window is minimized or zero-sized; skip present cleanly. */
+        return 0;
+    }
+
+    AVD3D11VADeviceContext *d3d = device_context(presenter->device);
+    ID3D11Texture2D *src_texture = (ID3D11Texture2D *)frame->data[0];
+    UINT array_slice = (UINT)(intptr_t)frame->data[1];
+
+    D3D11_TEXTURE2D_DESC src_desc;
+    ID3D11Texture2D_GetDesc(src_texture, &src_desc);
+    uint32_t coded_w = src_desc.Width;
+    uint32_t coded_h = src_desc.Height;
+    uint32_t vis_w = (frame->width > 0 && (uint32_t)frame->width <= coded_w)
+                         ? (uint32_t)frame->width
+                         : coded_w;
+    uint32_t vis_h = (frame->height > 0 && (uint32_t)frame->height <= coded_h)
+                         ? (uint32_t)frame->height
+                         : coded_h;
+
+    uint32_t crop_l = (frame->crop_left < vis_w) ? (uint32_t)frame->crop_left : 0u;
+    uint32_t crop_t = (frame->crop_top < vis_h) ? (uint32_t)frame->crop_top : 0u;
+    uint32_t crop_r = (frame->crop_right < vis_w && vis_w - (uint32_t)frame->crop_right > crop_l)
+                          ? (vis_w - (uint32_t)frame->crop_right)
+                          : vis_w;
+    uint32_t crop_b = (frame->crop_bottom < vis_h && vis_h - (uint32_t)frame->crop_bottom > crop_t)
+                          ? (vis_h - (uint32_t)frame->crop_bottom)
+                          : vis_h;
+
+    RECT src_rect = {(LONG)crop_l, (LONG)crop_t, (LONG)crop_r, (LONG)crop_b};
+    RECT dst_rect = compute_letterbox_rect(
+        presenter->width, presenter->height, crop_r - crop_l, crop_b - crop_t);
+    RECT target_rect = {0, 0, (LONG)presenter->width, (LONG)presenter->height};
+
+    LARGE_INTEGER t0 = {0}, t1 = {0};
+    QueryPerformanceCounter(&t0);
+
+    /* Wait on frame-latency waitable object OUTSIDE the D3D11VA device lock. */
+    if (presenter->frame_latency_waitable) {
+        WaitForSingleObjectEx(presenter->frame_latency_waitable, 50, TRUE);
+    }
+
+    ID3D11Texture2D *backbuffer = NULL;
+    ID3D11VideoProcessorInputView *in_view = NULL;
+    ID3D11VideoProcessorOutputView *out_view = NULL;
+    int status = 0;
+
+    lock_d3d11(d3d);
+
+    HRESULT hr = IDXGISwapChain1_GetBuffer(
+        presenter->swap_chain, 0, &IID_ID3D11Texture2D, (void **)&backbuffer);
+    if (FAILED(hr) || !backbuffer) {
+        status = fail_hr_or_lost(error, size, "DXGI GetBuffer(0)", hr);
+        goto unlock_cleanup;
+    }
+
+    status = presenter_ensure_video_processor(
+        presenter, d3d, coded_w, coded_h, presenter->width, presenter->height, error, size);
+    if (status < 0) goto unlock_cleanup;
+
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv_desc;
+    memset(&iv_desc, 0, sizeof(iv_desc));
+    iv_desc.FourCC = 0;
+    iv_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    iv_desc.Texture2D.MipSlice = 0;
+    iv_desc.Texture2D.ArraySlice = array_slice;
+    hr = ID3D11VideoDevice_CreateVideoProcessorInputView(
+        d3d->video_device, (ID3D11Resource *)src_texture, presenter->processor_enum,
+        &iv_desc, &in_view);
+    if (FAILED(hr) || !in_view) {
+        status = fail_hr_or_lost(error, size, "presenter CreateVideoProcessorInputView", hr);
+        goto unlock_cleanup;
+    }
+
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov_desc;
+    memset(&ov_desc, 0, sizeof(ov_desc));
+    ov_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    ov_desc.Texture2D.MipSlice = 0;
+    hr = ID3D11VideoDevice_CreateVideoProcessorOutputView(
+        d3d->video_device, (ID3D11Resource *)backbuffer, presenter->processor_enum,
+        &ov_desc, &out_view);
+    if (FAILED(hr) || !out_view) {
+        status = fail_hr_or_lost(error, size, "presenter CreateVideoProcessorOutputView", hr);
+        goto unlock_cleanup;
+    }
+
+    ID3D11VideoContext_VideoProcessorSetStreamFrameFormat(
+        d3d->video_context, presenter->processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+    ID3D11VideoContext_VideoProcessorSetStreamAutoProcessingMode(
+        d3d->video_context, presenter->processor, 0, FALSE);
+
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs;
+    memset(&in_cs, 0, sizeof(in_cs));
+    in_cs.Usage = 0;
+    in_cs.RGB_Range = 0;
+    in_cs.YCbCr_Matrix = 1; /* BT.709 */
+    in_cs.YCbCr_xvYCC = 0;
+    in_cs.Nominal_Range = (frame->color_range == AVCOL_RANGE_JPEG)
+                              ? D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255
+                              : D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+    ID3D11VideoContext_VideoProcessorSetStreamColorSpace(
+        d3d->video_context, presenter->processor, 0, &in_cs);
+
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs;
+    memset(&out_cs, 0, sizeof(out_cs));
+    out_cs.Usage = 0;
+    out_cs.RGB_Range = 0; /* Full range RGB 0-255 */
+    out_cs.YCbCr_Matrix = 1;
+    out_cs.YCbCr_xvYCC = 0;
+    out_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+    ID3D11VideoContext_VideoProcessorSetOutputColorSpace(
+        d3d->video_context, presenter->processor, &out_cs);
+
+    D3D11_VIDEO_COLOR bg_black;
+    memset(&bg_black, 0, sizeof(bg_black));
+    bg_black.RGBA.R = 0.0f;
+    bg_black.RGBA.G = 0.0f;
+    bg_black.RGBA.B = 0.0f;
+    bg_black.RGBA.A = 1.0f;
+    ID3D11VideoContext_VideoProcessorSetOutputBackgroundColor(
+        d3d->video_context, presenter->processor, FALSE, &bg_black);
+    ID3D11VideoContext_VideoProcessorSetOutputAlphaFillMode(
+        d3d->video_context, presenter->processor,
+        D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE_OPAQUE, 0);
+
+    ID3D11VideoContext_VideoProcessorSetStreamSourceRect(
+        d3d->video_context, presenter->processor, 0, TRUE, &src_rect);
+    ID3D11VideoContext_VideoProcessorSetStreamDestRect(
+        d3d->video_context, presenter->processor, 0, TRUE, &dst_rect);
+    ID3D11VideoContext_VideoProcessorSetOutputTargetRect(
+        d3d->video_context, presenter->processor, TRUE, &target_rect);
+
+    D3D11_VIDEO_PROCESSOR_STREAM stream;
+    memset(&stream, 0, sizeof(stream));
+    stream.Enable = TRUE;
+    stream.OutputIndex = 0;
+    stream.InputFrameOrField = 0;
+    stream.pInputSurface = in_view;
+
+    hr = ID3D11VideoContext_VideoProcessorBlt(
+        d3d->video_context, presenter->processor, out_view, 0, 1, &stream);
+    if (FAILED(hr)) {
+        status = fail_hr_or_lost(error, size, "presenter VideoProcessorBlt", hr);
+    }
+
+unlock_cleanup:
+    /* Release per-frame views and backbuffer before unlocking and calling Present. */
+    if (in_view) ID3D11VideoProcessorInputView_Release(in_view);
+    if (out_view) ID3D11VideoProcessorOutputView_Release(out_view);
+    if (backbuffer) ID3D11Texture2D_Release(backbuffer);
+    unlock_d3d11(d3d);
+
+    if (status < 0) return status;
+
+    status = presenter_do_present(presenter, vsync, error, size);
+    if (status < 0) return status;
+
+    QueryPerformanceCounter(&t1);
+    if (out_presented) *out_presented = 1;
+    if (out_present_us) *out_present_us = qpc_elapsed_us(t0, t1, presenter->qpc_freq);
+    return 0;
+}
+
+void *mio_presenter_open(void *hwnd, uint32_t width, uint32_t height,
+                         MioPresenterInfo *info, char *error, size_t size)
+{
+    if (!hwnd) {
+        fail(error, size, "presenter requires a valid top-level HWND");
+        return NULL;
+    }
+    MioPresenter *presenter = av_mallocz(sizeof(*presenter));
+    if (!presenter) {
+        fail(error, size, "allocate D3D11 presenter");
+        return NULL;
+    }
+    presenter->hwnd = (HWND)hwnd;
+    QueryPerformanceFrequency(&presenter->qpc_freq);
+    if (presenter_init_device_and_swapchain(presenter, width, height, error, size) < 0) {
+        mio_presenter_close(presenter);
+        return NULL;
+    }
+    if (info) *info = presenter->info;
+    return presenter;
+}
+
+int mio_presenter_resize(void *opaque, uint32_t width, uint32_t height,
+                         char *error, size_t size)
+{
+    MioPresenter *presenter = opaque;
+    if (!presenter || !presenter->swap_chain || !presenter->device) {
+        return fail(error, size, "presenter is not initialized");
+    }
+    if (width == 0 || height == 0) {
+        presenter->width = 0;
+        presenter->height = 0;
+        presenter->info.width = 0;
+        presenter->info.height = 0;
+        return 0;
+    }
+    if (presenter->width == width && presenter->height == height) {
+        return 0;
+    }
+
+    AVD3D11VADeviceContext *d3d = device_context(presenter->device);
+    lock_d3d11(d3d);
+    presenter_release_video_processor(presenter);
+    HRESULT hr = IDXGISwapChain1_ResizeBuffers(
+        presenter->swap_chain, 0, width, height, DXGI_FORMAT_UNKNOWN,
+        presenter->swap_chain_flags);
+    unlock_d3d11(d3d);
+    if (FAILED(hr)) {
+        return fail_hr_or_lost(error, size, "DXGI ResizeBuffers", hr);
+    }
+    presenter->width = width;
+    presenter->height = height;
+    presenter->info.width = width;
+    presenter->info.height = height;
+    return 0;
+}
+
+int mio_presenter_clear(void *opaque, int vsync, char *error, size_t size)
+{
+    MioPresenter *presenter = opaque;
+    if (!presenter || !presenter->swap_chain || !presenter->device) {
+        return fail(error, size, "presenter is not initialized");
+    }
+    if (presenter->width == 0 || presenter->height == 0) {
+        return 0;
+    }
+
+    AVD3D11VADeviceContext *d3d = device_context(presenter->device);
+    if (presenter->frame_latency_waitable) {
+        WaitForSingleObjectEx(presenter->frame_latency_waitable, 50, TRUE);
+    }
+
+    ID3D11Texture2D *backbuffer = NULL;
+    ID3D11RenderTargetView *rtv = NULL;
+    int status = 0;
+
+    lock_d3d11(d3d);
+    HRESULT hr = IDXGISwapChain1_GetBuffer(
+        presenter->swap_chain, 0, &IID_ID3D11Texture2D, (void **)&backbuffer);
+    if (FAILED(hr) || !backbuffer) {
+        status = fail_hr_or_lost(error, size, "presenter clear GetBuffer(0)", hr);
+        goto unlock_clear;
+    }
+    hr = ID3D11Device_CreateRenderTargetView(
+        d3d->device, (ID3D11Resource *)backbuffer, NULL, &rtv);
+    if (FAILED(hr) || !rtv) {
+        status = fail_hr_or_lost(error, size, "presenter clear CreateRenderTargetView", hr);
+        goto unlock_clear;
+    }
+    static const FLOAT black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    ID3D11DeviceContext_ClearRenderTargetView(d3d->device_context, rtv, black);
+
+unlock_clear:
+    if (rtv) ID3D11RenderTargetView_Release(rtv);
+    if (backbuffer) ID3D11Texture2D_Release(backbuffer);
+    unlock_d3d11(d3d);
+
+    if (status < 0) return status;
+    return presenter_do_present(presenter, vsync, error, size);
+}
+
+int mio_presenter_present_last(void *opaque, int vsync, char *error, size_t size)
+{
+    MioPresenter *presenter = opaque;
+    if (!presenter || !presenter->swap_chain || !presenter->device) {
+        return fail(error, size, "presenter is not initialized");
+    }
+    if (presenter->width == 0 || presenter->height == 0) {
+        return 0;
+    }
+    if (presenter->last_frame) {
+        uint32_t presented = 0;
+        uint32_t present_us = 0;
+        return presenter_blit_and_present_frame(
+            presenter, presenter->last_frame, vsync, &presented, &present_us, error, size);
+    }
+    return mio_presenter_clear(presenter, vsync, error, size);
+}
+
+int mio_presenter_recover(void *opaque, uint32_t width, uint32_t height,
+                          MioPresenterInfo *info, char *error, size_t size)
+{
+    MioPresenter *presenter = opaque;
+    if (!presenter || !presenter->hwnd) {
+        return fail(error, size, "presenter cannot recover without an HWND");
+    }
+    presenter_release_resources(presenter);
+    if (presenter_init_device_and_swapchain(presenter, width, height, error, size) < 0) {
+        return -1;
+    }
+    if (info) *info = presenter->info;
+    return 0;
+}
+
+void mio_presenter_close(void *opaque)
+{
+    MioPresenter *presenter = opaque;
+    if (!presenter) return;
+    presenter_release_resources(presenter);
+    av_free(presenter);
+}
+
+void *mio_decoder_open_with_presenter(void *presenter_opaque, int codec,
+                                      MioSessionInfo *info, char *error, size_t size)
+{
+    MioPresenter *presenter = presenter_opaque;
+    if (!presenter || !presenter->device) {
+        fail(error, size, "presenter has no initialized shared D3D11VA device context");
+        return NULL;
+    }
+    return open_decoder_internal(presenter->device, codec, info, error, size);
+}
+
+int mio_decoder_receive_present(void *decoder_opaque, void *presenter_opaque,
+                                int vsync, MioPresentResult *output,
+                                MioSessionInfo *info, char *error, size_t size)
+{
+    MioDecoder *decoder = decoder_opaque;
+    MioPresenter *presenter = presenter_opaque;
+    if (!decoder || !presenter || !presenter->device) {
+        return fail(error, size, "decoder or presenter is not initialized");
+    }
+    memset(output, 0, sizeof(*output));
+
+    AVFrame *hardware = av_frame_alloc();
+    if (!hardware) {
+        return fail(error, size, "allocate hardware decoded frame");
+    }
+    int result = avcodec_receive_frame(decoder->codec, hardware);
+    if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) {
+        av_frame_free(&hardware);
+        return 1;
+    }
+    if (result < 0) {
+        av_frame_free(&hardware);
+        return fail_av(error, size, "receive hardware decoded frame", result);
+    }
+    if (hardware->format != AV_PIX_FMT_D3D11 || !hardware->hw_frames_ctx || !hardware->data[0]) {
+        av_frame_free(&hardware);
+        return fail(error, size, "decoder returned a software or non-D3D11 frame; forbidden");
+    }
+    if (!hardware->opaque_ref || hardware->opaque_ref->size != sizeof(MioPacketIdentity)) {
+        av_frame_free(&hardware);
+        return fail(error, size, "decoder did not preserve the access-unit sequence identity");
+    }
+
+    MioPacketIdentity identity;
+    memcpy(&identity, hardware->opaque_ref->data, sizeof(identity));
+    ID3D11Texture2D *texture = (ID3D11Texture2D *)hardware->data[0];
+    D3D11_TEXTURE2D_DESC desc;
+    ID3D11Texture2D_GetDesc(texture, &desc);
+
+    ID3D11Device *actual = NULL;
+    ID3D11Texture2D_GetDevice(texture, &actual);
+    ID3D11Device *expected_device = device_context(presenter->device)->device;
+    int same_device = (actual == expected_device);
+    if (actual) ID3D11Device_Release(actual);
+    if (!same_device) {
+        av_frame_free(&hardware);
+        return fail(error, size, "decoded D3D11 texture does not match presenter shared device");
+    }
+
+    AVHWFramesContext *frame_context = (AVHWFramesContext *)hardware->hw_frames_ctx->data;
+    output->seq = identity.seq;
+    output->pts_ms = identity.pts_ms;
+    output->visible_width = hardware->width > 0 ? (uint32_t)hardware->width : desc.Width;
+    output->visible_height = hardware->height > 0 ? (uint32_t)hardware->height : desc.Height;
+    output->coded_width = desc.Width;
+    output->coded_height = desc.Height;
+    output->hardware.adapter_luid = decoder->info.adapter_luid;
+    output->hardware.texture_width = desc.Width;
+    output->hardware.texture_height = desc.Height;
+    output->hardware.visible_width = output->visible_width;
+    output->hardware.visible_height = output->visible_height;
+    snprintf(output->hardware.format, sizeof(output->hardware.format), "d3d11/%s",
+             av_get_pix_fmt_name(frame_context->sw_format));
+
+    uint32_t presented = 0;
+    uint32_t present_us = 0;
+    int status = presenter_blit_and_present_frame(
+        presenter, hardware, vsync, &presented, &present_us, error, size);
+    if (status < 0) {
+        av_frame_free(&hardware);
+        return status;
+    }
+
+    /* Cache last presented hardware frame so WM_SIZE re-blits immediately without black flash. */
+    av_frame_free(&presenter->last_frame);
+    presenter->last_frame = hardware;
+
+    output->presented = presented;
+    output->present_us = present_us;
+    decoder->info.visible_width = output->visible_width;
+    decoder->info.visible_height = output->visible_height;
+    decoder->info.coded_width = (uint32_t)decoder->codec->coded_width;
+    decoder->info.coded_height = (uint32_t)decoder->codec->coded_height;
+    snprintf(decoder->info.hardware_format, sizeof(decoder->info.hardware_format), "%s",
+             output->hardware.format);
+    if (info) *info = decoder->info;
+    return 0;
 }

@@ -54,13 +54,20 @@ impl<T> Presentation<T> {
 
     pub fn painted(&mut self, generation: u64, picture: Arc<T>) -> bool {
         if generation != self.generation
-            || self.shown.as_ref().is_some_and(|shown| Arc::ptr_eq(shown, &picture))
+            || self
+                .shown
+                .as_ref()
+                .is_some_and(|shown| Arc::ptr_eq(shown, &picture))
         {
             return false;
         }
         // The decoder may have queued a newer picture during the blit. Keep
         // it pending and acknowledge only the picture GDI actually drew.
-        if self.pending.as_ref().is_some_and(|pending| Arc::ptr_eq(pending, &picture)) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| Arc::ptr_eq(pending, &picture))
+        {
             self.pending = None;
         }
         self.shown = Some(picture);

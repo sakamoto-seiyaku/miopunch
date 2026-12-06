@@ -1,0 +1,278 @@
+//! Persisted desktop-stream viewer preferences and bidirectional sync store.
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+
+use super::{Codec, EncodeResolutionCap, MaxBitrate, StreamSettings, TargetFps};
+
+pub const VIEWER_PREFS_FILE_NAME: &str = "desktop-stream-viewer-prefs.json";
+
+/// Persisted viewer-side desktop stream preferences stored atomically in
+/// `<data_dir>/desktop-stream-viewer-prefs.json`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewerPrefs {
+    pub codec: Codec,
+    pub resolution_cap: EncodeResolutionCap,
+    pub target_fps: TargetFps,
+    pub max_bitrate: MaxBitrate,
+    pub vsync: bool,
+    pub hide_floating_button: bool,
+}
+
+impl Default for ViewerPrefs {
+    fn default() -> Self {
+        Self {
+            codec: Codec::Av1,
+            resolution_cap: EncodeResolutionCap::Original,
+            target_fps: TargetFps::Fps60,
+            max_bitrate: MaxBitrate::Mbps10,
+            vsync: true,
+            hide_floating_button: false,
+        }
+    }
+}
+
+impl ViewerPrefs {
+    pub fn stream_settings(self) -> StreamSettings {
+        StreamSettings {
+            codec: self.codec,
+            resolution_cap: self.resolution_cap,
+            target_fps: self.target_fps,
+            max_bitrate: self.max_bitrate,
+        }
+    }
+
+    pub fn with_stream_settings(mut self, settings: StreamSettings) -> Self {
+        self.codec = settings.codec;
+        self.resolution_cap = settings.resolution_cap;
+        self.target_fps = settings.target_fps;
+        self.max_bitrate = settings.max_bitrate;
+        self
+    }
+
+    pub fn path_in(data_dir: &Path) -> PathBuf {
+        data_dir.join(VIEWER_PREFS_FILE_NAME)
+    }
+
+    /// Loads preferences from `<data_dir>/desktop-stream-viewer-prefs.json`.
+    /// Missing, unreadable, or corrupt files safely fall back to defaults.
+    pub fn load(data_dir: &Path) -> Self {
+        let path = Self::path_in(data_dir);
+        let Ok(bytes) = fs::read(&path) else {
+            return Self::default();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    /// Persists preferences atomically to `<data_dir>/desktop-stream-viewer-prefs.json`.
+    pub fn save(&self, data_dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(data_dir)?;
+        let mut bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        bytes.push(b'\n');
+        crate::native_files::write_private_atomic(&Self::path_in(data_dir), &bytes)
+    }
+}
+
+struct ViewerPrefsStoreInner {
+    data_dir: Option<PathBuf>,
+    rev: u64,
+    prefs: ViewerPrefs,
+}
+
+/// Thread-safe, revision-tracked preference store shared between the NSH panel
+/// and the live viewer window/overlay so edits from either surface apply
+/// immediately without echo loops and persist across restarts.
+#[derive(Clone)]
+pub struct ViewerPrefsStore {
+    inner: Arc<Mutex<ViewerPrefsStoreInner>>,
+    tx: watch::Sender<(u64, ViewerPrefs)>,
+}
+
+impl ViewerPrefsStore {
+    pub fn open(data_dir: PathBuf) -> Self {
+        let prefs = ViewerPrefs::load(&data_dir);
+        let (tx, _) = watch::channel((0, prefs));
+        Self {
+            inner: Arc::new(Mutex::new(ViewerPrefsStoreInner {
+                data_dir: Some(data_dir),
+                rev: 0,
+                prefs,
+            })),
+            tx,
+        }
+    }
+
+    pub fn in_memory(initial: ViewerPrefs) -> Self {
+        let (tx, _) = watch::channel((0, initial));
+        Self {
+            inner: Arc::new(Mutex::new(ViewerPrefsStoreInner {
+                data_dir: None,
+                rev: 0,
+                prefs: initial,
+            })),
+            tx,
+        }
+    }
+
+    pub fn current(&self) -> ViewerPrefs {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .prefs
+    }
+
+    pub fn current_with_rev(&self) -> (u64, ViewerPrefs) {
+        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        (guard.rev, guard.prefs)
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<(u64, ViewerPrefs)> {
+        self.tx.subscribe()
+    }
+
+    pub fn update(&self, mutate: impl FnOnce(&mut ViewerPrefs)) -> io::Result<(u64, ViewerPrefs)> {
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let mut next = guard.prefs;
+        mutate(&mut next);
+        if next == guard.prefs {
+            return Ok((guard.rev, guard.prefs));
+        }
+        guard.rev = guard.rev.saturating_add(1);
+        guard.prefs = next;
+        self.tx.send_replace((guard.rev, next));
+        if let Some(dir) = guard.data_dir.as_deref() {
+            next.save(dir)?;
+        }
+        Ok((guard.rev, next))
+    }
+
+    pub fn set(&self, next: ViewerPrefs) -> io::Result<(u64, ViewerPrefs)> {
+        self.update(|prefs| *prefs = next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewer_prefs_defaults_match_spec() {
+        let defaults = ViewerPrefs::default();
+        assert_eq!(defaults.codec, Codec::Av1);
+        assert_eq!(defaults.resolution_cap, EncodeResolutionCap::Original);
+        assert_eq!(defaults.target_fps, TargetFps::Fps60);
+        assert_eq!(defaults.max_bitrate, MaxBitrate::Mbps10);
+        assert!(defaults.vsync);
+        assert!(!defaults.hide_floating_button);
+        assert_eq!(defaults.stream_settings(), StreamSettings::default());
+    }
+
+    #[test]
+    fn viewer_prefs_atomic_save_reload_and_overwrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = ViewerPrefs {
+            codec: Codec::Hevc,
+            resolution_cap: EncodeResolutionCap::P1080,
+            target_fps: TargetFps::Fps120,
+            max_bitrate: MaxBitrate::Mbps30,
+            vsync: false,
+            hide_floating_button: true,
+        };
+        first.save(dir.path()).expect("save first prefs");
+        assert_eq!(ViewerPrefs::load(dir.path()), first);
+
+        let second = ViewerPrefs {
+            codec: Codec::H264,
+            resolution_cap: EncodeResolutionCap::P720,
+            target_fps: TargetFps::Fps30,
+            max_bitrate: MaxBitrate::Auto,
+            vsync: true,
+            hide_floating_button: false,
+        };
+        second.save(dir.path()).expect("overwrite prefs atomically");
+        assert_eq!(ViewerPrefs::load(dir.path()), second);
+
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .expect("read_dir")
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0], VIEWER_PREFS_FILE_NAME);
+    }
+
+    #[test]
+    fn viewer_prefs_corrupt_missing_and_partial_files_fallback_safely() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Missing file -> defaults
+        assert_eq!(ViewerPrefs::load(dir.path()), ViewerPrefs::default());
+
+        // Corrupt JSON -> defaults
+        let path = ViewerPrefs::path_in(dir.path());
+        fs::write(&path, b"{not-valid-json").expect("write corrupt");
+        assert_eq!(ViewerPrefs::load(dir.path()), ViewerPrefs::default());
+
+        // Wrong field types -> defaults
+        fs::write(&path, br#"{"vsync": "nope", "codec": 123}"#).expect("write wrong types");
+        assert_eq!(ViewerPrefs::load(dir.path()), ViewerPrefs::default());
+
+        // Partial JSON -> specified fields preserved, missing fields default
+        fs::write(&path, br#"{"vsync": false, "max_bitrate": "mbps20"}"#).expect("write partial");
+        let loaded = ViewerPrefs::load(dir.path());
+        assert!(!loaded.vsync);
+        assert_eq!(loaded.max_bitrate, MaxBitrate::Mbps20);
+        assert_eq!(loaded.codec, Codec::Av1);
+        assert_eq!(loaded.resolution_cap, EncodeResolutionCap::Original);
+        assert_eq!(loaded.target_fps, TargetFps::Fps60);
+        assert!(!loaded.hide_floating_button);
+    }
+
+    #[test]
+    fn viewer_prefs_store_persists_and_broadcasts_revisions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ViewerPrefsStore::open(dir.path().to_path_buf());
+        let mut rx = store.subscribe();
+        assert_eq!(store.current(), ViewerPrefs::default());
+
+        let (rev1, updated) = store
+            .update(|p| {
+                p.codec = Codec::Hevc;
+                p.vsync = false;
+                p.hide_floating_button = true;
+            })
+            .expect("update store");
+        assert_eq!(rev1, 1);
+        assert_eq!(*rx.borrow_and_update(), (1, updated));
+
+        // No-op update does not bump revision.
+        let (rev_same, _) = store.set(updated).expect("noop set");
+        assert_eq!(rev_same, 1);
+
+        // Fresh store opened from disk restores persisted prefs.
+        let reopened = ViewerPrefsStore::open(dir.path().to_path_buf());
+        assert_eq!(reopened.current(), updated);
+    }
+
+    #[test]
+    fn viewer_prefs_store_updates_before_subscribe_are_visible_to_late_subscribers() {
+        let store = ViewerPrefsStore::in_memory(ViewerPrefs::default());
+        // Update while there are zero active subscribers (e.g. before viewer opens).
+        let (rev, updated) = store
+            .update(|p| {
+                p.codec = Codec::H264;
+                p.vsync = false;
+            })
+            .expect("update without subscribers");
+        assert_eq!(rev, 1);
+        assert_eq!(updated.codec, Codec::H264);
+
+        let mut late_rx = store.subscribe();
+        assert_eq!(*late_rx.borrow_and_update(), (1, updated));
+    }
+}

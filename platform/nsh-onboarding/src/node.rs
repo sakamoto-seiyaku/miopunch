@@ -7,11 +7,12 @@ use miopunch_native_probe::{
     native_client::{ClientError, ClientInvitation, DeviceAlias, NativeClient},
     native_pairing::NativePairing,
 };
-use p2panda_auth::Access;
 #[cfg(any(windows, test))]
 use miopunch_native_probe::{
-    management_auth::NetworkAnchor, native_client::{EndpointId, LinkThroughputMode},
+    management_auth::NetworkAnchor,
+    native_client::{EndpointId, LinkThroughputMode},
 };
+use p2panda_auth::Access;
 use std::{
     net::Ipv4Addr,
     path::PathBuf,
@@ -260,6 +261,13 @@ impl Controller {
     ) -> Self {
         #[cfg(any(windows, test))]
         let links = crate::links::Controller::start(&base, &state);
+        #[cfg(windows)]
+        let desktop_stream = crate::desktop_stream::Controller::new(&base);
+        #[cfg(windows)]
+        {
+            let mut snapshot = state.lock().expect("onboarding view state");
+            desktop_stream.seed_view(&mut snapshot.desktop_stream);
+        }
         Self {
             path: base.join("node"),
             state,
@@ -274,7 +282,7 @@ impl Controller {
             #[cfg(windows)]
             desktop_input_error: false,
             #[cfg(windows)]
-            desktop_stream: Default::default(),
+            desktop_stream,
             #[cfg(any(windows, test))]
             links,
             lease: None,
@@ -361,20 +369,26 @@ impl Controller {
             #[cfg(any(windows, test))]
             Action::StartPing(network, peer) => {
                 let client = self.client.clone().ok_or("节点尚未打开")?;
-                self.links.start_ping(client, self.state.clone(), network, peer);
+                self.links
+                    .start_ping(client, self.state.clone(), network, peer);
             }
             #[cfg(any(windows, test))]
             Action::StopPing(network, peer) => self.links.stop_ping(&self.state, network, peer),
             #[cfg(any(windows, test))]
             Action::StartThroughput(network, peer, mode) => {
                 let client = self.client.clone().ok_or("节点尚未打开")?;
-                self.links.start_throughput(client, self.state.clone(), network, peer, mode);
+                self.links
+                    .start_throughput(client, self.state.clone(), network, peer, mode);
             }
             #[cfg(any(windows, test))]
-            Action::StopThroughput(network, peer) => self.links.stop_throughput(&self.state, network, peer),
+            Action::StopThroughput(network, peer) => {
+                self.links.stop_throughput(&self.state, network, peer)
+            }
             #[cfg(any(windows, test))]
             Action::MemberDataRelayEnabled(enabled) => {
-                self.client()?.set_member_data_relay_enabled(enabled).await?;
+                self.client()?
+                    .set_member_data_relay_enabled(enabled)
+                    .await?;
             }
             Action::Create(name) => {
                 let alias = optional_alias(&name)?;
@@ -660,7 +674,9 @@ impl Controller {
 
     #[cfg(windows)]
     async fn refresh_stream(&mut self) {
-        let Some(client) = self.client.as_ref() else { return };
+        let Some(client) = self.client.as_ref() else {
+            return;
+        };
         let (ready, previous) = {
             let state = self.state.lock().expect("onboarding view state");
             (state.stage == Stage::Ready, state.desktop_stream.clone())

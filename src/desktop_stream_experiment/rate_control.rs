@@ -323,8 +323,7 @@ impl CongestionRateController {
         }
 
         let rel_delta = relative_delta(self.applied_bitrate_kbps, target_kbps);
-        let hits_boundary =
-            target_kbps == MIN_BITRATE_KBPS || target_kbps == self.ceiling_kbps;
+        let hits_boundary = target_kbps == MIN_BITRATE_KBPS || target_kbps == self.ceiling_kbps;
 
         if supports_inplace_bitrate {
             if self
@@ -470,13 +469,8 @@ mod tests {
             target_fps: TargetFps::Fps120,
             max_bitrate: MaxBitrate::Mbps10,
         };
-        let mut rc = CongestionRateController::new(
-            settings,
-            1920,
-            1080,
-            Some(MemberPathKind::Direct),
-            t0,
-        );
+        let mut rc =
+            CongestionRateController::new(settings, 1920, 1080, Some(MemberPathKind::Direct), t0);
         assert_eq!(rc.target_bitrate_kbps(), 10_000);
         assert_eq!(rc.effective_fps(), TargetFps::Fps120);
 
@@ -520,13 +514,8 @@ mod tests {
             target_fps: TargetFps::Fps60,
             max_bitrate: MaxBitrate::Mbps10,
         };
-        let mut rc = CongestionRateController::new(
-            settings,
-            1920,
-            1080,
-            Some(MemberPathKind::Direct),
-            t0,
-        );
+        let mut rc =
+            CongestionRateController::new(settings, 1920, 1080, Some(MemberPathKind::Direct), t0);
 
         // Establish 10 ms baseline RTT.
         let mut t = t0 + Duration::from_millis(200);
@@ -622,13 +611,8 @@ mod tests {
             target_fps: TargetFps::Fps60,
             max_bitrate: MaxBitrate::Mbps10,
         };
-        let mut rc = CongestionRateController::new(
-            settings,
-            1920,
-            1080,
-            Some(MemberPathKind::Direct),
-            t0,
-        );
+        let mut rc =
+            CongestionRateController::new(settings, 1920, 1080, Some(MemberPathKind::Direct), t0);
 
         // Single congestion drops 10_000 -> 7_000 (30% delta).
         let t1 = t0 + Duration::from_millis(500);
@@ -695,13 +679,8 @@ mod tests {
     fn user_settings_change_bypasses_cooldown_and_applies_immediately() {
         let t0 = Instant::now();
         let initial = StreamSettings::with_codec(Codec::Av1);
-        let mut rc = CongestionRateController::new(
-            initial,
-            1920,
-            1080,
-            Some(MemberPathKind::Direct),
-            t0,
-        );
+        let mut rc =
+            CongestionRateController::new(initial, 1920, 1080, Some(MemberPathKind::Direct), t0);
         let t1 = t0 + Duration::from_millis(100);
         let updated = StreamSettings {
             codec: Codec::Av1,
@@ -731,13 +710,8 @@ mod tests {
     fn noop_settings_update_clears_immediate_flag_and_does_not_bypass_cooldown() {
         let t0 = Instant::now();
         let initial = StreamSettings::with_codec(Codec::Av1);
-        let mut rc = CongestionRateController::new(
-            initial,
-            1920,
-            1080,
-            Some(MemberPathKind::Direct),
-            t0,
-        );
+        let mut rc =
+            CongestionRateController::new(initial, 1920, 1080, Some(MemberPathKind::Direct), t0);
         // Applying identical bitrate/FPS settings must clear `force_immediate_apply`.
         let t1 = t0 + Duration::from_millis(100);
         let same_rate = StreamSettings {
@@ -765,13 +739,8 @@ mod tests {
             target_fps: TargetFps::Fps60,
             max_bitrate: MaxBitrate::Mbps10,
         };
-        let mut rc = CongestionRateController::new(
-            settings,
-            1920,
-            1080,
-            Some(MemberPathKind::Direct),
-            t0,
-        );
+        let mut rc =
+            CongestionRateController::new(settings, 1920, 1080, Some(MemberPathKind::Direct), t0);
 
         // Drop 10_000 -> 7_000, apply at t1 = t0 + REOPEN_COOLDOWN.
         let t1 = t0 + REOPEN_COOLDOWN;

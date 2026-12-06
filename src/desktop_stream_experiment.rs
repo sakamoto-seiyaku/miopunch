@@ -62,9 +62,19 @@ pub use rate_control::{
     tight_vbv_buffer_bits,
 };
 
+pub mod viewer_overlay;
+pub mod viewer_prefs;
+pub use viewer_overlay::{
+    ButtonTone, OverlayAction, OverlayButton, OverlayDisplay, OverlayHit, OverlayLabel,
+    OverlayLayout, OverlayState, PixelRect, PresentParams, apply_overlay_hit,
+    format_overlay_telemetry, letterbox_rect, normalize_video_point, present_params,
+    source_crop_rect,
+};
+pub use viewer_prefs::{VIEWER_PREFS_FILE_NAME, ViewerPrefs, ViewerPrefsStore};
+
 #[cfg(windows)]
 mod playback_status;
-#[cfg(any(windows, test))]
+#[cfg(test)]
 mod presentation;
 #[cfg(test)]
 mod session_tests;
@@ -91,7 +101,10 @@ pub use windows_control::WindowsInputSession;
 #[cfg(windows)]
 pub use windows_media::WindowsMedia;
 #[cfg(windows)]
-pub use windows_player::{DecodedPicture, WindowsVideoDecoder, play_windows_view};
+pub use windows_player::{
+    DecodedPicture, PresentedPicture, WindowsVideoDecoder, WindowsVideoPresenter,
+    WindowsZeroCopyDecoder, play_windows_view,
+};
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 const MEDIA_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -264,7 +277,10 @@ fn remote_stream_error(error: io::Error) -> io::Error {
         ),
         Some(STOP_BUSY) => io::Error::new(
             io::ErrorKind::WouldBlock,
-            RemoteIssue(StreamIssue::Busy, "desktop sharing already has an active viewer"),
+            RemoteIssue(
+                StreamIssue::Busy,
+                "desktop sharing already has an active viewer",
+            ),
         ),
         Some(STOP_HOST_ERROR) => io::Error::other(RemoteIssue(
             StreamIssue::HostFailed,
@@ -400,11 +416,7 @@ struct MotionFence {
 }
 
 impl MotionFence {
-    fn new(
-        peer_bytes: [u8; 32],
-        session_id: u64,
-        motion_tx: mpsc::Sender<(u16, u16)>,
-    ) -> Self {
+    fn new(peer_bytes: [u8; 32], session_id: u64, motion_tx: mpsc::Sender<(u16, u16)>) -> Self {
         Self {
             inner: Mutex::new(MotionFenceState {
                 peer_bytes,
@@ -744,7 +756,9 @@ impl HostSession {
         });
         tokio::time::timeout(OPEN_TIMEOUT, self.control_tx.write_control(&handshake))
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "desktop stream ready timed out"))??;
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "desktop stream ready timed out")
+            })??;
 
         let initial_header = MediaHeader {
             session_id: self.session_id,
@@ -760,7 +774,9 @@ impl HostSession {
             wire::write_media_frame(&mut initial_writer.writer, &first_frame),
         )
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "initial desktop frame timed out"))??;
+        .map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, "initial desktop frame timed out")
+        })??;
         self.motion_fence.mark_first_frame_sent(1);
 
         let session_done = CancellationToken::new();
@@ -1396,14 +1412,27 @@ async fn open_media_stream(
     connection: &MemberConnection,
     header: &MediaHeader,
 ) -> io::Result<MediaStreamWriter> {
-    let stream = tokio::time::timeout(OPEN_TIMEOUT, MemberService::DesktopStreamMedia.open(connection))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "opening desktop media stream timed out"))??;
+    let stream = tokio::time::timeout(
+        OPEN_TIMEOUT,
+        MemberService::DesktopStreamMedia.open(connection),
+    )
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "opening desktop media stream timed out",
+        )
+    })??;
     let (send, recv, lease) = stream.into_parts();
     let (mut writer, _reader) = DataStream::from_parts(send, recv).split();
     tokio::time::timeout(OPEN_TIMEOUT, wire::write_media_header(&mut writer, header))
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "writing desktop media header timed out"))??;
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "writing desktop media header timed out",
+            )
+        })??;
     Ok(MediaStreamWriter {
         writer,
         _lease: lease,
@@ -1865,10 +1894,7 @@ impl ViewerInput {
     }
 
     #[cfg(any(windows, test))]
-    async fn release_and_finish(
-        &mut self,
-        held: &viewer_input::HeldControls,
-    ) -> io::Result<()> {
+    async fn release_and_finish(&mut self, held: &viewer_input::HeldControls) -> io::Result<()> {
         for event in held.releases() {
             self.send(event).await?;
         }
@@ -2064,10 +2090,7 @@ impl Provider {
             .active
             .as_ref()
             .and_then(|active| *active.encoder.lock().unwrap());
-        let enabled = state
-            .access
-            .as_ref()
-            .is_some_and(persisted_master_enabled);
+        let enabled = state.access.as_ref().is_some_and(persisted_master_enabled);
         let allowed = state
             .access
             .as_ref()
@@ -2102,11 +2125,7 @@ impl Provider {
 
     pub(crate) fn persisted_enabled(&self) -> bool {
         let state = self.state.lock().unwrap();
-        state.host.is_some()
-            || state
-                .access
-                .as_ref()
-                .is_some_and(persisted_master_enabled)
+        state.host.is_some() || state.access.as_ref().is_some_and(persisted_master_enabled)
     }
 
     fn set_host(&self, host: Option<InstalledHost>, access: Arc<ServiceAccess>) {
@@ -2512,11 +2531,12 @@ impl NativeClient {
     async fn update_desktop_stream_policy(
         &self,
         prepare: impl FnOnce(
-                &ServiceAccess,
-                bool,
-            ) -> Result<(Vec<ServiceAction>, Option<Option<InstalledHost>>), ClientError>
-            + Send
-            + 'static,
+            &ServiceAccess,
+            bool,
+        )
+            -> Result<(Vec<ServiceAction>, Option<Option<InstalledHost>>), ClientError>
+        + Send
+        + 'static,
     ) -> Result<(), ClientError> {
         let runtime = self.runtime();
         runtime.require_ready()?;
@@ -2530,7 +2550,10 @@ impl NativeClient {
                     let services = runtime.services.lock().await;
                     let access = services.access_shared(&node)?;
                     let (actions, host) = prepare(&access, runtime.desktop_stream.host_ready())?;
-                    (services.prepare_policy_update(&node, &access, actions)?, host)
+                    (
+                        services.prepare_policy_update(&node, &access, actions)?,
+                        host,
+                    )
                 };
                 let saved = if let Some((path, records)) = pending {
                     Some(

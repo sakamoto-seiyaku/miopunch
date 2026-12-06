@@ -251,46 +251,51 @@ where
                     telemetry.route(),
                     clock,
                 );
-                let open_validated = |desktop: &DesktopCapture,
-                                      target_codec: Codec,
-                                      width: u32,
-                                      height: u32,
-                                      fps: u32,
-                                      bitrate_kbps: u32|
-                 -> io::Result<(E, EncoderParameters, String, bool)> {
-                    let params = EncoderConfig::desktop_stream(
-                        target_codec.into(),
-                        width,
-                        height,
-                        fps,
-                        bitrate_kbps,
-                    )
-                    .parameters()?;
-                    let encoder = open(desktop, params.clone()).map_err(|error| {
-                        io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            format!("{} hardware encode: {error}", target_codec.label()),
+                let open_validated =
+                    |desktop: &DesktopCapture,
+                     target_codec: Codec,
+                     width: u32,
+                     height: u32,
+                     fps: u32,
+                     bitrate_kbps: u32|
+                     -> io::Result<(E, EncoderParameters, String, bool)> {
+                        let params = EncoderConfig::desktop_stream(
+                            target_codec.into(),
+                            width,
+                            height,
+                            fps,
+                            bitrate_kbps,
                         )
-                    })?;
-                    let info = encoder.hardware_session();
-                    if !matches!(
-                        info.hardware_frame_format.as_str(),
-                        "d3d11/nv12" | "qsv/nv12"
-                    ) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            "desktop encoder has no hardware NV12 input",
-                        ));
-                    }
-                    let implementation = info.implementation.clone();
-                    let ready =
-                        wire::validate_hardware_encoder(target_codec, &implementation, width, height)?;
-                    let in_place = matches!(
-                        ready.backend,
-                        wire::EncoderBackend::Nvenc | wire::EncoderBackend::Qsv
-                    );
-                    Ok((encoder, params, implementation, in_place))
-                };
+                        .parameters()?;
+                        let encoder = open(desktop, params.clone()).map_err(|error| {
+                            io::Error::new(
+                                io::ErrorKind::Unsupported,
+                                format!("{} hardware encode: {error}", target_codec.label()),
+                            )
+                        })?;
+                        let info = encoder.hardware_session();
+                        if !matches!(
+                            info.hardware_frame_format.as_str(),
+                            "d3d11/nv12" | "qsv/nv12"
+                        ) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Unsupported,
+                                "desktop encoder has no hardware NV12 input",
+                            ));
+                        }
+                        let implementation = info.implementation.clone();
+                        let ready = wire::validate_hardware_encoder(
+                            target_codec,
+                            &implementation,
+                            width,
+                            height,
+                        )?;
+                        let in_place = matches!(
+                            ready.backend,
+                            wire::EncoderBackend::Nvenc | wire::EncoderBackend::Qsv
+                        );
+                        Ok((encoder, params, implementation, in_place))
+                    };
                 let initial_fps = rate_ctrl.effective_fps();
                 let (initial_encoder, initial_params, initial_impl, mut supports_in_place_bitrate) =
                     open_validated(
@@ -472,19 +477,18 @@ where
                                     }
                                 }
                                 RateAction::ReopenEncoder {
-                                    bitrate_kbps,
-                                    fps,
-                                    ..
+                                    bitrate_kbps, fps, ..
                                 } => {
                                     encoder.take();
-                                    let (reopened, new_params, new_impl, in_place) = open_validated(
-                                        &desktop,
-                                        active_codec,
-                                        active_width,
-                                        active_height,
-                                        fps.as_u32(),
-                                        bitrate_kbps,
-                                    )?;
+                                    let (reopened, new_params, new_impl, in_place) =
+                                        open_validated(
+                                            &desktop,
+                                            active_codec,
+                                            active_width,
+                                            active_height,
+                                            fps.as_u32(),
+                                            bitrate_kbps,
+                                        )?;
                                     encoder = Some(reopened);
                                     active_fps = fps;
                                     active_bitrate_kbps = new_params.bitrate_kbps;
@@ -579,55 +583,56 @@ where
                             let occupied_slots_before = frames.max_capacity() - frames.capacity();
                             let encoded_bytes = frame.data.len();
                             let sender_capture_us = frame.capture_us;
-                            let (enqueued, closed) = if let Some(reconf) = pending_reconfigure.take() {
-                                if !frame.random_access {
-                                    pending_reconfigure = Some(reconf);
-                                    continue;
-                                }
-                                let mut pending_item = Ok(HostStreamItem::Reconfigured {
-                                    codec: reconf.codec,
-                                    encoder_implementation: reconf.implementation,
-                                    width: reconf.width,
-                                    height: reconf.height,
-                                    first_frame: frame,
-                                });
-                                let mut sent = false;
-                                let mut channel_closed = false;
-                                while !worker_cancel.is_cancelled() {
-                                    match frames.try_send(pending_item) {
-                                        Ok(()) => {
-                                            sent = true;
-                                            break;
-                                        }
-                                        Err(mpsc::error::TrySendError::Full(item)) => {
-                                            pending_item = item;
-                                            // Let the media loop drain without spamming repeated
-                                            // backlog resets during reconfigure handoff.
-                                            pacer.wait(Duration::from_millis(2));
-                                        }
-                                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                                            channel_closed = true;
-                                            break;
+                            let (enqueued, closed) =
+                                if let Some(reconf) = pending_reconfigure.take() {
+                                    if !frame.random_access {
+                                        pending_reconfigure = Some(reconf);
+                                        continue;
+                                    }
+                                    let mut pending_item = Ok(HostStreamItem::Reconfigured {
+                                        codec: reconf.codec,
+                                        encoder_implementation: reconf.implementation,
+                                        width: reconf.width,
+                                        height: reconf.height,
+                                        first_frame: frame,
+                                    });
+                                    let mut sent = false;
+                                    let mut channel_closed = false;
+                                    while !worker_cancel.is_cancelled() {
+                                        match frames.try_send(pending_item) {
+                                            Ok(()) => {
+                                                sent = true;
+                                                break;
+                                            }
+                                            Err(mpsc::error::TrySendError::Full(item)) => {
+                                                pending_item = item;
+                                                // Let the media loop drain without spamming repeated
+                                                // backlog resets during reconfigure handoff.
+                                                pacer.wait(Duration::from_millis(2));
+                                            }
+                                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                                channel_closed = true;
+                                                break;
+                                            }
                                         }
                                     }
-                                }
-                                (sent, channel_closed)
-                            } else {
-                                match frames.try_send(Ok(HostStreamItem::Frame(frame))) {
-                                    Ok(()) => (true, false),
-                                    Err(mpsc::error::TrySendError::Full(_)) => {
-                                        // Non-blocking handoff: never stall desktop capture.
-                                        // Always re-arm keyframe so a dropped IDR (after
-                                        // `keyframe.swap(false)`) cannot leave the media loop's
-                                        // `awaiting_idr` gate permanently starved.
-                                        keyframe.store(true, Ordering::Release);
-                                        backlog.signal();
-                                        rate_ctrl.on_backlog_reset(Instant::now());
-                                        (false, false)
+                                    (sent, channel_closed)
+                                } else {
+                                    match frames.try_send(Ok(HostStreamItem::Frame(frame))) {
+                                        Ok(()) => (true, false),
+                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                            // Non-blocking handoff: never stall desktop capture.
+                                            // Always re-arm keyframe so a dropped IDR (after
+                                            // `keyframe.swap(false)`) cannot leave the media loop's
+                                            // `awaiting_idr` gate permanently starved.
+                                            keyframe.store(true, Ordering::Release);
+                                            backlog.signal();
+                                            rate_ctrl.on_backlog_reset(Instant::now());
+                                            (false, false)
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => (false, true),
                                     }
-                                    Err(mpsc::error::TrySendError::Closed(_)) => (false, true),
-                                }
-                            };
+                                };
                             if let Some(queue) = &mut queue {
                                 queue.record(QueuePoint {
                                     video_sequence: sequence,
@@ -662,8 +667,14 @@ where
                 }
                 run
             });
-            let Ok((origin, display_width, display_height, encode_width, encode_height, implementation)) =
-                ready.await
+            let Ok((
+                origin,
+                display_width,
+                display_height,
+                encode_width,
+                encode_height,
+                implementation,
+            )) = ready.await
             else {
                 return worker.await.map_err(io::Error::other)?;
             };

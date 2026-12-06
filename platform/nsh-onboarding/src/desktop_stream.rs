@@ -1,7 +1,10 @@
 use std::collections::BTreeSet;
 
 use miopunch_native_probe::{
-    desktop_stream_experiment::{Codec, EncoderBackend, StreamIssue, ViewerPhase, ViewerStatus},
+    desktop_stream_experiment::{
+        Codec, EncodeResolutionCap, EncoderBackend, MaxBitrate, StreamIssue, TargetFps,
+        ViewerPhase, ViewerPrefs, ViewerStatus,
+    },
     native_client::MemberPathKind,
 };
 use nsh_core::{
@@ -18,8 +21,8 @@ use crate::{
 pub enum Action {
     HostEnabled(bool),
     Access(String, bool),
-    Open(String, Codec),
-    Switch(Codec),
+    Open(String, ViewerPrefs),
+    UpdatePrefs(ViewerPrefs),
     Close,
 }
 
@@ -34,6 +37,8 @@ pub struct ViewState {
     host_route: Option<MemberPathKind>,
     viewing: Option<String>,
     open_requests: u64,
+    prefs: ViewerPrefs,
+    prefs_revision: u64,
     playback: ViewerStatus,
     error: Option<DiagnosticError>,
 }
@@ -96,7 +101,10 @@ impl ViewState {
             }
             None if self.viewer.is_some() => "被控 1/1 · 正在准备".into(),
             None if self.host_enabled => {
-                format!("总开关已开启 · 允许 {} 台设备 · 被控 0/1", self.allowed.len())
+                format!(
+                    "总开关已开启 · 允许 {} 台设备 · 被控 0/1",
+                    self.allowed.len()
+                )
             }
             None if !self.allowed.is_empty() => {
                 format!("总开关已关闭 · 保留 {} 台白名单设备", self.allowed.len())
@@ -145,10 +153,47 @@ fn issue_text(issue: StreamIssue) -> &'static str {
     }
 }
 
+fn resolution_label(cap: EncodeResolutionCap) -> &'static str {
+    match cap {
+        EncodeResolutionCap::Original => "原画",
+        EncodeResolutionCap::P1440 => "1440p",
+        EncodeResolutionCap::P1080 => "1080p",
+        EncodeResolutionCap::P720 => "720p",
+    }
+}
+
+fn fps_label(fps: TargetFps) -> &'static str {
+    match fps {
+        TargetFps::Fps30 => "30 FPS",
+        TargetFps::Fps60 => "60 FPS",
+        TargetFps::Fps120 => "120 FPS",
+    }
+}
+
+fn bitrate_label(bitrate: MaxBitrate) -> &'static str {
+    match bitrate {
+        MaxBitrate::Auto => "自动",
+        MaxBitrate::Mbps3 => "3 Mbps",
+        MaxBitrate::Mbps5 => "5 Mbps",
+        MaxBitrate::Mbps10 => "10 Mbps",
+        MaxBitrate::Mbps20 => "20 Mbps",
+        MaxBitrate::Mbps30 => "30 Mbps",
+        MaxBitrate::Mbps50 => "50 Mbps",
+    }
+}
+
+fn selected_label(base: &str, selected: bool) -> String {
+    if selected {
+        format!("{base} · 已选")
+    } else {
+        base.to_owned()
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Panel {
     peer: Signal<Option<String>>,
-    codec: Signal<Codec>,
+    pending_prefs: Signal<Option<(u64, ViewerPrefs)>>,
     open_requested_at: Signal<Option<u64>>,
 }
 
@@ -156,7 +201,7 @@ impl Panel {
     pub(crate) fn new() -> Self {
         Self {
             peer: signal(None),
-            codec: signal(Codec::Av1),
+            pending_prefs: signal(None),
             open_requested_at: signal(None),
         }
     }
@@ -180,7 +225,8 @@ impl Panel {
         let open = computed(move || ui.state.with(|state| state.desktop_stream.open()));
         let opening = computed(move || {
             self.open_requested_at.get().is_some_and(|requests| {
-                ui.state.with(|state| state.desktop_stream.open_requests == requests)
+                ui.state
+                    .with(|state| state.desktop_stream.open_requests == requests)
             })
         });
         let host_enabled =
@@ -194,42 +240,195 @@ impl Panel {
                     if stream.allowed.is_empty() {
                         "总开关已关闭".into()
                     } else {
-                        format!("总开关已关闭 · 已保留 {} 台白名单设备", stream.allowed.len())
+                        format!(
+                            "总开关已关闭 · 已保留 {} 台白名单设备",
+                            stream.allowed.len()
+                        )
                     }
                 } else if !stream.host_ready {
                     "总开关已开启 · 正在准备本机采集".into()
                 } else if stream.allowed.is_empty() {
                     "总开关已开启 · 尚未授权成员".into()
                 } else {
-                    format!("总开关已开启 · 等待 {} 台获准设备连接", stream.allowed.len())
+                    format!(
+                        "总开关已开启 · 等待 {} 台获准设备连接",
+                        stream.allowed.len()
+                    )
                 }
             })
         });
-        let selected_codec = computed(move || {
-            ui.state
-                .with(|state| state.desktop_stream.playback.codec)
-                .unwrap_or_else(|| self.codec.get())
+        let effective_prefs = computed(move || {
+            let (revision, saved) = ui.state.with(|state| {
+                (
+                    state.desktop_stream.prefs_revision,
+                    state.desktop_stream.prefs,
+                )
+            });
+            match self.pending_prefs.get() {
+                Some((pending_rev, pending)) if pending_rev == revision => pending,
+                _ => saved,
+            }
         });
+        let apply_pref = move |mutate: fn(&mut ViewerPrefs)| {
+            let revision = ui
+                .state
+                .with_untracked(|state| state.desktop_stream.prefs_revision);
+            let mut next = effective_prefs.get_untracked();
+            mutate(&mut next);
+            self.pending_prefs.set(Some((revision, next)));
+            ui.send(node::Action::DesktopStream(Action::UpdatePrefs(next)));
+        };
+
         let codecs = [Codec::Av1, Codec::Hevc, Codec::H264].into_iter().fold(
-            view().flex_row().flex_wrap().gap_2(),
+            view().flex_row().flex_wrap().items_center().gap_2(),
             |row, codec| {
                 row.child(control(
+                    move || selected_label(codec.label(), effective_prefs.get().codec == codec),
                     move || {
-                        if selected_codec.get() == codec {
-                            format!("{} · 已选", codec.label())
-                        } else {
-                            codec.label().to_owned()
-                        }
-                    },
-                    move || {
-                        self.codec.set(codec);
-                        if open.get_untracked() || opening.get_untracked() {
-                            ui.send(node::Action::DesktopStream(Action::Switch(codec)));
-                        }
+                        let revision = ui
+                            .state
+                            .with_untracked(|state| state.desktop_stream.prefs_revision);
+                        let mut next = effective_prefs.get_untracked();
+                        next.codec = codec;
+                        self.pending_prefs.set(Some((revision, next)));
+                        ui.send(node::Action::DesktopStream(Action::UpdatePrefs(next)));
                     },
                 ))
             },
         );
+
+        let resolutions = [
+            EncodeResolutionCap::Original,
+            EncodeResolutionCap::P1440,
+            EncodeResolutionCap::P1080,
+            EncodeResolutionCap::P720,
+        ]
+        .into_iter()
+        .fold(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(text("分辨率上限")),
+            |row, cap| {
+                row.child(control(
+                    move || {
+                        selected_label(
+                            resolution_label(cap),
+                            effective_prefs.get().resolution_cap == cap,
+                        )
+                    },
+                    move || {
+                        let revision = ui
+                            .state
+                            .with_untracked(|state| state.desktop_stream.prefs_revision);
+                        let mut next = effective_prefs.get_untracked();
+                        next.resolution_cap = cap;
+                        self.pending_prefs.set(Some((revision, next)));
+                        ui.send(node::Action::DesktopStream(Action::UpdatePrefs(next)));
+                    },
+                ))
+            },
+        );
+
+        let frame_rates = [TargetFps::Fps30, TargetFps::Fps60, TargetFps::Fps120]
+            .into_iter()
+            .fold(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(text("目标帧率")),
+                |row, fps| {
+                    row.child(control(
+                        move || {
+                            selected_label(fps_label(fps), effective_prefs.get().target_fps == fps)
+                        },
+                        move || {
+                            let revision = ui
+                                .state
+                                .with_untracked(|state| state.desktop_stream.prefs_revision);
+                            let mut next = effective_prefs.get_untracked();
+                            next.target_fps = fps;
+                            self.pending_prefs.set(Some((revision, next)));
+                            ui.send(node::Action::DesktopStream(Action::UpdatePrefs(next)));
+                        },
+                    ))
+                },
+            );
+
+        let bitrates = [
+            MaxBitrate::Auto,
+            MaxBitrate::Mbps3,
+            MaxBitrate::Mbps5,
+            MaxBitrate::Mbps10,
+            MaxBitrate::Mbps20,
+            MaxBitrate::Mbps30,
+            MaxBitrate::Mbps50,
+        ]
+        .into_iter()
+        .fold(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(text("码率上限")),
+            |row, bitrate| {
+                row.child(control(
+                    move || {
+                        selected_label(
+                            bitrate_label(bitrate),
+                            effective_prefs.get().max_bitrate == bitrate,
+                        )
+                    },
+                    move || {
+                        let revision = ui
+                            .state
+                            .with_untracked(|state| state.desktop_stream.prefs_revision);
+                        let mut next = effective_prefs.get_untracked();
+                        next.max_bitrate = bitrate;
+                        self.pending_prefs.set(Some((revision, next)));
+                        ui.send(node::Action::DesktopStream(Action::UpdatePrefs(next)));
+                    },
+                ))
+            },
+        );
+
+        let toggles = view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(control(
+                move || {
+                    if effective_prefs.get().vsync {
+                        "垂直同步 · 已开启"
+                    } else {
+                        "垂直同步 · 已关闭"
+                    }
+                },
+                move || {
+                    apply_pref(|prefs| prefs.vsync = !prefs.vsync);
+                },
+            ))
+            .child(control(
+                move || {
+                    if effective_prefs.get().hide_floating_button {
+                        "隐藏悬浮按钮 · 已开启"
+                    } else {
+                        "隐藏悬浮按钮 · 已关闭"
+                    }
+                },
+                move || {
+                    apply_pref(|prefs| {
+                        prefs.hide_floating_button = !prefs.hide_floating_button;
+                    });
+                },
+            ));
+
         view()
             .gap_3()
             .child(text("被控端").text_size(px(20.0)))
@@ -328,6 +527,10 @@ impl Panel {
                 },
             ))
             .child(codecs)
+            .child(resolutions)
+            .child(frame_rates)
+            .child(bitrates)
+            .child(toggles)
             .child(when(
                 move || open.get(),
                 || text("观看窗口：F11 切换全屏，Ctrl+Alt+~ 显示或收起控制条"),
@@ -349,10 +552,11 @@ impl Panel {
                             } else if !opening.get_untracked()
                                 && let Some(peer) = current.get_untracked()
                             {
-                                self.open_requested_at.set(Some(ui.state.with_untracked(|state| {
-                                    state.desktop_stream.open_requests
-                                })));
-                                Action::Open(peer, self.codec.get_untracked())
+                                self.open_requested_at
+                                    .set(Some(ui.state.with_untracked(|state| {
+                                        state.desktop_stream.open_requests
+                                    })));
+                                Action::Open(peer, effective_prefs.get_untracked())
                             } else {
                                 return;
                             };
@@ -367,19 +571,19 @@ impl Panel {
 
 #[cfg(windows)]
 mod windows {
-    use std::{sync::Arc, time::Instant};
+    use std::{path::Path, sync::Arc, time::Instant};
 
     use miopunch_native_probe::{
-        desktop_stream_experiment::{PlaybackStatus, WindowsMedia},
+        desktop_stream_experiment::{PlaybackStatus, ViewerPrefsStore, WindowsMedia},
         native_client::{ClientError, NativeClient},
     };
     use tokio::{sync::watch, task::JoinHandle};
 
     use super::*;
 
-    #[derive(Default)]
     pub(crate) struct Controller {
         media: Option<WindowsMedia>,
+        prefs: ViewerPrefsStore,
         running: Option<Running>,
         playback: PlaybackStatus,
         action_issue: Option<(Instant, StreamIssue)>,
@@ -389,11 +593,30 @@ mod windows {
 
     struct Running {
         peer: String,
-        request: watch::Sender<Option<Codec>>,
+        stop: watch::Sender<bool>,
         task: JoinHandle<()>,
     }
 
     impl Controller {
+        pub(crate) fn new(data_dir: &Path) -> Self {
+            let prefs = ViewerPrefsStore::open(data_dir.to_path_buf());
+            Self {
+                media: None,
+                prefs,
+                running: None,
+                playback: PlaybackStatus::default(),
+                action_issue: None,
+                open_requests: 0,
+                restore_failed: false,
+            }
+        }
+
+        pub(crate) fn seed_view(&self, view: &mut ViewState) {
+            let (prefs_revision, prefs) = self.prefs.current_with_rev();
+            view.prefs = prefs;
+            view.prefs_revision = prefs_revision;
+        }
+
         pub(crate) async fn perform(&mut self, client: Arc<NativeClient>, action: Action) {
             self.reap().await;
             if matches!(action, Action::Open(..)) {
@@ -453,28 +676,29 @@ mod windows {
                         .set_desktop_stream_member_allowed(peer.parse()?, allowed)
                         .await?;
                 }
-                Action::Open(peer, codec) if self.running.is_none() => {
+                Action::Open(peer, prefs) if self.running.is_none() => {
+                    if let Err(error) = self.prefs.set(prefs) {
+                        eprintln!("MioCube desktop viewer prefs save failed: {error}");
+                    }
                     let member = peer.parse()?;
                     let media = self.media()?.clone();
-                    let (request, changed) = watch::channel(Some(codec));
+                    let (stop, stop_rx) = watch::channel(false);
                     self.playback = PlaybackStatus::default();
                     let playback = self.playback.clone();
+                    let prefs_store = self.prefs.clone();
                     let task = tokio::spawn(async move {
-                        if let Err(error) =
-                            media.run_viewer(&client, member, changed, playback).await
+                        if let Err(error) = media
+                            .run_viewer(&client, member, prefs_store, stop_rx, playback)
+                            .await
                         {
                             eprintln!("MioCube desktop viewer stopped: {error}");
                         }
                     });
-                    self.running = Some(Running {
-                        peer,
-                        request,
-                        task,
-                    });
+                    self.running = Some(Running { peer, stop, task });
                 }
-                Action::Switch(codec) => {
-                    if let Some(running) = &self.running {
-                        running.request.send_replace(Some(codec));
+                Action::UpdatePrefs(prefs) => {
+                    if let Err(error) = self.prefs.set(prefs) {
+                        eprintln!("MioCube desktop viewer prefs save failed: {error}");
                     }
                 }
                 Action::Close => self.close().await,
@@ -495,7 +719,7 @@ mod windows {
 
         pub(crate) async fn close(&mut self) {
             if let Some(running) = self.running.take() {
-                let _ = running.request.send(None);
+                let _ = running.stop.send(true);
                 if let Err(error) = running.task.await {
                     eprintln!("MioCube desktop viewer task failed: {error}");
                     self.action_issue = Some((Instant::now(), StreamIssue::Window));
@@ -511,6 +735,7 @@ mod windows {
             self.reap().await;
             let host = client.desktop_stream_status();
             let playback = self.playback.snapshot();
+            let (prefs_revision, prefs) = self.prefs.current_with_rev();
             let mut view = ViewState {
                 host_enabled: host.enabled,
                 host_ready: host.host_ready,
@@ -525,6 +750,8 @@ mod windows {
                 host_route: host.route,
                 viewing: self.running.as_ref().map(|running| running.peer.clone()),
                 open_requests: self.open_requests,
+                prefs,
+                prefs_revision,
                 error: prev.error.clone(),
                 playback,
             };
@@ -625,6 +852,17 @@ mod tests {
                     stream.viewer = Some(state.devices[0].id.clone());
                     stream.encoder = Some(Codec::Av1);
                     stream.encoder_backend = Some(EncoderBackend::Nvenc);
+                    // Simulate viewer overlay updating shared prefs & bumping revision
+                    // to values distinct from the prior NSH clicks so every control diffs.
+                    stream.prefs = ViewerPrefs {
+                        codec: Codec::Hevc,
+                        resolution_cap: EncodeResolutionCap::P1080,
+                        target_fps: TargetFps::Fps30,
+                        max_bitrate: MaxBitrate::Mbps20,
+                        vsync: true,
+                        hide_floating_button: false,
+                    };
+                    stream.prefs_revision += 1;
                     stream.playback = ViewerStatus {
                         phase: ViewerPhase::Live,
                         codec: Some(Codec::Hevc),
@@ -649,25 +887,58 @@ mod tests {
     fn desktop_stream_tab_preserves_selection_and_exports_live_diagnostics() {
         let clock = Clock::manual(SystemTime::UNIX_EPOCH);
         let _clock = clock.enter();
-        let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.), Points(760.)));
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.), Points(960.)));
         core.mount_root(&Root::of::<StreamDuringRefresh>());
         let initial = core.commit().unwrap();
         let [tab, clipboard, copy] = ["桌面串流", "剪贴板", "复制诊断摘要"]
             .map(|label| find_press_node(&initial.items, label));
         assert!(core.component_event(tab, EventKind::Press, &EventPayload::None));
         let panel = core.commit().unwrap();
-        let [master, allow, peer, hevc, h264] = [
+        let [
+            master,
+            allow,
+            peer,
+            hevc,
+            h264,
+            p1440,
+            fps120,
+            mbps30,
+            vsync,
+            hide_btn,
+        ] = [
             "允许远程串流本机 · 已关闭",
             "开启被控授权",
             "测试桌面 · 0123456789ab",
             "HEVC",
             "H.264",
+            "1440p",
+            "120 FPS",
+            "30 Mbps",
+            "垂直同步 · 已开启",
+            "隐藏悬浮按钮 · 已关闭",
         ]
         .map(|label| find_press_node(&panel.items, label));
-        for node in [master, allow, peer, hevc] {
+        for node in [
+            master, allow, peer, hevc, p1440, fps120, mbps30, vsync, hide_btn,
+        ] {
             assert!(core.component_event(node, EventKind::Press, &EventPayload::None));
         }
         let selected = core.commit().unwrap();
+        for expected in [
+            "HEVC · 已选",
+            "1440p · 已选",
+            "120 FPS · 已选",
+            "30 Mbps · 已选",
+            "垂直同步 · 已关闭",
+            "隐藏悬浮按钮 · 已开启",
+        ] {
+            assert!(
+                selected.items.iter().any(
+                    |item| matches!(item, MountItem::Text { text, .. } if text.text == expected)
+                ),
+                "missing optimistic label {expected}"
+            );
+        }
         let open = find_press_node(&selected.items, "打开观看窗口");
         core.run_component_tasks();
         clock.advance_to(clock.now() + Duration::from_secs(1));
@@ -691,7 +962,10 @@ mod tests {
         assert!(core.component_event(h264, EventKind::Press, &EventPayload::None));
         let switching = core.commit().unwrap();
         assert!(
-            switching.items.iter().any(|item| matches!(item, MountItem::Text { text, .. }
+            switching
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::Text { text, .. }
                 if text.text == "H.264 · 已选"))
         );
 
@@ -704,18 +978,22 @@ mod tests {
                 .any(|item| matches!(item, MountItem::Text { text, .. }
             if text.text.contains("57 FPS · 1200 kbps · 解码及绘制 16 ms · 直连 · RTT 23 ms")))
         );
-        assert!(
-            live.items
-                .iter()
-                .any(|item| matches!(item, MountItem::Text { text, .. }
-            if text.text == "关闭观看窗口"))
-        );
-        assert!(
-            live.items
-                .iter()
-                .any(|item| matches!(item, MountItem::Text { text, .. }
-            if text.text == "HEVC · 已选"))
-        );
+        for expected in [
+            "关闭观看窗口",
+            "HEVC · 已选",
+            "1080p · 已选",
+            "30 FPS · 已选",
+            "20 Mbps · 已选",
+            "垂直同步 · 已开启",
+            "隐藏悬浮按钮 · 已关闭",
+        ] {
+            assert!(
+                live.items.iter().any(
+                    |item| matches!(item, MountItem::Text { text, .. } if text.text == expected)
+                ),
+                "missing overlay-synced label {expected}"
+            );
+        }
         for node in [master, hevc, allow, open, clipboard] {
             assert!(core.component_event(node, EventKind::Press, &EventPayload::None));
         }
@@ -727,12 +1005,12 @@ mod tests {
                 .items
                 .iter()
                 .any(|item| matches!(item, MountItem::Command { command, .. }
-            if {
-                let text = format!("{command:?}");
-                text.contains("解码 hevc/d3d11va")
-                    && text.contains("编码 av1_nvenc")
-                    && text.contains("编码 hevc_qsv")
-            }))
+                if {
+                    let text = format!("{command:?}");
+                    text.contains("解码 hevc/d3d11va")
+                        && text.contains("编码 av1_nvenc")
+                        && text.contains("编码 hevc_qsv")
+                }))
         );
         let mut actions = ACTIONS.lock().unwrap();
         let actions = actions.as_mut().unwrap();
@@ -744,13 +1022,48 @@ mod tests {
             actions.try_recv().unwrap(),
             node::Action::DesktopStream(Action::Access(peer, true)) if peer == PEER
         ));
+        // 6 viewer preference updates before opening
         assert!(matches!(
             actions.try_recv().unwrap(),
-            node::Action::DesktopStream(Action::Open(peer, Codec::Hevc)) if peer == PEER
+            node::Action::DesktopStream(Action::UpdatePrefs(p)) if p.codec == Codec::Hevc
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
-            node::Action::DesktopStream(Action::Switch(Codec::H264))
+            node::Action::DesktopStream(Action::UpdatePrefs(p))
+                if p.resolution_cap == EncodeResolutionCap::P1440
+        ));
+        assert!(matches!(
+            actions.try_recv().unwrap(),
+            node::Action::DesktopStream(Action::UpdatePrefs(p))
+                if p.target_fps == TargetFps::Fps120
+        ));
+        assert!(matches!(
+            actions.try_recv().unwrap(),
+            node::Action::DesktopStream(Action::UpdatePrefs(p))
+                if p.max_bitrate == MaxBitrate::Mbps30
+        ));
+        assert!(matches!(
+            actions.try_recv().unwrap(),
+            node::Action::DesktopStream(Action::UpdatePrefs(p)) if !p.vsync
+        ));
+        assert!(matches!(
+            actions.try_recv().unwrap(),
+            node::Action::DesktopStream(Action::UpdatePrefs(p)) if p.hide_floating_button
+        ));
+        assert!(matches!(
+            actions.try_recv().unwrap(),
+            node::Action::DesktopStream(Action::Open(peer, p))
+                if peer == PEER
+                    && p.codec == Codec::Hevc
+                    && p.resolution_cap == EncodeResolutionCap::P1440
+                    && p.target_fps == TargetFps::Fps120
+                    && p.max_bitrate == MaxBitrate::Mbps30
+                    && !p.vsync
+                    && p.hide_floating_button
+        ));
+        assert!(matches!(
+            actions.try_recv().unwrap(),
+            node::Action::DesktopStream(Action::UpdatePrefs(p)) if p.codec == Codec::H264
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
@@ -758,7 +1071,7 @@ mod tests {
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
-            node::Action::DesktopStream(Action::Switch(Codec::Hevc))
+            node::Action::DesktopStream(Action::UpdatePrefs(p)) if p.codec == Codec::Hevc
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
@@ -786,6 +1099,14 @@ mod tests {
         initial.desktop_stream.host_enabled = true;
         initial.desktop_stream.host_ready = true;
         initial.desktop_stream.allowed.insert(PEER.into());
+        initial.desktop_stream.prefs = ViewerPrefs {
+            codec: Codec::Hevc,
+            resolution_cap: EncodeResolutionCap::P1080,
+            target_fps: TargetFps::Fps120,
+            max_bitrate: MaxBitrate::Mbps20,
+            vsync: false,
+            hide_floating_button: true,
+        };
         let ui = Ui {
             worker: WORKER.get_or_init(|| {
                 let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -824,19 +1145,24 @@ mod tests {
     fn desktop_stream_restored_host_renders_on_startup_and_preserves_allowlist_when_toggled_off() {
         let clock = Clock::manual(SystemTime::UNIX_EPOCH);
         let _clock = clock.enter();
-        let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.), Points(760.)));
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.), Points(960.)));
         core.mount_root(&Root::of::<RestoredStreamPanel>());
         let restored = core.commit().unwrap();
         for expected in [
             "允许远程串流本机 · 已开启",
             "总开关已开启 · 等待 1 台获准设备连接",
             "立即撤权",
+            "HEVC · 已选",
+            "1080p · 已选",
+            "120 FPS · 已选",
+            "20 Mbps · 已选",
+            "垂直同步 · 已关闭",
+            "隐藏悬浮按钮 · 已开启",
         ] {
             assert!(
-                restored
-                    .items
-                    .iter()
-                    .any(|item| matches!(item, MountItem::Text { text, .. } if text.text == expected)),
+                restored.items.iter().any(
+                    |item| matches!(item, MountItem::Text { text, .. } if text.text == expected)
+                ),
                 "missing {expected} on startup restored panel"
             );
         }
@@ -850,10 +1176,9 @@ mod tests {
             "总开关已关闭 · 已保留 1 台白名单设备",
         ] {
             assert!(
-                toggled_off
-                    .items
-                    .iter()
-                    .any(|item| matches!(item, MountItem::Text { text, .. } if text.text == expected)),
+                toggled_off.items.iter().any(
+                    |item| matches!(item, MountItem::Text { text, .. } if text.text == expected)
+                ),
                 "missing {expected} after master toggle off"
             );
         }

@@ -55,6 +55,31 @@ typedef struct MioDecodedFrame {
     MioFrameEvidence hardware;
 } MioDecodedFrame;
 
+typedef struct MioPresenterInfo {
+    int64_t adapter_luid;
+    uint32_t vendor_id;
+    uint32_t device_id;
+    uint32_t allow_tearing;
+    uint32_t width;
+    uint32_t height;
+    char adapter_name[256];
+    char ffmpeg_version[128];
+} MioPresenterInfo;
+
+typedef struct MioPresentResult {
+    uint64_t seq;
+    int64_t pts_ms;
+    uint32_t visible_width;
+    uint32_t visible_height;
+    uint32_t coded_width;
+    uint32_t coded_height;
+    uint32_t presented;
+    uint32_t present_us;
+    MioFrameEvidence hardware;
+} MioPresentResult;
+
+#define MIO_ERR_DEVICE_LOST (-2)
+
 MIO_EXPORT uint32_t mio_ffmpeg_bridge_abi(void);
 MIO_EXPORT const char *mio_ffmpeg_configuration(void);
 MIO_EXPORT const char *mio_ffmpeg_license(void);
@@ -81,5 +106,23 @@ MIO_EXPORT int mio_decoder_send(void *decoder, const uint8_t *data, size_t size,
 MIO_EXPORT int mio_decoder_receive(void *decoder, MioDecodedFrame *frame,
     MioSessionInfo *info, char *error, size_t error_size);
 MIO_EXPORT void mio_decoder_close(void *decoder);
+
+MIO_EXPORT void *mio_presenter_open(void *hwnd, uint32_t width, uint32_t height,
+    MioPresenterInfo *info, char *error, size_t error_size);
+MIO_EXPORT int mio_presenter_resize(void *presenter, uint32_t width, uint32_t height,
+    char *error, size_t error_size);
+MIO_EXPORT int mio_presenter_present_last(void *presenter, int vsync,
+    char *error, size_t error_size);
+MIO_EXPORT int mio_presenter_clear(void *presenter, int vsync,
+    char *error, size_t error_size);
+MIO_EXPORT int mio_presenter_recover(void *presenter, uint32_t width, uint32_t height,
+    MioPresenterInfo *info, char *error, size_t error_size);
+MIO_EXPORT void mio_presenter_close(void *presenter);
+
+MIO_EXPORT void *mio_decoder_open_with_presenter(void *presenter, int codec,
+    MioSessionInfo *info, char *error, size_t error_size);
+MIO_EXPORT int mio_decoder_receive_present(void *decoder, void *presenter,
+    int vsync, MioPresentResult *result, MioSessionInfo *info,
+    char *error, size_t error_size);
 
 #endif

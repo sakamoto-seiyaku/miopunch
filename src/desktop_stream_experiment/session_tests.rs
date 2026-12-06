@@ -39,7 +39,9 @@ fn desktop_stream_retries_wrapped_member_transport_drops_but_not_rejections() {
     assert!(interrupted(&io::Error::other(ReadError::ConnectionLost(
         ConnectionError::TimedOut,
     ))));
-    assert!(retry_open(&io::Error::from(io::ErrorKind::WouldBlock).into()));
+    assert!(retry_open(
+        &io::Error::from(io::ErrorKind::WouldBlock).into()
+    ));
     for code in [
         STOP_DENIED,
         STOP_BUSY,
@@ -55,8 +57,12 @@ fn desktop_stream_retries_wrapped_member_transport_drops_but_not_rejections() {
 
 #[test]
 fn desktop_stream_motion_fence_rejects_unready_wrong_session_and_stale_sequences() {
-    let peer = *p2panda_core::SigningKey::generate().verifying_key().as_bytes();
-    let other_peer = *p2panda_core::SigningKey::generate().verifying_key().as_bytes();
+    let peer = *p2panda_core::SigningKey::generate()
+        .verifying_key()
+        .as_bytes();
+    let other_peer = *p2panda_core::SigningKey::generate()
+        .verifying_key()
+        .as_bytes();
     let (motion_tx, mut motion_rx) = mpsc::channel(8);
     let fence = MotionFence::new(peer, 42, motion_tx);
     // Input is fenced before first frame + Presented.
@@ -477,7 +483,10 @@ async fn desktop_stream_persists_master_toggle_and_allowlist_across_host_restart
         .open_desktop_stream(host.address().id, Codec::Av1)
         .await
         .unwrap();
-    assert_eq!(observation(&mut events).await, Observed::Started(Codec::Av1));
+    assert_eq!(
+        observation(&mut events).await,
+        Observed::Started(Codec::Av1)
+    );
     let epoch = live.media_epoch();
     let (video, input) = live.parts();
     let first = video.next().await.unwrap();
@@ -592,17 +601,11 @@ impl DesktopStreamHost for ResettableTestHost {
                 let _ = tx.send(session.keyframe_request());
             }
             session
-                .serve_hardware_frames(
-                    codec.hardware_encoder_name(),
-                    1920,
-                    1080,
-                    frames,
-                    |event| {
-                        self.events
-                            .send(Observed::Input(event))
-                            .map_err(io::Error::other)
-                    },
-                )
+                .serve_hardware_frames(codec.hardware_encoder_name(), 1920, 1080, frames, |event| {
+                    self.events
+                        .send(Observed::Input(event))
+                        .map_err(io::Error::other)
+                })
                 .await
         })
     }
@@ -658,7 +661,10 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
         .unwrap();
     let session_id = view.session_id();
     assert_eq!(view.media_epoch(), 1);
-    assert_eq!(observation(&mut events).await, Observed::Started(Codec::Av1));
+    assert_eq!(
+        observation(&mut events).await,
+        Observed::Started(Codec::Av1)
+    );
     let keyframe_flag = tokio::time::timeout(Duration::from_secs(5), kf_rx)
         .await
         .unwrap()
@@ -671,7 +677,11 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
         ev1,
         ViewerMediaEvent::Frame {
             media_epoch: 1,
-            frame: Frame { sequence: 1, random_access: true, .. }
+            frame: Frame {
+                sequence: 1,
+                random_access: true,
+                ..
+            }
         }
     ));
     controls
@@ -766,7 +776,11 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
             ev2,
             ViewerMediaEvent::Frame {
                 media_epoch: 2,
-                frame: Frame { sequence: 3, random_access: true, .. }
+                frame: Frame {
+                    sequence: 3,
+                    random_access: true,
+                    ..
+                }
             }
         ),
         "expected epoch 2 IDR, got {ev2:?}"
@@ -842,7 +856,11 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
             ev3,
             ViewerMediaEvent::Frame {
                 media_epoch: 3,
-                frame: Frame { sequence: 8, random_access: true, .. }
+                frame: Frame {
+                    sequence: 8,
+                    random_access: true,
+                    ..
+                }
             }
         ),
         "expected epoch 3 IDR, got {ev3:?}"
@@ -907,7 +925,10 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
     let mut saw_epoch4_idr = false;
     let drain_deadline = Instant::now() + Duration::from_secs(5);
     while !saw_epoch4_idr {
-        assert!(Instant::now() < drain_deadline, "timed out waiting for epoch 4 IDR");
+        assert!(
+            Instant::now() < drain_deadline,
+            "timed out waiting for epoch 4 IDR"
+        );
         match tokio::time::timeout(Duration::from_secs(2), video.next_event())
             .await
             .unwrap()
@@ -922,7 +943,11 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
             }
             ViewerMediaEvent::Frame {
                 media_epoch: 4,
-                frame: Frame { random_access: true, .. },
+                frame:
+                    Frame {
+                        random_access: true,
+                        ..
+                    },
             } => {
                 saw_epoch4_idr = true;
             }
@@ -930,7 +955,11 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
         }
     }
     assert!(saw_epoch4_reset, "expected EpochReset(4, SendBacklog)");
-    assert_eq!(view.session_id(), session_id, "control session never tore down");
+    assert_eq!(
+        view.session_id(),
+        session_id,
+        "control session never tore down"
+    );
     assert_eq!(view.media_epoch(), 4);
 
     drop(frame_tx);

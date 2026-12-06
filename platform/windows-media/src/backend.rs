@@ -74,6 +74,52 @@ pub struct DecodedFrame {
     pub hardware: HardwareFrameEvidence,
 }
 
+/// Capabilities and adapter identity for a D3D11 Flip-Model presenter bound to
+/// a top-level viewer HWND.
+#[derive(Clone, Debug)]
+pub struct PresenterInfo {
+    pub adapter: AdapterInfo,
+    pub ffmpeg_version: String,
+    pub allow_tearing: bool,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Outcome of zero-copy decoding and presenting one hardware D3D11 frame.
+#[derive(Clone, Debug)]
+pub struct PresentedFrame {
+    pub seq: u64,
+    pub pts_ms: i64,
+    pub visible_width: u32,
+    pub visible_height: u32,
+    pub coded_width: u32,
+    pub coded_height: u32,
+    pub presented: bool,
+    pub present_us: u32,
+    pub hardware: HardwareFrameEvidence,
+}
+
+/// Sentinel error returned inside `io::Error` when DXGI reports
+/// `DXGI_ERROR_DEVICE_REMOVED` or `DXGI_ERROR_DEVICE_RESET`.
+#[derive(Clone, Debug)]
+pub struct DeviceLostError(pub String);
+
+impl std::fmt::Display for DeviceLostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DeviceLostError {}
+
+pub fn is_device_lost(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<DeviceLostError>())
+}
+
+const MIO_ERR_DEVICE_LOST: i32 = -2;
+
 #[derive(Clone)]
 pub struct HwBackend {
     library: Arc<Library>,
@@ -100,7 +146,7 @@ impl HwBackend {
         // Keep module ownership even if symbol resolution or ABI validation fails.
         let mut library = Library { module, api: None };
         let api = unsafe { Api::load(module)? };
-        if unsafe { (api.abi)() } != 2 {
+        if unsafe { (api.abi)() } != 3 {
             return Err(io::Error::other(
                 "media bridge ABI does not match this adapter",
             ));
@@ -203,6 +249,31 @@ impl HwBackend {
             pointer,
             info: raw.into_public(codec),
             _thread: PhantomData,
+        })
+    }
+
+    /// Open a persistent D3D11 Flip-Model presenter owning ONE shared
+    /// `AVBufferRef*` D3D11VA hardware device context and swap chain bound to
+    /// `hwnd`. Reopening decoders via [`HwPresenter::open_decoder`] reuses the
+    /// exact same device and swap chain without flashing black.
+    pub fn open_presenter(&self, hwnd: isize, width: u32, height: u32) -> io::Result<HwPresenter> {
+        let mut raw = RawPresenterInfo::default();
+        let mut error = ErrorBuffer::default();
+        let pointer = unsafe {
+            (self.library.api().presenter_open)(
+                hwnd as *mut c_void,
+                width,
+                height,
+                &mut raw,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_error())?;
+        Ok(HwPresenter {
+            library: self.library.clone(),
+            pointer,
+            info: raw.into_public(),
         })
     }
 }
@@ -426,6 +497,265 @@ impl Drop for HwDecoder {
     }
 }
 
+/// Persistent D3D11 Flip-Model presenter bound to a top-level viewer HWND.
+///
+/// Owns ONE shared `AVBufferRef*` D3D11VA hardware device context so zero-copy
+/// `ID3D11VideoProcessorBlt` works directly from decoded NV12 texture array
+/// slices and live mid-session decoder reopens never recreate the swap chain.
+pub struct HwPresenter {
+    library: Arc<Library>,
+    pointer: NonNull<c_void>,
+    info: PresenterInfo,
+}
+
+// SAFETY: `MioPresenter` holds free-threaded D3D11/DXGI COM interfaces with
+// `ID3D10Multithread::SetMultithreadProtected(TRUE)` and FFmpeg's recursive
+// D3D11VA device lock. Exclusive `&mut self` ownership guarantees only one
+// thread mutates the swap chain at any time.
+unsafe impl Send for HwPresenter {}
+
+impl HwPresenter {
+    pub fn info(&self) -> &PresenterInfo {
+        &self.info
+    }
+
+    /// Open a zero-copy hardware decoder sharing this presenter's D3D11VA
+    /// device context.
+    pub fn open_decoder(&self, codec: Codec) -> io::Result<HwZeroCopyDecoder> {
+        let mut raw = RawSessionInfo::default();
+        let mut error = ErrorBuffer::default();
+        let pointer = unsafe {
+            (self.library.api().decoder_open_with_presenter)(
+                self.pointer.as_ptr(),
+                codec_number(codec),
+                &mut raw,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_error())?;
+        Ok(HwZeroCopyDecoder {
+            library: self.library.clone(),
+            pointer,
+            info: raw.into_public(codec),
+            _thread: PhantomData,
+        })
+    }
+
+    /// Resize the DXGI Flip-Model swap chain buffers cleanly after `WM_SIZE`.
+    pub fn resize(&mut self, width: u32, height: u32) -> io::Result<()> {
+        let mut error = ErrorBuffer::default();
+        let status = unsafe {
+            (self.library.api().presenter_resize)(
+                self.pointer.as_ptr(),
+                width,
+                height,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status == 0 {
+            self.info.width = width;
+            self.info.height = height;
+            Ok(())
+        } else {
+            Err(status_to_error(status, error))
+        }
+    }
+
+    /// Re-blit and present the last cached hardware frame (or opaque black if
+    /// no frame has been decoded yet), e.g. immediately after `WM_SIZE`.
+    pub fn present_last(&mut self, vsync: bool) -> io::Result<()> {
+        let mut error = ErrorBuffer::default();
+        let status = unsafe {
+            (self.library.api().presenter_present_last)(
+                self.pointer.as_ptr(),
+                i32::from(vsync),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(status_to_error(status, error))
+        }
+    }
+
+    /// Clear the swap chain backbuffer to opaque black and present.
+    pub fn clear(&mut self, vsync: bool) -> io::Result<()> {
+        let mut error = ErrorBuffer::default();
+        let status = unsafe {
+            (self.library.api().presenter_clear)(
+                self.pointer.as_ptr(),
+                i32::from(vsync),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(status_to_error(status, error))
+        }
+    }
+
+    /// Tear down and recreate the D3D11 device and DXGI swap chain after
+    /// `DXGI_ERROR_DEVICE_REMOVED` / `DXGI_ERROR_DEVICE_RESET`. Callers must
+    /// reopen any active [`HwZeroCopyDecoder`] afterwards.
+    pub fn recover(&mut self, width: u32, height: u32) -> io::Result<()> {
+        let mut raw = RawPresenterInfo::default();
+        let mut error = ErrorBuffer::default();
+        let status = unsafe {
+            (self.library.api().presenter_recover)(
+                self.pointer.as_ptr(),
+                width,
+                height,
+                &mut raw,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status == 0 {
+            self.info = raw.into_public();
+            Ok(())
+        } else {
+            Err(status_to_error(status, error))
+        }
+    }
+}
+
+impl Drop for HwPresenter {
+    fn drop(&mut self) {
+        unsafe { (self.library.api().presenter_close)(self.pointer.as_ptr()) };
+    }
+}
+
+/// Hardware D3D11VA decoder sharing an [`HwPresenter`]'s `AVBufferRef*` device
+/// context for zero-copy `ID3D11VideoProcessorBlt` presentation.
+pub struct HwZeroCopyDecoder {
+    library: Arc<Library>,
+    pointer: NonNull<c_void>,
+    info: HardwareSessionInfo,
+    _thread: PhantomData<Rc<()>>,
+}
+
+impl HwZeroCopyDecoder {
+    pub fn info(&self) -> &HardwareSessionInfo {
+        &self.info
+    }
+
+    pub fn decode_and_present(
+        &mut self,
+        presenter: &mut HwPresenter,
+        bytes: &[u8],
+        seq: u64,
+        pts_ms: i64,
+        vsync: bool,
+    ) -> io::Result<Vec<PresentedFrame>> {
+        let mut output = Vec::new();
+        let mut error = ErrorBuffer::default();
+        let mut status = unsafe {
+            (self.library.api().decoder_send)(
+                self.pointer.as_ptr(),
+                bytes.as_ptr(),
+                bytes.len(),
+                seq,
+                pts_ms,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status == 1 {
+            self.receive_and_present(presenter, vsync, &mut output)?;
+            status = unsafe {
+                (self.library.api().decoder_send)(
+                    self.pointer.as_ptr(),
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    seq,
+                    pts_ms,
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+        }
+        if status == 1 {
+            return Err(io::Error::other(
+                "hardware decoder made no send/receive progress",
+            ));
+        }
+        if status != 0 {
+            return Err(status_to_error(status, error));
+        }
+        self.receive_and_present(presenter, vsync, &mut output)?;
+        Ok(output)
+    }
+
+    fn receive_and_present(
+        &mut self,
+        presenter: &mut HwPresenter,
+        vsync: bool,
+        output: &mut Vec<PresentedFrame>,
+    ) -> io::Result<()> {
+        loop {
+            let mut result = RawPresentResult::default();
+            let mut info = RawSessionInfo::default();
+            let mut error = ErrorBuffer::default();
+            let status = unsafe {
+                (self.library.api().decoder_receive_present)(
+                    self.pointer.as_ptr(),
+                    presenter.pointer.as_ptr(),
+                    i32::from(vsync),
+                    &mut result,
+                    &mut info,
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            match status {
+                0 => {
+                    self.info = info.into_public(self.info.codec);
+                    output.push(PresentedFrame {
+                        seq: result.seq,
+                        pts_ms: result.pts_ms,
+                        visible_width: result.visible_width,
+                        visible_height: result.visible_height,
+                        coded_width: result.coded_width,
+                        coded_height: result.coded_height,
+                        presented: result.presented != 0,
+                        present_us: result.present_us,
+                        hardware: HardwareFrameEvidence {
+                            adapter_luid: result.hardware.adapter_luid,
+                            format: text(&result.hardware.format),
+                            texture_width: result.hardware.texture_width,
+                            texture_height: result.hardware.texture_height,
+                            visible_width: result.hardware.visible_width,
+                            visible_height: result.hardware.visible_height,
+                        },
+                    });
+                }
+                1 => return Ok(()),
+                _ => return Err(status_to_error(status, error)),
+            }
+        }
+    }
+}
+
+impl Drop for HwZeroCopyDecoder {
+    fn drop(&mut self) {
+        unsafe { (self.library.api().decoder_close)(self.pointer.as_ptr()) };
+    }
+}
+
+fn status_to_error(status: i32, error: ErrorBuffer) -> io::Error {
+    if status == MIO_ERR_DEVICE_LOST {
+        io::Error::other(DeviceLostError(text(&error.0)))
+    } else {
+        error.into_error()
+    }
+}
+
 struct Library {
     module: HMODULE,
     api: Option<Api>,
@@ -469,8 +799,7 @@ type OpenEncoder = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> *mut c_void;
-type SetEncoderBitrate =
-    unsafe extern "C" fn(*mut c_void, u32, u32, *mut c_char, usize) -> i32;
+type SetEncoderBitrate = unsafe extern "C" fn(*mut c_void, u32, u32, *mut c_char, usize) -> i32;
 type SendEncoder =
     unsafe extern "C" fn(*mut c_void, *mut c_void, i64, i32, *mut c_char, usize) -> i32;
 type ReceiveEncoder = unsafe extern "C" fn(*mut c_void, *mut RawPacket, *mut c_char, usize) -> i32;
@@ -481,6 +810,29 @@ type SendDecoder =
 type ReceiveDecoder = unsafe extern "C" fn(
     *mut c_void,
     *mut RawDecodedFrame,
+    *mut RawSessionInfo,
+    *mut c_char,
+    usize,
+) -> i32;
+type OpenPresenter = unsafe extern "C" fn(
+    *mut c_void,
+    u32,
+    u32,
+    *mut RawPresenterInfo,
+    *mut c_char,
+    usize,
+) -> *mut c_void;
+type ResizePresenter = unsafe extern "C" fn(*mut c_void, u32, u32, *mut c_char, usize) -> i32;
+type PresentFlagOp = unsafe extern "C" fn(*mut c_void, i32, *mut c_char, usize) -> i32;
+type RecoverPresenter =
+    unsafe extern "C" fn(*mut c_void, u32, u32, *mut RawPresenterInfo, *mut c_char, usize) -> i32;
+type OpenDecoderWithPresenter =
+    unsafe extern "C" fn(*mut c_void, i32, *mut RawSessionInfo, *mut c_char, usize) -> *mut c_void;
+type ReceivePresentDecoder = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    i32,
+    *mut RawPresentResult,
     *mut RawSessionInfo,
     *mut c_char,
     usize,
@@ -502,6 +854,14 @@ struct Api {
     decoder_send: SendDecoder,
     decoder_receive: ReceiveDecoder,
     decoder_close: CloseSession,
+    presenter_open: OpenPresenter,
+    presenter_resize: ResizePresenter,
+    presenter_present_last: PresentFlagOp,
+    presenter_clear: PresentFlagOp,
+    presenter_recover: RecoverPresenter,
+    presenter_close: CloseSession,
+    decoder_open_with_presenter: OpenDecoderWithPresenter,
+    decoder_receive_present: ReceivePresentDecoder,
 }
 
 impl Api {
@@ -522,6 +882,14 @@ impl Api {
                 decoder_send: symbol(module, c"mio_decoder_send")?,
                 decoder_receive: symbol(module, c"mio_decoder_receive")?,
                 decoder_close: symbol(module, c"mio_decoder_close")?,
+                presenter_open: symbol(module, c"mio_presenter_open")?,
+                presenter_resize: symbol(module, c"mio_presenter_resize")?,
+                presenter_present_last: symbol(module, c"mio_presenter_present_last")?,
+                presenter_clear: symbol(module, c"mio_presenter_clear")?,
+                presenter_recover: symbol(module, c"mio_presenter_recover")?,
+                presenter_close: symbol(module, c"mio_presenter_close")?,
+                decoder_open_with_presenter: symbol(module, c"mio_decoder_open_with_presenter")?,
+                decoder_receive_present: symbol(module, c"mio_decoder_receive_present")?,
             })
         }
     }
@@ -642,10 +1010,59 @@ struct RawDecodedFrame {
     hardware: RawFrameEvidence,
 }
 
+#[repr(C)]
+struct RawPresenterInfo {
+    adapter_luid: i64,
+    vendor_id: u32,
+    device_id: u32,
+    allow_tearing: u32,
+    width: u32,
+    height: u32,
+    adapter_name: [c_char; 256],
+    ffmpeg_version: [c_char; 128],
+}
+
+impl RawPresenterInfo {
+    fn into_public(self) -> PresenterInfo {
+        PresenterInfo {
+            adapter: AdapterInfo {
+                name: text(&self.adapter_name),
+                luid: self.adapter_luid,
+                vendor_id: self.vendor_id,
+                device_id: self.device_id,
+            },
+            ffmpeg_version: text(&self.ffmpeg_version),
+            allow_tearing: self.allow_tearing != 0,
+            width: self.width,
+            height: self.height,
+        }
+    }
+}
+
+#[repr(C)]
+struct RawPresentResult {
+    seq: u64,
+    pts_ms: i64,
+    visible_width: u32,
+    visible_height: u32,
+    coded_width: u32,
+    coded_height: u32,
+    presented: u32,
+    present_us: u32,
+    hardware: RawFrameEvidence,
+}
+
 macro_rules! zeroed_default {
     ($($name:ty),+) => { $(impl Default for $name {
         fn default() -> Self { unsafe { std::mem::zeroed() } }
     })+ };
 }
 
-zeroed_default!(RawSessionInfo, RawPacket, RawFrameEvidence, RawDecodedFrame);
+zeroed_default!(
+    RawSessionInfo,
+    RawPacket,
+    RawFrameEvidence,
+    RawDecodedFrame,
+    RawPresenterInfo,
+    RawPresentResult
+);

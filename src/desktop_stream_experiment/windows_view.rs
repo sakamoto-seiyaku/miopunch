@@ -1,68 +1,84 @@
-//! A dedicated Win32 experiment window. BGRA is a presentation/readback boundary,
-//! not evidence of hardware decoding; the decoder must establish that separately.
+#![cfg(windows)]
+
 use std::{
     cell::{Cell, RefCell},
+    ffi::c_void,
     io,
     mem::size_of,
     ptr::{null, null_mut},
-    sync::{Arc, Mutex, mpsc},
-    thread::{self, JoinHandle},
-};
-
-use tokio::{
+    slice,
     sync::{
-        mpsc::{Receiver, Sender, channel},
-        watch,
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
     },
+    thread::{self, JoinHandle},
     time::Instant,
 };
+
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
     Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, DC_BRUSH, DEFAULT_GUI_FONT,
-        DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-        DrawTextW, EndPaint, ExcludeClipRect, FillRect, GDI_ERROR, GdiFlush, GetMonitorInfoW,
-        GetStockObject, HALFTONE, HDC, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-        MonitorFromWindow, PAINTSTRUCT, RestoreDC, SRCCOPY, SaveDC, ScreenToClient, SelectObject,
-        SetBkMode, SetBrushOrgEx, SetDCBrushColor, SetStretchBltMode, SetTextColor, StretchDIBits,
-        TRANSPARENT,
+        AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
+        BLENDFUNCTION, BeginPaint, CLIP_DEFAULT_PRECIS, ClientToScreen, CreateCompatibleDC,
+        CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER,
+        DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
+        DrawTextW, EndPaint, FW_MEDIUM, FW_NORMAL, GdiFlush, GetDC, GetMonitorInfoW, HBITMAP, HDC,
+        HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS,
+        PAINTSTRUCT, ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     },
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
         Controls::WM_MOUSELEAVE,
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
-            GetFocus, GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_F11,
-            VK_MENU, VK_OEM_3, VK_PAUSE, VK_SNAPSHOT,
+            GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_F11, VK_MENU,
+            VK_OEM_3, VK_PAUSE, VK_SNAPSHOT,
         },
         WindowsAndMessaging::{
-            CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-            DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetCursorPos,
-            GetMessageW, GetWindowLongPtrW, GetWindowPlacement, IDC_ARROW, KillTimer, LoadCursorW,
-            MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOW, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW,
-            SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, UnregisterClassW,
-            WINDOWPLACEMENT, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
+            CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
+            DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW,
+            GetWindowLongPtrW, GetWindowPlacement, HWND_TOP, IDC_ARROW, IsIconic, IsWindowVisible,
+            KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage,
+            RegisterClassW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW,
+            SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, ULW_ALPHA,
+            UnregisterClassW, UpdateLayeredWindow, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE,
+            WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
             WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-            WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-            WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_MAXIMIZE,
-            WS_OVERLAPPEDWINDOW, WS_POPUP,
+            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+            WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT,
+            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SHOWWINDOW, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+            WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
         },
     },
 };
 
+use crate::native_desktop_input::StreamInputSuspension;
+
 use super::{
-    Codec, MouseButton, PlaybackStatus, ViewerEvent, ViewerStatus,
-    presentation::Presentation,
-    viewer_input::{BarCodecChoice, Boundary, LocalAction, LocalKey, ViewerInputState},
+    Codec, MouseButton, PlaybackStatus, ViewerEvent,
+    viewer_input::{Boundary, LocalAction, LocalKey, ViewerInputState},
+    viewer_overlay::{
+        ButtonTone, OverlayAction, OverlayDisplay, OverlayHit, OverlayLayout, OverlayState,
+        PixelRect, apply_overlay_hit, format_overlay_telemetry, letterbox_rect,
+        normalize_video_point,
+    },
+    viewer_prefs::ViewerPrefs,
     windows_evidence::{PaintPoint, Timeline, micros},
 };
 
-const WM_STREAM_IMAGE: u32 = WM_APP + 1;
+const WM_STREAM_SYNC: u32 = WM_APP + 1;
+const WM_STREAM_TITLE_LIVE: u32 = WM_APP + 2;
+const EVENT_CAPACITY: usize = 256;
+const DEFAULT_WINDOW_WIDTH: i32 = 1280;
+const DEFAULT_WINDOW_HEIGHT: i32 = 760;
 
-/// Top-down BGRA pixels copied/read back from the actual decoded image.
+/// Legacy BGRA container retained for compatibility with unit tests and offline probes.
+/// The live zero-copy viewer never allocates or blits CPU BGRA frames.
 pub struct BgraFrame {
     pub sequence: u64,
     pub width: u32,
@@ -72,231 +88,281 @@ pub struct BgraFrame {
 }
 
 impl BgraFrame {
-    fn validate(&self) -> io::Result<()> {
-        let valid = self.width != 0
-            && self.height != 0
-            && self.height <= i32::MAX as u32
-            && self.stride / 4 <= i32::MAX as u32
-            && self.stride % 4 == 0
-            && self
-                .width
-                .checked_mul(4)
-                .is_some_and(|row| row <= self.stride)
-            && self
-                .stride
-                .checked_mul(self.height)
-                .is_some_and(|size| usize::try_from(size).ok() == Some(self.pixels.len()));
-        if valid {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid top-down BGRA frame",
-            ))
+    pub fn validate(&self) -> io::Result<()> {
+        let min_stride = self
+            .width
+            .checked_mul(4)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame width overflow"))?;
+        if self.width == 0 || self.height == 0 || self.stride < min_stride || self.stride % 4 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid BGRA frame geometry",
+            ));
         }
+        let needed = (self.stride as usize)
+            .checked_mul(self.height as usize)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "frame byte size overflow")
+            })?;
+        if self.pixels.len() < needed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated BGRA frame buffer",
+            ));
+        }
+        Ok(())
     }
 
-    fn desktop_picture(&mut self, codec: Codec, expected: (u32, u32)) -> io::Result<()> {
+    pub fn desktop_picture(&mut self, codec: Codec, expected: (u32, u32)) -> io::Result<()> {
         self.validate()?;
-        let (width, height) = expected;
-        match (codec, self.width, self.height) {
-            (_, w, h) if (w, h) == (width, height) => Ok(()),
-            // Hardware AV1 encoders (notably AMD AMF 1080p/64x16 alignment) can
-            // pad coded pictures at the right/bottom edges. Present and address
-            // only the negotiated visible desktop rectangle.
-            (Codec::Av1, w, h)
-                if w >= width
-                    && w < width.saturating_add(64)
-                    && h >= height
-                    && h < height.saturating_add(16) =>
-            {
-                self.pixels.truncate(self.stride as usize * height as usize);
-                self.width = width;
-                self.height = height;
-                Ok(())
-            }
-            _ => Err(io::Error::new(
+        let (expected_width, expected_height) = expected;
+        if expected_width == 0 || expected_height == 0 {
+            return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "decoded picture {}x{} does not match negotiated desktop resolution {}x{}",
-                    self.width, self.height, width, height
-                ),
-            )),
+                "invalid expected desktop dimensions",
+            ));
         }
+        if (self.width, self.height) == (expected_width, expected_height) {
+            return Ok(());
+        }
+        if codec == Codec::Av1
+            && self.width >= expected_width
+            && self.height >= expected_height
+            && self.width - expected_width < 64
+            && self.height - expected_height < 64
+        {
+            self.width = expected_width;
+            self.height = expected_height;
+            self.pixels
+                .truncate(self.stride as usize * self.height as usize);
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "desktop frame was {}x{}, expected {}x{}",
+                self.width, self.height, expected_width, expected_height
+            ),
+        ))
     }
 }
 
+pub(super) enum WindowSignal {
+    Input {
+        generation: u64,
+        event: ViewerEvent,
+        created: Instant,
+    },
+    Resized {
+        width: u32,
+        height: u32,
+    },
+    UpdatePrefs(ViewerPrefs),
+}
+
+pub(super) struct ViewerWindow {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<io::Result<()>>>,
+    _input_suspension: Option<StreamInputSuspension>,
+}
+
+#[derive(Clone)]
+pub(super) struct WindowPresentation {
+    shared: Arc<Shared>,
+}
+
 struct Shared {
-    image: Mutex<ImageSlot>,
+    state: Mutex<PresentationSlot>,
+    client_size: AtomicU64,
     stop: CancellationToken,
     closed: CancellationToken,
     playback: PlaybackStatus,
 }
 
-struct Picture {
-    frame: BgraFrame,
-    decode_started: std::time::Instant,
-}
-
 #[derive(Default)]
-struct ImageSlot {
+struct PresentationSlot {
     window: usize,
-    notified: bool,
-    presentation: Presentation<Picture>,
-    paint_trace: Option<(Instant, Timeline<PaintPoint>)>,
+    prefs: ViewerPrefs,
+    generation: u64,
+    live: bool,
+    shown: Option<PresentedMeta>,
+    paint_trace: Option<(tokio::time::Instant, Timeline<PaintPoint>)>,
 }
 
-impl ImageSlot {
-    fn notify(&mut self) -> io::Result<()> {
-        if self.window == 0 || self.notified {
-            return Ok(());
-        }
-        if unsafe { PostMessageW(self.window as HWND, WM_STREAM_IMAGE, 0, 0) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        self.notified = true;
-        Ok(())
+#[derive(Clone, Copy)]
+struct PresentedMeta {
+    sequence: u64,
+    width: u32,
+    height: u32,
+}
+
+impl PresentationSlot {
+    fn bump_generation(&mut self) -> (u64, Option<Timeline<PaintPoint>>) {
+        self.generation += 1;
+        self.live = false;
+        self.shown = None;
+        (self.generation, self.paint_trace.take().map(|(_, t)| t))
+    }
+
+    fn restart_epoch(&mut self) -> u64 {
+        self.generation += 1;
+        self.live = false;
+        self.shown = None;
+        self.generation
     }
 }
 
-pub(super) struct WindowEvent {
-    pub generation: u64,
-    pub event: ViewerEvent,
-    pub created: Instant,
+fn pack_size(width: u32, height: u32) -> u64 {
+    ((width as u64) << 32) | (height as u64)
 }
 
-/// The UI thread owns every Win32 object. Decode/network threads only replace
-/// one pending frame. Dropping this handle closes and joins this window alone.
-pub(super) struct ViewerWindow {
-    shared: Arc<Shared>,
-    thread: Option<JoinHandle<io::Result<()>>>,
-}
-
-/// Decode workers can publish frames without owning the window thread.
-pub(super) struct ViewerPresentation(Arc<Shared>);
-
-pub(super) struct BarCodecControl {
-    pub nsh: watch::Receiver<Option<Codec>>,
-    pub bar: watch::Sender<Option<BarCodecChoice>>,
+fn unpack_size(packed: u64) -> (u32, u32) {
+    ((packed >> 32) as u32, packed as u32)
 }
 
 impl ViewerWindow {
     pub fn spawn(
         title: &str,
         playback: PlaybackStatus,
-        codec: Option<BarCodecControl>,
-        input_suspension: Option<crate::native_desktop_input::StreamInputSuspension>,
-    ) -> io::Result<(Self, Receiver<WindowEvent>)> {
+        initial_prefs: ViewerPrefs,
+        show_overlay: bool,
+        input_suspension: Option<StreamInputSuspension>,
+    ) -> io::Result<(Self, Receiver<WindowSignal>)> {
         let shared = Arc::new(Shared {
-            image: Mutex::new(ImageSlot::default()),
+            state: Mutex::new(PresentationSlot {
+                prefs: initial_prefs,
+                ..PresentationSlot::default()
+            }),
+            client_size: AtomicU64::new(pack_size(
+                DEFAULT_WINDOW_WIDTH as u32,
+                DEFAULT_WINDOW_HEIGHT as u32,
+            )),
             stop: CancellationToken::new(),
             closed: CancellationToken::new(),
             playback,
         });
-        let (events, receiver) = channel(256);
-        let (started, startup) = mpsc::sync_channel(1);
-        let waiting_title = format!("{title} — 等待实时画面");
-        let waiting_title: Vec<u16> = waiting_title.encode_utf16().chain(Some(0)).collect();
-        let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
-        let state = shared.clone();
+        let (events_tx, events_rx) = channel(EVENT_CAPACITY);
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let thread_shared = shared.clone();
+        let title_wide = wide(title);
+        let waiting_wide = wide(&format!("{title} — 等待实时画面"));
         let thread = thread::Builder::new()
-            .name("miocube-stream-view".into())
+            .name("miocube-desktop-viewer".into())
             .spawn(move || {
-                let _closed = state.closed.clone().drop_guard();
-                let _input_suspension = input_suspension;
-                run_window(state, events, codec, title, waiting_title, started)
+                let result = run_window(
+                    thread_shared.clone(),
+                    events_tx,
+                    show_overlay,
+                    title_wide,
+                    waiting_wide,
+                    started_tx,
+                );
+                thread_shared.stop.cancel();
+                thread_shared.closed.cancel();
+                result
             })?;
-        let window = Self {
-            shared,
-            thread: Some(thread),
-        };
-        startup
-            .recv()
-            .map_err(|_| io::Error::other("viewer window thread stopped during startup"))??;
-        Ok((window, receiver))
-    }
-
-    pub fn presentation(&self) -> ViewerPresentation {
-        ViewerPresentation(self.shared.clone())
-    }
-
-    pub fn start_paint_trace(&self, watch_started: Instant) {
-        self.shared.image.lock().unwrap().paint_trace = Some((watch_started, Timeline::new()));
-    }
-
-    pub fn next_generation(&self) -> io::Result<(u64, Option<Timeline<PaintPoint>>)> {
-        let mut slot = self.shared.image.lock().unwrap();
-        slot.presentation.restart();
-        slot.notify()?;
-        Ok((
-            slot.presentation.generation,
-            slot.paint_trace.take().map(|(_, points)| points),
-        ))
-    }
-
-    pub fn restart_epoch(&self) -> io::Result<u64> {
-        let mut slot = self.shared.image.lock().unwrap();
-        slot.presentation.restart();
-        slot.notify()?;
-        Ok(slot.presentation.generation)
-    }
-
-    pub fn close(&self) {
-        self.shared.stop.cancel();
-        let slot = self.shared.image.lock().unwrap();
-        if slot.window != 0 {
-            unsafe { PostMessageW(slot.window as HWND, WM_CLOSE, 0, 0) };
+        match started_rx.recv() {
+            Ok(Ok(())) => Ok((
+                Self {
+                    shared,
+                    thread: Some(thread),
+                    _input_suspension: input_suspension,
+                },
+                events_rx,
+            )),
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                Err(error)
+            }
+            Err(_) => {
+                let result = thread
+                    .join()
+                    .map_err(|_| io::Error::other("viewer window thread panicked"))?;
+                result.and(Err(io::Error::other("viewer window exited before ready")))
+            }
         }
+    }
+
+    pub fn hwnd(&self) -> isize {
+        self.shared.state.lock().unwrap().window as isize
+    }
+
+    pub fn client_size(&self) -> (u32, u32) {
+        unpack_size(self.shared.client_size.load(Ordering::Acquire))
     }
 
     pub fn closed(&self) -> CancellationToken {
         self.shared.closed.clone()
     }
 
-    /// Wait for the user to close the window, or call `close` first.
+    pub fn presentation(&self) -> WindowPresentation {
+        WindowPresentation {
+            shared: self.shared.clone(),
+        }
+    }
+
+    pub fn set_prefs(&self, prefs: ViewerPrefs) {
+        let hwnd = {
+            let mut slot = self.shared.state.lock().unwrap();
+            if slot.prefs == prefs {
+                return;
+            }
+            slot.prefs = prefs;
+            slot.window
+        };
+        if hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(hwnd as HWND, WM_STREAM_SYNC, 0, 0);
+            }
+        }
+    }
+
+    pub fn start_paint_trace(&self, started: tokio::time::Instant) {
+        self.shared.state.lock().unwrap().paint_trace = Some((started, Timeline::new()));
+    }
+
+    pub fn next_generation(&self) -> io::Result<(u64, Option<Timeline<PaintPoint>>)> {
+        let (generation, trace, hwnd) = {
+            let mut slot = self.shared.state.lock().unwrap();
+            let (generation, trace) = slot.bump_generation();
+            (generation, trace, slot.window)
+        };
+        if hwnd != 0 && unsafe { PostMessageW(hwnd as HWND, WM_STREAM_SYNC, 0, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((generation, trace))
+    }
+
+    pub fn restart_epoch(&self) -> io::Result<u64> {
+        let (generation, hwnd) = {
+            let mut slot = self.shared.state.lock().unwrap();
+            let generation = slot.restart_epoch();
+            (generation, slot.window)
+        };
+        if hwnd != 0 && unsafe { PostMessageW(hwnd as HWND, WM_STREAM_SYNC, 0, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(generation)
+    }
+
+    pub fn close(&self) {
+        self.shared.stop.cancel();
+        let hwnd = self.shared.state.lock().unwrap().window;
+        if hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+
     pub fn join(mut self) -> io::Result<()> {
-        self.thread
-            .take()
-            .unwrap()
-            .join()
-            .map_err(|_| io::Error::other("viewer window thread panicked"))?
-    }
-}
-
-impl ViewerPresentation {
-    /// Supersedes any unpainted frame; it never queues one UI message per frame.
-    pub fn present(
-        &self,
-        generation: u64,
-        codec: Codec,
-        expected_size: (u32, u32),
-        mut frame: BgraFrame,
-        decode_started: std::time::Instant,
-    ) -> io::Result<()> {
-        frame.desktop_picture(codec, expected_size)?;
-        let mut slot = self.0.image.lock().unwrap();
-        if self.0.stop.is_cancelled() || self.0.closed.is_cancelled() {
-            return Ok(());
+        self.close();
+        match self.thread.take() {
+            Some(thread) => thread
+                .join()
+                .map_err(|_| io::Error::other("viewer window thread panicked"))?,
+            None => Ok(()),
         }
-        if slot.presentation.queue(
-            generation,
-            Picture {
-                frame,
-                decode_started,
-            },
-        ) {
-            slot.notify()?;
-        }
-        Ok(())
-    }
-
-    pub fn presented_sequence(&self, generation: u64) -> Option<u64> {
-        let slot = self.0.image.lock().unwrap();
-        let presentation = &slot.presentation;
-        if !presentation.accepts_input(generation) {
-            return None;
-        }
-        presentation.shown.as_ref().map(|picture| picture.frame.sequence)
     }
 }
 
@@ -309,628 +375,569 @@ impl Drop for ViewerWindow {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Windowed {
-    style: isize,
-    placement: WINDOWPLACEMENT,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BarAction {
-    Fullscreen,
-    Codec(Codec),
-    Disconnect,
-}
-
-struct Bar {
-    rect: RECT,
-    row: i32,
-    can_switch: bool,
-}
-
-impl Bar {
-    fn buttons(&self) -> impl Iterator<Item = (BarAction, RECT)> + '_ {
-        let segments: &[(BarAction, i32, i32)] = if self.can_switch {
-            &[
-                (BarAction::Fullscreen, 0, 29),
-                (BarAction::Codec(Codec::Av1), 29, 45),
-                (BarAction::Codec(Codec::Hevc), 45, 61),
-                (BarAction::Codec(Codec::H264), 61, 77),
-                (BarAction::Disconnect, 77, 100),
-            ]
-        } else {
-            &[
-                (BarAction::Fullscreen, 0, 50),
-                (BarAction::Disconnect, 50, 100),
-            ]
-        };
-        let width = self.rect.right - self.rect.left;
-        segments.iter().map(move |&(action, left, right)| {
-            (
-                action,
-                RECT {
-                    left: self.rect.left + width * left / 100,
-                    right: self.rect.left + width * right / 100,
-                    top: self.rect.top,
-                    bottom: self.rect.bottom.min(self.row),
-                },
-            )
-        })
+impl WindowPresentation {
+    pub fn client_size(&self) -> (u32, u32) {
+        unpack_size(self.shared.client_size.load(Ordering::Acquire))
     }
 
-    fn hit(&self, point: POINT) -> Option<BarAction> {
-        self.buttons()
-            .find_map(|(action, bounds)| contains(bounds, point).then_some(action))
+    pub fn presented_sequence(&self, generation: u64) -> Option<u64> {
+        let slot = self.shared.state.lock().unwrap();
+        (slot.generation == generation)
+            .then_some(slot.shown.map(|meta| meta.sequence))
+            .flatten()
     }
 
-    fn paint(
+    /// Record a GPU-presented frame from the decode worker.
+    /// Does not perform any per-frame GDI repaint or Win32 PostMessage on steady-state live frames.
+    pub fn record_presented(
         &self,
-        dc: HDC,
-        playback: &ViewerStatus,
-        fullscreen: bool,
-        hovered: Option<BarAction>,
-        pressed: Option<BarAction>,
-    ) {
-        // COLORREF is 0x00BBGGRR.
-        let brush = unsafe { GetStockObject(DC_BRUSH) };
-        let text = |label: &str, mut rect: RECT, color| {
-            let utf16: Vec<u16> = label.encode_utf16().collect();
-            unsafe {
-                SetTextColor(dc, color);
-                DrawTextW(
-                    dc,
-                    utf16.as_ptr(),
-                    utf16.len() as i32,
-                    &mut rect,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
+        generation: u64,
+        sequence: u64,
+        visible_size: (u32, u32),
+        decode_started: Instant,
+    ) -> bool {
+        let (accepted, became_live, hwnd) = {
+            let mut slot = self.shared.state.lock().unwrap();
+            if slot.generation != generation {
+                return false;
             }
-        };
-        unsafe {
-            SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
-            SetBkMode(dc, TRANSPARENT as i32);
-            SetDCBrushColor(dc, 0x28221d);
-            FillRect(dc, &self.rect, brush);
-        }
-        for (action, mut rect) in self.buttons() {
-            let label = match action {
-                BarAction::Fullscreen if fullscreen => "退出全屏 (F11)",
-                BarAction::Fullscreen => "全屏 (F11)",
-                BarAction::Codec(codec) => codec.label(),
-                BarAction::Disconnect => "断开连接",
-            };
-            let selected =
-                matches!(action, BarAction::Codec(codec) if playback.codec == Some(codec));
-            let color = if pressed == Some(action) {
-                0x886332
-            } else if hovered == Some(action) {
-                0x64503b
-            } else if selected {
-                0x68502c
-            } else {
-                0x3c3229
-            };
-            rect.left += 1;
-            rect.right -= 1;
-            rect.top += 1;
-            rect.bottom -= 1;
-            unsafe {
-                SetDCBrushColor(dc, color);
-                FillRect(dc, &rect, brush);
-            }
-            text(label, rect, 0xf6f5f2);
-        }
-        use crate::path_selection::MemberPathKind::{Direct, Relay};
-        let route = match playback.route {
-            Some(Direct) => "直连",
-            Some(Relay) => "中继",
-            None => "路径未知",
-        };
-        let rtt = playback.rtt_ms.map_or("—".into(), |ms| format!("{ms} ms"));
-        let codec = playback.codec.map_or("—", Codec::label);
-        let stats = format!(
-            "{codec}  ·  {} FPS  ·  RTT {rtt}  ·  {route}     |     Ctrl+Alt+~",
-            playback.fps
-        );
-        text(
-            &stats,
-            RECT {
-                top: self.row,
-                ..self.rect
-            },
-            0xdbcec1,
-        );
-    }
-}
-
-fn contains(rect: RECT, point: POINT) -> bool {
-    point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
-}
-
-fn contains_rect(outer: RECT, inner: RECT) -> bool {
-    inner.left >= outer.left
-        && inner.right <= outer.right
-        && inner.top >= outer.top
-        && inner.bottom <= outer.bottom
-}
-
-struct WindowState {
-    shared: Arc<Shared>,
-    events: Sender<WindowEvent>,
-    title: Vec<u16>,
-    waiting_title: Vec<u16>,
-    generation: Cell<u64>,
-    tracking_mouse: Cell<bool>,
-    input: RefCell<ViewerInputState>,
-    windowed: Cell<Option<Windowed>>,
-    codec: Option<BarCodecControl>,
-    bar_pressed: Cell<Option<BarAction>>,
-    bar_hovered: Cell<Option<BarAction>>,
-    error: RefCell<Option<io::Error>>,
-}
-
-impl WindowState {
-    fn fail(&self, error: io::Error) {
-        let mut failure = self.error.borrow_mut();
-        if failure.is_none() {
-            *failure = Some(error);
-        }
-        self.shared.stop.cancel();
-    }
-
-    fn emit(&self, event: ViewerEvent) {
-        if let Err(error) = self.events.try_send(WindowEvent {
-            generation: self.generation.get(),
-            event,
-            created: Instant::now(),
-        }) {
-            // Continuing after dropping a key-up could leave the host holding
-            // input. The consumer must terminate the session on `closed`.
-            self.fail(io::Error::other(format!(
-                "viewer event queue unavailable: {error}"
-            )));
-        }
-    }
-
-    fn release(&self, boundary: Boundary) {
-        for event in self.input.borrow_mut().boundary(boundary) {
-            self.emit(event);
-        }
-    }
-
-    fn bar(&self, window: HWND) -> Option<Bar> {
-        if !self.input.borrow().bar_visible() {
-            return None;
-        }
-        let mut client = RECT::default();
-        if unsafe { GetClientRect(window, &mut client) } == 0 || client.right <= 0 {
-            return None;
-        }
-        let dpi = unsafe { GetDpiForWindow(window) }.max(96) as i32;
-        let width = client.right.min(620 * dpi / 96);
-        let left = (client.right - width) / 2;
-        Some(Bar {
-            rect: RECT {
-                left,
-                top: 0,
-                right: left + width,
-                bottom: client.bottom.min(64 * dpi / 96),
-            },
-            row: 35 * dpi / 96,
-            can_switch: self.codec.is_some(),
-        })
-    }
-
-    fn repaint_bar(&self, window: HWND) {
-        if let Some(bar) = self.bar(window) {
-            unsafe { InvalidateRect(window, &bar.rect, 0) };
-        }
-    }
-
-    fn local_action(&self, window: HWND, action: LocalAction) {
-        if action == LocalAction::None {
-            return;
-        }
-        self.release(Boundary::LocalControl);
-        self.bar_pressed.set(None);
-        self.bar_hovered.set(None);
-        match action {
-            LocalAction::ToggleBar => self.input.borrow_mut().toggle_bar(),
-            LocalAction::ToggleFullscreen => {
-                if let Err(error) = self.toggle_fullscreen(window) {
-                    self.fail(error);
-                }
-            }
-            LocalAction::None => unreachable!(),
-        }
-        // Exposing the bar's old rectangle must repaint the retained picture.
-        unsafe { InvalidateRect(window, null(), 0) };
-    }
-
-    fn toggle_fullscreen(&self, window: HWND) -> io::Result<()> {
-        const FLAGS: u32 = SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE;
-        if let Some(saved) = self.windowed.take() {
-            self.input.borrow_mut().set_fullscreen(false);
-            if unsafe {
-                SetWindowLongPtrW(window, GWL_STYLE, saved.style) == 0
-                    || SetWindowPlacement(window, &saved.placement) == 0
-                    || SetWindowPos(
-                        window,
-                        null_mut(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        FLAGS | SWP_NOMOVE | SWP_NOSIZE,
-                    ) == 0
-            } {
-                return Err(io::Error::last_os_error());
-            }
-        } else {
-            let style = unsafe { GetWindowLongPtrW(window, GWL_STYLE) };
-            let mut placement = WINDOWPLACEMENT {
-                length: size_of::<WINDOWPLACEMENT>() as u32,
-                ..Default::default()
-            };
-            let mut monitor = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if unsafe {
-                GetWindowPlacement(window, &mut placement) == 0
-                    || GetMonitorInfoW(
-                        MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
-                        &mut monitor,
-                    ) == 0
-            } {
-                return Err(io::Error::last_os_error());
-            }
-            self.windowed.set(Some(Windowed { placement, style }));
-            self.input.borrow_mut().set_fullscreen(true);
-            let area = monitor.rcMonitor;
-            // Keep the HWND, paint slot and decoder. Reframe the existing
-            // window without hiding it, erasing it, or forcing a redraw.
-            let style =
-                (style & !((WS_OVERLAPPEDWINDOW | WS_MAXIMIZE) as isize)) | WS_POPUP as isize;
-            if unsafe {
-                SetWindowLongPtrW(window, GWL_STYLE, style) == 0
-                    || SetWindowPos(
-                        window,
-                        null_mut(),
-                        area.left,
-                        area.top,
-                        area.right - area.left,
-                        area.bottom - area.top,
-                        FLAGS,
-                    ) == 0
-            } {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
-
-    fn bar_click(&self, window: HWND, point: POINT, message: u32) -> bool {
-        let bar = self.bar(window);
-        let hit = bar.as_ref().and_then(|bar| bar.hit(point));
-        let on_bar = bar.is_some_and(|bar| contains(bar.rect, point));
-        if on_bar {
-            self.release(Boundary::LocalControl);
-        }
-        if message == WM_LBUTTONDOWN {
-            self.bar_pressed.set(hit);
-            if on_bar {
-                self.repaint_bar(window);
-            }
-        } else if message == WM_LBUTTONUP
-            && let Some(pressed) = self.bar_pressed.take()
-        {
-            self.repaint_bar(window);
-            if hit == Some(pressed) {
-                match pressed {
-                    BarAction::Fullscreen => {
-                        self.local_action(window, LocalAction::ToggleFullscreen)
-                    }
-                    BarAction::Codec(codec) => {
-                        if let Some(command) = &self.codec {
-                            let choice = BarCodecChoice::new(codec, &command.nsh);
-                            command.bar.send_replace(Some(choice));
-                            self.repaint_bar(window);
-                        }
-                    }
-                    BarAction::Disconnect => unsafe {
-                        DestroyWindow(window);
-                    },
-                }
-            }
-            return true;
-        }
-        on_bar
-    }
-
-    fn viewport(&self, window: HWND) -> Option<RECT> {
-        let (width, height) = {
-            let slot = self.shared.image.lock().unwrap();
-            let presentation = &slot.presentation;
-            if !presentation.accepts_input(self.generation.get()) {
-                return None;
-            }
-            let frame = &presentation.shown.as_ref()?.frame;
-            (frame.width, frame.height)
-        };
-        let mut rect = RECT::default();
-        if unsafe { GetClientRect(window, &mut rect) } == 0 {
-            return None;
-        }
-        image_rect(rect.right, rect.bottom, width, height)
-    }
-
-    fn image_point(&self, window: HWND, point: POINT) -> Option<RECT> {
-        if unsafe { GetFocus() } != window
-            || self.bar_pressed.get().is_some()
-            || self
-                .bar(window)
-                .is_some_and(|bar| contains(bar.rect, point))
-        {
-            return None;
-        }
-        self.viewport(window).filter(|rect| contains(*rect, point))
-    }
-
-    fn cursor_in_image(&self, window: HWND) -> bool {
-        let mut point = POINT::default();
-        (unsafe { GetCursorPos(&mut point) != 0 && ScreenToClient(window, &mut point) != 0 })
-            && self.image_point(window, point).is_some()
-    }
-
-    fn pointer(&self, window: HWND, point: POINT) -> bool {
-        let Some(rect) = self.image_point(window, point) else {
-            self.release(Boundary::LocalControl);
-            return false;
-        };
-        self.emit(ViewerEvent::Pointer {
-            x: normalized(point.x - rect.left, rect.right - rect.left),
-            y: normalized(point.y - rect.top, rect.bottom - rect.top),
-        });
-        true
-    }
-
-    fn paint(&self, window: HWND) {
-        let mut paint = PAINTSTRUCT::default();
-        let dc = unsafe { BeginPaint(window, &mut paint) };
-        if dc.is_null() {
-            self.fail(io::Error::last_os_error());
-            return;
-        }
-        let bar = self.bar(window);
-        let paint_video = bar
-            .as_ref()
-            .is_none_or(|bar| !contains_rect(bar.rect, paint.rcPaint));
-        let clip = if let Some(bar) = &bar
-            && paint_video
-        {
-            unsafe {
-                let saved = SaveDC(dc);
-                if saved == 0 {
-                    EndPaint(window, &paint);
-                    self.fail(io::Error::other("could not save viewer paint state"));
-                    return;
-                }
-                ExcludeClipRect(
-                    dc,
-                    bar.rect.left,
-                    bar.rect.top,
-                    bar.rect.right,
-                    bar.rect.bottom,
-                );
-                Some(saved)
-            }
-        } else {
-            None
-        };
-        let generation = self.generation.get();
-        let display = self.shared.image.lock().unwrap()
-            .presentation
-            .image(generation);
-        let frame = display.as_ref().map(|picture| &picture.frame);
-        let mut client = RECT::default();
-        let viewport = frame.and_then(|frame| {
-            if unsafe { GetClientRect(window, &mut client) } == 0 {
-                return None;
-            }
-            image_rect(client.right, client.bottom, frame.width, frame.height)
-        });
-        let mut drawn = false;
-        if !paint_video {
-            // A toolbar-only refresh is not a new video presentation.
-        } else if let (Some(frame), Some(rect)) = (frame, viewport) {
-            // Use averaged RGB when resizing the decoded image. GDI's
-            // monochrome stretch mode can turn white glyphs on dark pixels black.
-            if (rect.right - rect.left != frame.width as i32
-                || rect.bottom - rect.top != frame.height as i32)
-                && unsafe {
-                    SetStretchBltMode(dc, HALFTONE as i32) == 0
-                        || SetBrushOrgEx(dc, rect.left, rect.top, null_mut()) == 0
-                }
-            {
-                unsafe { EndPaint(window, &paint) };
-                self.fail(io::Error::other(
-                    "could not configure color-preserving window scaling",
-                ));
-                return;
-            }
-            // Painting black inside the video rectangle before every blit can
-            // expose a black frame to the compositor. Clear only the gutters.
-            let brush = unsafe { GetStockObject(BLACK_BRUSH) };
-            for (left, top, right, bottom) in [
-                (0, 0, client.right, rect.top),
-                (0, rect.bottom, client.right, client.bottom),
-                (0, rect.top, rect.left, rect.bottom),
-                (rect.right, rect.top, client.right, rect.bottom),
-            ] {
-                if left < right && top < bottom {
-                    let gutter = RECT {
-                        left,
-                        top,
-                        right,
-                        bottom,
-                    };
-                    unsafe { FillRect(dc, &gutter, brush) };
-                }
-            }
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: (frame.stride / 4) as i32,
-                    biHeight: -(frame.height as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let lines = unsafe {
-                StretchDIBits(
-                    dc,
-                    rect.left,
-                    rect.top,
-                    rect.right - rect.left,
-                    rect.bottom - rect.top,
-                    0,
-                    0,
-                    frame.width as i32,
-                    frame.height as i32,
-                    frame.pixels.as_ptr().cast(),
-                    &info,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                )
-            };
-            if lines == 0 || lines == GDI_ERROR || unsafe { GdiFlush() } == 0 {
-                self.fail(io::Error::other("BGRA window drawing failed"));
-            } else {
-                drawn = true;
-            }
-        } else {
-            unsafe { FillRect(dc, &paint.rcPaint, GetStockObject(BLACK_BRUSH)) };
-        }
-        if let Some(clip) = clip {
-            unsafe { RestoreDC(dc, clip) };
-        }
-        if let Some(bar) = bar {
-            let fullscreen = self.input.borrow().fullscreen();
-            bar.paint(
-                dc,
-                &self.shared.playback.snapshot(),
-                fullscreen,
-                self.bar_hovered.get(),
-                self.bar_pressed.get(),
-            );
-        }
-        unsafe { EndPaint(window, &paint) };
-        if drawn && let Some(picture) = display {
-            let mut slot = self.shared.image.lock().unwrap();
-            let was_live = slot.presentation.live;
-            let sequence = picture.frame.sequence;
-            let latency_start = picture.decode_started;
-            if !slot.presentation.painted(generation, picture) {
-                return;
-            }
-            self.shared.playback.presented(latency_start);
+            let was_live = slot.live;
+            slot.live = true;
+            slot.shown = Some(PresentedMeta {
+                sequence,
+                width: visible_size.0,
+                height: visible_size.1,
+            });
+            self.shared.playback.presented(decode_started);
             if let Some((started, trace)) = &mut slot.paint_trace {
                 trace.record(PaintPoint {
                     sequence,
                     viewer_paint_us: micros(started.elapsed()),
                 });
             }
-            drop(slot);
-            if !was_live {
-                unsafe {
-                    SetWindowTextW(window, self.title.as_ptr());
-                }
+            (true, !was_live, slot.window)
+        };
+        if became_live && hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(hwnd as HWND, WM_STREAM_TITLE_LIVE, 0, 0);
             }
-            self.emit(ViewerEvent::Presented {
-                media_epoch: 0,
-                sequence,
-            });
+        }
+        accepted
+    }
+}
+
+struct WindowState {
+    shared: Arc<Shared>,
+    events: Sender<WindowSignal>,
+    show_overlay: bool,
+    video_hwnd: Cell<HWND>,
+    overlay_hwnd: Cell<HWND>,
+    title: Vec<u16>,
+    waiting_title: Vec<u16>,
+    generation: Cell<u64>,
+    tracking_mouse: Cell<bool>,
+    overlay_tracking_mouse: Cell<bool>,
+    input: RefCell<ViewerInputState>,
+    overlay: RefCell<OverlayState>,
+    overlay_layout: RefCell<Option<OverlayLayout>>,
+    overlay_hovered: Cell<Option<OverlayHit>>,
+    overlay_pressed: Cell<Option<OverlayHit>>,
+    overlay_visible: Cell<bool>,
+    overlay_last_telemetry: RefCell<String>,
+    windowed: Cell<Option<(isize, WINDOWPLACEMENT)>>,
+    error: RefCell<Option<io::Error>>,
+}
+
+impl WindowState {
+    fn fail(&self, error: io::Error) {
+        let mut slot = self.error.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(error);
+        }
+        self.shared.stop.cancel();
+    }
+
+    fn emit_input(&self, event: ViewerEvent) {
+        let signal = WindowSignal::Input {
+            generation: self.generation.get(),
+            event,
+            created: Instant::now(),
+        };
+        if let Err(error) = self.events.try_send(signal) {
+            self.fail(io::Error::other(format!(
+                "desktop input queue failed: {error}"
+            )));
+        }
+    }
+
+    fn emit_signal(&self, signal: WindowSignal) {
+        let _ = self.events.try_send(signal);
+    }
+
+    fn release(&self, boundary: Boundary) {
+        for event in self.input.borrow_mut().boundary(boundary) {
+            self.emit_input(event);
+        }
+    }
+
+    fn current_prefs(&self) -> ViewerPrefs {
+        self.shared.state.lock().unwrap().prefs
+    }
+
+    fn video_rect(&self, window: HWND) -> Option<PixelRect> {
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(window, &mut client) } == 0 {
+            return None;
+        }
+        let client_w = client.right - client.left;
+        let client_h = client.bottom - client.top;
+        if client_w <= 0 || client_h <= 0 {
+            return None;
+        }
+        let slot = self.shared.state.lock().unwrap();
+        if !slot.live || slot.generation != self.generation.get() {
+            return None;
+        }
+        let meta = slot.shown?;
+        Some(letterbox_rect(
+            client_w as u32,
+            client_h as u32,
+            meta.width,
+            meta.height,
+        ))
+    }
+
+    fn pointer(&self, window: HWND, point: POINT) -> bool {
+        let Some(rect) = self.video_rect(window) else {
+            return false;
+        };
+        let inside = rect.contains(point.x, point.y);
+        let any_held = {
+            let input = self.input.borrow();
+            input.button_held(MouseButton::Left)
+                || input.button_held(MouseButton::Middle)
+                || input.button_held(MouseButton::Right)
+        };
+        if !inside && !any_held {
+            return false;
+        }
+        let Some((x, y)) = normalize_video_point(point.x, point.y, rect) else {
+            return false;
+        };
+        self.emit_input(ViewerEvent::Pointer { x, y });
+        true
+    }
+
+    fn cursor_in_image(&self, window: HWND) -> bool {
+        let Some(rect) = self.video_rect(window) else {
+            return false;
+        };
+        let mut point = POINT::default();
+        if unsafe { GetCursorPos(&mut point) } == 0
+            || unsafe { ScreenToClient(window, &mut point) } == 0
+        {
+            return false;
+        }
+        rect.contains(point.x, point.y)
+    }
+
+    fn set_fullscreen(&self, window: HWND, enabled: bool) {
+        if enabled {
+            if self.windowed.get().is_some() {
+                return;
+            }
+            let style = unsafe { GetWindowLongPtrW(window, GWL_STYLE) };
+            let mut placement = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetWindowPlacement(window, &mut placement) } == 0 {
+                return;
+            }
+            let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+                return;
+            }
+            self.windowed.set(Some((style, placement)));
+            let target = info.rcMonitor;
+            unsafe {
+                SetWindowLongPtrW(window, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW as isize));
+                SetWindowPos(
+                    window,
+                    HWND_TOP,
+                    target.left,
+                    target.top,
+                    target.right - target.left,
+                    target.bottom - target.top,
+                    SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                );
+            }
+        } else if let Some((style, placement)) = self.windowed.take() {
+            unsafe {
+                SetWindowLongPtrW(window, GWL_STYLE, style | (WS_VISIBLE as isize));
+                SetWindowPlacement(window, &placement);
+                SetWindowPos(
+                    window,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                );
+            }
+        }
+        self.overlay.borrow_mut().set_fullscreen(enabled);
+        self.sync_overlay(window, true);
+    }
+
+    fn local_action(&self, window: HWND, action: LocalAction) {
+        match action {
+            LocalAction::None => {}
+            LocalAction::ToggleBar => {
+                self.release(Boundary::LocalControl);
+                self.overlay.borrow_mut().toggle_expanded();
+                self.overlay_hovered.set(None);
+                self.overlay_pressed.set(None);
+                self.sync_overlay(window, true);
+            }
+            LocalAction::ToggleFullscreen => {
+                self.release(Boundary::LocalControl);
+                let enabled = !self.input.borrow().fullscreen();
+                self.input.borrow_mut().set_fullscreen(enabled);
+                self.set_fullscreen(window, enabled);
+            }
+        }
+    }
+
+    fn handle_overlay_hit(&self, hit: OverlayHit) {
+        let video = self.video_hwnd.get();
+        if video.is_null() {
+            return;
+        }
+        self.release(Boundary::LocalControl);
+        let prefs = self.current_prefs();
+        match apply_overlay_hit(prefs, hit) {
+            OverlayAction::ToggleBar => {
+                self.overlay.borrow_mut().toggle_expanded();
+                self.overlay_hovered.set(None);
+                self.overlay_pressed.set(None);
+                self.sync_overlay(video, true);
+            }
+            OverlayAction::UpdatePrefs(next) => {
+                {
+                    let mut slot = self.shared.state.lock().unwrap();
+                    slot.prefs = next;
+                }
+                self.overlay
+                    .borrow_mut()
+                    .set_hide_floating_button(next.hide_floating_button);
+                self.emit_signal(WindowSignal::UpdatePrefs(next));
+                self.sync_overlay(video, true);
+            }
+            OverlayAction::ToggleFullscreen => {
+                let enabled = !self.input.borrow().fullscreen();
+                self.input.borrow_mut().set_fullscreen(enabled);
+                self.set_fullscreen(video, enabled);
+            }
+            OverlayAction::Disconnect => unsafe {
+                DestroyWindow(video);
+            },
+        }
+    }
+
+    fn hide_overlay(&self) {
+        let overlay = self.overlay_hwnd.get();
+        if !overlay.is_null() && self.overlay_visible.replace(false) {
+            unsafe {
+                ShowWindow(overlay, SW_HIDE);
+            }
+        }
+        *self.overlay_layout.borrow_mut() = None;
+        self.overlay_hovered.set(None);
+        self.overlay_pressed.set(None);
+    }
+
+    fn sync_overlay(&self, video: HWND, force_redraw: bool) {
+        let overlay = self.overlay_hwnd.get();
+        if overlay.is_null() || !self.show_overlay {
+            self.hide_overlay();
+            return;
+        }
+        let visible = unsafe { IsWindowVisible(video) != 0 };
+        let minimized = unsafe { IsIconic(video) != 0 };
+        let prefs = self.current_prefs();
+        let display = {
+            let mut st = self.overlay.borrow_mut();
+            st.set_hide_floating_button(prefs.hide_floating_button);
+            st.set_owner_visibility(visible, minimized);
+            st.display()
+        };
+        if display == OverlayDisplay::Hidden {
+            self.hide_overlay();
+            return;
+        }
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(video, &mut client) } == 0 {
+            self.hide_overlay();
+            return;
+        }
+        let client_w = client.right - client.left;
+        let client_h = client.bottom - client.top;
+        if client_w <= 0 || client_h <= 0 {
+            self.hide_overlay();
+            return;
+        }
+        let mut origin = POINT { x: 0, y: 0 };
+        if unsafe { ClientToScreen(video, &mut origin) } == 0 {
+            return;
+        }
+        let dpi = unsafe { GetDpiForWindow(video) };
+        let dpi = if dpi == 0 { 96 } else { dpi };
+        let telemetry = if display == OverlayDisplay::ExpandedBar {
+            format_overlay_telemetry(&self.shared.playback.snapshot(), prefs.codec)
+        } else {
+            String::new()
+        };
+        if !force_redraw
+            && self.overlay_visible.get()
+            && ((display == OverlayDisplay::ExpandedBar
+                && *self.overlay_last_telemetry.borrow() == telemetry)
+                || display == OverlayDisplay::FloatingPill)
+        {
+            if let Some(layout) = self.overlay_layout.borrow().as_ref()
+                && layout.display == display
+            {
+                let dst_x = origin.x + layout.offset_x;
+                let dst_y = origin.y + layout.offset_y;
+                unsafe {
+                    SetWindowPos(
+                        overlay,
+                        HWND_TOP,
+                        dst_x,
+                        dst_y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+                return;
+            }
+        }
+
+        let fullscreen = self.input.borrow().fullscreen();
+        let Some(layout) = OverlayLayout::build(
+            display,
+            client_w,
+            client_h,
+            dpi,
+            prefs,
+            fullscreen,
+            telemetry.clone(),
+        ) else {
+            self.hide_overlay();
+            return;
+        };
+        let dst_x = origin.x + layout.offset_x;
+        let dst_y = origin.y + layout.offset_y;
+        paint_overlay_layered(
+            overlay,
+            dst_x,
+            dst_y,
+            &layout,
+            self.overlay_hovered.get(),
+            self.overlay_pressed.get(),
+            dpi,
+        );
+        *self.overlay_last_telemetry.borrow_mut() = telemetry;
+        *self.overlay_layout.borrow_mut() = Some(layout);
+        if !self.overlay_visible.replace(true) {
+            unsafe {
+                ShowWindow(overlay, SW_SHOWNOACTIVATE);
+            }
+        }
+        unsafe {
+            SetWindowPos(
+                overlay,
+                HWND_TOP,
+                dst_x,
+                dst_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    fn refresh_overlay_telemetry(&self, video: HWND) {
+        if !self.overlay_visible.get() {
+            return;
+        }
+        let prefs = self.current_prefs();
+        if self.overlay.borrow().display() != OverlayDisplay::ExpandedBar {
+            return;
+        }
+        let telemetry = format_overlay_telemetry(&self.shared.playback.snapshot(), prefs.codec);
+        if *self.overlay_last_telemetry.borrow() != telemetry {
+            self.sync_overlay(video, true);
         }
     }
 }
 
 fn run_window(
     shared: Arc<Shared>,
-    events: Sender<WindowEvent>,
-    codec: Option<BarCodecControl>,
+    events: Sender<WindowSignal>,
+    show_overlay: bool,
     title: Vec<u16>,
     waiting_title: Vec<u16>,
     started: mpsc::SyncSender<io::Result<()>>,
 ) -> io::Result<()> {
+    let initial_hide = shared.state.lock().unwrap().prefs.hide_floating_button;
     let mut state = Box::new(WindowState {
         shared,
         events,
+        show_overlay,
+        video_hwnd: Cell::new(null_mut()),
+        overlay_hwnd: Cell::new(null_mut()),
         title,
         waiting_title,
         generation: Cell::new(0),
         tracking_mouse: Cell::new(false),
+        overlay_tracking_mouse: Cell::new(false),
         input: RefCell::default(),
+        overlay: RefCell::new(OverlayState::new(initial_hide)),
+        overlay_layout: RefCell::new(None),
+        overlay_hovered: Cell::new(None),
+        overlay_pressed: Cell::new(None),
+        overlay_visible: Cell::new(false),
+        overlay_last_telemetry: RefCell::new(String::new()),
         windowed: Cell::new(None),
-        codec,
-        bar_pressed: Cell::new(None),
-        bar_hovered: Cell::new(None),
         error: RefCell::new(None),
     });
     let instance = unsafe { GetModuleHandleW(null()) };
-    let class: Vec<u16> = format!("MioCubeStreamExperiment-{}", unsafe {
-        GetCurrentThreadId()
-    })
-    .encode_utf16()
-    .chain(Some(0))
-    .collect();
-    let definition = WNDCLASSW {
-        style: CS_HREDRAW | CS_VREDRAW,
+    let tid = unsafe { GetCurrentThreadId() };
+    let video_class = wide(&format!("MioCubeStreamVideo-{tid}"));
+    let overlay_class = wide(&format!("MioCubeStreamOverlay-{tid}"));
+    let arrow = unsafe { LoadCursorW(null_mut(), IDC_ARROW) };
+
+    let video_def = WNDCLASSW {
+        style: 0,
         lpfnWndProc: Some(window_proc),
         hInstance: instance,
-        hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
-        lpszClassName: class.as_ptr(),
+        hCursor: arrow,
+        lpszClassName: video_class.as_ptr(),
         ..Default::default()
     };
-    if unsafe { RegisterClassW(&definition) } == 0 {
-        let _ = started.send(Err(io::Error::last_os_error()));
-        return Err(io::Error::other("register viewer window class failed"));
+    if unsafe { RegisterClassW(&video_def) } == 0 {
+        let error = io::Error::last_os_error();
+        let _ = started.send(Err(io::Error::other(error.to_string())));
+        return Err(error);
     }
+
+    let overlay_def = WNDCLASSW {
+        style: 0,
+        lpfnWndProc: Some(overlay_proc),
+        hInstance: instance,
+        hCursor: arrow,
+        lpszClassName: overlay_class.as_ptr(),
+        ..Default::default()
+    };
+    if unsafe { RegisterClassW(&overlay_def) } == 0 {
+        let error = io::Error::last_os_error();
+        unsafe {
+            UnregisterClassW(video_class.as_ptr(), instance);
+        }
+        let _ = started.send(Err(io::Error::other(error.to_string())));
+        return Err(error);
+    }
+
+    let state_ptr = (&mut *state as *mut WindowState).cast::<c_void>();
+    // Main video window: NO WS_EX_LAYERED so DXGI Flip-Model can achieve Independent Flip.
     let window = unsafe {
         CreateWindowExW(
             0,
-            class.as_ptr(),
+            video_class.as_ptr(),
             state.waiting_title.as_ptr(),
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1280,
-            760,
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
             null_mut(),
             null_mut(),
             instance,
-            (&mut *state as *mut WindowState).cast(),
+            state_ptr,
         )
     };
-    let result = if window.is_null() {
-        let _ = started.send(Err(io::Error::last_os_error()));
-        Err(io::Error::other("create viewer window failed"))
-    } else if unsafe { SetTimer(window, 1, 100, None) } == 0 {
+    if window.is_null() {
+        let error = io::Error::last_os_error();
+        unsafe {
+            UnregisterClassW(overlay_class.as_ptr(), instance);
+            UnregisterClassW(video_class.as_ptr(), instance);
+        }
+        let _ = started.send(Err(io::Error::other(error.to_string())));
+        return Err(error);
+    }
+    state.video_hwnd.set(window);
+
+    // Independent transparent Parsec-style floating overlay popup owned by `window`.
+    let overlay = unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            overlay_class.as_ptr(),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            window,
+            null_mut(),
+            instance,
+            state_ptr,
+        )
+    };
+    if overlay.is_null() {
+        let error = io::Error::last_os_error();
+        unsafe {
+            DestroyWindow(window);
+            UnregisterClassW(overlay_class.as_ptr(), instance);
+            UnregisterClassW(video_class.as_ptr(), instance);
+        }
+        let _ = started.send(Err(io::Error::other(error.to_string())));
+        return Err(error);
+    }
+    state.overlay_hwnd.set(overlay);
+
+    let result = if unsafe { SetTimer(window, 1, 250, None) } == 0 {
         let error = io::Error::last_os_error();
         let _ = started.send(Err(io::Error::other(error.to_string())));
         unsafe {
+            DestroyWindow(overlay);
             DestroyWindow(window);
         }
         Err(error)
     } else {
-        state.shared.image.lock().unwrap().window = window as usize;
+        let mut rect = RECT::default();
+        if unsafe { GetClientRect(window, &mut rect) } != 0 {
+            let w = (rect.right - rect.left).max(1) as u32;
+            let h = (rect.bottom - rect.top).max(1) as u32;
+            state
+                .shared
+                .client_size
+                .store(pack_size(w, h), Ordering::Release);
+        }
+        state.shared.state.lock().unwrap().window = window as usize;
         unsafe {
             ShowWindow(window, SW_SHOW);
         }
+        state.sync_overlay(window, true);
         let _ = started.send(Ok(()));
+
         let mut message = MSG::default();
         loop {
             let next = unsafe { GetMessageW(&mut message, null_mut(), 0, 0) };
@@ -944,16 +951,17 @@ fn run_window(
             if next == 0 {
                 break;
             }
-            // No TranslateMessage: text/IME processing belongs to a future
-            // text-input contract, not this physical-key experiment.
+            // No TranslateMessage: physical HID key forwarding does not use IME text input.
             unsafe {
                 DispatchMessageW(&message);
             }
         }
         state.error.borrow_mut().take().map_or(Ok(()), Err)
     };
+
     unsafe {
-        UnregisterClassW(class.as_ptr(), instance);
+        UnregisterClassW(overlay_class.as_ptr(), instance);
+        UnregisterClassW(video_class.as_ptr(), instance);
     }
     result
 }
@@ -975,8 +983,8 @@ unsafe extern "system" fn window_proc(
         return unsafe { DefWindowProcW(window, message, wparam, lparam) };
     }
     let state = unsafe { &*state };
-    // These are local even when the pointer is outside the picture, the
-    // stream is reconnecting, or an earlier key press reached the peer.
+
+    // Local hotkeys always execute locally and never leak to the remote host.
     if matches!(message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP) {
         let key = match wparam as u16 {
             VK_OEM_3 => Some(LocalKey::Grave),
@@ -998,6 +1006,7 @@ unsafe extern "system" fn window_proc(
             }
         }
     }
+
     match message {
         WM_TIMER => {
             if state.shared.stop.is_cancelled() {
@@ -1005,16 +1014,12 @@ unsafe extern "system" fn window_proc(
                     DestroyWindow(window);
                 }
             } else {
-                state.repaint_bar(window);
+                state.refresh_overlay_telemetry(window);
             }
             return 0;
         }
-        WM_STREAM_IMAGE => {
-            let generation = {
-                let mut image = state.shared.image.lock().unwrap();
-                image.notified = false;
-                image.presentation.generation
-            };
+        WM_STREAM_SYNC => {
+            let generation = state.shared.state.lock().unwrap().generation;
             if state.generation.get() != generation {
                 state.release(Boundary::StreamEnded);
                 state.generation.set(generation);
@@ -1022,24 +1027,46 @@ unsafe extern "system" fn window_proc(
                     SetWindowTextW(window, state.waiting_title.as_ptr());
                 }
             }
-            unsafe {
-                InvalidateRect(window, null(), 0);
-            }
+            state.sync_overlay(window, true);
             return 0;
         }
-        WM_ERASEBKGND => return 1, // The paint owns the image and gutters; never erase the video.
+        WM_STREAM_TITLE_LIVE => {
+            unsafe {
+                SetWindowTextW(window, state.title.as_ptr());
+            }
+            state.refresh_overlay_telemetry(window);
+            return 0;
+        }
+        WM_ERASEBKGND => return 1,
         WM_PAINT => {
-            state.paint(window);
+            // D3D11 Flip-Model swap chain owns the entire client surface.
+            let mut paint = PAINTSTRUCT::default();
+            unsafe {
+                BeginPaint(window, &mut paint);
+                EndPaint(window, &paint);
+            }
             return 0;
         }
         WM_SIZE => {
-            unsafe {
-                InvalidateRect(window, null(), 0);
+            let width = (lparam & 0xffff) as u32;
+            let height = ((lparam >> 16) & 0xffff) as u32;
+            if width > 0 && height > 0 {
+                state
+                    .shared
+                    .client_size
+                    .store(pack_size(width, height), Ordering::Release);
+                state.emit_signal(WindowSignal::Resized { width, height });
             }
+            state.sync_overlay(window, false);
             return 0;
         }
+        WM_MOVE | WM_WINDOWPOSCHANGED | WM_SHOWWINDOW | WM_DISPLAYCHANGE => {
+            state.sync_overlay(window, false);
+        }
+        WM_DPICHANGED => {
+            state.sync_overlay(window, true);
+        }
         WM_KILLFOCUS | WM_CANCELMODE | WM_ENTERMENULOOP | WM_ENTERSIZEMOVE | WM_CAPTURECHANGED => {
-            state.bar_pressed.set(None);
             state.release(if message == WM_KILLFOCUS {
                 Boundary::FocusLost
             } else {
@@ -1059,20 +1086,11 @@ unsafe extern "system" fn window_proc(
                     .tracking_mouse
                     .set(unsafe { TrackMouseEvent(&mut tracking) } != 0);
             }
-            let point = client_point(lparam);
-            let hovered = state.bar(window).and_then(|bar| bar.hit(point));
-            if state.bar_hovered.replace(hovered) != hovered {
-                state.repaint_bar(window);
-            }
-            state.pointer(window, point);
+            state.pointer(window, client_point(lparam));
             return 0;
         }
         WM_MOUSELEAVE => {
             state.tracking_mouse.set(false);
-            state.bar_pressed.set(None);
-            if state.bar_hovered.take().is_some() {
-                state.repaint_bar(window);
-            }
             state.release(Boundary::PointerLeft);
             return 0;
         }
@@ -1080,9 +1098,6 @@ unsafe extern "system" fn window_proc(
         | WM_RBUTTONUP => {
             let down = matches!(message, WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN);
             let point = client_point(lparam);
-            if state.bar_click(window, point, message) {
-                return 0;
-            }
             let button = match message {
                 WM_LBUTTONDOWN | WM_LBUTTONUP => MouseButton::Left,
                 WM_MBUTTONDOWN | WM_MBUTTONUP => MouseButton::Middle,
@@ -1093,14 +1108,14 @@ unsafe extern "system" fn window_proc(
                 && state.pointer(window, point)
                 && let Some(event) = state.input.borrow_mut().button(button, down)
             {
-                state.emit(event);
+                state.emit_input(event);
             }
             return 0;
         }
         WM_MOUSEWHEEL => {
             let mut point = client_point(lparam);
             if unsafe { ScreenToClient(window, &mut point) } != 0 && state.pointer(window, point) {
-                state.emit(ViewerEvent::Wheel {
+                state.emit_input(ViewerEvent::Wheel {
                     delta: (wparam >> 16) as u16 as i16,
                 });
             }
@@ -1113,13 +1128,12 @@ unsafe extern "system" fn window_proc(
             {
                 let repeat = lparam & (1 << 30) != 0;
                 if wparam == VK_PAUSE as usize {
-                    // Pause has no ordinary break sequence on Windows.
                     if down && !repeat {
-                        state.emit(ViewerEvent::Key { usage, down: true });
-                        state.emit(ViewerEvent::Key { usage, down: false });
+                        state.emit_input(ViewerEvent::Key { usage, down: true });
+                        state.emit_input(ViewerEvent::Key { usage, down: false });
                     }
                 } else if let Some(event) = state.input.borrow_mut().key(usage, down, repeat) {
-                    state.emit(event);
+                    state.emit_input(event);
                 }
             }
             return 0;
@@ -1132,10 +1146,17 @@ unsafe extern "system" fn window_proc(
         }
         WM_DESTROY => {
             state.shared.stop.cancel();
+            let overlay = state.overlay_hwnd.replace(null_mut());
+            if !overlay.is_null() {
+                unsafe {
+                    DestroyWindow(overlay);
+                }
+            }
             {
-                let mut slot = state.shared.image.lock().unwrap();
+                let mut slot = state.shared.state.lock().unwrap();
                 slot.window = 0;
-                slot.presentation = Presentation::default();
+                slot.live = false;
+                slot.shown = None;
             }
             state.release(Boundary::StreamEnded);
             unsafe {
@@ -1152,44 +1173,588 @@ unsafe extern "system" fn window_proc(
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
+unsafe extern "system" fn overlay_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_NCCREATE {
+        let create = unsafe { &*(lparam as *const CREATESTRUCTW) };
+        unsafe {
+            SetWindowLongPtrW(window, GWLP_USERDATA, create.lpCreateParams as isize);
+        }
+    }
+    let state = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *const WindowState;
+    if state.is_null() {
+        return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+    }
+    let state = unsafe { &*state };
+
+    match message {
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+        WM_ERASEBKGND => return 1,
+        WM_MOUSEMOVE => {
+            if !state.overlay_tracking_mouse.get() {
+                let mut tracking = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: window,
+                    dwHoverTime: 0,
+                };
+                state
+                    .overlay_tracking_mouse
+                    .set(unsafe { TrackMouseEvent(&mut tracking) } != 0);
+            }
+            let point = client_point(lparam);
+            let hovered = state
+                .overlay_layout
+                .borrow()
+                .as_ref()
+                .and_then(|layout| layout.hit_test(point.x, point.y));
+            if state.overlay_hovered.replace(hovered) != hovered {
+                let video = state.video_hwnd.get();
+                if !video.is_null() {
+                    state.sync_overlay(video, true);
+                }
+            }
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            state.overlay_tracking_mouse.set(false);
+            let changed =
+                state.overlay_hovered.take().is_some() || state.overlay_pressed.take().is_some();
+            if changed {
+                let video = state.video_hwnd.get();
+                if !video.is_null() {
+                    state.sync_overlay(video, true);
+                }
+            }
+            return 0;
+        }
+        WM_LBUTTONDOWN => {
+            let point = client_point(lparam);
+            let hit = state
+                .overlay_layout
+                .borrow()
+                .as_ref()
+                .and_then(|layout| layout.hit_test(point.x, point.y));
+            state.overlay_pressed.set(hit);
+            let video = state.video_hwnd.get();
+            if !video.is_null() {
+                state.sync_overlay(video, true);
+            }
+            return 0;
+        }
+        WM_LBUTTONUP => {
+            let point = client_point(lparam);
+            let hit = state
+                .overlay_layout
+                .borrow()
+                .as_ref()
+                .and_then(|layout| layout.hit_test(point.x, point.y));
+            let pressed = state.overlay_pressed.take();
+            if let (Some(pressed), Some(hit)) = (pressed, hit)
+                && pressed == hit
+            {
+                state.handle_overlay_hit(hit);
+            } else {
+                let video = state.video_hwnd.get();
+                if !video.is_null() {
+                    state.sync_overlay(video, true);
+                }
+            }
+            return 0;
+        }
+        WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL => {
+            // Swallow all pointer clicks/scrolls over the overlay so nothing leaks to remote.
+            return 0;
+        }
+        WM_NCDESTROY => unsafe {
+            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+        },
+        _ => {}
+    }
+    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+// ---------------------------------------------------------------------------
+// Premultiplied 32-bit ARGB rendering for UpdateLayeredWindow
+// ---------------------------------------------------------------------------
+
+struct DibSurface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old_bitmap: *mut c_void,
+    bits: *mut u32,
+    width: i32,
+    height: i32,
+}
+
+impl DibSurface {
+    fn new(width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let dc = unsafe { CreateCompatibleDC(null_mut()) };
+        if dc.is_null() {
+            return None;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = null_mut();
+        let bitmap =
+            unsafe { CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
+        if bitmap.is_null() || bits.is_null() {
+            unsafe {
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap);
+                }
+                DeleteDC(dc);
+            }
+            return None;
+        }
+        let old_bitmap = unsafe { SelectObject(dc, bitmap) };
+        let mut surface = Self {
+            dc,
+            bitmap,
+            old_bitmap,
+            bits: bits.cast::<u32>(),
+            width,
+            height,
+        };
+        surface.pixels_mut().fill(0);
+        Some(surface)
+    }
+
+    fn pixels_mut(&mut self) -> &mut [u32] {
+        unsafe { slice::from_raw_parts_mut(self.bits, (self.width * self.height) as usize) }
+    }
+
+    fn pixels(&self) -> &[u32] {
+        unsafe { slice::from_raw_parts(self.bits, (self.width * self.height) as usize) }
+    }
+}
+
+impl Drop for DibSurface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old_bitmap);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+#[inline]
+fn blend_over(dst: u32, r: u8, g: u8, b: u8, a: u8) -> u32 {
+    if a == 0 {
+        return dst;
+    }
+    let a_u = a as u32;
+    let sr = (r as u32 * a_u + 127) / 255;
+    let sg = (g as u32 * a_u + 127) / 255;
+    let sb = (b as u32 * a_u + 127) / 255;
+    if a == 255 {
+        return (255u32 << 24) | (sr << 16) | (sg << 8) | sb;
+    }
+    let inv = 255 - a_u;
+    let da = (dst >> 24) & 0xff;
+    let dr = (dst >> 16) & 0xff;
+    let dg = (dst >> 8) & 0xff;
+    let db = dst & 0xff;
+    let oa = (a_u + (da * inv + 127) / 255).min(255);
+    let or = (sr + (dr * inv + 127) / 255).min(255);
+    let og = (sg + (dg * inv + 127) / 255).min(255);
+    let ob = (sb + (db * inv + 127) / 255).min(255);
+    (oa << 24) | (or << 16) | (og << 8) | ob
+}
+
+fn fill_rounded_rect(
+    pixels: &mut [u32],
+    stride: i32,
+    height: i32,
+    rect: PixelRect,
+    radius: f32,
+    fill: (u8, u8, u8, u8),
+    border: (u8, u8, u8, u8),
+) {
+    let x0 = rect.left.max(0);
+    let y0 = rect.top.max(0);
+    let x1 = rect.right.min(stride);
+    let y1 = rect.bottom.min(height);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let half_w = rect.width() as f32 * 0.5;
+    let half_h = rect.height() as f32 * 0.5;
+    let cx = rect.left as f32 + half_w;
+    let cy = rect.top as f32 + half_h;
+    let r = radius.min(half_w).min(half_h).max(0.0);
+    let bx = half_w - r;
+    let by = half_h - r;
+
+    for y in y0..y1 {
+        let py = (y as f32 + 0.5 - cy).abs() - by;
+        let row = (y * stride) as usize;
+        for x in x0..x1 {
+            let px = (x as f32 + 0.5 - cx).abs() - bx;
+            let ox = px.max(0.0);
+            let oy = py.max(0.0);
+            let dist = (ox * ox + oy * oy).sqrt() + px.max(py).min(0.0) - r;
+            if dist >= 0.75 {
+                continue;
+            }
+            let outer_cov = (0.75 - dist).clamp(0.0, 1.0);
+            let idx = row + x as usize;
+            let fill_a = ((fill.3 as f32) * outer_cov).round() as u8;
+            let mut px_val = blend_over(pixels[idx], fill.0, fill.1, fill.2, fill_a);
+            if border.3 > 0 && dist > -1.25 {
+                let inner_cov = (dist + 1.25).clamp(0.0, 1.0);
+                let border_cov = outer_cov.min(inner_cov);
+                let border_a = ((border.3 as f32) * border_cov).round() as u8;
+                px_val = blend_over(px_val, border.0, border.1, border.2, border_a);
+            }
+            pixels[idx] = px_val;
+        }
+    }
+}
+
+fn fill_circle(
+    pixels: &mut [u32],
+    stride: i32,
+    height: i32,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    color: (u8, u8, u8, u8),
+) {
+    let x0 = (cx - radius - 1.0).floor().max(0.0) as i32;
+    let y0 = (cy - radius - 1.0).floor().max(0.0) as i32;
+    let x1 = (cx + radius + 1.0).ceil().min(stride as f32) as i32;
+    let y1 = (cy + radius + 1.0).ceil().min(height as f32) as i32;
+    for y in y0..y1 {
+        let dy = y as f32 + 0.5 - cy;
+        let row = (y * stride) as usize;
+        for x in x0..x1 {
+            let dx = x as f32 + 0.5 - cx;
+            let dist = (dx * dx + dy * dy).sqrt() - radius;
+            if dist >= 0.75 {
+                continue;
+            }
+            let cov = (0.75 - dist).clamp(0.0, 1.0);
+            let a = ((color.3 as f32) * cov).round() as u8;
+            let idx = row + x as usize;
+            pixels[idx] = blend_over(pixels[idx], color.0, color.1, color.2, a);
+        }
+    }
+}
+
+fn composite_text_mask(canvas: &mut [u32], mask: &[u32], r: u8, g: u8, b: u8, max_alpha: u8) {
+    for (dst, &src) in canvas.iter_mut().zip(mask.iter()) {
+        // White antialiased GDI text on black background stores coverage in RGB channels.
+        let lum = (src >> 8) & 0xff;
+        if lum != 0 {
+            let a = ((lum * max_alpha as u32 + 127) / 255) as u8;
+            *dst = blend_over(*dst, r, g, b, a);
+        }
+    }
+}
+
+fn create_ui_font(height_px: i32, medium: bool) -> HFONT {
+    let face = wide("Microsoft YaHei UI");
+    unsafe {
+        CreateFontW(
+            -height_px,
+            0,
+            0,
+            0,
+            if medium {
+                FW_MEDIUM as i32
+            } else {
+                FW_NORMAL as i32
+            },
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            ANTIALIASED_QUALITY as u32,
+            DEFAULT_PITCH as u32,
+            face.as_ptr(),
+        )
+    }
+}
+
+fn draw_text_line(dc: HDC, rect: PixelRect, text: &str, flags: u32) {
+    let wide_text: Vec<u16> = text.encode_utf16().collect();
+    if wide_text.is_empty() {
+        return;
+    }
+    let mut r = RECT {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    };
+    unsafe {
+        DrawTextW(
+            dc,
+            wide_text.as_ptr(),
+            wide_text.len() as i32,
+            &mut r,
+            flags,
+        );
+    }
+}
+
+fn paint_overlay_layered(
+    overlay: HWND,
+    dst_x: i32,
+    dst_y: i32,
+    layout: &OverlayLayout,
+    hovered: Option<OverlayHit>,
+    pressed: Option<OverlayHit>,
+    dpi: u32,
+) {
+    let Some(mut canvas) = DibSurface::new(layout.width, layout.height) else {
+        return;
+    };
+    let Some(mut mask) = DibSurface::new(layout.width, layout.height) else {
+        return;
+    };
+    let scale = (dpi.max(96) as f32) / 96.0;
+    let pixels = canvas.pixels_mut();
+
+    // Panel background
+    match layout.display {
+        OverlayDisplay::FloatingPill => {
+            if let Some(button) = layout.buttons.first() {
+                let is_pressed = pressed == Some(button.hit);
+                let is_hovered = hovered == Some(button.hit);
+                let fill = if is_pressed {
+                    (40, 62, 92, 240)
+                } else if is_hovered {
+                    (28, 44, 68, 232)
+                } else {
+                    (16, 23, 35, 212)
+                };
+                let border = if is_hovered {
+                    (120, 198, 255, 165)
+                } else {
+                    (110, 180, 245, 96)
+                };
+                fill_rounded_rect(
+                    pixels,
+                    layout.width,
+                    layout.height,
+                    button.rect,
+                    (button.rect.height() as f32) * 0.5,
+                    fill,
+                    border,
+                );
+                // Glowing cyan indicator dot on the left of the Parsec pill.
+                let dot_x = button.rect.left as f32 + 12.0 * scale;
+                let dot_y = (button.rect.top + button.rect.bottom) as f32 * 0.5;
+                fill_circle(
+                    pixels,
+                    layout.width,
+                    layout.height,
+                    dot_x,
+                    dot_y,
+                    3.6 * scale,
+                    (74, 222, 186, 245),
+                );
+            }
+        }
+        OverlayDisplay::ExpandedBar => {
+            let panel = PixelRect {
+                left: 0,
+                top: 0,
+                right: layout.width,
+                bottom: layout.height,
+            };
+            fill_rounded_rect(
+                pixels,
+                layout.width,
+                layout.height,
+                panel,
+                10.0 * scale,
+                (14, 18, 26, 222),
+                (255, 255, 255, 44),
+            );
+            for button in &layout.buttons {
+                let is_pressed = pressed == Some(button.hit);
+                let is_hovered = hovered == Some(button.hit);
+                let (fill, border) = match button.tone {
+                    ButtonTone::Selected => (
+                        if is_pressed {
+                            (34, 108, 214, 245)
+                        } else if is_hovered {
+                            (58, 140, 248, 245)
+                        } else {
+                            (42, 122, 232, 232)
+                        },
+                        (148, 202, 255, 165),
+                    ),
+                    ButtonTone::Danger => (
+                        if is_pressed {
+                            (168, 38, 48, 245)
+                        } else if is_hovered {
+                            (218, 60, 72, 242)
+                        } else {
+                            (192, 46, 58, 218)
+                        },
+                        (255, 148, 156, 130),
+                    ),
+                    ButtonTone::Pill | ButtonTone::Normal => (
+                        if is_pressed {
+                            (255, 255, 255, 58)
+                        } else if is_hovered {
+                            (255, 255, 255, 42)
+                        } else {
+                            (255, 255, 255, 20)
+                        },
+                        (255, 255, 255, if is_hovered { 74 } else { 32 }),
+                    ),
+                };
+                fill_rounded_rect(
+                    pixels,
+                    layout.width,
+                    layout.height,
+                    button.rect,
+                    6.0 * scale,
+                    fill,
+                    border,
+                );
+            }
+        }
+        OverlayDisplay::Hidden => return,
+    }
+
+    // Text pass 1: crisp white button labels
+    let btn_font = create_ui_font((12.5 * scale).round() as i32, true);
+    let label_font = create_ui_font((11.5 * scale).round() as i32, false);
+    unsafe {
+        SetBkMode(mask.dc, TRANSPARENT as i32);
+        SetTextColor(mask.dc, 0x00FF_FFFF);
+    }
+    let mut old_font = if !btn_font.is_null() {
+        unsafe { SelectObject(mask.dc, btn_font) }
+    } else {
+        null_mut()
+    };
+    for button in &layout.buttons {
+        let mut text_rect = button.rect;
+        if layout.display == OverlayDisplay::FloatingPill {
+            text_rect.left += (14.0 * scale).round() as i32;
+        }
+        draw_text_line(
+            mask.dc,
+            text_rect,
+            &button.label,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+        );
+    }
+    unsafe {
+        GdiFlush();
+    }
+    composite_text_mask(pixels, mask.pixels(), 246, 249, 255, 255);
+
+    // Text pass 2: muted group captions and telemetry line
+    if layout.display == OverlayDisplay::ExpandedBar {
+        mask.pixels_mut().fill(0);
+        if !label_font.is_null() {
+            let prev = unsafe { SelectObject(mask.dc, label_font) };
+            if old_font.is_null() {
+                old_font = prev;
+            }
+        }
+        for label in &layout.labels {
+            draw_text_line(
+                mask.dc,
+                label.rect,
+                &label.text,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+            );
+        }
+        if let Some(telemetry_rect) = layout.telemetry_rect
+            && !layout.telemetry_text.is_empty()
+            && telemetry_rect.width() > 0
+        {
+            draw_text_line(
+                mask.dc,
+                telemetry_rect,
+                &layout.telemetry_text,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
+        unsafe {
+            GdiFlush();
+        }
+        composite_text_mask(pixels, mask.pixels(), 184, 198, 218, 236);
+    }
+
+    if !old_font.is_null() {
+        unsafe {
+            SelectObject(mask.dc, old_font);
+        }
+    }
+    if !btn_font.is_null() {
+        unsafe {
+            DeleteObject(btn_font);
+        }
+    }
+    if !label_font.is_null() {
+        unsafe {
+            DeleteObject(label_font);
+        }
+    }
+
+    let screen_dc = unsafe { GetDC(null_mut()) };
+    if screen_dc.is_null() {
+        return;
+    }
+    let pt_dst = POINT { x: dst_x, y: dst_y };
+    let pt_src = POINT { x: 0, y: 0 };
+    let size = SIZE {
+        cx: layout.width,
+        cy: layout.height,
+    };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    unsafe {
+        UpdateLayeredWindow(
+            overlay, screen_dc, &pt_dst, &size, canvas.dc, &pt_src, 0, &blend, ULW_ALPHA,
+        );
+        ReleaseDC(null_mut(), screen_dc);
+    }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+
 fn client_point(lparam: LPARAM) -> POINT {
     POINT {
         x: lparam as u16 as i16 as i32,
         y: (lparam >> 16) as u16 as i16 as i32,
     }
-}
-
-fn normalized(value: i32, extent: i32) -> u16 {
-    if extent <= 1 {
-        return 0;
-    }
-    (i64::from(value.clamp(0, extent - 1)) * 65535 / i64::from(extent - 1)) as u16
-}
-
-fn image_rect(width: i32, height: i32, image_width: u32, image_height: u32) -> Option<RECT> {
-    if width <= 0 || height <= 0 {
-        return None;
-    }
-    let (w, h) = if i64::from(width) * i64::from(image_height)
-        <= i64::from(height) * i64::from(image_width)
-    {
-        (
-            width,
-            (i64::from(width) * i64::from(image_height) / i64::from(image_width)).max(1) as i32,
-        )
-    } else {
-        (
-            (i64::from(height) * i64::from(image_width) / i64::from(image_height)).max(1) as i32,
-            height,
-        )
-    };
-    let (left, top) = ((width - w) / 2, (height - h) / 2);
-    Some(RECT {
-        left,
-        top,
-        right: left + w,
-        bottom: top + h,
-    })
 }
 
 fn key_usage(virtual_key: WPARAM, data: LPARAM) -> Option<u16> {
@@ -1337,16 +1902,22 @@ mod tests {
 
     #[test]
     fn image_coordinates_include_both_edges_and_clamp_dragging() {
-        let rect = image_rect(1000, 1000, 1920, 1080).unwrap();
+        let rect = letterbox_rect(1000, 1000, 1920, 1080);
         assert_eq!(
             (rect.left, rect.top, rect.right, rect.bottom),
             (0, 219, 1000, 781)
         );
-        assert_eq!(normalized(0, 1000), 0);
-        assert_eq!(normalized(999, 1000), 65535);
-        assert_eq!(normalized(-100, 1000), 0);
-        assert_eq!(normalized(1100, 1000), 65535);
-        assert!(image_rect(0, 1000, 1920, 1080).is_none());
+        assert_eq!(normalize_video_point(0, 219, rect), Some((0, 0)));
+        assert_eq!(normalize_video_point(999, 780, rect), Some((65535, 65535)));
+        assert_eq!(normalize_video_point(-100, -100, rect), Some((0, 0)));
+        assert_eq!(
+            normalize_video_point(1100, 1100, rect),
+            Some((65535, 65535))
+        );
+        assert_eq!(
+            normalize_video_point(0, 0, PixelRect::new(0, 0, 0, 1000)),
+            None
+        );
     }
 
     #[test]
@@ -1377,75 +1948,37 @@ mod tests {
     }
 
     #[test]
-    fn av1_alignment_removes_padding_without_touching_desktop_pixels() {
-        let (width, height) = (1920, 1080);
-        let stride = width * 4;
-        let last_content_byte = (stride * height - 1) as usize;
-        let mut frame = BgraFrame {
-            sequence: 1,
-            width,
-            height: height + 2,
-            stride,
-            pixels: vec![0; (stride * (height + 2)) as usize],
-        };
-        frame.pixels[last_content_byte] = 123;
-        frame.pixels[last_content_byte + 1] = 45;
-        assert!(frame.desktop_picture(Codec::Hevc, (width, height)).is_err());
-        frame.desktop_picture(Codec::Av1, (width, height)).unwrap();
-        assert_eq!(
-            (frame.width, frame.height, frame.stride),
-            (width, height, stride)
-        );
-        assert_eq!(frame.pixels.len(), last_content_byte + 1);
-        assert_eq!(frame.pixels.last(), Some(&123));
-
-        // Dynamic non-1080p resolution (e.g. 2560x1440 exact and 1366x768 padded to 1408x768).
-        let mut qhd = BgraFrame {
-            sequence: 2,
-            width: 2560,
-            height: 1440,
-            stride: 2560 * 4,
-            pixels: vec![7; (2560 * 4 * 1440) as usize],
-        };
-        qhd.desktop_picture(Codec::H264, (2560, 1440)).unwrap();
-        let mut padded_av1 = BgraFrame {
-            sequence: 3,
-            width: 1408,
-            height: 768,
-            stride: 1408 * 4,
-            pixels: vec![9; (1408 * 4 * 768) as usize],
-        };
-        padded_av1.desktop_picture(Codec::Av1, (1366, 768)).unwrap();
-        assert_eq!(
-            (padded_av1.width, padded_av1.height, padded_av1.stride),
-            (1366, 768, 1408 * 4)
-        );
-    }
-
-    #[test]
     fn window_input_queue_overflow_stops_window() {
         let (events, _receiver) = channel(4);
         let state = WindowState {
             shared: Arc::new(Shared {
-                image: Mutex::new(ImageSlot::default()),
+                state: Mutex::new(PresentationSlot::default()),
+                client_size: AtomicU64::new(pack_size(1280, 760)),
                 stop: CancellationToken::new(),
                 closed: CancellationToken::new(),
                 playback: PlaybackStatus::default(),
             }),
             events,
+            show_overlay: false,
+            video_hwnd: Cell::new(null_mut()),
+            overlay_hwnd: Cell::new(null_mut()),
             title: Vec::new(),
             waiting_title: Vec::new(),
             generation: Cell::new(3),
             tracking_mouse: Cell::new(false),
+            overlay_tracking_mouse: Cell::new(false),
             input: RefCell::default(),
+            overlay: RefCell::new(OverlayState::new(false)),
+            overlay_layout: RefCell::new(None),
+            overlay_hovered: Cell::new(None),
+            overlay_pressed: Cell::new(None),
+            overlay_visible: Cell::new(false),
+            overlay_last_telemetry: RefCell::new(String::new()),
             windowed: Cell::new(None),
-            codec: None,
-            bar_pressed: Cell::new(None),
-            bar_hovered: Cell::new(None),
             error: RefCell::new(None),
         };
         for _ in 0..5 {
-            state.emit(ViewerEvent::Wheel { delta: 120 });
+            state.emit_input(ViewerEvent::Wheel { delta: 120 });
         }
         assert!(state.shared.stop.is_cancelled());
         assert!(state.error.borrow().is_some());

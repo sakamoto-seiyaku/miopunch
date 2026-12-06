@@ -12,7 +12,9 @@ pub use capture::{AdapterInfo, BgraFrame, CapturedFrame, DesktopCapture, Display
 mod backend;
 #[cfg(windows)]
 pub use backend::{
-    DecodedFrame, HardwareFrameEvidence, HardwareSessionInfo, HwBackend, HwDecoder, HwEncoder,
+    DecodedFrame, DeviceLostError, HardwareFrameEvidence, HardwareSessionInfo, HwBackend,
+    HwDecoder, HwEncoder, HwPresenter, HwZeroCopyDecoder, PresentedFrame, PresenterInfo,
+    is_device_lost,
 };
 
 mod initial_frame;

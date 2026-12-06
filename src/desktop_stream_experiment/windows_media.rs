@@ -3,20 +3,22 @@ use std::{io, path::Path, sync::Arc};
 use iroh::EndpointAddr;
 use miocube_windows_media::{
     BackendPacket, CapturedFrame, DesktopCapture, HardwareSessionInfo, HwBackend, HwDecoder,
-    HwEncoder,
+    HwEncoder, HwPresenter, HwZeroCopyDecoder,
 };
 use tokio::sync::watch;
 
 use crate::native_client::{ClientError, NativeClient};
 
 use super::{
-    Codec, DesktopStreamHost, Frame, PlaybackStatus, StreamIssue, WindowsCaptureHost,
-    WindowsVideoDecoder, WindowsVideoEncoder, play_windows_view,
+    Codec, DesktopStreamHost, Frame, PlaybackStatus, PresentedPicture, StreamIssue,
+    WindowsCaptureHost, WindowsVideoDecoder, WindowsVideoEncoder, WindowsVideoPresenter,
+    WindowsZeroCopyDecoder, play_windows_view,
+    viewer_prefs::ViewerPrefsStore,
     windows_player::{DecodedPicture, play_product},
     windows_view::BgraFrame,
 };
 
-/// Open the one in-process Windows hardware runtime used by the experiment.
+/// Open the one in-process Windows hardware runtime used by desktop streaming.
 #[derive(Clone)]
 pub struct WindowsMedia(Arc<HwBackend>);
 
@@ -48,16 +50,18 @@ impl WindowsMedia {
         &self,
         client: &NativeClient,
         peer: iroh::EndpointId,
-        requested: watch::Receiver<Option<Codec>>,
+        prefs_store: ViewerPrefsStore,
+        stop: watch::Receiver<bool>,
         status: PlaybackStatus,
     ) -> Result<(), ClientError> {
         let backend = self.0.clone();
         play_product(
             client,
             EndpointAddr::new(peer),
-            requested,
+            prefs_store,
+            stop,
             status,
-            move |codec| backend.open_decoder(codec.into()),
+            move |hwnd, width, height| backend.open_presenter(hwnd, width, height),
         )
         .await
     }
@@ -87,7 +91,7 @@ impl WindowsMedia {
             codec,
             "MioCube — Desktop Stream",
             evidence,
-            move || backend.open_decoder(codec.into()),
+            move |hwnd, width, height| backend.open_presenter(hwnd, width, height),
         )
         .await
     }
@@ -129,6 +133,66 @@ impl WindowsVideoEncoder for HwEncoder {
 
     fn set_bitrate(&mut self, bitrate_kbps: u32, vbv_buffer_bits: u32) -> io::Result<bool> {
         HwEncoder::set_bitrate(self, bitrate_kbps, vbv_buffer_bits)
+    }
+}
+
+impl WindowsVideoPresenter for HwPresenter {
+    type Decoder = HwZeroCopyDecoder;
+
+    fn open_decoder(&self, codec: Codec) -> io::Result<Self::Decoder> {
+        HwPresenter::open_decoder(self, codec.into())
+    }
+
+    fn resize(&mut self, width: u32, height: u32) -> io::Result<()> {
+        HwPresenter::resize(self, width, height)
+    }
+
+    fn present_last(&mut self, vsync: bool) -> io::Result<()> {
+        HwPresenter::present_last(self, vsync)
+    }
+
+    fn clear(&mut self, vsync: bool) -> io::Result<()> {
+        HwPresenter::clear(self, vsync)
+    }
+
+    fn recover(&mut self, width: u32, height: u32) -> io::Result<()> {
+        HwPresenter::recover(self, width, height)
+    }
+}
+
+impl WindowsZeroCopyDecoder<HwPresenter> for HwZeroCopyDecoder {
+    fn hardware_session(&self) -> &HardwareSessionInfo {
+        HwZeroCopyDecoder::info(self)
+    }
+
+    fn decode_and_present(
+        &mut self,
+        presenter: &mut HwPresenter,
+        frame: Frame,
+        vsync: bool,
+    ) -> io::Result<Vec<PresentedPicture>> {
+        let pts = i64::try_from(frame.capture_us / 1000).map_err(io::Error::other)?;
+        let mut out = Vec::new();
+        for picture in HwZeroCopyDecoder::decode_and_present(
+            self,
+            presenter,
+            &frame.data,
+            frame.sequence,
+            pts,
+            vsync,
+        )? {
+            out.push(PresentedPicture {
+                sequence: picture.seq,
+                visible_width: picture.visible_width,
+                visible_height: picture.visible_height,
+                coded_width: picture.coded_width,
+                coded_height: picture.coded_height,
+                presented: picture.presented,
+                present_us: picture.present_us,
+                hardware: picture.hardware,
+            });
+        }
+        Ok(out)
     }
 }
 
