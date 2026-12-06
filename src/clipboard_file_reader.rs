@@ -135,6 +135,16 @@ impl ClipboardFileReader {
         Ok(())
     }
 
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub fn discard(&mut self) {
+        self.window.clear();
+        self.window_bytes = 0;
+        self.window_start = 0;
+        self.received = 0;
+        self.verified = false;
+        drop(self.spool.take());
+    }
+
     pub fn read(
         &mut self,
         output: &mut [u8],
@@ -471,5 +481,71 @@ mod tests {
         assert_eq!(tail, data[rewind_offset..]);
         assert!(reader.verified());
         assert!(!reader.has_spool());
+    }
+
+    #[test]
+    fn discard_clears_memory_window_and_deletes_spool_immediately() {
+        let data = pattern(128 * 1024);
+        let mut reader = ClipboardFileReader::with_window(data.len() as u64, 64 * 1024);
+        let mut buf = vec![0u8; 32 * 1024];
+        let mut sent = 0usize;
+        let got = reader
+            .read(
+                &mut buf,
+                || panic!("must not spool before rewind"),
+                || {
+                    let end = (sent + 32 * 1024).min(data.len());
+                    let slice = data[sent..end].to_vec();
+                    sent = end;
+                    Ok(Some(slice))
+                },
+            )
+            .expect("initial read");
+        assert_eq!(got, 32 * 1024);
+        assert!(reader.window_bytes > 0);
+
+        let spool_dir = tempfile::tempdir().expect("tempdir");
+        let spool_path = spool_dir.path().join("discard-spool.tmp");
+        reader
+            .prepare_rewind(|| {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&spool_path)?;
+                Ok(SpoolFile::new(file, Some(spool_path.clone())))
+            })
+            .expect("prepare spool");
+        assert!(reader.has_spool());
+        assert!(spool_path.exists());
+
+        // Calling discard() removes the spool file immediately without waiting for Drop.
+        reader.discard();
+        assert!(!reader.has_spool());
+        assert_eq!(reader.window_bytes, 0);
+        assert!(reader.window.is_empty());
+        assert!(!reader.verified());
+        assert!(!spool_path.exists());
+
+        // Also verifies clearing an active memory window when no spool exists.
+        let mut mem_reader = ClipboardFileReader::with_window(data.len() as u64, 64 * 1024);
+        let mut sent = 0usize;
+        let _ = mem_reader
+            .read(
+                &mut buf,
+                || panic!("must not spool"),
+                || {
+                    let end = (sent + 32 * 1024).min(data.len());
+                    let slice = data[sent..end].to_vec();
+                    sent = end;
+                    Ok(Some(slice))
+                },
+            )
+            .expect("memory read");
+        assert!(mem_reader.window_bytes > 0);
+        mem_reader.discard();
+        assert_eq!(mem_reader.window_bytes, 0);
+        assert!(mem_reader.window.is_empty());
+        assert!(!mem_reader.verified());
     }
 }

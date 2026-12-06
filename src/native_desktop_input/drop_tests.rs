@@ -1914,3 +1914,296 @@ async fn admitted_drop_saves_single_files_groups_and_tree_while_input_is_live()
     assert_eq!(fs::read_dir(inbox)?.count(), 0);
     pair.close().await
 }
+
+#[test]
+fn pending_release_queue_enforces_strict_fifo_order() {
+    let esc_down = Input::Key {
+        key: ESCAPE_KEY,
+        down: true,
+    };
+    let esc_up = Input::Key {
+        key: ESCAPE_KEY,
+        down: false,
+    };
+    let left_up = Input::Button {
+        button: Button::Left,
+        down: false,
+    };
+
+    let mut queue = PendingReleaseQueue::default();
+    let mut injected = Vec::new();
+
+    // First release fails and is queued.
+    assert!(queue.release_or_queue(esc_down, |_| Err::<(), _>(())));
+    assert!(!queue.is_empty());
+
+    // Subsequent releases MUST NOT attempt immediate out-of-order injection while queue is non-empty.
+    assert!(queue.release_or_queue(esc_up, |event| {
+        injected.push(event);
+        Ok::<(), ()>(())
+    }));
+    assert!(queue.release_or_queue(left_up, |event| {
+        injected.push(event);
+        Ok::<(), ()>(())
+    }));
+    assert!(injected.is_empty());
+
+    // Retry flush succeeds on esc_down, fails on esc_up: must stop before left_up.
+    let drained = queue.flush_in_order(|event| {
+        if event == esc_up {
+            Err(())
+        } else {
+            injected.push(event);
+            Ok(())
+        }
+    });
+    assert!(!drained);
+    assert_eq!(injected, vec![esc_down]);
+
+    // Next retry flush drains the remaining ordered suffix strictly in FIFO order.
+    let drained = queue.flush_in_order(|event| {
+        injected.push(event);
+        Ok::<(), ()>(())
+    });
+    assert!(drained);
+    assert!(queue.is_empty());
+    assert_eq!(injected, vec![esc_down, esc_up, left_up]);
+}
+
+#[tokio::test]
+async fn resume_emits_escape_before_mouse_button_release() -> Result<(), ClientError> {
+    let directory = tempfile::tempdir()?;
+    let owner = NativeDesktopInput::open(directory.path().join("input.json"))?;
+    let host = Arc::new(RecordingHost::default());
+    owner.state.lock().unwrap().host = Some(host.clone());
+    let local = p2panda_core::SigningKey::from_bytes(&[1; 32]).verifying_key();
+    let peer = p2panda_core::SigningKey::from_bytes(&[2; 32]).verifying_key();
+    let stop = FocusStop::new(CancellationToken::new());
+    let focus = 9;
+    owner.state.lock().unwrap().focus = Some(Focus {
+        generation: focus,
+        peer,
+        direction: Direction::Incoming,
+        established: false,
+        stop: stop.clone(),
+        pressed: HeldInput::default(),
+        dragging: false,
+    });
+    let arrangement = Arrangement::new(vec![
+        Placement {
+            node: local,
+            monitors: host.monitors()?,
+            offset: Point::default(),
+        },
+        Placement {
+            node: peer,
+            monitors: host.monitors()?,
+            offset: Point::new(100, 0),
+        },
+    ])?;
+    let lease = Lease {
+        owner: owner.clone(),
+        host: host.clone(),
+        generation: focus,
+        local,
+        peer,
+        stop,
+        layout: SavedLayout {
+            revision: 1,
+            author: peer,
+            arrangement: arrangement.clone(),
+        },
+        arrangement,
+    };
+    let (a, b) = connected_streams();
+    let receiver = tokio::spawn(lease.receive((b, None), 1, Point::new(5, 5), None, None));
+    let (mut send, mut recv) = a.split();
+    assert!(matches!(
+        recv.read_control::<Reply>().await?,
+        Reply::Accepted { focus: 9, .. }
+    ));
+    send.write_control(&Event::Begin { focus }).await?;
+    assert!(matches!(read(&mut recv).await?, Event::Ready { focus: 9 }));
+
+    let left_down = Input::Button {
+        button: Button::Left,
+        down: true,
+    };
+    let left_up = Input::Button {
+        button: Button::Left,
+        down: false,
+    };
+    send.write_control(&Event::Ordered {
+        motion_fence: None,
+        focus,
+        grant: 0,
+        sequence: 1,
+        input: left_down,
+    })
+    .await?;
+
+    // Let the initial grant go stale so the receiver pauses and requests resync.
+    tokio::time::sleep(INPUT_FRESHNESS + Duration::from_millis(50)).await;
+    let dummy_key = Input::Key {
+        key: PhysicalKey {
+            page: 7,
+            usage: 0x04,
+        },
+        down: true,
+    };
+    send.write_control(&Event::Ordered {
+        motion_fence: None,
+        focus,
+        grant: 0,
+        sequence: 2,
+        input: dummy_key,
+    })
+    .await?;
+    let grant = loop {
+        if let Event::Grant {
+            grant,
+            resync: true,
+            ..
+        } = read(&mut recv).await?
+        {
+            break grant;
+        }
+    };
+
+    // Left button was released during the pause -> Resume must inject Escape down+up
+    // BEFORE releasing Button::Left so an in-progress native drag is cancelled.
+    send.write_control(&Event::Resume {
+        motion_epoch: None,
+        focus,
+        grant,
+        sequence: 3,
+        held: HeldInput::default(),
+    })
+    .await?;
+    let expected = [
+        left_down,
+        Input::Key {
+            key: ESCAPE_KEY,
+            down: true,
+        },
+        Input::Key {
+            key: ESCAPE_KEY,
+            down: false,
+        },
+        left_up,
+    ];
+    // Assert Resume itself emitted the full Escape down+up + button up sequence BEFORE Leave.
+    until(|| host.0.lock().unwrap().len() >= expected.len()).await;
+    assert_eq!(*host.0.lock().unwrap(), expected);
+
+    send.write_control(&Event::Leave { focus }).await?;
+    tokio::time::timeout(FOCUS_TIMEOUT + Duration::from_secs(1), receiver).await???;
+    assert_eq!(*host.0.lock().unwrap(), expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn standby_stream_non_standby_reply_clears_layout_ack_for_current_version()
+-> Result<(), ClientError> {
+    let pair = DesktopPair::new().await?;
+    {
+        let sender_runtime = pair.sender.runtime();
+        let sender_owner = sender_runtime.desktop_input.clone();
+        let receiver_runtime = pair.receiver.runtime();
+        let receiver_owner = receiver_runtime.desktop_input.clone();
+
+        let current_layout = sender_owner
+            .state
+            .lock()
+            .unwrap()
+            .settings
+            .layout
+            .clone()
+            .expect("saved layout");
+        let current_version = current_layout.version();
+        sender_owner.state.lock().unwrap().layout_acks.insert(pair.to);
+
+        // Clearing an ack for a non-matching version or from a cancelled standby task
+        // must leave current layout_acks intact.
+        let active_cancel = CancellationToken::new();
+        let stale_version = (current_version.0.saturating_add(1), current_version.1);
+        sender_owner.clear_layout_ack_if_current(pair.to, stale_version, &active_cancel);
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        sender_owner.clear_layout_ack_if_current(pair.to, current_version, &cancelled);
+        assert!(
+            sender_owner
+                .state
+                .lock()
+                .unwrap()
+                .layout_acks
+                .contains(&pair.to)
+        );
+
+        // Temporary rejection (e.g. sharing disabled / lock screen) replies Reply::Rejected
+        // and MUST NOT clear layout_acks.
+        receiver_owner.state.lock().unwrap().settings.enabled = false;
+        let disabled_cancel = CancellationToken::new();
+        sender_owner.state.lock().unwrap().standby.insert(
+            pair.to,
+            Standby {
+                cancel: disabled_cancel.clone(),
+                ready: false,
+                version: current_version,
+            },
+        );
+        sender_owner
+            .clone()
+            .standby_stream(
+                sender_runtime.resources.clone(),
+                pair.to,
+                current_version,
+                disabled_cancel,
+            )
+            .await;
+        assert!(
+            sender_owner
+                .state
+                .lock()
+                .unwrap()
+                .layout_acks
+                .contains(&pair.to),
+            "temporary Reply::Rejected must preserve layout_acks"
+        );
+        receiver_owner.state.lock().unwrap().settings.enabled = true;
+
+        // Confirmed layout mismatch replies Reply::Declined(LayoutChanged) and clears layout_acks.
+        receiver_owner.state.lock().unwrap().settings.layout = None;
+
+        let cancel = CancellationToken::new();
+        sender_owner.state.lock().unwrap().standby.insert(
+            pair.to,
+            Standby {
+                cancel: cancel.clone(),
+                ready: false,
+                version: current_version,
+            },
+        );
+        sender_owner
+            .clone()
+            .standby_stream(
+                sender_runtime.resources.clone(),
+                pair.to,
+                current_version,
+                cancel,
+            )
+            .await;
+
+        assert!(
+            !sender_owner
+                .state
+                .lock()
+                .unwrap()
+                .layout_acks
+                .contains(&pair.to),
+            "confirmed LayoutChanged reply must clear peer from layout_acks so maintain_layout re-sends Arrange"
+        );
+    }
+
+    pair.close().await
+}

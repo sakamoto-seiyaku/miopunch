@@ -77,7 +77,7 @@ use crate::{
     desktop_input::{Button, DesktopInputEndReason as End, Input, PhysicalKey, Point, Rect},
     native_desktop_input::{
         Capture, CaptureQueue, DesktopHost, DropCallbacks, FocusStop, HeldInput, IncomingDrag,
-        PrepareDrop,
+        PendingReleaseQueue, PrepareDrop,
     },
     native_file_transfer::DragSelection,
 };
@@ -92,7 +92,7 @@ struct HookState {
     monitors: Mutex<Arc<[Rect]>>,
     alive: AtomicBool,
     marker: usize,
-    pending_release: Mutex<Vec<Input>>,
+    pending_release: Mutex<PendingReleaseQueue>,
     edge: Mutex<Option<(Point, Point)>>,
     message_window: std::sync::atomic::AtomicIsize,
 }
@@ -149,7 +149,7 @@ impl WindowsInput {
             monitors: Mutex::new(monitor_rects()?.into()),
             alive: AtomicBool::new(false),
             marker: 0x4d69_6f43 ^ unsafe { GetCurrentProcessId() } as usize,
-            pending_release: Mutex::new(Vec::new()),
+            pending_release: Mutex::new(PendingReleaseQueue::default()),
             edge: Default::default(),
             message_window: Default::default(),
         });
@@ -192,6 +192,13 @@ impl WindowsInput {
                 }
                 drop(router);
                 drop(registration);
+                if interactive() {
+                    let mut pending = state
+                        .pending_release
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    pending.flush_in_order(|event| inject_event(state.marker, event));
+                }
             })?;
         match started.recv() {
             Ok(Ok((thread_id, window))) => Ok(Self {
@@ -380,12 +387,15 @@ impl DesktopHost for WindowsInput {
     }
 
     fn release(&self, event: Input) {
-        if self.inject(event).is_err() {
-            self.hook
+        let queued = {
+            let mut pending = self
+                .hook
                 .pending_release
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(event);
+                .unwrap_or_else(|e| e.into_inner());
+            pending.release_or_queue(event, |input| self.inject(input))
+        };
+        if queued {
             unsafe {
                 PostMessageW(self.window as HWND, WM_RETRY_RELEASE, 0, 0);
             }
@@ -980,12 +990,14 @@ fn raw_window_message(
             if let Some(state) = slot.get()
                 && interactive()
             {
-                let mut pending = state
-                    .pending_release
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                pending.retain(|event| inject_event(state.marker, *event).is_err());
-                if pending.is_empty() {
+                let pending = match state.pending_release.try_lock() {
+                    Ok(guard) => Some(guard),
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) => None,
+                };
+                if let Some(mut pending) = pending
+                    && pending.flush_in_order(|event| inject_event(state.marker, event))
+                {
                     unsafe {
                         KillTimer(window, RELEASE_TIMER);
                     }

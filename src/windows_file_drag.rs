@@ -166,7 +166,7 @@ fn dragged_files(data: &IDataObject) -> Option<Vec<PathBuf>> {
     }
 }
 
-#[implement(IDropTarget)]
+#[implement(IDropTarget, Agile = false)]
 struct EdgeTarget {
     events: Arc<CaptureQueue>,
     delta: Point,

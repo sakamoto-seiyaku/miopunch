@@ -733,6 +733,7 @@ impl ClipboardFileStream {
                 total = total
             );
             state.failure = Some(hresult);
+            state.reader.discard();
             state.transfer.take();
             hresult
         } else if total == count {
@@ -848,6 +849,7 @@ impl IStream_Impl for ClipboardFileStream_Impl {
             // A read error already removed its transfer. Here the destination
             // rejected a write, so let the relay record it before dropping the receipt.
             state.failure = Some(STG_E_READFAULT);
+            state.reader.discard();
             if transfer.verified.is_some() {
                 transfer.access.fail(ClipboardError::Write);
                 transfer.verified.take();

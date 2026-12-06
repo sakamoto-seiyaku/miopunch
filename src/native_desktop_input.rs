@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -391,6 +391,54 @@ enum Event {
     Leave {
         focus: u64,
     },
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct PendingReleaseQueue {
+    events: VecDeque<Input>,
+}
+
+#[cfg(any(windows, test))]
+impl PendingReleaseQueue {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    /// Enforces strict FIFO release order. If earlier releases are still queued,
+    /// appends `event` without attempting out-of-order injection. Returns `true`
+    /// if `event` was queued (meaning retry scheduling is needed).
+    pub(crate) fn release_or_queue<E>(
+        &mut self,
+        event: Input,
+        mut inject: impl FnMut(Input) -> Result<(), E>,
+    ) -> bool {
+        if !self.events.is_empty() {
+            self.events.push_back(event);
+            return true;
+        }
+        if inject(event).is_err() {
+            self.events.push_back(event);
+            return true;
+        }
+        false
+    }
+
+    /// Attempts to inject queued events strictly in FIFO order, stopping at the
+    /// first error and retaining the remaining ordered suffix. Returns `true`
+    /// when the queue is completely drained.
+    pub(crate) fn flush_in_order<E>(
+        &mut self,
+        mut inject: impl FnMut(Input) -> Result<(), E>,
+    ) -> bool {
+        while let Some(&event) = self.events.front() {
+            if inject(event).is_err() {
+                break;
+            }
+            self.events.pop_front();
+        }
+        self.events.is_empty()
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -1485,6 +1533,27 @@ impl NativeDesktopInput {
     }
 
     #[cfg(any(windows, test))]
+    fn clear_layout_ack_if_current(
+        &self,
+        peer: VerifyingKey,
+        version: DesktopLayoutVersion,
+        cancel: &CancellationToken,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        if cancel.is_cancelled() {
+            return;
+        }
+        if state
+            .settings
+            .layout
+            .as_ref()
+            .is_some_and(|current| current.version() == version)
+        {
+            state.layout_acks.remove(&peer);
+        }
+    }
+
+    #[cfg(any(windows, test))]
     async fn standby_stream(
         self: Arc<Self>,
         resources: Arc<ResourceEndpoint>,
@@ -1496,8 +1565,14 @@ impl NativeDesktopInput {
             let mut stream = tokio::time::timeout(FOCUS_TIMEOUT, async {
                 let mut stream = connect(&resources, peer).await?;
                 stream.write_control(&Request::Standby { layout }).await?;
-                if !matches!(stream.read_control().await?, Reply::Standby) {
-                    return Err(DesktopInputIssue::Unavailable.into());
+                let reply: Reply = stream.read_control().await?;
+                match reply {
+                    Reply::Standby => {}
+                    Reply::Declined(DesktopInputIssue::LayoutChanged) => {
+                        self.clear_layout_ack_if_current(peer, layout, &cancel);
+                        return Err(DesktopInputIssue::LayoutChanged.into());
+                    }
+                    _ => return Err(DesktopInputIssue::Unavailable.into()),
                 }
                 Ok::<_, ClientError>(stream)
             })
@@ -1532,36 +1607,56 @@ impl NativeDesktopInput {
         &self,
         peer: VerifyingKey,
         version: DesktopLayoutVersion,
-    ) -> Option<InboundStandby<'_>> {
+    ) -> Result<InboundStandby<'_>, Reply> {
         let mut state = self.state.lock().unwrap();
-        if self.stop.is_cancelled() || !Self::accepts_standby(&state, peer, version) {
-            return None;
+        if self.stop.is_cancelled() {
+            return Err(Reply::Rejected);
+        }
+        if let Some(rejection) = Self::standby_rejection(&state, peer, version) {
+            return Err(rejection);
         }
         let cancel = self.stop.child_token();
         if let Some(previous) = state.inbound_standby.insert(peer, cancel.clone()) {
             previous.cancel();
         }
-        Some(InboundStandby {
+        Ok(InboundStandby {
             owner: self,
             peer,
             cancel,
         })
     }
 
+    fn standby_rejection(
+        state: &State,
+        peer: VerifyingKey,
+        version: DesktopLayoutVersion,
+    ) -> Option<Reply> {
+        if !state.settings.enabled || !state.host.as_ref().is_some_and(|host| host.interactive()) {
+            return Some(Reply::Rejected);
+        }
+        let Some(access) = state.access.as_ref() else {
+            return Some(Reply::Rejected);
+        };
+        if !permitted(access, peer, Direction::Incoming) {
+            return Some(Reply::Rejected);
+        }
+        let Some(layout) = state.settings.layout.as_ref() else {
+            return Some(Reply::Declined(DesktopInputIssue::LayoutChanged));
+        };
+        if layout.version() != version {
+            return Some(Reply::Declined(DesktopInputIssue::LayoutChanged));
+        }
+        if ![Edge::Left, Edge::Right, Edge::Top, Edge::Bottom]
+            .into_iter()
+            .any(|edge| layout.arrangement.shares_side(access.local, peer, edge))
+        {
+            return Some(Reply::Rejected);
+        }
+        None
+    }
+
     fn accepts_standby(state: &State, peer: VerifyingKey, version: DesktopLayoutVersion) -> bool {
-        state.settings.enabled
-            && state.host.as_ref().is_some_and(|host| host.interactive())
-            && state.access.as_ref().is_some_and(|access| {
-                permitted(access, peer, Direction::Incoming)
-                    && state.settings.layout.as_ref().is_some_and(|layout| {
-                        layout.version() == version
-                            && [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom]
-                                .into_iter()
-                                .any(|edge| {
-                                    layout.arrangement.shares_side(access.local, peer, edge)
-                                })
-                    })
-            })
+        Self::standby_rejection(state, peer, version).is_none()
     }
 
     #[cfg(windows)]
@@ -1842,8 +1937,8 @@ impl NativeDesktopInput {
                     None => Reply::Rejected,
                 }
             }
-            Request::Standby { layout } => {
-                if let Some(standby) = self.register_inbound_standby(peer, layout) {
+            Request::Standby { layout } => match self.register_inbound_standby(peer, layout) {
+                Ok(standby) => {
                     let exchange = async {
                         tokio::time::timeout(WRITE_BUDGET, stream.write_control(&Reply::Standby))
                             .await??;
@@ -1872,8 +1967,8 @@ impl NativeDesktopInput {
                         result = exchange => result,
                     };
                 }
-                Reply::Rejected
-            }
+                Err(rejection) => rejection,
+            },
             Request::Describe | Request::DescribeLayout => match self.host_and_access() {
                 Ok((host, access)) if member_pair(&access, peer) => {
                     let monitors = host.monitors()?;
@@ -3201,8 +3296,21 @@ impl Lease {
                         if let (Some(motion), Some(epoch)) = (&mut motion, motion_epoch) {
                             motion.resume(epoch);
                         }
-                        let pressed = self.pressed();
-                        for release in held.releases(&pressed.keys, &pressed.buttons) {
+                        let mut pressed = self.pressed();
+                        let releases = held.releases(&pressed.keys, &pressed.buttons);
+                        if releases
+                            .iter()
+                            .any(|input| matches!(input, Input::Button { down: false, .. }))
+                        {
+                            for down in [true, false] {
+                                self.inject(Input::Key {
+                                    key: ESCAPE_KEY,
+                                    down,
+                                })?;
+                            }
+                            pressed.keys.remove(&ESCAPE_KEY);
+                        }
+                        for release in releases {
                             self.inject(release)?;
                         }
                         #[cfg(any(windows, test))]
