@@ -283,6 +283,12 @@ struct Running {
     task: JoinHandle<()>,
 }
 
+struct FileChannelRuntime {
+    accepting: bool,
+    cancel: CancellationToken,
+    tasks: JoinSet<()>,
+}
+
 pub(crate) struct NativeClipboard {
     state: SyncMutex<RelayState>,
     running: SyncMutex<Option<Running>>,
@@ -290,6 +296,7 @@ pub(crate) struct NativeClipboard {
     receiving: Semaphore,
     file_streams: Semaphore,
     file_channels: SyncMutex<BTreeMap<ClipboardChannelKey, ActiveFileChannel>>,
+    file_channel_runtime: SyncMutex<FileChannelRuntime>,
     channel_budget: SyncMutex<Arc<ChannelContext>>,
     gate: crate::admission_gate::AdmissionGate,
     files: Arc<NativeFiles>,
@@ -335,6 +342,15 @@ impl NativeClipboard {
             receiving: Semaphore::new(8),
             file_streams: Semaphore::new(MAX_FILE_STREAMS),
             file_channels: SyncMutex::new(BTreeMap::new()),
+            file_channel_runtime: SyncMutex::new(FileChannelRuntime {
+                accepting: false,
+                cancel: {
+                    let token = CancellationToken::new();
+                    token.cancel();
+                    token
+                },
+                tasks: JoinSet::new(),
+            }),
             channel_budget: SyncMutex::new(channel_budget),
             gate,
             files,
@@ -491,6 +507,11 @@ impl NativeClipboard {
         }
         state.latest.clear();
         drop(state);
+        {
+            let mut runtime = self.file_channel_runtime.lock().unwrap();
+            runtime.accepting = false;
+            runtime.cancel.cancel();
+        }
         let active_channels: Vec<ActiveFileChannel> =
             std::mem::take(&mut *self.file_channels.lock().unwrap())
                 .into_values()
@@ -523,6 +544,9 @@ impl NativeClipboard {
             let _ = task.await;
             session.host.close().await;
         }
+        let mut file_tasks =
+            std::mem::take(&mut self.file_channel_runtime.lock().unwrap().tasks);
+        while file_tasks.join_next().await.is_some() {}
     }
 
     fn session(&self) -> Option<Arc<Session>> {
@@ -1335,9 +1359,42 @@ impl NativeClipboard {
         Ok(())
     }
 
-    /// Accepts a paired `ClipboardFileChannel` stream (initial open or carrier replacement)
-    /// and runs the resumable `BusinessChannel` file body server.
-    pub(crate) async fn receive_file_channel(self: &Arc<Self>, connection: ServiceTransport) {
+    /// Spawns a paired `ClipboardFileChannel` stream (initial open or carrier replacement)
+    /// into the clipboard service's owned task set so slow transfers do not hold a member
+    /// stream handler slot and service shutdown cancels in-flight file channels cleanly.
+    pub(crate) fn receive_file_channel(self: &Arc<Self>, connection: ServiceTransport) {
+        let mut runtime = self.file_channel_runtime.lock().unwrap();
+        while runtime.tasks.try_join_next().is_some() {}
+        if !runtime.accepting {
+            drop(runtime);
+            connection.abort(
+                clipboard_stop_code(ClipboardError::Disabled),
+                b"clipboard disabled",
+            );
+            return;
+        }
+        if runtime.tasks.len() >= MAX_FILE_STREAMS * 3 {
+            drop(runtime);
+            connection.abort(
+                clipboard_stop_code(ClipboardError::Busy),
+                b"clipboard file channel busy",
+            );
+            return;
+        }
+        let shutdown = runtime.cancel.clone();
+        let relay = self.clone();
+        runtime.tasks.spawn(async move {
+            relay
+                .serve_file_channel_connection(connection, shutdown)
+                .await;
+        });
+    }
+
+    async fn serve_file_channel_connection(
+        self: &Arc<Self>,
+        connection: ServiceTransport,
+        shutdown: CancellationToken,
+    ) {
         let remote = connection.remote_id();
         let Some(member) = connection.member_connection() else {
             return;
@@ -1352,13 +1409,16 @@ impl NativeClipboard {
         else {
             return;
         };
-        let Ok(Ok(open)) = tokio::time::timeout(
-            OPERATION_TIMEOUT,
-            pair.control.read_control::<ClipboardFileOpen>(),
-        )
-        .await
-        else {
-            return;
+        let open = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            result = tokio::time::timeout(
+                OPERATION_TIMEOUT,
+                pair.control.read_control::<ClipboardFileOpen>(),
+            ) => match result {
+                Ok(Ok(open)) => open,
+                _ => return,
+            },
         };
         if pair.attempt.matches(&open.channel).is_err() {
             let _ = pair.finish_open(ChannelReady::OpenOutcomeUnknown).await;
@@ -1448,7 +1508,7 @@ impl NativeClipboard {
         let channel = Arc::new(BusinessChannel::file_transfer(budget.clone()));
         let (writer, reader) = BusinessChannel::direct_io(channel.clone());
         let (rep_tx, mut rep_rx) = mpsc::channel(1);
-        let abort_driver = CancellationToken::new();
+        let abort_driver = shutdown.child_token();
         let active_transport = Arc::new(SyncMutex::new(Some(connection.clone())));
         let duplicate = {
             let mut channels = self.file_channels.lock().unwrap();
@@ -1496,10 +1556,16 @@ impl NativeClipboard {
                 let (transport, stream) = current;
                 *driver_transport.lock().unwrap() = Some(transport.clone());
                 let carrier = ClipboardCarrier(transport);
-                match carry_channel
-                    .accept_carrier(stream, &carrier, async { Ok(()) })
-                    .await
-                {
+                let result = tokio::select! {
+                    biased;
+                    _ = driver_abort.cancelled() => {
+                        return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
+                    }
+                    result = carry_channel.accept_carrier(stream, &carrier, async { Ok(()) }) => {
+                        result
+                    }
+                };
+                match result {
                     Ok(()) => return Ok(()),
                     Err(ChannelError::Business(error)) => return Err(error.into()),
                     Err(ChannelError::RecoveryExpired) => return Err(RecoveryExpired.into()),
@@ -4207,6 +4273,11 @@ impl NativeClient {
             wake,
             cancel: CancellationToken::new(),
         });
+        {
+            let mut runtime = relay.file_channel_runtime.lock().unwrap();
+            runtime.cancel = CancellationToken::new();
+            runtime.accepting = true;
+        }
         {
             let mut state = relay.state.lock().unwrap();
             state.status.enabled = true;

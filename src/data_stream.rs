@@ -312,7 +312,10 @@ pub(crate) fn decode_control_limited<T: DeserializeOwned>(
 
 impl DataReader {
     pub(crate) async fn read_control<T: DeserializeOwned>(&mut self) -> io::Result<T> {
-        let bytes = self.read_chunk().await?;
+        let bytes = self
+            .read_record_or_end(CONTROL_BYTES)
+            .await?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "application stream ended"))?;
         decode_control(&bytes)
     }
 
@@ -321,21 +324,17 @@ impl DataReader {
         limit: usize,
     ) -> io::Result<T> {
         let limit = limit.min(CONTROL_LIMITED_MAX_BYTES);
-        let bytes = if matches!(self.0, Reader::Local(_)) {
-            self.read_record_without_timeout(limit).await?
-        } else {
-            n0_future::time::timeout(IDLE, self.read_record_without_timeout(limit))
-                .await
-                .map_err(transport)??
-        }
-        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "application stream ended"))?;
+        let bytes = self
+            .read_record_or_end(limit)
+            .await?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "application stream ended"))?;
         decode_control_limited(&bytes, limit)
     }
 
     pub(crate) async fn read_control_or_end<T: DeserializeOwned>(
         &mut self,
     ) -> io::Result<Option<T>> {
-        let Some(bytes) = self.read_chunk_or_end().await? else {
+        let Some(bytes) = self.read_record_or_end(CONTROL_BYTES).await? else {
             return Ok(None);
         };
         decode_control(&bytes).map(Some)
@@ -350,13 +349,18 @@ impl DataReader {
     /// Clean FIN is distinct from a truncated record or a reset. Duplex TCP
     /// consumers can half-close without suppressing actual transport failures.
     pub async fn read_chunk_or_end(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.read_record_or_end(CHUNK_BYTES).await
+    }
+
+    async fn read_record_or_end(&mut self, max_record: usize) -> io::Result<Option<Vec<u8>>> {
         if matches!(self.0, Reader::Local(_)) {
-            return self.read_chunk_without_timeout().await;
+            return self.read_record_without_timeout(max_record).await;
         }
-        n0_future::time::timeout(IDLE, self.read_chunk_without_timeout())
+        n0_future::time::timeout(IDLE, self.read_record_without_timeout(max_record))
             .await
             .map_err(transport)?
     }
+
     pub(crate) async fn read_chunk_without_timeout(&mut self) -> io::Result<Option<Vec<u8>>> {
         self.read_record_without_timeout(CHUNK_BYTES).await
     }
@@ -513,5 +517,34 @@ mod tests {
             peer.shutdown().await.unwrap();
             assert!(reader.read_chunk_or_end().await.unwrap().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_control_header_is_rejected_before_reading_payload() {
+        let header = ((CONTROL_BYTES + 1) as u32).to_be_bytes();
+
+        let (stream, _outbound, mut peer) = DataStream::local(64);
+        let (_, mut reader) = stream.split();
+        peer.write_all(&header).await.unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_millis(200),
+            reader.read_control::<String>(),
+        )
+        .await
+        .expect("read_control must reject oversized length header without waiting for payload")
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let (stream, _outbound, mut peer) = DataStream::local(64);
+        let (_, mut reader) = stream.split();
+        peer.write_all(&header).await.unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_millis(200),
+            reader.read_control_or_end::<String>(),
+        )
+        .await
+        .expect("read_control_or_end must reject oversized length header without waiting for payload")
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

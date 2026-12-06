@@ -708,7 +708,7 @@ pub(crate) async fn receive(
                                 let _ = services.clipboard.receive(stream).await;
                             }
                             MemberService::ClipboardFileChannel => {
-                                services.clipboard.receive_file_channel(stream).await;
+                                services.clipboard.receive_file_channel(stream);
                             }
                             MemberService::DesktopInput => { let _ = services.desktop_input.receive(stream, &desktop_datagrams).await; }
                             MemberService::DesktopStream => services.desktop_stream.receive(stream).await,

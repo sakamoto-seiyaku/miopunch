@@ -419,7 +419,9 @@ impl TreeSink {
                 None if index > checkpoint.entries() => {
                     let parent = sink.directory(entry.parent)?;
                     match fs::open_child(&parent, &entry.name) {
-                        // Size and filename do not prove which process created it.
+                        // Per `docs/specs/services/files.md`, size and filename do
+                        // not prove ownership: never delete an unidentified object
+                        // (even an empty file or empty directory) during clear.
                         Ok(_) => return Err(FileError::SaveFailed),
                         Err(error) if error.kind() == io::ErrorKind::NotFound => break,
                         Err(error) => return Err(storage_error(error)),
@@ -578,10 +580,14 @@ impl FileSink for TreeSink {
                     return Err(FileError::UnknownTask);
                 }
             } else if directory {
-                if !fs::names(&file).map_err(storage_error)?.is_empty() { return Err(FileError::UnknownTask); }
+                if !fs::names(&file).map_err(storage_error)?.is_empty() {
+                    return Err(FileError::UnknownTask);
+                }
             } else {
                 let metadata = file.metadata().map_err(storage_error)?;
-                if !metadata.is_file() || metadata.len() != 0 { return Err(FileError::UnknownTask); }
+                if !metadata.is_file() || metadata.len() != 0 {
+                    return Err(FileError::UnknownTask);
+                }
             }
             Ok(file)
         };
@@ -744,5 +750,129 @@ mod tests {
         cancelled.discard().await.unwrap();
         drop(cancelled);
         assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn clear_staging_preserves_unidentified_foreign_empty_entries_and_cleans_owned_or_absent() {
+        let dest = tempdir().unwrap();
+        let journal_dir = tempdir().unwrap();
+        let journal = journal::Journal::open(journal_dir.path()).unwrap();
+
+        let make_checkpoint = |task_id: &str, entries: u64, next_entry: u64| ReceiveCheckpoint {
+            identity: file_transfer::TaskIdentity {
+                offer: FileOffer {
+                    selected_destination: false,
+                    tree_entries: Some(1),
+                    id: task_id.into(),
+                    name: "folder".into(),
+                    size: 0,
+                    sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                        .into(),
+                },
+                peer: "peer".into(),
+                guest_grant: None,
+                attempts: 1,
+            },
+            offset: 0,
+            prefix: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+            next_entry,
+            current_offset: (entries > 0).then_some(0),
+        };
+
+        // 1. Foreign / unidentified empty directory and zero-byte file (manifest identity == None)
+        //    must NEVER be deleted; clear_staging must fail safe with SaveFailed.
+        for (task_id, kind) in [
+            ("0123456789abcdef0123456789abcdef", TreeKind::Directory),
+            (
+                "1123456789abcdef0123456789abcdef",
+                TreeKind::File {
+                    size: 12,
+                    sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                        .into(),
+                },
+            ),
+        ] {
+            let mut sink = TreeSink::new(dest.path(), "folder").unwrap();
+            sink.retain();
+            let journal::Location::Tree { path, identity } = sink.location().unwrap() else {
+                panic!("expected tree location");
+            };
+            let entry = TreeEntry {
+                id: 1,
+                parent: 0,
+                name: "foreign_empty".into(),
+                kind: kind.clone(),
+            };
+            journal.tree(task_id).write(&entry, None).unwrap();
+            let child = path.0.join("foreign_empty");
+            match kind {
+                TreeKind::Directory => std::fs::create_dir(&child).unwrap(),
+                TreeKind::File { .. } => std::fs::write(&child, b"").unwrap(),
+            }
+            drop(sink);
+
+            let checkpoint = make_checkpoint(task_id, 0, 1);
+            let res = TreeSink::clear_staging(&path.0, identity, journal.tree(task_id), &checkpoint);
+            assert_eq!(
+                res,
+                Err(FileError::SaveFailed),
+                "unidentified empty entry must fail safe instead of deleting foreign object"
+            );
+            assert!(child.exists(), "foreign empty file/dir must remain intact");
+            assert!(path.0.exists(), "staging root must remain intact");
+        }
+
+        // 2. Pending manifest entry with identity == None whose child was never created on disk
+        //    (NotFound) clears the empty staging root cleanly.
+        {
+            let task_id = "2123456789abcdef0123456789abcdef";
+            let mut sink = TreeSink::new(dest.path(), "folder").unwrap();
+            sink.retain();
+            let journal::Location::Tree { path, identity } = sink.location().unwrap() else {
+                panic!("expected tree location");
+            };
+            let entry = TreeEntry {
+                id: 1,
+                parent: 0,
+                name: "never_created".into(),
+                kind: TreeKind::Directory,
+            };
+            journal.tree(task_id).write(&entry, None).unwrap();
+            drop(sink);
+
+            let checkpoint = make_checkpoint(task_id, 0, 1);
+            assert_eq!(
+                TreeSink::clear_staging(&path.0, identity, journal.tree(task_id), &checkpoint),
+                Ok(())
+            );
+            assert!(!path.0.exists(), "empty staging root must be removed");
+        }
+
+        // 3. Positively identified empty directory (identity == Some) is removed cleanly.
+        {
+            let task_id = "3123456789abcdef0123456789abcdef";
+            let mut sink = TreeSink::new(dest.path(), "folder")
+                .unwrap()
+                .with_manifest(journal.tree(task_id));
+            sink.retain();
+            let entry = TreeEntry {
+                id: 1,
+                parent: 0,
+                name: "owned_empty".into(),
+                kind: TreeKind::Directory,
+            };
+            sink.begin_entry(&entry).unwrap();
+            let journal::Location::Tree { path, identity } = sink.location().unwrap() else {
+                panic!("expected tree location");
+            };
+            drop(sink);
+
+            let checkpoint = make_checkpoint(task_id, 0, 1);
+            assert_eq!(
+                TreeSink::clear_staging(&path.0, identity, journal.tree(task_id), &checkpoint),
+                Ok(())
+            );
+            assert!(!path.0.exists(), "owned empty staging tree must be removed");
+        }
     }
 }

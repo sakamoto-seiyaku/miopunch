@@ -55,7 +55,7 @@ impl Location {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .and_then(|name| name.strip_prefix(".miopunch-")?.strip_suffix(".partial"))
-                .is_some_and(|token| token.len() == 32 && hex::decode(token).is_ok())
+                .is_some_and(|token| file_transfer::is_lowercase_hex(token, 32))
     }
 }
 
@@ -329,7 +329,13 @@ impl Journal {
         let discard_manifest = matches!(record, Record::Saved { .. } | Record::Cleared { staging: None, .. });
         records.insert(id.clone(), (SystemTime::now(), record));
         if discard_manifest {
-            remove_manifest(&self.0.directory, &id).map_err(|_| FileError::SaveFailed)?;
+            if let Err(error) = remove_manifest(&self.0.directory, &id) {
+                tracing::warn!(
+                    task = %id,
+                    %error,
+                    "file transfer manifest cleanup failed after persisting terminal record"
+                );
+            }
         }
         Ok(())
     }
@@ -503,5 +509,56 @@ impl file_transfer::SendJournal for Sending<'_> {
                 .store(commit_possible, Ordering::Release);
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file_transfer::{FileOffer, FileReceipt, TaskIdentity};
+
+    #[test]
+    fn saved_record_write_succeeds_when_manifest_cleanup_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let id = "0123456789abcdef0123456789abcdef".to_owned();
+        // Place a regular file at `{id}.tree` so `remove_dir_all` returns an I/O error.
+        fs::write(dir.path().join(format!("{id}.tree")), b"obstacle").unwrap();
+        assert!(
+            remove_manifest(dir.path(), &id).is_err(),
+            "test fixture must trigger manifest cleanup I/O failure"
+        );
+        let offer = FileOffer {
+            selected_destination: false,
+            tree_entries: Some(1),
+            id: id.clone(),
+            name: "folder".into(),
+            size: 0,
+            sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+        };
+        let receipt = FileReceipt {
+            id: id.clone(),
+            size: 0,
+            sha256: offer.sha256.clone(),
+            saved_name: offer.name.clone(),
+        };
+        let identity = TaskIdentity {
+            offer: offer.clone(),
+            peer: "peer".into(),
+            guest_grant: None,
+            attempts: 1,
+        };
+        journal
+            .write(Record::Saved {
+                identity,
+                receipt: receipt.clone(),
+                location: StoredPath(dir.path().join("folder")),
+            })
+            .expect("manifest cleanup failure must not fail an already-Saved write");
+        let records = journal.0.records.lock().unwrap();
+        match records.get(&id).map(|(_, record)| record) {
+            Some(Record::Saved { receipt: saved, .. }) => assert_eq!(saved, &receipt),
+            _ => panic!("expected Saved record to be persisted in journal"),
+        }
     }
 }

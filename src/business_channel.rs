@@ -224,6 +224,7 @@ pub(crate) fn retryable(error: &ChannelFailure) -> bool {
         })
 }
 
+#[derive(Debug)]
 pub(crate) enum ChannelError {
     NetworkInterrupted,
     RecoveryExpired,
@@ -480,6 +481,7 @@ struct State {
     progress: Progress,
     progress_wake_at: u64,
     delivered_fin: bool,
+    reader_dropped: bool,
     carrier_closed: bool,
     receive_aborted: bool,
     send_aborted: bool,
@@ -859,6 +861,155 @@ mod tests {
         assert!(futures_util::poll!(second_wait.as_mut()).is_pending());
     }
 
+    #[tokio::test]
+    async fn recovery_expired_drains_buffered_bytes_then_errors_without_forging_fin() {
+        let context = ChannelContext::new(Default::default()).unwrap();
+        let channel = Arc::new(BusinessChannel::new(context, ChannelClass::File));
+        let payload = b"already-accepted-prefix";
+        {
+            let mut usage = channel.budget.usage.lock().unwrap();
+            usage.receive += payload.len();
+            usage.file_receive += payload.len();
+        }
+        {
+            let mut state = channel.state.lock().unwrap();
+            state.received.push(Bytes::from_static(payload));
+            state.progress.accepted = payload.len() as u64;
+        }
+        let outcome = channel
+            .run_direct(async { Err(RecoveryExpired.into()) })
+            .await;
+        assert!(outcome.unwrap_err().is::<RecoveryExpired>());
+        {
+            let state = channel.state.lock().unwrap();
+            assert!(!state.progress.fin, "RecoveryExpired must not forge peer FIN");
+            assert!(state.receive_aborted, "RecoveryExpired must mark receive_aborted");
+        }
+        let mut reader = ChannelReader {
+            channel: channel.clone(),
+        };
+        let drained = reader.read_ready(64).await.unwrap();
+        assert_eq!(drained.as_deref(), Some(&payload[..]));
+        let err = reader.read_ready(64).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[tokio::test]
+    async fn dropping_channel_reader_before_or_after_peer_fin_wakes_report_progress() {
+        use tokio::io::AsyncReadExt;
+
+        struct NoopTransport;
+        impl ChannelTransport for NoopTransport {
+            fn network_interrupted(&self) -> bool {
+                false
+            }
+        }
+
+        // Case 1: ChannelReader dropped BEFORE peer FIN arrives (e.g. FileTransfer
+        // read `Saved` and returned while peer FIN arrives later).
+        let context = ChannelContext::new(Default::default()).unwrap();
+        let channel = Arc::new(BusinessChannel::new(context, ChannelClass::File));
+        {
+            let mut state = channel.state.lock().unwrap();
+            state.fin_acknowledged = true;
+        }
+        let reader = ChannelReader {
+            channel: channel.clone(),
+        };
+        drop(reader);
+
+        let (mut send, mut peer_recv) = tokio::io::duplex(256);
+        let report_channel = channel.clone();
+        let report = tokio::spawn(async move {
+            report_channel
+                .report_progress_to(&mut send, &NoopTransport, Progress::default())
+                .await
+        });
+
+        // Simulate peer FIN arriving with zero extra payload after reader was dropped.
+        assert_eq!(channel.accept_downloaded_chunks(&mut []).unwrap(), true);
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), report)
+                .await
+                .expect("report_progress must not hang when reader dropped before peer FIN")
+                .unwrap()
+                .is_ok()
+        );
+        let mut frame = [0u8; Progress::LEN];
+        peer_recv.read_exact(&mut frame).await.unwrap();
+        assert!(Progress::decode(frame).unwrap().fin);
+
+        // Case 2: Peer FIN arrived with unread bytes, then ChannelReader is dropped
+        // without draining them — must abort receive without forging delivered_fin.
+        let context = ChannelContext::new(Default::default()).unwrap();
+        let channel = Arc::new(BusinessChannel::new(context, ChannelClass::File));
+        let reader = ChannelReader {
+            channel: channel.clone(),
+        };
+        {
+            let mut usage = channel.budget.usage.lock().unwrap();
+            usage.receive += 4;
+            usage.file_receive += 4;
+        }
+        {
+            let mut state = channel.state.lock().unwrap();
+            state.fin_acknowledged = true;
+            state.progress.accepted = 4;
+            state.progress.fin = true;
+            state.received.push(Bytes::from_static(b"tail"));
+        }
+        let (mut send, _peer_recv) = tokio::io::duplex(256);
+        let report_channel = channel.clone();
+        let report = tokio::spawn(async move {
+            report_channel
+                .report_progress_to(&mut send, &NoopTransport, Progress::default())
+                .await
+        });
+        drop(reader);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), report)
+            .await
+            .expect("report_progress must exit when reader drops with unread tail")
+            .unwrap();
+        assert!(
+            matches!(result, Err(ChannelError::Business(ref err)) if err.kind() == io::ErrorKind::BrokenPipe),
+            "unread buffered tail on drop must abort receive instead of forging delivery: {result:?}"
+        );
+        {
+            let state = channel.state.lock().unwrap();
+            assert!(!state.delivered_fin);
+            assert!(state.receive_aborted);
+        }
+        assert_eq!(channel.budget.status()["receive_bytes"], 0);
+
+        // Case 3: Reader dropped cleanly with empty queue, then late payload bytes arrive —
+        // must NOT advance `progress.accepted` or mark `delivered_fin`.
+        let context = ChannelContext::new(Default::default()).unwrap();
+        let channel = Arc::new(BusinessChannel::new(context, ChannelClass::File));
+        {
+            let mut state = channel.state.lock().unwrap();
+            state.fin_acknowledged = true;
+            state.progress.accepted = 10;
+        }
+        let reader = ChannelReader {
+            channel: channel.clone(),
+        };
+        drop(reader);
+        let mut late = [Bytes::from_static(b"late-tail")];
+        let err = channel.accept_downloaded_chunks(&mut late).unwrap_err();
+        assert!(matches!(err, ChannelError::Business(ref e) if e.kind() == io::ErrorKind::BrokenPipe));
+        {
+            let state = channel.state.lock().unwrap();
+            assert_eq!(
+                state.progress.accepted, 10,
+                "late bytes after reader drop must not advance accepted"
+            );
+            assert!(!state.delivered_fin);
+            assert!(state.receive_aborted);
+        }
+        assert_eq!(channel.budget.status()["receive_bytes"], 0);
+    }
+
 }
 
 fn progress_watermark(replay_capacity: usize) -> u64 {
@@ -924,9 +1075,9 @@ impl BusinessChannel {
             .as_ref()
             .is_err_and(|error| error.is::<RecoveryExpired>())
         {
-            // Authorized callers keep all accepted bytes. Stop upload, drain the
-            // receive queue in order, and expose EOF only after that drain.
-            self.state.lock().unwrap().progress.fin = true;
+            // Authorized callers keep all accepted bytes. Stop upload and drain
+            // the receive queue in order without forging a peer FIN.
+            self.state.lock().unwrap().receive_aborted = true;
             self.deliver(&mut write, true).await?;
         }
         outcome
@@ -968,8 +1119,10 @@ impl BusinessChannel {
     }
 
     /// Run only the network carrier future for a channel driven via `direct_io`.
-    /// On clean completion or `RecoveryExpired`, marks receive FIN so the reader
-    /// drains all accepted bytes in order before observing EOF.
+    /// On clean completion, marks receive FIN so the reader drains all accepted
+    /// bytes before observing EOF. On `RecoveryExpired` or other failure, keeps
+    /// already-accepted bytes drainable and then fails the reader instead of
+    /// forging a peer FIN.
     pub(crate) async fn run_direct<F>(&self, network: F) -> Result<(), ChannelFailure>
     where
         F: Future<Output = Result<(), ChannelFailure>>,
@@ -999,11 +1152,7 @@ impl BusinessChannel {
         {
             let mut state = self.state.lock().unwrap();
             state.carrier_closed = true;
-            if outcome.is_ok()
-                || outcome
-                    .as_ref()
-                    .is_err_and(|error| error.is::<RecoveryExpired>())
-            {
+            if outcome.is_ok() {
                 state.progress.fin = true;
             } else {
                 state.receive_aborted = true;
@@ -1395,6 +1544,57 @@ impl BusinessChannel {
         Ok(UploadStep::Wrote)
     }
 
+    fn accept_downloaded_chunks(&self, chunks: &mut [Bytes]) -> Result<bool, ChannelError> {
+        let count: usize = chunks.iter().map(Bytes::len).sum();
+        if count > 0 {
+            let mut usage = self.budget.usage.lock().unwrap();
+            usage.receive += count;
+            usage.terminal_receive += self.class.terminal_bytes(count);
+            usage.file_receive += self.class.file_bytes(count);
+            usage.throughput_receive += self.class.throughput_bytes(count);
+            usage.peak_receive = usage.peak_receive.max(usage.receive);
+        }
+        let (discarded, wake_progress, aborted) = {
+            let mut state = self.state.lock().unwrap();
+            if chunks.is_empty() {
+                state.progress.fin = true;
+                if state.reader_dropped && !state.receive_aborted && state.received.is_empty() {
+                    state.delivered_fin = true;
+                }
+                (0, true, state.reader_dropped && state.receive_aborted)
+            } else if state.reader_dropped {
+                // Never advance `progress.accepted` for payload bytes that cannot be
+                // delivered to a dropped reader, or the sender could release its
+                // replay buffer for undelivered tail bytes.
+                state.receive_aborted = true;
+                (count, true, true)
+            } else {
+                for chunk in chunks.iter_mut() {
+                    state.received.push(std::mem::take(chunk));
+                }
+                state.progress.accepted += count as u64;
+                (0, state.progress.accepted >= state.progress_wake_at, false)
+            }
+        };
+        if discarded > 0 {
+            let mut usage = self.budget.usage.lock().unwrap();
+            usage.receive -= discarded;
+            usage.terminal_receive -= self.class.terminal_bytes(discarded);
+            usage.file_receive -= self.class.file_bytes(discarded);
+            usage.throughput_receive -= self.class.throughput_bytes(discarded);
+        }
+        self.signals.deliver.notify_waiters();
+        if wake_progress {
+            self.signals.progress.notify_waiters();
+        }
+        if aborted {
+            return Err(ChannelError::Business(io::Error::from(
+                io::ErrorKind::BrokenPipe,
+            )));
+        }
+        Ok(chunks.is_empty())
+    }
+
     async fn download(
         &self,
         recv: &mut iroh::endpoint::RecvStream,
@@ -1405,10 +1605,11 @@ impl BusinessChannel {
             let notified = self.signals.download.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let (fin, available) = {
+            let (fin, aborted, available) = {
                 let state = self.state.lock().unwrap();
                 (
                     state.progress.fin,
+                    state.reader_dropped && state.receive_aborted,
                     // Leave the rest in QUIC until the application makes room.
                     // Only this bounded handoff survives a carrier replacement.
                     self.class
@@ -1416,6 +1617,11 @@ impl BusinessChannel {
                         .saturating_sub(state.received.len()),
                 )
             };
+            if aborted {
+                return Err(ChannelError::Business(io::Error::from(
+                    io::ErrorKind::BrokenPipe,
+                )));
+            }
             if fin {
                 return Ok(());
             }
@@ -1439,33 +1645,7 @@ impl BusinessChannel {
                 Ok(None) => 0,
                 Err(error) => return Err(carrier_error(transport, error.into())),
             };
-            let count: usize = chunks[..chunk_count].iter().map(Bytes::len).sum();
-            if count > 0 {
-                let mut usage = self.budget.usage.lock().unwrap();
-                usage.receive += count;
-                usage.terminal_receive += self.class.terminal_bytes(count);
-                usage.file_receive += self.class.file_bytes(count);
-                usage.throughput_receive += self.class.throughput_bytes(count);
-                usage.peak_receive = usage.peak_receive.max(usage.receive);
-            }
-            let wake_progress = {
-                let mut state = self.state.lock().unwrap();
-                if chunk_count == 0 {
-                    state.progress.fin = true;
-                    true
-                } else {
-                    for chunk in &mut chunks[..chunk_count] {
-                        state.received.push(std::mem::take(chunk));
-                    }
-                    state.progress.accepted += count as u64;
-                    state.progress.accepted >= state.progress_wake_at
-                }
-            };
-            self.signals.deliver.notify_waiters();
-            if wake_progress {
-                self.signals.progress.notify_waiters();
-            }
-            if chunk_count == 0 {
+            if self.accept_downloaded_chunks(&mut chunks[..chunk_count])? {
                 return Ok(());
             }
         }
@@ -1474,6 +1654,17 @@ impl BusinessChannel {
     async fn report_progress(
         &self,
         send: &mut iroh::endpoint::SendStream,
+        transport: &impl ChannelTransport,
+        sent: Progress,
+    ) -> Result<(), ChannelError> {
+        self.report_progress_to(send, transport, sent).await?;
+        send.finish()
+            .map_err(|error| carrier_error(transport, error.into()))
+    }
+
+    async fn report_progress_to<W: AsyncWrite + Unpin>(
+        &self,
+        send: &mut W,
         transport: &impl ChannelTransport,
         mut sent: Progress,
     ) -> Result<(), ChannelError> {
@@ -1491,7 +1682,7 @@ impl BusinessChannel {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let (current, complete, watermark) = {
+            let (current, complete, aborted, watermark) = {
                 let mut state = self.state.lock().unwrap();
                 let watermark = progress_watermark(state.replay_capacity);
                 let unreported = state.progress.accepted.saturating_sub(sent.accepted);
@@ -1506,9 +1697,15 @@ impl BusinessChannel {
                 (
                     state.progress,
                     state.fin_acknowledged && state.delivered_fin,
+                    state.reader_dropped && state.receive_aborted,
                     watermark,
                 )
             };
+            if aborted {
+                return Err(ChannelError::Business(io::Error::from(
+                    io::ErrorKind::BrokenPipe,
+                )));
+            }
 
             let unreported = current.accepted.saturating_sub(sent.accepted);
             let flush_now = should_flush_progress(current, sent, watermark, tail_expired);
@@ -1570,8 +1767,6 @@ impl BusinessChannel {
                     _ = n0_future::time::sleep(wait) => { tail_expired = true; }
                 }
             } else if complete {
-                send.finish()
-                    .map_err(|error| carrier_error(transport, error.into()))?;
                 return Ok(());
             } else {
                 tail_deadline = None;
@@ -1634,7 +1829,11 @@ impl BusinessChannel {
             let (count, fin, finished) = poll_fn(|cx| {
                 let mut state = state.lock().unwrap();
                 if state.delivered_fin || state.received.is_empty() {
-                    return Poll::Ready(Ok((0, state.progress.fin, state.delivered_fin)));
+                    return Poll::Ready(Ok((
+                        0,
+                        state.progress.fin,
+                        state.delivered_fin || (state.receive_aborted && !state.progress.fin),
+                    )));
                 }
                 #[cfg(feature = "nat-lab-test-hooks")]
                 let max_bytes = if !draining {
@@ -1832,7 +2031,7 @@ impl ChannelReader {
     fn allowed_delivery(&self, state: &State) -> usize {
         #[cfg(feature = "nat-lab-test-hooks")]
         {
-            if !state.progress.fin {
+            if !state.progress.fin && !state.receive_aborted {
                 let limit = self
                     .channel
                     .hooks
@@ -2040,10 +2239,28 @@ impl ChannelReader {
 
 impl Drop for ChannelReader {
     fn drop(&mut self) {
-        let mut state = self.channel.state.lock().unwrap();
-        if state.progress.fin && state.received.is_empty() && !state.delivered_fin {
-            state.delivered_fin = true;
-            drop(state);
+        let (discarded, wake_progress) = {
+            let mut state = self.channel.state.lock().unwrap();
+            state.reader_dropped = true;
+            let discarded = state.received.len();
+            if discarded > 0 {
+                // Unread buffered bytes can never be delivered once the reader is gone.
+                // Abort receive instead of forging clean delivery/EOF.
+                state.received.advance(discarded);
+                state.receive_aborted = true;
+                (discarded, true)
+            } else if state.progress.fin && !state.delivered_fin && !state.receive_aborted {
+                state.delivered_fin = true;
+                (0, true)
+            } else {
+                (0, false)
+            }
+        };
+        if discarded > 0 {
+            self.release_receive_usage(discarded);
+            self.channel.signals.download.notify_waiters();
+        }
+        if wake_progress {
             self.channel.signals.progress.notify_waiters();
         }
     }

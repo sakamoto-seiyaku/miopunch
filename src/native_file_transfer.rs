@@ -662,8 +662,7 @@ pub(crate) struct DragFile {
 
 impl DragFile {
     pub fn valid(&self) -> bool {
-        self.id.len() == 32
-            && self.id.bytes().all(|b| b.is_ascii_hexdigit())
+        file_transfer::is_lowercase_hex(&self.id, 32)
             && file_transfer::is_basename(&self.name)
             && self.name.encode_utf16().count() <= file_transfer::MAX_BASENAME
             && self.preview.as_ref().is_none_or(|entries| {
@@ -778,6 +777,8 @@ pub(crate) struct NativeFiles {
     clipboard_reads: Mutex<CancellationToken>,
     destinations: Mutex<BTreeMap<String, Arc<SelectedDestination>>>,
     partials: tokio::sync::Mutex<BTreeMap<String, Partial>>,
+    preparing: Mutex<usize>,
+    preparing_done: tokio::sync::Notify,
     pub tasks: FileTasks,
     shares: share::FileShares,
     jobs: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -798,6 +799,31 @@ impl Drop for FileOwner {
         self.0.deactivate();
         self.0.tasks.stop_all(false, FileError::Interrupted);
         self.0.close_receivers(FileError::Interrupted);
+    }
+}
+
+struct PrepareGuard<'a> {
+    count: &'a Mutex<usize>,
+    done: &'a tokio::sync::Notify,
+}
+
+impl<'a> PrepareGuard<'a> {
+    fn enter(count: &'a Mutex<usize>, done: &'a tokio::sync::Notify) -> Self {
+        *count.lock().unwrap() += 1;
+        Self { count, done }
+    }
+}
+
+impl Drop for PrepareGuard<'_> {
+    fn drop(&mut self) {
+        let notify = {
+            let mut count = self.count.lock().unwrap();
+            *count -= 1;
+            *count == 0
+        };
+        if notify {
+            self.done.notify_waiters();
+        }
     }
 }
 
@@ -853,6 +879,8 @@ impl NativeFiles {
             clipboard_reads: Mutex::new(CancellationToken::new()),
             destinations: Default::default(),
             partials: Default::default(),
+            preparing: Default::default(),
+            preparing_done: Default::default(),
             tasks,
             shares: Default::default(),
             jobs: Default::default(),
@@ -1013,6 +1041,18 @@ impl NativeFiles {
         self.deactivate();
         self.tasks.stop_all(true, FileError::ServiceDisabled);
         self.close_receivers(FileError::ServiceDisabled);
+        // Wait for any in-flight disk `prepare()` operations (which drop the
+        // `partials` lock across blocking I/O) to finish inserting or aborting
+        // before snapshotting `partials`.
+        loop {
+            let notified = self.preparing_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if *self.preparing.lock().unwrap() == 0 {
+                break;
+            }
+            notified.await;
+        }
         let partials: Vec<_> = self
             .partials
             .lock()
@@ -1429,6 +1469,16 @@ impl NativeFiles {
                         }
                         return;
                     }
+                    file_transfer::ContinueFrom::Unconfirmed
+                        if cancel.is_cancelled() && !service.stopped.load(Ordering::Acquire) =>
+                    {
+                        let reason = service.tasks.stop_reason(&id);
+                        let result = service.journal.remove(&id).and(Err(reason));
+                        if let Some(status) = service.tasks.finish_with(&id, &result, FileTaskStatus::clone) {
+                            service.shares.update_task(status);
+                        }
+                        return;
+                    }
                     file_transfer::ContinueFrom::Unconfirmed if retained.commit_possible || check_only => {
                         service.tasks.update(&id, |task| task.error = Some(FileError::ResultUnconfirmed));
                         service.paused_sends.lock().unwrap().insert(id.clone(), retained);
@@ -1498,7 +1548,7 @@ impl NativeFiles {
                     service.tasks.update(&id, |task| task.error = Some(reason));
                     Err(FileError::Paused)
                 }
-                Err(reason) => Err(reason),
+                Err(reason) => service.journal.remove(&id).and(Err(reason)),
             };
             if let Some(status) = service.tasks.finish_with(&id, &result, FileTaskStatus::clone) {
                 service.shares.update_task(status);
@@ -1613,7 +1663,11 @@ impl NativeFiles {
         cancel: &tokio_util::sync::CancellationToken,
         retained_only: bool,
     ) -> Result<Partial, FileError> {
+        let _preparing = PrepareGuard::enter(&self.preparing, &self.preparing_done);
         offer.validate()?;
+        if cancel.is_cancelled() {
+            return Err(self.tasks.stop_reason(&offer.id));
+        }
         if !self.enabled() {
             return Err(FileError::ServiceDisabled);
         }
@@ -1645,6 +1699,7 @@ impl NativeFiles {
             if checkpoint.identity.offer != *offer || checkpoint.identity.peer != peer {
                 return Err(FileError::Rejected);
             }
+            drop(partials);
             let (adapter, hash, entries) = match location {
                 journal::Location::File { path, identity } => {
                     let (sink, hash) = NativeSink::reopen(path.0, identity, &checkpoint).await?;
@@ -1655,8 +1710,22 @@ impl NativeFiles {
                     (ReceiveAdapter::Directory(sink), hash, entries)
                 }
             };
+            let mut partials = self.partials.lock().await;
             if cancel.is_cancelled() || generation != self.generation.load(Ordering::Acquire) {
                 return Err(if cancel.is_cancelled() { self.tasks.stop_reason(&offer.id) } else { FileError::ServiceDisabled });
+            }
+            if let Some(partial) = partials.get(&offer.id) {
+                let partial = partial.clone();
+                drop(partials);
+                let matches = {
+                    let file = partial.lock().await;
+                    file.offer == *offer && file.peer == peer
+                };
+                return if matches {
+                    Ok(partial)
+                } else {
+                    Err(FileError::Rejected)
+                };
             }
             let sink = ReceiveSink { task: offer.id.clone(), journal: self.journal.clone(), adapter };
             let partial = Arc::new(tokio::sync::Mutex::new(PartialFile::reopen(checkpoint, entries, sink, hash)));
@@ -1679,6 +1748,7 @@ impl NativeFiles {
                 return Err(FileError::Busy);
             }
         }
+        drop(partials);
         let dir = if offer.selected_destination {
             let destinations = self.destinations.lock().unwrap();
             let binding = destinations
@@ -1708,7 +1778,9 @@ impl NativeFiles {
             ReceiveAdapter::File(NativeSink::new(&dir, offer).await?)
         };
         let mut sink = ReceiveSink { task: offer.id.clone(), journal: self.journal.clone(), adapter };
+        let mut partials = self.partials.lock().await;
         if cancel.is_cancelled() || generation != self.generation.load(Ordering::Acquire) {
+            drop(partials);
             let reason = if cancel.is_cancelled() {
                 self.tasks.stop_reason(&offer.id)
             } else {
@@ -1717,6 +1789,42 @@ impl NativeFiles {
             let reason =
                 file_transfer::reject_prepared(&mut sink, &self.tasks, &offer.id, reason).await;
             return Err(reason);
+        }
+        if let Some(partial) = partials.get(&offer.id) {
+            let partial = partial.clone();
+            drop(partials);
+            let _ = sink.sink().discard().await;
+            let matches = {
+                let file = partial.lock().await;
+                file.offer == *offer && file.peer == peer
+            };
+            return if matches {
+                Ok(partial)
+            } else {
+                Err(FileError::Rejected)
+            };
+        }
+        if partials.len() >= file_transfer::TASK_HISTORY {
+            let completed = partials.iter().find_map(|(id, partial)| {
+                partial
+                    .try_lock()
+                    .ok()
+                    .filter(|file| file.receipt.is_some())
+                    .map(|_| id.clone())
+            });
+            if let Some(id) = completed {
+                partials.remove(&id);
+            } else {
+                drop(partials);
+                let reason = file_transfer::reject_prepared(
+                    &mut sink,
+                    &self.tasks,
+                    &offer.id,
+                    FileError::Busy,
+                )
+                .await;
+                return Err(reason);
+            }
         }
         let partial = Arc::new(tokio::sync::Mutex::new(PartialFile::durable(
             offer.clone(),
@@ -1895,7 +2003,13 @@ impl NativeFiles {
             }
         };
         if let Err(reason) = reservation.await_approval(&connection).await {
-            self.reject_receive(offer, &peer, reason).await;
+            if reason == FileError::Interrupted && request.retained_only() {
+                if let Some(cancel_reason) = reservation.try_release_retained_interrupted() {
+                    self.reject_receive(offer, &peer, cancel_reason).await;
+                }
+            } else {
+                self.reject_receive(offer, &peer, reason).await;
+            }
             let _ = stream.write_control(&Reply::Failed { reason }).await;
             let _ = stream.finish();
             wait_for_sender(&connection).await;
@@ -2026,5 +2140,19 @@ mod storage_tests {
                 assert_eq!(std::fs::read(&detached).unwrap(), original);
             }
         }
+    }
+
+    #[test]
+    fn drag_file_requires_lowercase_hex_task_id() {
+        let mut item = DragFile {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            name: "sample.txt".into(),
+            size: 10,
+            tree_entries: None,
+            preview: None,
+        };
+        assert!(item.valid());
+        item.id = "0123456789ABCDEF0123456789abcdef".into();
+        assert!(!item.valid(), "uppercase hex task_id must be rejected");
     }
 }

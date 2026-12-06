@@ -102,6 +102,15 @@ struct State {
     channels: BTreeMap<String, ChannelAttachment>,
     closed: bool,
 }
+const MAX_OPEN_HANDSHAKES: usize = MAX_FLOWS * 2;
+
+#[derive(Default)]
+struct HandshakeState {
+    closed: bool,
+    cancel: CancellationToken,
+    tasks: JoinSet<()>,
+}
+
 pub(crate) struct NativeForwarding {
     handles: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(feature = "nat-lab-test-hooks")]
@@ -115,6 +124,7 @@ pub(crate) struct NativeForwarding {
     setup: tokio::sync::Mutex<()>,
     gate: crate::admission_gate::AdmissionGate,
     joined: tokio::sync::Notify,
+    handshakes: Mutex<HandshakeState>,
     receiver_tasks: tokio::sync::Mutex<JoinSet<()>>,
 }
 pub(crate) struct ForwardingOwner(pub Arc<NativeForwarding>);
@@ -191,6 +201,7 @@ impl NativeForwarding {
             setup: tokio::sync::Mutex::new(()),
             gate,
             joined: Default::default(),
+            handshakes: Default::default(),
             receiver_tasks: Default::default(),
         }))
     }
@@ -261,6 +272,138 @@ impl NativeForwarding {
         protocol: Protocol,
     ) -> Result<(), ClientError> {
         let peer = VerifyingKey::from_bytes(connection.remote_id().as_bytes())?;
+        let authorized = {
+            let state = self.state.lock().unwrap();
+            state
+                .access
+                .as_ref()
+                .is_some_and(|access| Self::provides(&state, access, peer, protocol))
+        };
+        if !authorized {
+            if let Some(stream) = connection.take_channel()? {
+                stream.finish_open(ChannelReady::Rejected).await?;
+            } else {
+                connection.abort(1, b"forward receiver unavailable");
+            }
+            return Err("forward receiver unavailable".into());
+        }
+        if let Some(mut stream) = connection.take_channel()? {
+            // Perform the bounded MemberTcpOpen handshake inside a dedicated,
+            // separately-capped handshake task set so slow/stalled opens neither
+            // block the shared member service accept loop nor consume active
+            // receiver slots before validation.
+            let spawn_result = {
+                let mut handshakes = self.handshakes.lock().unwrap();
+                while handshakes.tasks.try_join_next().is_some() {}
+                if handshakes.closed {
+                    Err((stream, ChannelReady::Rejected))
+                } else if handshakes.tasks.len() >= MAX_OPEN_HANDSHAKES {
+                    Err((stream, ChannelReady::Busy))
+                } else {
+                    let handshake_cancel = handshakes.cancel.clone();
+                    let runtime = self.clone();
+                    handshakes.tasks.spawn(async move {
+                        let open: MemberTcpOpen = tokio::select! {
+                            biased;
+                            _ = handshake_cancel.cancelled() => {
+                                connection.abort(1, b"forward stopped");
+                                return;
+                            }
+                            result = tokio::time::timeout(
+                                Duration::from_secs(10),
+                                stream.control.read_control(),
+                            ) => match result {
+                                Ok(Ok(open)) => open,
+                                _ => {
+                                    connection.abort(1, b"forward open invalid");
+                                    return;
+                                }
+                            },
+                        };
+                        if stream.attempt.matches(&open.channel).is_err() {
+                            let _ = stream.finish_open(ChannelReady::OpenOutcomeUnknown).await;
+                            connection.end(b"forward open attempt mismatch");
+                            return;
+                        }
+                        let mut tasks = runtime.receiver_tasks.lock().await;
+                        while tasks.try_join_next().is_some() {}
+                        if handshake_cancel.is_cancelled() {
+                            drop(tasks);
+                            let _ = stream.finish_open(ChannelReady::Rejected).await;
+                            return;
+                        }
+                        let owner = {
+                            let mut state = runtime.state.lock().unwrap();
+                            let target_allowed = state.access.as_ref().is_some_and(|access| {
+                                Self::provides(&state, access, peer, protocol)
+                                    && state
+                                        .scopes
+                                        .get(&protocol)
+                                        .is_some_and(|targets| targets.contains(&open.target))
+                            });
+                            let existing_channel = state.channels.contains_key(&open.channel.id);
+                            if !target_allowed {
+                                Err(ChannelReady::Rejected)
+                            } else if (!existing_channel
+                                && !open.channel.resume
+                                && state.flows.len() >= MAX_FLOWS)
+                                || state.receivers.len() >= MAX_FLOWS + state.channels.len()
+                            {
+                                Err(ChannelReady::Busy)
+                            } else if let Ok(id) = allocate_service_handle(&runtime.handles) {
+                                let cancel = CancellationToken::new();
+                                state.receivers.insert(
+                                    id,
+                                    Receiver {
+                                        peer,
+                                        protocol,
+                                        target: Some(open.target),
+                                        cancel: cancel.clone(),
+                                        connection: connection.clone(),
+                                    },
+                                );
+                                Ok(ReceiverOwner {
+                                    runtime: runtime.clone(),
+                                    id,
+                                    cancel,
+                                })
+                            } else {
+                                Err(ChannelReady::Busy)
+                            }
+                        };
+                        let owner = match owner {
+                            Ok(owner) => owner,
+                            Err(ready) => {
+                                drop(tasks);
+                                let _ = stream.finish_open(ready).await;
+                                return;
+                            }
+                        };
+                        let serve_runtime = runtime.clone();
+                        tasks.spawn(async move {
+                            let work = async {
+                                let result = serve_runtime
+                                    .serve_channel(stream, connection.clone(), &owner, peer, open)
+                                    .await;
+                                connection.end(b"forward provider ended");
+                                result
+                            };
+                            tokio::select! { biased; _ = owner.cancel.cancelled() => {}, _ = work => {} }
+                        });
+                    });
+                    Ok(())
+                }
+            };
+            if let Err((stream, ready)) = spawn_result {
+                stream.finish_open(ready).await?;
+                return Err("forward receiver unavailable".into());
+            }
+            return Ok(());
+        }
+        if protocol == Protocol::Tcp && connection.is_member() {
+            connection.abort(1, b"member TCP requires a paired carrier");
+            return Err("member TCP requires a paired carrier".into());
+        }
         let mut tasks = self.receiver_tasks.lock().await;
         while tasks.try_join_next().is_some() {}
         let owner = {
@@ -295,13 +438,9 @@ impl NativeForwarding {
         };
         let owner = match owner {
             Ok(owner) => owner,
-            Err(ready) => {
+            Err(_) => {
                 drop(tasks);
-                if let Some(stream) = connection.take_channel()? {
-                    stream.finish_open(ready).await?;
-                } else {
-                    connection.abort(1, b"forward receiver unavailable");
-                }
+                connection.abort(1, b"forward receiver unavailable");
                 return Err("forward receiver unavailable".into());
             }
         };
@@ -362,6 +501,11 @@ impl NativeForwarding {
         Ok(())
     }
     fn cancel_all(&self) {
+        {
+            let mut handshakes = self.handshakes.lock().unwrap();
+            handshakes.closed = true;
+            handshakes.cancel.cancel();
+        }
         let mut state = self.state.lock().unwrap();
         state.closed = true;
         for listener in state.listeners.values() {
@@ -387,6 +531,10 @@ impl NativeForwarding {
         let mut failed = false;
         for (_, listener) in listeners {
             failed |= listener.join.await.is_err();
+        }
+        let mut handshakes = std::mem::take(&mut self.handshakes.lock().unwrap().tasks);
+        while let Some(result) = handshakes.join_next().await {
+            failed |= result.is_err();
         }
         let mut tasks = self.receiver_tasks.lock().await;
         while let Some(result) = tasks.join_next().await {

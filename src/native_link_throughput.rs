@@ -3,12 +3,13 @@
 //! - Ephemeral OS `TcpStream` physical baseline (`RawTcp1` / `RawTcp4`)
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
     io,
     net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -328,42 +329,62 @@ impl MsgReader {
 /// remaining worker task immediately.
 struct SenderGuard {
     stop: CancellationToken,
-    handles: Vec<tokio::task::JoinHandle<()>>,
+    tasks: tokio::task::JoinSet<Result<(), String>>,
 }
 
 impl SenderGuard {
     fn new(stop: CancellationToken) -> Self {
         Self {
             stop,
-            handles: Vec::new(),
+            tasks: tokio::task::JoinSet::new(),
         }
     }
 
-    fn push(&mut self, handle: tokio::task::JoinHandle<()>) {
-        self.handles.push(handle);
+    fn spawn<F>(&mut self, future: F)
+    where
+        F: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        self.tasks.spawn(future);
     }
 
-    async fn stop_and_drain(&mut self) {
+    fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
+    async fn join_next(&mut self) -> Option<Result<Result<(), String>, tokio::task::JoinError>> {
+        self.tasks.join_next().await
+    }
+
+    async fn stop_and_drain(&mut self) -> Result<(), String> {
         self.stop.cancel();
-        let handles: Vec<_> = self.handles.drain(..).collect();
-        if handles.is_empty() {
-            return;
+        if self.tasks.is_empty() {
+            return Ok(());
         }
-        let aborts: Vec<_> = handles
-            .iter()
-            .map(tokio::task::JoinHandle::abort_handle)
-            .collect();
-        let _ = timeout(DRAIN_STOP_GRACE, futures_util::future::join_all(handles)).await;
-        for abort in aborts {
-            abort.abort();
+        let mut first_error: Option<String> = None;
+        let mut record = |result: Result<Result<(), String>, tokio::task::JoinError>| match result {
+            Ok(Ok(())) => {}
+            Ok(Err(detail)) if first_error.is_none() => first_error = Some(detail),
+            Err(join_err) if !join_err.is_cancelled() && first_error.is_none() => {
+                first_error = Some(format!("测速发送任务异常终止：{join_err}"));
+            }
+            _ => {}
+        };
+        let _ = timeout(DRAIN_STOP_GRACE, async {
+            while let Some(result) = self.tasks.join_next().await {
+                record(result);
+            }
+        })
+        .await;
+        self.tasks.abort_all();
+        while let Some(result) = self.tasks.join_next().await {
+            record(result);
         }
+        first_error.map_or(Ok(()), Err)
     }
 
     fn abort_all(&mut self) {
         self.stop.cancel();
-        for handle in self.handles.drain(..) {
-            handle.abort();
-        }
+        self.tasks.abort_all();
     }
 }
 
@@ -403,8 +424,8 @@ struct ReceiverRun {
     streams: u8,
     claimed: AtomicU8,
     received_bytes: AtomicU64,
-    started: AtomicBool,
     first_byte_us: AtomicU64,
+    last_elapsed_ms: AtomicU64,
     created: Instant,
     open_streams: AtomicUsize,
     streams_done: Notify,
@@ -418,8 +439,8 @@ impl ReceiverRun {
             streams,
             claimed: AtomicU8::new(0),
             received_bytes: AtomicU64::new(0),
-            started: AtomicBool::new(false),
-            first_byte_us: AtomicU64::new(0),
+            first_byte_us: AtomicU64::new(u64::MAX),
+            last_elapsed_ms: AtomicU64::new(0),
             created: Instant::now(),
             open_streams: AtomicUsize::new(0),
             streams_done: Notify::new(),
@@ -431,10 +452,13 @@ impl ReceiverRun {
         if count == 0 {
             return;
         }
-        if !self.started.swap(true, Ordering::Relaxed) {
-            self.first_byte_us.store(
-                self.created.elapsed().as_micros() as u64,
-                Ordering::Relaxed,
+        if self.first_byte_us.load(Ordering::Acquire) == u64::MAX {
+            let now_us = self.created.elapsed().as_micros() as u64;
+            let _ = self.first_byte_us.compare_exchange(
+                u64::MAX,
+                now_us,
+                Ordering::AcqRel,
+                Ordering::Acquire,
             );
         }
         self.received_bytes
@@ -442,13 +466,16 @@ impl ReceiverRun {
     }
 
     fn elapsed_ms(&self) -> u64 {
-        let now_us = self.created.elapsed().as_micros() as u64;
-        if self.started.load(Ordering::Relaxed) {
-            let start_us = self.first_byte_us.load(Ordering::Relaxed);
+        let start_us = self.first_byte_us.load(Ordering::Acquire);
+        let candidate = if start_us != u64::MAX {
+            let now_us = self.created.elapsed().as_micros() as u64;
             now_us.saturating_sub(start_us).div_ceil(1000).max(1)
         } else {
-            now_us.div_ceil(1000)
-        }
+            0
+        };
+        self.last_elapsed_ms
+            .fetch_max(candidate, Ordering::AcqRel)
+            .max(candidate)
     }
 
     fn enter_stream(self: &Arc<Self>) -> StreamGuard {
@@ -750,10 +777,17 @@ impl Probes {
     }
 }
 
+struct SeenPath {
+    kind: MemberPathKind,
+    transport: serde_json::Value,
+    last_stats: iroh::endpoint::PathStats,
+}
+
 struct PathTracker {
     start_selected_path_id: Option<String>,
     last_selected_path_id: Option<String>,
     start_stats_by_id: BTreeMap<String, iroh::endpoint::PathStats>,
+    seen_paths: BTreeMap<String, SeenPath>,
     start_paths_json: Vec<serde_json::Value>,
     path_switches: u32,
 }
@@ -768,8 +802,24 @@ impl PathTracker {
         let selected = paths.iter().find(|p| p.is_selected());
         let selected_id = selected.as_ref().map(|p| p.id().to_string());
         let mut start_stats_by_id = BTreeMap::new();
+        let mut seen_paths = BTreeMap::new();
         for p in paths.iter() {
-            start_stats_by_id.insert(p.id().to_string(), p.stats());
+            let id = p.id().to_string();
+            let stats = p.stats();
+            start_stats_by_id.insert(id.clone(), stats);
+            if let Some(kind) = classify(p.remote_addr()) {
+                seen_paths.insert(
+                    id,
+                    SeenPath {
+                        kind,
+                        transport: path_transport_detail_with_interfaces(
+                            p.remote_addr(),
+                            Some(interfaces),
+                        ),
+                        last_stats: stats,
+                    },
+                );
+            }
         }
         let kind = selected.as_ref().and_then(|p| classify(p.remote_addr()));
         let rtt = selected.map(|p| p.rtt());
@@ -780,6 +830,7 @@ impl PathTracker {
                 start_selected_path_id: selected_id.clone(),
                 last_selected_path_id: selected_id,
                 start_stats_by_id,
+                seen_paths,
                 start_paths_json,
                 path_switches: 0,
             },
@@ -800,10 +851,28 @@ impl PathTracker {
         }
     }
 
+    fn record_path_snapshot(
+        &mut self,
+        id: String,
+        kind: MemberPathKind,
+        transport: serde_json::Value,
+        stats: iroh::endpoint::PathStats,
+    ) {
+        self.seen_paths.insert(
+            id,
+            SeenPath {
+                kind,
+                transport,
+                last_stats: stats,
+            },
+        );
+    }
+
     fn observe(
         &mut self,
         connection: &MemberConnection,
         classify: &impl Fn(&TransportAddr) -> Option<MemberPathKind>,
+        interfaces: &iroh::address_scope::InterfaceState,
     ) -> (Option<MemberPathKind>, Option<Duration>, u64) {
         let paths = connection.paths();
         let selected = paths.iter().find(|p| p.is_selected());
@@ -811,12 +880,22 @@ impl PathTracker {
         self.record_selected_path(current_id);
         let kind = selected.as_ref().and_then(|p| classify(p.remote_addr()));
         let rtt = selected.map(|p| p.rtt());
-        let mut lost_delta = 0u64;
         for p in paths.iter() {
-            let id = p.id().to_string();
-            let start = self.start_stats_by_id.get(&id);
+            let Some(path_kind) = classify(p.remote_addr()) else {
+                continue;
+            };
+            self.record_path_snapshot(
+                p.id().to_string(),
+                path_kind,
+                path_transport_detail_with_interfaces(p.remote_addr(), Some(interfaces)),
+                p.stats(),
+            );
+        }
+        let mut lost_delta = 0u64;
+        for (id, seen) in &self.seen_paths {
+            let start = self.start_stats_by_id.get(id);
             lost_delta = lost_delta.saturating_add(
-                p.stats()
+                seen.last_stats
                     .lost_packets
                     .saturating_sub(start.map_or(0, |s| s.lost_packets)),
             );
@@ -824,34 +903,15 @@ impl PathTracker {
         (kind, rtt, lost_delta)
     }
 
-    fn finalize_deltas(
+    fn build_deltas(
         &self,
-        connection: &MemberConnection,
-        classify: &impl Fn(&TransportAddr) -> Option<MemberPathKind>,
-        interfaces: &iroh::address_scope::InterfaceState,
-    ) -> (
-        Option<String>,
-        Option<usize>,
-        Option<String>,
-        Vec<serde_json::Value>,
-        Vec<serde_json::Value>,
-    ) {
-        let session_id = member_fusion_attempt_id(connection).ok().map(hex::encode);
-        let stable_id = Some(connection.stable_id());
-        let paths = connection.paths();
-        let end_selected = paths
-            .iter()
-            .find(|p| p.is_selected())
-            .map(|p| p.id().to_string());
-        let end_paths = path_details_snapshot_with_interfaces(connection, classify, Some(interfaces));
-        let mut deltas = Vec::new();
-        for p in paths.iter() {
-            let Some(kind) = classify(p.remote_addr()) else {
-                continue;
-            };
-            let id = p.id().to_string();
-            let end = p.stats();
-            let start = self.start_stats_by_id.get(&id);
+        selected_at_end: &BTreeSet<String>,
+        present_at_end: &BTreeSet<String>,
+    ) -> Vec<serde_json::Value> {
+        let mut deltas = Vec::with_capacity(self.seen_paths.len());
+        for (id, seen) in &self.seen_paths {
+            let end = seen.last_stats;
+            let start = self.start_stats_by_id.get(id);
             let delta_tx = end
                 .udp_tx
                 .datagrams
@@ -874,9 +934,10 @@ impl PathTracker {
                 .saturating_sub(start.map_or(0, |s| s.pto_count));
             deltas.push(serde_json::json!({
                 "pathId": id,
-                "kind": kind,
-                "selectedAtEnd": p.is_selected(),
-                "transport": path_transport_detail_with_interfaces(p.remote_addr(), Some(interfaces)),
+                "kind": seen.kind,
+                "selectedAtEnd": selected_at_end.contains(id),
+                "closedBeforeEnd": !present_at_end.contains(id),
+                "transport": seen.transport,
                 "deltaTxDatagrams": delta_tx,
                 "deltaRxDatagrams": delta_rx,
                 "deltaLostPackets": delta_lost,
@@ -886,6 +947,48 @@ impl PathTracker {
                 "endStats": path_stats_detail(end),
             }));
         }
+        deltas
+    }
+
+    fn finalize_deltas(
+        &mut self,
+        connection: &MemberConnection,
+        classify: &impl Fn(&TransportAddr) -> Option<MemberPathKind>,
+        interfaces: &iroh::address_scope::InterfaceState,
+    ) -> (
+        Option<String>,
+        Option<usize>,
+        Option<String>,
+        Vec<serde_json::Value>,
+        Vec<serde_json::Value>,
+    ) {
+        let session_id = member_fusion_attempt_id(connection).ok().map(hex::encode);
+        let stable_id = Some(connection.stable_id());
+        let paths = connection.paths();
+        let end_selected = paths
+            .iter()
+            .find(|p| p.is_selected())
+            .map(|p| p.id().to_string());
+        let end_paths = path_details_snapshot_with_interfaces(connection, classify, Some(interfaces));
+        let mut selected_at_end = BTreeSet::new();
+        let mut present_at_end = BTreeSet::new();
+        for p in paths.iter() {
+            let Some(kind) = classify(p.remote_addr()) else {
+                continue;
+            };
+            let id = p.id().to_string();
+            present_at_end.insert(id.clone());
+            if p.is_selected() {
+                selected_at_end.insert(id.clone());
+            }
+            self.record_path_snapshot(
+                id,
+                kind,
+                path_transport_detail_with_interfaces(p.remote_addr(), Some(interfaces)),
+                p.stats(),
+            );
+        }
+        let deltas = self.build_deltas(&selected_at_end, &present_at_end);
         (session_id, stable_id, end_selected, end_paths, deltas)
     }
 }
@@ -1005,15 +1108,22 @@ impl NativeClient {
                 .claim_outgoing(peer, cancel.clone())
                 .ok_or((Failure::Busy, Some("该对端已有测速进行中".into())))?;
             let deadline = Instant::now() + SETUP;
-            let connection = timeout_at(
-                deadline,
-                runtime
-                    .resources
-                    .connect_member(EndpointAddr::new(peer), deadline),
+            let Some(connection) = race_cancel(
+                &cancel,
+                timeout_at(
+                    deadline,
+                    runtime
+                        .resources
+                        .connect_member(EndpointAddr::new(peer), deadline),
+                ),
             )
             .await
             .map_err(|_| (Failure::NotConnected, Some("建立成员会话超时".into())))?
-            .map_err(|_| (Failure::NotConnected, Some("无法建立成员会话".into())))?;
+            .transpose()
+            .map_err(|_| (Failure::NotConnected, Some("无法建立成员会话".into())))?
+            else {
+                return Ok((0, 0, LinkThroughputStopReason::ManualStop));
+            };
 
             let (captured, kind, rtt) = PathTracker::capture(&connection, &classify, &interfaces);
             tracker = Some(captured);
@@ -1028,21 +1138,39 @@ impl NativeClient {
             let session_id = member_fusion_attempt_id(&connection).ok().map(hex::encode);
             let stable_id = connection.stable_id();
 
-            let mut control = MemberService::LinkThroughput
-                .open(&connection)
-                .await
-                .map_err(|_| (Failure::PeerUnavailable, Some("无法打开测速控制流".into())))?;
+            let Some(mut control) = race_cancel(
+                &cancel,
+                timeout(SETUP, MemberService::LinkThroughput.open(&connection)),
+            )
+            .await
+            .map_err(|_| (Failure::TimedOut, Some("打开测速控制流超时".into())))?
+            .transpose()
+            .map_err(|_| (Failure::PeerUnavailable, Some("无法打开测速控制流".into())))?
+            else {
+                return Ok((0, 0, LinkThroughputStopReason::ManualStop));
+            };
             let mut control_pending = PendingStream(Some(control.control()));
             let (ctrl_send, ctrl_recv) = control.streams();
             let mut ctrl_reader = MsgReader::new();
-            timeout(SETUP, write_msg(ctrl_send, &request))
+            let Some(()) = race_cancel(&cancel, timeout(SETUP, write_msg(ctrl_send, &request)))
                 .await
                 .map_err(|_| (Failure::TimedOut, Some("测速握手超时".into())))?
-                .map_err(|_| (Failure::PeerUnavailable, Some("发送测速请求失败".into())))?;
-            let reply = timeout(SETUP, ctrl_reader.read::<ControlReply>(ctrl_recv))
-                .await
-                .map_err(|_| (Failure::TimedOut, Some("等待对端测速应答超时".into())))?
-                .map_err(|_| (Failure::PeerUnavailable, Some("读取对端测速应答失败".into())))?;
+                .transpose()
+                .map_err(|_| (Failure::PeerUnavailable, Some("发送测速请求失败".into())))?
+            else {
+                return Ok((0, 0, LinkThroughputStopReason::ManualStop));
+            };
+            let Some(reply) = race_cancel(
+                &cancel,
+                timeout(SETUP, ctrl_reader.read::<ControlReply>(ctrl_recv)),
+            )
+            .await
+            .map_err(|_| (Failure::TimedOut, Some("等待对端测速应答超时".into())))?
+            .transpose()
+            .map_err(|_| (Failure::PeerUnavailable, Some("读取对端测速应答失败".into())))?
+            else {
+                return Ok((0, 0, LinkThroughputStopReason::ManualStop));
+            };
 
             let stop_senders = cancel.child_token();
             let run_deadline = Instant::now() + request.max_duration();
@@ -1059,12 +1187,15 @@ impl NativeClient {
                     ));
                 }
                 (m, ControlReply::ChannelReady { token }) if m.is_channel() => {
-                    let channels = open_throughput_channels(
-                        &runtime.resources,
-                        peer,
-                        token,
-                        m.streams(),
-                        runtime.link_probes.budget.clone(),
+                    let Some(channels) = race_cancel(
+                        &cancel,
+                        open_throughput_channels(
+                            &runtime.resources,
+                            peer,
+                            token,
+                            m.streams(),
+                            runtime.link_probes.budget.clone(),
+                        ),
                     )
                     .await
                     .map_err(|error| {
@@ -1072,31 +1203,41 @@ impl NativeClient {
                             Failure::PeerUnavailable,
                             Some(format!("打开可靠业务通道失败：{error}")),
                         )
-                    })?;
+                    })?
+                    else {
+                        return Ok((0, 0, LinkThroughputStopReason::ManualStop));
+                    };
                     for (channel, transport, pair) in channels {
                         let stop = stop_senders.clone();
-                        senders.push(tokio::spawn(async move {
-                            drive_sender_channel(channel, transport, pair, stop, run_deadline)
-                                .await;
-                        }));
+                        senders.spawn(drive_sender_channel(
+                            channel,
+                            transport,
+                            pair,
+                            stop,
+                            run_deadline,
+                        ));
                     }
                 }
                 (m, ControlReply::TcpOffer { port, token, local_direct_ips }) if m.is_raw_tcp() => {
-                    let sockets = open_raw_tcp_streams(
-                        &connection,
-                        port,
-                        token,
-                        &local_direct_ips,
-                        m.streams(),
-                        Some(&interfaces),
+                    let Some(sockets) = race_cancel(
+                        &cancel,
+                        open_raw_tcp_streams(
+                            &connection,
+                            port,
+                            token,
+                            &local_direct_ips,
+                            m.streams(),
+                            Some(&interfaces),
+                        ),
                     )
                     .await
-                    .map_err(|detail| (Failure::TcpUnreachable, Some(detail)))?;
+                    .map_err(|detail| (Failure::TcpUnreachable, Some(detail)))?
+                    else {
+                        return Ok((0, 0, LinkThroughputStopReason::ManualStop));
+                    };
                     for socket in sockets {
                         let stop = stop_senders.clone();
-                        senders.push(tokio::spawn(async move {
-                            drive_sender_tcp(socket, stop, run_deadline).await;
-                        }));
+                        senders.spawn(drive_sender_tcp(socket, stop, run_deadline));
                     }
                 }
                 _ => {
@@ -1114,6 +1255,15 @@ impl NativeClient {
             let mut last_elapsed_ms = 0u64;
             let mut stop_reason = LinkThroughputStopReason::Completed;
 
+            let worker_failure = |detail: String| {
+                let failure = if mode.is_raw_tcp() {
+                    Failure::TcpUnreachable
+                } else {
+                    Failure::PeerUnavailable
+                };
+                (failure, Some(format!("测速发送流中断：{detail}")))
+            };
+
             let mut stop_sent = false;
             loop {
                 tokio::select! {
@@ -1125,10 +1275,26 @@ impl NativeClient {
                             Some("测速期间成员会话已断开".into()),
                         ));
                     }
+                    worker = senders.join_next(), if !stop_sent && !senders.is_empty() => {
+                        match worker {
+                            Some(Ok(Ok(()))) => {}
+                            Some(Ok(Err(detail))) => {
+                                senders.abort_all();
+                                return Err(worker_failure(detail));
+                            }
+                            Some(Err(join_err)) => {
+                                senders.abort_all();
+                                return Err(worker_failure(format!("任务异常终止：{join_err}")));
+                            }
+                            None => {}
+                        }
+                    }
                     _ = cancel.cancelled(), if !stop_sent => {
                         stop_sent = true;
                         stop_reason = LinkThroughputStopReason::ManualStop;
-                        senders.stop_and_drain().await;
+                        if let Err(detail) = senders.stop_and_drain().await {
+                            return Err(worker_failure(detail));
+                        }
                         let _ = timeout(SETUP, write_msg(ctrl_send, &ControlCommand::Stop)).await;
                         let _ = ctrl_send.finish();
                     }
@@ -1139,13 +1305,16 @@ impl NativeClient {
                         } else {
                             LinkThroughputStopReason::Completed
                         };
-                        senders.stop_and_drain().await;
+                        if let Err(detail) = senders.stop_and_drain().await {
+                            return Err(worker_failure(detail));
+                        }
                         let _ = timeout(SETUP, write_msg(ctrl_send, &ControlCommand::Stop)).await;
                         let _ = ctrl_send.finish();
                     }
                     event = timeout(request.sample_interval() + SETUP, ctrl_reader.read::<ControlEvent>(ctrl_recv)) => {
                         match event {
                             Ok(Ok(ControlEvent::Tick { received_bytes, elapsed_ms })) => {
+                                let elapsed_ms = elapsed_ms.max(prev_elapsed_ms);
                                 let interval_bytes = received_bytes.saturating_sub(prev_bytes);
                                 let interval_ms = elapsed_ms.saturating_sub(prev_elapsed_ms).max(1);
                                 prev_bytes = received_bytes;
@@ -1155,7 +1324,7 @@ impl NativeClient {
 
                                 let (obs_kind, obs_rtt, obs_lost) = tracker
                                     .as_mut()
-                                    .map(|t| t.observe(&connection, &classify))
+                                    .map(|t| t.observe(&connection, &classify, &interfaces))
                                     .unwrap_or((None, None, 0));
                                 let path_kind = if mode.is_raw_tcp() {
                                     Some(MemberPathKind::Direct)
@@ -1243,14 +1412,16 @@ impl NativeClient {
                 }
             }
 
-            senders.stop_and_drain().await;
+            if let Err(detail) = senders.stop_and_drain().await {
+                return Err(worker_failure(detail));
+            }
             control_pending.0 = None;
             Ok((last_bytes, last_elapsed_ms, stop_reason))
         }
         .await;
 
         if let (Some(connection), Some(tracker)) = (diag_conn.as_ref(), tracker.as_mut()) {
-            let (obs_kind, obs_rtt, obs_lost) = tracker.observe(connection, &classify);
+            let (obs_kind, obs_rtt, obs_lost) = tracker.observe(connection, &classify, &interfaces);
             if !mode.is_raw_tcp() && obs_kind.is_some() {
                 result.path_kind = obs_kind;
             }
@@ -1280,7 +1451,7 @@ impl NativeClient {
         }
 
         let (session_id, stable_id, end_selected_path_id, end_paths_json, path_deltas) =
-            if let (Some(connection), Some(tracker)) = (diag_conn.as_ref(), tracker.as_ref()) {
+            if let (Some(connection), Some(tracker)) = (diag_conn.as_ref(), tracker.as_mut()) {
                 tracker.finalize_deltas(connection, &classify, &interfaces)
             } else {
                 (None, None, None, Vec::new(), Vec::new())
@@ -1318,6 +1489,17 @@ impl NativeClient {
     }
 }
 
+async fn race_cancel<T, E>(
+    cancel: &CancellationToken,
+    future: impl Future<Output = Result<T, E>>,
+) -> Result<Option<T>, E> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Ok(None),
+        result = future => result.map(Some),
+    }
+}
+
 async fn open_throughput_channels(
     resources: &Arc<ResourceEndpoint>,
     peer: EndpointId,
@@ -1326,32 +1508,36 @@ async fn open_throughput_channels(
     budget: Arc<ChannelContext>,
 ) -> io::Result<Vec<(Arc<BusinessChannel>, ServiceTransport, ChannelStream)>> {
     let deadline = n0_future::time::Instant::now() + SETUP;
-    try_join_all((0..streams).map(|index| {
-        let resources = resources.clone();
-        let budget = budget.clone();
-        async move {
-            let contact = resources
-                .dial_service(EndpointAddr::new(peer), MemberService::LinkThroughputChannel)
-                .await
-                .map_err(io::Error::other)?;
-            let (transport, channel_stream, request) = contact
-                .channel(MemberService::LinkThroughputChannel, None)
-                .await
-                .map_err(io::Error::other)?;
-            let open = ThroughputChannelOpen {
-                request,
-                token,
-                index,
-            };
-            let pair = channel_stream
-                .open_throughput(&open, Some(deadline))
-                .await
-                .map_err(io::Error::other)?;
-            let channel = Arc::new(BusinessChannel::new(budget, ChannelClass::Throughput));
-            Ok::<_, io::Error>((channel, transport, pair))
-        }
-    }))
+    timeout(
+        SETUP,
+        try_join_all((0..streams).map(|index| {
+            let resources = resources.clone();
+            let budget = budget.clone();
+            async move {
+                let contact = resources
+                    .dial_service(EndpointAddr::new(peer), MemberService::LinkThroughputChannel)
+                    .await
+                    .map_err(io::Error::other)?;
+                let (transport, channel_stream, request) = contact
+                    .channel(MemberService::LinkThroughputChannel, None)
+                    .await
+                    .map_err(io::Error::other)?;
+                let open = ThroughputChannelOpen {
+                    request,
+                    token,
+                    index,
+                };
+                let pair = channel_stream
+                    .open_throughput(&open, Some(deadline))
+                    .await
+                    .map_err(io::Error::other)?;
+                let channel = Arc::new(BusinessChannel::new(budget, ChannelClass::Throughput));
+                Ok::<_, io::Error>((channel, transport, pair))
+            }
+        })),
+    )
     .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "打开可靠业务通道超时"))?
 }
 
 async fn drive_sender_channel(
@@ -1360,7 +1546,7 @@ async fn drive_sender_channel(
     pair: ChannelStream,
     stop: CancellationToken,
     deadline: Instant,
-) {
+) -> Result<(), String> {
     let (mut writer, _reader) = BusinessChannel::direct_io(channel.clone());
     let carrier = ThroughputCarrier(transport);
     let stop_drive = stop.clone();
@@ -1376,14 +1562,21 @@ async fn drive_sender_channel(
         };
         tokio::select! {
             biased;
-            _ = channel.run_direct(network) => {}
+            res = channel.run_direct(network) => match res {
+                Ok(()) => Ok(()),
+                Err(error) if !stop_drive.is_cancelled() && Instant::now() < deadline => {
+                    Err(error.to_string())
+                }
+                Err(_) => Ok(()),
+            },
             _ = async {
                 stop_drive.cancelled().await;
                 tokio::time::sleep(DRAIN_STOP_GRACE).await;
-            } => {}
+            } => Ok(()),
         }
     };
     let pump = async {
+        let mut pump_err: Option<String> = None;
         loop {
             if stop.is_cancelled() || Instant::now() >= deadline {
                 break;
@@ -1393,16 +1586,25 @@ async fn drive_sender_channel(
                 _ = stop.cancelled() => break,
                 _ = tokio::time::sleep_until(deadline) => break,
                 res = writer.write_bytes(CHUNK.clone()) => {
-                    if res.is_err() {
+                    if let Err(error) = res {
+                        if !stop.is_cancelled() && Instant::now() < deadline {
+                            pump_err = Some(error.to_string());
+                        }
                         break;
                     }
                 }
             }
             tokio::task::consume_budget().await;
         }
-        let _ = writer.finish();
+        if pump_err.is_some() {
+            writer.abort();
+        } else {
+            let _ = writer.finish();
+        }
+        pump_err.map_or(Ok(()), Err)
     };
-    let _ = tokio::join!(drive, pump);
+    let (drive_res, pump_res) = tokio::join!(drive, pump);
+    pump_res.and(drive_res)
 }
 
 async fn open_raw_tcp_streams(
@@ -1486,7 +1688,11 @@ async fn connect_raw_tcp_candidates(
         })?
 }
 
-async fn drive_sender_tcp(mut socket: TcpStream, stop: CancellationToken, deadline: Instant) {
+async fn drive_sender_tcp(
+    mut socket: TcpStream,
+    stop: CancellationToken,
+    deadline: Instant,
+) -> Result<(), String> {
     let chunk = CHUNK.clone();
     loop {
         if stop.is_cancelled() || Instant::now() >= deadline {
@@ -1497,7 +1703,10 @@ async fn drive_sender_tcp(mut socket: TcpStream, stop: CancellationToken, deadli
             _ = stop.cancelled() => break,
             _ = tokio::time::sleep_until(deadline) => break,
             res = socket.write_all(&chunk) => {
-                if res.is_err() {
+                if let Err(error) = res {
+                    if !stop.is_cancelled() && Instant::now() < deadline {
+                        return Err(error.to_string());
+                    }
                     break;
                 }
             }
@@ -1505,6 +1714,7 @@ async fn drive_sender_tcp(mut socket: TcpStream, stop: CancellationToken, deadli
         tokio::task::consume_budget().await;
     }
     let _ = socket.shutdown().await;
+    Ok(())
 }
 
 fn tcp_listener() -> io::Result<TcpListener> {
@@ -2019,6 +2229,7 @@ mod tests {
             start_selected_path_id: Some("relay-1".into()),
             last_selected_path_id: Some("relay-1".into()),
             start_stats_by_id: BTreeMap::new(),
+            seen_paths: BTreeMap::new(),
             start_paths_json: Vec::new(),
             path_switches: 0,
         };
@@ -2035,5 +2246,102 @@ mod tests {
         // Fallback direct -> relay: switch #2.
         tracker.record_selected_path(Some("relay-1".into()));
         assert_eq!(tracker.path_switches, 2);
+    }
+
+    #[tokio::test]
+    async fn setup_cancellation_and_worker_error_propagation() {
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            trigger.cancel();
+        });
+        let started = Instant::now();
+        let raced = race_cancel(&cancel, std::future::pending::<Result<(), ()>>())
+            .await
+            .unwrap();
+        assert!(raced.is_none(), "setup must cancel promptly");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "setup cancel should not wait for transport timeout"
+        );
+
+        let mut guard = SenderGuard::new(CancellationToken::new());
+        guard.tasks.spawn(async { Err("stream reset during throughput".into()) });
+        guard.tasks.spawn(async { Ok(()) });
+        let worker_err = guard
+            .stop_and_drain()
+            .await
+            .expect_err("worker failure must propagate instead of being dropped");
+        assert!(worker_err.contains("stream reset"), "got: {worker_err}");
+    }
+
+    #[test]
+    fn path_tracker_retains_closed_start_and_midrun_paths_in_deltas() {
+        let mut start_stats = iroh::endpoint::PathStats::default();
+        start_stats.udp_tx.datagrams = 2;
+        start_stats.udp_rx.datagrams = 1;
+
+        let mut start_last_stats = start_stats;
+        start_last_stats.udp_tx.datagrams = 12;
+        start_last_stats.udp_rx.datagrams = 6;
+        start_last_stats.lost_packets = 1;
+
+        let mut mid_stats = iroh::endpoint::PathStats::default();
+        mid_stats.udp_tx.datagrams = 40;
+        mid_stats.udp_rx.datagrams = 20;
+
+        let mut tracker = PathTracker {
+            start_selected_path_id: Some("p-start".into()),
+            last_selected_path_id: Some("p-mid".into()),
+            start_stats_by_id: BTreeMap::from([("p-start".into(), start_stats)]),
+            seen_paths: BTreeMap::new(),
+            start_paths_json: Vec::new(),
+            path_switches: 1,
+        };
+        tracker.record_path_snapshot(
+            "p-start".into(),
+            MemberPathKind::Relay,
+            serde_json::json!({ "kind": "relay" }),
+            start_last_stats,
+        );
+        tracker.record_path_snapshot(
+            "p-mid".into(),
+            MemberPathKind::Direct,
+            serde_json::json!({ "kind": "ip" }),
+            mid_stats,
+        );
+
+        let empty = BTreeSet::new();
+        let deltas = tracker.build_deltas(&empty, &empty);
+        assert_eq!(deltas.len(), 2, "closed start and mid-run paths must be preserved");
+        let by_id: BTreeMap<&str, &serde_json::Value> = deltas
+            .iter()
+            .map(|entry| (entry["pathId"].as_str().unwrap(), entry))
+            .collect();
+        assert_eq!(by_id["p-start"]["deltaTxDatagrams"].as_u64(), Some(10));
+        assert_eq!(by_id["p-start"]["deltaLostPackets"].as_u64(), Some(1));
+        assert_eq!(by_id["p-start"]["closedBeforeEnd"].as_bool(), Some(true));
+        assert_eq!(by_id["p-mid"]["deltaTxDatagrams"].as_u64(), Some(40));
+        assert_eq!(by_id["p-mid"]["closedBeforeEnd"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn receiver_run_elapsed_ms_is_monotonic_across_first_byte() {
+        let run = ReceiverRun::new([1u8; 16], 1);
+        assert_eq!(run.elapsed_ms(), 0);
+        std::thread::sleep(Duration::from_millis(15));
+        run.record_bytes(1024);
+        let at_first_byte = run.elapsed_ms();
+        assert!(at_first_byte >= 1);
+        std::thread::sleep(Duration::from_millis(15));
+        let later = run.elapsed_ms();
+        assert!(
+            later >= at_first_byte,
+            "elapsed_ms must be monotonic ({at_first_byte} -> {later})"
+        );
+        // Simulate a higher watermark already reported and confirm elapsed_ms never decreases.
+        run.last_elapsed_ms.store(later + 500, Ordering::Release);
+        assert!(run.elapsed_ms() >= later + 500);
     }
 }

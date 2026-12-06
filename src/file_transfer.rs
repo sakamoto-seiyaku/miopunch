@@ -29,6 +29,7 @@ pub use persistence::ReceiveCheckpoint;
 pub const FILE_ALPN: &[u8] = b"miopunch/file/1";
 pub const ACTIVE_TASKS: usize = 4;
 pub const TASK_HISTORY: usize = 64;
+const MEMBER_CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 #[cfg(not(target_arch = "wasm32"))]
 pub type FileFuture<'a, T, E = FileError> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
@@ -123,12 +124,18 @@ pub struct FileOffer {
     pub sha256: String,
 }
 
+pub(crate) fn is_lowercase_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 impl FileOffer {
     pub fn validate(&self) -> Result<(), FileError> {
-        if self.id.len() != 32
-            || hex::decode(&self.id).is_err()
+        if !is_lowercase_hex(&self.id, 32)
             || !(self.tree_entries.is_some() && self.sha256.is_empty()
-                || self.sha256.len() == 64 && hex::decode(&self.sha256).is_ok())
+                || is_lowercase_hex(&self.sha256, 64))
             || !is_basename(&self.name)
             || self.name.encode_utf16().count() > MAX_BASENAME
         {
@@ -375,7 +382,7 @@ async fn write_sender_retention(
     guest_grant: Option<p2panda_core::Hash>,
     retains: impl FnOnce(&str, Option<p2panda_core::Hash>) -> Option<bool>,
 ) {
-    if task.len() != 32 || !task.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+    if !is_lowercase_hex(&task, 32) {
         return;
     }
     let Some(retained) = retains(&task, guest_grant) else { return };
@@ -906,14 +913,31 @@ where
         }
         Err(SendError::Unconfirmed(cause)) => cause,
     };
+    let cancel = tasks.token(&offer.id);
     let cause = if result == FileError::Interrupted {
-        if owner.connection.member_file() {
-            owner.connection.closed().await;
+        if owner.connection.member_file()
+            && owner.connection.peer_error().is_none()
+            && !owner.connection.finally_interrupted()
+        {
+            if let Some(cancel) = &cancel {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {}
+                    _ = timeout(MEMBER_CLOSE_WAIT, owner.connection.closed()) => {}
+                }
+            } else {
+                let _ = timeout(MEMBER_CLOSE_WAIT, owner.connection.closed()).await;
+            }
         }
         owner.connection.peer_error().unwrap_or(result)
     } else {
         result
     };
+    if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        tasks.clear_transport(&offer.id);
+        drop(owner);
+        return Err(tasks.stop_reason(&offer.id));
+    }
     let stopped_before_commit = progress.failure_before_commit(cause);
     let interrupted = cause == FileError::Interrupted
         && (!owner.connection.member_file() || owner.connection.finally_interrupted());
@@ -1187,7 +1211,6 @@ pub(crate) async fn run_receive<S: FileSink>(
         futures_util::select_biased! { _ = cancelled => Err(tasks.stop_reason(&id)),
         reason = peer_stopped => Err(reason), result = work => result }
     };
-    const MEMBER_CLOSE_WAIT: Duration = Duration::from_secs(2);
     if result == Err(FileError::Interrupted)
         && partial.receipt.is_none()
         && !cancel.is_cancelled()
@@ -1802,6 +1825,7 @@ pub struct ReceiveReservation<'a> {
     approval: Option<Arc<Approval>>,
     preparation_started: bool,
     retained: Option<FileState>,
+    released: bool,
 }
 impl ReceiveReservation<'_> {
     pub(crate) fn token(&self) -> CancellationToken {
@@ -1816,6 +1840,32 @@ impl ReceiveReservation<'_> {
             .filter(|task| task.state == FileState::Complete)
             .and_then(|task| task.receipt)
     }
+    /// Atomically checks whether local cancellation raced in while releasing an
+    /// unstarted retained-only reservation after an approval interruption.
+    /// Returns `Some(stop_reason)` while keeping `receive_owner = true` if the
+    /// task was locally cancelled (so the caller runs `reject_receive` to exit
+    /// `Cancelling`); otherwise restores the retained state (`Paused`) and
+    /// releases ownership.
+    pub(crate) fn try_release_retained_interrupted(&mut self) -> Option<FileError> {
+        let mut entries = self.tasks.0.lock().unwrap();
+        let Some(entry) = entries.iter_mut().find(|e| e.status.id == self.id) else {
+            self.released = true;
+            return None;
+        };
+        if entry.cancel.is_cancelled() {
+            return Some(entry.status.error.unwrap_or(FileError::Cancelled));
+        }
+        entry.receive_owner = false;
+        if !self.preparation_started
+            && !entry.status.state.terminal()
+            && let Some(retained) = self.retained
+        {
+            entry.status.state = retained;
+        }
+        self.released = true;
+        None
+    }
+
     pub async fn wait_for_approval(&self, connection: &Connection) -> Result<(), FileError> {
         self.await_approval(connection).await
     }
@@ -1849,6 +1899,9 @@ impl ReceiveReservation<'_> {
 }
 impl Drop for ReceiveReservation<'_> {
     fn drop(&mut self) {
+        if self.released {
+            return;
+        }
         let mut entries = self.tasks.0.lock().unwrap();
         let Some(entry) = entries.iter_mut().find(|e| e.status.id == self.id) else {
             return;
@@ -2229,6 +2282,7 @@ impl FileTasks {
                 approval: entry.approval.clone(),
                 preparation_started: false,
                 retained: (!fresh).then_some(previous),
+                released: false,
             })
         }
     }
@@ -2932,5 +2986,147 @@ mod storage_tests {
         assert!(path.is_file());
         assert_eq!(partial.receipt, Some(receipt));
         drop(incoming);
+    }
+
+    #[test]
+    fn file_offer_rejects_uppercase_task_id_and_sha256() {
+        let valid = offer();
+        assert!(valid.validate().is_ok());
+
+        let mut upper_id = valid.clone();
+        upper_id.id = upper_id.id.to_ascii_uppercase();
+        assert_eq!(upper_id.validate(), Err(FileError::InvalidFile));
+
+        let mut mixed_id = valid.clone();
+        mixed_id.id.replace_range(0..1, "A");
+        assert_eq!(mixed_id.validate(), Err(FileError::InvalidFile));
+
+        let mut upper_sha = valid;
+        upper_sha.sha256 = upper_sha.sha256.to_ascii_uppercase();
+        assert_eq!(upper_sha.validate(), Err(FileError::InvalidFile));
+    }
+
+    #[tokio::test]
+    async fn run_send_receipt_timeout_teardown_respects_cancel_without_waiting_for_member_close() {
+        #[derive(Clone)]
+        struct HangingMemberTransport;
+        impl FileTransport for HangingMemberTransport {
+            fn status(&self) -> serde_json::Value {
+                serde_json::json!({})
+            }
+            fn abort(&self, _code: u32, _reason: &[u8]) {}
+            fn closed(&self) -> impl std::future::Future<Output = ()> + Send {
+                futures_util::future::pending()
+            }
+            fn peer_error(&self) -> Option<FileError> {
+                None
+            }
+            fn member_file(&self) -> bool {
+                true
+            }
+            fn finally_interrupted(&self) -> bool {
+                false
+            }
+        }
+
+        struct InterruptedUpload;
+        impl FileUpload for InterruptedUpload {
+            fn transfer<'a>(
+                &'a mut self,
+                _stream: FileStream,
+                _offer: &'a FileOffer,
+                _progress: &'a mut SendProgress<'_>,
+            ) -> FileFuture<'a, FileReceipt, SendError> {
+                Box::pin(async { Err(SendError::Unconfirmed(FileError::Interrupted)) })
+            }
+        }
+
+        let tasks = Arc::new(FileTasks::default());
+        let offer = offer();
+        tasks
+            .begin(FileTaskStatus::new(
+                offer.id.clone(),
+                "send",
+                "peer".into(),
+                offer.name.clone(),
+                offer.size,
+            ))
+            .unwrap();
+        let cancel_tasks = tasks.clone();
+        let cancel_id = offer.id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = cancel_tasks.cancel(&cancel_id);
+        });
+
+        let mut upload = InterruptedUpload;
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(500),
+            run_send(
+                &tasks,
+                &offer,
+                Duration::from_secs(5),
+                false,
+                |_deadline| async {
+                    let (stream, _outbound, _peer) = DataStream::local(1024);
+                    Ok((
+                        SendStream {
+                            connection: HangingMemberTransport,
+                            guest_grant: None,
+                            end: |_| {},
+                        },
+                        FileStream::from_data(stream),
+                    ))
+                },
+                &mut upload,
+                None,
+            ),
+        )
+        .await
+        .expect("run_send must not hang indefinitely on member connection.closed()");
+        assert_eq!(outcome, Err(FileError::Cancelled));
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn try_release_retained_interrupted_restores_paused_or_reports_local_cancel() {
+        let tasks = FileTasks::default();
+        let offer = offer();
+        // Seed a retained Paused receive entry.
+        let mut first = tasks
+            .reserve_receive(&offer, "peer", false, ReceiveMode::Direct, None)
+            .unwrap();
+        first.preparing();
+        drop(first);
+        tasks.update(&offer.id, |t| t.state = FileState::Paused);
+
+        // Case 1: Approval interrupted with no local cancel -> atomically restores Paused.
+        {
+            let mut reservation = tasks
+                .reserve_receive(&offer, "peer", true, ReceiveMode::Retained, None)
+                .unwrap();
+            assert_eq!(reservation.try_release_retained_interrupted(), None);
+        }
+        assert_eq!(tasks.status_for(&offer.id).unwrap().state, FileState::Paused);
+
+        // Case 2: Local cancel raced in before release -> reports Cancelled and
+        // allows caller to clean up and exit Cancelling cleanly.
+        {
+            let mut reservation = tasks
+                .reserve_receive(&offer, "peer", true, ReceiveMode::Retained, None)
+                .unwrap();
+            assert!(tasks.cancel(&offer.id).is_ok());
+            assert_eq!(tasks.status_for(&offer.id).unwrap().state, FileState::Cancelling);
+            assert_eq!(
+                reservation.try_release_retained_interrupted(),
+                Some(FileError::Cancelled)
+            );
+            tasks.fail_receive(&offer.id, FileError::Cancelled);
+        }
+        assert_eq!(
+            tasks.status_for(&offer.id).unwrap().state,
+            FileState::Cancelled
+        );
     }
 }
