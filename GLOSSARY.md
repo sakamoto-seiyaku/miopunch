@@ -73,3 +73,4 @@
 - **Link information** is the local view of members, sessions and their paths.
 - **Browser client** is an independent network participant.
 - **Browser role parity** means platform limitations do not add a separate class of membership or authority.
+- **Host service** (后台节点服务) is a machine-level background service that owns a device’s node identity, network connectivity and authorization independently of any graphical window or user login session.

@@ -36,6 +36,7 @@
 - [0022 · 采用 NSH 作为产品界面框架](0022-native-shell-ux.md)
 - [0025 · 桌面串流使用独立实时成员流、原生硬解窗口并与跨屏输入自动互斥](0025-desktop-stream-session-and-input-arbitration.md)
 - [0027 · 桌面串流采用四通道低延迟 QUIC、D3D11 零拷贝呈像、系统音频回环与 Parsec 风格控制策略](0027-parsec-aligned-desktop-stream-pipeline.md)
+- [0028 · Windows 宿主采用后台服务、高权限桌面代理与用户伴随进程分离](0028-windows-service-desktop-agent-and-user-companion.md)
 
 ## 已取代的选型
 
