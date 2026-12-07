@@ -14,9 +14,15 @@ pub use capture::{
 mod backend;
 #[cfg(windows)]
 pub use backend::{
-    DecodedFrame, DeviceLostError, HardwareFrameEvidence, HardwareSessionInfo, HwBackend,
-    HwDecoder, HwEncoder, HwPresenter, HwZeroCopyDecoder, PresentedFrame, PresenterInfo,
-    is_device_lost,
+    AudioResampler, BRIDGE_ABI_VERSION, DecodedFrame, DeviceLostError, HardwareFrameEvidence,
+    HardwareSessionInfo, HwBackend, HwDecoder, HwEncoder, HwPresenter, HwZeroCopyDecoder,
+    OpusDecoder, OpusEncodedPacket, OpusEncoder, PresentedFrame, PresenterInfo, is_device_lost,
+};
+
+pub mod audio_mute_store;
+pub use audio_mute_store::{
+    AUDIO_MUTE_RESTORE_FILE_NAME, AudioMuteError, AudioMuteRestoreRecord, AudioMuteRestoreStore,
+    HostAudioMuteController, MuteAction, MuteEndpointBackend,
 };
 
 mod display_mode;

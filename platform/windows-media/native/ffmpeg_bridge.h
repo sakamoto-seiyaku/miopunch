@@ -78,7 +78,21 @@ typedef struct MioPresentResult {
     MioFrameEvidence hardware;
 } MioPresentResult;
 
+#define MIO_FFMPEG_BRIDGE_ABI 5u
 #define MIO_ERR_DEVICE_LOST (-2)
+
+typedef struct MioAudioPacket {
+    uint8_t *data;
+    size_t size;
+    int64_t pts_samples;
+} MioAudioPacket;
+
+typedef struct MioAudioPcm {
+    float *samples;
+    size_t samples_per_ch;
+    uint32_t channels;
+    uint32_t sample_rate;
+} MioAudioPcm;
 
 MIO_EXPORT uint32_t mio_ffmpeg_bridge_abi(void);
 MIO_EXPORT const char *mio_ffmpeg_configuration(void);
@@ -127,5 +141,34 @@ MIO_EXPORT int mio_decoder_receive_present(void *decoder, void *presenter,
 MIO_EXPORT int mio_decoder_receive_only(void *decoder, void *presenter,
     MioPresentResult *result, MioSessionInfo *info,
     char *error, size_t error_size);
+
+MIO_EXPORT void *mio_opus_encoder_open(uint32_t sample_rate, uint32_t channels,
+    uint32_t bitrate_bps, uint32_t *out_frame_samples,
+    char *error, size_t error_size);
+MIO_EXPORT int mio_opus_encoder_send(void *encoder, const float *interleaved_pcm,
+    size_t samples_per_ch, int64_t pts_samples, char *error, size_t error_size);
+MIO_EXPORT int mio_opus_encoder_receive(void *encoder, MioAudioPacket *packet,
+    char *error, size_t error_size);
+MIO_EXPORT void mio_opus_encoder_close(void *encoder);
+
+MIO_EXPORT void *mio_opus_decoder_open(uint32_t sample_rate, uint32_t channels,
+    char *error, size_t error_size);
+MIO_EXPORT int mio_opus_decoder_send(void *decoder, const uint8_t *data, size_t size,
+    char *error, size_t error_size);
+MIO_EXPORT int mio_opus_decoder_receive(void *decoder, MioAudioPcm *pcm,
+    char *error, size_t error_size);
+MIO_EXPORT void mio_opus_decoder_reset(void *decoder);
+MIO_EXPORT void mio_opus_decoder_close(void *decoder);
+
+MIO_EXPORT void *mio_audio_resampler_open(uint32_t sample_rate, uint32_t channels,
+    char *error, size_t error_size);
+MIO_EXPORT int mio_audio_resampler_set_compensation(void *resampler,
+    int32_t sample_delta, int32_t compensation_distance,
+    char *error, size_t error_size);
+MIO_EXPORT int mio_audio_resampler_process(void *resampler,
+    const float *input_pcm, size_t input_samples_per_ch,
+    MioAudioPcm *output_pcm, char *error, size_t error_size);
+MIO_EXPORT int64_t mio_audio_resampler_delay(void *resampler);
+MIO_EXPORT void mio_audio_resampler_close(void *resampler);
 
 #endif

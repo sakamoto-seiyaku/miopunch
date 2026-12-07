@@ -118,7 +118,17 @@ pub fn is_device_lost(error: &io::Error) -> bool {
         .is_some_and(|inner| inner.is::<DeviceLostError>())
 }
 
+/// Expected ABI version exported by `miocube_ffmpeg_bridge.dll`.
+pub const BRIDGE_ABI_VERSION: u32 = 5;
+
 const MIO_ERR_DEVICE_LOST: i32 = -2;
+
+/// Encoded 20 ms stereo Opus audio packet produced by [`OpusEncoder`].
+#[derive(Clone, Debug)]
+pub struct OpusEncodedPacket {
+    pub data: Vec<u8>,
+    pub pts_samples: i64,
+}
 
 #[derive(Clone)]
 pub struct HwBackend {
@@ -146,11 +156,6 @@ impl HwBackend {
         // Keep module ownership even if symbol resolution or ABI validation fails.
         let mut library = Library { module, api: None };
         let api = unsafe { Api::load(module)? };
-        if unsafe { (api.abi)() } != 4 {
-            return Err(io::Error::other(
-                "media bridge ABI does not match this adapter",
-            ));
-        }
         let mut error = ErrorBuffer::default();
         if unsafe { (api.validate)(error.as_mut_ptr(), error.len()) } != 0 {
             return Err(error.into_error());
@@ -274,6 +279,81 @@ impl HwBackend {
             library: self.library.clone(),
             pointer,
             info: raw.into_public(),
+        })
+    }
+
+    /// Open a 48 kHz stereo `libopus` encoder configured for 20 ms frames,
+    /// `application=lowdelay`, and constrained VBR. Passing `0` for
+    /// `bitrate_bps` selects the default `128_000` bps.
+    pub fn open_opus_encoder(&self, bitrate_bps: u32) -> io::Result<OpusEncoder> {
+        let effective_bitrate = if bitrate_bps == 0 {
+            OpusEncoder::DEFAULT_BITRATE_BPS
+        } else {
+            bitrate_bps
+        };
+        let mut frame_samples = 0u32;
+        let mut error = ErrorBuffer::default();
+        let pointer = unsafe {
+            (self.library.api().opus_encoder_open)(
+                OpusEncoder::SAMPLE_RATE,
+                OpusEncoder::CHANNELS,
+                effective_bitrate,
+                &mut frame_samples,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_error())?;
+        Ok(OpusEncoder {
+            library: self.library.clone(),
+            pointer,
+            sample_rate: OpusEncoder::SAMPLE_RATE,
+            channels: OpusEncoder::CHANNELS,
+            frame_samples_per_ch: frame_samples as usize,
+            bitrate_bps: effective_bitrate,
+        })
+    }
+
+    /// Open a 48 kHz stereo `libopus` decoder outputting interleaved `f32` PCM
+    /// (with an internal `libswresample` fallback if the decoder produces a
+    /// non-`FLT` sample format).
+    pub fn open_opus_decoder(&self) -> io::Result<OpusDecoder> {
+        let mut error = ErrorBuffer::default();
+        let pointer = unsafe {
+            (self.library.api().opus_decoder_open)(
+                OpusDecoder::SAMPLE_RATE,
+                OpusDecoder::CHANNELS,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_error())?;
+        Ok(OpusDecoder {
+            library: self.library.clone(),
+            pointer,
+            sample_rate: OpusDecoder::SAMPLE_RATE,
+            channels: OpusDecoder::CHANNELS,
+        })
+    }
+
+    /// Open a 48 kHz stereo `f32` -> `f32` `libswresample` drift-compensation
+    /// resampler initialized with `SWR_FLAG_RESAMPLE`.
+    pub fn open_audio_resampler(&self) -> io::Result<AudioResampler> {
+        let mut error = ErrorBuffer::default();
+        let pointer = unsafe {
+            (self.library.api().audio_resampler_open)(
+                AudioResampler::SAMPLE_RATE,
+                AudioResampler::CHANNELS,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_error())?;
+        Ok(AudioResampler {
+            library: self.library.clone(),
+            pointer,
+            sample_rate: AudioResampler::SAMPLE_RATE,
+            channels: AudioResampler::CHANNELS,
         })
     }
 }
@@ -784,6 +864,346 @@ impl Drop for HwZeroCopyDecoder {
     }
 }
 
+/// 48 kHz stereo `libopus` encoder (`lowdelay`, 20 ms frames, constrained VBR).
+pub struct OpusEncoder {
+    library: Arc<Library>,
+    pointer: NonNull<c_void>,
+    sample_rate: u32,
+    channels: u32,
+    frame_samples_per_ch: usize,
+    bitrate_bps: u32,
+}
+
+// SAFETY: `MioOpusEncoder` owns only pure-C FFmpeg `libopus` encoder state with
+// no thread-affine COM/D3D11 handles; `&mut self` enforces exclusive access.
+unsafe impl Send for OpusEncoder {}
+
+impl OpusEncoder {
+    pub const SAMPLE_RATE: u32 = 48_000;
+    pub const CHANNELS: u32 = 2;
+    pub const DEFAULT_BITRATE_BPS: u32 = 128_000;
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn channels(&self) -> u32 {
+        self.channels
+    }
+
+    pub fn frame_samples_per_ch(&self) -> usize {
+        self.frame_samples_per_ch
+    }
+
+    pub fn bitrate_bps(&self) -> u32 {
+        self.bitrate_bps
+    }
+
+    /// Encode exactly one interleaved stereo `f32` frame (`960 * 2 = 1920`
+    /// floats) into zero or more Opus packets.
+    pub fn encode(
+        &mut self,
+        interleaved_pcm: &[f32],
+        pts_samples: i64,
+    ) -> io::Result<Vec<OpusEncodedPacket>> {
+        let expected_len = self.frame_samples_per_ch * self.channels as usize;
+        if interleaved_pcm.len() != expected_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Opus encoder expects {expected_len} interleaved f32 samples (got {})",
+                    interleaved_pcm.len()
+                ),
+            ));
+        }
+        let mut output = Vec::new();
+        let mut error = ErrorBuffer::default();
+        let mut status = unsafe {
+            (self.library.api().opus_encoder_send)(
+                self.pointer.as_ptr(),
+                interleaved_pcm.as_ptr(),
+                self.frame_samples_per_ch,
+                pts_samples,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status == 1 {
+            self.receive_packets(&mut output)?;
+            status = unsafe {
+                (self.library.api().opus_encoder_send)(
+                    self.pointer.as_ptr(),
+                    interleaved_pcm.as_ptr(),
+                    self.frame_samples_per_ch,
+                    pts_samples,
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+        }
+        if status == 1 {
+            return Err(io::Error::other(
+                "Opus encoder made no send/receive progress",
+            ));
+        }
+        if status != 0 {
+            return Err(status_to_error(status, error));
+        }
+        self.receive_packets(&mut output)?;
+        Ok(output)
+    }
+
+    fn receive_packets(&mut self, output: &mut Vec<OpusEncodedPacket>) -> io::Result<()> {
+        loop {
+            let mut packet = RawAudioPacket::default();
+            let mut error = ErrorBuffer::default();
+            match unsafe {
+                (self.library.api().opus_encoder_receive)(
+                    self.pointer.as_ptr(),
+                    &mut packet,
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            } {
+                0 => {
+                    let data = if packet.size > 0 && !packet.data.is_null() {
+                        let copy = unsafe { slice::from_raw_parts(packet.data, packet.size) }.to_vec();
+                        unsafe { (self.library.api().buffer_free)(packet.data.cast()) };
+                        copy
+                    } else {
+                        if !packet.data.is_null() {
+                            unsafe { (self.library.api().buffer_free)(packet.data.cast()) };
+                        }
+                        Vec::new()
+                    };
+                    output.push(OpusEncodedPacket {
+                        data,
+                        pts_samples: packet.pts_samples,
+                    });
+                }
+                1 => return Ok(()),
+                status => return Err(status_to_error(status, error)),
+            }
+        }
+    }
+}
+
+impl Drop for OpusEncoder {
+    fn drop(&mut self) {
+        unsafe { (self.library.api().opus_encoder_close)(self.pointer.as_ptr()) };
+    }
+}
+
+/// 48 kHz stereo `libopus` decoder outputting interleaved `f32` PCM.
+pub struct OpusDecoder {
+    library: Arc<Library>,
+    pointer: NonNull<c_void>,
+    sample_rate: u32,
+    channels: u32,
+}
+
+// SAFETY: `MioOpusDecoder` owns only pure-C FFmpeg `libopus` decoder and
+// optional `SwrContext` state; `&mut self` enforces exclusive access.
+unsafe impl Send for OpusDecoder {}
+
+impl OpusDecoder {
+    pub const SAMPLE_RATE: u32 = 48_000;
+    pub const CHANNELS: u32 = 2;
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn channels(&self) -> u32 {
+        self.channels
+    }
+
+    /// Decode one non-empty Opus packet into interleaved 48 kHz stereo `f32` PCM.
+    pub fn decode(&mut self, packet: &[u8]) -> io::Result<Vec<f32>> {
+        if packet.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Opus decoder packet must be non-empty",
+            ));
+        }
+        let mut output = Vec::new();
+        let mut error = ErrorBuffer::default();
+        let mut status = unsafe {
+            (self.library.api().opus_decoder_send)(
+                self.pointer.as_ptr(),
+                packet.as_ptr(),
+                packet.len(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status == 1 {
+            self.receive_pcm(&mut output)?;
+            status = unsafe {
+                (self.library.api().opus_decoder_send)(
+                    self.pointer.as_ptr(),
+                    packet.as_ptr(),
+                    packet.len(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+        }
+        if status == 1 {
+            return Err(io::Error::other(
+                "Opus decoder made no send/receive progress",
+            ));
+        }
+        if status != 0 {
+            return Err(status_to_error(status, error));
+        }
+        self.receive_pcm(&mut output)?;
+        Ok(output)
+    }
+
+    /// Flush internal decoder buffers when switching audio epochs.
+    pub fn reset(&mut self) {
+        unsafe { (self.library.api().opus_decoder_reset)(self.pointer.as_ptr()) };
+    }
+
+    fn receive_pcm(&mut self, output: &mut Vec<f32>) -> io::Result<()> {
+        loop {
+            let mut pcm = RawAudioPcm::default();
+            let mut error = ErrorBuffer::default();
+            match unsafe {
+                (self.library.api().opus_decoder_receive)(
+                    self.pointer.as_ptr(),
+                    &mut pcm,
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            } {
+                0 => {
+                    if pcm.samples_per_ch > 0 && !pcm.samples.is_null() {
+                        let count = pcm.samples_per_ch * pcm.channels as usize;
+                        let slice = unsafe { slice::from_raw_parts(pcm.samples, count) };
+                        output.extend_from_slice(slice);
+                    }
+                    if !pcm.samples.is_null() {
+                        unsafe { (self.library.api().buffer_free)(pcm.samples.cast()) };
+                    }
+                }
+                1 => return Ok(()),
+                status => return Err(status_to_error(status, error)),
+            }
+        }
+    }
+}
+
+impl Drop for OpusDecoder {
+    fn drop(&mut self) {
+        unsafe { (self.library.api().opus_decoder_close)(self.pointer.as_ptr()) };
+    }
+}
+
+/// 48 kHz stereo `f32` -> `f32` `libswresample` clock-drift compensator.
+pub struct AudioResampler {
+    library: Arc<Library>,
+    pointer: NonNull<c_void>,
+    sample_rate: u32,
+    channels: u32,
+}
+
+// SAFETY: `MioAudioResampler` owns only a pure-C `SwrContext`; `&mut self`
+// enforces exclusive access.
+unsafe impl Send for AudioResampler {}
+
+impl AudioResampler {
+    pub const SAMPLE_RATE: u32 = 48_000;
+    pub const CHANNELS: u32 = 2;
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn channels(&self) -> u32 {
+        self.channels
+    }
+
+    /// Apply soft resampling drift compensation via `swr_set_compensation`.
+    /// Passing `(0, 0)` restores 1:1 passthrough resampling.
+    pub fn set_compensation(
+        &mut self,
+        sample_delta: i32,
+        compensation_distance: i32,
+    ) -> io::Result<()> {
+        let mut error = ErrorBuffer::default();
+        let status = unsafe {
+            (self.library.api().audio_resampler_set_compensation)(
+                self.pointer.as_ptr(),
+                sample_delta,
+                compensation_distance,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(status_to_error(status, error))
+        }
+    }
+
+    /// Process interleaved 48 kHz stereo `f32` samples through the resampler.
+    pub fn process(&mut self, input_interleaved_pcm: &[f32]) -> io::Result<Vec<f32>> {
+        let channels = self.channels as usize;
+        if !input_interleaved_pcm.len().is_multiple_of(channels) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "audio resampler input length {} is not a multiple of {channels} channels",
+                    input_interleaved_pcm.len()
+                ),
+            ));
+        }
+        if input_interleaved_pcm.is_empty() {
+            return Ok(Vec::new());
+        }
+        let samples_per_ch = input_interleaved_pcm.len() / channels;
+        let mut pcm = RawAudioPcm::default();
+        let mut error = ErrorBuffer::default();
+        let status = unsafe {
+            (self.library.api().audio_resampler_process)(
+                self.pointer.as_ptr(),
+                input_interleaved_pcm.as_ptr(),
+                samples_per_ch,
+                &mut pcm,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(status_to_error(status, error));
+        }
+        let result = if pcm.samples_per_ch > 0 && !pcm.samples.is_null() {
+            let count = pcm.samples_per_ch * pcm.channels as usize;
+            unsafe { slice::from_raw_parts(pcm.samples, count) }.to_vec()
+        } else {
+            Vec::new()
+        };
+        if !pcm.samples.is_null() {
+            unsafe { (self.library.api().buffer_free)(pcm.samples.cast()) };
+        }
+        Ok(result)
+    }
+
+    /// Return the internal resampler delay in samples per channel at 48 kHz.
+    pub fn delay_samples(&mut self) -> i64 {
+        unsafe { (self.library.api().audio_resampler_delay)(self.pointer.as_ptr()) }
+    }
+}
+
+impl Drop for AudioResampler {
+    fn drop(&mut self) {
+        unsafe { (self.library.api().audio_resampler_close)(self.pointer.as_ptr()) };
+    }
+}
+
 fn status_to_error(status: i32, error: ErrorBuffer) -> io::Error {
     if status == MIO_ERR_DEVICE_LOST {
         io::Error::other(DeviceLostError(text(&error.0)))
@@ -882,9 +1302,31 @@ type ReceiveOnlyDecoder = unsafe extern "C" fn(
     usize,
 ) -> i32;
 type CloseSession = unsafe extern "C" fn(*mut c_void);
+type OpenOpusEncoder =
+    unsafe extern "C" fn(u32, u32, u32, *mut u32, *mut c_char, usize) -> *mut c_void;
+type SendOpusEncoder =
+    unsafe extern "C" fn(*mut c_void, *const f32, usize, i64, *mut c_char, usize) -> i32;
+type ReceiveOpusEncoder =
+    unsafe extern "C" fn(*mut c_void, *mut RawAudioPacket, *mut c_char, usize) -> i32;
+type OpenOpusDecoder = unsafe extern "C" fn(u32, u32, *mut c_char, usize) -> *mut c_void;
+type SendOpusDecoder =
+    unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut c_char, usize) -> i32;
+type ReceiveOpusDecoder =
+    unsafe extern "C" fn(*mut c_void, *mut RawAudioPcm, *mut c_char, usize) -> i32;
+type OpenAudioResampler = unsafe extern "C" fn(u32, u32, *mut c_char, usize) -> *mut c_void;
+type SetResamplerCompensation =
+    unsafe extern "C" fn(*mut c_void, i32, i32, *mut c_char, usize) -> i32;
+type ProcessAudioResampler = unsafe extern "C" fn(
+    *mut c_void,
+    *const f32,
+    usize,
+    *mut RawAudioPcm,
+    *mut c_char,
+    usize,
+) -> i32;
+type AudioResamplerDelay = unsafe extern "C" fn(*mut c_void) -> i64;
 
 struct Api {
-    abi: unsafe extern "C" fn() -> u32,
     validate: unsafe extern "C" fn(*mut c_char, usize) -> i32,
     configuration: unsafe extern "C" fn() -> *const c_char,
     license: unsafe extern "C" fn() -> *const c_char,
@@ -907,13 +1349,35 @@ struct Api {
     decoder_open_with_presenter: OpenDecoderWithPresenter,
     decoder_receive_present: ReceivePresentDecoder,
     decoder_receive_only: ReceiveOnlyDecoder,
+    opus_encoder_open: OpenOpusEncoder,
+    opus_encoder_send: SendOpusEncoder,
+    opus_encoder_receive: ReceiveOpusEncoder,
+    opus_encoder_close: CloseSession,
+    opus_decoder_open: OpenOpusDecoder,
+    opus_decoder_send: SendOpusDecoder,
+    opus_decoder_receive: ReceiveOpusDecoder,
+    opus_decoder_reset: CloseSession,
+    opus_decoder_close: CloseSession,
+    audio_resampler_open: OpenAudioResampler,
+    audio_resampler_set_compensation: SetResamplerCompensation,
+    audio_resampler_process: ProcessAudioResampler,
+    audio_resampler_delay: AudioResamplerDelay,
+    audio_resampler_close: CloseSession,
 }
 
 impl Api {
     unsafe fn load(module: HMODULE) -> io::Result<Self> {
         unsafe {
+            // Verify ABI version BEFORE resolving v5 audio symbols so older DLLs
+            // report an explicit ABI mismatch instead of a missing symbol error.
+            let abi: unsafe extern "C" fn() -> u32 = symbol(module, c"mio_ffmpeg_bridge_abi")?;
+            let actual_abi = abi();
+            if actual_abi != BRIDGE_ABI_VERSION {
+                return Err(io::Error::other(format!(
+                    "media bridge ABI does not match this adapter (expected {BRIDGE_ABI_VERSION}, got {actual_abi})"
+                )));
+            }
             Ok(Self {
-                abi: symbol(module, c"mio_ffmpeg_bridge_abi")?,
                 validate: symbol(module, c"mio_ffmpeg_validate")?,
                 configuration: symbol(module, c"mio_ffmpeg_configuration")?,
                 license: symbol(module, c"mio_ffmpeg_license")?,
@@ -936,6 +1400,23 @@ impl Api {
                 decoder_open_with_presenter: symbol(module, c"mio_decoder_open_with_presenter")?,
                 decoder_receive_present: symbol(module, c"mio_decoder_receive_present")?,
                 decoder_receive_only: symbol(module, c"mio_decoder_receive_only")?,
+                opus_encoder_open: symbol(module, c"mio_opus_encoder_open")?,
+                opus_encoder_send: symbol(module, c"mio_opus_encoder_send")?,
+                opus_encoder_receive: symbol(module, c"mio_opus_encoder_receive")?,
+                opus_encoder_close: symbol(module, c"mio_opus_encoder_close")?,
+                opus_decoder_open: symbol(module, c"mio_opus_decoder_open")?,
+                opus_decoder_send: symbol(module, c"mio_opus_decoder_send")?,
+                opus_decoder_receive: symbol(module, c"mio_opus_decoder_receive")?,
+                opus_decoder_reset: symbol(module, c"mio_opus_decoder_reset")?,
+                opus_decoder_close: symbol(module, c"mio_opus_decoder_close")?,
+                audio_resampler_open: symbol(module, c"mio_audio_resampler_open")?,
+                audio_resampler_set_compensation: symbol(
+                    module,
+                    c"mio_audio_resampler_set_compensation",
+                )?,
+                audio_resampler_process: symbol(module, c"mio_audio_resampler_process")?,
+                audio_resampler_delay: symbol(module, c"mio_audio_resampler_delay")?,
+                audio_resampler_close: symbol(module, c"mio_audio_resampler_close")?,
             })
         }
     }
@@ -1098,6 +1579,21 @@ struct RawPresentResult {
     hardware: RawFrameEvidence,
 }
 
+#[repr(C)]
+struct RawAudioPacket {
+    data: *mut u8,
+    size: usize,
+    pts_samples: i64,
+}
+
+#[repr(C)]
+struct RawAudioPcm {
+    samples: *mut f32,
+    samples_per_ch: usize,
+    channels: u32,
+    sample_rate: u32,
+}
+
 macro_rules! zeroed_default {
     ($($name:ty),+) => { $(impl Default for $name {
         fn default() -> Self { unsafe { std::mem::zeroed() } }
@@ -1110,5 +1606,7 @@ zeroed_default!(
     RawFrameEvidence,
     RawDecodedFrame,
     RawPresenterInfo,
-    RawPresentResult
+    RawPresentResult,
+    RawAudioPacket,
+    RawAudioPcm
 );

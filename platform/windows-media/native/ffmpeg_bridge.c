@@ -12,6 +12,7 @@
 #include <dxgi1_5.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <errno.h>
 #include <limits.h>
@@ -19,6 +20,7 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
 #include <libavutil/buffer.h>
+#include <libavutil/channel_layout.h>
 #include <libavutil/error.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_d3d11va.h>
@@ -26,6 +28,8 @@
 #include <libavutil/mem.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
+#include <libavutil/samplefmt.h>
+#include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 
 #include "ffmpeg_bridge.h"
@@ -218,7 +222,7 @@ static const char *decoder_name(int codec)
     }
 }
 
-uint32_t mio_ffmpeg_bridge_abi(void) { return 4; }
+uint32_t mio_ffmpeg_bridge_abi(void) { return MIO_FFMPEG_BRIDGE_ABI; }
 const char *mio_ffmpeg_configuration(void) { return avcodec_configuration(); }
 const char *mio_ffmpeg_license(void) { return avcodec_license(); }
 void mio_buffer_free(void *data) { av_free(data); }
@@ -227,11 +231,13 @@ int mio_ffmpeg_validate(char *error, size_t size)
 {
     if ((avcodec_version() >> 16) != LIBAVCODEC_VERSION_MAJOR ||
         (avutil_version() >> 16) != LIBAVUTIL_VERSION_MAJOR ||
-        (swscale_version() >> 16) != LIBSWSCALE_VERSION_MAJOR)
+        (swscale_version() >> 16) != LIBSWSCALE_VERSION_MAJOR ||
+        (swresample_version() >> 16) != LIBSWRESAMPLE_VERSION_MAJOR)
         return fail(error, size, "FFmpeg DLL ABI does not match the bridge headers");
     if (strncmp(avcodec_license(), "LGPL", 4) ||
         strncmp(avutil_license(), "LGPL", 4) ||
-        strncmp(swscale_license(), "LGPL", 4))
+        strncmp(swscale_license(), "LGPL", 4) ||
+        strncmp(swresample_license(), "LGPL", 4))
         return fail(error, size, "this experiment requires the fixed LGPL shared FFmpeg build");
     return 0;
 }
@@ -2036,4 +2042,649 @@ int mio_decoder_receive_only(void *decoder_opaque, void *presenter_opaque,
 {
     return decoder_receive_zero_copy(
         decoder_opaque, presenter_opaque, 0, 0, output, info, error, size);
+}
+
+/* ======================== Audio: Opus + Swr (ABI v5) ======================== */
+
+#define MIO_AUDIO_SAMPLE_RATE 48000u
+#define MIO_AUDIO_CHANNELS 2u
+#define MIO_AUDIO_FRAME_SAMPLES 960u
+#define MIO_AUDIO_DEFAULT_BITRATE_BPS 128000u
+#define MIO_AUDIO_MIN_BITRATE_BPS 6000u
+#define MIO_AUDIO_MAX_BITRATE_BPS 510000u
+
+typedef struct MioOpusEncoder {
+    AVCodecContext *codec;
+    uint32_t sample_rate;
+    uint32_t channels;
+    uint32_t frame_samples;
+} MioOpusEncoder;
+
+typedef struct MioOpusDecoder {
+    AVCodecContext *codec;
+    struct SwrContext *swr;
+    enum AVSampleFormat swr_in_fmt;
+    int swr_in_rate;
+    AVChannelLayout swr_in_ch_layout;
+    uint32_t sample_rate;
+    uint32_t channels;
+} MioOpusDecoder;
+
+typedef struct MioAudioResampler {
+    struct SwrContext *swr;
+    uint32_t sample_rate;
+    uint32_t channels;
+} MioAudioResampler;
+
+void *mio_opus_encoder_open(uint32_t sample_rate, uint32_t channels,
+                            uint32_t bitrate_bps, uint32_t *out_frame_samples,
+                            char *error, size_t error_size)
+{
+    if (sample_rate == 0u) sample_rate = MIO_AUDIO_SAMPLE_RATE;
+    if (channels == 0u) channels = MIO_AUDIO_CHANNELS;
+    if (bitrate_bps == 0u) bitrate_bps = MIO_AUDIO_DEFAULT_BITRATE_BPS;
+
+    if (sample_rate != MIO_AUDIO_SAMPLE_RATE) {
+        fail(error, error_size, "Opus encoder requires 48000 Hz sample rate (got %u)", sample_rate);
+        return NULL;
+    }
+    if (channels != MIO_AUDIO_CHANNELS) {
+        fail(error, error_size, "Opus encoder requires 2 stereo channels (got %u)", channels);
+        return NULL;
+    }
+    if (bitrate_bps < MIO_AUDIO_MIN_BITRATE_BPS || bitrate_bps > MIO_AUDIO_MAX_BITRATE_BPS) {
+        fail(error, error_size, "Opus encoder bitrate out of range [%u, %u] (got %u)",
+             MIO_AUDIO_MIN_BITRATE_BPS, MIO_AUDIO_MAX_BITRATE_BPS, bitrate_bps);
+        return NULL;
+    }
+
+    const AVCodec *codec = avcodec_find_encoder_by_name("libopus");
+    if (!codec) {
+        fail(error, error_size, "fixed FFmpeg build lacks libopus encoder");
+        return NULL;
+    }
+
+    MioOpusEncoder *encoder = av_mallocz(sizeof(*encoder));
+    if (!encoder) {
+        fail(error, error_size, "allocate Opus encoder");
+        return NULL;
+    }
+    encoder->sample_rate = sample_rate;
+    encoder->channels = channels;
+
+    encoder->codec = avcodec_alloc_context3(codec);
+    if (!encoder->codec) {
+        fail(error, error_size, "allocate libopus encoder context");
+        mio_opus_encoder_close(encoder);
+        return NULL;
+    }
+
+    const AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
+    int result = av_channel_layout_copy(&encoder->codec->ch_layout, &stereo);
+    if (result < 0) {
+        fail_av(error, error_size, "configure libopus encoder stereo layout", result);
+        mio_opus_encoder_close(encoder);
+        return NULL;
+    }
+
+    encoder->codec->sample_rate = (int)sample_rate;
+    encoder->codec->sample_fmt = AV_SAMPLE_FMT_FLT;
+    encoder->codec->bit_rate = (int64_t)bitrate_bps;
+    encoder->codec->time_base = (AVRational){1, (int)sample_rate};
+
+    result = av_opt_set(encoder->codec->priv_data, "application", "lowdelay", 0);
+    if (result < 0) {
+        fail_av(error, error_size, "set libopus application=lowdelay", result);
+        mio_opus_encoder_close(encoder);
+        return NULL;
+    }
+    result = av_opt_set(encoder->codec->priv_data, "frame_duration", "20", 0);
+    if (result < 0) {
+        fail_av(error, error_size, "set libopus frame_duration=20", result);
+        mio_opus_encoder_close(encoder);
+        return NULL;
+    }
+    result = av_opt_set(encoder->codec->priv_data, "vbr", "constrained", 0);
+    if (result < 0) {
+        fail_av(error, error_size, "set libopus vbr=constrained", result);
+        mio_opus_encoder_close(encoder);
+        return NULL;
+    }
+
+    result = avcodec_open2(encoder->codec, codec, NULL);
+    if (result < 0) {
+        fail_av(error, error_size, "open libopus encoder", result);
+        mio_opus_encoder_close(encoder);
+        return NULL;
+    }
+
+    if (encoder->codec->frame_size != (int)MIO_AUDIO_FRAME_SAMPLES) {
+        fail(error, error_size, "unexpected libopus frame_size %d (expected %u)",
+             encoder->codec->frame_size, MIO_AUDIO_FRAME_SAMPLES);
+        mio_opus_encoder_close(encoder);
+        return NULL;
+    }
+    encoder->frame_samples = (uint32_t)encoder->codec->frame_size;
+    if (out_frame_samples) {
+        *out_frame_samples = encoder->frame_samples;
+    }
+    return encoder;
+}
+
+int mio_opus_encoder_send(void *opaque, const float *interleaved_pcm,
+                          size_t samples_per_ch, int64_t pts_samples,
+                          char *error, size_t error_size)
+{
+    MioOpusEncoder *encoder = opaque;
+    if (!encoder || !encoder->codec) {
+        return fail(error, error_size, "Opus encoder is not initialized");
+    }
+    if (!interleaved_pcm) {
+        return fail(error, error_size, "Opus encoder input PCM buffer is NULL");
+    }
+    if (samples_per_ch != (size_t)encoder->frame_samples) {
+        return fail(error, error_size, "Opus encoder requires %u samples/ch (got %zu)",
+                    encoder->frame_samples, samples_per_ch);
+    }
+    if (pts_samples != AV_NOPTS_VALUE) {
+        int64_t padding = encoder->codec->initial_padding > 0
+                              ? (int64_t)encoder->codec->initial_padding
+                              : 0;
+        int64_t frame_span = (int64_t)encoder->frame_samples;
+        int64_t headroom = padding + frame_span;
+        if (pts_samples <= INT64_MIN + headroom || pts_samples > INT64_MAX - headroom) {
+            return fail(error, error_size,
+                        "Opus encoder pts_samples %lld lacks safe overflow headroom",
+                        (long long)pts_samples);
+        }
+    }
+
+    AVFrame *frame = av_frame_alloc();
+    if (!frame) {
+        return fail(error, error_size, "allocate Opus input AVFrame");
+    }
+    frame->format = AV_SAMPLE_FMT_FLT;
+    frame->sample_rate = (int)encoder->sample_rate;
+    frame->nb_samples = (int)samples_per_ch;
+    frame->pts = pts_samples;
+
+    int result = av_channel_layout_copy(&frame->ch_layout, &encoder->codec->ch_layout);
+    if (result < 0) {
+        av_frame_free(&frame);
+        return fail_av(error, error_size, "copy Opus frame channel layout", result);
+    }
+    result = av_frame_get_buffer(frame, 0);
+    if (result < 0) {
+        av_frame_free(&frame);
+        return fail_av(error, error_size, "allocate Opus frame buffer", result);
+    }
+
+    size_t byte_len = samples_per_ch * (size_t)encoder->channels * sizeof(float);
+    memcpy(frame->data[0], interleaved_pcm, byte_len);
+
+    result = avcodec_send_frame(encoder->codec, frame);
+    av_frame_free(&frame);
+    if (result == AVERROR(EAGAIN)) {
+        return 1;
+    }
+    if (result < 0) {
+        return fail_av(error, error_size, "send PCM frame to libopus encoder", result);
+    }
+    return 0;
+}
+
+int mio_opus_encoder_receive(void *opaque, MioAudioPacket *out,
+                             char *error, size_t error_size)
+{
+    MioOpusEncoder *encoder = opaque;
+    if (!encoder || !encoder->codec || !out) {
+        return fail(error, error_size, "Opus encoder or output packet is NULL");
+    }
+    memset(out, 0, sizeof(*out));
+
+    AVPacket *packet = av_packet_alloc();
+    if (!packet) {
+        return fail(error, error_size, "allocate Opus AVPacket");
+    }
+    int result = avcodec_receive_packet(encoder->codec, packet);
+    if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) {
+        av_packet_free(&packet);
+        return 1;
+    }
+    if (result < 0) {
+        av_packet_free(&packet);
+        return fail_av(error, error_size, "receive encoded Opus packet", result);
+    }
+
+    size_t packet_size = packet->size > 0 ? (size_t)packet->size : 0u;
+    uint8_t *copy = NULL;
+    if (packet_size > 0u) {
+        copy = av_malloc(packet_size);
+        if (!copy) {
+            av_packet_free(&packet);
+            return fail(error, error_size, "allocate Opus packet output buffer");
+        }
+        memcpy(copy, packet->data, packet_size);
+    }
+    out->data = copy;
+    out->size = packet_size;
+    out->pts_samples = packet->pts;
+    av_packet_free(&packet);
+    return 0;
+}
+
+void mio_opus_encoder_close(void *opaque)
+{
+    MioOpusEncoder *encoder = opaque;
+    if (!encoder) return;
+    avcodec_free_context(&encoder->codec);
+    av_free(encoder);
+}
+
+static void decoder_release_fallback_swr(MioOpusDecoder *decoder)
+{
+    swr_free(&decoder->swr);
+    av_channel_layout_uninit(&decoder->swr_in_ch_layout);
+    decoder->swr_in_fmt = AV_SAMPLE_FMT_NONE;
+    decoder->swr_in_rate = 0;
+}
+
+void *mio_opus_decoder_open(uint32_t sample_rate, uint32_t channels,
+                            char *error, size_t error_size)
+{
+    if (sample_rate == 0u) sample_rate = MIO_AUDIO_SAMPLE_RATE;
+    if (channels == 0u) channels = MIO_AUDIO_CHANNELS;
+
+    if (sample_rate != MIO_AUDIO_SAMPLE_RATE) {
+        fail(error, error_size, "Opus decoder requires 48000 Hz sample rate (got %u)", sample_rate);
+        return NULL;
+    }
+    if (channels != MIO_AUDIO_CHANNELS) {
+        fail(error, error_size, "Opus decoder requires 2 stereo channels (got %u)", channels);
+        return NULL;
+    }
+
+    const AVCodec *codec = avcodec_find_decoder_by_name("libopus");
+    if (!codec) {
+        fail(error, error_size, "fixed FFmpeg build lacks libopus decoder");
+        return NULL;
+    }
+
+    MioOpusDecoder *decoder = av_mallocz(sizeof(*decoder));
+    if (!decoder) {
+        fail(error, error_size, "allocate Opus decoder");
+        return NULL;
+    }
+    decoder->sample_rate = sample_rate;
+    decoder->channels = channels;
+    decoder->swr_in_fmt = AV_SAMPLE_FMT_NONE;
+
+    decoder->codec = avcodec_alloc_context3(codec);
+    if (!decoder->codec) {
+        fail(error, error_size, "allocate libopus decoder context");
+        mio_opus_decoder_close(decoder);
+        return NULL;
+    }
+
+    const AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
+    int result = av_channel_layout_copy(&decoder->codec->ch_layout, &stereo);
+    if (result < 0) {
+        fail_av(error, error_size, "configure libopus decoder stereo layout", result);
+        mio_opus_decoder_close(decoder);
+        return NULL;
+    }
+    decoder->codec->sample_rate = (int)sample_rate;
+    decoder->codec->request_sample_fmt = AV_SAMPLE_FMT_FLT;
+
+    result = avcodec_open2(decoder->codec, codec, NULL);
+    if (result < 0) {
+        fail_av(error, error_size, "open libopus decoder", result);
+        mio_opus_decoder_close(decoder);
+        return NULL;
+    }
+    return decoder;
+}
+
+int mio_opus_decoder_send(void *opaque, const uint8_t *data, size_t size,
+                          char *error, size_t error_size)
+{
+    MioOpusDecoder *decoder = opaque;
+    if (!decoder || !decoder->codec) {
+        return fail(error, error_size, "Opus decoder is not initialized");
+    }
+    /* Never forward NULL or 0-byte packets to avcodec_send_packet (triggers irreversible EOF drain). */
+    if (!data || size == 0u || size > (size_t)INT_MAX) {
+        return fail(error, error_size, "Opus decoder packet must be non-empty and within INT_MAX");
+    }
+
+    AVPacket *packet = av_packet_alloc();
+    if (!packet) {
+        return fail(error, error_size, "allocate Opus decode AVPacket");
+    }
+    int result = av_new_packet(packet, (int)size);
+    if (result < 0) {
+        av_packet_free(&packet);
+        return fail_av(error, error_size, "allocate Opus packet payload", result);
+    }
+    memcpy(packet->data, data, size);
+
+    result = avcodec_send_packet(decoder->codec, packet);
+    av_packet_free(&packet);
+    if (result == AVERROR(EAGAIN)) {
+        return 1;
+    }
+    if (result < 0) {
+        return fail_av(error, error_size, "send packet to libopus decoder", result);
+    }
+    return 0;
+}
+
+static int decoder_ensure_fallback_swr(MioOpusDecoder *decoder, const AVFrame *frame,
+                                       char *error, size_t error_size)
+{
+    enum AVSampleFormat in_fmt = (enum AVSampleFormat)frame->format;
+    int in_rate = frame->sample_rate > 0 ? frame->sample_rate : (int)decoder->sample_rate;
+    if (decoder->swr &&
+        decoder->swr_in_fmt == in_fmt &&
+        decoder->swr_in_rate == in_rate &&
+        av_channel_layout_compare(&decoder->swr_in_ch_layout, &frame->ch_layout) == 0) {
+        return 0;
+    }
+
+    decoder_release_fallback_swr(decoder);
+    const AVChannelLayout out_layout = AV_CHANNEL_LAYOUT_STEREO;
+    int result = swr_alloc_set_opts2(
+        &decoder->swr,
+        &out_layout,
+        AV_SAMPLE_FMT_FLT,
+        (int)decoder->sample_rate,
+        &frame->ch_layout,
+        in_fmt,
+        in_rate,
+        0,
+        NULL);
+    if (result < 0 || !decoder->swr) {
+        decoder_release_fallback_swr(decoder);
+        return fail_av(error, error_size, "configure Opus decoder fallback SwrContext", result);
+    }
+    result = swr_init(decoder->swr);
+    if (result < 0) {
+        decoder_release_fallback_swr(decoder);
+        return fail_av(error, error_size, "initialize Opus decoder fallback SwrContext", result);
+    }
+    result = av_channel_layout_copy(&decoder->swr_in_ch_layout, &frame->ch_layout);
+    if (result < 0) {
+        decoder_release_fallback_swr(decoder);
+        return fail_av(error, error_size, "cache Opus decoder fallback input layout", result);
+    }
+    decoder->swr_in_fmt = in_fmt;
+    decoder->swr_in_rate = in_rate;
+    return 0;
+}
+
+int mio_opus_decoder_receive(void *opaque, MioAudioPcm *pcm,
+                             char *error, size_t error_size)
+{
+    MioOpusDecoder *decoder = opaque;
+    if (!decoder || !decoder->codec || !pcm) {
+        return fail(error, error_size, "Opus decoder or output PCM struct is NULL");
+    }
+    memset(pcm, 0, sizeof(*pcm));
+
+    AVFrame *frame = av_frame_alloc();
+    if (!frame) {
+        return fail(error, error_size, "allocate Opus decoded AVFrame");
+    }
+    int result = avcodec_receive_frame(decoder->codec, frame);
+    if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) {
+        av_frame_free(&frame);
+        return 1;
+    }
+    if (result < 0) {
+        av_frame_free(&frame);
+        return fail_av(error, error_size, "receive decoded Opus frame", result);
+    }
+
+    if (frame->nb_samples <= 0) {
+        pcm->channels = decoder->channels;
+        pcm->sample_rate = decoder->sample_rate;
+        av_frame_free(&frame);
+        return 0;
+    }
+
+    if (frame->format == AV_SAMPLE_FMT_FLT &&
+        frame->sample_rate == (int)decoder->sample_rate &&
+        frame->ch_layout.nb_channels == (int)decoder->channels) {
+        size_t samples_per_ch = (size_t)frame->nb_samples;
+        size_t total_floats = samples_per_ch * (size_t)decoder->channels;
+        float *out = av_malloc(total_floats * sizeof(float));
+        if (!out) {
+            av_frame_free(&frame);
+            return fail(error, error_size, "allocate decoded Opus PCM buffer");
+        }
+        memcpy(out, frame->data[0], total_floats * sizeof(float));
+        pcm->samples = out;
+        pcm->samples_per_ch = samples_per_ch;
+        pcm->channels = decoder->channels;
+        pcm->sample_rate = decoder->sample_rate;
+        av_frame_free(&frame);
+        return 0;
+    }
+
+    if (decoder_ensure_fallback_swr(decoder, frame, error, error_size) < 0) {
+        av_frame_free(&frame);
+        return -1;
+    }
+
+    int max_out = swr_get_out_samples(decoder->swr, frame->nb_samples);
+    if (max_out < 0) {
+        av_frame_free(&frame);
+        return fail_av(error, error_size, "query Opus fallback SwrContext output bound", max_out);
+    }
+    size_t out_cap = (size_t)max_out + 32u;
+    if (out_cap > (size_t)INT_MAX) {
+        av_frame_free(&frame);
+        return fail(error, error_size, "Opus fallback SwrContext output size overflow");
+    }
+    float *out = av_malloc(out_cap * (size_t)decoder->channels * sizeof(float));
+    if (!out) {
+        av_frame_free(&frame);
+        return fail(error, error_size, "allocate Opus fallback PCM buffer");
+    }
+
+    uint8_t *out_planes[1] = {(uint8_t *)out};
+    int converted = swr_convert(
+        decoder->swr,
+        out_planes,
+        (int)out_cap,
+        (const uint8_t *const *)frame->extended_data,
+        frame->nb_samples);
+    av_frame_free(&frame);
+    if (converted < 0) {
+        av_free(out);
+        return fail_av(error, error_size, "convert Opus decoded frame to interleaved FLT", converted);
+    }
+    if (converted == 0) {
+        av_free(out);
+        pcm->samples = NULL;
+        pcm->samples_per_ch = 0u;
+    } else {
+        pcm->samples = out;
+        pcm->samples_per_ch = (size_t)converted;
+    }
+    pcm->channels = decoder->channels;
+    pcm->sample_rate = decoder->sample_rate;
+    return 0;
+}
+
+void mio_opus_decoder_reset(void *opaque)
+{
+    MioOpusDecoder *decoder = opaque;
+    if (!decoder) return;
+    if (decoder->codec) {
+        avcodec_flush_buffers(decoder->codec);
+    }
+    decoder_release_fallback_swr(decoder);
+}
+
+void mio_opus_decoder_close(void *opaque)
+{
+    MioOpusDecoder *decoder = opaque;
+    if (!decoder) return;
+    decoder_release_fallback_swr(decoder);
+    avcodec_free_context(&decoder->codec);
+    av_free(decoder);
+}
+
+void *mio_audio_resampler_open(uint32_t sample_rate, uint32_t channels,
+                               char *error, size_t error_size)
+{
+    if (sample_rate == 0u) sample_rate = MIO_AUDIO_SAMPLE_RATE;
+    if (channels == 0u) channels = MIO_AUDIO_CHANNELS;
+
+    if (sample_rate != MIO_AUDIO_SAMPLE_RATE) {
+        fail(error, error_size, "audio resampler requires 48000 Hz sample rate (got %u)", sample_rate);
+        return NULL;
+    }
+    if (channels != MIO_AUDIO_CHANNELS) {
+        fail(error, error_size, "audio resampler requires 2 stereo channels (got %u)", channels);
+        return NULL;
+    }
+
+    MioAudioResampler *resampler = av_mallocz(sizeof(*resampler));
+    if (!resampler) {
+        fail(error, error_size, "allocate audio drift resampler");
+        return NULL;
+    }
+    resampler->sample_rate = sample_rate;
+    resampler->channels = channels;
+
+    const AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
+    int result = swr_alloc_set_opts2(
+        &resampler->swr,
+        &stereo,
+        AV_SAMPLE_FMT_FLT,
+        (int)sample_rate,
+        &stereo,
+        AV_SAMPLE_FMT_FLT,
+        (int)sample_rate,
+        0,
+        NULL);
+    if (result < 0 || !resampler->swr) {
+        fail_av(error, error_size, "allocate drift-compensation SwrContext", result);
+        mio_audio_resampler_close(resampler);
+        return NULL;
+    }
+    result = av_opt_set_int(resampler->swr, "swr_flags", SWR_FLAG_RESAMPLE, 0);
+    if (result < 0) {
+        fail_av(error, error_size, "enable SWR_FLAG_RESAMPLE on SwrContext", result);
+        mio_audio_resampler_close(resampler);
+        return NULL;
+    }
+    result = swr_init(resampler->swr);
+    if (result < 0) {
+        fail_av(error, error_size, "initialize drift-compensation SwrContext", result);
+        mio_audio_resampler_close(resampler);
+        return NULL;
+    }
+    return resampler;
+}
+
+int mio_audio_resampler_set_compensation(void *opaque,
+                                         int32_t sample_delta,
+                                         int32_t compensation_distance,
+                                         char *error, size_t error_size)
+{
+    MioAudioResampler *resampler = opaque;
+    if (!resampler || !resampler->swr) {
+        return fail(error, error_size, "audio resampler is not initialized");
+    }
+    if (!(sample_delta == 0 && compensation_distance == 0) &&
+        !(compensation_distance > 0 &&
+          llabs((long long)sample_delta) * 1000LL <= (long long)compensation_distance * 3LL)) {
+        return fail(error, error_size,
+                    "invalid swr compensation (delta=%d, distance=%d; expected (0,0) or distance>0 with |delta|<=0.3%%*distance)",
+                    sample_delta, compensation_distance);
+    }
+    int result = swr_set_compensation(
+        resampler->swr, (int)sample_delta, (int)compensation_distance);
+    if (result < 0) {
+        return fail_av(error, error_size, "swr_set_compensation", result);
+    }
+    return 0;
+}
+
+int mio_audio_resampler_process(void *opaque,
+                                const float *input_pcm, size_t input_samples_per_ch,
+                                MioAudioPcm *output_pcm,
+                                char *error, size_t error_size)
+{
+    MioAudioResampler *resampler = opaque;
+    if (!resampler || !resampler->swr || !output_pcm) {
+        return fail(error, error_size, "audio resampler or output PCM struct is NULL");
+    }
+    memset(output_pcm, 0, sizeof(*output_pcm));
+    output_pcm->channels = resampler->channels;
+    output_pcm->sample_rate = resampler->sample_rate;
+
+    if (input_samples_per_ch == 0u) {
+        return 0;
+    }
+    if (!input_pcm || input_samples_per_ch > (size_t)INT_MAX) {
+        return fail(error, error_size, "invalid audio resampler input PCM slice");
+    }
+
+    int max_out = swr_get_out_samples(resampler->swr, (int)input_samples_per_ch);
+    if (max_out < 0) {
+        return fail_av(error, error_size, "swr_get_out_samples", max_out);
+    }
+    size_t out_cap = (size_t)max_out + 32u;
+    if (out_cap > (size_t)INT_MAX ||
+        out_cap > SIZE_MAX / ((size_t)resampler->channels * sizeof(float))) {
+        return fail(error, error_size, "audio resampler output allocation overflow");
+    }
+
+    float *out = av_malloc(out_cap * (size_t)resampler->channels * sizeof(float));
+    if (!out) {
+        return fail(error, error_size, "allocate audio resampler output buffer");
+    }
+
+    uint8_t *out_planes[1] = {(uint8_t *)out};
+    const uint8_t *in_planes[1] = {(const uint8_t *)input_pcm};
+    int converted = swr_convert(
+        resampler->swr,
+        out_planes,
+        (int)out_cap,
+        in_planes,
+        (int)input_samples_per_ch);
+    if (converted < 0) {
+        av_free(out);
+        return fail_av(error, error_size, "swr_convert drift compensation", converted);
+    }
+    if (converted == 0) {
+        av_free(out);
+        output_pcm->samples = NULL;
+        output_pcm->samples_per_ch = 0u;
+    } else {
+        output_pcm->samples = out;
+        output_pcm->samples_per_ch = (size_t)converted;
+    }
+    return 0;
+}
+
+int64_t mio_audio_resampler_delay(void *opaque)
+{
+    MioAudioResampler *resampler = opaque;
+    if (!resampler || !resampler->swr) {
+        return 0;
+    }
+    return swr_get_delay(resampler->swr, (int64_t)resampler->sample_rate);
+}
+
+void mio_audio_resampler_close(void *opaque)
+{
+    MioAudioResampler *resampler = opaque;
+    if (!resampler) return;
+    swr_free(&resampler->swr);
+    av_free(resampler);
 }

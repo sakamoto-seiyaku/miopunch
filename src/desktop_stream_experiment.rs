@@ -56,6 +56,7 @@ pub use crate::desktop_stream_wire::{
     TargetFps, encode_dimensions_for_cap,
 };
 
+pub mod audio_engine;
 pub mod cursor_sync;
 pub use cursor_sync::CursorUpdate;
 pub mod display_routing;

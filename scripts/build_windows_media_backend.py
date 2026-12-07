@@ -80,7 +80,7 @@ def build(output: Path | None = None, runtime_dir: Path | None = None) -> dict:
                 "-I", str(source),
                 str(source / "ffmpeg_bridge.c"),
                 "-L", str(SDK / "lib"),
-                "-lavcodec", "-lavutil", "-lswscale",
+                "-lavcodec", "-lavutil", "-lswscale", "-lswresample",
                 "-ld3d11", "-ldxgi", "-ldxguid", "-lole32", "-luuid",
                 "-o", str(artifact),
             ]
