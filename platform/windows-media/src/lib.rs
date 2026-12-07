@@ -25,6 +25,21 @@ pub use audio_mute_store::{
     HostAudioMuteController, MuteAction, MuteEndpointBackend,
 };
 
+mod audio_wasapi;
+pub use audio_wasapi::{
+    AUDCLNT_E_DEVICE_INVALIDATED_HR, AUDCLNT_E_SERVICE_NOT_RUNNING_HR, AUDIO_BITS_PER_SAMPLE,
+    AUDIO_CHANNELS, AUDIO_PROCESS_LOOPBACK_MIN_BUILD, AUDIO_SAMPLE_RATE, AudioCaptureMode,
+    AudioDegradeReason, AudioWasapiError, AudioWasapiResult, CapturedAudioPacket, E_NOTFOUND_HR,
+    ERROR_DEVICE_NOT_CONNECTED_HR, HostAudioProbeReport, RmsAccumulator, SILENCE_DBFS_FLOOR,
+    compute_rms_dbfs, generate_stereo_sine_chunk, is_device_invalidated_hr,
+    is_no_output_device_hr, supports_process_loopback,
+};
+#[cfg(windows)]
+pub use audio_wasapi::{
+    WasapiAudioPlayer, WasapiLoopbackCapture, Win32MuteEndpoint, play_test_tone_blocking,
+    windows_build_number,
+};
+
 mod display_mode;
 pub use display_mode::{
     DISPLAY_RESTORE_FILE_NAME, DisplayMode, DisplayModeBackend, DisplayModeController,
