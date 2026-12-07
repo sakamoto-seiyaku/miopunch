@@ -1,17 +1,22 @@
-//! Persistent-authorization, three-channel low-latency desktop stream over the
+//! Persistent-authorization, four-channel low-latency desktop stream over the
 //! admitted member QUIC connection.
 //!
 //! Channels:
 //! 1. Control stream (`MemberService::DesktopStream`, QUIC priority 2): versioned
-//!    handshake, `Presented`, `RequestKeyframe`, `MediaReset`, reliable discrete
-//!    inputs, `PointerFallback`, `ReleaseInput`, `KeepAlive`, `Error`.
+//!    handshake, `Presented`, `RequestKeyframe`, `MediaReset`, `AudioReset`,
+//!    `AudioState`, reliable discrete inputs, `PointerFallback`, `ReleaseInput`,
+//!    `KeepAlive`, `Error`.
 //! 2. Pointer-motion `DATAGRAM` (`b"DS"`): 18-byte binary packets with monotonic
 //!    `motion_seq`, stale drop, active `session_id` + `input_ready` gate, and
 //!    automatic control-stream fallback.
-//! 3. Resettable video media stream (`MemberService::DesktopStreamMedia`, QUIC
+//! 3. Resettable audio stream (`MemberService::DesktopStreamAudio`, QUIC
+//!    priority 1): host-opened per `audio_epoch` stream carrying 16-byte header
+//!    + framed Opus packets / silence heartbeats; reset on send backlog (`150 ms`)
+//!    independently from video `media_epoch`.
+//! 4. Resettable video media stream (`MemberService::DesktopStreamMedia`, QUIC
 //!    priority 0): host-opened per `media_epoch` stream carrying 26-byte header
 //!    + framed access units; reset on send backlog (`~200 ms`) or keyframe
-//!    request while keeping the control session alive.
+//!    request while keeping the control and audio streams alive.
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -31,7 +36,7 @@ use iroh::{
 };
 use p2panda_core::VerifyingKey;
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{Notify, mpsc, watch},
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
@@ -41,7 +46,7 @@ use crate::{
     desktop_stream_wire::{
         self as wire, ClientHello, HostControl, HostHandshake, HostReady, MEDIA_RESET_BACKLOG,
         MEDIA_RESET_KEYFRAME, MEDIA_RESET_SETTINGS, MEDIA_RESET_STOPPED, MediaHeader,
-        POINTER_DATAGRAM_BYTES, PROTOCOL_VERSION, ViewerControl,
+        POINTER_DATAGRAM_BYTES, ViewerControl,
     },
     native_client::{ClientError, NativeClient},
     native_member_services::{MemberService, ServiceDatagramSender, ServiceTransport},
@@ -51,12 +56,20 @@ use crate::{
 };
 
 pub use crate::desktop_stream_wire::{
-    Codec, DisplayDescriptor, DisplayTopology, EncodeResolutionCap, EncoderBackend, Frame,
-    HostDisplayMode, KeyframeReason, MaxBitrate, MediaResetReason, MouseButton, PointerDatagram, StreamIssue, StreamSettings,
-    TargetFps, encode_dimensions_for_cap,
+    AUDIO_FLAG_DISCONTINUITY, AUDIO_FLAG_SILENCE_HEARTBEAT, AUDIO_RESET_BACKLOG,
+    AUDIO_RESET_DEVICE_CHANGED, AUDIO_RESET_DISABLED, AUDIO_RESET_STOPPED, AudioFrame,
+    AudioHostState, AudioResetReason, AudioStreamHeader, Codec, DisplayDescriptor,
+    DisplayTopology, EncodeResolutionCap, EncoderBackend, Frame, HostDisplayMode, KeyframeReason,
+    MAX_AUDIO_FRAME_BYTES, MaxBitrate, MediaResetReason, MouseButton, PROTOCOL_VERSION,
+    PointerDatagram, StreamIssue, StreamSettings, TargetFps, encode_dimensions_for_cap,
 };
 
 pub mod audio_engine;
+pub mod audio_session;
+pub use audio_session::{
+    AudioSendOutcome, AudioStreamReceiver, AudioStreamSender, AudioTelemetryBridge,
+    DEFAULT_AUDIO_BACKLOG_BUDGET, ViewerAudioEvent,
+};
 pub mod cursor_sync;
 pub use cursor_sync::CursorUpdate;
 pub mod display_routing;
@@ -75,9 +88,11 @@ pub use viewer_overlay::{
     format_overlay_telemetry, letterbox_rect, normalize_video_point, overlay_hit_patch,
     present_params, source_crop_rect,
 };
-pub use viewer_prefs::{VIEWER_PREFS_FILE_NAME, ViewerPrefs, ViewerPrefsPatch, ViewerPrefsStore};
+pub use viewer_prefs::{
+    AUDIO_VOLUME_STEPS, VIEWER_PREFS_FILE_NAME, ViewerPrefs, ViewerPrefsPatch, ViewerPrefsStore,
+    clamp_audio_volume_percent,
+};
 
-#[cfg(windows)]
 mod playback_status;
 #[cfg(test)]
 mod presentation;
@@ -85,8 +100,7 @@ mod presentation;
 mod session_tests;
 #[cfg(any(windows, test))]
 mod viewer_input;
-#[cfg(windows)]
-pub use playback_status::PlaybackStatus;
+pub use playback_status::{PlaybackSnapshot, PlaybackStatus};
 #[cfg(windows)]
 mod windows_capture_host;
 #[cfg(windows)]
@@ -221,7 +235,7 @@ pub enum ViewerPhase {
     Switching,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ViewerStatus {
     pub phase: ViewerPhase,
     pub codec: Option<Codec>,
@@ -240,6 +254,51 @@ pub struct ViewerStatus {
     /// Media-stream resets caused by `SendBacklog` or `KeyframeRequested`
     /// received in the current session (each one drops frames until the next IDR).
     pub media_resets: u64,
+    /// Host audio capability / live state reported via `HostReady` / `HostControl::AudioState`.
+    pub audio_state: AudioHostState,
+    /// Rolling 1-second received audio payload bitrate (kbps).
+    pub audio_bitrate_kbps: u32,
+    /// Estimated audio jitter buffer jitter in milliseconds.
+    pub audio_jitter_ms: u32,
+    /// Cumulative audio jitter buffer underrun frame count.
+    pub audio_underruns: u64,
+    /// Cumulative independent audio stream epoch resets.
+    pub audio_resets: u64,
+    /// Whether the host currently has its local speaker muted.
+    pub host_muted: bool,
+    /// Viewer local audio enabled preference.
+    pub audio_enabled: bool,
+    /// Viewer local playback volume clamped to `{25, 50, 75, 100}`.
+    pub audio_volume_percent: u8,
+}
+
+impl Default for ViewerStatus {
+    fn default() -> Self {
+        Self {
+            phase: ViewerPhase::default(),
+            codec: None,
+            encoder: None,
+            encoder_backend: None,
+            decoder: None,
+            fps: 0,
+            kbps: 0,
+            decode_present_ms: None,
+            route: None,
+            rtt_ms: None,
+            last_issue: None,
+            last_issue_at: None,
+            displays: DisplayTopology::default(),
+            media_resets: 0,
+            audio_state: AudioHostState::Unavailable,
+            audio_bitrate_kbps: 0,
+            audio_jitter_ms: 0,
+            audio_underruns: 0,
+            audio_resets: 0,
+            host_muted: false,
+            audio_enabled: true,
+            audio_volume_percent: 100,
+        }
+    }
 }
 
 impl ViewerStatus {
@@ -653,6 +712,8 @@ impl FrameSource {
 
 pub struct HostSession {
     control_tx: DataWriter,
+    control_out_tx: audio_session::HostControlSender,
+    control_out_rx: mpsc::Receiver<HostControl>,
     control_rx: DataReader,
     connection: MemberConnection,
     session_id: u64,
@@ -660,6 +721,8 @@ pub struct HostSession {
     initial_settings: StreamSettings,
     settings_tx: watch::Sender<StreamSettings>,
     cancel: CancellationToken,
+    session_done: CancellationToken,
+    ready_tx: watch::Sender<bool>,
     encoder: Arc<Mutex<Option<(Codec, Option<EncoderBackend>)>>>,
     motion_fence: Arc<MotionFence>,
     motion_rx: mpsc::Receiver<(u16, u16)>,
@@ -668,6 +731,8 @@ pub struct HostSession {
     media_backlog_resets: Arc<AtomicU64>,
     backlog_budget: Duration,
     topology: DisplayTopology,
+    initial_audio_state: AudioHostState,
+    initial_host_muted: bool,
     #[cfg(windows)]
     lease: Arc<SessionLease>,
 }
@@ -676,6 +741,36 @@ impl HostSession {
     /// Display topology advertised in `HostReady` for this session.
     pub fn set_displays(&mut self, topology: DisplayTopology) {
         self.topology = topology;
+    }
+
+    /// Initial host audio capability and local-mute state advertised in `HostReady`.
+    pub fn set_initial_audio_state(&mut self, state: AudioHostState, host_muted: bool) {
+        self.initial_audio_state = state;
+        self.initial_host_muted = host_muted;
+    }
+
+    /// Creates a decoupled resettable [`AudioStreamSender`] bound to this session's
+    /// `(session_id, audio_epoch)` on the shared member QUIC connection (`priority = 1`).
+    /// Must be called before consuming `self` in `serve_*`.
+    pub fn audio_sender(&self) -> AudioStreamSender {
+        let initial_epoch = if self.initial_audio_state != AudioHostState::Unavailable
+            && self.initial_settings.audio_enabled
+        {
+            1
+        } else {
+            0
+        };
+        AudioStreamSender::new(
+            self.connection.clone(),
+            self.session_id,
+            initial_epoch,
+            self.initial_audio_state,
+            self.initial_host_muted,
+            self.session_done.clone(),
+            self.ready_tx.subscribe(),
+            self.settings_tx.subscribe(),
+            self.control_out_tx.clone(),
+        )
     }
 
     pub fn cancellation(&self) -> CancellationToken {
@@ -853,6 +948,15 @@ impl HostSession {
         };
         wire::validate_first(active_codec, &first_frame)?;
 
+        let (ready_audio_state, ready_audio_epoch, ready_host_muted) =
+            if self.initial_audio_state == AudioHostState::Unavailable {
+                (AudioHostState::Unavailable, 0, self.initial_host_muted)
+            } else if !self.initial_settings.audio_enabled {
+                // Report actual host mute state honestly even when viewer starts with audio disabled.
+                (AudioHostState::DisabledByViewer, 0, self.initial_host_muted)
+            } else {
+                (self.initial_audio_state, 1, self.initial_host_muted)
+            };
         let handshake = HostHandshake::Ready(HostReady {
             version: PROTOCOL_VERSION,
             session_id: self.session_id,
@@ -864,17 +968,40 @@ impl HostSession {
             displays: topology.displays,
             active_display_id: topology.active_display_id,
             mode_notice: topology.mode_notice,
+            audio_state: ready_audio_state,
+            audio_epoch: ready_audio_epoch,
+            host_muted: ready_host_muted,
         });
-        let session_done = CancellationToken::new();
+        let session_done = self.session_done.clone();
+        let mut raw_control_tx = self.control_tx;
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => return Ok(()),
-            written = tokio::time::timeout(OPEN_TIMEOUT, self.control_tx.write_control(&handshake)) => {
+            written = tokio::time::timeout(OPEN_TIMEOUT, raw_control_tx.write_control(&handshake)) => {
                 written.map_err(|_| {
                     io::Error::new(io::ErrorKind::TimedOut, "desktop stream ready timed out")
                 })??;
             }
         }
+        if let Some(update) = pending_cursor.take() {
+            let cursor_control = HostControl::cursor(update);
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Ok(()),
+                written = tokio::time::timeout(
+                    OPEN_TIMEOUT,
+                    raw_control_tx.write_control_limited(
+                        &cursor_control,
+                        wire::HOST_CONTROL_BYTES,
+                    ),
+                ) => {
+                    written.map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "initial cursor update timed out")
+                    })??;
+                }
+            }
+        }
+        self.ready_tx.send_replace(true);
 
         let initial_header = MediaHeader {
             session_id: self.session_id,
@@ -924,27 +1051,6 @@ impl HostSession {
             return Ok(());
         }
         self.motion_fence.mark_first_frame_sent(1);
-        if let Some(update) = pending_cursor.take() {
-            let cursor_control = HostControl::cursor(update);
-            tokio::select! {
-                biased;
-                _ = self.cancel.cancelled() => {
-                    initial_writer.reset(MEDIA_RESET_STOPPED);
-                    return Ok(());
-                }
-                written = tokio::time::timeout(
-                    OPEN_TIMEOUT,
-                    self.control_tx.write_control_limited(
-                        &cursor_control,
-                        wire::HOST_CONTROL_BYTES,
-                    ),
-                ) => {
-                    written.map_err(|_| {
-                        io::Error::new(io::ErrorKind::TimedOut, "initial cursor update timed out")
-                    })??;
-                }
-            }
-        }
 
         let (reset_tx, mut reset_rx) = mpsc::channel::<(u64, MediaResetReason)>(8);
         let release_notify = Arc::new(tokio::sync::Notify::new());
@@ -995,6 +1101,7 @@ impl HostSession {
                             display_id,
                             client_monitor_size,
                             constant_fps,
+                            audio_enabled,
                         })) => {
                             deadline = Instant::now() + CONTROL_IDLE;
                             if let Some(codec) = codec {
@@ -1020,6 +1127,9 @@ impl HostSession {
                             }
                             if let Some(constant_fps) = constant_fps {
                                 current_settings.constant_fps = constant_fps;
+                            }
+                            if let Some(audio_enabled) = audio_enabled {
+                                current_settings.audio_enabled = audio_enabled;
                             }
                             settings_tx.send_replace(current_settings);
                         }
@@ -1094,7 +1204,57 @@ impl HostSession {
         let connection = self.connection;
         let session_id = self.session_id;
         let backlog_budget = self.backlog_budget;
-        let mut control_tx = self.control_tx;
+        let control_tx = self.control_out_tx;
+        let writer_cancel = self.cancel.clone();
+        let writer_done = session_done.clone();
+        let mut control_out_rx = self.control_out_rx;
+
+        // Dedicated single-writer task for the priority=2 control stream:
+        // every HostControl record writes atomically until completion or fatal session abort.
+        let control_writer_loop = async move {
+            let result: io::Result<()> = loop {
+                let msg = tokio::select! {
+                    biased;
+                    _ = writer_cancel.cancelled() => break Ok(()),
+                    _ = writer_done.cancelled() => break Ok(()),
+                    msg = control_out_rx.recv() => match msg {
+                        Some(msg) => msg,
+                        None => break Ok(()),
+                    },
+                };
+                let written = tokio::select! {
+                    biased;
+                    _ = writer_cancel.cancelled() => {
+                        raw_control_tx.reset(MEDIA_RESET_STOPPED);
+                        break Ok(());
+                    }
+                    _ = writer_done.cancelled() => {
+                        raw_control_tx.reset(MEDIA_RESET_STOPPED);
+                        break Ok(());
+                    }
+                    res = tokio::time::timeout(
+                        CONTROL_IDLE,
+                        raw_control_tx.write_control_limited(&msg, wire::HOST_CONTROL_BYTES),
+                    ) => res,
+                };
+                match written {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        raw_control_tx.reset(MEDIA_RESET_STOPPED);
+                        break Err(remote_stream_error(error));
+                    }
+                    Err(_) => {
+                        raw_control_tx.reset(MEDIA_RESET_STOPPED);
+                        break Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "desktop host control write timed out",
+                        ));
+                    }
+                }
+            };
+            writer_done.cancel();
+            result
+        };
 
         let media_loop = async {
             let mut media_writer: Option<MediaStreamWriter> = Some(initial_writer);
@@ -1131,7 +1291,7 @@ impl HostSession {
                     _ = media_done.cancelled() => break Ok(()),
                     _ = heartbeat.tick() => {
                         match write_host_control(
-                            &mut control_tx,
+                            &control_tx,
                             &media_cancel,
                             &media_done,
                             &HostControl::KeepAlive,
@@ -1154,7 +1314,7 @@ impl HostSession {
                                 true,
                             );
                             match write_host_control(
-                                &mut control_tx,
+                                &control_tx,
                                 &media_cancel,
                                 &media_done,
                                 &HostControl::MediaReset {
@@ -1188,7 +1348,7 @@ impl HostSession {
                                 true,
                             );
                             match write_host_control(
-                                &mut control_tx,
+                                &control_tx,
                                 &media_cancel,
                                 &media_done,
                                 &HostControl::MediaReset {
@@ -1218,7 +1378,7 @@ impl HostSession {
                             }
                         };
                         match write_host_control(
-                            &mut control_tx,
+                            &control_tx,
                             &media_cancel,
                             &media_done,
                             &message,
@@ -1271,7 +1431,7 @@ impl HostSession {
                                     false,
                                 );
                                 match write_host_control(
-                                    &mut control_tx,
+                                    &control_tx,
                                     &media_cancel,
                                     &media_done,
                                     &HostControl::MediaReset {
@@ -1291,7 +1451,7 @@ impl HostSession {
                                 }
                                 if let Some(topology) = &reconfigured_topology {
                                     match write_host_control(
-                                        &mut control_tx,
+                                        &control_tx,
                                         &media_cancel,
                                         &media_done,
                                         &displays_control(topology),
@@ -1355,7 +1515,7 @@ impl HostSession {
                                         true,
                                     );
                                     match write_host_control(
-                                        &mut control_tx,
+                                        &control_tx,
                                         &media_cancel,
                                         &media_done,
                                         &HostControl::MediaReset {
@@ -1391,7 +1551,7 @@ impl HostSession {
                                         true,
                                     );
                                     match write_host_control(
-                                        &mut control_tx,
+                                        &control_tx,
                                         &media_cancel,
                                         &media_done,
                                         &HostControl::MediaReset {
@@ -1470,7 +1630,7 @@ impl HostSession {
                                             true,
                                         );
                                         match write_host_control(
-                                            &mut control_tx,
+                                            &control_tx,
                                             &media_cancel,
                                             &media_done,
                                             &HostControl::MediaReset {
@@ -1546,7 +1706,7 @@ impl HostSession {
                                             true,
                                         );
                                         match write_host_control(
-                                            &mut control_tx,
+                                            &control_tx,
                                             &media_cancel,
                                             &media_done,
                                             &HostControl::MediaReset {
@@ -1575,7 +1735,7 @@ impl HostSession {
                                             true,
                                         );
                                         match write_host_control(
-                                            &mut control_tx,
+                                            &control_tx,
                                             &media_cancel,
                                             &media_done,
                                             &HostControl::MediaReset {
@@ -1608,11 +1768,12 @@ impl HostSession {
             result
         };
 
-        let (control_result, media_result) = tokio::join!(control_loop, media_loop);
+        let (writer_result, control_result, media_result) =
+            tokio::join!(control_writer_loop, control_loop, media_loop);
         if self.cancel.is_cancelled() {
             return Ok(());
         }
-        media_result.and(control_result)
+        media_result.and(control_result).and(writer_result)
     }
 }
 
@@ -1636,24 +1797,12 @@ fn displays_control(topology: &DisplayTopology) -> HostControl {
 }
 
 async fn write_host_control(
-    control_tx: &mut DataWriter,
+    control_tx: &audio_session::HostControlSender,
     cancel: &CancellationToken,
     done: &CancellationToken,
     message: &HostControl,
 ) -> io::Result<bool> {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Ok(false),
-        _ = done.cancelled() => Ok(false),
-        written = tokio::time::timeout(CONTROL_IDLE, control_tx.write_control_limited(message, wire::HOST_CONTROL_BYTES)) => match written {
-            Ok(Ok(())) => Ok(true),
-            Ok(Err(error)) => Err(remote_stream_error(error)),
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "desktop host control write timed out",
-            )),
-        },
-    }
+    control_tx.send(cancel, done, message.clone()).await
 }
 
 async fn open_media_stream_cancellable(
@@ -1725,7 +1874,7 @@ struct IncomingMedia {
     _transport: ServiceTransport,
 }
 
-struct ViewerRegistration {
+pub(super) struct ViewerRegistration {
     provider: Arc<Provider>,
     key: (VerifyingKey, u64),
 }
@@ -1820,9 +1969,13 @@ impl MediaStreamReader {
 pub struct Viewer {
     session_id: u64,
     media_epoch: u64,
+    audio_epoch: u64,
+    audio_state: AudioHostState,
+    host_muted: bool,
     codec: Codec,
     video: ViewerVideo,
     input: ViewerInput,
+    audio: Option<AudioStreamReceiver>,
     transport: ServiceTransport,
     encoder_backend: EncoderBackend,
     frame_size: (u32, u32),
@@ -1842,6 +1995,18 @@ impl Viewer {
 
     pub fn initial_media_epoch(&self) -> u64 {
         self.media_epoch
+    }
+
+    pub fn initial_audio_epoch(&self) -> u64 {
+        self.audio_epoch
+    }
+
+    pub fn audio_state(&self) -> AudioHostState {
+        self.audio_state
+    }
+
+    pub fn host_muted(&self) -> bool {
+        self.host_muted
     }
 
     pub fn media_epoch(&self) -> u64 {
@@ -1873,12 +2038,25 @@ impl Viewer {
         Some((kind, rtt))
     }
 
+    pub fn take_audio(&mut self) -> Option<AudioStreamReceiver> {
+        self.audio.take()
+    }
+
     pub fn parts(&mut self) -> (&mut ViewerVideo, &mut ViewerInput) {
         (&mut self.video, &mut self.input)
     }
 
     pub fn into_parts(self) -> (ViewerVideo, ViewerInput) {
         (self.video, self.input)
+    }
+
+    pub fn into_parts_with_audio(self) -> (ViewerVideo, ViewerInput, AudioStreamReceiver) {
+        (
+            self.video,
+            self.input,
+            self.audio
+                .expect("audio receiver was already taken via take_audio()"),
+        )
     }
 
     pub async fn next(&mut self) -> io::Result<Frame> {
@@ -1898,9 +2076,131 @@ impl Viewer {
     }
 }
 
+#[derive(Default)]
+struct VideoControlMailboxState {
+    activity: bool,
+    media_reset: Option<HostControl>,
+    displays: Option<HostControl>,
+    cursor: Option<HostControl>,
+    terminal_error: Option<io::Error>,
+    closed: bool,
+}
+
+/// Bounded O(1), non-blocking coalescing mailbox from `viewer_control_demux`
+/// to `ViewerVideo`. Never blocks audio control demultiplexing and never drops
+/// `DisplaysUpdated`, `MediaReset`, `CursorUpdate`, or terminal errors even
+/// when `ViewerVideo` is unpolled for long stretches.
+struct VideoControlMailbox {
+    state: Mutex<VideoControlMailboxState>,
+    notify: Notify,
+}
+
+impl VideoControlMailbox {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(VideoControlMailboxState::default()),
+            notify: Notify::new(),
+        })
+    }
+
+    fn note_activity(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.activity = true;
+        drop(guard);
+        self.notify.notify_one();
+    }
+
+    fn push_control(&self, control: HostControl) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.activity = true;
+        match control {
+            HostControl::KeepAlive
+            | HostControl::AudioReset { .. }
+            | HostControl::AudioState { .. } => {}
+            msg @ HostControl::MediaReset { media_epoch, .. } => {
+                let keep = match guard.media_reset {
+                    Some(HostControl::MediaReset {
+                        media_epoch: prev, ..
+                    }) => media_epoch >= prev,
+                    _ => true,
+                };
+                if keep {
+                    guard.media_reset = Some(msg);
+                }
+            }
+            msg @ HostControl::DisplaysUpdated { .. } => {
+                guard.displays = Some(msg);
+            }
+            msg @ HostControl::CursorUpdate { .. } => {
+                guard.cursor = Some(msg);
+            }
+            HostControl::Error { issue, detail } => {
+                if guard.terminal_error.is_none() {
+                    guard.terminal_error = Some(issue_to_io(issue, detail));
+                }
+                guard.closed = true;
+            }
+        }
+        drop(guard);
+        self.notify.notify_one();
+    }
+
+    fn push_error(&self, error: io::Error) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.terminal_error.is_none() {
+            guard.terminal_error = Some(error);
+        }
+        guard.closed = true;
+        drop(guard);
+        self.notify.notify_one();
+    }
+
+    fn close(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
+        drop(guard);
+        self.notify.notify_waiters();
+    }
+
+    async fn recv(&self) -> Option<io::Result<HostControl>> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(msg) = guard.media_reset.take() {
+                    guard.activity = false;
+                    return Some(Ok(msg));
+                }
+                if let Some(msg) = guard.displays.take() {
+                    guard.activity = false;
+                    return Some(Ok(msg));
+                }
+                if let Some(msg) = guard.cursor.take() {
+                    guard.activity = false;
+                    return Some(Ok(msg));
+                }
+                if let Some(err) = guard.terminal_error.take() {
+                    return Some(Err(err));
+                }
+                if guard.activity {
+                    guard.activity = false;
+                    return Some(Ok(HostControl::KeepAlive));
+                }
+                if guard.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
 pub struct ViewerVideo {
-    control_rx: DataReader,
+    control_mailbox: Arc<VideoControlMailbox>,
     media_rx: mpsc::Receiver<IncomingMedia>,
+    audio_cancel_error: Arc<Mutex<Option<io::ErrorKind>>>,
     current_media: Option<MediaStreamReader>,
     active_epoch: u64,
     emitted_reset_epoch: u64,
@@ -1911,7 +2211,8 @@ pub struct ViewerVideo {
     awaiting_idr: bool,
     last_sequence: Option<u64>,
     displays: DisplayTopology,
-    _registration: ViewerRegistration,
+    _session_guard: Arc<tokio_util::sync::DropGuard>,
+    _registration: Arc<ViewerRegistration>,
     _transport: ServiceTransport,
 }
 
@@ -1951,7 +2252,16 @@ impl ViewerVideo {
                         "desktop video stream timed out",
                     ));
                 }
-                control = self.control_rx.read_control_limited::<HostControl>(wire::HOST_CONTROL_BYTES) => {
+                control = self.control_mailbox.recv() => {
+                    let Some(control) = control else {
+                        let kind = self
+                            .audio_cancel_error
+                            .lock()
+                            .ok()
+                            .and_then(|guard| *guard)
+                            .unwrap_or(io::ErrorKind::BrokenPipe);
+                        return Err(io::Error::new(kind, "desktop control stream closed"));
+                    };
                     match control {
                         Ok(HostControl::MediaReset {
                             media_epoch,
@@ -1994,7 +2304,9 @@ impl ViewerVideo {
                                 }
                             }
                         }
-                        Ok(HostControl::KeepAlive) => {
+                        Ok(HostControl::KeepAlive)
+                        | Ok(HostControl::AudioReset { .. })
+                        | Ok(HostControl::AudioState { .. }) => {
                             deadline = Instant::now() + VIDEO_IDLE;
                         }
                         Ok(HostControl::CursorUpdate {
@@ -2036,7 +2348,7 @@ impl ViewerVideo {
                             return Err(issue_to_io(issue, detail));
                         }
                         Err(error) => {
-                            return Err(remote_stream_error(error));
+                            return Err(error);
                         }
                     }
                 }
@@ -2170,6 +2482,8 @@ impl ViewerVideo {
 pub struct ViewerInput {
     control_tx: DataWriter,
     datagrams: Option<ServiceDatagramSender>,
+    viewer_audio_enabled: watch::Sender<bool>,
+    audio_slot: Arc<audio_session::LatestAudioSlot>,
     session_id: u64,
     motion_seq: u32,
 }
@@ -2212,6 +2526,9 @@ impl ViewerInput {
     /// Send live in-session streaming parameter updates over the active control
     /// stream without tearing down or re-dialing the session.
     pub async fn update_settings(&mut self, settings: StreamSettings) -> io::Result<()> {
+        self.audio_slot.set_paused(!settings.audio_enabled);
+        self.viewer_audio_enabled
+            .send_replace(settings.audio_enabled);
         self.control_tx
             .write_control(&ViewerControl::UpdateSettings {
                 codec: Some(settings.codec),
@@ -2222,6 +2539,27 @@ impl ViewerInput {
                 display_id: settings.display_id,
                 client_monitor_size: settings.client_monitor_size,
                 constant_fps: Some(settings.constant_fps),
+                audio_enabled: Some(settings.audio_enabled),
+            })
+            .await
+            .map_err(remote_stream_error)
+    }
+
+    /// Toggle desktop audio mid-session without touching video encoder settings.
+    pub async fn set_audio_enabled(&mut self, audio_enabled: bool) -> io::Result<()> {
+        self.audio_slot.set_paused(!audio_enabled);
+        self.viewer_audio_enabled.send_replace(audio_enabled);
+        self.control_tx
+            .write_control(&ViewerControl::UpdateSettings {
+                codec: None,
+                resolution_cap: None,
+                target_fps: None,
+                max_bitrate: None,
+                host_display_mode: None,
+                display_id: None,
+                client_monitor_size: None,
+                constant_fps: None,
+                audio_enabled: Some(audio_enabled),
             })
             .await
             .map_err(remote_stream_error)
@@ -2309,9 +2647,14 @@ impl ViewerInput {
     }
 }
 
+struct ViewerChannels {
+    media: mpsc::Sender<IncomingMedia>,
+    audio: Arc<audio_session::LatestAudioSlot>,
+}
+
 pub(crate) struct Provider {
     state: Mutex<State>,
-    viewers: Mutex<BTreeMap<(VerifyingKey, u64), mpsc::Sender<IncomingMedia>>>,
+    viewers: Mutex<BTreeMap<(VerifyingKey, u64), ViewerChannels>>,
     released: watch::Sender<u64>,
 }
 
@@ -2521,20 +2864,34 @@ impl Provider {
         self: &Arc<Self>,
         peer: VerifyingKey,
         session_id: u64,
-    ) -> (ViewerRegistration, mpsc::Receiver<IncomingMedia>) {
-        let (tx, rx) = mpsc::channel(8);
-        self.viewers.lock().unwrap().insert((peer, session_id), tx);
+    ) -> (
+        Arc<ViewerRegistration>,
+        mpsc::Receiver<IncomingMedia>,
+        Arc<audio_session::LatestAudioSlot>,
+    ) {
+        let (media_tx, media_rx) = mpsc::channel(8);
+        let audio_slot = Arc::new(audio_session::LatestAudioSlot::new());
+        self.viewers.lock().unwrap().insert(
+            (peer, session_id),
+            ViewerChannels {
+                media: media_tx,
+                audio: audio_slot.clone(),
+            },
+        );
         (
-            ViewerRegistration {
+            Arc::new(ViewerRegistration {
                 provider: self.clone(),
                 key: (peer, session_id),
-            },
-            rx,
+            }),
+            media_rx,
+            audio_slot,
         )
     }
 
     fn unregister_viewer(&self, key: (VerifyingKey, u64)) {
-        self.viewers.lock().unwrap().remove(&key);
+        if let Some(channels) = self.viewers.lock().unwrap().remove(&key) {
+            channels.audio.close();
+        }
     }
 
     pub(crate) fn receive_datagram(&self, peer_id: EndpointId, packet: Bytes) {
@@ -2573,7 +2930,7 @@ impl Provider {
             .lock()
             .unwrap()
             .get(&(peer, header.session_id))
-            .cloned();
+            .map(|channels| channels.media.clone());
         let Some(sender) = sender else {
             reader.stop(MEDIA_RESET_STOPPED);
             return;
@@ -2589,6 +2946,40 @@ impl Provider {
         {
             // Viewer already closed; reader dropped cleanly.
         }
+    }
+
+    pub(crate) async fn receive_audio(self: &Arc<Self>, transport: ServiceTransport) {
+        let Ok(peer) = VerifyingKey::from_bytes(transport.remote_id().as_bytes()) else {
+            transport.abort(STOP_DENIED, b"invalid desktop audio peer");
+            return;
+        };
+        let Ok(data) = transport.stream(false).await else {
+            return;
+        };
+        let (_writer, mut reader) = data.split();
+        let Ok(Ok(header)) =
+            tokio::time::timeout(MEDIA_HEADER_TIMEOUT, wire::read_audio_header(&mut reader)).await
+        else {
+            reader.stop(AUDIO_RESET_STOPPED);
+            return;
+        };
+        let audio_slot = self
+            .viewers
+            .lock()
+            .unwrap()
+            .get(&(peer, header.session_id))
+            .map(|channels| channels.audio.clone());
+        let Some(audio_slot) = audio_slot else {
+            reader.stop(AUDIO_RESET_STOPPED);
+            return;
+        };
+        // Non-blocking latest-wins admission: never awaits the viewer or stalls
+        // shared native_member_services stream slots.
+        let _ = audio_slot.push(audio_session::IncomingAudio {
+            header,
+            reader,
+            transport,
+        });
     }
 
     async fn claim_or_handoff(
@@ -2703,8 +3094,13 @@ impl Provider {
             }
             let initial_settings = hello.stream_settings();
             let (settings_tx, _settings_rx) = watch::channel(initial_settings);
+            let (ready_tx, _ready_rx) = watch::channel(false);
+            let (control_out_tx, control_out_rx) = mpsc::channel(64);
+            let session_done = cancel.child_token();
             Ok::<_, io::Error>(HostSession {
                 control_tx,
+                control_out_tx: audio_session::HostControlSender::new(control_out_tx),
+                control_out_rx,
                 control_rx,
                 connection,
                 session_id: hello.session_id,
@@ -2712,6 +3108,8 @@ impl Provider {
                 initial_settings,
                 settings_tx,
                 cancel: cancel.clone(),
+                session_done,
+                ready_tx,
                 encoder,
                 motion_fence,
                 motion_rx,
@@ -2720,6 +3118,8 @@ impl Provider {
                 media_backlog_resets: Arc::new(AtomicU64::new(0)),
                 backlog_budget: DEFAULT_BACKLOG_BUDGET,
                 topology: DisplayTopology::default(),
+                initial_audio_state: AudioHostState::Unavailable,
+                initial_host_muted: false,
                 #[cfg(windows)]
                 lease: _lease.clone(),
             })
@@ -3001,7 +3401,8 @@ impl NativeClient {
                 break id;
             }
         };
-        let (registration, media_rx) = runtime.desktop_stream.register_viewer(peer_key, session_id);
+        let (registration, media_rx, audio_slot) =
+            runtime.desktop_stream.register_viewer(peer_key, session_id);
         let transport = runtime
             .resources
             .connect_service(target, MemberService::DesktopStream)
@@ -3021,6 +3422,7 @@ impl NativeClient {
             display_id: settings.display_id,
             client_monitor_size: settings.client_monitor_size,
             constant_fps: settings.constant_fps,
+            audio_enabled: settings.audio_enabled,
         };
         let ready = tokio::time::timeout(OPEN_TIMEOUT, async {
             control_tx
@@ -3046,9 +3448,101 @@ impl NativeClient {
             active_display_id: ready.active_display_id,
             mode_notice: ready.mode_notice.clone(),
         };
+        let video_control_mailbox = VideoControlMailbox::new();
+        let (audio_control_tx, audio_control_rx) = mpsc::unbounded_channel();
+        let (viewer_audio_enabled_tx, viewer_audio_enabled_rx) =
+            watch::channel(settings.audio_enabled);
+        let session_alive = CancellationToken::new();
+        let session_guard = Arc::new(session_alive.clone().drop_guard());
+        let audio_cancel = CancellationToken::new();
+        let audio_cancel_error = Arc::new(Mutex::new(None));
+
+        // Session-scoped control demultiplexer: continuously delivers AudioReset / AudioState
+        // directly to AudioStreamReceiver even when ViewerVideo is idle/unpolled, and never
+        // drops DisplaysUpdated / MediaReset / CursorUpdate / terminal errors.
+        {
+            let demux_alive = session_alive.clone();
+            let demux_audio_cancel = audio_cancel.clone();
+            let demux_audio_error = audio_cancel_error.clone();
+            let demux_video_mailbox = video_control_mailbox.clone();
+            let demux_audio_tx = audio_control_tx;
+            let demux_audio_slot = audio_slot.clone();
+            tokio::spawn(async move {
+                loop {
+                    let incoming = tokio::select! {
+                        biased;
+                        _ = demux_alive.cancelled() => {
+                            demux_video_mailbox.close();
+                            break;
+                        }
+                        res = control_rx.read_control_limited::<HostControl>(wire::HOST_CONTROL_BYTES) => res,
+                    };
+                    match incoming {
+                        Ok(HostControl::AudioReset {
+                            audio_epoch,
+                            reason,
+                        }) => {
+                            demux_audio_slot.set_min_epoch(audio_epoch);
+                            let _ = demux_audio_tx.send(audio_session::AudioControlEvent::Reset {
+                                audio_epoch,
+                                reason,
+                            });
+                            demux_video_mailbox.note_activity();
+                        }
+                        Ok(HostControl::AudioState { state, host_muted }) => {
+                            if state == AudioHostState::DisabledByViewer {
+                                demux_audio_slot.set_paused(true);
+                            }
+                            let _ = demux_audio_tx.send(audio_session::AudioControlEvent::State {
+                                state,
+                                host_muted,
+                            });
+                            demux_video_mailbox.note_activity();
+                        }
+                        Ok(HostControl::Error { issue, detail }) => {
+                            let err = issue_to_io(issue, detail);
+                            if let Ok(mut guard) = demux_audio_error.lock() {
+                                *guard = Some(err.kind());
+                            }
+                            demux_audio_cancel.cancel();
+                            demux_video_mailbox.push_error(err);
+                            break;
+                        }
+                        Ok(other) => {
+                            demux_video_mailbox.push_control(other);
+                        }
+                        Err(error) => {
+                            let err = remote_stream_error(error);
+                            if let Ok(mut guard) = demux_audio_error.lock() {
+                                *guard = Some(err.kind());
+                            }
+                            demux_audio_cancel.cancel();
+                            demux_video_mailbox.push_error(err);
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
+        let audio = AudioStreamReceiver::new(
+            session_id,
+            ready.audio_epoch,
+            ready.audio_state,
+            ready.host_muted,
+            audio_slot.clone(),
+            audio_control_rx,
+            viewer_audio_enabled_rx,
+            audio_cancel,
+            audio_cancel_error.clone(),
+            transport.clone(),
+            session_guard.clone(),
+            registration.clone(),
+        );
         let video = ViewerVideo {
-            control_rx,
+            control_mailbox: video_control_mailbox,
             media_rx,
+            audio_cancel_error,
             current_media: None,
             active_epoch: ready.media_epoch,
             emitted_reset_epoch: ready.media_epoch,
@@ -3059,21 +3553,28 @@ impl NativeClient {
             awaiting_idr: true,
             last_sequence: None,
             displays: displays.clone(),
+            _session_guard: session_guard,
             _registration: registration,
             _transport: transport.clone(),
         };
         let input = ViewerInput {
             control_tx,
             datagrams,
+            viewer_audio_enabled: viewer_audio_enabled_tx,
+            audio_slot,
             session_id,
             motion_seq: 0,
         };
         Ok(Viewer {
             session_id,
             media_epoch: ready.media_epoch,
+            audio_epoch: ready.audio_epoch,
+            audio_state: ready.audio_state,
+            host_muted: ready.host_muted,
             codec: ready.codec,
             video,
             input,
+            audio: Some(audio),
             transport,
             encoder_backend: ready.backend,
             frame_size: (ready.width, ready.height),

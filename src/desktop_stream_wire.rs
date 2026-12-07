@@ -1,4 +1,4 @@
-//! Versioned three-channel desktop stream wire protocol, without legacy framing.
+//! Versioned four-channel desktop stream wire protocol, without legacy framing.
 use std::io;
 
 use serde::{Deserialize, Serialize};
@@ -9,13 +9,24 @@ use crate::{
     native_member_services::DESKTOP_STREAM_DATAGRAM,
 };
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const POINTER_DATAGRAM_BYTES: usize = 18;
 pub const MEDIA_HEADER_BYTES: usize = 26;
 pub const MEDIA_RESET_BACKLOG: u32 = 0x10;
 pub const MEDIA_RESET_KEYFRAME: u32 = 0x11;
 pub const MEDIA_RESET_STOPPED: u32 = 0x12;
 pub const MEDIA_RESET_SETTINGS: u32 = 0x13;
+
+pub const AUDIO_HEADER_BYTES: usize = 16;
+pub const AUDIO_FRAME_HEADER_BYTES: usize = 15;
+pub const MAX_AUDIO_FRAME_BYTES: usize = 4096;
+pub const AUDIO_FLAG_SILENCE_HEARTBEAT: u8 = 1;
+pub const AUDIO_FLAG_DISCONTINUITY: u8 = 2;
+const AUDIO_FLAGS_VALID_MASK: u8 = AUDIO_FLAG_SILENCE_HEARTBEAT | AUDIO_FLAG_DISCONTINUITY;
+pub const AUDIO_RESET_BACKLOG: u32 = 0x20;
+pub const AUDIO_RESET_STOPPED: u32 = 0x21;
+pub const AUDIO_RESET_DISABLED: u32 = 0x22;
+pub const AUDIO_RESET_DEVICE_CHANGED: u32 = 0x23;
 
 /// Record budget of one host-to-viewer control message. Only `CursorUpdate`
 /// needs more than the 4 KiB default: a 256 KiB shape is 342 KiB of base64
@@ -306,6 +317,39 @@ impl MaxBitrate {
     }
 }
 
+fn default_audio_enabled() -> bool {
+    true
+}
+
+/// Host audio capture capability / live status reported in `HostReady` and
+/// `HostControl::AudioState`. Audio degradation or unavailability never
+/// disrupts video or input.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioHostState {
+    /// Host has no active audio capture (no output device, unattached, or init failed).
+    #[default]
+    Unavailable,
+    /// Active via process-tree loopback (supports local host speaker mute).
+    ProcessLoopback,
+    /// Active via endpoint loopback fallback (local host speaker mute unavailable).
+    EndpointLoopbackNoMute,
+    /// Paused because viewer disabled audio (`audio_enabled == false`).
+    DisabledByViewer,
+}
+
+/// Reason a host-side resettable audio stream advanced its `audio_epoch`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioResetReason {
+    /// Audio QUIC stream exceeded its 150 ms send backlog budget or errored.
+    SendBacklog,
+    /// Viewer toggled `audio_enabled` from `false` back to `true`.
+    ViewerResumed,
+    /// Host audio output device changed or recovered mid-session.
+    DeviceChanged,
+}
+
 /// Viewer-selected streaming profile carried in `ClientHello` and live
 /// `ViewerControl::UpdateSettings`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -330,6 +374,9 @@ pub struct StreamSettings {
     /// the target rate. Off by default; hot-applied without a media reset.
     #[serde(default)]
     pub constant_fps: bool,
+    /// Whether the viewer wants the host's desktop audio stream (`true` by default).
+    #[serde(default = "default_audio_enabled")]
+    pub audio_enabled: bool,
 }
 
 impl StreamSettings {
@@ -343,6 +390,7 @@ impl StreamSettings {
             display_id: None,
             client_monitor_size: None,
             constant_fps: false,
+            audio_enabled: true,
         }
     }
 }
@@ -372,6 +420,8 @@ pub struct ClientHello {
     pub client_monitor_size: Option<(u32, u32)>,
     #[serde(default)]
     pub constant_fps: bool,
+    #[serde(default = "default_audio_enabled")]
+    pub audio_enabled: bool,
 }
 
 impl ClientHello {
@@ -385,6 +435,7 @@ impl ClientHello {
             display_id: self.display_id,
             client_monitor_size: self.client_monitor_size,
             constant_fps: self.constant_fps,
+            audio_enabled: self.audio_enabled,
         }
     }
 }
@@ -404,6 +455,15 @@ pub struct HostReady {
     pub active_display_id: Option<u32>,
     #[serde(default)]
     pub mode_notice: Option<String>,
+    /// Initial host audio availability / loopback mode.
+    #[serde(default)]
+    pub audio_state: AudioHostState,
+    /// Initial audio stream epoch (`0` when audio is unavailable or paused).
+    #[serde(default)]
+    pub audio_epoch: u64,
+    /// Whether host local audio playback is currently muted.
+    #[serde(default)]
+    pub host_muted: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -441,6 +501,8 @@ pub enum ViewerControl {
         client_monitor_size: Option<(u32, u32)>,
         #[serde(default)]
         constant_fps: Option<bool>,
+        #[serde(default)]
+        audio_enabled: Option<bool>,
     },
     PointerFallback {
         x: u16,
@@ -503,6 +565,16 @@ pub enum HostControl {
         active_display_id: Option<u32>,
         #[serde(default)]
         mode_notice: Option<String>,
+    },
+    /// Audio stream epoch reset — completely independent from video `MediaReset`.
+    AudioReset {
+        audio_epoch: u64,
+        reason: AudioResetReason,
+    },
+    /// Mid-session host audio availability or local-mute transition without touching video.
+    AudioState {
+        state: AudioHostState,
+        host_muted: bool,
     },
     Error {
         issue: StreamIssue,
@@ -596,6 +668,125 @@ impl MediaHeader {
             width,
             height,
         })
+    }
+}
+
+/// 16-byte header prefixed to every `MemberService::DesktopStreamAudio` stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AudioStreamHeader {
+    pub session_id: u64,
+    pub audio_epoch: u64,
+}
+
+impl AudioStreamHeader {
+    pub fn encode(self) -> io::Result<[u8; AUDIO_HEADER_BYTES]> {
+        if self.session_id == 0 || self.audio_epoch == 0 {
+            return Err(invalid(
+                "desktop audio header requires non-zero session and epoch",
+            ));
+        }
+        let mut bytes = [0u8; AUDIO_HEADER_BYTES];
+        bytes[..8].copy_from_slice(&self.session_id.to_be_bytes());
+        bytes[8..16].copy_from_slice(&self.audio_epoch.to_be_bytes());
+        Ok(bytes)
+    }
+
+    pub fn decode(bytes: &[u8; AUDIO_HEADER_BYTES]) -> io::Result<Self> {
+        let session_id = u64::from_be_bytes(bytes[..8].try_into().unwrap());
+        let audio_epoch = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
+        if session_id == 0 || audio_epoch == 0 {
+            return Err(invalid(
+                "desktop audio header requires non-zero session and epoch",
+            ));
+        }
+        Ok(Self {
+            session_id,
+            audio_epoch,
+        })
+    }
+}
+
+/// One framed Opus packet or silence heartbeat sent on `MemberService::DesktopStreamAudio`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AudioFrame {
+    pub seq: u32,
+    pub timestamp_us: u64,
+    pub flags: u8,
+    pub payload: Vec<u8>,
+}
+
+impl AudioFrame {
+    pub fn opus(seq: u32, timestamp_us: u64, payload: Vec<u8>) -> Self {
+        Self {
+            seq,
+            timestamp_us,
+            flags: 0,
+            payload,
+        }
+    }
+
+    pub fn silence_heartbeat(seq: u32, timestamp_us: u64) -> Self {
+        Self {
+            seq,
+            timestamp_us,
+            flags: AUDIO_FLAG_SILENCE_HEARTBEAT,
+            payload: Vec::new(),
+        }
+    }
+
+    pub fn is_silence_heartbeat(&self) -> bool {
+        (self.flags & AUDIO_FLAG_SILENCE_HEARTBEAT) != 0
+    }
+
+    pub fn is_discontinuity(&self) -> bool {
+        (self.flags & AUDIO_FLAG_DISCONTINUITY) != 0
+    }
+
+    pub fn validate(&self) -> io::Result<()> {
+        if (self.flags & !AUDIO_FLAGS_VALID_MASK) != 0 {
+            return Err(invalid("unknown desktop audio frame flags"));
+        }
+        if self.is_silence_heartbeat() {
+            if !self.payload.is_empty() {
+                return Err(invalid("desktop audio silence heartbeat must have empty payload"));
+            }
+            return Ok(());
+        }
+        if !(1..=MAX_AUDIO_FRAME_BYTES).contains(&self.payload.len()) {
+            return Err(invalid("desktop audio frame payload length out of range"));
+        }
+        Ok(())
+    }
+
+    pub fn encode_header(&self) -> io::Result<[u8; AUDIO_FRAME_HEADER_BYTES]> {
+        self.validate()?;
+        let mut header = [0u8; AUDIO_FRAME_HEADER_BYTES];
+        header[..2].copy_from_slice(&(self.payload.len() as u16).to_be_bytes());
+        header[2..6].copy_from_slice(&self.seq.to_be_bytes());
+        header[6..14].copy_from_slice(&self.timestamp_us.to_be_bytes());
+        header[14] = self.flags;
+        Ok(header)
+    }
+
+    pub fn decode_header(bytes: &[u8; AUDIO_FRAME_HEADER_BYTES]) -> io::Result<(u32, u64, u8, usize)> {
+        let length = u16::from_be_bytes(bytes[..2].try_into().unwrap()) as usize;
+        let seq = u32::from_be_bytes(bytes[2..6].try_into().unwrap());
+        let timestamp_us = u64::from_be_bytes(bytes[6..14].try_into().unwrap());
+        let flags = bytes[14];
+        if (flags & !AUDIO_FLAGS_VALID_MASK) != 0 {
+            return Err(invalid("unknown desktop audio frame flags"));
+        }
+        let is_silence = (flags & AUDIO_FLAG_SILENCE_HEARTBEAT) != 0;
+        if is_silence {
+            if length != 0 {
+                return Err(invalid("desktop audio silence heartbeat must have empty payload"));
+            }
+            return Ok((seq, timestamp_us, flags, 0));
+        }
+        if !(1..=MAX_AUDIO_FRAME_BYTES).contains(&length) {
+            return Err(invalid("desktop audio frame payload length out of range"));
+        }
+        Ok((seq, timestamp_us, flags, length))
     }
 }
 
@@ -900,6 +1091,48 @@ pub(crate) async fn read_media_frame(input: &mut DataReader) -> io::Result<Optio
     }))
 }
 
+pub(crate) async fn write_audio_header(
+    out: &mut DataWriter,
+    header: &AudioStreamHeader,
+) -> io::Result<()> {
+    let bytes = header.encode()?;
+    out.write_raw(&bytes).await
+}
+
+pub(crate) async fn read_audio_header(input: &mut DataReader) -> io::Result<AudioStreamHeader> {
+    let mut bytes = [0u8; AUDIO_HEADER_BYTES];
+    input.read_raw_exact(&mut bytes).await?;
+    AudioStreamHeader::decode(&bytes)
+}
+
+pub(crate) async fn write_audio_frame(out: &mut DataWriter, frame: &AudioFrame) -> io::Result<()> {
+    let header = frame.encode_header()?;
+    out.write_raw(&header).await?;
+    if !frame.payload.is_empty() {
+        out.write_raw(&frame.payload).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) async fn read_audio_frame(input: &mut DataReader) -> io::Result<Option<AudioFrame>> {
+    let mut header = [0u8; AUDIO_FRAME_HEADER_BYTES];
+    if !input.read_raw_or_eof(&mut header).await? {
+        return Ok(None);
+    }
+    let (seq, timestamp_us, flags, length) = AudioFrame::decode_header(&header)?;
+    let mut payload = vec![0u8; length];
+    if length > 0 {
+        input.read_raw_exact(&mut payload).await?;
+    }
+    Ok(Some(AudioFrame {
+        seq,
+        timestamp_us,
+        flags,
+        payload,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -938,6 +1171,9 @@ mod tests {
                 displays: Vec::new(),
                 active_display_id: None,
                 mode_notice: None,
+                audio_state: AudioHostState::ProcessLoopback,
+                audio_epoch: 1,
+                host_muted: true,
             };
             assert_eq!(validate_host_ready(42, codec, &wire).unwrap(), ready);
             assert_eq!(ready.backend.implementation_name(codec), name);
@@ -1010,9 +1246,15 @@ mod tests {
             displays: Vec::new(),
             active_display_id: None,
             mode_notice: None,
+            audio_state: AudioHostState::Unavailable,
+            audio_epoch: 0,
+            host_muted: false,
         };
+        assert_eq!(PROTOCOL_VERSION, 2);
         assert!(validate_host_ready(7, Codec::Hevc, &ready).is_err());
         assert!(validate_host_ready(8, Codec::Av1, &ready).is_err());
+        let v1_version = HostReady { version: 1, ..ready.clone() };
+        assert!(validate_host_ready(7, Codec::Av1, &v1_version).is_err());
         let bad_version = HostReady { version: 99, ..ready.clone() };
         assert!(validate_host_ready(7, Codec::Av1, &bad_version).is_err());
         let bad_epoch = HostReady { media_epoch: 0, ..ready.clone() };

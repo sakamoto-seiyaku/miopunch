@@ -31,7 +31,7 @@ pub(crate) async fn browser_bootstrap(
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub(crate) enum MemberService {
     Ping = 0,
@@ -50,6 +50,7 @@ pub(crate) enum MemberService {
     LinkThroughputChannel = 13,
     ClipboardFileChannel = 14,
     DesktopStreamMedia = 15,
+    DesktopStreamAudio = 16,
 }
 
 impl MemberService {
@@ -108,6 +109,7 @@ impl MemberService {
             13 => Some(Self::LinkThroughputChannel),
             14 => Some(Self::ClipboardFileChannel),
             15 => Some(Self::DesktopStreamMedia),
+            16 => Some(Self::DesktopStreamAudio),
             _ => Self::ALL.into_iter().find(|service| *service as u8 == tag),
         }
     }
@@ -133,10 +135,24 @@ impl MemberService {
         )
     }
 
+    pub(crate) const fn is_realtime(self) -> bool {
+        matches!(
+            self,
+            Self::DesktopInput
+                | Self::DesktopStream
+                | Self::DesktopStreamMedia
+                | Self::DesktopStreamAudio
+        )
+    }
+
     pub(crate) fn send_priority(self) -> i32 {
         match self {
             Self::DesktopStream => 2,
-            Self::Ping | Self::Terminal | Self::DesktopInput | Self::TerminalChannel => 1,
+            Self::Ping
+            | Self::Terminal
+            | Self::DesktopInput
+            | Self::TerminalChannel
+            | Self::DesktopStreamAudio => 1,
             Self::Files
             | Self::Clipboard
             | Self::TcpForward
@@ -175,6 +191,7 @@ impl MemberService {
             Self::LinkThroughput | Self::LinkThroughputChannel => b"miopunch/link-throughput/1",
             Self::DesktopStream => b"miopunch/desktop-stream/1",
             Self::DesktopStreamMedia => b"miopunch/desktop-stream-media/1",
+            Self::DesktopStreamAudio => b"miopunch/desktop-stream-audio/1",
         }
     }
 }
@@ -409,6 +426,48 @@ pub(crate) mod tests {
             assert!(interactive.streams().0.priority().unwrap() > bulk);
             assert!(remote_interactive.streams().0.priority().unwrap() > bulk);
         }
+        tokio::join!(client_endpoint.close(), server_endpoint.close());
+    }
+
+    #[tokio::test]
+    async fn desktop_stream_channels_enforce_strict_priority_ordering() {
+        assert_eq!(MemberService::from_tag(16), Some(MemberService::DesktopStreamAudio));
+        assert!(MemberService::DesktopStream.is_realtime());
+        assert!(MemberService::DesktopStreamAudio.is_realtime());
+        assert!(MemberService::DesktopStreamMedia.is_realtime());
+        assert!(!MemberService::Files.is_realtime());
+
+        let (client_endpoint, server_endpoint, client, server) =
+            pair_with_receive_window(None).await;
+
+        let mut control = MemberService::DesktopStream.open(&client).await.unwrap();
+        let (control_service, mut remote_control) =
+            MemberService::accept(server.incoming_bi().await.unwrap(), IO)
+                .await
+                .unwrap();
+        assert!(control_service == MemberService::DesktopStream);
+
+        let mut audio = MemberService::DesktopStreamAudio.open(&client).await.unwrap();
+        let (audio_service, mut remote_audio) =
+            MemberService::accept(server.incoming_bi().await.unwrap(), IO)
+                .await
+                .unwrap();
+        assert!(audio_service == MemberService::DesktopStreamAudio);
+
+        let mut video = MemberService::DesktopStreamMedia.open(&client).await.unwrap();
+        let (video_service, mut remote_video) =
+            MemberService::accept(server.incoming_bi().await.unwrap(), IO)
+                .await
+                .unwrap();
+        assert!(video_service == MemberService::DesktopStreamMedia);
+
+        assert_eq!(control.streams().0.priority().unwrap(), 2);
+        assert_eq!(remote_control.streams().0.priority().unwrap(), 2);
+        assert_eq!(audio.streams().0.priority().unwrap(), 1);
+        assert_eq!(remote_audio.streams().0.priority().unwrap(), 1);
+        assert_eq!(video.streams().0.priority().unwrap(), 0);
+        assert_eq!(remote_video.streams().0.priority().unwrap(), 0);
+
         tokio::join!(client_endpoint.close(), server_endpoint.close());
     }
 

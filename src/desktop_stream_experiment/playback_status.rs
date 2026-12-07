@@ -3,14 +3,17 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+#[cfg(windows)]
 use tokio_util::sync::CancellationToken;
 
 use crate::path_selection::MemberPathKind;
 
 use super::{
-    Codec, DisplayTopology, EncoderBackend, MediaResetReason, StreamIssue, ViewerPhase,
-    ViewerStatus,
+    AudioHostState, Codec, DisplayTopology, EncoderBackend, MediaResetReason, StreamIssue,
+    ViewerPhase, ViewerStatus, clamp_audio_volume_percent,
 };
+
+pub type PlaybackSnapshot = ViewerStatus;
 
 #[derive(Default)]
 struct Playback {
@@ -46,6 +49,7 @@ impl PlaybackStatus {
         snapshot
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn transition(
         &self,
         phase: ViewerPhase,
@@ -53,29 +57,92 @@ impl PlaybackStatus {
         issue: Option<StreamIssue>,
     ) {
         let mut state = self.0.lock().unwrap();
+        let reset_session = matches!(phase, ViewerPhase::Closed | ViewerPhase::Connecting);
         state.status = ViewerStatus {
             phase,
             codec,
             last_issue: issue.or(state.status.last_issue),
             last_issue_at: issue.map(|_| Instant::now()).or(state.status.last_issue_at),
-            displays: if matches!(phase, ViewerPhase::Closed | ViewerPhase::Connecting) {
+            displays: if reset_session {
                 DisplayTopology::default()
             } else {
                 state.status.displays.clone()
             },
-            media_resets: if matches!(phase, ViewerPhase::Closed | ViewerPhase::Connecting) {
+            media_resets: if reset_session {
                 0
             } else {
                 state.status.media_resets
             },
+            audio_state: if reset_session {
+                AudioHostState::Unavailable
+            } else {
+                state.status.audio_state
+            },
+            audio_bitrate_kbps: if reset_session {
+                0
+            } else {
+                state.status.audio_bitrate_kbps
+            },
+            audio_jitter_ms: if reset_session {
+                0
+            } else {
+                state.status.audio_jitter_ms
+            },
+            audio_underruns: if reset_session {
+                0
+            } else {
+                state.status.audio_underruns
+            },
+            audio_resets: if reset_session {
+                0
+            } else {
+                state.status.audio_resets
+            },
+            host_muted: if reset_session {
+                false
+            } else {
+                state.status.host_muted
+            },
+            audio_enabled: state.status.audio_enabled,
+            audio_volume_percent: state.status.audio_volume_percent,
             ..Default::default()
         };
         state.received.clear();
         state.presented.clear();
     }
 
+    pub fn set_audio_state(&self, audio_state: AudioHostState, host_muted: bool) {
+        let mut state = self.0.lock().unwrap();
+        state.status.audio_state = audio_state;
+        state.status.host_muted = host_muted;
+    }
+
+    pub fn set_audio_prefs(&self, audio_enabled: bool, audio_volume_percent: u8) {
+        let mut state = self.0.lock().unwrap();
+        state.status.audio_enabled = audio_enabled;
+        state.status.audio_volume_percent = clamp_audio_volume_percent(audio_volume_percent);
+    }
+
+    pub fn record_audio_reset(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.status.audio_resets = state.status.audio_resets.saturating_add(1);
+    }
+
+    pub fn update_audio_metrics(
+        &self,
+        bitrate_kbps: u32,
+        jitter_ms: u32,
+        underruns: u64,
+    ) {
+        let mut state = self.0.lock().unwrap();
+        state.status.audio_bitrate_kbps = bitrate_kbps;
+        state.status.audio_jitter_ms = jitter_ms;
+        state.status.audio_underruns = underruns;
+    }
+
     /// Counts host-requested media resets that cost video frames
     /// (`SendBacklog` / `KeyframeRequested`); `SettingsChanged` is deliberate.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn media_reset(&self, reason: Option<MediaResetReason>) {
         if matches!(
             reason,
@@ -86,10 +153,12 @@ impl PlaybackStatus {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn displays(&self, topology: DisplayTopology) {
         self.0.lock().unwrap().status.displays = topology;
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn ready(&self, codec: Codec, backend: Option<EncoderBackend>) {
         let mut state = self.0.lock().unwrap();
         state.status.phase = ViewerPhase::WaitingForKeyframe;
@@ -98,6 +167,7 @@ impl PlaybackStatus {
         state.status.encoder_backend = backend;
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn switching_in_session(&self, codec: Codec) {
         let mut state = self.0.lock().unwrap();
         state.status.phase = ViewerPhase::Switching;
@@ -107,6 +177,7 @@ impl PlaybackStatus {
         state.presented.clear();
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn epoch_ready(&self, codec: Codec, backend: Option<EncoderBackend>) {
         let mut state = self.0.lock().unwrap();
         let codec_changed = state.status.codec != Some(codec);
@@ -123,6 +194,7 @@ impl PlaybackStatus {
         state.status.encoder_backend = backend;
     }
 
+    #[cfg(windows)]
     pub(super) fn decoder(&self, codec: Codec, stop: &CancellationToken) {
         let mut state = self.0.lock().unwrap();
         if !stop.is_cancelled() {
@@ -130,12 +202,14 @@ impl PlaybackStatus {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn path(&self, route: Option<MemberPathKind>, rtt_ms: Option<u64>) {
         let mut state = self.0.lock().unwrap();
         state.status.route = route;
         state.status.rtt_ms = rtt_ms;
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn received(&self, size: usize) {
         // Only retain one second of encoded payload measurements.
         let now = Instant::now();
@@ -150,6 +224,7 @@ impl PlaybackStatus {
         state.received.push_back((now, size));
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn presented(&self, decode_started: Instant) {
         let now = Instant::now();
         let mut state = self.0.lock().unwrap();

@@ -477,6 +477,7 @@ mod tests {
             display_id: None,
             client_monitor_size: None,
             constant_fps: false,
+            audio_enabled: true,
         };
         assert_eq!(
             effective_ceiling_kbps(s, 3840, 2160, Some(MemberPathKind::Direct)),
@@ -525,6 +526,7 @@ mod tests {
             display_id: None,
             client_monitor_size: None,
             constant_fps: false,
+            audio_enabled: true,
         };
         let mut rc =
             CongestionRateController::new(settings, 1920, 1080, Some(MemberPathKind::Direct), t0);
@@ -574,6 +576,7 @@ mod tests {
             display_id: None,
             client_monitor_size: None,
             constant_fps: false,
+            audio_enabled: true,
         };
         let mut rc =
             CongestionRateController::new(settings, 1920, 1080, Some(MemberPathKind::Direct), t0);
@@ -682,6 +685,7 @@ mod tests {
             display_id: None,
             client_monitor_size: None,
             constant_fps: false,
+            audio_enabled: true,
         }
     }
 
@@ -777,6 +781,7 @@ mod tests {
             display_id: None,
             client_monitor_size: None,
             constant_fps: false,
+            audio_enabled: true,
         };
         let mut rc =
             CongestionRateController::new(settings, 1920, 1080, Some(MemberPathKind::Direct), t0);
@@ -858,6 +863,7 @@ mod tests {
             display_id: None,
             client_monitor_size: None,
             constant_fps: false,
+            audio_enabled: true,
         };
         rc.on_settings_changed(t1, updated, 1920, 1080, Some(MemberPathKind::Direct));
         assert_eq!(
@@ -913,6 +919,7 @@ mod tests {
             display_id: None,
             client_monitor_size: None,
             constant_fps: false,
+            audio_enabled: true,
         };
         let mut rc =
             CongestionRateController::new(settings, 1920, 1080, Some(MemberPathKind::Direct), t0);
@@ -968,6 +975,7 @@ mod tests {
             display_id: None,
             client_monitor_size: None,
             constant_fps: false,
+            audio_enabled: true,
         };
         let mut rc =
             CongestionRateController::new(settings, 1920, 1080, Some(MemberPathKind::Direct), t0);

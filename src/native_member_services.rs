@@ -186,6 +186,7 @@ impl ResourceEndpoint {
                 MemberService::DesktopInput
                     | MemberService::DesktopStream
                     | MemberService::DesktopStreamMedia
+                    | MemberService::DesktopStreamAudio
             )
                 && !gate.member_contact_allowed(target.id)
                 && gate.scoped_guest_contact_allowed(target.id, alpn)
@@ -713,6 +714,7 @@ pub(crate) async fn receive(
                             MemberService::DesktopInput => { let _ = services.desktop_input.receive(stream, &desktop_datagrams).await; }
                             MemberService::DesktopStream => services.desktop_stream.receive(stream).await,
                             MemberService::DesktopStreamMedia => services.desktop_stream.receive_media(stream).await,
+                            MemberService::DesktopStreamAudio => services.desktop_stream.receive_audio(stream).await,
                             MemberService::LinkThroughputChannel => services.link_probes.serve_channel(stream).await,
                             MemberService::Ping | MemberService::LinkThroughput => unreachable!("handled before service stream dispatch"),
                         }

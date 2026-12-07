@@ -978,6 +978,7 @@ mod tests {
                         display_id: None,
                         immersive_keys: false,
                         constant_fps: false,
+                        ..Default::default()
                     };
                     stream.prefs_revision += 1;
                     stream.playback = ViewerStatus {
@@ -1251,6 +1252,7 @@ mod tests {
             display_id: None,
             immersive_keys: true,
             constant_fps: true,
+            ..Default::default()
         };
         let ui = Ui {
             worker: WORKER.get_or_init(|| {

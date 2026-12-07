@@ -680,6 +680,7 @@ async fn desktop_stream_live_update_settings_and_non_blocking_backlog_preserve_c
         display_id: None,
         client_monitor_size: None,
         constant_fps: false,
+        audio_enabled: true,
     };
     let mut view = viewer
         .open_desktop_stream_with_settings_at(host.address(), initial_settings)
@@ -736,6 +737,7 @@ async fn desktop_stream_live_update_settings_and_non_blocking_backlog_preserve_c
         display_id: None,
         client_monitor_size: None,
         constant_fps: false,
+        audio_enabled: true,
     };
     input.update_settings(hevc_settings).await.unwrap();
     assert_eq!(
@@ -848,6 +850,7 @@ async fn desktop_stream_live_update_settings_and_non_blocking_backlog_preserve_c
         display_id: None,
         client_monitor_size: None,
         constant_fps: false,
+        audio_enabled: true,
     };
     input.update_settings(h264_settings).await.unwrap();
     assert_eq!(

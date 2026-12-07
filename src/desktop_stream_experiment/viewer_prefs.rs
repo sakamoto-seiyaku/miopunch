@@ -12,6 +12,29 @@ use tokio::sync::watch;
 use super::{Codec, EncodeResolutionCap, HostDisplayMode, MaxBitrate, StreamSettings, TargetFps};
 
 pub const VIEWER_PREFS_FILE_NAME: &str = "desktop-stream-viewer-prefs.json";
+pub const AUDIO_VOLUME_STEPS: [u8; 4] = [25, 50, 75, 100];
+
+fn default_audio_enabled() -> bool {
+    true
+}
+
+fn default_audio_volume_percent() -> u8 {
+    100
+}
+
+fn default_host_mute_enabled() -> bool {
+    true
+}
+
+/// Clamps any volume percentage to the discrete UI steps `{25, 50, 75, 100}`.
+pub fn clamp_audio_volume_percent(percent: u8) -> u8 {
+    match percent {
+        0..=37 => 25,
+        38..=62 => 50,
+        63..=87 => 75,
+        _ => 100,
+    }
+}
 
 /// Persisted viewer-side desktop stream preferences stored atomically in
 /// `<data_dir>/desktop-stream-viewer-prefs.json`.
@@ -41,6 +64,15 @@ pub struct ViewerPrefs {
     /// static desktop. Off by default.
     #[serde(default)]
     pub constant_fps: bool,
+    /// Whether viewer requests desktop audio from the host (`true` by default).
+    #[serde(default = "default_audio_enabled")]
+    pub audio_enabled: bool,
+    /// Viewer local playback volume clamped to `{25, 50, 75, 100}` (`100` by default).
+    #[serde(default = "default_audio_volume_percent")]
+    pub audio_volume_percent: u8,
+    /// Host-side preference: mute host local playback while a viewer is connected (`true` by default).
+    #[serde(default = "default_host_mute_enabled")]
+    pub host_mute_enabled: bool,
 }
 
 impl Default for ViewerPrefs {
@@ -56,11 +88,19 @@ impl Default for ViewerPrefs {
             display_id: None,
             immersive_keys: false,
             constant_fps: false,
+            audio_enabled: true,
+            audio_volume_percent: 100,
+            host_mute_enabled: true,
         }
     }
 }
 
 impl ViewerPrefs {
+    pub fn normalized(mut self) -> Self {
+        self.audio_volume_percent = clamp_audio_volume_percent(self.audio_volume_percent);
+        self
+    }
+
     pub fn stream_settings(self) -> StreamSettings {
         StreamSettings {
             codec: self.codec,
@@ -71,6 +111,7 @@ impl ViewerPrefs {
             display_id: self.display_id,
             client_monitor_size: None,
             constant_fps: self.constant_fps,
+            audio_enabled: self.audio_enabled,
         }
     }
 
@@ -82,6 +123,7 @@ impl ViewerPrefs {
         self.host_display_mode = settings.host_display_mode;
         self.display_id = settings.display_id;
         self.constant_fps = settings.constant_fps;
+        self.audio_enabled = settings.audio_enabled;
         self
     }
 
@@ -96,13 +138,16 @@ impl ViewerPrefs {
         let Ok(bytes) = fs::read(&path) else {
             return Self::default();
         };
-        serde_json::from_slice(&bytes).unwrap_or_default()
+        serde_json::from_slice::<Self>(&bytes)
+            .unwrap_or_default()
+            .normalized()
     }
 
     /// Persists preferences atomically to `<data_dir>/desktop-stream-viewer-prefs.json`.
     pub fn save(&self, data_dir: &Path) -> io::Result<()> {
         fs::create_dir_all(data_dir)?;
-        let mut bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        let normalized = self.normalized();
+        let mut bytes = serde_json::to_vec_pretty(&normalized).map_err(io::Error::other)?;
         bytes.push(b'\n');
         crate::native_files::write_private_atomic(&Self::path_in(data_dir), &bytes)
     }
@@ -122,6 +167,9 @@ pub enum ViewerPrefsPatch {
     HideFloatingButton(bool),
     ImmersiveKeys(bool),
     ConstantFps(bool),
+    AudioEnabled(bool),
+    AudioVolumePercent(u8),
+    HostMuteEnabled(bool),
 }
 
 impl ViewerPrefsPatch {
@@ -137,6 +185,11 @@ impl ViewerPrefsPatch {
             Self::HideFloatingButton(hide) => prefs.hide_floating_button = hide,
             Self::ImmersiveKeys(enabled) => prefs.immersive_keys = enabled,
             Self::ConstantFps(enabled) => prefs.constant_fps = enabled,
+            Self::AudioEnabled(enabled) => prefs.audio_enabled = enabled,
+            Self::AudioVolumePercent(percent) => {
+                prefs.audio_volume_percent = clamp_audio_volume_percent(percent);
+            }
+            Self::HostMuteEnabled(enabled) => prefs.host_mute_enabled = enabled,
         }
     }
 }
@@ -171,6 +224,7 @@ impl ViewerPrefsStore {
     }
 
     pub fn in_memory(initial: ViewerPrefs) -> Self {
+        let initial = initial.normalized();
         let (tx, _) = watch::channel((0, initial));
         Self {
             inner: Arc::new(Mutex::new(ViewerPrefsStoreInner {
@@ -202,6 +256,7 @@ impl ViewerPrefsStore {
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         let mut next = guard.prefs;
         mutate(&mut next);
+        next = next.normalized();
         if next == guard.prefs {
             return Ok((guard.rev, guard.prefs));
         }
@@ -220,6 +275,33 @@ impl ViewerPrefsStore {
 
     pub fn set(&self, next: ViewerPrefs) -> io::Result<(u64, ViewerPrefs)> {
         self.update(|prefs| *prefs = next)
+    }
+
+    /// Viewer audio toggle (persisted and synchronized over wire via `StreamSettings`).
+    pub fn audio_enabled(&self) -> bool {
+        self.current().audio_enabled
+    }
+
+    pub fn set_audio_enabled(&self, enabled: bool) -> io::Result<(u64, ViewerPrefs)> {
+        self.apply_patch(ViewerPrefsPatch::AudioEnabled(enabled))
+    }
+
+    /// Viewer-local playback volume percentage clamped to `{25, 50, 75, 100}` (never sent on wire).
+    pub fn audio_volume_percent(&self) -> u8 {
+        self.current().audio_volume_percent
+    }
+
+    pub fn set_audio_volume_percent(&self, percent: u8) -> io::Result<(u64, ViewerPrefs)> {
+        self.apply_patch(ViewerPrefsPatch::AudioVolumePercent(percent))
+    }
+
+    /// Host-local mute-while-sharing toggle (never sent on wire).
+    pub fn host_mute_enabled(&self) -> bool {
+        self.current().host_mute_enabled
+    }
+
+    pub fn set_host_mute_enabled(&self, enabled: bool) -> io::Result<(u64, ViewerPrefs)> {
+        self.apply_patch(ViewerPrefsPatch::HostMuteEnabled(enabled))
     }
 }
 
@@ -256,6 +338,9 @@ mod tests {
             host_display_mode: HostDisplayMode::UseClient,
             display_id: Some(2),
             constant_fps: true,
+            audio_enabled: false,
+            audio_volume_percent: 50,
+            host_mute_enabled: false,
         };
         first.save(dir.path()).expect("save first prefs");
         assert_eq!(ViewerPrefs::load(dir.path()), first);
@@ -271,6 +356,9 @@ mod tests {
             host_display_mode: HostDisplayMode::KeepHost,
             display_id: None,
             constant_fps: false,
+            audio_enabled: true,
+            audio_volume_percent: 75,
+            host_mute_enabled: true,
         };
         second.save(dir.path()).expect("overwrite prefs atomically");
         assert_eq!(ViewerPrefs::load(dir.path()), second);
@@ -384,5 +472,74 @@ mod tests {
         assert_eq!(current.codec, Codec::Hevc);
         assert!(current.immersive_keys);
         assert!(!current.vsync);
+    }
+
+    #[test]
+    fn audio_prefs_defaults_clamping_and_persistence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let defaults = ViewerPrefs::default();
+        assert!(defaults.audio_enabled);
+        assert_eq!(defaults.audio_volume_percent, 100);
+        assert!(defaults.host_mute_enabled);
+        assert!(defaults.stream_settings().audio_enabled);
+
+        assert_eq!(clamp_audio_volume_percent(0), 25);
+        assert_eq!(clamp_audio_volume_percent(25), 25);
+        assert_eq!(clamp_audio_volume_percent(37), 25);
+        assert_eq!(clamp_audio_volume_percent(38), 50);
+        assert_eq!(clamp_audio_volume_percent(50), 50);
+        assert_eq!(clamp_audio_volume_percent(63), 75);
+        assert_eq!(clamp_audio_volume_percent(75), 75);
+        assert_eq!(clamp_audio_volume_percent(88), 100);
+        assert_eq!(clamp_audio_volume_percent(255), 100);
+
+        fs::write(
+            dir.path().join(VIEWER_PREFS_FILE_NAME),
+            r#"{"audio_enabled":false,"audio_volume_percent":64,"host_mute_enabled":false}"#,
+        )
+        .expect("write audio prefs");
+        let loaded = ViewerPrefs::load(dir.path());
+        assert!(!loaded.audio_enabled);
+        assert_eq!(loaded.audio_volume_percent, 75);
+        assert!(!loaded.host_mute_enabled);
+        assert!(!loaded.stream_settings().audio_enabled);
+
+        let store = ViewerPrefsStore::open(dir.path().to_path_buf());
+        let (_rev, saved) = store
+            .apply_patch(ViewerPrefsPatch::AudioVolumePercent(12))
+            .expect("patch volume");
+        assert_eq!(saved.audio_volume_percent, 25);
+        let (_rev, saved) = store
+            .apply_patch(ViewerPrefsPatch::AudioEnabled(true))
+            .expect("patch audio_enabled");
+        assert!(saved.audio_enabled);
+        let (_rev, saved) = store
+            .apply_patch(ViewerPrefsPatch::HostMuteEnabled(true))
+            .expect("patch host_mute_enabled");
+        assert!(saved.host_mute_enabled);
+        assert_eq!(ViewerPrefs::load(dir.path()), saved);
+
+        // Local-only prefs (`audio_volume_percent`, `host_mute_enabled`) are preserved
+        // when applying wire `StreamSettings`, while wire `audio_enabled` updates cleanly.
+        let mut wire_settings = saved.stream_settings();
+        assert!(wire_settings.audio_enabled);
+        wire_settings.audio_enabled = false;
+        let merged = saved.with_stream_settings(wire_settings);
+        assert!(!merged.audio_enabled);
+        assert_eq!(merged.audio_volume_percent, 25);
+        assert!(merged.host_mute_enabled);
+
+        // Store convenience getters/setters persist clamped values across restarts.
+        store.set_audio_enabled(false).expect("disable audio");
+        store
+            .set_audio_volume_percent(63)
+            .expect("clamp volume to 75");
+        store
+            .set_host_mute_enabled(false)
+            .expect("disable host mute");
+        let reloaded = ViewerPrefsStore::open(dir.path().to_path_buf());
+        assert!(!reloaded.audio_enabled());
+        assert_eq!(reloaded.audio_volume_percent(), 75);
+        assert!(!reloaded.host_mute_enabled());
     }
 }
