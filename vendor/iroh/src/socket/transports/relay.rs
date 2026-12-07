@@ -27,6 +27,8 @@ mod actor;
 pub(crate) use self::actor::{
     Config as RelayActorConfig, HomeRelayWatch, RelayConnectionFailure, RelayConnectionState,
 };
+#[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+pub use self::actor::verify_relay_send_route_does_not_substitute_other_active_relay;
 use self::actor::{
     RelayActor, RelayActorMessage, RelayRecvDatagram, RelaySendItem, RelaySendRoute,
 };

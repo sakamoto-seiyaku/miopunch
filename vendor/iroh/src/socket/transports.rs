@@ -28,6 +28,8 @@ pub(crate) mod custom;
 #[cfg(not(wasm_browser))]
 mod ip;
 mod relay;
+#[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+pub use self::relay::verify_relay_send_route_does_not_substitute_other_active_relay;
 
 use custom::{CustomEndpoint, CustomSender, CustomTransport};
 

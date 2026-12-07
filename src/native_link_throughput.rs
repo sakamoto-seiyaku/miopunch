@@ -1219,7 +1219,7 @@ impl NativeClient {
                     }
                 }
                 (m, ControlReply::TcpOffer { port, token, local_direct_ips }) if m.is_raw_tcp() => {
-                    let Some(sockets) = race_cancel(
+                    let Some(sockets) = await_raw_tcp_connect(
                         &cancel,
                         open_raw_tcp_streams(
                             &connection,
@@ -1230,9 +1230,12 @@ impl NativeClient {
                             Some(&interfaces),
                         ),
                     )
-                    .await
-                    .map_err(|detail| (Failure::TcpUnreachable, Some(detail)))?
+                    .await?
                     else {
+                        result.detail = Some(
+                            "裸 TCP 建连未完成即手动停止（对端可能位于 NAT 或防火墙后不可直连）"
+                                .into(),
+                        );
                         return Ok((0, 0, LinkThroughputStopReason::ManualStop));
                     };
                     for socket in sockets {
@@ -1487,6 +1490,15 @@ impl NativeClient {
 
         result
     }
+}
+
+async fn await_raw_tcp_connect<T>(
+    cancel: &CancellationToken,
+    fut: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<Option<T>, (LinkThroughputFailure, Option<String>)> {
+    race_cancel(cancel, fut)
+        .await
+        .map_err(|detail| (LinkThroughputFailure::TcpUnreachable, Some(detail)))
 }
 
 async fn race_cancel<T, E>(
@@ -2343,5 +2355,23 @@ mod tests {
         // Simulate a higher watermark already reported and confirm elapsed_ms never decreases.
         run.last_elapsed_ms.store(later + 500, Ordering::Release);
         assert!(run.elapsed_ms() >= later + 500);
+    }
+
+    #[tokio::test]
+    async fn raw_tcp_cancelled_before_connect_completes_returns_manual_stop_sentinel() {
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            trigger.cancel();
+        });
+        let connected =
+            await_raw_tcp_connect(&cancel, std::future::pending::<Result<Vec<TcpStream>, String>>())
+                .await
+                .expect("manual stop during hanging raw TCP connect must preserve ManualStop");
+        assert!(
+            connected.is_none(),
+            "expected None sentinel so caller records ManualStop with diagnostic detail"
+        );
     }
 }

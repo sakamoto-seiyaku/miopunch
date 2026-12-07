@@ -1,10 +1,10 @@
 # 路径资格、维护与换路
 
-路径先满足当前许可、健康和真实回程验证，再参与比较。融合端点统一判定地址作用域（`Address scope`）：`PrivateLan`（非虚拟隧道的物理或桥接内网，其中具备默认网关的主用内网接口排在本机无默认网关虚拟网桥 `vEthernet`／`docker0`／`VMnet` 之前，后者仅在对端同子网时优先匹配）、`Public`（全球单播 IPv4／IPv6）与 `Overlay`（`100.64.0.0/10` 及系统特征为 TUN／TAP／PPP／WireGuard／Tailscale／企业 VPN 等虚拟隧道上的私有地址）；禁止对外广播未指定（`0.0.0.0`／`::`）、回环、`169.254.0.0/16` 与基准／Fake-IP 段 `198.18.0.0/15`。UDP 与 TCP 共享同一份本地接口过滤视图，候选探测按 `PrivateLan → Public → Overlay` 排序，且仅打通 `Overlay` 或直连 `TCP` 不会停止对物理 `PrivateLan` UDP 候选的探测。
+路径先满足当前许可、健康和真实回程验证，再参与比较。融合端点统一判定地址作用域（`Address scope`）：`PrivateLan`（非虚拟隧道的物理或桥接内网，其中具备默认网关的主用内网接口排在本机无默认网关虚拟网桥 `vEthernet`／`docker0`／`VMnet` 之前，后者仅在对端同子网时优先匹配）、`Public`（全球单播 IPv4／IPv6）与 `Overlay`（`100.64.0.0/10` 及系统特征为 TUN／TAP／PPP／WireGuard／Tailscale／企业 VPN 等虚拟隧道上的私有地址）；禁止对外广播未指定（`0.0.0.0`／`::`）、回环、`169.254.0.0/16` 与基准／Fake-IP 段 `198.18.0.0/15`。UDP 与 TCP 共享同一份本地接口过滤视图，候选探测按 `PrivateLan → Public → Overlay` 排序（其中与对端不同子网的本机虚拟网桥 `vEthernet`／`docker0`／`VMnet` 排在 `Public` 之后、`Overlay` 之前，避免首轮挤占公网 UDP 探测名额），且仅打通 `Overlay` 或直连 `TCP` 不会停止对物理 `PrivateLan` UDP 候选的探测。
 
 默认 Quality 优先合格直连；原生 UDP 直连、原生 TCP 直连承载与 WebRTC 直连同属主档，成员中继与 iroh relay 同属备用档，中继向健康直连升级或直连失联向中继／健康备路回落均零冷却立即切换。直连内部先按地址作用域 `PrivateLan > Public > Overlay` 偏好；同一作用域内健康时优先原生 UDP（验证通过且稳定无丢包的物理内网 UDP 可平滑接替先建连的同作用域 TCP，无需大额基线差），同时保留 IPv6 的 3 ms 基线偏好，并在公网（`Public`）下保留直连 TCP 与原生 UDP 同档救场能力。主路与按流分路均按未满载同路径基线 `min_rtt` 比较，不因满载排队延迟波动而频繁切路；对证实劣化的具体路径施加按路径指数退避（接入网络变化或发现全新路径时立即清零，不因备用路径暂缺新鲜 ACK 而误清）。
 
-共享成员会话实行双端主路径协同（`Primary-path coordination`）：确定性 `Client` 侧选定主路径并通告 `PATH_STATUS_AVAILABLE`，`Server` 侧在该路径本端获准且健康时镜像同一 `PathId`；任一端在自身发送方向检测到连续 PTO、重度丢包或严重排队膨胀时，零冷却立即切换至健康路径并反通告 `PATH_STATUS_BACKUP`，驱动对端同步退避并收敛至同一健康路径。显式 PreferRelay 且首选中继健康时，直连可作备路，不强制搬走业务。已取得合格数据路径即可交付获准业务，不等待其余探测。
+共享成员会话实行双端主路径协同（`Primary-path coordination`）：确定性 `Client` 侧选定主路径并通告 `PATH_STATUS_AVAILABLE`，`Server` 侧在该路径本端获准且健康时镜像同一 `PathId`；任一端在自身发送方向检测到连续 PTO，或在存在健康同档或更优作用域直连备路时检测到重度丢包或严重排队膨胀，零冷却立即切换至健康路径并反通告 `PATH_STATUS_BACKUP`，驱动对端同步退避并收敛至同一健康路径；当仅剩中继或更低作用域 `Overlay` 备路时，仅真实停滞（连续 PTO）触发回落，避免上行拥塞导致唯一公网直连退守中继。显式 PreferRelay 且首选中继健康时，直连可作备路，不强制搬走业务。已取得合格数据路径即可交付获准业务，不等待其余探测。
 
 ## 绑定属于原连接
 

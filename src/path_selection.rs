@@ -540,12 +540,22 @@ fn evaluate_member_fusion(
             now,
             current.remote_status == Some(PathStatus::Available),
         );
-        // Compare against ANY non-suspect, non-degraded peer path (including healthy relays),
-        // so a sole direct path suffering severe queue bloat can escape to a healthy relay.
-        let best_peer_rtt = candidates
+        // Congestion-based escape (`severe_loss` / `extreme_bloat`) is ONLY meaningful when
+        // another healthy DIRECT path of the same or better physical scope exists (e.g. Public
+        // Direct TCP bypassing ISP UDP QoS, or a PrivateLan sibling). On a sole physical direct
+        // path whose only fallbacks are worse-scope Overlay or Relay, uplink congestion/bufferbloat
+        // happens on the access link itself: demoting to Overlay/Relay traps traffic on a slower
+        // path for the 30s+ backoff window without relieving the bottleneck. True stalls
+        // (`pto_level >= 2`) still escape immediately.
+        let best_direct_peer_rtt = candidates
             .iter()
             .filter(|c| {
                 c.path_id != current.path_id
+                    && c.is_direct
+                    && match (c.address_scope, current.address_scope) {
+                        (Some(cand_scope), Some(cur_scope)) => cand_scope <= cur_scope,
+                        _ => true,
+                    }
                     && !c.is_suspect
                     && !conn
                         .paths
@@ -554,6 +564,7 @@ fn evaluate_member_fusion(
             })
             .map(|c| c.rtt)
             .min();
+        let has_healthy_direct_alt = best_direct_peer_rtt.is_some();
         if let Some(entry) = conn.paths.get_mut(&current.path_id)
             && now.saturating_duration_since(entry.last_sample_at)
                 >= DEGRADATION_SAMPLE_MIN_INTERVAL
@@ -577,15 +588,17 @@ fn evaluate_member_fusion(
                     // Hard PTO burst: zero extra wait, immediately demote so traffic escapes.
                     entry.mark_degraded(now);
                 } else if delta_tx >= DEGRADATION_MIN_TX_DATAGRAMS || pto_level >= 2 {
-                    let severe_loss = delta_lost >= DEGRADATION_MIN_LOST_PACKETS
+                    let severe_loss = has_healthy_direct_alt
+                        && delta_lost >= DEGRADATION_MIN_LOST_PACKETS
                         && delta_lost.saturating_mul(DEGRADATION_LOSS_NUMERATOR) >= delta_tx
                         && (delta_genuine_cong >= 2 || pto_level >= 1);
                     let pto_stall = pto_level >= 2;
-                    let extreme_bloat = current.rtt >= DEGRADATION_BLOAT_FLOOR
-                        && current.rtt >= current.baseline_rtt.saturating_mul(4)
-                        && best_peer_rtt.is_some_and(|peer_rtt| {
-                            peer_rtt.saturating_add(DEGRADATION_BLOAT_PEER_MARGIN) <= current.rtt
-                        });
+                    let extreme_bloat = best_direct_peer_rtt.is_some_and(|peer_rtt| {
+                        current.rtt >= DEGRADATION_BLOAT_FLOOR
+                            && current.rtt >= current.baseline_rtt.saturating_mul(4)
+                            && peer_rtt.saturating_add(DEGRADATION_BLOAT_PEER_MARGIN)
+                                <= current.rtt
+                    });
 
                     if severe_loss || pto_stall || extreme_bloat {
                         entry.bad_streak = entry.bad_streak.saturating_add(1);
@@ -1996,10 +2009,11 @@ mod member_fusion_selector_tests {
         // followed by the fastest healthy public TCP path to fill Top-4.
         assert_eq!(d.stream_indices, vec![0, 3, 5, 1]);
 
-        // Sole direct path suffering extreme queue bloat escapes with 0 cooldown to healthy relay.
+        // Bloated direct UDP escapes with 0 cooldown to a healthy direct alternative (e.g. Direct TCP),
+        // while a stalled (sustained PTO) sole direct path escapes to a healthy relay.
         let mut bloated = make_candidate(0, 10, pub_b, false, 10, 10);
         bloated.is_current = true;
-        let relay = make_relay(1, 1, 25);
+        let direct_tcp = make_candidate(1, 11, pub_b, true, 25, 25);
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem,
@@ -2008,7 +2022,7 @@ mod member_fusion_selector_tests {
                 Some(true),
                 false,
                 t0,
-                &[bloated.clone(), relay.clone()],
+                &[bloated.clone(), direct_tcp.clone()],
             )
             .switch_to,
             None
@@ -2024,13 +2038,55 @@ mod member_fusion_selector_tests {
                 Some(true),
                 false,
                 t0 + Duration::from_secs(step),
-                &[bloated.clone(), relay.clone()],
+                &[bloated.clone(), direct_tcp.clone()],
             );
             if step == 3 {
                 escaped = res.switch_to;
             }
         }
-        assert_eq!(escaped, Some(1), "bloated sole direct must escape to healthy relay");
+        assert_eq!(
+            escaped,
+            Some(1),
+            "bloated direct UDP must escape to healthy direct TCP alternative"
+        );
+
+        let mut stalled = make_candidate(0, 20, pub_b, false, 10, 10);
+        stalled.is_current = true;
+        let relay = make_relay(1, 1, 25);
+        assert_eq!(
+            evaluate_member_fusion(
+                &mut mem,
+                82,
+                0,
+                Some(true),
+                false,
+                t0,
+                &[stalled.clone(), relay.clone()],
+            )
+            .switch_to,
+            None
+        );
+        let mut relay_escaped = None;
+        for step in 1..=3u64 {
+            stalled.pto_count = 2;
+            let res = evaluate_member_fusion(
+                &mut mem,
+                82,
+                0,
+                Some(true),
+                false,
+                t0 + Duration::from_secs(step),
+                &[stalled.clone(), relay.clone()],
+            );
+            if step == 3 {
+                relay_escaped = res.switch_to;
+            }
+        }
+        assert_eq!(
+            relay_escaped,
+            Some(1),
+            "stalled sole direct path (sustained PTO) must escape to healthy relay"
+        );
     }
 
     #[test]
@@ -2248,6 +2304,74 @@ mod member_fusion_selector_tests {
         assert_eq!(
             mem.connections[&92].paths[&50].degrade_count, 1,
             "already-degraded path must not re-escalate degrade_count on every tick"
+        );
+    }
+
+    #[test]
+    fn sole_public_udp_does_not_fall_back_to_relay_on_congestion_or_bloat() {
+        let mut mem = MemberFusionMemory::default();
+        let t0 = Instant::now();
+        let pub_ip = IpAddr::V4(Ipv4Addr::new(112, 97, 81, 20));
+
+        // Path 1 is the sole live direct physical public UDP path; Path 7 is a worse-scope
+        // Overlay tunnel (e.g. OpenConnect/Tailscale) and Path 0 is a 350ms relay.
+        let mut udp = make_candidate(0, 1, pub_ip, false, 20, 20);
+        udp.is_current = true;
+        udp.tx_datagrams = 100;
+        let overlay = make_candidate(1, 7, IpAddr::V4(Ipv4Addr::new(100, 64, 10, 8)), false, 35, 35);
+        let mut relay = make_candidate(2, 0, pub_ip, false, 350, 350);
+        relay.is_direct = false;
+
+        let d0 = evaluate_member_fusion(
+            &mut mem,
+            95,
+            0,
+            Some(true),
+            false,
+            t0,
+            &[udp.clone(), overlay.clone(), relay.clone()],
+        );
+        assert_eq!(d0.switch_to, None);
+
+        // Mobile cellular uplink saturation: sustained 10% loss + genuine congestion events + 250ms bloat,
+        // while pto_count stays 0 (path is alive and transferring bulk traffic).
+        // With only worse-scope Overlay + Relay as fallback, severe_loss / extreme_bloat must NOT demote.
+        for tick in 1..=5 {
+            udp.tx_datagrams += 200;
+            udp.lost_packets += 20;
+            udp.genuine_congestion_events += 3;
+            udp.rtt = Duration::from_millis(550);
+            udp.pto_count = 0;
+            let d = evaluate_member_fusion(
+                &mut mem,
+                95,
+                0,
+                Some(true),
+                false,
+                t0 + Duration::from_secs(tick),
+                &[udp.clone(), overlay.clone(), relay.clone()],
+            );
+            assert_eq!(
+                d.switch_to, None,
+                "tick {tick}: sole live physical public UDP must NOT fall back to Overlay/Relay on congestion/bloat"
+            );
+        }
+
+        // Hard dead-path blackhole (pto_count >= 3) MUST still escape immediately.
+        udp.pto_count = 3;
+        let d_dead = evaluate_member_fusion(
+            &mut mem,
+            95,
+            0,
+            Some(true),
+            false,
+            t0 + Duration::from_secs(6),
+            &[udp, overlay, relay],
+        );
+        assert_eq!(
+            d_dead.switch_to,
+            Some(1),
+            "hard PTO blackhole on sole physical direct path must still escape immediately"
         );
     }
 }

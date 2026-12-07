@@ -53,6 +53,7 @@ pub use self::remote_state::{
     verify_additional_direct_advances_past_failing_candidate,
     verify_new_ip_path_probe_budget_covers_baseline_upgrade_delay,
     verify_private_lan_anti_starvation_invariants,
+    verify_virtual_bridge_does_not_starve_public_candidate,
 };
 mod remote_state;
 

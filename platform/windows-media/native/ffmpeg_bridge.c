@@ -57,6 +57,7 @@ typedef struct MioEncoder {
     ID3D11DeviceContext *capture_context;
     ID3D11Texture2D *capture_staging;
     ID3D11Texture2D *upload_texture;
+    ID3D11Texture2D *vp_nv12_target;
     int cross_adapter;
     MioHwVendor vendor;
     uint32_t input_width;
@@ -592,7 +593,8 @@ static int convert_texture(MioEncoder *encoder, ID3D11Texture2D *source,
     if (FAILED(hr)) return fail_hr(error, size, "create desktop GPU input view", hr);
 
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC output = {0};
-    if (dst_desc.ArraySize > 1) {
+    ID3D11Texture2D *vp_target = encoder->vp_nv12_target ? encoder->vp_nv12_target : dst_texture;
+    if (!encoder->vp_nv12_target && dst_desc.ArraySize > 1) {
         output.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
         output.Texture2DArray.MipSlice = 0;
         output.Texture2DArray.FirstArraySlice = (UINT)(intptr_t)frame->data[1];
@@ -602,7 +604,7 @@ static int convert_texture(MioEncoder *encoder, ID3D11Texture2D *source,
         output.Texture2D.MipSlice = 0;
     }
     hr = ID3D11VideoDevice_CreateVideoProcessorOutputView(encoder->video_device,
-        (ID3D11Resource *)dst_texture, encoder->processor_enum, &output, &output_view);
+        (ID3D11Resource *)vp_target, encoder->processor_enum, &output, &output_view);
     if (FAILED(hr)) {
         ID3D11VideoProcessorInputView_Release(input_view);
         return fail_hr(error, size, "create NV12 GPU output view", hr);
@@ -614,6 +616,18 @@ static int convert_texture(MioEncoder *encoder, ID3D11Texture2D *source,
     d3d->lock(d3d->lock_ctx);
     hr = ID3D11VideoContext_VideoProcessorBlt(encoder->video_context,
         encoder->processor, output_view, 0, 1, &stream);
+    if (SUCCEEDED(hr) && encoder->vp_nv12_target) {
+        ID3D11DeviceContext_CopySubresourceRegion(
+            d3d->device_context,
+            (ID3D11Resource *)dst_texture,
+            (UINT)(intptr_t)frame->data[1],
+            0,
+            0,
+            0,
+            (ID3D11Resource *)encoder->vp_nv12_target,
+            0,
+            NULL);
+    }
     d3d->unlock(d3d->lock_ctx);
     ID3D11VideoProcessorOutputView_Release(output_view);
     ID3D11VideoProcessorInputView_Release(input_view);
@@ -747,13 +761,36 @@ static MioEncoder *open_encoder_on_device(ID3D11Device *device, const DXGI_ADAPT
     frames->width = width;
     frames->height = height;
     frames->initial_pool_size = (vendor == MIO_HW_VENDOR_INTEL) ? MIO_QSV_POOL_SIZE : 0;
-    ((AVD3D11VAFramesContext *)frames->hwctx)->BindFlags = D3D11_BIND_RENDER_TARGET;
+    /* Intel Iris Xe / Arc D3D11 rejects D3D11_BIND_RENDER_TARGET on arrayed NV12 pools
+     * (E_INVALIDARG / 0x80070057); QSV surface derivation requires decoder/encoder bind flags. */
+    ((AVD3D11VAFramesContext *)frames->hwctx)->BindFlags =
+        (vendor == MIO_HW_VENDOR_INTEL)
+            ? (D3D11_BIND_DECODER | D3D11_BIND_VIDEO_ENCODER)
+            : D3D11_BIND_RENDER_TARGET;
     int result = av_hwframe_ctx_init(encoder->frames);
     if (result < 0) { fail_av(error, size, "initialize D3D11 NV12 frame context", result); goto failed; }
 
     if (create_processor(encoder, fps, error, size) < 0) goto failed;
 
     if (vendor == MIO_HW_VENDOR_INTEL) {
+        /* Intel Iris Xe / Arc allows D3D11_BIND_RENDER_TARGET on single-slice NV12 for
+         * VideoProcessorBlt output, then GPU-to-GPU CopySubresourceRegion feeds the arrayed
+         * D3D11_BIND_DECODER | D3D11_BIND_VIDEO_ENCODER QSV frame pool without CPU copies. */
+        D3D11_TEXTURE2D_DESC vp_desc = {0};
+        vp_desc.Width = width;
+        vp_desc.Height = height;
+        vp_desc.MipLevels = 1;
+        vp_desc.ArraySize = 1;
+        vp_desc.Format = DXGI_FORMAT_NV12;
+        vp_desc.SampleDesc.Count = 1;
+        vp_desc.Usage = D3D11_USAGE_DEFAULT;
+        vp_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        HRESULT vp_hr = ID3D11Device_CreateTexture2D(
+            device, &vp_desc, NULL, &encoder->vp_nv12_target);
+        if (FAILED(vp_hr)) {
+            fail_hr(error, size, "create Intel NV12 video processor output texture", vp_hr);
+            goto failed;
+        }
         result = av_hwdevice_ctx_create_derived(
             &encoder->qsv_device, AV_HWDEVICE_TYPE_QSV, encoder->device, 0);
         if (result < 0) {
@@ -1045,6 +1082,7 @@ void mio_encoder_close(void *opaque)
     if (encoder->processor_enum) ID3D11VideoProcessorEnumerator_Release(encoder->processor_enum);
     if (encoder->video_context) ID3D11VideoContext_Release(encoder->video_context);
     if (encoder->video_device) ID3D11VideoDevice_Release(encoder->video_device);
+    if (encoder->vp_nv12_target) ID3D11Texture2D_Release(encoder->vp_nv12_target);
     if (encoder->upload_texture) ID3D11Texture2D_Release(encoder->upload_texture);
     if (encoder->capture_staging) ID3D11Texture2D_Release(encoder->capture_staging);
     if (encoder->capture_context) ID3D11DeviceContext_Release(encoder->capture_context);

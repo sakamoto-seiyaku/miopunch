@@ -29,6 +29,7 @@ use tracing::{Instrument, Level, Span, debug, error, event, info_span, instrumen
 pub use self::member_udp::{
     verify_additional_direct_advances_past_failing_candidate,
     verify_private_lan_anti_starvation_invariants,
+    verify_virtual_bridge_does_not_starve_public_candidate,
 };
 use self::path_state::RemotePathState;
 pub(crate) use self::path_watcher::PathStateReceiver;

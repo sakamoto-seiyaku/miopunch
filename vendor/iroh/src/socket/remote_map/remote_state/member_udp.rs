@@ -492,6 +492,15 @@ impl MemberUdpProbes {
 /// Give higher-priority scopes (`PrivateLan -> Public -> Overlay`) and within `PrivateLan`
 /// same-subnet / default-route primary NICs (ahead of non-default virtual bridges) first claim
 /// on QNT's negotiated window, balancing IPv4/IPv6 with rotation within each scope tier.
+fn is_off_subnet_virtual_bridge(scope_rank: u8, same_subnet_rank: u8, iface_tier: u8) -> bool {
+    const PRIVATE_LAN_SCOPE_RANK: u8 = 0;
+    const SAME_SUBNET_MATCH: u8 = 0;
+    const VIRTUAL_BRIDGE_MIN_TIER: u8 = 2;
+    scope_rank == PRIVATE_LAN_SCOPE_RANK
+        && same_subnet_rank != SAME_SUBNET_MATCH
+        && iface_tier >= VIRTUAL_BRIDGE_MIN_TIER
+}
+
 fn member_candidate_window(
     candidates: &BTreeSet<SocketAddr>,
     limit: usize,
@@ -502,10 +511,26 @@ fn member_candidate_window(
     if candidates.len() <= limit {
         return candidates.clone();
     }
-    let mut tiers: [[Vec<SocketAddr>; 2]; 4] = Default::default();
+    let mut tiers: [[Vec<SocketAddr>; 2]; 5] = Default::default();
     for addr in candidates.iter().copied() {
-        let (tier, _, _, _) = socket_addr_scope_rank(addr, interfaces, peer_ip);
-        tiers[usize::from(tier)][usize::from(addr.is_ipv6())].push(addr);
+        let (scope_rank, same_subnet_rank, iface_tier, _) =
+            socket_addr_scope_rank(addr, interfaces, peer_ip);
+        // Host-only virtual bridges (`vEthernet`, `docker0`, `VMnet`) that do NOT match the
+        // peer's subnet are unlikely to reach an off-host peer over the internet. Bucket them
+        // after `Public` (and still before `Overlay`) so 3+ Hyper-V/Docker bridges never starve
+        // the peer's Public STUN address out of Round 1, while keeping same-subnet bridges in
+        // tier 0 (`PrivateLan` primary).
+        let bucket = if is_off_subnet_virtual_bridge(scope_rank, same_subnet_rank, iface_tier) {
+            2
+        } else {
+            match scope_rank {
+                0 => 0,
+                1 => 1,
+                2 => 3,
+                _ => 4,
+            }
+        };
+        tiers[bucket][usize::from(addr.is_ipv6())].push(addr);
     }
     for [v4, v6] in &mut tiers {
         v4.sort_by_key(|addr| socket_addr_scope_rank(*addr, interfaces, peer_ip));
@@ -815,4 +840,91 @@ mod tests {
     fn additional_direct_advances_past_failing_candidate_after_interval() {
         super::verify_additional_direct_advances_past_failing_candidate();
     }
+
+    #[cfg(not(wasm_browser))]
+    #[test]
+    fn virtual_bridge_private_lan_does_not_starve_public_candidate_in_first_window() {
+        super::verify_virtual_bridge_does_not_starve_public_candidate();
+    }
+}
+
+#[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+#[doc(hidden)]
+pub fn verify_virtual_bridge_does_not_starve_public_candidate() {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use netwatch::interfaces::{
+        Interface, InterfaceKind, InterfaceSpec, IpNet, Ipv4Net, State as InterfaceState,
+    };
+
+    fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddr {
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), port))
+    }
+
+    let lan = v4(172, 31, 11, 75, 5000);
+    let veth1 = v4(172, 24, 0, 1, 5000);
+    let veth2 = v4(172, 25, 0, 1, 5000);
+    let veth3 = v4(172, 26, 0, 1, 5000);
+    let public = v4(112, 97, 81, 20, 10226);
+
+    let state = InterfaceState::from_interfaces(
+        vec![
+            Interface::from_spec(InterfaceSpec {
+                name: "WLAN".to_string(),
+                description: Some("Intel Wi-Fi 6".to_string()),
+                index: 1,
+                is_up: true,
+                addrs: vec![IpNet::V4(
+                    Ipv4Net::new(Ipv4Addr::new(172, 31, 11, 75), 24).unwrap(),
+                )],
+                kind: InterfaceKind::Regular,
+                is_default_route: true,
+                ..Default::default()
+            }),
+            Interface::from_spec(InterfaceSpec {
+                name: "vEthernet (Default Switch)".to_string(),
+                description: Some("Hyper-V Virtual Ethernet Adapter".to_string()),
+                index: 2,
+                is_up: true,
+                addrs: vec![IpNet::V4(
+                    Ipv4Net::new(Ipv4Addr::new(172, 24, 0, 1), 20).unwrap(),
+                )],
+                kind: InterfaceKind::VirtualBridge,
+                ..Default::default()
+            }),
+            Interface::from_spec(InterfaceSpec {
+                name: "vEthernet (WSL)".to_string(),
+                description: Some("Hyper-V Virtual Ethernet Adapter #2".to_string()),
+                index: 3,
+                is_up: true,
+                addrs: vec![IpNet::V4(
+                    Ipv4Net::new(Ipv4Addr::new(172, 25, 0, 1), 20).unwrap(),
+                )],
+                kind: InterfaceKind::VirtualBridge,
+                ..Default::default()
+            }),
+            Interface::from_spec(InterfaceSpec {
+                name: "vEthernet (DockerNAT)".to_string(),
+                description: Some("Hyper-V Virtual Ethernet Adapter #3".to_string()),
+                index: 4,
+                is_up: true,
+                addrs: vec![IpNet::V4(
+                    Ipv4Net::new(Ipv4Addr::new(172, 26, 0, 1), 20).unwrap(),
+                )],
+                kind: InterfaceKind::VirtualBridge,
+                ..Default::default()
+            }),
+        ],
+        Some("WLAN".to_string()),
+    );
+
+    let candidates: BTreeSet<SocketAddr> = [lan, veth1, veth2, veth3, public].into_iter().collect();
+    let window = member_candidate_window(&candidates, 4, [0, 0], Some(&state), None);
+    assert!(
+        window.contains(&lan),
+        "Round 1 must keep default-route physical LAN candidate: {window:?}"
+    );
+    assert!(
+        window.contains(&public),
+        "Round 1 must include Public STUN candidate instead of starving it behind host-only vEthernet switches: {window:?}"
+    );
 }

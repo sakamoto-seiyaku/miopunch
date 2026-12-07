@@ -303,7 +303,11 @@ pub mod address_scope {
         verify_additional_direct_advances_past_failing_candidate,
         verify_new_ip_path_probe_budget_covers_baseline_upgrade_delay,
         verify_private_lan_anti_starvation_invariants,
+        verify_virtual_bridge_does_not_starve_public_candidate,
     };
+    #[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+    #[doc(hidden)]
+    pub use crate::socket::transports::verify_relay_send_route_does_not_substitute_other_active_relay;
     pub use netwatch::interfaces::{
         AddressScope, Interface, InterfaceKind, InterfaceSpec, LocalCandidate,
         State as InterfaceState, classify_ip_scope, is_advertisable_ip, socket_addr_scope_rank,

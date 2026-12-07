@@ -19,6 +19,8 @@ use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
 };
 
+#[cfg(feature = "nat-lab-test-hooks")]
+use crate::data_stream::DataStream;
 use crate::{
     business_channel::ChannelContext,
     channel_stream::MemberPair,

@@ -274,6 +274,7 @@ struct RelayState {
     status: ClipboardStatus,
     local: LocalCurrent,
     access: Option<Arc<ServiceAccess>>,
+    enforced_pullable_peers: std::collections::BTreeSet<VerifyingKey>,
     source_cancel: CancellationToken,
     current_files: Option<Arc<PublishedSelection>>,
     paste_leases: BTreeMap<String, PasteLeaseRecord>,
@@ -354,6 +355,7 @@ impl NativeClipboard {
                 status: ClipboardStatus::new(system_clipboard::capability()),
                 local: LocalCurrent::new(local, rand::random()),
                 access: None,
+                enforced_pullable_peers: std::collections::BTreeSet::new(),
                 source_cancel: CancellationToken::new(),
                 current_files: None,
                 paste_leases: BTreeMap::new(),
@@ -420,14 +422,22 @@ impl NativeClipboard {
     }
 
     pub fn enforce_access(&self, access: &ServiceAccess) {
-        let peers = access.auth.nodes().into_iter().map(|(peer, _)| peer).chain(
-            access
-                .ledger
-                .guests()
-                .into_iter()
-                .filter_map(|guest| guest.guest),
-        );
+        let peers: Vec<VerifyingKey> = access
+            .auth
+            .nodes()
+            .into_iter()
+            .map(|(peer, _)| peer)
+            .chain(
+                access
+                    .ledger
+                    .guests()
+                    .into_iter()
+                    .filter_map(|guest| guest.guest),
+            )
+            .collect();
         let denied: std::collections::HashSet<_> = peers
+            .iter()
+            .copied()
             .filter(|peer| !clipboard::permitted(access, *peer))
             .map(|peer| *peer.as_bytes())
             .collect();
@@ -439,6 +449,19 @@ impl NativeClipboard {
 
         let mut state = self.state.lock().unwrap();
         let access = Self::cache_latest_access(&mut state, Arc::new(access.clone()));
+        let next_pullable: std::collections::BTreeSet<VerifyingKey> = peers
+            .iter()
+            .copied()
+            .filter(|peer| {
+                *peer != access.local
+                    && clipboard::permitted(&access, *peer)
+                    && system_clipboard::source_allows(&access, *peer, Service::Clipboard)
+            })
+            .collect();
+        let newly_pullable = next_pullable
+            .iter()
+            .any(|peer| !state.enforced_pullable_peers.contains(peer));
+        state.enforced_pullable_peers = next_pullable;
         state.permits.retain(|_, permit| permit.update(&access));
         Self::prune_paste_leases(&mut state, Instant::now());
         let RelayState {
@@ -507,8 +530,13 @@ impl NativeClipboard {
                 transport.abort(clipboard_stop_code(reason), b"clipboard access revoked");
             }
         }
-        if clear_retired && let Some(session) = self.session() {
-            session.host.clear_retired();
+        if let Some(session) = self.session() {
+            if clear_retired {
+                session.host.clear_retired();
+            }
+            if newly_pullable {
+                session.wake.notify_one();
+            }
         }
     }
 
@@ -519,6 +547,7 @@ impl NativeClipboard {
         state.local.retire();
         state.source_cancel.cancel();
         state.current_files = None;
+        state.enforced_pullable_peers.clear();
         state.paste_leases.clear();
         state.active_lease_channels.clear();
         state.paste_rate.reset();
@@ -719,6 +748,7 @@ impl NativeClipboard {
                     let mut state = self.state.lock().unwrap();
                     if state.local.offer(now).is_none() {
                         state.current_files = None;
+        state.enforced_pullable_peers.clear();
                     }
                     Self::prune_paste_leases(&mut state, now);
                 }
@@ -2126,6 +2156,7 @@ impl NativeClipboard {
             if let Ok(installed_formats) = result {
                 state.local.retire();
                 state.current_files = None;
+        state.enforced_pullable_peers.clear();
                 state.source_cancel.cancel();
                 state.status.installed += 1;
                 state.status.current_formats = installed_formats;
@@ -4478,6 +4509,64 @@ mod tests {
                 .is_none()
         );
         assert!(read_status(&pair.target).await.current_formats.is_empty());
+
+        pair.target.close().await.unwrap();
+        pair.source.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn enforce_access_wakes_refresh_when_peer_becomes_newly_permitted() {
+        let pair = start_pair().await;
+
+        // Simulate initial toggle / policy-sync skew: target temporarily denies Clipboard
+        // for source so target's startup refresh and source's first announce cannot sync.
+        deny_service_for_target(&pair.target, &pair.source, Service::Clipboard).await;
+        wait_until(Duration::from_secs(5), || async {
+            let source_key = VerifyingKey::from_bytes(pair.source.address().id.as_bytes()).unwrap();
+            let runtime = pair.target.runtime();
+            let state = runtime.clipboard.state.lock().unwrap();
+            state
+                .access
+                .as_ref()
+                .is_some_and(|access| !clipboard::permitted(access, source_key))
+        })
+        .await;
+
+        // Source copies while target still denies source: announce is rejected/skipped.
+        pair.source_host
+            .set_local(vec![(Format::PlainUtf8, b"first-copy-after-reallow".to_vec())]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(pair.target_host.installed_entry().is_none());
+
+        // Policy sync lands on target: re-allow source WITHOUT source copying a second time.
+        let status = pair.target.service_status().await.unwrap();
+        let entry = status["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["service"] == "clipboard")
+            .unwrap();
+        let mut policy: service_policy::RuleStatus =
+            serde_json::from_value(entry["policy"].clone()).unwrap();
+        let source_key = VerifyingKey::from_bytes(pair.source.address().id.as_bytes()).unwrap();
+        policy.rule.denied.remove(&source_key);
+        pair.target
+            .set_service_rule(policy.provider, Service::Clipboard, policy.revision, policy.rule)
+            .await
+            .unwrap();
+
+        // Target's enforce_access must wake refresh_current and pull source's existing entry.
+        wait_until(Duration::from_secs(3), || async {
+            pair.target_host.installed_entry().is_some()
+        })
+        .await;
+        let (installed, _) = pair.target_host.installed_entry().unwrap();
+        let rendered = pair
+            .target_host
+            .render_format(installed, Format::PlainUtf8, false)
+            .await
+            .unwrap();
+        assert_eq!(rendered, b"first-copy-after-reallow");
 
         pair.target.close().await.unwrap();
         pair.source.close().await.unwrap();

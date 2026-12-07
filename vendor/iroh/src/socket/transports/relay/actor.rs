@@ -50,7 +50,7 @@ use iroh_relay::{
 };
 use n0_error::{AnyError, e, stack_error};
 use n0_future::{
-    FuturesUnorderedBounded, MaybeFuture, SinkExt, StreamExt,
+    MaybeFuture, SinkExt, StreamExt,
     task::{JoinError, JoinSet},
     time::{self, Duration, Instant, MissedTickBehavior},
 };
@@ -1336,12 +1336,14 @@ impl RelayActor {
             return None;
         }
         let start = Instant::now();
-        let handle = if exact.is_some() {
-            self.active_relay_handle(url.clone()).map(|handle| (url.clone(), handle))
-        } else {
-            self.active_relay_handle_for_endpoint(&url, &remote_endpoint)
-                .await
-        };
+        // Multipath QUIC binds each PathId 1:1 to a specific (RelayUrl, EndpointId) four-tuple.
+        // Substituting a different active relay here causes consecutive packets on the same
+        // PathId to arrive from alternating relays, triggering continuous QUIC path migration
+        // and PathEvent::Opened storms while evicting RelayTransport::SendRoute every packet.
+        let _ = remote_endpoint;
+        let handle = self
+            .active_relay_handle(url.clone())
+            .map(|handle| (url.clone(), handle));
         if let Some(route) = &exact
             && let Some(watch) = route.watch_unavailable.lock().unwrap().take()
             && let Some((_, handle)) = &handle
@@ -1437,74 +1439,6 @@ impl RelayActor {
         .await;
         // Ensure we have an ActiveRelayActor for the current home relay.
         self.active_relay_handle(home_url);
-    }
-
-    /// Returns the handle for the [`ActiveRelayActor`] to reach `remote_endpoint`.
-    ///
-    /// The endpoint is expected to be reachable on `url`, but if no [`ActiveRelayActor`] for
-    /// `url` exists but another existing [`ActiveRelayActor`] already knows about the endpoint,
-    /// that other endpoint is used.
-    async fn active_relay_handle_for_endpoint(
-        &mut self,
-        url: &RelayUrl,
-        remote_endpoint: &EndpointId,
-    ) -> Option<(RelayUrl, ActiveRelayHandle)> {
-        if self
-            .config
-            .resource_policy
-            .allows(url, crate::endpoint::RelayResourceUse::DataRelay)
-            && let Some(handle) = self.active_relays.get(url)
-        {
-            return Some((url.clone(), handle.clone()));
-        }
-
-        let mut found_relay: Option<RelayUrl> = None;
-        // If we don't have an open connection to the remote endpoint's home relay, see if
-        // we have an open connection to a relay endpoint where we'd heard from that peer
-        // already.  E.g. maybe they dialed our home relay recently.
-        {
-            // Futures which return Some(RelayUrl) if the relay knows about the remote endpoint.
-            let check_futs = self
-                .active_relays
-                .iter()
-                .filter(|(url, _)| {
-                    self.config
-                        .resource_policy
-                        .allows(url, crate::endpoint::RelayResourceUse::DataRelay)
-                })
-                .map(|(url, handle)| async move {
-                    let (tx, rx) = oneshot::channel();
-                    handle
-                        .prio_inbox_addr
-                        .send(ActiveRelayPrioMessage::HasEndpointRoute(
-                            *remote_endpoint,
-                            tx,
-                        ))
-                        .await
-                        .ok();
-                    match rx.await {
-                        Ok(true) => Some(url.clone()),
-                        _ => None,
-                    }
-                });
-            let mut futures = FuturesUnorderedBounded::from_iter(check_futs);
-            while let Some(maybe_url) = futures.next().await {
-                if maybe_url.is_some() {
-                    found_relay = maybe_url;
-                    break;
-                }
-            }
-        }
-        if let Some(found) = &found_relay {
-            relay_diagnostic(format_args!(
-                "route-substituted requested={} actual={} peer={}",
-                url.host_str().unwrap_or_default(),
-                found.host_str().unwrap_or_default(),
-                remote_endpoint.fmt_short()
-            ));
-        }
-        let url = found_relay.unwrap_or(url.clone());
-        self.active_relay_handle(url.clone()).map(|handle| (url, handle))
     }
 
     /// Returns the handle of the [`ActiveRelayActor`].
@@ -2377,4 +2311,70 @@ mod tests {
             Some(RelayStatus::new(b, RelayConnectionState::Connected)),
         );
     }
+
+    #[tokio::test]
+    async fn resolve_send_route_does_not_substitute_other_active_relay_for_multipath_url() {
+        super::verify_relay_send_route_does_not_substitute_other_active_relay().await;
+    }
+}
+
+#[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+#[doc(hidden)]
+pub async fn verify_relay_send_route_does_not_substitute_other_active_relay() {
+    let relay_a: RelayUrl = "https://relay-a.example.com".parse().unwrap();
+    let relay_b: RelayUrl = "https://relay-b.example.com".parse().unwrap();
+    let peer = SecretKey::generate().public();
+    let secret_key = SecretKey::generate();
+    let relay_map = RelayMap::from_iter([relay_a.clone(), relay_b.clone()]);
+    let config = Config {
+        initial_home: Some(relay_a.clone()),
+        resource_policy: crate::endpoint::RelayResourcePolicy::default(),
+        my_relay: HomeRelayWatch::default(),
+        secret_key,
+        dns_resolver: DnsResolver::new(),
+        proxy_url: None,
+        ipv6_reported: Arc::new(AtomicBool::new(false)),
+        tls_config: crate::tls::CaTlsConfig::default()
+            .client_config(crate::tls::default_provider())
+            .expect("infallible"),
+        metrics: Default::default(),
+        relay_map,
+    };
+    let (recv_tx, _recv_rx) = mpsc::channel(4);
+    let cancel_token = CancellationToken::new();
+    let mut actor = RelayActor::new(config, recv_tx, cancel_token.clone());
+
+    // Simulate an existing active relay_a that already knows `peer` (HasEndpointRoute -> true).
+    let (inbox_tx, _inbox_rx) = mpsc::channel(4);
+    let (prio_tx, mut prio_rx) = mpsc::channel(4);
+    let (dg_tx, _dg_rx) = mpsc::channel(4);
+    let (_unavail_tx, unavail_rx) = watch::channel(false);
+    actor.active_relays.insert(
+        relay_a.clone(),
+        ActiveRelayHandle {
+            inbox_addr: inbox_tx,
+            prio_inbox_addr: prio_tx,
+            datagrams_send_queue: dg_tx,
+            unavailable: unavail_rx,
+        },
+    );
+    let responder = tokio::spawn(async move {
+        while let Some(msg) = prio_rx.recv().await {
+            let ActiveRelayPrioMessage::HasEndpointRoute(_, tx) = msg;
+            let _ = tx.send(true);
+        }
+    });
+
+    let route = actor
+        .resolve_send_route(relay_b.clone(), peer, None)
+        .await
+        .expect("allowed multipath relay_b must resolve");
+    assert_eq!(
+        route.url, relay_b,
+        "multipath send to relay_b must NOT substitute active relay_a (causes QUIC path migration storm)"
+    );
+
+    cancel_token.cancel();
+    responder.abort();
+    while actor.active_relay_tasks.join_next().await.is_some() {}
 }

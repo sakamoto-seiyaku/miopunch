@@ -661,3 +661,15 @@ async fn dynamic_relay_updates_sync_implicit_observation_servers_only() {
     );
     explicit_ep.close().await;
 }
+
+#[cfg(feature = "nat-lab-test-hooks")]
+#[test]
+fn virtual_bridge_private_lan_does_not_starve_public_candidate_in_first_window() {
+    iroh::address_scope::verify_virtual_bridge_does_not_starve_public_candidate();
+}
+
+#[cfg(feature = "nat-lab-test-hooks")]
+#[tokio::test]
+async fn relay_send_route_does_not_substitute_other_active_relay_for_multipath_url() {
+    iroh::address_scope::verify_relay_send_route_does_not_substitute_other_active_relay().await;
+}

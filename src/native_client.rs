@@ -584,7 +584,7 @@ impl NativeClientRuntime {
                                     {
                                         eprintln!("could not save inbound member data path: {error}");
                                     }
-                                    native_member_services::receive(connection.clone(), members, path_events).await;
+                                    Box::pin(native_member_services::receive(connection.clone(), members, path_events)).await;
                                 };
                                 tokio::join!(native_member_links::observe_session(&connection, &resources, link_events), serving);
                             });
