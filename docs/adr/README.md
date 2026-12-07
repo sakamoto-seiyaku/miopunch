@@ -35,7 +35,7 @@
 - [0014 · 浏览器与 PWA 的管理权限平等，平台差异通过提醒表达](0014-browser-role-parity-with-contextual-reminders.md)
 - [0022 · 采用 NSH 作为产品界面框架](0022-native-shell-ux.md)
 - [0025 · 桌面串流使用独立实时成员流、原生硬解窗口并与跨屏输入自动互斥](0025-desktop-stream-session-and-input-arbitration.md)
-- [0027 · 桌面串流采用三通道低延迟 QUIC、D3D11 零拷贝呈像与 Parsec 风格控制策略](0027-parsec-aligned-desktop-stream-pipeline.md)
+- [0027 · 桌面串流采用四通道低延迟 QUIC、D3D11 零拷贝呈像、系统音频回环与 Parsec 风格控制策略](0027-parsec-aligned-desktop-stream-pipeline.md)
 
 ## 已取代的选型
 
