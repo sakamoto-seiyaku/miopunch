@@ -236,7 +236,14 @@ impl MigrationDriver {
     ) -> Result<(), ClientError> {
         let source = self.source.get().expect("migration source");
         if self.completed_runtime().transport_stopped() {
-            self.restore_source(source).await?;
+            let directory = source.lock().await.directory.clone();
+            match committed_switch(&directory) {
+                Ok(false) => self.restore_source(source).await?,
+                Ok(true) => {
+                    return Err("migration switch already committed on disk; reopen required".into());
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
         let runtime = self.completed_runtime();
         let mut target = {
@@ -371,29 +378,43 @@ impl MigrationDriver {
                     runtime.stop_transport().await
                 },
             )
-            .await?;
+            .await
+            .map_err(SwitchFailure::RestoreSource)?;
             let active_gate = target.node.lock().await.gate.clone();
             if let Err(error) = runtime.retire_for_migration().await {
                 eprintln!("native migration could not retire a source service: {error}");
             }
-            let publication = mark_switched(&directory);
-            if let Err(error) = publication
-                && matches!(committed_switch(&directory), Ok(false))
+            match classify_switch_commit(mark_switched(&directory), || committed_switch(&directory))
             {
-                target.retire_for_migration().await?;
-                return Err(error.into());
+                Ok(()) => {}
+                Err(SwitchFailure::RestoreSource(error)) => {
+                    target
+                        .retire_for_migration()
+                        .await
+                        .map_err(SwitchFailure::RestoreSource)?;
+                    return Err(SwitchFailure::RestoreSource(error));
+                }
+                Err(SwitchFailure::UnknownCommit(error)) => {
+                    let _ = target.retire_for_migration().await;
+                    return Err(SwitchFailure::UnknownCommit(error));
+                }
             }
             // The destination listener already exists. Activate its gate only
-            // after publication, including a publication whose final flush failed.
-            Ok::<_, ClientError>((target, active_gate))
+            // after confirmed durable publication.
+            Ok::<_, SwitchFailure>((target, active_gate))
         }
         .await;
         let (target, active_gate) = match prepared {
             Ok(target) => target,
-            Err(error) => {
+            Err(SwitchFailure::RestoreSource(error)) => {
                 if runtime.transport_stopped() {
                     self.restore_source(source).await?;
                 }
+                return Err(error);
+            }
+            Err(SwitchFailure::UnknownCommit(error)) => {
+                // Unknown durable commit state: neither activate target nor
+                // restore source live business.
                 return Err(error);
             }
         };
@@ -782,6 +803,30 @@ async fn validate_member(
     }
 }
 
+enum SwitchFailure {
+    RestoreSource(ClientError),
+    UnknownCommit(ClientError),
+}
+
+fn classify_switch_commit(
+    publication: Result<(), crate::native_network::NodeError>,
+    committed: impl FnOnce() -> Result<bool, crate::native_network::NodeError>,
+) -> Result<(), SwitchFailure> {
+    match publication {
+        Ok(()) => Ok(()),
+        Err(error) => match committed() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(SwitchFailure::RestoreSource(error.into())),
+            Err(commit_error) => Err(SwitchFailure::UnknownCommit(
+                format!(
+                    "migration switch failed ({error}) and commit state could not be verified ({commit_error})"
+                )
+                .into(),
+            )),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -832,5 +877,29 @@ mod tests {
         );
         destination.close().await;
         source.close().await;
+    }
+
+    #[test]
+    fn classify_switch_commit_distinguishes_committed_uncommitted_and_unknown() {
+        use crate::native_network::NodeError;
+
+        assert!(
+            classify_switch_commit(Ok(()), || unreachable!("already succeeded")).is_ok()
+        );
+        assert!(
+            classify_switch_commit(Err(NodeError::InvalidData), || Ok(true)).is_ok(),
+            "committed target switch must proceed instead of rolling back"
+        );
+        assert!(matches!(
+            classify_switch_commit(Err(NodeError::InvalidData), || Ok(false)),
+            Err(SwitchFailure::RestoreSource(_))
+        ));
+        assert!(matches!(
+            classify_switch_commit(
+                Err(NodeError::InvalidData),
+                || Err(NodeError::InvalidData),
+            ),
+            Err(SwitchFailure::UnknownCommit(_))
+        ));
     }
 }

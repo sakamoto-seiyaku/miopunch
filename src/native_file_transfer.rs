@@ -895,7 +895,20 @@ impl NativeFiles {
         })
     }
     pub fn update_access(self: &Arc<Self>, access: crate::service_policy::ServiceAccess) {
-        *self.access.lock().unwrap() = Some(access);
+        {
+            let mut slot = self.access.lock().unwrap();
+            let incoming_version = (access.auth.headers().len(), access.ledger.records().len());
+            if let Some(current) = slot.as_ref() {
+                let current_version = (current.auth.headers().len(), current.ledger.records().len());
+                if incoming_version.0 < current_version.0 || incoming_version.1 < current_version.1
+                {
+                    drop(slot);
+                    self.enforce_access();
+                    return;
+                }
+            }
+            *slot = Some(access);
+        }
         self.enforce_access();
     }
     fn member_pair(&self, peer: &str) -> bool {
@@ -2154,5 +2167,92 @@ mod storage_tests {
         assert!(item.valid());
         item.id = "0123456789ABCDEF0123456789abcdef".into();
         assert!(!item.valid(), "uppercase hex task_id must be rejected");
+    }
+
+    #[tokio::test]
+    async fn update_access_rejects_stale_snapshot_from_overwriting_revocation() {
+        use crate::native_network::NativeNetwork;
+        use crate::native_services::NativeServices;
+        use crate::service_policy::{Service, ServiceAction};
+
+        let dir = tempfile::tempdir().unwrap();
+        let node = NativeNetwork::create(dir.path().join("node")).await.unwrap();
+        let mut services = NativeServices::load(&node).await.unwrap();
+        let files = Arc::new(
+            NativeFiles::open(
+                node.admission_gate().clone(),
+                crate::business_channel::ChannelContext::new(Default::default()).unwrap(),
+                &node.directory,
+                None,
+            )
+            .unwrap(),
+        );
+        let stale = services.access(&node).await.unwrap();
+        assert_eq!(stale.ledger.records().len(), 0);
+
+        services
+            .apply(
+                &node,
+                &files,
+                ServiceAction::Declare {
+                    provider: node.node_key.verifying_key(),
+                    service: Service::Files,
+                    previous: None,
+                    capable: true,
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+        let newer = services.access(&node).await.unwrap();
+        assert_eq!(newer.ledger.records().len(), 1);
+        files.update_access(newer);
+        files.update_access(stale);
+
+        let guard = files.access.lock().unwrap();
+        let current = guard.as_ref().expect("access installed");
+        assert_eq!(
+            current.ledger.records().len(),
+            1,
+            "stale snapshot must never overwrite newer revocation/policy state"
+        );
+        drop(guard);
+        node.close().await;
+    }
+
+    #[tokio::test]
+    async fn open_cancellable_stops_immediately_when_cancelled() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let sub = root.path().join("folder");
+        std::fs::create_dir_all(&sub).unwrap();
+        for idx in 0..8 {
+            std::fs::write(sub.join(format!("f{idx}.txt")), b"payload").unwrap();
+        }
+
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let err = OwnedFileSelection::open_cancellable(vec![sub.clone()], Arc::clone(&cancelled))
+            .await
+            .err()
+            .expect("pre-cancelled selection must fail immediately");
+        assert_eq!(
+            err.downcast_ref::<FileError>(),
+            Some(&FileError::Cancelled),
+            "expected FileError::Cancelled, got {err:?}"
+        );
+
+        let root_cancelled = AtomicBool::new(true);
+        let root_err = tree::Root::select_cancellable(sub.clone(), &root_cancelled)
+            .err()
+            .expect("pre-cancelled Root::select_cancellable must return Interrupted");
+        assert_eq!(root_err.kind(), std::io::ErrorKind::Interrupted);
+
+        // Uncancelled path still opens the directory tree normally.
+        cancelled.store(false, Ordering::Release);
+        let ok = OwnedFileSelection::open_cancellable(vec![sub], cancelled)
+            .await
+            .expect("uncancelled selection should open");
+        assert_eq!(ok.names().collect::<Vec<_>>(), vec!["folder"]);
     }
 }

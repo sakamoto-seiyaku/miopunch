@@ -1,5 +1,6 @@
 //! Drives the same NativeClient and NativePairing operations as the existing hosts.
 use miopunch_native_probe::{
+    admission_progress::ApplicationProgress,
     client_host::HostLease,
     device_operation::DeviceAction,
     invitation_pairing::PairingInfo,
@@ -10,7 +11,7 @@ use miopunch_native_probe::{
 #[cfg(any(windows, test))]
 use miopunch_native_probe::{
     management_auth::NetworkAnchor,
-    native_client::{EndpointId, LinkThroughputMode},
+    native_client::{EndpointId, LinkThroughputMode, OwnedFileSelection},
 };
 use p2panda_auth::Access;
 use std::{
@@ -66,7 +67,7 @@ pub struct Snapshot {
     pub clipboard: Option<crate::clipboard::Panel>,
 }
 
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum Stage {
     #[default]
     Starting,
@@ -74,7 +75,8 @@ pub enum Stage {
     New,
     Recovery,
     Pairing,
-    Joining,
+    Contacting,
+    AwaitingApproval,
     Saving,
     Rejected,
     Ready,
@@ -166,10 +168,15 @@ pub fn worker(base: PathBuf) -> &'static Worker {
                     .build()
                     .expect("node runtime")
                     .block_on(async {
+                        #[cfg(any(windows, test))]
+                        let (selection_tx, mut selection_rx) =
+                            unbounded_channel::<SelectionDone>();
                         let mut node = Controller::new(
                             base, view,
                             #[cfg(windows)]
                             worker_client,
+                            #[cfg(any(windows, test))]
+                            selection_tx,
                         );
                         if let Err(error) = node.open().await {
                             node.change(|state| {
@@ -187,10 +194,14 @@ pub fn worker(base: PathBuf) -> &'static Worker {
                         let mut stream_clock = tokio::time::interval(Duration::from_millis(500));
                         stream_clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         loop {
+                            #[cfg(any(windows, test))]
                             tokio::select! {
                                 _ = stream_clock.tick(), if cfg!(windows) => {
                                     #[cfg(windows)]
                                     node.refresh_stream().await;
+                                }
+                                Some(done) = selection_rx.recv() => {
+                                    node.finish_selection(done).await;
                                 }
                                 action = receiver.recv() => {
                                     let Some(action) = action else { break };
@@ -220,6 +231,34 @@ pub fn worker(base: PathBuf) -> &'static Worker {
                                     node.refresh().await;
                                 }
                             }
+                            #[cfg(not(any(windows, test)))]
+                            tokio::select! {
+                                action = receiver.recv() => {
+                                    let Some(action) = action else { break };
+                                    match node.perform(action).await {
+                                        Ok(()) => {
+                                            node.change(|state| {
+                                                state.last_error = None;
+                                            });
+                                        }
+                                        Err(error) => {
+                                            node.change(|state| {
+                                                let recorded = diagnostics::record_error(error.to_string());
+                                                state.message = recorded
+                                                    .as_ref()
+                                                    .map(|entry| entry.text.clone())
+                                                    .unwrap_or_default();
+                                                state.last_error = recorded;
+                                            });
+                                        }
+                                    }
+                                    node.refresh().await;
+                                }
+                                _ = clock.tick() => {
+                                    node.advance().await;
+                                    node.refresh().await;
+                                }
+                            }
                         }
                     });
             })
@@ -230,6 +269,22 @@ pub fn worker(base: PathBuf) -> &'static Worker {
             active_client,
         }
     })
+}
+
+#[cfg(any(windows, test))]
+struct SelectionDone {
+    id: u64,
+    result: Result<OwnedFileSelection, ClientError>,
+    #[cfg(windows)]
+    external: Option<std::sync::mpsc::Sender<Result<(), String>>>,
+}
+
+#[cfg(any(windows, test))]
+struct PendingSelection {
+    id: u64,
+    paths: Vec<PathBuf>,
+    #[cfg(windows)]
+    external: Option<std::sync::mpsc::Sender<Result<(), String>>>,
 }
 
 struct Controller {
@@ -243,6 +298,18 @@ struct Controller {
     sync_job: Option<tokio::task::JoinHandle<()>>,
     #[cfg(any(windows, test))]
     shares: crate::shares::Controller,
+    #[cfg(any(windows, test))]
+    selection_tx: UnboundedSender<SelectionDone>,
+    #[cfg(any(windows, test))]
+    selection_seq: u64,
+    #[cfg(any(windows, test))]
+    selection_active: Option<Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(any(windows, test))]
+    selection_pending: Option<PendingSelection>,
+    #[cfg(any(windows, test))]
+    selection_task: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(any(windows, test))]
+    closed: bool,
     #[cfg(windows)]
     desktop_input_error: bool,
     #[cfg(windows)]
@@ -258,6 +325,7 @@ impl Controller {
         base: PathBuf,
         state: Arc<Mutex<Snapshot>>,
         #[cfg(windows)] active_client: ActiveClient,
+        #[cfg(any(windows, test))] selection_tx: UnboundedSender<SelectionDone>,
     ) -> Self {
         #[cfg(any(windows, test))]
         let links = crate::links::Controller::start(&base, &state);
@@ -279,6 +347,18 @@ impl Controller {
             sync_job: None,
             #[cfg(any(windows, test))]
             shares: Default::default(),
+            #[cfg(any(windows, test))]
+            selection_tx,
+            #[cfg(any(windows, test))]
+            selection_seq: 0,
+            #[cfg(any(windows, test))]
+            selection_active: None,
+            #[cfg(any(windows, test))]
+            selection_pending: None,
+            #[cfg(any(windows, test))]
+            selection_task: None,
+            #[cfg(any(windows, test))]
+            closed: false,
             #[cfg(windows)]
             desktop_input_error: false,
             #[cfg(windows)]
@@ -328,31 +408,27 @@ impl Controller {
                 let _ = done.send(self.close().await.map_err(|error| error.to_string()));
             }
             #[cfg(any(windows, test))]
+            Action::Files(crate::shares::Action::Select(paths)) => {
+                let _ = self.client()?;
+                self.shares.clear_selection();
+                self.start_selection(paths);
+            }
+            #[cfg(any(windows, test))]
             Action::Files(action) => {
+                if matches!(action, crate::shares::Action::Clear(_)) {
+                    self.cancel_pending_selection();
+                }
                 let client = self.client.clone().ok_or("节点尚未打开")?;
                 self.shares.perform(&client, action).await?;
             }
             #[cfg(windows)]
             Action::ExternalShare(selection, done) => {
                 let ready = self.state.lock().expect("onboarding view state").stage == Stage::Ready;
-                let result = if ready {
-                    self.shares.select_external(selection).await
-                } else {
-                    Err("请先在 MioCube 完成入网，再分享文件。".into())
-                };
-                if done
-                    .send(result.as_ref().map(|_| ()).map_err(ToString::to_string))
-                    .is_err()
-                {
-                    if result.is_ok() {
-                        self.shares.clear_selection();
-                    }
-                    return Err("系统分享已结束，请重新选择文件。".into());
+                if !ready {
+                    let _ = done.send(Err("请先在 MioCube 完成入网，再分享文件。".into()));
+                    return Err("请先在 MioCube 完成入网，再分享文件。".into());
                 }
-                if result.is_ok() {
-                    self.change(|state| state.external_share += 1);
-                }
-                result?;
+                self.start_external_selection(selection, done);
             }
             #[cfg(any(windows, test))]
             Action::DesktopInput(action) => action
@@ -430,7 +506,7 @@ impl Controller {
                 .await;
                 self.install(result)?;
                 self.invitation = Some(invitation);
-                self.change(|state| state.stage = Stage::Joining);
+                self.change(|state| state.stage = Stage::Contacting);
             }
             Action::Pair(name) => {
                 let alias = optional_alias(&name)?;
@@ -535,8 +611,158 @@ impl Controller {
         Ok(())
     }
 
+    #[cfg(any(windows, test))]
+    fn cancel_pending_selection(&mut self) {
+        self.selection_seq = self.selection_seq.wrapping_add(1);
+        if let Some(flag) = &self.selection_active {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(superseded) = self.selection_pending.take() {
+            #[cfg(windows)]
+            if let Some(tx) = superseded.external {
+                let _ = tx.send(Err("系统分享已被新选择替换，请重新确认。".into()));
+            }
+            #[cfg(not(windows))]
+            let _ = superseded;
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn enqueue_selection(&mut self, mut pending: PendingSelection) {
+        self.cancel_pending_selection();
+        pending.id = self.selection_seq;
+        if self.selection_active.is_some() {
+            // Serialize blocking scans so repeated selections cannot accumulate
+            // concurrent spawn_blocking threads or open file handles.
+            self.selection_pending = Some(pending);
+        } else {
+            self.spawn_selection(pending);
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn spawn_selection(&mut self, pending: PendingSelection) {
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.selection_active = Some(Arc::clone(&cancel));
+        let tx = self.selection_tx.clone();
+        self.selection_task = Some(tokio::spawn(async move {
+            #[cfg(windows)]
+            let (result, external) = match pending.external {
+                Some(done) => (
+                    crate::shares::Controller::open_external_selection_cancellable(
+                        pending.paths,
+                        cancel,
+                    )
+                    .await,
+                    Some(done),
+                ),
+                None => (
+                    OwnedFileSelection::open_cancellable(pending.paths, cancel)
+                        .await
+                        .map_err(ClientError::from),
+                    None,
+                ),
+            };
+            #[cfg(not(windows))]
+            let result = OwnedFileSelection::open_cancellable(pending.paths, cancel)
+                .await
+                .map_err(ClientError::from);
+            let _ = tx.send(SelectionDone {
+                id: pending.id,
+                result,
+                #[cfg(windows)]
+                external,
+            });
+        }));
+    }
+
+    #[cfg(any(windows, test))]
+    fn start_selection(&mut self, paths: Vec<PathBuf>) {
+        self.enqueue_selection(PendingSelection {
+            id: 0,
+            paths,
+            #[cfg(windows)]
+            external: None,
+        });
+    }
+
+    #[cfg(windows)]
+    fn start_external_selection(
+        &mut self,
+        selection: crate::windows_share::IncomingSelection,
+        done: std::sync::mpsc::Sender<Result<(), String>>,
+    ) {
+        self.enqueue_selection(PendingSelection {
+            id: 0,
+            paths: selection.paths,
+            external: Some(done),
+        });
+    }
+
+    #[cfg(any(windows, test))]
+    async fn finish_selection(&mut self, done: SelectionDone) {
+        self.selection_active = None;
+        self.selection_task = None;
+        if !self.closed
+            && let Some(next) = self.selection_pending.take()
+        {
+            self.spawn_selection(next);
+        }
+        if self.closed || done.id != self.selection_seq {
+            #[cfg(windows)]
+            if let Some(tx) = done.external {
+                let _ = tx.send(Err("系统分享已结束，请重新选择文件。".into()));
+            }
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(external) = done.external {
+            match self.shares.commit_external_selection(done.result, external) {
+                Ok(()) => {
+                    self.change(|state| {
+                        state.external_share += 1;
+                        state.last_error = None;
+                    });
+                }
+                Err(error) => {
+                    self.change(|state| {
+                        let recorded = diagnostics::record_error(error.to_string());
+                        state.message = recorded
+                            .as_ref()
+                            .map(|entry| entry.text.clone())
+                            .unwrap_or_default();
+                        state.last_error = recorded;
+                    });
+                }
+            }
+            self.refresh().await;
+            return;
+        }
+        match done.result {
+            Ok(files) => {
+                self.shares.set_selection(files);
+                self.change(|state| {
+                    state.last_error = None;
+                });
+            }
+            Err(error) => {
+                self.change(|state| {
+                    let recorded = diagnostics::record_error(error.to_string());
+                    state.message = recorded
+                        .as_ref()
+                        .map(|entry| entry.text.clone())
+                        .unwrap_or_default();
+                    state.last_error = recorded;
+                });
+            }
+        }
+        self.refresh().await;
+    }
+
     #[cfg(windows)]
     async fn close(&mut self) -> Result<(), ClientError> {
+        self.closed = true;
+        self.cancel_pending_selection();
         self.desktop_stream.close().await;
         self.links.stop_probes().await;
         if let Some(sync) = self.sync_job.take() {
@@ -604,7 +830,7 @@ impl Controller {
             self.change(|state| {
                 state.code.clear();
                 state.stage = if result.is_ok() {
-                    Stage::Joining
+                    Stage::Contacting
                 } else {
                     Stage::New
                 };
@@ -700,19 +926,13 @@ impl Controller {
             return;
         };
         let status = client.status().await;
-        let stage = if !status.recovery_saved {
-            Stage::Recovery
-        } else if status.membership_ended {
-            Stage::Removed
-        } else if status.manual_rejected {
-            Stage::Rejected
-        } else if status.admission == AdmissionStage::Complete {
-            Stage::Ready
-        } else if status.admission == AdmissionStage::PendingMaterials {
-            Stage::Saving
-        } else {
-            Stage::Joining
-        };
+        let stage = stage_from_status(
+            status.recovery_saved,
+            status.membership_ended,
+            status.manual_rejected,
+            status.admission,
+            status.admission_attempt.map(|attempt| attempt.progress),
+        );
         let devices: Vec<_> = status
             .node
             .members
@@ -755,10 +975,11 @@ impl Controller {
             Default::default()
         };
         #[cfg(any(windows, test))]
-        let links = if stage == Stage::Ready {
-            Some(client.member_links().await)
+        let (links_seq, links) = if stage == Stage::Ready {
+            let (seq, links) = self.links.read_member_links(&client).await;
+            (seq, Some(links))
         } else {
-            None
+            (self.links.next_seq().await, None)
         };
         let mut state = self.state.lock().expect("onboarding view state");
         state.administrator = administrator;
@@ -788,7 +1009,36 @@ impl Controller {
             state.desktop_input = desktop_input;
         }
         #[cfg(any(windows, test))]
-        self.links.refresh(&mut state.links, links);
+        self.links.refresh(&mut state.links, links_seq, links);
+    }
+}
+
+pub(crate) fn stage_from_status(
+    recovery_saved: bool,
+    membership_ended: bool,
+    manual_rejected: bool,
+    admission: AdmissionStage,
+    admission_progress: Option<ApplicationProgress>,
+) -> Stage {
+    if !recovery_saved {
+        Stage::Recovery
+    } else if membership_ended {
+        Stage::Removed
+    } else if manual_rejected {
+        Stage::Rejected
+    } else if admission == AdmissionStage::Complete {
+        Stage::Ready
+    } else if matches!(
+        admission,
+        AdmissionStage::Approved | AdmissionStage::PendingMaterials
+    ) {
+        Stage::Saving
+    } else if admission == AdmissionStage::AwaitingApproval
+        && admission_progress == Some(ApplicationProgress::Delivered)
+    {
+        Stage::AwaitingApproval
+    } else {
+        Stage::Contacting
     }
 }
 

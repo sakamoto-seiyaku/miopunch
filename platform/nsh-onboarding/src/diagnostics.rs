@@ -251,7 +251,8 @@ impl Summary {
 /// whitespace-separated `k: v`, `k = v`, `Authorization: Bearer v`), and opaque
 /// credential blobs and absolute local paths from diagnostic text.
 pub fn sanitize_diagnostic_text(raw: &str) -> String {
-    let parts: Vec<&str> = raw.split_whitespace().collect();
+    let preprocessed = redact_spaced_windows_paths(raw);
+    let parts: Vec<&str> = preprocessed.split_whitespace().collect();
     let mut out = Vec::with_capacity(parts.len());
     let mut index = 0;
 
@@ -339,6 +340,275 @@ fn looks_like_local_path(value: &str) -> bool {
             bytes,
             [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()
         )
+}
+
+fn starts_windows_or_unc_path(slice: &str) -> bool {
+    let bytes = slice.as_bytes();
+    (bytes.len() > 2
+        && bytes[0] == b'\\'
+        && bytes[1] == b'\\'
+        && !bytes[2].is_ascii_whitespace()
+        && bytes[2] != b'\\')
+        || matches!(
+            bytes,
+            [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()
+        )
+}
+
+fn is_path_hard_delimiter(ch: char) -> bool {
+    matches!(
+        ch,
+        '\n' | '\r'
+            | '"'
+            | '\''
+            | '<'
+            | '>'
+            | '|'
+            | '?'
+            | '*'
+            | '，'
+            | '。'
+            | '；'
+            | '：'
+            | '（'
+            | '）'
+    )
+}
+
+#[derive(Clone, Copy, Default)]
+struct BracketBalance {
+    paren: usize,
+    bracket: usize,
+    brace: usize,
+}
+
+impl BracketBalance {
+    fn open(&mut self, ch: char) {
+        match ch {
+            '(' => self.paren += 1,
+            '[' => self.bracket += 1,
+            '{' => self.brace += 1,
+            _ => {}
+        }
+    }
+
+    fn try_close(&mut self, ch: char) -> bool {
+        match ch {
+            ')' if self.paren > 0 => {
+                self.paren -= 1;
+                true
+            }
+            ']' if self.bracket > 0 => {
+                self.bracket -= 1;
+                true
+            }
+            '}' if self.brace > 0 => {
+                self.brace -= 1;
+                true
+            }
+            ')' | ']' | '}' => false,
+            _ => true,
+        }
+    }
+}
+
+fn starts_new_path_token(word: &str) -> bool {
+    let trimmed = word.trim_start_matches(|ch: char| matches!(ch, '(' | '[' | '{' | '"' | '\''));
+    trimmed.starts_with('/') || starts_windows_or_unc_path(trimmed)
+}
+
+fn looks_like_path_tail_word(word: &str) -> bool {
+    if word.is_empty() || starts_new_path_token(word) || word.contains('=') {
+        return false;
+    }
+    if word.contains('\\') || word.contains('/') {
+        return true;
+    }
+    // File name with extension, optionally followed by `:line[:col]` and trailing punctuation.
+    let trimmed = word.trim_end_matches(|ch: char| matches!(ch, ',' | ';' | ':' | ')' | ']' | '}'));
+    let base = trimmed.split(':').next().unwrap_or(trimmed);
+    if let Some((stem, ext)) = base.rsplit_once('.')
+        && !stem.is_empty()
+        && (1..=8).contains(&ext.len())
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return true;
+    }
+    false
+}
+
+/// Redacts Windows drive paths (`C:\Users\Alice Smith\...`) and UNC paths
+/// (`\\server\My Share\...`) including segments containing spaces before
+/// whitespace tokenization runs.
+fn redact_spaced_windows_paths(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0;
+    let bytes = raw.as_bytes();
+
+    while cursor < raw.len() {
+        let rest = &raw[cursor..];
+        let prev_char = raw[..cursor].chars().next_back();
+        let boundary_ok = prev_char.is_none_or(|ch| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '"' | '\'' | '(' | '[' | '{' | '=' | ':' | ',' | ';' | '：' | '（' | '，'
+                )
+        });
+
+        // Quoted Windows/UNC path: `"C:\Users\Alice Smith\file.txt"`
+        if (rest.starts_with('"') || rest.starts_with('\'')) && rest.len() > 3 {
+            let quote = bytes[cursor] as char;
+            let after_quote = &rest[1..];
+            if starts_windows_or_unc_path(after_quote) {
+                let end_rel = after_quote
+                    .find(|ch| ch == quote || ch == '\n' || ch == '\r')
+                    .map_or(after_quote.len(), |pos| {
+                        if after_quote.as_bytes()[pos] == quote as u8 {
+                            pos + 1
+                        } else {
+                            pos
+                        }
+                    });
+                out.push_str("[本地路径]");
+                cursor += 1 + end_rel;
+                continue;
+            }
+        }
+
+        if boundary_ok && starts_windows_or_unc_path(rest) {
+            let span_len = scan_windows_path_span(rest);
+            out.push_str("[本地路径]");
+            cursor += span_len;
+            continue;
+        }
+
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        cursor += ch.len_utf8();
+    }
+
+    out
+}
+
+fn scan_windows_path_span(rest: &str) -> usize {
+    // 1. Consume the initial non-whitespace path token up to a hard delimiter,
+    //    unmatched outer closing bracket, or trailing colon.
+    let mut balance = BracketBalance::default();
+    let mut end = consume_path_word(rest, 0, &mut balance);
+
+    // 2. Extend across spaces while subsequent words still belong to the same
+    //    Windows/UNC path (either another `\`/`/` appears before any hard
+    //    delimiter, or the immediately following word is a filename with an
+    //    extension or continuation segment).
+    loop {
+        let after = &rest[end..];
+        let space_len = after
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
+        if space_len == 0 {
+            break;
+        }
+        let word_start = end + space_len;
+        let mut next_balance = balance;
+        let word_end = consume_path_word(rest, word_start, &mut next_balance);
+        if word_end == word_start {
+            break;
+        }
+        let next_word = &rest[word_start..word_end];
+        // Stop before another path root or key=value / URL token.
+        if starts_new_path_token(next_word)
+            || next_word.contains("://")
+            || next_word.contains('=')
+        {
+            break;
+        }
+        if looks_like_path_tail_word(next_word) {
+            end = word_end;
+            balance = next_balance;
+            continue;
+        }
+        // Look ahead up to the next hard delimiter (at most 4 space-separated
+        // words) to see if a path separator (`\` or `/`) or file extension
+        // closes a multi-word directory/file component like `Alice Marie Smith\Docs`.
+        let mut probe = word_end;
+        let mut probe_balance = next_balance;
+        let mut found_continuation = false;
+        for _ in 0..4 {
+            let rem = &rest[probe..];
+            let sp = rem.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+            if sp == 0 {
+                break;
+            }
+            let ws = probe + sp;
+            let we = consume_path_word(rest, ws, &mut probe_balance);
+            if we == ws {
+                break;
+            }
+            let w = &rest[ws..we];
+            if starts_new_path_token(w) || w.contains("://") || w.contains('=') {
+                break;
+            }
+            if looks_like_path_tail_word(w) {
+                end = we;
+                balance = probe_balance;
+                found_continuation = true;
+                break;
+            }
+            probe = we;
+        }
+        if !found_continuation {
+            break;
+        }
+    }
+
+    // Trim trailing sentence punctuation (`,` or `;` or `:`) that terminates
+    // the path in prose rather than belonging inside a component.
+    while end > 0 {
+        let Some(last) = rest[..end].chars().next_back() else {
+            break;
+        };
+        if matches!(last, ',' | ';' | ':') {
+            end -= last.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    end
+}
+
+fn consume_path_word(text: &str, start: usize, balance: &mut BracketBalance) -> usize {
+    let mut idx = start;
+    let slice = &text[start..];
+    for (rel, ch) in slice.char_indices() {
+        if ch.is_whitespace() || is_path_hard_delimiter(ch) {
+            break;
+        }
+        // Keep legal filename brackets (`[Private]`, `(1)`, `{id}`) inside
+        // path components, but stop before an unmatched outer closer such as
+        // `(C:\work\file.txt)`.
+        if matches!(ch, '(' | '[' | '{') {
+            balance.open(ch);
+        } else if matches!(ch, ')' | ']' | '}') && !balance.try_close(ch) {
+            break;
+        }
+        // Treat `:` as a delimiter when followed by whitespace or end-of-string
+        // (e.g. `C:\Program Files\app.exe: access denied`), while keeping
+        // drive letters (`C:\`) and `:line:col` suffixes intact.
+        if ch == ':' && start + rel > start + 1 {
+            let after_colon = &slice[rel + 1..];
+            if after_colon.is_empty()
+                || after_colon.starts_with(char::is_whitespace)
+                || after_colon.starts_with(is_path_hard_delimiter)
+            {
+                break;
+            }
+        }
+        idx = start + rel + ch.len_utf8();
+    }
+    idx
 }
 
 fn try_redact_inline_pair(token: &str, next: Option<&str>) -> Option<(String, bool)> {

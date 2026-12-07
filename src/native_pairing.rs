@@ -18,13 +18,14 @@ use tokio::{sync::Mutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 const MAX_PAIRING_HANDLERS: usize = 4;
+const CANCEL_DRAIN: Duration = Duration::from_millis(500);
 
 /// No member state is created until a capability-authorized, peer-bound full
 /// invitation is durably published. `join` then opens that independent node;
 /// ordinary approval/precode admission is still required.
 pub struct NativePairing {
     info: PairingInfo,
-    received: Arc<Mutex<Option<Vec<u8>>>>,
+    acknowledged: Arc<Mutex<Option<Vec<u8>>>>,
     path: PathBuf,
     cancel: CancellationToken,
     _drop_cancel: tokio_util::sync::DropGuard,
@@ -86,12 +87,14 @@ impl NativePairing {
             ..Default::default()
         };
         let info = PairingInfo::new(address, bootstrap);
-        let received = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let saved = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let acknowledged = Arc::new(Mutex::new(None::<Vec<u8>>));
         let cancel = CancellationToken::new();
         let path = path.as_ref().to_path_buf();
         let listener = {
             let cancel = cancel.clone();
-            let received = received.clone();
+            let saved = saved.clone();
+            let acknowledged = acknowledged.clone();
             let info = info.clone();
             let path = path.clone();
             tokio::spawn(async move {
@@ -102,7 +105,8 @@ impl NativePairing {
                         incoming=endpoint.accept()=> {
                             let Some(incoming)=incoming else {break};
                             if handlers.len()>=MAX_PAIRING_HANDLERS {incoming.refuse();continue;}
-                            let received=received.clone();
+                            let saved=saved.clone();
+                            let acknowledged=acknowledged.clone();
                             let info=info.clone();
                             let path=path.clone();
                             let key=key.clone();
@@ -114,18 +118,25 @@ impl NativePairing {
                                     let connection=Arc::new(incoming.accept()?.into_control().await?).retain_control();
                                     let result=async {
                                         let delivery=crate::invitation_pairing::receive(&connection,local,&info).await?;
-                                        {
+                                        let bytes = {
                                             // Serialize publication only. An abandoned TLS C or
                                             // a peer's delayed close must not block another retry.
-                                            let mut saved=received.lock().await;
+                                            let mut saved=saved.lock().await;
                                             if saved.as_ref().is_some_and(|bytes|bytes!=&delivery.bytes) {return Err("paired invitation cannot be replaced".into());}
                                             if saved.is_none() {
                                                 let config=crate::client_contact::import_contact(config,delivery.invitation.bootstrap())?;
                                                 save_pending(&path,&delivery.invitation,&p2panda_core::SigningKey::from_bytes(&key.to_bytes()),&config,alias.as_ref()).await?;
                                                 *saved=Some(delivery.bytes.clone());
                                             }
-                                        }
+                                            delivery.bytes.clone()
+                                        };
                                         delivery.acknowledge().await?;
+                                        {
+                                            let mut ack = acknowledged.lock().await;
+                                            if ack.is_none() {
+                                                *ack = Some(bytes);
+                                            }
+                                        }
                                         connection.revocation_handle().closed().await;
                                         Ok::<_,ClientError>(())
                                     }.await;
@@ -137,6 +148,10 @@ impl NativePairing {
                         _=handlers.join_next(), if !handlers.is_empty()=>{},
                     }
                 }
+                let _ = tokio::time::timeout(CANCEL_DRAIN, async {
+                    while handlers.join_next().await.is_some() {}
+                })
+                .await;
                 handlers.abort_all();
                 while handlers.join_next().await.is_some() {}
                 endpoint.close().await;
@@ -145,7 +160,7 @@ impl NativePairing {
         let drop_cancel = cancel.clone().drop_guard();
         Ok(Self {
             info,
-            received,
+            acknowledged,
             path,
             cancel,
             _drop_cancel: drop_cancel,
@@ -157,11 +172,11 @@ impl NativePairing {
         &self.info
     }
     pub async fn received(&self) -> bool {
-        self.received.lock().await.is_some()
+        self.acknowledged.lock().await.is_some()
     }
     pub async fn invitation(&self) -> Result<ClientInvitation, ClientError> {
         Ok(ClientInvitation::decode(
-            self.received
+            self.acknowledged
                 .lock()
                 .await
                 .as_deref()
@@ -212,4 +227,22 @@ async fn save_pending(
     };
     node.close().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pairing_not_received_before_acknowledgement_and_closes_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("paired-node");
+        let pairing = NativePairing::start(&target, Ipv4Addr::LOCALHOST, ResourceConfig::default())
+            .await
+            .unwrap();
+        assert!(!pairing.received().await);
+        assert!(pairing.invitation().await.is_err());
+        pairing.close().await.unwrap();
+        assert!(!target.exists());
+    }
 }

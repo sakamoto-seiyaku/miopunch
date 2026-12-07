@@ -20,8 +20,6 @@ use nsh_core::{
 };
 use tokio::sync::oneshot;
 
-#[cfg(windows)]
-use crate::windows_share::IncomingSelection;
 use crate::{
     Ui, control,
     diagnostics::{
@@ -318,9 +316,9 @@ impl Controller {
         action: Action,
     ) -> Result<(), ClientError> {
         match action {
-            Action::Select(paths) => {
-                self.selection = None;
-                self.set_selection(OwnedFileSelection::open(paths).await?);
+            Action::Select(_) => {
+                // Handled asynchronously in node::Controller so slow directory
+                // selection never blocks the node control loop.
             }
             Action::Clear(id) => {
                 if self
@@ -374,20 +372,65 @@ impl Controller {
         Ok(())
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) async fn open_external_selection(
+        paths: Vec<PathBuf>,
+    ) -> Result<OwnedFileSelection, ClientError> {
+        Self::open_external_selection_cancellable(
+            paths,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+    }
+
     #[cfg(windows)]
-    pub(crate) async fn select_external(
-        &mut self,
-        selection: IncomingSelection,
-    ) -> Result<(), ClientError> {
-        let files = OwnedFileSelection::open(selection.paths).await?;
+    pub(crate) async fn open_external_selection_cancellable(
+        paths: Vec<PathBuf>,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<OwnedFileSelection, ClientError> {
+        let files = OwnedFileSelection::open_cancellable(paths, cancelled).await?;
         if let Some(error) = files.source_error() {
             return Err(error.to_owned().into());
         }
-        self.set_selection(files);
-        Ok(())
+        Ok(files)
     }
 
-    fn set_selection(&mut self, files: OwnedFileSelection) {
+    #[cfg(all(test, not(windows)))]
+    pub(crate) async fn open_external_selection_cancellable(
+        paths: Vec<PathBuf>,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<OwnedFileSelection, ClientError> {
+        let files = OwnedFileSelection::open_cancellable(paths, cancelled).await?;
+        if let Some(error) = files.source_error() {
+            return Err(error.to_owned().into());
+        }
+        Ok(files)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn commit_external_selection(
+        &mut self,
+        result: Result<OwnedFileSelection, ClientError>,
+        done: std::sync::mpsc::Sender<Result<(), String>>,
+    ) -> Result<(), ClientError> {
+        match result {
+            Ok(files) => {
+                if done.send(Ok(())).is_err() {
+                    drop(files);
+                    return Err("系统分享已结束，请重新选择文件。".into());
+                }
+                self.set_selection(files);
+                Ok(())
+            }
+            Err(error) => {
+                let _ = done.send(Err(error.to_string()));
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn set_selection(&mut self, files: OwnedFileSelection) {
         self.next_selection += 1;
         self.selection = Some((
             SelectionRef {
@@ -398,9 +441,16 @@ impl Controller {
         ));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn clear_selection(&mut self) {
         self.selection = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selection_names(&self) -> Option<&[String]> {
+        self.selection
+            .as_ref()
+            .map(|(selection, _)| selection.names.as_slice())
     }
 
     async fn submit_share(

@@ -353,7 +353,7 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                     response_time: Some(Duration::from_millis(42)),
                     failure: None,
                 };
-                assert!(snapshot.links.apply_ping_round(network, peer, 1, ping1, relay_links));
+                assert!(snapshot.links.apply_ping_round(network, peer, 1, ping1, 1, relay_links));
             }
             2 => {
                 snapshot.links.finish_throughput(network, peer, 1, probe_result.clone());
@@ -403,7 +403,7 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                     response_time: Some(Duration::from_millis(3)),
                     failure: None,
                 };
-                assert!(snapshot.links.apply_ping_round(network, peer, 1, ping2, direct_links));
+                assert!(snapshot.links.apply_ping_round(network, peer, 1, ping2, 2, direct_links));
             }
             3 => {
                 assert!(snapshot.links.begin_throughput(
@@ -461,7 +461,7 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                         reason: "timeout token=SECRET_XYZ Authorization: Bearer SPACED_SECRET miopunch://invite/LEAK".into(),
                     }),
                 };
-                assert!(snapshot.links.apply_ping_round(network, peer, 1, ping3, current));
+                assert!(snapshot.links.apply_ping_round(network, peer, 1, ping3, 3, current));
             }
             4 => {
                 assert!(snapshot.links.cancel_throughput(network, peer));
@@ -2299,4 +2299,483 @@ fn desktop_input_layout_drag_releases_and_saves_the_moved_tile() {
     assert_eq!((here.offset.x, here.offset.y), (0, 0));
     assert_eq!((left.offset.x, left.offset.y), (-1600, 0));
     assert!(right.offset.x > 6400 && right.offset.y > 0, "{right:?}");
+}
+
+#[test]
+fn sanitize_diagnostic_text_redacts_spaced_windows_and_unc_paths() {
+    let raw = concat!(
+        "open failed at C:\\Users\\Alice Smith\\Documents\\secret report.txt: access denied\n",
+        "binary \"C:\\Program Files\\MioCube\\MioCube Onboarding.exe\" exited\n",
+        "share \\\\fileserver\\My Shared Folder\\plan v2.docx failed\n",
+        "bracketed C:\\work\\Project[Private]\\report.txt and (C:\\work\\dir (2026)\\final[v2].txt), ok\n",
+        "  12: miocube::main at C:\\Users\\Bob Jones\\src\\main.rs:42:10\n",
+    );
+    let sanitized = crate::diagnostics::sanitize_diagnostic_text(raw);
+    for forbidden in [
+        "Alice",
+        "Smith",
+        "secret",
+        "report.txt",
+        "Program Files",
+        "MioCube Onboarding.exe",
+        "fileserver",
+        "Shared Folder",
+        "plan v2.docx",
+        "Project",
+        "Private",
+        "final[v2]",
+        "2026",
+        "Bob",
+        "Jones",
+    ] {
+        assert!(
+            !sanitized.contains(forbidden),
+            "sanitized output leaked {forbidden:?}: {sanitized}"
+        );
+    }
+    assert!(sanitized.contains("[本地路径]"), "{sanitized}");
+    assert!(sanitized.contains("([本地路径]), ok"), "{sanitized}");
+    assert!(sanitized.contains("access denied"), "{sanitized}");
+}
+
+#[test]
+fn links_snapshot_ignores_stale_member_links_seq_while_preserving_ping_round() {
+    let network = links::tests::test_network(7);
+    let peer = links::tests::test_peer(8);
+    let make_links = |path_id: &str, kind: MemberPathKind| MemberLinks {
+        network,
+        peers: vec![MemberLink {
+            peer,
+            display_name: Some("peer-a".into()),
+            session: Some(MemberLinkSession {
+                id: Some("sess-1".into()),
+                paths: vec![MemberLinkPath {
+                    id: path_id.into(),
+                    kind,
+                    selected: true,
+                    address_scope: None,
+                    relay_via: None,
+                    quality: MemberPathQuality {
+                        rtt_us: Some(5_000),
+                        lost_packets: Some(0),
+                    },
+                }],
+            }),
+        }],
+        member_data_relay_enabled: true,
+        member_data_relay_available: true,
+    };
+
+    let mut snap = links::Snapshot::default();
+    let direct = make_links("p-direct", MemberPathKind::Direct);
+    let stale_relay = make_links("p-relay-stale", MemberPathKind::Relay);
+    let newer_direct = make_links("p-direct-2", MemberPathKind::Direct);
+
+    snap.refresh(10, Some(direct.clone()), None);
+    assert_eq!(
+        snap.current_links().unwrap().peers[0]
+            .session
+            .as_ref()
+            .unwrap()
+            .paths[0]
+            .id,
+        "p-direct"
+    );
+
+    // Stale refresh (seq 8 < 10) must not overwrite newer snapshot.
+    snap.refresh(8, Some(stale_relay.clone()), None);
+    assert_eq!(
+        snap.current_links().unwrap().peers[0]
+            .session
+            .as_ref()
+            .unwrap()
+            .paths[0]
+            .id,
+        "p-direct"
+    );
+
+    // Ping round carrying stale seq 9 must still record ping result without regressing links.
+    snap.set_test_ping_running(peer, 1);
+    let ping1 = MemberPing {
+        request_id: 1,
+        network,
+        session_id: Some("sess-1".into()),
+        acquisition: None,
+        total_time: Duration::from_millis(20),
+        response_time: Some(Duration::from_millis(12)),
+        failure: None,
+    };
+    assert!(snap.apply_ping_round(network, peer, 1, ping1, 9, stale_relay));
+    assert_eq!(
+        snap.current_links().unwrap().peers[0]
+            .session
+            .as_ref()
+            .unwrap()
+            .paths[0]
+            .id,
+        "p-direct"
+    );
+    assert_eq!(snap.last_ping_request_id(&peer), Some(1));
+
+    // Newer seq 11 updates both links and ping.
+    let ping2 = MemberPing {
+        request_id: 2,
+        network,
+        session_id: Some("sess-1".into()),
+        acquisition: None,
+        total_time: Duration::from_millis(15),
+        response_time: Some(Duration::from_millis(8)),
+        failure: None,
+    };
+    assert!(snap.apply_ping_round(network, peer, 1, ping2, 11, newer_direct));
+    assert_eq!(
+        snap.current_links().unwrap().peers[0]
+            .session
+            .as_ref()
+            .unwrap()
+            .paths[0]
+            .id,
+        "p-direct-2"
+    );
+    assert_eq!(snap.last_ping_request_id(&peer), Some(2));
+}
+
+#[test]
+fn desktop_input_reconcile_saved_draft_clears_unchanged_and_rebases_edited_draft() {
+    use miopunch_native_probe::desktop_input::{Placement, Point, Rect};
+
+    let local = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        .parse()
+        .unwrap();
+    let v1 = (1u64, local);
+    let v2 = (2u64, local);
+    let v3 = (3u64, local);
+
+    let placement = |x: i32| Placement {
+        node: local,
+        monitors: vec![Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        }],
+        offset: Point { x, y: 0 },
+    };
+    let submitted = desktop_input::LayoutDraft {
+        edit_session_id: 1,
+        version: Some(v1),
+        placements: vec![placement(0)],
+    };
+
+    // Unchanged draft in the same edit session is cleared after save commits.
+    let mut current = Some(submitted.clone());
+    desktop_input::reconcile_saved_draft(&mut current, &submitted, v2);
+    assert!(current.is_none());
+
+    // Locally edited draft in the same edit session is kept and rebased to new_ver.
+    let mut edited = Some(desktop_input::LayoutDraft {
+        edit_session_id: 1,
+        version: Some(v1),
+        placements: vec![placement(640)],
+    });
+    desktop_input::reconcile_saved_draft(&mut edited, &submitted, v2);
+    let rebased = edited.expect("edited draft preserved");
+    assert_eq!(rebased.version, Some(v2));
+    assert_eq!(rebased.placements[0].offset.x, 640);
+
+    // Draft already based on another version keeps its own version.
+    let mut other = Some(desktop_input::LayoutDraft {
+        edit_session_id: 1,
+        version: Some(v3),
+        placements: vec![placement(1280)],
+    });
+    desktop_input::reconcile_saved_draft(&mut other, &submitted, v2);
+    assert_eq!(other.unwrap().version, Some(v3));
+
+    // A freshly reopened draft (new edit_session_id) while an older save is in
+    // flight must neither be cleared nor silently rebased onto new_ver, even if
+    // its version and placements match the older submitted draft.
+    let mut reopened_same = Some(desktop_input::LayoutDraft {
+        edit_session_id: 2,
+        version: Some(v1),
+        placements: vec![placement(0)],
+    });
+    desktop_input::reconcile_saved_draft(&mut reopened_same, &submitted, v2);
+    let kept_same = reopened_same.expect("reopened draft must not be cleared");
+    assert_eq!(kept_same.edit_session_id, 2);
+    assert_eq!(kept_same.version, Some(v1));
+
+    let mut reopened_edited = Some(desktop_input::LayoutDraft {
+        edit_session_id: 2,
+        version: Some(v1),
+        placements: vec![placement(320)],
+    });
+    desktop_input::reconcile_saved_draft(&mut reopened_edited, &submitted, v2);
+    let kept_edited = reopened_edited.expect("reopened edited draft preserved");
+    assert_eq!(kept_edited.edit_session_id, 2);
+    assert_eq!(kept_edited.version, Some(v1));
+    assert_eq!(kept_edited.placements[0].offset.x, 320);
+}
+
+#[test]
+fn external_share_timeout_preserves_existing_user_draft() {
+    let dir = std::env::temp_dir().join(format!(
+        "miocube-ext-share-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let user_file = dir.join("user_draft.txt");
+    let external_file = dir.join("explorer_share.txt");
+    std::fs::write(&user_file, b"user").unwrap();
+    std::fs::write(&external_file, b"explorer").unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut controller = shares::Controller::default();
+    let user_selection = rt
+        .block_on(shares::Controller::open_external_selection(vec![user_file]))
+        .unwrap();
+    controller.set_selection(user_selection);
+    assert_eq!(
+        controller.selection_names(),
+        Some(&["user_draft.txt".to_string()][..])
+    );
+
+    // Simulate caller timing out (dropping receiver) before commit_external_selection runs.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    drop(done_rx);
+    let external_selection =
+        rt.block_on(shares::Controller::open_external_selection(vec![
+            external_file.clone(),
+        ]));
+    assert!(
+        controller
+            .commit_external_selection(external_selection, done_tx)
+            .is_err()
+    );
+    assert_eq!(
+        controller.selection_names(),
+        Some(&["user_draft.txt".to_string()][..]),
+        "timed-out external share must not overwrite existing user draft"
+    );
+
+    // When receiver is still waiting, commit succeeds and updates selection.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let external_selection =
+        rt.block_on(shares::Controller::open_external_selection(vec![
+            external_file,
+        ]));
+    controller
+        .commit_external_selection(external_selection, done_tx)
+        .unwrap();
+    assert_eq!(done_rx.try_recv().unwrap(), Ok(()));
+    assert_eq!(
+        controller.selection_names(),
+        Some(&["explorer_share.txt".to_string()][..])
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn launch_profile_keys_isolate_same_basename_distinct_dirs_and_keep_default_unchanged() {
+    let default_cfg = crate::launch::LaunchConfig::parse(std::iter::empty::<&str>()).unwrap();
+    assert_eq!(default_cfg.profile_name(), None);
+    assert_eq!(
+        crate::windows_share_ipc::pipe_name("S-1-5-21-100", default_cfg.profile_name()),
+        r"\\.\pipe\MioCube.Share.S-1-5-21-100"
+    );
+
+    let root = std::env::temp_dir().join(format!(
+        "miocube-profile-key-test-{}",
+        std::process::id()
+    ));
+    let dir_a = root.join("alpha").join("work-1");
+    let dir_b = root.join("beta").join("work-1");
+    let key_a = crate::launch::profile_key_for_path(&dir_a, "work-1", false);
+    let key_b = crate::launch::profile_key_for_path(&dir_b, "work-1", false);
+    assert_ne!(
+        key_a, key_b,
+        "same basename in different dirs must not collide"
+    );
+    assert!(key_a.starts_with("work-1-"), "{key_a}");
+    assert!(key_b.starts_with("work-1-"), "{key_b}");
+    assert!(key_a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    assert!(key_b.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    assert_ne!(
+        crate::windows_share_ipc::pipe_name("S-1-5-21-100", Some(&key_a)),
+        crate::windows_share_ipc::pipe_name("S-1-5-21-100", Some(&key_b)),
+    );
+
+    // Windows case-folding produces identical keys for paths differing only in case.
+    let win_upper = crate::launch::profile_key_for_path(
+        std::path::Path::new(r"C:\Users\Alice\Work-1"),
+        "Work-1",
+        true,
+    );
+    let win_lower = crate::launch::profile_key_for_path(
+        std::path::Path::new(r"c:\users\alice\work-1"),
+        "Work-1",
+        true,
+    );
+    assert_eq!(win_upper, win_lower);
+}
+
+#[test]
+fn onboarding_stages_distinguish_contacting_awaiting_approval_and_show_full_node_ids() {
+    use miopunch_native_probe::{
+        admission_progress::ApplicationProgress,
+        manual_admission::AdmissionStage,
+    };
+
+    assert_eq!(
+        node::stage_from_status(
+            true,
+            false,
+            false,
+            AdmissionStage::AwaitingApproval,
+            Some(ApplicationProgress::Created),
+        ),
+        Stage::Contacting
+    );
+    assert_eq!(
+        node::stage_from_status(
+            true,
+            false,
+            false,
+            AdmissionStage::AwaitingApproval,
+            Some(ApplicationProgress::Delivered),
+        ),
+        Stage::AwaitingApproval
+    );
+    assert_eq!(
+        node::stage_from_status(
+            true,
+            false,
+            false,
+            AdmissionStage::PendingMaterials,
+            None,
+        ),
+        Stage::Saving
+    );
+    assert_eq!(
+        node::stage_from_status(
+            true,
+            false,
+            false,
+            AdmissionStage::Approved,
+            None,
+        ),
+        Stage::Saving
+    );
+    assert_eq!(
+        node::stage_from_status(
+            true,
+            false,
+            false,
+            AdmissionStage::Complete,
+            None,
+        ),
+        Stage::Ready
+    );
+
+    const FULL_MEMBER: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    const FULL_PENDING: &str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+
+    fn build_stage_view(initial: Stage) -> impl IntoElement {
+        static WORKER: OnceLock<Worker> = OnceLock::new();
+        let snapshot = Snapshot {
+            stage: initial,
+            devices: vec![node::Device {
+                id: FULL_MEMBER.into(),
+                display_name: Some("Main PC".into()),
+                own: true,
+                administrator: true,
+            }],
+            requests: vec![node::PendingRequest {
+                applicant: FULL_PENDING.into(),
+                id: "req-1".into(),
+                display_name: Some("Guest Laptop".into()),
+            }],
+            administrator: true,
+            holds_genesis: true,
+            ..Default::default()
+        };
+        let ui = Ui {
+            worker: WORKER.get_or_init(|| Worker {
+                sender: tokio::sync::mpsc::unbounded_channel().0,
+                state: Arc::new(Mutex::new(Snapshot::default())),
+                #[cfg(windows)]
+                active_client: Default::default(),
+            }),
+            owner: Owner::current(),
+            state: signal(snapshot),
+            draft: signal(String::new()),
+            initial_alias: signal(String::new()),
+            alias_edit: signal(None),
+            message: signal(String::new()),
+            tab: signal(Tab::Devices),
+            confirmation: signal(None),
+            desktop_input: desktop_input::Panel::new(),
+            desktop_stream: desktop_stream::Panel::new(),
+            links: links::Panel::new(),
+            #[cfg(target_os = "android")]
+            recovery_exported: signal(false),
+        };
+        view().child(ui.screen_region())
+    }
+
+    #[component]
+    fn ContactingScreen() -> impl IntoElement {
+        build_stage_view(Stage::Contacting)
+    }
+
+    #[component]
+    fn AwaitingApprovalScreen() -> impl IntoElement {
+        build_stage_view(Stage::AwaitingApproval)
+    }
+
+    #[component]
+    fn ReadyFullIdsScreen() -> impl IntoElement {
+        build_stage_view(Stage::Ready)
+    }
+
+    let collect_texts = |items: &[MountItem]| -> Vec<String> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Text { text, .. } => Some(text.text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let mut contacting = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(480.0)));
+    contacting.mount_root(&element::Root::of::<ContactingScreen>());
+    let mounted = contacting.commit().expect("contacting mounted");
+    let texts = collect_texts(&mounted.items);
+    assert!(texts.iter().any(|t| t == "正在联系邀请设备…"), "{texts:?}");
+
+    let mut awaiting = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(480.0)));
+    awaiting.mount_root(&element::Root::of::<AwaitingApprovalScreen>());
+    let mounted = awaiting.commit().expect("awaiting mounted");
+    let texts = collect_texts(&mounted.items);
+    assert!(
+        texts.iter().any(|t| t == "已提交申请，等待管理员批准…"),
+        "{texts:?}"
+    );
+
+    let mut ready = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(480.0)));
+    ready.mount_root(&element::Root::of::<ReadyFullIdsScreen>());
+    let mounted = ready.commit().expect("ready mounted");
+    let texts = collect_texts(&mounted.items);
+    assert!(
+        texts.iter().any(|t| t.contains(FULL_MEMBER)),
+        "member row must show full node ID: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains(FULL_PENDING)),
+        "pending request row must show full node ID: {texts:?}"
+    );
+    assert!(texts.iter().any(|t| t == "允许加入"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "拒绝"), "{texts:?}");
 }

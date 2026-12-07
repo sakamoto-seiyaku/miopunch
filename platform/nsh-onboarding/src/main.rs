@@ -86,9 +86,14 @@ fn install_panic_log(logs: std::path::PathBuf) {
         );
         let thread_name =
             miocube_onboarding::sanitize_diagnostic_text(thread.name().unwrap_or("<unnamed>"));
+        let backtrace = Backtrace::force_capture()
+            .to_string()
+            .lines()
+            .map(miocube_onboarding::sanitize_diagnostic_text)
+            .collect::<Vec<_>>()
+            .join("\n");
         let report = format!(
-            "thread '{thread_name}' panicked at {location}:\n{message}\n\n{}\n",
-            Backtrace::force_capture(),
+            "thread '{thread_name}' panicked at {location}:\n{message}\n\n{backtrace}\n",
         );
         let written = fs::create_dir_all(&logs)
             .and_then(|()| fs::OpenOptions::new().create(true).append(true).open(path))

@@ -71,10 +71,10 @@ pub mod viewer_prefs;
 pub use viewer_overlay::{
     ButtonTone, OverlayAction, OverlayButton, OverlayDisplay, OverlayHit, OverlayLabel,
     OverlayLayout, OverlayState, PixelRect, PresentParams, apply_overlay_hit,
-    format_overlay_telemetry, letterbox_rect, normalize_video_point, present_params,
-    source_crop_rect,
+    format_overlay_telemetry, letterbox_rect, normalize_video_point, overlay_hit_patch,
+    present_params, source_crop_rect,
 };
-pub use viewer_prefs::{VIEWER_PREFS_FILE_NAME, ViewerPrefs, ViewerPrefsStore};
+pub use viewer_prefs::{VIEWER_PREFS_FILE_NAME, ViewerPrefs, ViewerPrefsPatch, ViewerPrefsStore};
 
 #[cfg(windows)]
 mod playback_status;

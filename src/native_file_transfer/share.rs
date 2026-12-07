@@ -1,4 +1,12 @@
-use std::{collections::{BTreeSet, VecDeque}, path::PathBuf, sync::{Arc, Mutex}, time::Duration};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use serde::Serialize;
 
@@ -16,14 +24,31 @@ pub struct OwnedFileSelection(Vec<Root>);
 
 impl OwnedFileSelection {
     pub async fn open(paths: Vec<PathBuf>) -> Result<Self, ClientError> {
+        Self::open_cancellable(paths, Arc::new(AtomicBool::new(false))).await
+    }
+
+    pub async fn open_cancellable(
+        paths: Vec<PathBuf>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<Self, ClientError> {
         if paths.is_empty() {
             return Err(FileError::InvalidFile.into());
         }
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(FileError::Cancelled.into());
+        }
         let roots = tokio::task::spawn_blocking(move || {
-            paths
-                .into_iter()
-                .map(Root::select)
-                .collect::<std::io::Result<Vec<_>>>()
+            let mut out = Vec::with_capacity(paths.len());
+            for path in paths {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "file selection cancelled",
+                    ));
+                }
+                out.push(Root::select_cancellable(path, &cancelled)?);
+            }
+            Ok(out)
         })
         .await??;
         Ok(Self(roots))

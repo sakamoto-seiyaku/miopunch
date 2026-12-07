@@ -1225,6 +1225,7 @@ impl NativeDesktopInput {
         let arrangement = Arrangement::new(placements)?;
         self.save_arrangement(resources, expected, arrangement)
             .await
+            .map(|_| ())
     }
 
     async fn save_arrangement(
@@ -1232,7 +1233,7 @@ impl NativeDesktopInput {
         resources: &ResourceEndpoint,
         expected: Option<DesktopLayoutVersion>,
         arrangement: Arrangement,
-    ) -> Result<(), ClientError> {
+    ) -> Result<DesktopLayoutVersion, ClientError> {
         let (_, access) = self.host_and_access()?;
         if arrangement.desktop(access.local).is_none()
             || !arrangement
@@ -1299,6 +1300,7 @@ impl NativeDesktopInput {
             .max(state.observed_layout_revision)
             .checked_add(1)
             .ok_or("desktop arrangement revision exhausted")?;
+        let committed = (revision, access.local);
         let settings = Settings {
             enabled: state.settings.enabled,
             layout: Some(SavedLayout {
@@ -1309,7 +1311,7 @@ impl NativeDesktopInput {
         };
         self.save(&mut state, settings)?;
         Self::end_focus(&mut state, DesktopInputEndReason::LayoutChanged);
-        Ok(())
+        Ok(committed)
     }
 
     fn accept_layout(
@@ -3768,7 +3770,7 @@ impl NativeClient {
         &self,
         placements: Vec<Placement>,
         expected: Option<DesktopLayoutVersion>,
-    ) -> Result<(), ClientError> {
+    ) -> Result<DesktopLayoutVersion, ClientError> {
         let runtime = self.runtime();
         runtime.require_ready()?;
         let layout = Arrangement::new(placements).map_err(|_| "屏幕布局重叠或设备数量无效。")?;

@@ -108,6 +108,39 @@ impl ViewerPrefs {
     }
 }
 
+/// Field-level preference patch so concurrent edits from the NSH panel and
+/// the viewer overlay merge cleanly without overwriting unrelated fields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ViewerPrefsPatch {
+    Codec(Codec),
+    ResolutionCap(EncodeResolutionCap),
+    TargetFps(TargetFps),
+    MaxBitrate(MaxBitrate),
+    HostDisplayMode(HostDisplayMode),
+    DisplayId(Option<u32>),
+    Vsync(bool),
+    HideFloatingButton(bool),
+    ImmersiveKeys(bool),
+    ConstantFps(bool),
+}
+
+impl ViewerPrefsPatch {
+    pub fn apply(self, prefs: &mut ViewerPrefs) {
+        match self {
+            Self::Codec(codec) => prefs.codec = codec,
+            Self::ResolutionCap(cap) => prefs.resolution_cap = cap,
+            Self::TargetFps(fps) => prefs.target_fps = fps,
+            Self::MaxBitrate(bitrate) => prefs.max_bitrate = bitrate,
+            Self::HostDisplayMode(mode) => prefs.host_display_mode = mode,
+            Self::DisplayId(id) => prefs.display_id = id,
+            Self::Vsync(vsync) => prefs.vsync = vsync,
+            Self::HideFloatingButton(hide) => prefs.hide_floating_button = hide,
+            Self::ImmersiveKeys(enabled) => prefs.immersive_keys = enabled,
+            Self::ConstantFps(enabled) => prefs.constant_fps = enabled,
+        }
+    }
+}
+
 struct ViewerPrefsStoreInner {
     data_dir: Option<PathBuf>,
     rev: u64,
@@ -179,6 +212,10 @@ impl ViewerPrefsStore {
             next.save(dir)?;
         }
         Ok((guard.rev, next))
+    }
+
+    pub fn apply_patch(&self, patch: ViewerPrefsPatch) -> io::Result<(u64, ViewerPrefs)> {
+        self.update(|prefs| patch.apply(prefs))
     }
 
     pub fn set(&self, next: ViewerPrefs) -> io::Result<(u64, ViewerPrefs)> {
@@ -328,5 +365,24 @@ mod tests {
 
         let mut late_rx = store.subscribe();
         assert_eq!(*late_rx.borrow_and_update(), (1, updated));
+    }
+
+    #[test]
+    fn viewer_prefs_store_apply_patch_preserves_independent_fields() {
+        let store = ViewerPrefsStore::in_memory(ViewerPrefs::default());
+        store
+            .apply_patch(ViewerPrefsPatch::Codec(Codec::Hevc))
+            .expect("apply codec patch");
+        store
+            .apply_patch(ViewerPrefsPatch::ImmersiveKeys(true))
+            .expect("apply immersive patch");
+        store
+            .apply_patch(ViewerPrefsPatch::Vsync(false))
+            .expect("apply vsync patch");
+
+        let current = store.current();
+        assert_eq!(current.codec, Codec::Hevc);
+        assert!(current.immersive_keys);
+        assert!(!current.vsync);
     }
 }

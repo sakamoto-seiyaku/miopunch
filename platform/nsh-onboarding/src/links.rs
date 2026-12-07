@@ -36,6 +36,7 @@ use crate::{
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct Snapshot {
     current: Option<MemberLinks>,
+    current_seq: u64,
     pings: BTreeMap<EndpointId, Ping>,
     throughput: BTreeMap<EndpointId, Throughput>,
     log_path: Option<PathBuf>,
@@ -200,15 +201,36 @@ impl Snapshot {
         self.throughput.retain(|peer, _| present(peer));
     }
 
-    pub(crate) fn refresh(&mut self, current: Option<MemberLinks>, log_error: Option<String>) {
-        if self.current.as_ref().map(|links| links.network)
-            != current.as_ref().map(|links| links.network)
-        {
-            self.pings.clear();
-            self.throughput.clear();
+    #[cfg(test)]
+    pub(crate) fn current_links(&self) -> Option<&MemberLinks> {
+        self.current.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_ping_request_id(&self, peer: &EndpointId) -> Option<usize> {
+        self.pings
+            .get(peer)
+            .and_then(|ping| ping.last.as_ref())
+            .map(|ping| ping.request_id)
+    }
+
+    pub(crate) fn refresh(
+        &mut self,
+        seq: u64,
+        current: Option<MemberLinks>,
+        log_error: Option<String>,
+    ) {
+        if seq >= self.current_seq {
+            self.current_seq = seq;
+            if self.current.as_ref().map(|links| links.network)
+                != current.as_ref().map(|links| links.network)
+            {
+                self.pings.clear();
+                self.throughput.clear();
+            }
+            self.current = current;
+            self.retain_current_probes();
         }
-        self.current = current;
-        self.retain_current_probes();
         if log_error.is_some() {
             self.log_error = diagnostics::sync_error(self.log_error.as_ref(), log_error);
         }
@@ -223,6 +245,7 @@ impl Snapshot {
         peer: EndpointId,
         run_id: u64,
         result: MemberPing,
+        seq: u64,
         current: MemberLinks,
     ) -> bool {
         let still_running = self
@@ -236,8 +259,11 @@ impl Snapshot {
             self.pings.remove(&peer);
             return false;
         }
-        self.current = Some(current);
-        self.retain_current_probes();
+        if seq >= self.current_seq {
+            self.current_seq = seq;
+            self.current = Some(current);
+            self.retain_current_probes();
+        }
         let Some(ping) = self
             .pings
             .get_mut(&peer)
@@ -422,6 +448,7 @@ pub(crate) struct Controller {
     running: BTreeMap<EndpointId, (u64, AbortHandle)>,
     throughput_tasks: BTreeMap<EndpointId, (u64, Arc<NativeClient>, AbortHandle)>,
     next_run_id: u64,
+    snapshot_seq: Arc<tokio::sync::Mutex<u64>>,
 }
 
 impl Controller {
@@ -443,7 +470,21 @@ impl Controller {
             running: BTreeMap::new(),
             throughput_tasks: BTreeMap::new(),
             next_run_id: 0,
+            snapshot_seq: Arc::new(tokio::sync::Mutex::new(0)),
         }
+    }
+
+    pub(crate) async fn next_seq(&self) -> u64 {
+        let mut seq = self.snapshot_seq.lock().await;
+        *seq += 1;
+        *seq
+    }
+
+    pub(crate) async fn read_member_links(&self, client: &NativeClient) -> (u64, MemberLinks) {
+        let mut seq = self.snapshot_seq.lock().await;
+        let current = client.member_links().await;
+        *seq += 1;
+        (*seq, current)
     }
 
     #[cfg(test)]
@@ -454,12 +495,14 @@ impl Controller {
             running: BTreeMap::new(),
             throughput_tasks: BTreeMap::new(),
             next_run_id: 0,
+            snapshot_seq: Arc::new(tokio::sync::Mutex::new(0)),
         }
     }
 
-    pub(crate) fn refresh(&mut self, view: &mut Snapshot, current: Option<MemberLinks>) {
+    pub(crate) fn refresh(&mut self, view: &mut Snapshot, seq: u64, current: Option<MemberLinks>) {
         let log_error = self.log.as_ref().and_then(LinkLog::error);
         view.refresh(
+            seq,
             current,
             log_error.map(|error| format!("日志写入失败 · {error}")),
         );
@@ -491,6 +534,7 @@ impl Controller {
         network: NetworkAnchor,
         peer: EndpointId,
     ) {
+        let snapshot_seq = self.snapshot_seq.clone();
         self.start_ping_with(
             view,
             network,
@@ -498,10 +542,13 @@ impl Controller {
             Duration::from_secs(1),
             move || {
                 let client = client.clone();
+                let snapshot_seq = snapshot_seq.clone();
                 async move {
                     let result = client.ping_member(peer).await;
+                    let mut seq = snapshot_seq.lock().await;
                     let current = client.member_links().await;
-                    (result, current)
+                    *seq += 1;
+                    (result, *seq, current)
                 }
             },
         );
@@ -516,7 +563,7 @@ impl Controller {
         mut probe: F,
     ) where
         F: FnMut() -> Fut + Send + 'static,
-        Fut: Future<Output = (MemberPing, MemberLinks)> + Send,
+        Fut: Future<Output = (MemberPing, u64, MemberLinks)> + Send,
     {
         let mut state = view.lock().expect("onboarding view state");
         if !state.links.contains(network, peer)
@@ -545,12 +592,12 @@ impl Controller {
                     return;
                 }
                 let next = Instant::now() + interval;
-                let (result, current) = probe().await;
+                let (result, seq, current) = probe().await;
                 let keep_going = {
                     let mut state = task_view.lock().expect("onboarding view state");
                     state
                         .links
-                        .apply_ping_round(network, peer, run_id, result, current)
+                        .apply_ping_round(network, peer, run_id, result, seq, current)
                 };
                 if !keep_going {
                     return;
@@ -1267,7 +1314,7 @@ pub(crate) mod tests {
         let network = test_network(1);
         let peer = test_peer(2);
         let mut snapshot = Snapshot::default();
-        snapshot.refresh(Some(make_links(network, peer, None)), None);
+        snapshot.refresh(1, Some(make_links(network, peer, None)), None);
         snapshot.pings.insert(
             peer,
             Ping {
@@ -1283,7 +1330,7 @@ pub(crate) mod tests {
             Some(make_session(MemberPathKind::Relay, 42_500, 1)),
         );
         let ping1 = make_ping_ok(network, 1, 41);
-        assert!(snapshot.apply_ping_round(network, peer, 7, ping1.clone(), relay_links.clone()));
+        assert!(snapshot.apply_ping_round(network, peer, 7, ping1.clone(), 2, relay_links.clone()));
         assert_eq!(snapshot.current, Some(relay_links));
         assert_eq!(snapshot.pings.get(&peer).and_then(|p| p.last.clone()), Some(ping1));
 
@@ -1294,7 +1341,7 @@ pub(crate) mod tests {
             Some(make_session(MemberPathKind::Direct, 3_400, 1)),
         );
         let ping2 = make_ping_ok(network, 2, 3);
-        assert!(snapshot.apply_ping_round(network, peer, 7, ping2.clone(), direct_links.clone()));
+        assert!(snapshot.apply_ping_round(network, peer, 7, ping2.clone(), 3, direct_links.clone()));
         assert_eq!(snapshot.current, Some(direct_links));
         assert_eq!(snapshot.pings.get(&peer).and_then(|p| p.last.clone()), Some(ping2));
     }
@@ -1309,7 +1356,7 @@ pub(crate) mod tests {
             peer,
             Some(make_session(MemberPathKind::Direct, 5_000, 0)),
         );
-        snapshot.refresh(Some(initial_links), None);
+        snapshot.refresh(1, Some(initial_links), None);
         snapshot.pings.insert(
             peer,
             Ping {
@@ -1321,7 +1368,7 @@ pub(crate) mod tests {
 
         let degraded_links = make_links(network, peer, None);
         let err_ping = make_ping_err(network, 1, "timeout waiting for pong");
-        assert!(snapshot.apply_ping_round(network, peer, 9, err_ping.clone(), degraded_links.clone()));
+        assert!(snapshot.apply_ping_round(network, peer, 9, err_ping.clone(), 2, degraded_links.clone()));
         assert_eq!(snapshot.current, Some(degraded_links));
         assert_eq!(snapshot.pings.get(&peer).and_then(|p| p.last.clone()), Some(err_ping.clone()));
 
@@ -1333,7 +1380,7 @@ pub(crate) mod tests {
             Some(make_session(MemberPathKind::Relay, 99_000, 5)),
         );
         let late_ping = make_ping_ok(network, 2, 99);
-        assert!(!snapshot.apply_ping_round(network, peer, 9, late_ping, stale_links));
+        assert!(!snapshot.apply_ping_round(network, peer, 9, late_ping, 3, stale_links));
         assert_eq!(snapshot.pings.get(&peer).and_then(|p| p.last.clone()), Some(err_ping));
         assert!(snapshot.current.as_ref().unwrap().peers[0].session.is_none());
     }
@@ -1346,7 +1393,7 @@ pub(crate) mod tests {
         view.lock()
             .unwrap()
             .links
-            .refresh(Some(make_links(network, peer, None)), None);
+            .refresh(1, Some(make_links(network, peer, None)), None);
 
         let round = Arc::new(AtomicUsize::new(0));
         let round_probe = round.clone();
@@ -1365,7 +1412,7 @@ pub(crate) mod tests {
                         Some(make_session(MemberPathKind::Direct, 4_200, 0)),
                     );
                     let ping = make_ping_ok(network, n, 4);
-                    (ping, links)
+                    (ping, (n + 1) as u64, links)
                 }
             },
         );
@@ -1462,6 +1509,7 @@ pub(crate) mod tests {
         // Peer B has relay selected path with 45.0 ms RTT, 2 drops, AND a fast 9 ms Ping RTT.
         let mut snapshot = Snapshot::default();
         snapshot.refresh(
+            1,
             Some(MemberLinks {
                 network,
                 peers: vec![
@@ -1509,7 +1557,7 @@ pub(crate) mod tests {
         );
         snapshot.set_test_ping_running(peer_b, 1);
         let current = snapshot.current.clone().unwrap();
-        assert!(snapshot.apply_ping_round(network, peer_b, 1, make_ping_ok(network, 1, 9), current));
+        assert!(snapshot.apply_ping_round(network, peer_b, 1, make_ping_ok(network, 1, 9), 2, current));
 
         let diag = snapshot.diagnostic(&devices);
         assert!(
@@ -1542,7 +1590,7 @@ pub(crate) mod tests {
             peer,
             Some(make_session(MemberPathKind::Direct, 2_500, 0)),
         );
-        node_state.links.refresh(Some(links.clone()), None);
+        node_state.links.refresh(1, Some(links.clone()), None);
         node_state.links.set_test_ping_running(peer, 1);
 
         // 1. Ping fails, then user stops Ping.
@@ -1551,6 +1599,7 @@ pub(crate) mod tests {
             peer,
             1,
             make_ping_err(network, 1, "first ping failure"),
+            2,
             links.clone(),
         ));
         node_state.links.stop_test_ping(peer);
@@ -1578,6 +1627,7 @@ pub(crate) mod tests {
             peer,
             2,
             make_ping_ok(network, 2, 3),
+            3,
             links,
         ));
         let summary3 = diagnostics::Summary::from_snapshot(&node_state);

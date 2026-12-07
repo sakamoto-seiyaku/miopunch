@@ -400,27 +400,26 @@ impl ServiceAccess {
         &self,
         invitation: &GuestInvitation,
     ) -> Result<serde_json::Value, PolicyError> {
-        let status = self
-            .ledger
-            .guests()
-            .into_iter()
-            .find(|g| g.invitation == invitation.id())
-            .unwrap_or(invitation.details()?);
-        let active = !status.ended
-            && now() < status.expires
-            && status.guest == Some(self.local)
-            && self.ledger.guest_access(
-                status.provider,
-                status.service,
-                self.local,
-                &self.auth,
-                now(),
-            );
+        let current = now();
+        let entry = self.ledger.guests.get(&invitation.id());
+        let status = match entry {
+            Some(entry) => entry.status.clone(),
+            None => invitation.details()?,
+        };
+        let active = entry.is_some_and(|entry| {
+            let rule = self
+                .ledger
+                .rule(entry.status.provider, entry.status.service)
+                .rule;
+            entry.status.guest == Some(self.local)
+                && !rule.denied.contains(&self.local)
+                && self.ledger.invitation_live(entry, &self.auth, current)
+        });
         let stage = if active {
             "GuestActive"
         } else if status.ended {
             "GuestEnded"
-        } else if now() >= status.expires {
+        } else if current >= status.expires {
             "GuestExpired"
         } else {
             "GuestPending"
@@ -921,5 +920,163 @@ pub fn now() -> u64 {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::management_auth::ManagementExtension;
+    use p2panda_auth::{
+        GroupsExtensionArgs,
+        group::{GroupAction, GroupMember},
+    };
+    use sha2::{Digest, Sha256};
+
+    fn test_auth(root: &SigningKey, provider: &SigningKey) -> (NetworkAnchor, ManagementAuth) {
+        let header = Header::<ManagementExtension>::builder()
+            .build(
+                root,
+                ManagementExtension {
+                    version: 1,
+                    log_id: [1; 16],
+                    group: GroupsExtensionArgs {
+                        group_id: root.verifying_key(),
+                        action: GroupAction::Create {
+                            initial_members: vec![
+                                (
+                                    GroupMember::Individual(root.verifying_key()),
+                                    Access::manage(),
+                                ),
+                                (
+                                    GroupMember::Individual(provider.verifying_key()),
+                                    Access::manage(),
+                                ),
+                            ],
+                        },
+                        dependencies: vec![],
+                    },
+                },
+            )
+            .encode();
+        let anchor = NetworkAnchor {
+            root: root.verifying_key(),
+            genesis: Hash::digest(&header),
+        };
+        let mut auth = ManagementAuth::new(anchor);
+        auth.accept(&header).unwrap();
+        (anchor, auth)
+    }
+
+    #[test]
+    fn guest_status_evaluates_queried_invitation_without_borrowing_from_sibling() {
+        let root = SigningKey::generate();
+        let provider = SigningKey::generate();
+        let guest = SigningKey::generate();
+        let (anchor, auth) = test_auth(&root, &provider);
+
+        let created = now().saturating_sub(10);
+        let expires = now().saturating_add(3600);
+        let mut ledger = ServiceLedger::default();
+
+        let token_a = [1u8; 32];
+        let token_b = [2u8; 32];
+        let inv_a_record = ledger
+            .author(
+                anchor,
+                &auth,
+                &provider,
+                ServiceAction::InviteGuest {
+                    provider: provider.verifying_key(),
+                    service: Service::Files,
+                    token_hash: Hash::from(<[u8; 32]>::from(Sha256::digest(token_a))),
+                    created,
+                    expires,
+                },
+            )
+            .unwrap();
+        ledger = ledger.merge(anchor, &auth, &[inv_a_record.clone()]).unwrap();
+        let inv_a_id = Hash::digest(&inv_a_record);
+
+        let inv_b_record = ledger
+            .author(
+                anchor,
+                &auth,
+                &provider,
+                ServiceAction::InviteGuest {
+                    provider: provider.verifying_key(),
+                    service: Service::Files,
+                    token_hash: Hash::from(<[u8; 32]>::from(Sha256::digest(token_b))),
+                    created,
+                    expires,
+                },
+            )
+            .unwrap();
+        ledger = ledger.merge(anchor, &auth, &[inv_b_record.clone()]).unwrap();
+        let inv_b_id = Hash::digest(&inv_b_record);
+
+        let bind_a = ledger
+            .author(
+                anchor,
+                &auth,
+                &provider,
+                ServiceAction::BindGuest {
+                    invitation: inv_a_id,
+                    guest: guest.verifying_key(),
+                },
+            )
+            .unwrap();
+        let bind_b = ledger
+            .author(
+                anchor,
+                &auth,
+                &provider,
+                ServiceAction::BindGuest {
+                    invitation: inv_b_id,
+                    guest: guest.verifying_key(),
+                },
+            )
+            .unwrap();
+        ledger = ledger.merge(anchor, &auth, &[bind_a, bind_b]).unwrap();
+
+        let end_a = ledger
+            .author(
+                anchor,
+                &auth,
+                &provider,
+                ServiceAction::EndGuest {
+                    invitation: inv_a_id,
+                },
+            )
+            .unwrap();
+        ledger = ledger.merge(anchor, &auth, &[end_a]).unwrap();
+
+        let provider_addr = iroh::EndpointAddr::new(iroh_base::EndpointId::from_bytes(&provider.verifying_key().as_bytes()).unwrap());
+        let inv_a = GuestInvitation {
+            anchor,
+            issuer: provider_addr.clone(),
+            provider: provider_addr.clone(),
+            bootstrap: Default::default(),
+            record: inv_a_record,
+            token: token_a,
+        };
+        let inv_b = GuestInvitation {
+            anchor,
+            issuer: provider_addr.clone(),
+            provider: provider_addr,
+            bootstrap: Default::default(),
+            record: inv_b_record,
+            token: token_b,
+        };
+
+        let access = ServiceAccess {
+            local: guest.verifying_key(),
+            auth,
+            ledger,
+        };
+        let status_a = access.guest_status(&inv_a).unwrap();
+        let status_b = access.guest_status(&inv_b).unwrap();
+        assert_eq!(status_a["stage"], "GuestEnded");
+        assert_eq!(status_b["stage"], "GuestActive");
     }
 }

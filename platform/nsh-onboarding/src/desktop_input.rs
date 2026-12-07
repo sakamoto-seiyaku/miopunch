@@ -33,9 +33,10 @@ pub enum Action {
     },
     Refresh(String),
     Save {
+        edit_session_id: u64,
         placements: Vec<Placement>,
         version: Option<DesktopLayoutVersion>,
-        done: oneshot::Sender<Result<(), String>>,
+        done: oneshot::Sender<Result<DesktopLayoutVersion, String>>,
     },
 }
 
@@ -62,6 +63,7 @@ impl Action {
                 Ok(())
             }
             Self::Save {
+                edit_session_id: _,
                 placements,
                 version,
                 done,
@@ -70,10 +72,10 @@ impl Action {
                 let _ = done.send(
                     result
                         .as_ref()
-                        .map(|_| ())
+                        .copied()
                         .map_err(|error| settings_error(error).into()),
                 );
-                result
+                result.map(|_| ())
             }
         }
     }
@@ -249,14 +251,34 @@ pub(crate) struct Panel {
     selected: Signal<Option<String>>,
     offset: Signal<String>,
     draft: Signal<Option<LayoutDraft>>,
+    next_edit_session: Signal<u64>,
     drag: Signal<Option<LayoutDrag>>,
     canvas_width: Signal<f32>,
 }
 
-#[derive(Clone, PartialEq)]
-struct LayoutDraft {
-    version: Option<DesktopLayoutVersion>,
-    placements: Vec<Placement>,
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LayoutDraft {
+    pub(crate) edit_session_id: u64,
+    pub(crate) version: Option<DesktopLayoutVersion>,
+    pub(crate) placements: Vec<Placement>,
+}
+
+pub(crate) fn reconcile_saved_draft(
+    current: &mut Option<LayoutDraft>,
+    submitted: &LayoutDraft,
+    new_ver: DesktopLayoutVersion,
+) {
+    let Some(draft) = current.as_mut() else {
+        return;
+    };
+    if draft.edit_session_id != submitted.edit_session_id {
+        return;
+    }
+    if draft == submitted {
+        *current = None;
+    } else if draft.version == submitted.version {
+        draft.version = Some(new_ver);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -273,6 +295,7 @@ impl Panel {
             selected: signal(None),
             offset: signal(String::new()),
             draft: signal(None),
+            next_edit_session: signal(0),
             drag: signal(None),
             canvas_width: signal(480.0),
         }
@@ -389,7 +412,10 @@ impl Panel {
                     },
                     |layout| layout.placements().to_vec(),
                 );
+                let edit_session_id = self.next_edit_session.get_untracked().wrapping_add(1);
+                self.next_edit_session.set(edit_session_id);
                 LayoutDraft {
+                    edit_session_id,
                     version: input.layout_version,
                     placements,
                 }
@@ -906,16 +932,17 @@ impl Panel {
                         }
                         let (done, saved) = oneshot::channel();
                         ui.send(node::Action::DesktopInput(Action::Save {
+                            edit_session_id: draft.edit_session_id,
                             placements: draft.placements.clone(),
                             version: draft.version,
                             done,
                         }));
                         let submitted = draft.clone();
                         spawn(async move {
-                            if matches!(saved.await, Ok(Ok(())))
-                                && self.draft.get_untracked().as_ref() == Some(&submitted)
-                            {
-                                self.draft.set(None);
+                            if let Ok(Ok(new_ver)) = saved.await {
+                                self.draft.update(|current| {
+                                    reconcile_saved_draft(current, &submitted, new_ver);
+                                });
                             }
                         });
                     }))

@@ -660,15 +660,14 @@ impl NativeClientRuntime {
                                 }
                                 if alpn == crate::file_transfer::FILE_ALPN {
                                     if let Ok(Ok(connection)) = tokio::time::timeout_at(deadline, accepting).await {
-                                        let access = {
+                                        let refreshed = {
                                             let node = node.lock().await;
-                                            services.lock().await.access(&node).await
+                                            services.lock().await.refresh_access(&node, &files).await
                                         };
-                                        let Ok(access) = access else {
+                                        if refreshed.is_err() {
                                             connection.close(1u32.into(), b"file authorization unavailable");
                                             return;
-                                        };
-                                        files.update_access(access);
+                                        }
                                         files.receive(connection.into());
                                     }
                                     return;
@@ -1047,11 +1046,14 @@ impl NativeClient {
         client_runtime.require_ready()?;
         let _writer = crate::native_services::NativeServices::lock_policy_writer(&client_runtime.services).await;
         let node = client_runtime.node.lock().await;
-        let access = client_runtime.services.lock().await.access(&node).await?;
-        if node.admission_stage() != AdmissionStage::Complete && access.guest_pairs().is_empty() {
-            return Err("membership required".into());
+        {
+            let mut services = client_runtime.services.lock().await;
+            let access = services.access(&node).await?;
+            if node.admission_stage() != AdmissionStage::Complete && access.guest_pairs().is_empty() {
+                return Err("membership required".into());
+            }
+            services.refresh_access(&node, &client_runtime.files).await?;
         }
-        client_runtime.files.update_access(access);
         client_runtime.files.enable(directory).await?;
         if let Err(error) = client_runtime
             .services
@@ -1173,11 +1175,12 @@ impl NativeClient {
         client_runtime.require_ready()?;
         {
             let node = client_runtime.node.lock().await;
-            let access = client_runtime.services.lock().await.access(&node).await?;
+            let mut services = client_runtime.services.lock().await;
+            let access = services.access(&node).await?;
             if node.admission_stage() != AdmissionStage::Complete && access.guest_pairs().is_empty() {
                 return Err("membership required".into());
             }
-            client_runtime.files.update_access(access);
+            services.refresh_access(&node, &client_runtime.files).await?;
         }
         Ok(client_runtime)
     }

@@ -739,22 +739,52 @@ impl ManagementStore {
         &self,
         receipt: crate::admission_progress::AdmissionReceipt,
     ) -> Result<(), StoreError> {
-        sqlx::query("DELETE FROM pending_admission_receipts WHERE receipt = ?")
-            .bind(receipt.encode().as_slice())
-            .execute(&self.pool)
-            .await?;
-        if self
-            .admission_history_checkpoint()
+        let pool = self.pool.clone();
+        let mut cached = self.staged_admission.clone().lock_owned().await;
+        tokio::spawn(async move {
+            let mut tx = pool.begin().await?;
+            sqlx::query("DELETE FROM pending_admission_receipts WHERE receipt = ?")
+                .bind(receipt.encode().as_slice())
+                .execute(&mut *tx)
+                .await?;
+            let matches_history = match sqlx::query(
+                "SELECT binding, authorization FROM admission_history_stage WHERE singleton=1",
+            )
+            .fetch_optional(&mut *tx)
             .await?
-            .is_some_and(|saved| {
-                saved.binding.request == receipt.request_id
-                    && saved.authorization == receipt.authorization
-                    && saved.binding.anchor.genesis == receipt.genesis
-            })
-        {
-            self.clear_admission_history().await?;
-        }
-        Ok(())
+            {
+                Some(meta) => {
+                    let binding: Vec<u8> = meta.try_get("binding")?;
+                    let binding: crate::admission_history_wire::HistoryBinding =
+                        p2panda_core::cbor::decode_cbor(binding.as_slice())?;
+                    let authorization: Vec<u8> = meta.try_get("authorization")?;
+                    let authorization = Hash::from_bytes(
+                        authorization
+                            .try_into()
+                            .map_err(|_| StoreError::Corrupt("admission history authorization"))?,
+                    );
+                    binding.request == receipt.request_id
+                        && authorization == receipt.authorization
+                        && binding.anchor.genesis == receipt.genesis
+                }
+                None => false,
+            };
+            if matches_history {
+                sqlx::query("DELETE FROM admission_history_originals")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("DELETE FROM admission_history_stage")
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+            if matches_history {
+                *cached = None;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| StoreError::Corrupt("admission receipt settlement task failed"))?
     }
 
     pub(crate) async fn admission_requests(&self) -> Result<Vec<AdmissionRequest>, StoreError> {
@@ -1729,6 +1759,88 @@ mod tests {
             }));
             recovered.close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn settle_admission_receipt_rolls_back_atomically_if_stage_delete_fails() {
+        use crate::admission_history_wire::{HistoryBinding, HistoryCheckpoint};
+        use crate::admission_progress::AdmissionReceipt;
+
+        let root = SigningKey::generate();
+        let admin = SigningKey::generate();
+        let (anchor, original) = genesis(&root, &admin);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settle.sqlite");
+        let store = ManagementStore::open(&path, anchor).await.unwrap();
+
+        let request_id = [42u8; 16];
+        let authorization = Hash::digest(original.header());
+        let receipt = AdmissionReceipt {
+            genesis: anchor.genesis,
+            request_id,
+            authorization,
+        };
+        let binding = HistoryBinding {
+            anchor,
+            provider: [7u8; 32],
+            request: request_id,
+            generation: 1,
+        };
+        let checkpoint = HistoryCheckpoint::new(
+            binding,
+            authorization,
+            vec![(original.header().to_vec(), original.body().map(Vec::from))],
+            true,
+        );
+        store.save_admission_history(&checkpoint).await.unwrap();
+        let contact = iroh::EndpointAddr::new(
+            iroh_base::EndpointId::from_bytes(admin.verifying_key().as_bytes()).unwrap(),
+        );
+        sqlx::query("INSERT INTO pending_admission_receipts (receipt, contact) VALUES (?, ?)")
+            .bind(receipt.encode().as_slice())
+            .bind(serde_json::to_string(&contact).unwrap())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "CREATE TRIGGER fail_stage_delete BEFORE DELETE ON admission_history_stage \
+             BEGIN SELECT RAISE(ABORT, 'stage delete failed'); END",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        assert!(store.settle_admission_receipt(receipt).await.is_err());
+        assert_eq!(
+            store.pending_admission_receipts().await.unwrap().len(),
+            1,
+            "pending receipt deletion must roll back when stage cleanup fails"
+        );
+        assert!(
+            store.admission_history_checkpoint().await.unwrap().is_some(),
+            "in-memory staged checkpoint must remain intact on failed settlement"
+        );
+
+        sqlx::query("DROP TRIGGER fail_stage_delete")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        store.settle_admission_receipt(receipt).await.unwrap();
+        assert!(store.pending_admission_receipts().await.unwrap().is_empty());
+        assert!(store.admission_history_checkpoint().await.unwrap().is_none());
+        let staged_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM admission_history_stage")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        let orig_rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM admission_history_originals")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(staged_rows, 0);
+        assert_eq!(orig_rows, 0);
+        store.close().await;
     }
 }
 

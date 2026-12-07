@@ -300,8 +300,8 @@ async fn play<P: WindowsVideoPresenter>(
                         break 'watch Ok(());
                     };
                     match signal {
-                        WindowSignal::UpdatePrefs(next_prefs) => {
-                            if let Ok((rev, saved)) = prefs_store.set(next_prefs) {
+                        WindowSignal::UpdatePrefs(patch) => {
+                            if let Ok((rev, saved)) = prefs_store.apply_patch(patch) {
                                 last_prefs_rev = rev;
                                 vsync_flag.store(saved.vsync, Ordering::Release);
                                 window.set_prefs(saved);
@@ -1275,8 +1275,8 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                             send_mailbox.push_resize(width, height);
                             continue;
                         }
-                        WindowSignal::UpdatePrefs(next_prefs) => {
-                            if let Ok((rev, saved)) = prefs_store.set(next_prefs) {
+                        WindowSignal::UpdatePrefs(patch) => {
+                            if let Ok((rev, saved)) = prefs_store.apply_patch(patch) {
                                 *last_prefs_rev = rev;
                                 vsync_flag.store(saved.vsync, Ordering::Release);
                                 window.set_prefs(saved);

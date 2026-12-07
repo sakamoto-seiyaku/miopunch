@@ -75,9 +75,9 @@ use super::{
     viewer_overlay::{
         ButtonTone, OverlayAction, OverlayDisplay, OverlayHit, OverlayLayout, OverlayState,
         PixelRect, apply_overlay_hit, format_overlay_telemetry, letterbox_rect,
-        normalize_video_point,
+        normalize_video_point, overlay_hit_patch,
     },
-    viewer_prefs::ViewerPrefs,
+    viewer_prefs::{ViewerPrefs, ViewerPrefsPatch},
     windows_evidence::{PaintPoint, Timeline, micros},
 };
 
@@ -173,7 +173,7 @@ pub(super) enum WindowSignal {
         width: u32,
         height: u32,
     },
-    UpdatePrefs(ViewerPrefs),
+    UpdatePrefs(ViewerPrefsPatch),
     /// Viewer picked a host display (`Ctrl+Shift+D` or the overlay bar).
     SelectDisplay(u32),
     /// Physical size of the monitor currently hosting the viewer window.
@@ -870,14 +870,16 @@ impl WindowState {
             let mut slot = self.shared.state.lock().unwrap();
             if slot.prefs.immersive_keys {
                 slot.prefs.immersive_keys = false;
-                Some(slot.prefs)
+                true
             } else {
-                None
+                false
             }
         };
         self.sync_immersive();
-        if let Some(next) = turned_off {
-            self.emit_signal(WindowSignal::UpdatePrefs(next));
+        if turned_off {
+            self.emit_signal(WindowSignal::UpdatePrefs(ViewerPrefsPatch::ImmersiveKeys(
+                false,
+            )));
             let video = self.video_hwnd.get();
             if !video.is_null() {
                 self.sync_overlay(video, true);
@@ -1031,6 +1033,20 @@ impl WindowState {
         }
         self.release(Boundary::LocalControl);
         let prefs = self.current_prefs();
+        if let Some(patch) = overlay_hit_patch(prefs, hit) {
+            let hide_floating = {
+                let mut slot = self.shared.state.lock().unwrap();
+                patch.apply(&mut slot.prefs);
+                slot.prefs.hide_floating_button
+            };
+            self.overlay
+                .borrow_mut()
+                .set_hide_floating_button(hide_floating);
+            self.emit_signal(WindowSignal::UpdatePrefs(patch));
+            self.sync_immersive();
+            self.sync_overlay(video, true);
+            return;
+        }
         match apply_overlay_hit(prefs, hit) {
             OverlayAction::ToggleBar => {
                 self.overlay.borrow_mut().toggle_expanded();
@@ -1039,18 +1055,7 @@ impl WindowState {
                 self.sync_overlay(video, true);
                 self.sync_escape_bar_cursor(video);
             }
-            OverlayAction::UpdatePrefs(next) => {
-                {
-                    let mut slot = self.shared.state.lock().unwrap();
-                    slot.prefs = next;
-                }
-                self.overlay
-                    .borrow_mut()
-                    .set_hide_floating_button(next.hide_floating_button);
-                self.emit_signal(WindowSignal::UpdatePrefs(next));
-                self.sync_immersive();
-                self.sync_overlay(video, true);
-            }
+            OverlayAction::UpdatePrefs(_) => {}
             OverlayAction::ToggleFullscreen => {
                 let enabled = !self.input.borrow().fullscreen();
                 self.input.borrow_mut().set_fullscreen(enabled);

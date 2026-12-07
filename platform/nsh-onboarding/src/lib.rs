@@ -443,6 +443,9 @@ impl Ui {
                     format!("设备 {label} 请求加入")
                 })
             }))
+            .child(text(move || {
+                pending.with(|pending| format!("节点 ID：{}", pending.applicant))
+            }))
             .child(
                 view()
                     .flex_row()
@@ -482,6 +485,9 @@ impl Ui {
                     let label = name_and_short_id(&device.id, device.display_name.as_deref());
                     format!("{name} {label} · {role}")
                 })
+            }))
+            .child(text(move || {
+                device.with(|device| format!("节点 ID：{}", device.id))
             }))
             .child(when(move || !remote(), move || self.edit_alias()))
             .child(when(
@@ -544,12 +550,13 @@ impl Ui {
                     }))
                     .into_element()
             }
-            Stage::Joining | Stage::Saving => view()
+            Stage::Contacting | Stage::AwaitingApproval | Stage::Saving => view()
                 .gap_3()
-                .child(text(if stage == Stage::Joining {
-                    "正在联系邀请设备，等待管理员批准。"
-                } else {
-                    "已批准，正在保存入网资料。"
+                .child(text(match stage {
+                    Stage::Contacting => "正在联系邀请设备…",
+                    Stage::AwaitingApproval => "已提交申请，等待管理员批准…",
+                    Stage::Saving => "已批准，正在保存入网资料。",
+                    _ => unreachable!(),
                 }))
                 .child(self.edit_alias())
                 .into_element(),

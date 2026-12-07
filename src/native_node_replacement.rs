@@ -129,8 +129,7 @@ async fn export_paused(source: &Path, destination: &Path) -> Result<Value, Clien
             recovery:recovery_intent,recoveries,admission,native_rotation,settings: pause.settings,
         }};
         let text = backup.encode()?;
-        crate::native_network::write_private(destination, text.as_bytes())?;
-        crate::native_files::sync_directory(destination.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+        crate::native_files::write_private_new_atomic(destination, text.as_bytes())?;
         Ok::<_, ClientError>(json!({"package":backup.package,"saved":true,"source_stopped":true,
             "warning":"complete node backup contains identity, admission and any held genesis secrets; deliver privately"}))
     }.await;

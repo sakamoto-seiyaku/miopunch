@@ -6,7 +6,8 @@ use crate::path_selection::MemberPathKind;
 
 use super::{
     Codec, DisplayDescriptor, EncodeResolutionCap, HostDisplayMode, MaxBitrate, StreamIssue,
-    TargetFps, ViewerPhase, ViewerPrefs, ViewerStatus, display_routing::short_display_label,
+    TargetFps, ViewerPhase, ViewerPrefs, ViewerPrefsPatch, ViewerStatus,
+    display_routing::short_display_label,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -245,6 +246,30 @@ pub fn constant_fps_label(enabled: bool) -> &'static str {
         "恒定帧率 · 已开启"
     } else {
         "恒定帧率 · 已关闭"
+    }
+}
+
+/// Converts a preference-mutating overlay click into a field-level patch so
+/// concurrent edits from the NSH panel are not clobbered by a stale snapshot.
+pub fn overlay_hit_patch(prefs: ViewerPrefs, hit: OverlayHit) -> Option<ViewerPrefsPatch> {
+    match hit {
+        OverlayHit::Codec(codec) => Some(ViewerPrefsPatch::Codec(codec)),
+        OverlayHit::ResolutionCap(cap) => Some(ViewerPrefsPatch::ResolutionCap(cap)),
+        OverlayHit::TargetFps(fps) => Some(ViewerPrefsPatch::TargetFps(fps)),
+        OverlayHit::MaxBitrate(bitrate) => Some(ViewerPrefsPatch::MaxBitrate(bitrate)),
+        OverlayHit::HostDisplayMode(mode) => Some(ViewerPrefsPatch::HostDisplayMode(mode)),
+        OverlayHit::ToggleVsync => Some(ViewerPrefsPatch::Vsync(!prefs.vsync)),
+        OverlayHit::ToggleHideFloatingButton => Some(ViewerPrefsPatch::HideFloatingButton(
+            !prefs.hide_floating_button,
+        )),
+        OverlayHit::ToggleImmersiveKeys => {
+            Some(ViewerPrefsPatch::ImmersiveKeys(!prefs.immersive_keys))
+        }
+        OverlayHit::ToggleConstantFps => Some(ViewerPrefsPatch::ConstantFps(!prefs.constant_fps)),
+        OverlayHit::ToggleBar
+        | OverlayHit::Display(_)
+        | OverlayHit::ToggleFullscreen
+        | OverlayHit::Disconnect => None,
     }
 }
 

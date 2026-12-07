@@ -9,6 +9,7 @@ use std::{
     fs::File as StdFile,
     io,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 pub(super) enum Outgoing<S> {
@@ -25,15 +26,27 @@ pub(super) struct Root {
 }
 impl Root {
     pub fn select(path: PathBuf) -> io::Result<Self> {
+        let never = AtomicBool::new(false);
+        Self::select_cancellable(path, &never)
+    }
+
+    pub fn select_cancellable(path: PathBuf, cancelled: &AtomicBool) -> io::Result<Self> {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "file selection cancelled",
+            ));
+        }
         let path = std::path::absolute(path)?;
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| io::Error::other("missing filename"))?
             .to_owned();
-        let selected = Self::open(&path, &name);
+        let selected = Self::open_cancellable(&path, &name, cancelled);
         let (size, source) = match selected {
             Ok((size, source)) => (size, Ok(source)),
+            Err(e) if cancelled.load(Ordering::Relaxed) => return Err(e),
             Err(e) => (0, Err(format!("{}: {e}", path.display()))),
         };
         Ok(Self {
@@ -44,12 +57,22 @@ impl Root {
             path,
         })
     }
-    fn open(path: &Path, name: &str) -> io::Result<(u64, Outgoing<NativeSource>)> {
+    fn open_cancellable(
+        path: &Path,
+        name: &str,
+        cancelled: &AtomicBool,
+    ) -> io::Result<(u64, Outgoing<NativeSource>)> {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "file selection cancelled",
+            ));
+        }
         fs::component(name)?;
         let file = fs::open_root(path, false)?;
         let meta = file.metadata()?;
         if meta.is_dir() {
-            let tree = TreeSource::scan(file, path)?;
+            let tree = TreeSource::scan_cancellable(file, path, cancelled)?;
             Ok((tree.size, Outgoing::Directory(tree)))
         } else {
             Ok((
@@ -65,14 +88,30 @@ pub(super) struct TreeSource {
     size: u64,
 }
 impl TreeSource {
-    fn scan(root: StdFile, display: &Path) -> io::Result<Self> {
+    fn scan_cancellable(
+        root: StdFile,
+        display: &Path,
+        cancelled: &AtomicBool,
+    ) -> io::Result<Self> {
         let mut tree = Self {
             entries: Vec::new(),
             size: 0,
         };
         let mut dirs = VecDeque::from([(0, root, display.to_owned())]);
         while let Some((parent, dir, path)) = dirs.pop_front() {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "file selection cancelled",
+                ));
+            }
             for name in fs::names(&dir)? {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "file selection cancelled",
+                    ));
+                }
                 let display = path.join(&name);
                 let file = fs::open_child(&dir, &name)
                     .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", display.display())))?;

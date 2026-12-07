@@ -65,6 +65,22 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_private_contents(create_private_file(path)?, bytes)
 }
 
+/// Same-directory no-overwrite creation of a fully flushed private file.
+/// Write or sync failures leave no partial target behind so retries succeed.
+pub(crate) fn write_private_new_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = private_file_parent(path);
+    let temporary = parent.join(format!(".mio-{:032x}", rand::random::<u128>()));
+    let file = create_private_file(&temporary)?;
+    let result = (|| {
+        // Drop the file before publishing on Windows.
+        write_private_contents(file, bytes)?;
+        publish_file(&temporary, path)
+    })();
+    let _ = std::fs::remove_file(&temporary);
+    result?;
+    sync_directory(parent)
+}
+
 /// Same-directory replacement of a fully flushed private file. Only a file
 /// successfully created by this operation is eligible for temporary cleanup.
 pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -263,4 +279,38 @@ fn downloads_unavailable() -> io::Error {
         io::ErrorKind::NotFound,
         "the system Downloads folder is unavailable",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn write_private_new_atomic_publishes_once_and_cleans_up_temp_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("backup.json");
+        write_private_new_atomic(&target, b"first-backup").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first-backup");
+
+        let entries = || -> Vec<String> {
+            fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(entries(), vec!["backup.json"]);
+
+        let err = write_private_new_atomic(&target, b"second-backup").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&target).unwrap(), b"first-backup");
+        assert_eq!(entries(), vec!["backup.json"]);
+
+        let blocked_dir = dir.path().join("existing-dir");
+        fs::create_dir(&blocked_dir).unwrap();
+        assert!(write_private_new_atomic(&blocked_dir, b"cannot-publish").is_err());
+        let mut remaining = entries();
+        remaining.sort();
+        assert_eq!(remaining, vec!["backup.json", "existing-dir"]);
+    }
 }

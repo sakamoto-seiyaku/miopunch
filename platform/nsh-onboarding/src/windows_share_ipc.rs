@@ -13,7 +13,6 @@ mod imp {
     use std::{
         ffi::OsString,
         fs::File,
-        io::{Read, Write},
         os::windows::{
             ffi::{OsStrExt, OsStringExt},
             io::{AsRawHandle, FromRawHandle},
@@ -23,7 +22,10 @@ mod imp {
     };
     use windows::{
         Win32::{
-            Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree},
+            Foundation::{
+                CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE,
+                HLOCAL, LocalFree, WAIT_OBJECT_0,
+            },
             Security::{
                 Authorization::{
                     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -32,15 +34,20 @@ mod imp {
                 TOKEN_USER, TokenUser,
             },
             Storage::FileSystem::{
-                CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-                FILE_SHARE_NONE, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+                CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+                FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
+                PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
             },
             System::{
+                IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
                 Pipes::{
                     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe,
                     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
                 },
-                Threading::{GetCurrentProcess, OpenProcessToken},
+                Threading::{
+                    CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken,
+                    WaitForSingleObject,
+                },
             },
         },
         core::{PCWSTR, PWSTR},
@@ -48,6 +55,29 @@ mod imp {
 
     const FRAME_LIMIT: usize = 1024 * 1024;
     const HANDOFF_WAIT: Duration = Duration::from_secs(60);
+    const SERVER_READ_WAIT: Duration = Duration::from_secs(5);
+    const SERVER_WRITE_WAIT: Duration = Duration::from_secs(5);
+    const SERVER_DRAIN_WAIT: Duration = Duration::from_secs(2);
+
+    struct EventHandle(HANDLE);
+
+    impl EventHandle {
+        fn new() -> Result<Self, String> {
+            // SAFETY: creates an unnamed manual-reset unsignaled event owned by Self.
+            unsafe { CreateEventW(None, true, false, None) }
+                .map(Self)
+                .map_err(|e| format!("无法创建命名管道事件：{e}"))
+        }
+    }
+
+    impl Drop for EventHandle {
+        fn drop(&mut self) {
+            // SAFETY: handle is owned by Self and closed exactly once.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
 
     pub struct Request {
         pub paths: Vec<PathBuf>,
@@ -135,7 +165,7 @@ mod imp {
                 };
                 let handle = CreateNamedPipeW(
                     PCWSTR(name.as_ptr()),
-                    PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
                     PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                     1,
                     65536,
@@ -161,34 +191,31 @@ mod imp {
         ) -> Result<(), String> {
             loop {
                 let handle = HANDLE(self.0.as_raw_handle());
-                // SAFETY: a live server handle, with no overlapped operations.
-                let connected = unsafe { ConnectNamedPipe(handle, None) };
-                if let Err(error) = connected {
-                    if error.code().0 as u32 != 0x80070217 {
-                        // ERROR_PIPE_CONNECTED (535)
-                        if error.code().0 as u32 == 0x800700E8 {
-                            // client closed before accept
-                            unsafe {
-                                let _ = DisconnectNamedPipe(handle);
-                            }
-                            continue;
+                if let Err(error) = connect_named_pipe(handle) {
+                    let code = error.code().0 as u32;
+                    if code == 0x800700E8 || code == ERROR_BROKEN_PIPE.to_hresult().0 as u32 {
+                        // client closed before accept
+                        unsafe {
+                            let _ = DisconnectNamedPipe(handle);
                         }
-                        return Err(error.to_string());
+                        continue;
                     }
+                    return Err(error.to_string());
                 }
-                let result = read_frame(&mut self.0)
+                let read_deadline = Instant::now() + SERVER_READ_WAIT;
+                let result = read_frame(handle, read_deadline)
                     .and_then(decode_request)
                     .and_then(&mut receive);
                 let response = match result {
                     Ok(()) => json!({"accepted":true}),
                     Err(e) => json!({"accepted":false,"error":e}),
                 };
-                if write_frame(&mut self.0, &response).is_ok() {
-                    // A disconnect discards unread pipe data. Complete this local
-                    // ack read before releasing the connection.
-                    unsafe {
-                        let _ = FlushFileBuffers(handle);
-                    }
+                let write_deadline = Instant::now() + SERVER_WRITE_WAIT;
+                if write_frame(handle, &response, write_deadline).is_ok() {
+                    // Wait briefly for the client to finish reading the ack and
+                    // close its handle without blocking indefinitely like
+                    // FlushFileBuffers would against a stalled peer.
+                    wait_client_close(handle, Instant::now() + SERVER_DRAIN_WAIT);
                 }
                 // SAFETY: disconnect only this completed local handoff.
                 unsafe {
@@ -227,7 +254,7 @@ mod imp {
         let name = pipe_name_for(&sid, profile);
         let mut started = false;
         let deadline = Instant::now() + HANDOFF_WAIT;
-        let mut file = loop {
+        let file = loop {
             // SAFETY: valid nul-terminated pipe name; File owns the returned handle.
             match unsafe {
                 CreateFileW(
@@ -236,7 +263,7 @@ mod imp {
                     FILE_SHARE_NONE,
                     None,
                     OPEN_EXISTING,
-                    Default::default(),
+                    FILE_FLAG_OVERLAPPED,
                     None,
                 )
             } {
@@ -257,8 +284,9 @@ mod imp {
                 }
             }
         };
-        write_frame(&mut file, &payload)?;
-        let response = read_frame(&mut file)?;
+        let handle = HANDLE(file.as_raw_handle());
+        write_frame(handle, &payload, deadline)?;
+        let response = read_frame(handle, deadline)?;
         if response["accepted"] == true {
             if !started && let Some(host) = launch {
                 // NSH's ordinary second-instance path restores a hidden window.
@@ -297,29 +325,161 @@ mod imp {
         Ok(Request { paths })
     }
 
-    fn read_frame(file: &mut File) -> Result<Value, String> {
+    unsafe fn cancel_and_drain_overlapped(handle: HANDLE, overlapped: &OVERLAPPED) {
+        let _ = unsafe { CancelIoEx(handle, Some(overlapped)) };
+        let mut transferred = 0u32;
+        let _ = unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, true) };
+    }
+
+    fn connect_named_pipe(handle: HANDLE) -> windows::core::Result<()> {
+        let event = EventHandle::new()
+            .map_err(|msg| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, msg))?;
+        let mut overlapped = OVERLAPPED {
+            hEvent: event.0,
+            ..Default::default()
+        };
+        // SAFETY: handle is an overlapped named pipe server handle; overlapped
+        // and event remain alive until GetOverlappedResult completes.
+        match unsafe { ConnectNamedPipe(handle, Some(&mut overlapped)) } {
+            Ok(()) => Ok(()),
+            Err(error) if error.code() == ERROR_PIPE_CONNECTED.to_hresult() => Ok(()),
+            Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {
+                let wait = unsafe { WaitForSingleObject(event.0, INFINITE) };
+                if wait != WAIT_OBJECT_0 {
+                    unsafe { cancel_and_drain_overlapped(handle, &overlapped) };
+                    return Err(windows::core::Error::from_thread());
+                }
+                let mut transferred = 0u32;
+                unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, false) }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn wait_overlapped(
+        handle: HANDLE,
+        event: &EventHandle,
+        overlapped: &OVERLAPPED,
+        deadline: Instant,
+        label: &str,
+    ) -> Result<u32, String> {
+        // Never return early before kernel completion or CancelIoEx + blocking
+        // GetOverlappedResult drain, even if `deadline` has already expired.
+        let timeout_ms = deadline
+            .checked_duration_since(Instant::now())
+            .map_or(0, |remaining| remaining.as_millis().min(u32::MAX as u128 - 1) as u32);
+        // SAFETY: event belongs to the active overlapped operation on handle.
+        let wait = unsafe { WaitForSingleObject(event.0, timeout_ms) };
+        let mut transferred = 0u32;
+        if wait == WAIT_OBJECT_0 {
+            unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, false) }
+                .map_err(|e| format!("{label}：{e}"))?;
+            Ok(transferred)
+        } else {
+            // Cancel and wait until the kernel releases the stack OVERLAPPED and buffer.
+            unsafe { cancel_and_drain_overlapped(handle, overlapped) };
+            Err(format!("{label}：超时"))
+        }
+    }
+
+    fn read_exact_deadline(
+        handle: HANDLE,
+        mut buf: &mut [u8],
+        deadline: Instant,
+    ) -> Result<(), String> {
+        let label = "分享交接读取失败";
+        while !buf.is_empty() {
+            if Instant::now() >= deadline {
+                return Err(format!("{label}：超时"));
+            }
+            let event = EventHandle::new()?;
+            let mut overlapped = OVERLAPPED {
+                hEvent: event.0,
+                ..Default::default()
+            };
+            // SAFETY: handle is overlapped; buf and overlapped stay pinned on the
+            // stack until GetOverlappedResult returns.
+            let transferred = match unsafe { ReadFile(handle, Some(buf), None, Some(&mut overlapped)) } {
+                Ok(()) => {
+                    let mut transferred = 0u32;
+                    unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, true) }
+                        .map_err(|e| format!("{label}：{e}"))?;
+                    transferred
+                }
+                Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {
+                    wait_overlapped(handle, &event, &overlapped, deadline, label)?
+                }
+                Err(error) => return Err(format!("{label}：{error}")),
+            } as usize;
+            if transferred == 0 {
+                return Err(format!("{label}：对端已关闭"));
+            }
+            buf = &mut buf[transferred..];
+        }
+        Ok(())
+    }
+
+    fn write_all_deadline(
+        handle: HANDLE,
+        mut buf: &[u8],
+        deadline: Instant,
+    ) -> Result<(), String> {
+        let label = "分享交接写入失败";
+        while !buf.is_empty() {
+            if Instant::now() >= deadline {
+                return Err(format!("{label}：超时"));
+            }
+            let event = EventHandle::new()?;
+            let mut overlapped = OVERLAPPED {
+                hEvent: event.0,
+                ..Default::default()
+            };
+            // SAFETY: handle is overlapped; buf and overlapped stay alive until
+            // GetOverlappedResult returns.
+            let transferred = match unsafe { WriteFile(handle, Some(buf), None, Some(&mut overlapped)) } {
+                Ok(()) => {
+                    let mut transferred = 0u32;
+                    unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, true) }
+                        .map_err(|e| format!("{label}：{e}"))?;
+                    transferred
+                }
+                Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {
+                    wait_overlapped(handle, &event, &overlapped, deadline, label)?
+                }
+                Err(error) => return Err(format!("{label}：{error}")),
+            } as usize;
+            if transferred == 0 {
+                return Err(format!("{label}：写入长度为 0"));
+            }
+            buf = &buf[transferred..];
+        }
+        Ok(())
+    }
+
+    fn wait_client_close(handle: HANDLE, deadline: Instant) {
+        let mut probe = [0u8; 1];
+        let _ = read_exact_deadline(handle, &mut probe, deadline);
+    }
+
+    fn read_frame(handle: HANDLE, deadline: Instant) -> Result<Value, String> {
         let mut size = [0; 4];
-        file.read_exact(&mut size)
-            .map_err(|e| format!("分享交接读取失败：{e}"))?;
+        read_exact_deadline(handle, &mut size, deadline)?;
         let size = u32::from_le_bytes(size) as usize;
         if size == 0 || size > FRAME_LIMIT {
             return Err("分享选集过大".into());
         }
         let mut bytes = vec![0; size];
-        file.read_exact(&mut bytes)
-            .map_err(|e| format!("分享交接读取失败：{e}"))?;
+        read_exact_deadline(handle, &mut bytes, deadline)?;
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())
     }
 
-    fn write_frame(file: &mut File, value: &Value) -> Result<(), String> {
+    fn write_frame(handle: HANDLE, value: &Value, deadline: Instant) -> Result<(), String> {
         let data = serde_json::to_vec(value).map_err(|e| e.to_string())?;
         if data.len() > FRAME_LIMIT {
             return Err("分享选集过大".into());
         }
-        file.write_all(&(data.len() as u32).to_le_bytes())
-            .map_err(|e| format!("分享交接写入失败：{e}"))?;
-        file.write_all(&data)
-            .map_err(|e| format!("分享交接写入失败：{e}"))
+        write_all_deadline(handle, &(data.len() as u32).to_le_bytes(), deadline)?;
+        write_all_deadline(handle, &data, deadline)
     }
 }
 

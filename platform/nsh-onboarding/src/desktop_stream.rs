@@ -3,7 +3,8 @@ use std::collections::BTreeSet;
 use miopunch_native_probe::{
     desktop_stream_experiment::{
         Codec, EncodeResolutionCap, EncoderBackend, HostDisplayMode, MaxBitrate, StreamIssue,
-        TargetFps, ViewerPhase, ViewerPrefs, ViewerStatus, display_routing::display_label,
+        TargetFps, ViewerPhase, ViewerPrefs, ViewerPrefsPatch, ViewerStatus,
+        display_routing::display_label,
         viewer_overlay::{constant_fps_label, immersive_keys_label},
     },
     native_client::MemberPathKind,
@@ -22,8 +23,8 @@ use crate::{
 pub enum Action {
     HostEnabled(bool),
     Access(String, bool),
-    Open(String, ViewerPrefs),
-    UpdatePrefs(ViewerPrefs),
+    Open(String),
+    UpdatePrefs(ViewerPrefsPatch),
     Close,
 }
 
@@ -285,14 +286,14 @@ impl Panel {
                 _ => saved,
             }
         });
-        let apply_pref = move |mutate: fn(&mut ViewerPrefs)| {
+        let apply_patch = move |patch: ViewerPrefsPatch| {
             let revision = ui
                 .state
                 .with_untracked(|state| state.desktop_stream.prefs_revision);
             let mut next = effective_prefs.get_untracked();
-            mutate(&mut next);
+            patch.apply(&mut next);
             self.pending_prefs.set(Some((revision, next)));
-            ui.send(node::Action::DesktopStream(Action::UpdatePrefs(next)));
+            ui.send(node::Action::DesktopStream(Action::UpdatePrefs(patch)));
         };
 
         let codecs = [Codec::Av1, Codec::Hevc, Codec::H264].into_iter().fold(
@@ -300,15 +301,7 @@ impl Panel {
             |row, codec| {
                 row.child(control(
                     move || selected_label(codec.label(), effective_prefs.get().codec == codec),
-                    move || {
-                        let revision = ui
-                            .state
-                            .with_untracked(|state| state.desktop_stream.prefs_revision);
-                        let mut next = effective_prefs.get_untracked();
-                        next.codec = codec;
-                        self.pending_prefs.set(Some((revision, next)));
-                        ui.send(node::Action::DesktopStream(Action::UpdatePrefs(next)));
-                    },
+                    move || apply_patch(ViewerPrefsPatch::Codec(codec)),
                 ))
             },
         );
@@ -335,15 +328,7 @@ impl Panel {
                             effective_prefs.get().resolution_cap == cap,
                         )
                     },
-                    move || {
-                        let revision = ui
-                            .state
-                            .with_untracked(|state| state.desktop_stream.prefs_revision);
-                        let mut next = effective_prefs.get_untracked();
-                        next.resolution_cap = cap;
-                        self.pending_prefs.set(Some((revision, next)));
-                        ui.send(node::Action::DesktopStream(Action::UpdatePrefs(next)));
-                    },
+                    move || apply_patch(ViewerPrefsPatch::ResolutionCap(cap)),
                 ))
             },
         );
@@ -366,15 +351,7 @@ impl Panel {
                                 effective_prefs.get().host_display_mode == mode,
                             )
                         },
-                        move || {
-                            let revision = ui
-                                .state
-                                .with_untracked(|state| state.desktop_stream.prefs_revision);
-                            let mut next = effective_prefs.get_untracked();
-                            next.host_display_mode = mode;
-                            self.pending_prefs.set(Some((revision, next)));
-                            ui.send(node::Action::DesktopStream(Action::UpdatePrefs(next)));
-                        },
+                        move || apply_patch(ViewerPrefsPatch::HostDisplayMode(mode)),
                     ))
                 },
             );
@@ -412,15 +389,7 @@ impl Panel {
                         move || {
                             selected_label(fps_label(fps), effective_prefs.get().target_fps == fps)
                         },
-                        move || {
-                            let revision = ui
-                                .state
-                                .with_untracked(|state| state.desktop_stream.prefs_revision);
-                            let mut next = effective_prefs.get_untracked();
-                            next.target_fps = fps;
-                            self.pending_prefs.set(Some((revision, next)));
-                            ui.send(node::Action::DesktopStream(Action::UpdatePrefs(next)));
-                        },
+                        move || apply_patch(ViewerPrefsPatch::TargetFps(fps)),
                     ))
                 },
             );
@@ -450,15 +419,7 @@ impl Panel {
                             effective_prefs.get().max_bitrate == bitrate,
                         )
                     },
-                    move || {
-                        let revision = ui
-                            .state
-                            .with_untracked(|state| state.desktop_stream.prefs_revision);
-                        let mut next = effective_prefs.get_untracked();
-                        next.max_bitrate = bitrate;
-                        self.pending_prefs.set(Some((revision, next)));
-                        ui.send(node::Action::DesktopStream(Action::UpdatePrefs(next)));
-                    },
+                    move || apply_patch(ViewerPrefsPatch::MaxBitrate(bitrate)),
                 ))
             },
         );
@@ -477,7 +438,7 @@ impl Panel {
                     }
                 },
                 move || {
-                    apply_pref(|prefs| prefs.vsync = !prefs.vsync);
+                    apply_patch(ViewerPrefsPatch::Vsync(!effective_prefs.get_untracked().vsync));
                 },
             ))
             .child(control(
@@ -489,21 +450,25 @@ impl Panel {
                     }
                 },
                 move || {
-                    apply_pref(|prefs| {
-                        prefs.hide_floating_button = !prefs.hide_floating_button;
-                    });
+                    apply_patch(ViewerPrefsPatch::HideFloatingButton(
+                        !effective_prefs.get_untracked().hide_floating_button,
+                    ));
                 },
             ))
             .child(control(
                 move || immersive_keys_label(effective_prefs.get().immersive_keys),
                 move || {
-                    apply_pref(|prefs| prefs.immersive_keys = !prefs.immersive_keys);
+                    apply_patch(ViewerPrefsPatch::ImmersiveKeys(
+                        !effective_prefs.get_untracked().immersive_keys,
+                    ));
                 },
             ))
             .child(control(
                 move || constant_fps_label(effective_prefs.get().constant_fps),
                 move || {
-                    apply_pref(|prefs| prefs.constant_fps = !prefs.constant_fps);
+                    apply_patch(ViewerPrefsPatch::ConstantFps(
+                        !effective_prefs.get_untracked().constant_fps,
+                    ));
                 },
             ));
 
@@ -635,15 +600,7 @@ impl Panel {
                                     },
                                     move || {
                                         let id = display.with_untracked(|display| display.id);
-                                        let revision = ui.state.with_untracked(|state| {
-                                            state.desktop_stream.prefs_revision
-                                        });
-                                        let mut next = effective_prefs.get_untracked();
-                                        next.display_id = Some(id);
-                                        self.pending_prefs.set(Some((revision, next)));
-                                        ui.send(node::Action::DesktopStream(Action::UpdatePrefs(
-                                            next,
-                                        )));
+                                        apply_patch(ViewerPrefsPatch::DisplayId(Some(id)));
                                     },
                                 )
                             },
@@ -679,7 +636,7 @@ impl Panel {
                                     .set(Some(ui.state.with_untracked(|state| {
                                         state.desktop_stream.open_requests
                                     })));
-                                Action::Open(peer, effective_prefs.get_untracked())
+                                Action::Open(peer)
                             } else {
                                 return;
                             };
@@ -736,7 +693,10 @@ mod windows {
                 Ok(restored) => {
                     eprintln!("MioCube restored {restored} host display mode(s) after a crash")
                 }
-                Err(error) => eprintln!("MioCube host display mode recovery failed: {error}"),
+                Err(error) => eprintln!(
+                    "MioCube host display mode recovery failed: {}",
+                    crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
+                ),
             }
             Self {
                 data_dir: data_dir.to_path_buf(),
@@ -763,7 +723,10 @@ mod windows {
             }
             self.action_issue = self.apply(client, action).await.err().map(|error| {
                 let issue = StreamIssue::from_error(&error);
-                eprintln!("MioCube desktop stream action failed: {error}");
+                eprintln!(
+                    "MioCube desktop stream action failed: {}",
+                    crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
+                );
                 (Instant::now(), issue)
             });
         }
@@ -788,7 +751,10 @@ mod windows {
             .await;
             if let Err(error) = result {
                 let issue = StreamIssue::from_error(&error);
-                eprintln!("MioCube desktop stream host restore failed: {error}");
+                eprintln!(
+                    "MioCube desktop stream host restore failed: {}",
+                    crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
+                );
                 self.action_issue = Some((Instant::now(), issue));
                 self.restore_failed = true;
             }
@@ -817,10 +783,7 @@ mod windows {
                         .set_desktop_stream_member_allowed(peer.parse()?, allowed)
                         .await?;
                 }
-                Action::Open(peer, prefs) if self.running.is_none() => {
-                    if let Err(error) = self.prefs.set(prefs) {
-                        eprintln!("MioCube desktop viewer prefs save failed: {error}");
-                    }
+                Action::Open(peer) if self.running.is_none() => {
                     let member = peer.parse()?;
                     let media = self.media()?.clone();
                     let (stop, stop_rx) = watch::channel(false);
@@ -832,14 +795,20 @@ mod windows {
                             .run_viewer(&client, member, prefs_store, stop_rx, playback)
                             .await
                         {
-                            eprintln!("MioCube desktop viewer stopped: {error}");
+                            eprintln!(
+                                "MioCube desktop viewer stopped: {}",
+                                crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
+                            );
                         }
                     });
                     self.running = Some(Running { peer, stop, task });
                 }
-                Action::UpdatePrefs(prefs) => {
-                    if let Err(error) = self.prefs.set(prefs) {
-                        eprintln!("MioCube desktop viewer prefs save failed: {error}");
+                Action::UpdatePrefs(patch) => {
+                    if let Err(error) = self.prefs.apply_patch(patch) {
+                        eprintln!(
+                            "MioCube desktop viewer prefs save failed: {}",
+                            crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
+                        );
                     }
                 }
                 Action::Close => self.close().await,
@@ -862,7 +831,10 @@ mod windows {
             if let Some(running) = self.running.take() {
                 let _ = running.stop.send(true);
                 if let Err(error) = running.task.await {
-                    eprintln!("MioCube desktop viewer task failed: {error}");
+                    eprintln!(
+                        "MioCube desktop viewer task failed: {}",
+                        crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
+                    );
                     self.action_issue = Some((Instant::now(), StreamIssue::Window));
                 }
             }
@@ -1185,58 +1157,54 @@ mod tests {
             actions.try_recv().unwrap(),
             node::Action::DesktopStream(Action::Access(peer, true)) if peer == PEER
         ));
-        // 6 viewer preference updates before opening
+        // 8 viewer preference patches before opening
         assert!(matches!(
             actions.try_recv().unwrap(),
-            node::Action::DesktopStream(Action::UpdatePrefs(p)) if p.codec == Codec::Hevc
+            node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::Codec(Codec::Hevc)))
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
-            node::Action::DesktopStream(Action::UpdatePrefs(p))
-                if p.resolution_cap == EncodeResolutionCap::P1440
+            node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::ResolutionCap(
+                EncodeResolutionCap::P1440
+            )))
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
-            node::Action::DesktopStream(Action::UpdatePrefs(p))
-                if p.target_fps == TargetFps::Fps120
+            node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::TargetFps(
+                TargetFps::Fps120
+            )))
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
-            node::Action::DesktopStream(Action::UpdatePrefs(p))
-                if p.max_bitrate == MaxBitrate::Mbps30
+            node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::MaxBitrate(
+                MaxBitrate::Mbps30
+            )))
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
-            node::Action::DesktopStream(Action::UpdatePrefs(p)) if !p.vsync
+            node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::Vsync(false)))
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
-            node::Action::DesktopStream(Action::UpdatePrefs(p)) if p.hide_floating_button
+            node::Action::DesktopStream(Action::UpdatePrefs(
+                ViewerPrefsPatch::HideFloatingButton(true)
+            ))
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
-            node::Action::DesktopStream(Action::UpdatePrefs(p)) if p.immersive_keys
+            node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::ImmersiveKeys(true)))
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
-            node::Action::DesktopStream(Action::UpdatePrefs(p)) if p.constant_fps
+            node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::ConstantFps(true)))
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
-            node::Action::DesktopStream(Action::Open(peer, p))
-                if peer == PEER
-                    && p.codec == Codec::Hevc
-                    && p.resolution_cap == EncodeResolutionCap::P1440
-                    && p.target_fps == TargetFps::Fps120
-                    && p.max_bitrate == MaxBitrate::Mbps30
-                    && !p.vsync
-                    && p.hide_floating_button
-                    && p.immersive_keys
-                    && p.constant_fps
+            node::Action::DesktopStream(Action::Open(peer)) if peer == PEER
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
-            node::Action::DesktopStream(Action::UpdatePrefs(p)) if p.codec == Codec::H264
+            node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::Codec(Codec::H264)))
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
@@ -1244,7 +1212,7 @@ mod tests {
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
-            node::Action::DesktopStream(Action::UpdatePrefs(p)) if p.codec == Codec::Hevc
+            node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::Codec(Codec::Hevc)))
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
