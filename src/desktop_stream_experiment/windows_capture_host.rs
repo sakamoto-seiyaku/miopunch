@@ -5,7 +5,10 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     ptr::null,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -13,11 +16,11 @@ use std::{
 use miocube_windows_media::{
     BackendPacket, CapturedFrame, DesktopCapture, DisplayInfo, DisplayModeController,
     DisplayRestoreStore, EncoderConfig, EncoderParameters, GdiDisplayModeBackend,
-    HardwareSessionInfo, InitialFrameWaiter, NO_DISPLAY_MESSAGE, PointerShape, PointerShapeKind,
-    PointerUpdate, map_encoded_video,
+    HardwareSessionInfo, HwBackend, InitialFrameWaiter, NO_DISPLAY_MESSAGE, PointerShape,
+    PointerShapeKind, PointerUpdate, map_encoded_video,
 };
 use serde_json::json;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE},
     System::Threading::{
@@ -37,6 +40,7 @@ use super::{
     cursor_sync::{CursorShape, CursorShapeDeduplicator, CursorShapeKind, CursorUpdate},
     display_routing::{descriptor_name, pick_display},
     rate_control::{CongestionRateController, RateAction, tight_vbv_buffer_bits},
+    windows_audio_host,
     windows_control::{ActiveMonitor, STREAM_INPUT_MARKER},
     windows_evidence::{
         CapturePoint, QueuePoint, Timeline, attempt_directory, hardware_session, micros, write_json,
@@ -485,6 +489,8 @@ pub struct WindowsCaptureHost<F> {
     open_encoder: F,
     evidence: Option<(PathBuf, AtomicU64)>,
     display_restore: Option<PathBuf>,
+    audio_backend: Option<Arc<HwBackend>>,
+    host_mute_rx: Option<watch::Receiver<bool>>,
 }
 
 impl<F> WindowsCaptureHost<F> {
@@ -493,6 +499,8 @@ impl<F> WindowsCaptureHost<F> {
             open_encoder,
             evidence: None,
             display_restore: None,
+            audio_backend: None,
+            host_mute_rx: None,
         }
     }
 
@@ -500,6 +508,19 @@ impl<F> WindowsCaptureHost<F> {
     /// original monitor mode is persisted before `跟随观看端` changes it.
     pub fn with_display_restore(mut self, directory: impl Into<PathBuf>) -> Self {
         self.display_restore = Some(directory.into());
+        self
+    }
+
+    /// Attaches the hardware media backend so each host session spawns a
+    /// decoupled WASAPI loopback + Opus audio pipeline.
+    pub fn with_audio_backend(mut self, backend: Arc<HwBackend>) -> Self {
+        self.audio_backend = Some(backend);
+        self
+    }
+
+    /// Live host preference for `被观看时自动静音本机扬声器` (`host_mute_enabled`).
+    pub fn with_host_mute_enabled(mut self, rx: watch::Receiver<bool>) -> Self {
+        self.host_mute_rx = Some(rx);
         self
     }
 
@@ -725,6 +746,11 @@ where
                                         != applied_settings.client_monitor_size);
                             let constant_fps_enabled =
                                 updated.constant_fps && !applied_settings.constant_fps;
+                            let video_settings_changed = updated.codec != applied_settings.codec
+                                || updated.resolution_cap != applied_settings.resolution_cap
+                                || updated.target_fps != applied_settings.target_fps
+                                || updated.max_bitrate != applied_settings.max_bitrate
+                                || updated.constant_fps != applied_settings.constant_fps;
                             applied_settings = updated;
                             if constant_fps_enabled {
                                 next = Instant::now();
@@ -733,7 +759,7 @@ where
                                 switch = Some(updated.display_id);
                             } else if mode_changed {
                                 switch.get_or_insert(Some(display.id));
-                            } else {
+                            } else if video_settings_changed {
                                 ordinary = Some(updated);
                             }
                         }
@@ -1293,6 +1319,24 @@ where
             };
             let mut session = session;
             session.set_displays(topology);
+            // Never block video/input startup waiting for WASAPI initialization:
+            // publish provisional audio state immediately and let the dedicated
+            // MTA audio worker push `HostControl::AudioState` once ready.
+            session.set_initial_audio_state(super::AudioHostState::Unavailable, false);
+            let audio_worker = self.audio_backend.clone().map(|audio_backend| {
+                let audio_dir = self
+                    .display_restore
+                    .clone()
+                    .unwrap_or_else(std::env::temp_dir);
+                let audio_sender = session.audio_sender();
+                windows_audio_host::start_host_audio(
+                    audio_backend,
+                    audio_dir,
+                    self.host_mute_rx.clone(),
+                    audio_sender,
+                    cancel.clone(),
+                )
+            });
             let mut input = WindowsInputSession::with_monitor(active_monitor);
             let result = session
                 .serve_hardware_stream_with_controls(
@@ -1305,7 +1349,16 @@ where
                 )
                 .await;
             cancel.cancel();
+            if let Some(audio_worker) = audio_worker.as_ref() {
+                audio_worker.cancel_now();
+            }
+            // Release host input FIRST so stuck keys/buttons never wait on WASAPI
+            // teardown, then join the audio thread off the async executor while
+            // keeping the host session lease alive until speaker mute restores.
             let released = input.release();
+            if let Some(audio_worker) = audio_worker {
+                audio_worker.stop_async().await;
+            }
             let worker = worker.await.map_err(io::Error::other)?;
             worker.and(result).and(released)
         })

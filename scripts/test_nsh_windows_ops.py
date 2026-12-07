@@ -443,6 +443,102 @@ class NshWindowsOpsTests(unittest.TestCase):
         self.assertTrue(smoke_args.smoke)
         self.assertEqual(smoke_args.link_seconds, 5.0)
 
+    def test_stream_audio_cli_parsers_and_powershell_helpers(self):
+        audio_args = e2e.build_parser().parse_args(
+            ["--pair", "laptop-u22sz", "--scenario", "stream", "--stream-audio"]
+        )
+        self.assertTrue(audio_args.stream_audio)
+        self.assertEqual(audio_args.stream_codecs, "h264")
+
+        default_args = e2e.build_parser().parse_args(
+            ["--pair", "laptop-u22sz", "--scenario", "stream"]
+        )
+        self.assertFalse(default_args.stream_audio)
+
+        self.assertTrue(e2e.viewer_sound_state(["音频", "声音：开", "100% · 已选"]))
+        self.assertFalse(e2e.viewer_sound_state(["音频", "声音：关", "50% · 已选"]))
+        self.assertIsNone(e2e.viewer_sound_state(["音频"]))
+        self.assertTrue(
+            e2e.toggle_state(
+                ["被观看时自动静音本机扬声器 · 已开启"],
+                e2e.STREAM_HOST_MUTE_LABEL,
+            )
+        )
+        self.assertFalse(
+            e2e.toggle_state(
+                ["被观看时自动静音本机扬声器 · 已关闭"],
+                e2e.STREAM_HOST_MUTE_LABEL,
+            )
+        )
+
+        live_line = (
+            "实时观看 · H.264 · 编码 h264_nvenc · 解码 h264/d3d11va · 60 FPS · "
+            "8200 kbps · 解码及绘制 2 ms · 直连 · RTT 1 ms · "
+            "音频：系统采音（主机已静音） · 128 kbps · 抖动 24 ms · 缓冲 40 ms · 解码帧 150 · 欠载 1"
+        )
+        parsed = e2e.parse_stream_media_line(live_line)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["kbps"], 8200)
+        self.assertEqual(
+            parsed["audio"],
+            {
+                "audioState": "ProcessLoopback",
+                "hostMuted": True,
+                "audioKbps": 128,
+                "audioJitterMs": 24,
+                "audioBufferMs": 40,
+                "audioDecodedFrames": 150,
+                "audioUnderruns": 1,
+                "audioPlaybackError": False,
+            },
+        )
+
+        local_err = e2e.parse_stream_audio_status("音频：系统采音 · 本地播放异常（仅画面）")
+        self.assertEqual(local_err["audioState"], "ProcessLoopback")
+        self.assertTrue(local_err["audioPlaybackError"])
+        self.assertFalse(local_err["hostMuted"])
+
+        legacy = e2e.parse_stream_audio_status("音频：兼容回环（不静音本机） · 128 kbps")
+        self.assertEqual(legacy["audioState"], "EndpointLoopbackNoMute")
+        self.assertFalse(legacy["hostMuted"])
+        self.assertEqual(legacy["audioKbps"], 128)
+        self.assertFalse(legacy["audioPlaybackError"])
+
+        unavail = e2e.parse_stream_audio_status("音频：无输出设备（仅画面）")
+        self.assertEqual(unavail["audioState"], "Unavailable")
+        self.assertFalse(unavail["hostMuted"])
+
+        muted_viewer = e2e.parse_stream_audio_status("实时观看 · H.264 · 声音：关（主机已静音）")
+        self.assertEqual(muted_viewer["audioState"], "MutedByViewer")
+        self.assertTrue(muted_viewer["hostMuted"])
+
+        mute_ps = e2e.build_host_audio_mute_query_ps()
+        self.assertIn("if (-not ('MioAudioMuteProbeV2' -as [type]))", mute_ps)
+        self.assertIn("[PreserveSig]", mute_ps)
+        self.assertIn("ERoleConsole = 0", mute_ps)
+        self.assertIn("0x80070490", mute_ps)
+        self.assertIn("IMMDevice.GetId", mute_ps)
+        self.assertIn("IAudioEndpointVolume", mute_ps)
+        self.assertIn("-ErrorAction Stop", mute_ps)
+        self.assertIn("deviceId = $r.DeviceId", mute_ps)
+        self.assertIn("noOutputDevice = [bool]$r.NoOutputDevice", mute_ps)
+        self.assertNotIn("exit 0", mute_ps)
+
+        set_mute_ps = e2e.build_host_audio_mute_set_ps(False, "{dev-1}")
+        self.assertIn("QueryOrSetDefaultMute($true, $false, '{dev-1}')", set_mute_ps)
+        self.assertIn("IMMDeviceEnumerator.GetDevice", set_mute_ps)
+        self.assertNotIn("exit 0", set_mute_ps)
+
+        e2e._assert_same_audio_device("{dev-1}", {"deviceId": "{dev-1}"}, "test")
+        with self.assertRaises(RuntimeError):
+            e2e._assert_same_audio_device("{dev-1}", {"deviceId": "{dev-2}"}, "test")
+
+        tone_ps = e2e.build_play_tone_ps(440, 12000)
+        self.assertIn("$freq = 440.0", tone_ps)
+        self.assertIn("$durationMs = 12000", tone_ps)
+        self.assertIn("System.Media.SoundPlayer", tone_ps)
+        self.assertNotIn("exit 0", tone_ps)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,7 +10,9 @@ use std::{
 };
 
 use iroh::EndpointAddr;
-use miocube_windows_media::{HardwareFrameEvidence, HardwareSessionInfo, is_device_lost};
+use miocube_windows_media::{
+    HardwareFrameEvidence, HardwareSessionInfo, HwBackend, is_device_lost,
+};
 use serde_json::json;
 use tokio::{
     sync::{mpsc, watch},
@@ -26,6 +28,7 @@ use super::{
     ViewerMediaEvent, ViewerPhase, interrupted, retry_open,
     viewer_input::HeldControls,
     viewer_prefs::{ViewerPrefs, ViewerPrefsStore},
+    windows_audio_player::{self, ViewerAudioControls},
     windows_evidence::{
         DecodePoint, Sample, Timeline, attempt_directory, hardware_session, micros, write_json,
     },
@@ -123,6 +126,36 @@ pub async fn play_windows_view<P: WindowsVideoPresenter>(
         title,
         evidence_directory,
         false,
+        None,
+        open_presenter,
+    )
+    .await
+}
+
+pub(super) async fn play_windows_view_with_audio<P: WindowsVideoPresenter>(
+    client: &NativeClient,
+    sender: EndpointAddr,
+    codec: Codec,
+    title: &str,
+    evidence_directory: Option<&Path>,
+    audio_backend: Arc<HwBackend>,
+    open_presenter: impl Fn(isize, u32, u32) -> io::Result<P> + Send + Sync + 'static,
+) -> Result<(), ClientError> {
+    let prefs_store = ViewerPrefsStore::in_memory(ViewerPrefs {
+        codec,
+        ..ViewerPrefs::default()
+    });
+    let stop = CancellationToken::new();
+    play(
+        client,
+        sender,
+        prefs_store,
+        stop,
+        PlaybackStatus::default(),
+        title,
+        evidence_directory,
+        false,
+        Some(audio_backend),
         open_presenter,
     )
     .await
@@ -134,6 +167,7 @@ pub(super) async fn play_product<P: WindowsVideoPresenter>(
     prefs_store: ViewerPrefsStore,
     mut stop: watch::Receiver<bool>,
     status: PlaybackStatus,
+    audio_backend: Arc<HwBackend>,
     open_presenter: impl Fn(isize, u32, u32) -> io::Result<P> + Send + Sync + 'static,
 ) -> Result<(), ClientError> {
     let stop_token = CancellationToken::new();
@@ -157,6 +191,7 @@ pub(super) async fn play_product<P: WindowsVideoPresenter>(
         "MioCube — 桌面串流",
         None,
         true,
+        Some(audio_backend),
         open_presenter,
     )
     .await;
@@ -179,6 +214,7 @@ async fn play<P: WindowsVideoPresenter>(
     title: &str,
     evidence_directory: Option<&Path>,
     product: bool,
+    audio_backend: Option<Arc<HwBackend>>,
     open_presenter: impl Fn(isize, u32, u32) -> io::Result<P> + Send + Sync + 'static,
 ) -> Result<(), ClientError> {
     if let Some(directory) = evidence_directory {
@@ -203,6 +239,8 @@ async fn play<P: WindowsVideoPresenter>(
     let mut prefs_rx = prefs_store.subscribe();
     let (mut last_prefs_rev, initial_prefs) = *prefs_rx.borrow_and_update();
     let vsync_flag = Arc::new(AtomicBool::new(initial_prefs.vsync));
+    let audio_controls = ViewerAudioControls::from_prefs(initial_prefs);
+    status.set_audio_prefs(initial_prefs.audio_enabled, initial_prefs.audio_volume_percent);
 
     let (window, mut signals) =
         ViewerWindow::spawn(title, status.clone(), initial_prefs, product, suspension).map_err(
@@ -282,6 +320,8 @@ async fn play<P: WindowsVideoPresenter>(
                     }
                     last_prefs_rev = rev;
                     vsync_flag.store(next_prefs.vsync, Ordering::Release);
+                    audio_controls.apply_prefs(next_prefs);
+                    status.set_audio_prefs(next_prefs.audio_enabled, next_prefs.audio_volume_percent);
                     window.set_prefs(next_prefs);
                     let next_settings =
                         session_settings(next_prefs, window.monitor_size());
@@ -304,6 +344,8 @@ async fn play<P: WindowsVideoPresenter>(
                             if let Ok((rev, saved)) = prefs_store.apply_patch(patch) {
                                 last_prefs_rev = rev;
                                 vsync_flag.store(saved.vsync, Ordering::Release);
+                                audio_controls.apply_prefs(saved);
+                                status.set_audio_prefs(saved.audio_enabled, saved.audio_volume_percent);
                                 window.set_prefs(saved);
                                 let next_settings = session_settings(saved, window.monitor_size());
                                 if next_settings != settings {
@@ -423,6 +465,8 @@ async fn play<P: WindowsVideoPresenter>(
             &mut prefs_rx,
             &mut last_prefs_rev,
             &vsync_flag,
+            &audio_controls,
+            audio_backend.as_ref(),
             &stop_viewer,
             &status,
             product,
@@ -697,6 +741,8 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     prefs_rx: &mut watch::Receiver<(u64, ViewerPrefs)>,
     last_prefs_rev: &mut u64,
     vsync_flag: &Arc<AtomicBool>,
+    audio_controls: &ViewerAudioControls,
+    audio_backend: Option<&Arc<HwBackend>>,
     stop_viewer: &CancellationToken,
     status: &PlaybackStatus,
     product: bool,
@@ -1108,7 +1154,16 @@ async fn play_attempt<P: WindowsVideoPresenter>(
             }
         }
     };
-    let (mut video, mut controls) = viewer.into_parts();
+    let (mut video, mut controls, audio_rx) = viewer.into_parts_with_audio();
+    let audio_worker = audio_backend.map(|backend| {
+        windows_audio_player::spawn_viewer_audio(
+            backend.clone(),
+            audio_rx,
+            audio_controls.clone(),
+            status.clone(),
+            stop.clone(),
+        )
+    });
     let receive_generation = active_generation.clone();
     let receive_mailbox = mailbox.clone();
     let receive = async {
@@ -1227,6 +1282,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                 Event(ViewerEvent, Instant),
                 Keyframe(u64, KeyframeReason),
                 UpdateSettings(StreamSettings),
+                SetAudioEnabled(bool),
                 Close,
             }
             let outgoing = tokio::select! {
@@ -1242,15 +1298,26 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         }
                         *last_prefs_rev = rev;
                         vsync_flag.store(next_prefs.vsync, Ordering::Release);
+                        audio_controls.apply_prefs(next_prefs);
+                        status.set_audio_prefs(next_prefs.audio_enabled, next_prefs.audio_volume_percent);
                         window.set_prefs(next_prefs);
                         let next_settings = session_settings(next_prefs, window.monitor_size());
                         if next_settings != *settings {
-                            if next_settings.display_id != settings.display_id
-                                && let Some(id) = next_settings.display_id
-                            {
-                                display_guard.request(id, Instant::now());
+                            let only_audio = next_settings.audio_enabled != settings.audio_enabled
+                                && StreamSettings {
+                                    audio_enabled: settings.audio_enabled,
+                                    ..next_settings
+                                } == *settings;
+                            if only_audio {
+                                Outgoing::SetAudioEnabled(next_settings.audio_enabled)
+                            } else {
+                                if next_settings.display_id != settings.display_id
+                                    && let Some(id) = next_settings.display_id
+                                {
+                                    display_guard.request(id, Instant::now());
+                                }
+                                Outgoing::UpdateSettings(next_settings)
                             }
-                            Outgoing::UpdateSettings(next_settings)
                         } else {
                             continue;
                         }
@@ -1279,15 +1346,26 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                             if let Ok((rev, saved)) = prefs_store.apply_patch(patch) {
                                 *last_prefs_rev = rev;
                                 vsync_flag.store(saved.vsync, Ordering::Release);
+                                audio_controls.apply_prefs(saved);
+                                status.set_audio_prefs(saved.audio_enabled, saved.audio_volume_percent);
                                 window.set_prefs(saved);
                                 let next_settings = session_settings(saved, window.monitor_size());
                                 if next_settings != *settings {
-                                    if next_settings.display_id != settings.display_id
-                                        && let Some(id) = next_settings.display_id
-                                    {
-                                        display_guard.request(id, Instant::now());
+                                    let only_audio = next_settings.audio_enabled != settings.audio_enabled
+                                        && StreamSettings {
+                                            audio_enabled: settings.audio_enabled,
+                                            ..next_settings
+                                        } == *settings;
+                                    if only_audio {
+                                        Outgoing::SetAudioEnabled(next_settings.audio_enabled)
+                                    } else {
+                                        if next_settings.display_id != settings.display_id
+                                            && let Some(id) = next_settings.display_id
+                                        {
+                                            display_guard.request(id, Instant::now());
+                                        }
+                                        Outgoing::UpdateSettings(next_settings)
                                     }
-                                    Outgoing::UpdateSettings(next_settings)
                                 } else {
                                     continue;
                                 }
@@ -1337,6 +1415,13 @@ async fn play_attempt<P: WindowsVideoPresenter>(
             };
             match outgoing {
                 Outgoing::Close => return Ok(()),
+                Outgoing::SetAudioEnabled(enabled) => {
+                    settings.audio_enabled = enabled;
+                    writing = true;
+                    tokio::time::timeout(CONTROL_BUDGET, controls.set_audio_enabled(enabled))
+                        .await??;
+                    writing = false;
+                }
                 Outgoing::UpdateSettings(next_settings) => {
                     let codec_changed = next_settings.codec != settings.codec;
                     *settings = next_settings;
@@ -1402,6 +1487,9 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     let next_generation = window.next_generation();
     stop.cancel();
     mailbox.close();
+    if let Some(audio_worker) = audio_worker.as_ref() {
+        audio_worker.cancel_now();
+    }
 
     let close_requested = async {
         tokio::select! {
@@ -1420,6 +1508,12 @@ async fn play_attempt<P: WindowsVideoPresenter>(
         tokio::select! {
             biased;
             _ = &mut close_requested, if product && !closes_window => {
+                // Close control/video streams first so host-side input cleanup runs
+                // immediately while WASAPI audio teardown finishes off-executor.
+                drop((video, controls));
+                if let Some(audio_worker) = audio_worker {
+                    audio_worker.stop_async().await;
+                }
                 if !worker_ended {
                     let _ = tokio::time::timeout(Duration::from_millis(500), decode).await;
                 }
@@ -1429,7 +1523,12 @@ async fn play_attempt<P: WindowsVideoPresenter>(
             _ = drain => {}
         }
     }
+    // Always release/close control & video streams BEFORE awaiting WASAPI audio
+    // teardown so an interrupted control write can never hold remote input.
     drop((video, controls));
+    if let Some(audio_worker) = audio_worker {
+        audio_worker.stop_async().await;
+    }
     let (next_generation, paints) = match next_generation {
         Ok(next) => next,
         Err(error) => {

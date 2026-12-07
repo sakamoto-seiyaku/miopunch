@@ -378,7 +378,16 @@ impl<B: MuteEndpointBackend> HostAudioMuteController<B> {
     /// needed restoring (already muted by host, user-overridden, or device gone).
     pub fn restore(&mut self) -> Result<bool, AudioMuteError> {
         let Some(record) = self.active_record.clone() else {
-            self.flush_pending_cleanup()?;
+            // Even without an active in-memory record, retry any unresolved
+            // crash/startup restore record still sitting on disk.
+            if let Some(existing) = self.store.load()? {
+                if existing.muted_by_miocube {
+                    return Ok(self.recover()?.is_some());
+                }
+                self.clear_store_or_mark_pending()?;
+            } else {
+                self.flush_pending_cleanup()?;
+            }
             return Ok(false);
         };
         if !record.muted_by_miocube {
@@ -414,6 +423,17 @@ impl<B: MuteEndpointBackend> HostAudioMuteController<B> {
         device_id: &str,
         previous_device_id: Option<String>,
     ) -> Result<MuteAction, AudioMuteError> {
+        // NEVER overwrite an unresolved restore record left on disk by an
+        // earlier crash or failed startup recovery. Attempt recovery first; if
+        // recovery fails, abort muting so the prior pre-mute snapshot stays
+        // intact for a later recovery attempt.
+        if let Some(existing) = self.store.load()? {
+            if existing.muted_by_miocube {
+                let _ = self.recover()?;
+            } else {
+                self.clear_store_or_mark_pending()?;
+            }
+        }
         let already_muted = self.backend.is_muted(device_id)?;
         if already_muted {
             return Ok(MuteAction::AlreadyMutedByHost {
@@ -1132,5 +1152,87 @@ mod tests {
                 .count();
             assert_eq!(unmute_calls, 1);
         }
+    }
+
+    #[test]
+    fn engage_recovers_unresolved_record_and_never_overwrites_on_recovery_failure() {
+        // Case 1: Unresolved prior crash record for old-spk where recovery fails
+        // must NOT be overwritten when engaging on new-spk.
+        let mock_fail = MockMuteBackend::with_endpoints(
+            Some("new-spk"),
+            &[("old-spk", true), ("new-spk", false)],
+        );
+        mock_fail.0.borrow_mut().fail_unmute_for = Some("old-spk".to_owned());
+        let store_fail = temp_store("unresolved-record-fail");
+        let stale_record = AudioMuteRestoreRecord {
+            device_id: "old-spk".to_owned(),
+            muted_by_miocube: true,
+        };
+        store_fail.save(&stale_record).unwrap();
+
+        let mut ctrl_fail = HostAudioMuteController::new(mock_fail.clone(), store_fail.clone());
+        assert!(ctrl_fail.engage().is_err());
+        assert!(!ctrl_fail.is_muted_by_miocube());
+        // The unresolved prior record must remain intact on disk, and new-spk must stay unmuted.
+        assert_eq!(store_fail.load().unwrap(), Some(stale_record));
+        assert!(!mock_fail.is_endpoint_muted("new-spk"));
+        assert!(mock_fail.is_endpoint_muted("old-spk"));
+
+        // Case 2: Once old-spk recovers cleanly, engage() restores old-spk first,
+        // clears the stale record, then mutes new-spk and records new-spk.
+        mock_fail.0.borrow_mut().fail_unmute_for = None;
+        let action = ctrl_fail.engage().unwrap();
+        assert_eq!(
+            action,
+            MuteAction::Muted {
+                device_id: "new-spk".to_owned()
+            }
+        );
+        assert!(!mock_fail.is_endpoint_muted("old-spk"));
+        assert!(mock_fail.is_endpoint_muted("new-spk"));
+        assert_eq!(
+            store_fail.load().unwrap(),
+            Some(AudioMuteRestoreRecord {
+                device_id: "new-spk".to_owned(),
+                muted_by_miocube: true,
+            })
+        );
+        ctrl_fail.restore().unwrap();
+    }
+
+    #[test]
+    fn user_override_persists_across_restore_and_reengage_until_reset_session() {
+        let mock = MockMuteBackend::with_endpoints(Some("spk-1"), &[("spk-1", false)]);
+        let store = temp_store("user-override-persists");
+        let mut ctrl = HostAudioMuteController::new(mock.clone(), store);
+
+        assert_eq!(
+            ctrl.engage().unwrap(),
+            MuteAction::Muted {
+                device_id: "spk-1".to_owned()
+            }
+        );
+        // Local user manually unmutes mid-session.
+        mock.simulate_user_unmute("spk-1");
+        assert!(ctrl.poll_user_override().unwrap());
+        assert!(ctrl.is_user_overridden());
+
+        // Host toggles auto-mute OFF (`restore()`) then ON (`engage()`) mid-session
+        // WITHOUT ending the viewer session: manual override MUST stay latched!
+        assert!(!ctrl.restore().unwrap());
+        assert!(ctrl.is_user_overridden());
+        assert_eq!(ctrl.engage().unwrap(), MuteAction::SkippedUserOverridden);
+        assert!(!mock.is_endpoint_muted("spk-1"));
+
+        // Only a new viewer session (`reset_session()`) clears user_overridden.
+        ctrl.reset_session().unwrap();
+        assert!(!ctrl.is_user_overridden());
+        assert_eq!(
+            ctrl.engage().unwrap(),
+            MuteAction::Muted {
+                device_id: "spk-1".to_owned()
+            }
+        );
+        ctrl.restore().unwrap();
     }
 }

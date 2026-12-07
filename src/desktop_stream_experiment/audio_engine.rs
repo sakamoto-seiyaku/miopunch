@@ -11,15 +11,17 @@
 //!   parameters scaled to the configured interval (`interval_ms * 48`) and
 //!   clamped to ±0.1%..±0.3%, guarded against non-finite observations.
 //! - [`VolumeRamp`]: discrete viewer levels (`Muted`, `25%`, `50%`, `75%`,
-//!   `100%`) using perceptual `level^2` curve and 10 ms (480 samples/ch) linear
+//!   `100%`) using perceptual `level^2` curve and 5 ms (240 samples/ch) linear
 //!   gain ramp with literal `0.0` output at gain `0.0`.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Duration};
 
 /// Fixed desktop-stream audio sample rate (Hz).
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 /// Fixed desktop-stream stereo channel count.
 pub const AUDIO_CHANNELS: usize = 2;
+/// Fixed 20 ms Opus frame duration in milliseconds.
+pub const AUDIO_FRAME_MS: u32 = 20;
 /// Fixed 20 ms Opus frame size in samples per channel (`48_000 * 0.020`).
 pub const AUDIO_FRAME_SAMPLES_PER_CH: usize = 960;
 /// Fixed 20 ms Opus frame size in interleaved stereo `f32` samples (`960 * 2`).
@@ -28,8 +30,8 @@ pub const AUDIO_FRAME_INTERLEAVED_SAMPLES: usize = AUDIO_FRAME_SAMPLES_PER_CH * 
 pub const AUDIO_DEFAULT_BITRATE_BPS: u32 = 128_000;
 /// 5 ms soft fade / cross-fade duration in samples per channel (`48_000 * 0.005`).
 pub const AUDIO_FADE_SAMPLES_PER_CH: usize = 240;
-/// 10 ms viewer volume / mute ramp duration in samples per channel (`48_000 * 0.010`).
-pub const AUDIO_VOLUME_RAMP_SAMPLES_PER_CH: usize = 480;
+/// 5 ms viewer volume / mute ramp duration in samples per channel (`48_000 * 0.005`).
+pub const AUDIO_VOLUME_RAMP_SAMPLES_PER_CH: usize = 240;
 
 /// Initial jitter buffer target fill: 40 ms (2 Opus frames).
 pub const JITTER_INITIAL_TARGET_SAMPLES_PER_CH: usize = 2 * AUDIO_FRAME_SAMPLES_PER_CH;
@@ -1028,7 +1030,7 @@ impl PlaybackVolume {
     }
 }
 
-/// Smooth software PCM gain processor with 10 ms (480 samples/ch) linear ramp
+/// Smooth software PCM gain processor with 5 ms (240 samples/ch) linear ramp
 /// preventing zipper noise when viewer volume or mute changes.
 #[derive(Clone, Debug)]
 pub struct VolumeRamp {
@@ -1076,7 +1078,7 @@ impl VolumeRamp {
     }
 
     /// Change the target discrete viewer level; ramps linearly from the current
-    /// gain to `volume.perceptual_gain()` over 480 samples/ch (10 ms @ 48 kHz).
+    /// gain to `volume.perceptual_gain()` over 240 samples/ch (5 ms @ 48 kHz).
     pub fn set_volume(&mut self, volume: PlaybackVolume) {
         self.volume = volume;
         let target = volume.perceptual_gain();
@@ -1153,6 +1155,130 @@ fn samples_to_ms(samples_per_ch: usize) -> f64 {
     (samples_per_ch as f64 * 1_000.0) / f64::from(AUDIO_SAMPLE_RATE)
 }
 
+/// Continuous silence threshold (ms) before entering silence-suppression mode.
+pub const AUDIO_SILENCE_ENTER_MS: u64 = 500;
+/// Interval (ms) between zero-payload silence heartbeats while suppressed.
+pub const AUDIO_SILENCE_HEARTBEAT_MS: u64 = 250;
+/// Peak absolute amplitude (~ -80 dBFS) below which a frame counts as silent.
+pub const AUDIO_SILENCE_PEAK_EPSILON: f32 = 1e-4;
+
+/// Action emitted by [`SilenceTracker::observe_frame`] for one 20 ms host frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SilenceDecision {
+    /// Encode and transmit this 20 ms PCM frame via Opus.
+    Encode,
+    /// Transmit a zero-payload `AUDIO_FLAG_SILENCE_HEARTBEAT` frame.
+    Heartbeat,
+    /// Suppress transmission while remaining in silence mode.
+    Suppress,
+}
+
+/// Tracks continuous host audio silence using monotonic elapsed time so
+/// prolonged silence (`>= 500 ms`, including zero-packet WASAPI idle timeouts)
+/// stops burning Opus bandwidth and emits lightweight `SILENCE_HEARTBEAT`
+/// packets every `250 ms` without 20 ms rounding drift.
+#[derive(Clone, Debug)]
+pub struct SilenceTracker {
+    enter_duration: Duration,
+    heartbeat_duration: Duration,
+    consecutive_silent: Duration,
+    since_last_heartbeat: Duration,
+    in_silence: bool,
+}
+
+impl Default for SilenceTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SilenceTracker {
+    pub fn new() -> Self {
+        Self::with_thresholds(AUDIO_SILENCE_ENTER_MS, AUDIO_SILENCE_HEARTBEAT_MS)
+    }
+
+    pub fn with_thresholds(enter_ms: u64, heartbeat_ms: u64) -> Self {
+        Self {
+            enter_duration: Duration::from_millis(enter_ms.max(1)),
+            heartbeat_duration: Duration::from_millis(heartbeat_ms.max(1)),
+            consecutive_silent: Duration::ZERO,
+            since_last_heartbeat: Duration::ZERO,
+            in_silence: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.consecutive_silent = Duration::ZERO;
+        self.since_last_heartbeat = Duration::ZERO;
+        self.in_silence = false;
+    }
+
+    pub fn is_in_silence(&self) -> bool {
+        self.in_silence
+    }
+
+    /// Returns `true` if the frame carries no audible signal (either marked
+    /// silent by WASAPI or every finite sample is below `-80 dBFS`).
+    pub fn is_frame_silent(interleaved_pcm: &[f32], wasapi_silent: bool) -> bool {
+        if wasapi_silent {
+            return true;
+        }
+        interleaved_pcm
+            .iter()
+            .all(|&sample| !sample.is_finite() || sample.abs() <= AUDIO_SILENCE_PEAK_EPSILON)
+    }
+
+    /// Evaluates one captured frame spanning `elapsed` (typically `20 ms`).
+    pub fn observe_frame(
+        &mut self,
+        interleaved_pcm: &[f32],
+        wasapi_silent: bool,
+        elapsed: Duration,
+    ) -> SilenceDecision {
+        if !Self::is_frame_silent(interleaved_pcm, wasapi_silent) {
+            self.reset();
+            return SilenceDecision::Encode;
+        }
+        self.advance_silence(elapsed, true)
+    }
+
+    /// Advances the silence clock across a zero-packet WASAPI idle wait
+    /// (`elapsed`), emitting `Heartbeat` once silence reaches `>= 500 ms` and
+    /// every `250 ms` thereafter without requiring captured PCM packets.
+    pub fn observe_idle(&mut self, elapsed: Duration) -> SilenceDecision {
+        self.advance_silence(elapsed, false)
+    }
+
+    fn advance_silence(&mut self, elapsed: Duration, has_frame_to_encode: bool) -> SilenceDecision {
+        if !self.in_silence {
+            self.consecutive_silent = self.consecutive_silent.saturating_add(elapsed);
+            if self.consecutive_silent >= self.enter_duration {
+                let overshoot = self.consecutive_silent.saturating_sub(self.enter_duration);
+                self.in_silence = true;
+                self.since_last_heartbeat =
+                    Duration::from_nanos((overshoot.as_nanos() % self.heartbeat_duration.as_nanos()) as u64);
+                return SilenceDecision::Heartbeat;
+            }
+            return if has_frame_to_encode {
+                SilenceDecision::Encode
+            } else {
+                SilenceDecision::Suppress
+            };
+        }
+        self.since_last_heartbeat = self.since_last_heartbeat.saturating_add(elapsed);
+        if self.since_last_heartbeat >= self.heartbeat_duration {
+            while self.since_last_heartbeat >= self.heartbeat_duration {
+                self.since_last_heartbeat = self
+                    .since_last_heartbeat
+                    .saturating_sub(self.heartbeat_duration);
+            }
+            SilenceDecision::Heartbeat
+        } else {
+            SilenceDecision::Suppress
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1174,7 +1300,7 @@ mod tests {
         assert_eq!(AUDIO_FRAME_INTERLEAVED_SAMPLES, 1_920);
         assert_eq!(AUDIO_DEFAULT_BITRATE_BPS, 128_000);
         assert_eq!(AUDIO_FADE_SAMPLES_PER_CH, 240);
-        assert_eq!(AUDIO_VOLUME_RAMP_SAMPLES_PER_CH, 480);
+        assert_eq!(AUDIO_VOLUME_RAMP_SAMPLES_PER_CH, 240);
         assert_eq!(JITTER_INITIAL_TARGET_SAMPLES_PER_CH, 1_920);
         assert_eq!(JITTER_MAX_TARGET_SAMPLES_PER_CH, 4_800);
         assert_eq!(JITTER_HARD_MAX_SAMPLES_PER_CH, 7_680);
@@ -1569,10 +1695,10 @@ mod tests {
         assert!(!ramp.is_ramping());
         assert_eq!(ramp.current_gain(), 0.25);
 
-        // Verify linear ramp across the first 480 samples/ch (10 ms @ 48 kHz).
-        let max_expected_step = (1.0 - 0.25) / 480.0 + 1e-5;
+        // Verify linear ramp across the first 240 samples/ch (5 ms @ 48 kHz).
+        let max_expected_step = (1.0 - 0.25) / 240.0 + 1e-5;
         let mut prev = 1.0f32;
-        for i in 0..480 {
+        for i in 0..240 {
             let l = pcm[i * AUDIO_CHANNELS];
             let r = pcm[i * AUDIO_CHANNELS + 1];
             assert!((l + r).abs() < 1e-6, "L and R must receive identical gain");
@@ -1582,14 +1708,14 @@ mod tests {
             );
             prev = l;
         }
-        // Sample 479 (480th sample) reaches exact target 0.25 and holds steady thereafter.
-        assert_eq!(pcm[479 * AUDIO_CHANNELS], 0.25);
+        // Sample 239 (240th sample) reaches exact target 0.25 and holds steady thereafter.
+        assert_eq!(pcm[239 * AUDIO_CHANNELS], 0.25);
         assert_eq!(pcm[959 * AUDIO_CHANNELS], 0.25);
         assert_eq!(pcm[959 * AUDIO_CHANNELS + 1], -0.25);
 
-        // Mid-ramp retargeting (50% -> Muted, interrupted halfway at 240 samples -> 100%).
+        // Mid-ramp retargeting (50% -> Muted, interrupted halfway at 120 samples -> 100%).
         ramp.set_volume(PlaybackVolume::Muted);
-        let mut half = vec![1.0f32; 240 * AUDIO_CHANNELS];
+        let mut half = vec![1.0f32; 120 * AUDIO_CHANNELS];
         ramp.apply_interleaved(&mut half);
         assert!(ramp.is_ramping());
         let mid_gain = ramp.current_gain();
@@ -1601,13 +1727,13 @@ mod tests {
         assert!(!ramp.is_ramping());
         assert_eq!(ramp.current_gain(), 1.0);
         assert!((full[0] - mid_gain).abs() < 0.01);
-        assert_eq!(full[479 * AUDIO_CHANNELS], 1.0);
+        assert_eq!(full[239 * AUDIO_CHANNELS], 1.0);
 
         // Reaching gain == 0.0 writes literal 0.0 even when input contains NaN/Inf.
         ramp.set_volume(PlaybackVolume::Muted);
         let mut poisoned = vec![f32::NAN; AUDIO_FRAME_INTERLEAVED_SAMPLES];
-        poisoned[479 * AUDIO_CHANNELS] = f32::INFINITY;
-        poisoned[479 * AUDIO_CHANNELS + 1] = f32::NEG_INFINITY;
+        poisoned[239 * AUDIO_CHANNELS] = f32::INFINITY;
+        poisoned[239 * AUDIO_CHANNELS + 1] = f32::NEG_INFINITY;
         ramp.apply_interleaved(&mut poisoned);
         assert_eq!(ramp.current_gain(), 0.0);
         assert!(poisoned.iter().all(|&s| s == 0.0));
@@ -1688,5 +1814,58 @@ mod tests {
             "new-epoch heartbeat replayed fade-out on subsequent pop: first={}",
             out[0]
         );
+    }
+
+    #[test]
+    fn silence_tracker_enters_at_500ms_heartbeats_every_250ms_and_handles_idle_timeouts() {
+        let mut tracker = SilenceTracker::new();
+        let silence = vec![0.0_f32; AUDIO_FRAME_INTERLEAVED_SAMPLES];
+        let tone = constant_frame(0.1, -0.1);
+        let frame_dur = Duration::from_millis(20);
+
+        // 1. First 24 silent 20 ms frames (480 ms) still encode.
+        for _ in 0..24 {
+            assert_eq!(
+                tracker.observe_frame(&silence, true, frame_dur),
+                SilenceDecision::Encode
+            );
+            assert!(!tracker.is_in_silence());
+        }
+        // 25th silent frame hits exact 500 ms -> enters silence mode and emits heartbeat.
+        assert_eq!(
+            tracker.observe_frame(&silence, false, frame_dur),
+            SilenceDecision::Heartbeat
+        );
+        assert!(tracker.is_in_silence());
+
+        // 2. Remainder carryover keeps 20 ms packet heartbeat cadence exact (no 260 ms drift):
+        //    next heartbeat at +260 ms (remainder 10 ms), then +240 ms (total 500 ms = 2*250 ms!).
+        let mut heartbeat_times_ms = Vec::new();
+        for step in 1..=25u64 {
+            if tracker.observe_frame(&silence, false, frame_dur) == SilenceDecision::Heartbeat {
+                heartbeat_times_ms.push(step * 20);
+            }
+        }
+        assert_eq!(heartbeat_times_ms, vec![260, 500]);
+
+        // 3. Audible frame exits silence immediately and restarts clock.
+        assert_eq!(
+            tracker.observe_frame(&tone, false, frame_dur),
+            SilenceDecision::Encode
+        );
+        assert!(!tracker.is_in_silence());
+
+        // 4. Zero-packet WASAPI idle timeouts advance silence and emit exact 500 ms + 250 ms
+        //    heartbeats without any captured PCM frames arriving.
+        let mut idle_heartbeats_ms = Vec::new();
+        let tick = Duration::from_millis(25);
+        for step in 1..=40u64 {
+            match tracker.observe_idle(tick) {
+                SilenceDecision::Heartbeat => idle_heartbeats_ms.push(step * 25),
+                SilenceDecision::Suppress => {}
+                SilenceDecision::Encode => panic!("idle timeout must never emit Encode"),
+            }
+        }
+        assert_eq!(idle_heartbeats_ms, vec![500, 750, 1000]);
     }
 }

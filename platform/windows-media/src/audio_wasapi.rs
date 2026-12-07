@@ -1236,6 +1236,62 @@ mod win32 {
             self.device_id.as_deref()
         }
 
+        /// Waits up to `timeout` for WASAPI render buffer space to become
+        /// available, returning the exact number of stereo frames currently
+        /// demanded by the output device (`0` on timeout). Automatically
+        /// rebinds on default device change or `AUDCLNT_E_DEVICE_INVALIDATED`.
+        pub fn wait_available_frames(&mut self, timeout: Duration) -> AudioWasapiResult<usize> {
+            let mut rebind_attempts = 0u32;
+            loop {
+                if self.default_changed.load(Ordering::Acquire)
+                    || self.audio_client.is_none()
+                    || self.render_client.is_none()
+                {
+                    if rebind_attempts >= PLAYER_MAX_REBINDS_PER_WRITE {
+                        return Err(AudioWasapiError::DeviceInvalidated {
+                            context:
+                                "WasapiAudioPlayer::wait_available_frames exceeded rebind limit"
+                                    .to_owned(),
+                            hresult: super::AUDCLNT_E_DEVICE_INVALIDATED_HR as u32,
+                        });
+                    }
+                    rebind_attempts += 1;
+                    self.rebind()?;
+                    continue;
+                }
+
+                let padding = {
+                    let audio_client = self.audio_client.as_ref().expect("checked above");
+                    // SAFETY: Valid initialized `IAudioClient`.
+                    unsafe { audio_client.GetCurrentPadding() }
+                };
+                let padding = match padding {
+                    Ok(padding) => padding,
+                    Err(err) => {
+                        let mapped = map_wasapi_error("IAudioClient::GetCurrentPadding", err);
+                        if mapped.is_device_invalidated()
+                            && rebind_attempts < PLAYER_MAX_REBINDS_PER_WRITE
+                        {
+                            rebind_attempts += 1;
+                            self.rebind()?;
+                            continue;
+                        }
+                        return Err(mapped);
+                    }
+                };
+
+                let available = self.buffer_frames.saturating_sub(padding) as usize;
+                if available > 0 {
+                    return Ok(available);
+                }
+
+                let signaled = self.render_event.wait(timeout)?;
+                if !signaled {
+                    return Ok(0);
+                }
+            }
+        }
+
         /// Stops any existing render stream and binds to the current default
         /// `eRender`/`eConsole` output endpoint.
         pub fn rebind(&mut self) -> AudioWasapiResult<()> {

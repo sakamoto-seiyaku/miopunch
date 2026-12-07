@@ -5,8 +5,8 @@
 use crate::path_selection::MemberPathKind;
 
 use super::{
-    Codec, DisplayDescriptor, EncodeResolutionCap, HostDisplayMode, MaxBitrate, StreamIssue,
-    TargetFps, ViewerPhase, ViewerPrefs, ViewerPrefsPatch, ViewerStatus,
+    AudioHostState, Codec, DisplayDescriptor, EncodeResolutionCap, HostDisplayMode, MaxBitrate,
+    StreamIssue, TargetFps, ViewerPhase, ViewerPrefs, ViewerPrefsPatch, ViewerStatus,
     display_routing::short_display_label,
 };
 
@@ -218,6 +218,10 @@ pub enum OverlayHit {
     ToggleImmersiveKeys,
     /// Parsec-style constant FPS (`恒定帧率`), hot-applied via `UpdateSettings`.
     ToggleConstantFps,
+    /// Viewer system audio toggle (`声音：开` / `声音：关`), hot-applied without reconnecting.
+    ToggleAudio,
+    /// Viewer local software playback volume step (`25` / `50` / `75` / `100`).
+    AudioVolume(u8),
     ToggleFullscreen,
     Disconnect,
 }
@@ -249,6 +253,47 @@ pub fn constant_fps_label(enabled: bool) -> &'static str {
     }
 }
 
+/// Shared label of the host auto-mute toggle (NSH host panel).
+pub fn host_mute_label(enabled: bool) -> &'static str {
+    if enabled {
+        "被观看时自动静音本机扬声器 · 已开启"
+    } else {
+        "被观看时自动静音本机扬声器 · 已关闭"
+    }
+}
+
+/// Shared label of the viewer sound toggle (overlay and NSH viewer panel).
+pub fn viewer_sound_label(enabled: bool) -> &'static str {
+    if enabled { "声音：开" } else { "声音：关" }
+}
+
+/// Shared label of a viewer playback volume step.
+pub fn audio_volume_label(percent: u8) -> &'static str {
+    match percent {
+        25 => "25%",
+        50 => "50%",
+        75 => "75%",
+        _ => "100%",
+    }
+}
+
+/// Formats the host audio capture & auto-mute status line for panel & diagnostics.
+pub fn format_host_audio_status(
+    state: Option<AudioHostState>,
+    host_muted: bool,
+) -> Option<&'static str> {
+    match state? {
+        AudioHostState::ProcessLoopback if host_muted => Some("音频：系统采音（已静音本机）"),
+        AudioHostState::ProcessLoopback => Some("音频：系统采音（本机未静音）"),
+        AudioHostState::EndpointLoopbackNoMute => Some("音频：兼容回环（不静音本机）"),
+        AudioHostState::DisabledByViewer if host_muted => {
+            Some("音频：观看端已静音（已静音本机）")
+        }
+        AudioHostState::DisabledByViewer => Some("音频：观看端已静音"),
+        AudioHostState::Unavailable => Some("音频：无输出设备（仅画面）"),
+    }
+}
+
 /// Converts a preference-mutating overlay click into a field-level patch so
 /// concurrent edits from the NSH panel are not clobbered by a stale snapshot.
 pub fn overlay_hit_patch(prefs: ViewerPrefs, hit: OverlayHit) -> Option<ViewerPrefsPatch> {
@@ -266,6 +311,8 @@ pub fn overlay_hit_patch(prefs: ViewerPrefs, hit: OverlayHit) -> Option<ViewerPr
             Some(ViewerPrefsPatch::ImmersiveKeys(!prefs.immersive_keys))
         }
         OverlayHit::ToggleConstantFps => Some(ViewerPrefsPatch::ConstantFps(!prefs.constant_fps)),
+        OverlayHit::ToggleAudio => Some(ViewerPrefsPatch::AudioEnabled(!prefs.audio_enabled)),
+        OverlayHit::AudioVolume(percent) => Some(ViewerPrefsPatch::AudioVolumePercent(percent)),
         OverlayHit::ToggleBar
         | OverlayHit::Display(_)
         | OverlayHit::ToggleFullscreen
@@ -311,6 +358,14 @@ pub fn apply_overlay_hit(mut prefs: ViewerPrefs, hit: OverlayHit) -> OverlayActi
         }
         OverlayHit::ToggleConstantFps => {
             prefs.constant_fps = !prefs.constant_fps;
+            OverlayAction::UpdatePrefs(prefs)
+        }
+        OverlayHit::ToggleAudio => {
+            ViewerPrefsPatch::AudioEnabled(!prefs.audio_enabled).apply(&mut prefs);
+            OverlayAction::UpdatePrefs(prefs)
+        }
+        OverlayHit::AudioVolume(percent) => {
+            ViewerPrefsPatch::AudioVolumePercent(percent).apply(&mut prefs);
             OverlayAction::UpdatePrefs(prefs)
         }
         OverlayHit::ToggleFullscreen => OverlayAction::ToggleFullscreen,
@@ -398,86 +453,90 @@ impl OverlayLayout {
                 })
             }
             OverlayDisplay::ExpandedBar => {
-                let panel_w = scale(820).min(max_w);
-                let pad_x = scale(12);
-                let pad_y = scale(10);
-                let row_h = scale(28);
-                let row_gap = scale(8);
-                let chip_gap = scale(6);
-                let group_gap = scale(14);
-                let right_limit = panel_w - pad_x;
+                let max_panel_h = (client_h - margin * 2).max(1);
+                let build_expanded = |panel_w: i32,
+                                      pad_x: i32,
+                                      pad_y: i32,
+                                      row_h: i32,
+                                      row_gap: i32,
+                                      chip_gap: i32,
+                                      group_gap: i32,
+                                      compact: bool| {
+                    let right_limit = panel_w - pad_x;
 
-                let mut buttons = Vec::new();
-                let mut labels = Vec::new();
+                    let mut buttons = Vec::new();
+                    let mut labels = Vec::new();
 
-                // Row 0: Collapse pill + compact live telemetry
-                let row0_y = pad_y;
-                let pill_w = scale(82).min(panel_w - pad_x * 2);
-                buttons.push(OverlayButton {
-                    hit: OverlayHit::ToggleBar,
-                    rect: PixelRect::new(pad_x, row0_y, pad_x + pill_w, row0_y + row_h),
-                    label: "Mio · 收起".into(),
-                    tone: ButtonTone::Pill,
-                });
-                let telemetry_left = pad_x + pill_w + scale(10);
-                let telemetry_rect = (right_limit > telemetry_left + scale(40)).then_some(
-                    PixelRect::new(telemetry_left, row0_y, right_limit, row0_y + row_h),
-                );
+                    // Row 0: Collapse pill + compact live telemetry
+                    let row0_y = pad_y;
+                    let pill_w = scale(82).min((panel_w - pad_x * 2).max(1));
+                    buttons.push(OverlayButton {
+                        hit: OverlayHit::ToggleBar,
+                        rect: PixelRect::new(pad_x, row0_y, pad_x + pill_w, row0_y + row_h),
+                        label: "Mio · 收起".into(),
+                        tone: ButtonTone::Pill,
+                    });
+                    let telemetry_left = pad_x + pill_w + scale(10);
+                    let telemetry_rect = (right_limit > telemetry_left + scale(40)).then_some(
+                        PixelRect::new(telemetry_left, row0_y, right_limit, row0_y + row_h),
+                    );
 
-                // Flowing button rows for settings and actions
-                let mut cursor_x = pad_x;
-                let mut cursor_y = row0_y + row_h + row_gap;
+                    // Flowing button rows for settings and actions
+                    let mut cursor_x = pad_x;
+                    let mut cursor_y = row0_y + row_h + row_gap;
 
-                let advance_line = |cx: &mut i32, cy: &mut i32| {
-                    *cx = pad_x;
-                    *cy += row_h + row_gap;
-                };
+                    let advance_line = |cx: &mut i32, cy: &mut i32| {
+                        *cx = pad_x;
+                        *cy += row_h + row_gap;
+                    };
 
-                let mut place_group =
-                    |new_line: bool,
-                     title: &str,
-                     title_logical_w: i32,
-                     items: &[(OverlayHit, &str, i32, ButtonTone)]| {
-                        if new_line && cursor_x > pad_x {
-                            advance_line(&mut cursor_x, &mut cursor_y);
-                        }
-                        let label_w = scale(title_logical_w);
-                        let first_btn_w = items.first().map(|item| scale(item.2)).unwrap_or(0);
-                        if cursor_x > pad_x
-                            && cursor_x + label_w + chip_gap + first_btn_w > right_limit
-                        {
-                            advance_line(&mut cursor_x, &mut cursor_y);
-                        }
-                        labels.push(OverlayLabel {
-                            rect: PixelRect::new(
-                                cursor_x,
-                                cursor_y,
-                                cursor_x + label_w,
-                                cursor_y + row_h,
-                            ),
-                            text: title.to_owned(),
-                        });
-                        cursor_x += label_w + chip_gap;
-                        for &(hit, label, logical_w, tone) in items {
-                            let btn_w = scale(logical_w).min(right_limit - pad_x).max(scale(28));
-                            if cursor_x > pad_x && cursor_x + btn_w > right_limit {
+                    let mut place_group =
+                        |new_line: bool,
+                         title: &str,
+                         title_logical_w: i32,
+                         items: &[(OverlayHit, &str, i32, ButtonTone)]| {
+                            if new_line && !compact && cursor_x > pad_x {
                                 advance_line(&mut cursor_x, &mut cursor_y);
                             }
-                            buttons.push(OverlayButton {
-                                hit,
+                            let label_w = scale(title_logical_w);
+                            let first_btn_w = items.first().map(|item| scale(item.2)).unwrap_or(0);
+                            if cursor_x > pad_x
+                                && cursor_x + label_w + chip_gap + first_btn_w > right_limit
+                            {
+                                advance_line(&mut cursor_x, &mut cursor_y);
+                            }
+                            labels.push(OverlayLabel {
                                 rect: PixelRect::new(
                                     cursor_x,
                                     cursor_y,
-                                    cursor_x + btn_w,
+                                    (cursor_x + label_w).min(right_limit),
                                     cursor_y + row_h,
                                 ),
-                                label: label.to_owned(),
-                                tone,
+                                text: title.to_owned(),
                             });
-                            cursor_x += btn_w + chip_gap;
-                        }
-                        cursor_x += group_gap - chip_gap;
-                    };
+                            cursor_x += label_w + chip_gap;
+                            for &(hit, label, logical_w, tone) in items {
+                                let btn_w = scale(logical_w)
+                                    .min((right_limit - pad_x).max(1))
+                                    .max(scale(28));
+                                if cursor_x > pad_x && cursor_x + btn_w > right_limit {
+                                    advance_line(&mut cursor_x, &mut cursor_y);
+                                }
+                                buttons.push(OverlayButton {
+                                    hit,
+                                    rect: PixelRect::new(
+                                        cursor_x,
+                                        cursor_y,
+                                        (cursor_x + btn_w).min(right_limit),
+                                        cursor_y + row_h,
+                                    ),
+                                    label: label.to_owned(),
+                                    tone,
+                                });
+                                cursor_x += btn_w + chip_gap;
+                            }
+                            cursor_x += group_gap - chip_gap;
+                        };
 
                 let tone_if = |selected: bool| {
                     if selected {
@@ -655,6 +714,44 @@ impl OverlayLayout {
                         .collect();
                     place_group(true, "显示器 (Ctrl+Shift+D)", 124, &display_items);
                 }
+                let sound_label = viewer_sound_label(prefs.audio_enabled);
+                place_group(
+                    true,
+                    "音频",
+                    34,
+                    &[
+                        (
+                            OverlayHit::ToggleAudio,
+                            sound_label,
+                            68,
+                            tone_if(prefs.audio_enabled),
+                        ),
+                        (
+                            OverlayHit::AudioVolume(25),
+                            "25%",
+                            42,
+                            tone_if(prefs.audio_volume_percent == 25),
+                        ),
+                        (
+                            OverlayHit::AudioVolume(50),
+                            "50%",
+                            42,
+                            tone_if(prefs.audio_volume_percent == 50),
+                        ),
+                        (
+                            OverlayHit::AudioVolume(75),
+                            "75%",
+                            42,
+                            tone_if(prefs.audio_volume_percent == 75),
+                        ),
+                        (
+                            OverlayHit::AudioVolume(100),
+                            "100%",
+                            48,
+                            tone_if(prefs.audio_volume_percent == 100),
+                        ),
+                    ],
+                );
                 let vsync_label = if prefs.vsync {
                     "VSync 开"
                 } else {
@@ -711,12 +808,76 @@ impl OverlayLayout {
                     ],
                 );
 
-                let panel_h =
-                    (cursor_y + row_h + pad_y).min((client_h - margin).max(row_h + pad_y * 2));
+                    let needed_h = cursor_y + row_h + pad_y;
+                    (needed_h, buttons, labels, telemetry_rect)
+                };
+
+                let mut panel_w = scale(820).min(max_w);
+                let (mut needed_h, mut buttons, mut labels, mut telemetry_rect) = build_expanded(
+                    panel_w,
+                    scale(12),
+                    scale(10),
+                    scale(28),
+                    scale(8),
+                    scale(6),
+                    scale(14),
+                    false,
+                );
+
+                // In short or high-DPI windows, switch to compact inline packing
+                // and widen up to `max_w` so audio controls + disconnect stay visible.
+                if needed_h > max_panel_h {
+                    panel_w = max_w;
+                    let compact_pass = build_expanded(
+                        panel_w,
+                        scale(8).max(4),
+                        scale(6).max(3),
+                        scale(22).max(16),
+                        scale(4).max(2),
+                        scale(4).max(2),
+                        scale(10).max(4),
+                        true,
+                    );
+                    needed_h = compact_pass.0;
+                    buttons = compact_pass.1;
+                    labels = compact_pass.2;
+                    telemetry_rect = compact_pass.3;
+                }
+
+                // Final mathematical guarantee for ultra-short viewports: scale
+                // vertical coordinates proportionally into `max_panel_h` so every
+                // control remains strictly inside `[0..panel_h]` and clickable.
+                let panel_h = if needed_h > max_panel_h {
+                    let ratio = max_panel_h as f64 / needed_h.max(1) as f64;
+                    let rescale_rect = |rect: &mut PixelRect| {
+                        let top = ((rect.top as f64 * ratio).floor() as i32)
+                            .clamp(0, (max_panel_h - 1).max(0));
+                        let bottom = ((rect.bottom as f64 * ratio).floor() as i32)
+                            .max(top + 1)
+                            .min(max_panel_h);
+                        rect.top = top;
+                        rect.bottom = bottom;
+                    };
+                    for button in &mut buttons {
+                        rescale_rect(&mut button.rect);
+                    }
+                    for label in &mut labels {
+                        rescale_rect(&mut label.rect);
+                    }
+                    if let Some(rect) = telemetry_rect.as_mut() {
+                        rescale_rect(rect);
+                    }
+                    max_panel_h
+                } else {
+                    needed_h
+                };
+
+                let offset_y = margin.min((client_h - panel_h).max(0));
+                let offset_x = margin.min((client_w - panel_w).max(0));
                 Some(Self {
                     display,
-                    offset_x: margin,
-                    offset_y: margin,
+                    offset_x,
+                    offset_y,
                     width: panel_w,
                     height: panel_h,
                     buttons,
@@ -776,6 +937,11 @@ pub fn format_overlay_telemetry(status: &ViewerStatus, fallback_codec: Codec) ->
     } else {
         route
     };
+    let audio_segment = format_overlay_audio_segment(status);
+    let route = match audio_segment {
+        Some(audio) => format!("{route} · {audio}"),
+        None => route,
+    };
     if let Some(issue) = status.last_issue {
         let note = match issue {
             StreamIssue::Denied => "未获授权",
@@ -793,6 +959,72 @@ pub fn format_overlay_telemetry(status: &ViewerStatus, fallback_codec: Codec) ->
         );
     }
     format!("{codec} · {fps} · {bitrate} · {dp_ms} · {rtt} · {route} | Ctrl+Alt+~")
+}
+
+fn format_overlay_audio_segment(status: &ViewerStatus) -> Option<String> {
+    if status.phase == ViewerPhase::Closed {
+        return None;
+    }
+    if !status.audio_enabled || status.audio_state == AudioHostState::DisabledByViewer {
+        return Some(if status.host_muted {
+            "声音关(主机已静音)".to_owned()
+        } else {
+            "声音关".to_owned()
+        });
+    }
+    if status.audio_playback_error.is_some() {
+        return Some(if status.host_muted {
+            "本地音频异常(仅画面 · 主机已静音)".to_owned()
+        } else {
+            "本地音频异常(仅画面)".to_owned()
+        });
+    }
+    let mut parts = Vec::new();
+    match status.audio_state {
+        AudioHostState::ProcessLoopback => {
+            if status.audio_bitrate_kbps > 0 {
+                parts.push(format!("音频 {}k", status.audio_bitrate_kbps));
+            } else {
+                parts.push("音频".to_owned());
+            }
+            if status.audio_buffer_ms > 0 {
+                parts.push(format!("缓冲 {}ms", status.audio_buffer_ms));
+            }
+            if status.audio_jitter_ms > 0 {
+                parts.push(format!("抖动 {}ms", status.audio_jitter_ms));
+            }
+            if status.audio_underruns > 0 {
+                parts.push(format!("欠载 {}", status.audio_underruns));
+            }
+            if status.host_muted {
+                parts.push("主机已静音".to_owned());
+            }
+        }
+        AudioHostState::EndpointLoopbackNoMute => {
+            if status.audio_bitrate_kbps > 0 {
+                parts.push(format!("兼容回环 {}k(不静音主机)", status.audio_bitrate_kbps));
+            } else {
+                parts.push("兼容回环(不静音主机)".to_owned());
+            }
+            if status.audio_buffer_ms > 0 {
+                parts.push(format!("缓冲 {}ms", status.audio_buffer_ms));
+            }
+            if status.audio_jitter_ms > 0 {
+                parts.push(format!("抖动 {}ms", status.audio_jitter_ms));
+            }
+            if status.audio_underruns > 0 {
+                parts.push(format!("欠载 {}", status.audio_underruns));
+            }
+        }
+        AudioHostState::Unavailable => {
+            if status.phase != ViewerPhase::Live {
+                return None;
+            }
+            parts.push("无音频(仅画面)".to_owned());
+        }
+        AudioHostState::DisabledByViewer => unreachable!(),
+    }
+    Some(parts.join(" "))
 }
 
 #[cfg(test)]
@@ -1010,6 +1242,11 @@ mod tests {
             OverlayHit::HostDisplayMode(HostDisplayMode::UseClient),
             OverlayHit::Display(1),
             OverlayHit::Display(2),
+            OverlayHit::ToggleAudio,
+            OverlayHit::AudioVolume(25),
+            OverlayHit::AudioVolume(50),
+            OverlayHit::AudioVolume(75),
+            OverlayHit::AudioVolume(100),
             OverlayHit::ToggleVsync,
             OverlayHit::ToggleHideFloatingButton,
             OverlayHit::ToggleImmersiveKeys,
@@ -1055,6 +1292,72 @@ mod tests {
         assert_eq!(constant_fps_label(true), "恒定帧率 · 已开启");
         assert_eq!(immersive_keys_label(false), "沉浸热键 · 已关闭");
         assert_eq!(immersive_keys_label(true), "沉浸热键 · 已开启");
+        assert_eq!(host_mute_label(true), "被观看时自动静音本机扬声器 · 已开启");
+        assert_eq!(host_mute_label(false), "被观看时自动静音本机扬声器 · 已关闭");
+        assert_eq!(viewer_sound_label(true), "声音：开");
+        assert_eq!(viewer_sound_label(false), "声音：关");
+        assert_eq!(
+            apply_overlay_hit(prefs, OverlayHit::ToggleAudio),
+            OverlayAction::UpdatePrefs(ViewerPrefs {
+                audio_enabled: false,
+                ..prefs
+            })
+        );
+        assert_eq!(
+            apply_overlay_hit(prefs, OverlayHit::AudioVolume(50)),
+            OverlayAction::UpdatePrefs(ViewerPrefs {
+                audio_volume_percent: 50,
+                ..prefs
+            })
+        );
+        let audio_telemetry = format_overlay_telemetry(
+            &ViewerStatus {
+                phase: ViewerPhase::Live,
+                codec: Some(Codec::Av1),
+                fps: 60,
+                kbps: 10_200,
+                audio_state: AudioHostState::ProcessLoopback,
+                audio_bitrate_kbps: 96,
+                audio_jitter_ms: 24,
+                audio_underruns: 1,
+                host_muted: true,
+                audio_enabled: true,
+                audio_volume_percent: 75,
+                ..Default::default()
+            },
+            Codec::Av1,
+        );
+        assert!(audio_telemetry.contains("音频 96k"), "{audio_telemetry}");
+        assert!(audio_telemetry.contains("抖动 24ms"), "{audio_telemetry}");
+        assert!(audio_telemetry.contains("欠载 1"), "{audio_telemetry}");
+        assert!(audio_telemetry.contains("主机已静音"), "{audio_telemetry}");
+        let legacy_telemetry = format_overlay_telemetry(
+            &ViewerStatus {
+                phase: ViewerPhase::Live,
+                audio_state: AudioHostState::EndpointLoopbackNoMute,
+                host_muted: false,
+                audio_enabled: true,
+                ..Default::default()
+            },
+            Codec::H264,
+        );
+        assert!(
+            legacy_telemetry.contains("兼容回环(不静音主机)"),
+            "{legacy_telemetry}"
+        );
+        let no_audio_telemetry = format_overlay_telemetry(
+            &ViewerStatus {
+                phase: ViewerPhase::Live,
+                audio_state: AudioHostState::Unavailable,
+                audio_enabled: true,
+                ..Default::default()
+            },
+            Codec::H264,
+        );
+        assert!(
+            no_audio_telemetry.contains("无音频(仅画面)"),
+            "{no_audio_telemetry}"
+        );
         assert_eq!(
             apply_overlay_hit(prefs, OverlayHit::ToggleHideFloatingButton),
             OverlayAction::UpdatePrefs(ViewerPrefs {
@@ -1097,6 +1400,100 @@ mod tests {
                 .any(|label| label.text == "主机分辨率")
         );
         assert!(bar.labels.iter().any(|label| label.text == "分辨率上限"));
+    }
+
+    #[test]
+    fn expanded_overlay_keeps_audio_and_disconnect_inside_bounds_on_compact_and_high_dpi_viewports()
+    {
+        let prefs = ViewerPrefs::default();
+        let displays = vec![test_display(1, 0, 0, true), test_display(2, 1920, 0, false)];
+        let status = ViewerStatus {
+            phase: ViewerPhase::Live,
+            codec: Some(Codec::H264),
+            fps: 60,
+            kbps: 12_000,
+            audio_state: AudioHostState::ProcessLoopback,
+            audio_bitrate_kbps: 128,
+            audio_buffer_ms: 40,
+            audio_jitter_ms: 12,
+            audio_underruns: 0,
+            host_muted: true,
+            audio_enabled: true,
+            audio_volume_percent: 100,
+            ..Default::default()
+        };
+        let telemetry = format_overlay_telemetry(&status, Codec::H264);
+        assert!(telemetry.contains("缓冲 40ms"), "{telemetry}");
+
+        // Local viewer audio degradation is reported distinctly while keeping remote host mute.
+        let local_err = format_overlay_telemetry(
+            &ViewerStatus {
+                audio_playback_error: Some("no speaker".into()),
+                ..status.clone()
+            },
+            Codec::H264,
+        );
+        assert!(
+            local_err.contains("本地音频异常(仅画面 · 主机已静音)"),
+            "{local_err}"
+        );
+
+        for (w, h, dpi) in [(800, 420, 96), (960, 540, 144), (640, 320, 144)] {
+            let layout = OverlayLayout::build(
+                OverlayDisplay::ExpandedBar,
+                w,
+                h,
+                dpi,
+                prefs,
+                false,
+                telemetry.clone(),
+                &displays,
+                Some(1),
+            )
+            .expect("expanded layout");
+            assert!(
+                layout.offset_y + layout.height <= h,
+                "panel height overflow at {w}x{h}@{dpi}: offset_y={} height={}",
+                layout.offset_y,
+                layout.height
+            );
+            assert!(
+                layout.offset_x + layout.width <= w,
+                "panel width overflow at {w}x{h}@{dpi}: offset_x={} width={}",
+                layout.offset_x,
+                layout.width
+            );
+            for required in [
+                OverlayHit::ToggleAudio,
+                OverlayHit::AudioVolume(25),
+                OverlayHit::AudioVolume(100),
+                OverlayHit::Disconnect,
+            ] {
+                let btn = layout
+                    .buttons
+                    .iter()
+                    .find(|b| b.hit == required)
+                    .unwrap_or_else(|| panic!("missing {required:?} at {w}x{h}@{dpi}"));
+                assert!(
+                    btn.rect.left >= 0
+                        && btn.rect.right <= layout.width
+                        && btn.rect.top >= 0
+                        && btn.rect.bottom <= layout.height
+                        && btn.rect.bottom > btn.rect.top,
+                    "button {required:?} out of bounds at {w}x{h}@{dpi}: {:?} vs {}x{}",
+                    btn.rect,
+                    layout.width,
+                    layout.height
+                );
+                let cx = (btn.rect.left + btn.rect.right) / 2;
+                let cy = (btn.rect.top + btn.rect.bottom) / 2;
+                assert_eq!(
+                    layout.hit_test(cx, cy),
+                    Some(required),
+                    "button {required:?} not clickable at center ({cx},{cy}) for {w}x{h}@{dpi}"
+                );
+            }
+        }
     }
 
     fn test_display(id: u32, x: i32, y: i32, primary: bool) -> DisplayDescriptor {

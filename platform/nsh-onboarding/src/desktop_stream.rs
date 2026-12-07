@@ -2,10 +2,13 @@ use std::collections::BTreeSet;
 
 use miopunch_native_probe::{
     desktop_stream_experiment::{
-        Codec, EncodeResolutionCap, EncoderBackend, HostDisplayMode, MaxBitrate, StreamIssue,
-        TargetFps, ViewerPhase, ViewerPrefs, ViewerPrefsPatch, ViewerStatus,
+        AudioHostState, Codec, EncodeResolutionCap, EncoderBackend, HostDisplayMode, MaxBitrate,
+        StreamIssue, TargetFps, ViewerPhase, ViewerPrefs, ViewerPrefsPatch, ViewerStatus,
         display_routing::display_label,
-        viewer_overlay::{constant_fps_label, immersive_keys_label},
+        viewer_overlay::{
+            audio_volume_label, constant_fps_label, format_host_audio_status, host_mute_label,
+            immersive_keys_label, viewer_sound_label,
+        },
     },
     native_client::MemberPathKind,
 };
@@ -37,6 +40,8 @@ pub struct ViewState {
     encoder: Option<Codec>,
     encoder_backend: Option<EncoderBackend>,
     host_route: Option<MemberPathKind>,
+    host_audio_state: Option<AudioHostState>,
+    host_muted: bool,
     viewing: Option<String>,
     open_requests: u64,
     prefs: ViewerPrefs,
@@ -52,6 +57,30 @@ impl ViewState {
 
     fn host_encoder_name(&self) -> Option<&'static str> {
         Some(self.encoder_backend?.implementation_name(self.encoder?))
+    }
+
+    fn host_audio_line(&self) -> Option<&'static str> {
+        format_host_audio_status(self.host_audio_state, self.host_muted)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_prefs(&mut self, prefs: ViewerPrefs) {
+        self.prefs = prefs;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_host_audio(
+        &mut self,
+        state: Option<AudioHostState>,
+        host_muted: bool,
+    ) {
+        self.host_audio_state = state;
+        self.host_muted = host_muted;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_playback(&mut self, playback: ViewerStatus) {
+        self.playback = playback;
     }
 
     fn media_line(&self) -> String {
@@ -106,6 +135,10 @@ impl ViewState {
         if self.playback.media_resets > 0 {
             line.push_str(&format!(" · 流重置 {}", self.playback.media_resets));
         }
+        if let Some(audio) = format_viewer_audio_line(&self.playback) {
+            line.push_str(" · ");
+            line.push_str(&audio);
+        }
         line
     }
 
@@ -130,6 +163,10 @@ impl ViewState {
         if let Some(path) = self.host_route {
             active.push_str(" · ");
             active.push_str(route_label(path));
+        }
+        if let Some(host_audio) = self.host_audio_line() {
+            active.push_str(" · ");
+            active.push_str(host_audio);
         }
         ServiceDiagnostic {
             slot: ServiceSlot {
@@ -205,6 +242,77 @@ fn selected_label(base: &str, selected: bool) -> String {
     } else {
         base.to_owned()
     }
+}
+
+fn format_viewer_audio_line(playback: &ViewerStatus) -> Option<String> {
+    if playback.phase == ViewerPhase::Closed {
+        return None;
+    }
+    if !playback.audio_enabled || playback.audio_state == AudioHostState::DisabledByViewer {
+        return Some(if playback.host_muted {
+            "声音：关（主机已静音）".to_owned()
+        } else {
+            "声音：关".to_owned()
+        });
+    }
+    if playback.audio_playback_error.is_some() {
+        return Some(if playback.host_muted {
+            "音频：本地播放异常（仅画面） · 主机已静音".to_owned()
+        } else {
+            "音频：本地播放异常（仅画面）".to_owned()
+        });
+    }
+    let mut parts = Vec::new();
+    match playback.audio_state {
+        AudioHostState::ProcessLoopback => {
+            parts.push(if playback.host_muted {
+                "音频：系统采音（主机已静音）".to_owned()
+            } else {
+                "音频：系统采音".to_owned()
+            });
+            if playback.audio_bitrate_kbps > 0 {
+                parts.push(format!("{} kbps", playback.audio_bitrate_kbps));
+            }
+            if playback.audio_buffer_ms > 0 {
+                parts.push(format!("缓冲 {} ms", playback.audio_buffer_ms));
+            }
+            if playback.audio_jitter_ms > 0 {
+                parts.push(format!("抖动 {} ms", playback.audio_jitter_ms));
+            }
+            if playback.audio_underruns > 0 {
+                parts.push(format!("欠载 {}", playback.audio_underruns));
+            }
+            if playback.audio_non_silent_frames > 0 {
+                parts.push(format!("解码帧 {}", playback.audio_non_silent_frames));
+            }
+        }
+        AudioHostState::EndpointLoopbackNoMute => {
+            parts.push("音频：兼容回环（不静音本机）".to_owned());
+            if playback.audio_bitrate_kbps > 0 {
+                parts.push(format!("{} kbps", playback.audio_bitrate_kbps));
+            }
+            if playback.audio_buffer_ms > 0 {
+                parts.push(format!("缓冲 {} ms", playback.audio_buffer_ms));
+            }
+            if playback.audio_jitter_ms > 0 {
+                parts.push(format!("抖动 {} ms", playback.audio_jitter_ms));
+            }
+            if playback.audio_underruns > 0 {
+                parts.push(format!("欠载 {}", playback.audio_underruns));
+            }
+            if playback.audio_non_silent_frames > 0 {
+                parts.push(format!("解码帧 {}", playback.audio_non_silent_frames));
+            }
+        }
+        AudioHostState::Unavailable => {
+            if playback.phase != ViewerPhase::Live {
+                return None;
+            }
+            parts.push("音频：无输出设备（仅画面）".to_owned());
+        }
+        AudioHostState::DisabledByViewer => unreachable!(),
+    }
+    Some(parts.join(" · "))
 }
 
 #[derive(Clone, Copy)]
@@ -472,6 +580,43 @@ impl Panel {
                 },
             ));
 
+        let audio_controls = [25u8, 50, 75, 100].into_iter().fold(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(text("音频"))
+                .child(control(
+                    move || viewer_sound_label(effective_prefs.get().audio_enabled),
+                    move || {
+                        apply_patch(ViewerPrefsPatch::AudioEnabled(
+                            !effective_prefs.get_untracked().audio_enabled,
+                        ));
+                    },
+                )),
+            |row, percent| {
+                row.child(control(
+                    move || {
+                        selected_label(
+                            audio_volume_label(percent),
+                            effective_prefs.get().audio_volume_percent == percent,
+                        )
+                    },
+                    move || apply_patch(ViewerPrefsPatch::AudioVolumePercent(percent)),
+                ))
+            },
+        );
+        let host_audio_line = computed(move || {
+            ui.state.with(|state| {
+                state
+                    .desktop_stream
+                    .host_audio_line()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+        });
+
         view()
             .gap_3()
             .child(text("被控端").text_size(px(20.0)))
@@ -489,7 +634,19 @@ impl Panel {
                     )));
                 },
             ))
+            .child(control(
+                move || host_mute_label(effective_prefs.get().host_mute_enabled),
+                move || {
+                    apply_patch(ViewerPrefsPatch::HostMuteEnabled(
+                        !effective_prefs.get_untracked().host_mute_enabled,
+                    ));
+                },
+            ))
             .child(text(move || host_line.get()))
+            .child(when(
+                move || !host_audio_line.with(String::is_empty),
+                move || text(move || host_audio_line.get()),
+            ))
             .child(each(
                 peers,
                 |peer| peer.id.clone(),
@@ -610,6 +767,7 @@ impl Panel {
             ))
             .child(frame_rates)
             .child(bitrates)
+            .child(audio_controls)
             .child(toggles)
             .child(when(
                 move || open.get(),
@@ -660,6 +818,7 @@ mod windows {
     use miopunch_native_probe::{
         desktop_stream_experiment::{
             PlaybackStatus, ViewerPrefsStore, WindowsMedia, recover_display_modes,
+            recover_host_audio_mute,
         },
         native_client::{ClientError, NativeClient},
     };
@@ -671,6 +830,7 @@ mod windows {
         data_dir: PathBuf,
         media: Option<WindowsMedia>,
         prefs: ViewerPrefsStore,
+        host_mute_tx: watch::Sender<bool>,
         running: Option<Running>,
         playback: PlaybackStatus,
         action_issue: Option<(Instant, StreamIssue)>,
@@ -687,6 +847,7 @@ mod windows {
     impl Controller {
         pub(crate) fn new(data_dir: &Path) -> Self {
             let prefs = ViewerPrefsStore::open(data_dir.to_path_buf());
+            let (host_mute_tx, _) = watch::channel(prefs.current().host_mute_enabled);
             // A crashed host may have left a monitor on a viewer-driven mode.
             match recover_display_modes(data_dir) {
                 Ok(0) => {}
@@ -698,10 +859,22 @@ mod windows {
                     crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
                 ),
             }
+            // A crashed host may also have left its default render endpoint muted.
+            match recover_host_audio_mute(data_dir) {
+                Ok(false) => {}
+                Ok(true) => {
+                    eprintln!("MioCube restored host speaker mute state after a crash")
+                }
+                Err(error) => eprintln!(
+                    "MioCube host audio mute recovery failed: {}",
+                    crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
+                ),
+            }
             Self {
                 data_dir: data_dir.to_path_buf(),
                 media: None,
                 prefs,
+                host_mute_tx,
                 running: None,
                 playback: PlaybackStatus::default(),
                 action_issue: None,
@@ -745,7 +918,10 @@ mod windows {
             }
             let result = async {
                 let data_dir = self.data_dir.clone();
-                let host = self.media()?.capture_host(None, &data_dir)?;
+                let host_mute_rx = self.host_mute_tx.subscribe();
+                let host = self
+                    .media()?
+                    .capture_host_with_mute(None, &data_dir, host_mute_rx)?;
                 client.restore_desktop_stream_host(host).await
             }
             .await;
@@ -769,7 +945,10 @@ mod windows {
                 Action::HostEnabled(true) => {
                     self.restore_failed = false;
                     let data_dir = self.data_dir.clone();
-                    let host = self.media()?.capture_host(None, &data_dir)?;
+                    let host_mute_rx = self.host_mute_tx.subscribe();
+                    let host = self
+                        .media()?
+                        .capture_host_with_mute(None, &data_dir, host_mute_rx)?;
                     client
                         .set_desktop_stream_host_enabled(true, Some(host))
                         .await?;
@@ -803,14 +982,20 @@ mod windows {
                     });
                     self.running = Some(Running { peer, stop, task });
                 }
-                Action::UpdatePrefs(patch) => {
-                    if let Err(error) = self.prefs.apply_patch(patch) {
+                Action::UpdatePrefs(patch) => match self.prefs.apply_patch(patch) {
+                    Ok((_, saved)) => {
+                        // Use `send_replace` so updating `host_mute_enabled`
+                        // before hosting starts (when 0 receivers exist) is
+                        // preserved for late host subscribers.
+                        self.host_mute_tx.send_replace(saved.host_mute_enabled);
+                    }
+                    Err(error) => {
                         eprintln!(
                             "MioCube desktop viewer prefs save failed: {}",
                             crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
                         );
                     }
-                }
+                },
                 Action::Close => self.close().await,
                 Action::Open(..) => {}
             }
@@ -829,7 +1014,7 @@ mod windows {
 
         pub(crate) async fn close(&mut self) {
             if let Some(running) = self.running.take() {
-                let _ = running.stop.send(true);
+                running.stop.send_replace(true);
                 if let Err(error) = running.task.await {
                     eprintln!(
                         "MioCube desktop viewer task failed: {}",
@@ -861,6 +1046,8 @@ mod windows {
                 encoder: host.encoder,
                 encoder_backend: host.encoder_backend,
                 host_route: host.route,
+                host_audio_state: host.audio_state,
+                host_muted: host.host_muted,
                 viewing: self.running.as_ref().map(|running| running.peer.clone()),
                 open_requests: self.open_requests,
                 prefs,
@@ -1358,5 +1545,18 @@ mod tests {
         for forbidden in ["private-peer-id", "bridge.dll", "PRIVATE_CREDENTIAL"] {
             assert!(!text.contains(forbidden), "{text}");
         }
+    }
+
+    #[test]
+    fn host_mute_watch_send_replace_reaches_late_subscriber_after_initial_receiver_drops() {
+        let (tx, initial_rx) = tokio::sync::watch::channel(true);
+        drop(initial_rx);
+        // Toggle OFF while zero receivers exist (before host streaming starts).
+        tx.send_replace(false);
+        let late_rx = tx.subscribe();
+        assert!(
+            !*late_rx.borrow(),
+            "late host subscriber must observe toggle-before-subscribe value"
+        );
     }
 }

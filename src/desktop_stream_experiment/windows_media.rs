@@ -12,9 +12,9 @@ use crate::native_client::{ClientError, NativeClient};
 use super::{
     Codec, DesktopStreamHost, Frame, PlaybackStatus, PresentedPicture, StreamIssue,
     WindowsCaptureHost, WindowsVideoDecoder, WindowsVideoEncoder, WindowsVideoPresenter,
-    WindowsZeroCopyDecoder, play_windows_view,
+    WindowsZeroCopyDecoder,
     viewer_prefs::ViewerPrefsStore,
-    windows_player::{DecodedPicture, play_product},
+    windows_player::{DecodedPicture, play_product, play_windows_view_with_audio},
     windows_view::BgraFrame,
 };
 
@@ -55,12 +55,14 @@ impl WindowsMedia {
         status: PlaybackStatus,
     ) -> Result<(), ClientError> {
         let backend = self.0.clone();
+        let audio_backend = self.0.clone();
         play_product(
             client,
             EndpointAddr::new(peer),
             prefs_store,
             stop,
             status,
+            audio_backend,
             move |hwnd, width, height| backend.open_presenter(hwnd, width, height),
         )
         .await
@@ -73,11 +75,37 @@ impl WindowsMedia {
         evidence: Option<&Path>,
         display_restore: &Path,
     ) -> io::Result<Arc<dyn DesktopStreamHost>> {
+        self.capture_host_inner(evidence, display_restore, None)
+    }
+
+    /// Same as [`Self::capture_host`], plus a live `host_mute_enabled` watch
+    /// channel so toggling `被观看时自动静音本机扬声器` takes effect immediately
+    /// without restarting the active stream.
+    pub fn capture_host_with_mute(
+        &self,
+        evidence: Option<&Path>,
+        display_restore: &Path,
+        host_mute_rx: watch::Receiver<bool>,
+    ) -> io::Result<Arc<dyn DesktopStreamHost>> {
+        self.capture_host_inner(evidence, display_restore, Some(host_mute_rx))
+    }
+
+    fn capture_host_inner(
+        &self,
+        evidence: Option<&Path>,
+        display_restore: &Path,
+        host_mute_rx: Option<watch::Receiver<bool>>,
+    ) -> io::Result<Arc<dyn DesktopStreamHost>> {
         let backend = self.0.clone();
+        let audio_backend = self.0.clone();
         let mut host = WindowsCaptureHost::new(move |capture: &DesktopCapture, parameters| {
             backend.open_encoder(capture, parameters)
         })
-        .with_display_restore(display_restore);
+        .with_display_restore(display_restore)
+        .with_audio_backend(audio_backend);
+        if let Some(rx) = host_mute_rx {
+            host = host.with_host_mute_enabled(rx);
+        }
         if let Some(directory) = evidence {
             host = host.record_to(directory)?;
         }
@@ -92,12 +120,14 @@ impl WindowsMedia {
         evidence: Option<&Path>,
     ) -> Result<(), ClientError> {
         let backend = self.0.clone();
-        play_windows_view(
+        let audio_backend = self.0.clone();
+        play_windows_view_with_audio(
             client,
             sender,
             codec,
             "MioCube — Desktop Stream",
             evidence,
+            audio_backend,
             move |hwnd, width, height| backend.open_presenter(hwnd, width, height),
         )
         .await

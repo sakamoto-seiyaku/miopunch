@@ -610,6 +610,7 @@ struct AudioSenderWorker {
     queue: Arc<AudioFrameQueue>,
     cmd_rx: mpsc::UnboundedReceiver<SenderCommand>,
     shared: Arc<AudioSenderShared>,
+    host_status: Arc<Mutex<Option<(AudioHostState, bool)>>>,
     writer: Option<AudioStreamWriter>,
     needs_discontinuity: bool,
     pending_ready_waiters: Vec<oneshot::Sender<io::Result<bool>>>,
@@ -734,6 +735,8 @@ impl AudioSenderWorker {
         if !desired {
             self.enabled = false;
             self.shared.enabled.store(false, Ordering::Release);
+            *self.host_status.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((AudioHostState::DisabledByViewer, self.host_muted));
             if let Some(mut writer) = self.writer.take() {
                 writer.reset(AUDIO_RESET_DISABLED);
             }
@@ -754,6 +757,8 @@ impl AudioSenderWorker {
         } else {
             self.enabled = true;
             self.shared.enabled.store(true, Ordering::Release);
+            *self.host_status.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((self.host_state, self.host_muted));
             if self.ready {
                 if self.host_state != AudioHostState::Unavailable {
                     let _ = self
@@ -788,6 +793,14 @@ impl AudioSenderWorker {
         self.host_muted = host_muted;
         *self.shared.host_state.lock().unwrap_or_else(|e| e.into_inner()) = state;
         self.shared.host_muted.store(host_muted, Ordering::Release);
+        *self.host_status.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+            if self.enabled {
+                state
+            } else {
+                AudioHostState::DisabledByViewer
+            },
+            host_muted,
+        ));
         if state == AudioHostState::Unavailable {
             if let Some(mut writer) = self.writer.take() {
                 writer.reset(AUDIO_RESET_DEVICE_CHANGED);
@@ -1111,6 +1124,7 @@ impl AudioStreamSender {
         initial_audio_epoch: u64,
         initial_host_state: AudioHostState,
         initial_host_muted: bool,
+        host_status: Arc<Mutex<Option<(AudioHostState, bool)>>>,
         session_done: CancellationToken,
         ready_rx: watch::Receiver<bool>,
         settings_rx: watch::Receiver<StreamSettings>,
@@ -1149,6 +1163,7 @@ impl AudioStreamSender {
             queue: queue.clone(),
             cmd_rx,
             shared: shared.clone(),
+            host_status,
             writer: None,
             needs_discontinuity: false,
             pending_ready_waiters: Vec::new(),
@@ -1657,7 +1672,7 @@ impl AudioTelemetryBridge {
         Self::default()
     }
 
-    pub fn bitrate_kbps(&mut self, now: Instant) -> u32 {
+    fn prune_expired(&mut self, now: Instant) {
         while self
             .received_bytes
             .front()
@@ -1665,6 +1680,15 @@ impl AudioTelemetryBridge {
         {
             self.received_bytes.pop_front();
         }
+    }
+
+    pub(crate) fn record_payload_bytes_at(&mut self, now: Instant, bytes: usize) {
+        self.prune_expired(now);
+        self.received_bytes.push_back((now, bytes));
+    }
+
+    pub fn bitrate_kbps(&mut self, now: Instant) -> u32 {
+        self.prune_expired(now);
         let bytes: usize = self.received_bytes.iter().map(|(_, n)| *n).sum();
         ((bytes * 8) / 1000) as u32
     }
@@ -1708,7 +1732,7 @@ impl AudioTelemetryBridge {
                         arrival_us,
                     );
                 } else {
-                    self.received_bytes.push_back((now, frame.payload.len()));
+                    self.record_payload_bytes_at(now, frame.payload.len());
                     if let Some(pcm) = decode_opus(&frame.payload) {
                         jitter.push_audio_in_epoch(
                             *audio_epoch,
@@ -1820,5 +1844,26 @@ mod tests {
 
         let drained = queue.drain_with(AudioSendOutcome::ResetBacklog { new_epoch: 2 });
         assert_eq!(drained, AUDIO_QUEUE_CAPACITY as u64);
+    }
+
+    #[test]
+    fn audio_telemetry_bridge_prunes_rolling_window_on_insert_without_publish() {
+        let mut bridge = AudioTelemetryBridge::new();
+        let start = Instant::now();
+        // Simulate 10 seconds of 50 fps audio frames (500 packets) without EVER calling
+        // `bitrate_kbps` or passing `status: Some(...)`.
+        for step in 0..500u64 {
+            let at = start + Duration::from_millis(step * 20);
+            bridge.record_payload_bytes_at(at, 320);
+            assert!(
+                bridge.received_bytes.len() <= 50,
+                "rolling 1-second window must stay bounded (<= 50 entries @ 20 ms), got {}",
+                bridge.received_bytes.len()
+            );
+        }
+        // Final window holds exactly the trailing 1 second (50 frames * 320 bytes = 128 kbps).
+        assert_eq!(bridge.received_bytes.len(), 50);
+        let final_at = start + Duration::from_millis(499 * 20);
+        assert_eq!(bridge.bitrate_kbps(final_at), 128);
     }
 }

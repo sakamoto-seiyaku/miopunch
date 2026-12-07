@@ -2779,3 +2779,390 @@ fn onboarding_stages_distinguish_contacting_awaiting_approval_and_show_full_node
     assert!(texts.iter().any(|t| t == "允许加入"), "{texts:?}");
     assert!(texts.iter().any(|t| t == "拒绝"), "{texts:?}");
 }
+
+#[test]
+fn desktop_stream_host_auto_mute_toggle_defaults_on_and_persists_across_reload() {
+    use miopunch_native_probe::desktop_stream_experiment::{ViewerPrefsPatch, ViewerPrefsStore};
+
+    let dir = std::env::temp_dir().join(format!(
+        "miocube-host-mute-ui-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = ViewerPrefsStore::open(dir.clone());
+    assert!(store.current().host_mute_enabled);
+
+    static ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+    static INITIAL_PREFS: Mutex<Option<miopunch_native_probe::desktop_stream_experiment::ViewerPrefs>> =
+        Mutex::new(None);
+
+    #[component]
+    fn HostMutePanel() -> impl IntoElement {
+        let mut snapshot = Snapshot {
+            stage: Stage::Ready,
+            ..Default::default()
+        };
+        if let Some(prefs) = *INITIAL_PREFS.lock().unwrap() {
+            snapshot.desktop_stream.set_test_prefs(prefs);
+        }
+        let worker = WORKER.get_or_init(|| {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            *ACTIONS.lock().unwrap() = Some(receiver);
+            Worker {
+                sender,
+                state: Arc::new(Mutex::new(Snapshot::default())),
+                #[cfg(windows)]
+                active_client: Default::default(),
+            }
+        });
+        let ui = Ui {
+            worker,
+            owner: Owner::current(),
+            state: signal(snapshot),
+            draft: signal(String::new()),
+            initial_alias: signal(String::new()),
+            alias_edit: signal(None),
+            message: signal(String::new()),
+            tab: signal(Tab::DesktopStream),
+            confirmation: signal(None),
+            desktop_input: desktop_input::Panel::new(),
+            desktop_stream: desktop_stream::Panel::new(),
+            links: links::Panel::new(),
+            #[cfg(target_os = "android")]
+            recovery_exported: signal(false),
+        };
+        ui.screen_region()
+    }
+
+    *INITIAL_PREFS.lock().unwrap() = Some(store.current());
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(960.0)));
+    core.mount_root(&element::Root::of::<HostMutePanel>());
+    let mounted = core.commit().expect("host mute panel mounted");
+    let toggle = find_press_node(&mounted.items, "被观看时自动静音本机扬声器 · 已开启");
+    assert!(core.component_event(toggle, EventKind::Press, &EventPayload::None));
+    let toggled = core.commit().expect("host mute toggled");
+    assert!(toggled.items.iter().any(|item| {
+        matches!(
+            item,
+            MountItem::Text { text, .. } if text.text == "被观看时自动静音本机扬声器 · 已关闭"
+        )
+    }));
+
+    let action = ACTIONS
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .try_recv()
+        .expect("host mute action emitted");
+    let patch = match action {
+        Action::DesktopStream(desktop_stream::Action::UpdatePrefs(patch)) => patch,
+        other => panic!("unexpected action: {:?}", std::mem::discriminant(&other)),
+    };
+    assert_eq!(patch, ViewerPrefsPatch::HostMuteEnabled(false));
+    store.apply_patch(patch).expect("persist host mute toggle");
+    drop(store);
+
+    // Reopen prefs store from disk and mount a fresh panel to verify persistence across reload.
+    let reloaded = ViewerPrefsStore::open(dir.clone());
+    assert!(!reloaded.current().host_mute_enabled);
+    *INITIAL_PREFS.lock().unwrap() = Some(reloaded.current());
+    let mut core2 = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(960.0)));
+    core2.mount_root(&element::Root::of::<HostMutePanel>());
+    let remounted = core2.commit().expect("reloaded host mute panel mounted");
+    assert!(remounted.items.iter().any(|item| {
+        matches!(
+            item,
+            MountItem::Text { text, .. } if text.text == "被观看时自动静音本机扬声器 · 已关闭"
+        )
+    }));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn desktop_stream_viewer_sound_and_volume_steps_default_and_persist_across_reload() {
+    use miopunch_native_probe::desktop_stream_experiment::{ViewerPrefsPatch, ViewerPrefsStore};
+
+    let dir = std::env::temp_dir().join(format!(
+        "miocube-viewer-audio-ui-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = ViewerPrefsStore::open(dir.clone());
+    assert!(store.current().audio_enabled);
+    assert_eq!(store.current().audio_volume_percent, 100);
+
+    static ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+    static INITIAL_PREFS: Mutex<Option<miopunch_native_probe::desktop_stream_experiment::ViewerPrefs>> =
+        Mutex::new(None);
+
+    #[component]
+    fn ViewerAudioPanel() -> impl IntoElement {
+        let mut snapshot = Snapshot {
+            stage: Stage::Ready,
+            ..Default::default()
+        };
+        if let Some(prefs) = *INITIAL_PREFS.lock().unwrap() {
+            snapshot.desktop_stream.set_test_prefs(prefs);
+        }
+        let worker = WORKER.get_or_init(|| {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            *ACTIONS.lock().unwrap() = Some(receiver);
+            Worker {
+                sender,
+                state: Arc::new(Mutex::new(Snapshot::default())),
+                #[cfg(windows)]
+                active_client: Default::default(),
+            }
+        });
+        let ui = Ui {
+            worker,
+            owner: Owner::current(),
+            state: signal(snapshot),
+            draft: signal(String::new()),
+            initial_alias: signal(String::new()),
+            alias_edit: signal(None),
+            message: signal(String::new()),
+            tab: signal(Tab::DesktopStream),
+            confirmation: signal(None),
+            desktop_input: desktop_input::Panel::new(),
+            desktop_stream: desktop_stream::Panel::new(),
+            links: links::Panel::new(),
+            #[cfg(target_os = "android")]
+            recovery_exported: signal(false),
+        };
+        ui.screen_region()
+    }
+
+    *INITIAL_PREFS.lock().unwrap() = Some(store.current());
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(960.0)));
+    core.mount_root(&element::Root::of::<ViewerAudioPanel>());
+    let mounted = core.commit().expect("viewer audio panel mounted");
+    let sound_btn = find_press_node(&mounted.items, "声音：开");
+    let vol_25 = find_press_node(&mounted.items, "25%");
+    let vol_50 = find_press_node(&mounted.items, "50%");
+    let vol_75 = find_press_node(&mounted.items, "75%");
+    let _vol_100 = find_press_node(&mounted.items, "100% · 已选");
+    assert_ne!(vol_25, vol_50);
+    assert_ne!(vol_50, vol_75);
+
+    assert!(core.component_event(vol_50, EventKind::Press, &EventPayload::None));
+    assert!(core.component_event(sound_btn, EventKind::Press, &EventPayload::None));
+    let updated = core.commit().expect("viewer audio updated");
+    assert!(updated.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "50% · 已选")
+    }));
+    assert!(updated.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "声音：关")
+    }));
+
+    let mut rx = ACTIONS.lock().unwrap();
+    let rx = rx.as_mut().unwrap();
+    for expected in [
+        ViewerPrefsPatch::AudioVolumePercent(50),
+        ViewerPrefsPatch::AudioEnabled(false),
+    ] {
+        let patch = match rx.try_recv().expect("viewer audio patch") {
+            Action::DesktopStream(desktop_stream::Action::UpdatePrefs(patch)) => patch,
+            other => panic!("unexpected action: {:?}", std::mem::discriminant(&other)),
+        };
+        assert_eq!(patch, expected);
+        store.apply_patch(patch).expect("persist viewer audio patch");
+    }
+    drop(store);
+
+    let reloaded = ViewerPrefsStore::open(dir.clone());
+    assert!(!reloaded.current().audio_enabled);
+    assert_eq!(reloaded.current().audio_volume_percent, 50);
+    *INITIAL_PREFS.lock().unwrap() = Some(reloaded.current());
+    let mut core2 = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(960.0)));
+    core2.mount_root(&element::Root::of::<ViewerAudioPanel>());
+    let remounted = core2.commit().expect("reloaded viewer audio panel mounted");
+    assert!(remounted.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "声音：关")
+    }));
+    assert!(remounted.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "50% · 已选")
+    }));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn desktop_stream_audio_degradation_and_host_mute_format_in_panel_and_diagnostics() {
+    use miopunch_native_probe::desktop_stream_experiment::{
+        AudioHostState, Codec, ViewerPhase, ViewerStatus,
+    };
+
+    static TEST_SNAPSHOT: Mutex<Option<Snapshot>> = Mutex::new(None);
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+
+    #[component]
+    fn AudioStatusPanel() -> impl IntoElement {
+        let snapshot = TEST_SNAPSHOT.lock().unwrap().clone().unwrap_or_default();
+        let worker = WORKER.get_or_init(|| Worker {
+            sender: tokio::sync::mpsc::unbounded_channel().0,
+            state: Arc::new(Mutex::new(Snapshot::default())),
+            #[cfg(windows)]
+            active_client: Default::default(),
+        });
+        let ui = Ui {
+            worker,
+            owner: Owner::current(),
+            state: signal(snapshot),
+            draft: signal(String::new()),
+            initial_alias: signal(String::new()),
+            alias_edit: signal(None),
+            message: signal(String::new()),
+            tab: signal(Tab::DesktopStream),
+            confirmation: signal(None),
+            desktop_input: desktop_input::Panel::new(),
+            desktop_stream: desktop_stream::Panel::new(),
+            links: links::Panel::new(),
+            #[cfg(target_os = "android")]
+            recovery_exported: signal(false),
+        };
+        ui.screen_region()
+    }
+
+    let collect_texts = |snapshot: Snapshot| -> Vec<String> {
+        *TEST_SNAPSHOT.lock().unwrap() = Some(snapshot);
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(960.0)));
+        core.mount_root(&element::Root::of::<AudioStatusPanel>());
+        let mounted = core.commit().expect("audio status panel mounted");
+        mounted
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Text { text, .. } => Some(text.text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Case 1: ProcessLoopback with host speaker muted + active viewer audio metrics.
+    let mut live_snap = Snapshot {
+        stage: Stage::Ready,
+        last_error: diagnostics::record_error(r"audio C:\secret\mute.json token=TOP_SECRET"),
+        ..Default::default()
+    };
+    live_snap
+        .desktop_stream
+        .set_test_host_audio(Some(AudioHostState::ProcessLoopback), true);
+    live_snap.desktop_stream.set_test_playback(ViewerStatus {
+        phase: ViewerPhase::Live,
+        codec: Some(Codec::H264),
+        fps: 60,
+        kbps: 8_000,
+        decode_present_ms: Some(1),
+        audio_state: AudioHostState::ProcessLoopback,
+        audio_bitrate_kbps: 128,
+        audio_buffer_ms: 40,
+        audio_non_silent_frames: 150,
+        audio_jitter_ms: 22,
+        audio_underruns: 2,
+        host_muted: true,
+        audio_enabled: true,
+        audio_volume_percent: 100,
+        ..Default::default()
+    });
+    let live_texts = collect_texts(live_snap.clone());
+    assert!(
+        live_texts.iter().any(|t| t == "音频：系统采音（已静音本机）"),
+        "{live_texts:?}"
+    );
+    assert!(
+        live_texts
+            .iter()
+            .any(|t| t.contains("音频：系统采音（主机已静音）")
+                && t.contains("128 kbps")
+                && t.contains("缓冲 40 ms")
+                && t.contains("抖动 22 ms")
+                && t.contains("欠载 2")
+                && t.contains("解码帧 150")),
+        "{live_texts:?}"
+    );
+    let diag_live = diagnostics::Summary::from_snapshot(&live_snap).to_clipboard_text();
+    assert!(diag_live.contains("音频：系统采音（已静音本机）"), "{diag_live}");
+    assert!(diag_live.contains("音频：系统采音（主机已静音）"), "{diag_live}");
+    assert!(diag_live.contains("[本地路径]"), "{diag_live}");
+    assert!(!diag_live.contains("TOP_SECRET"), "{diag_live}");
+    assert!(!diag_live.contains("mute.json"), "{diag_live}");
+
+    // Case 2: EndpointLoopback fallback (older OS / no host mute).
+    let mut legacy_snap = Snapshot {
+        stage: Stage::Ready,
+        ..Default::default()
+    };
+    legacy_snap
+        .desktop_stream
+        .set_test_host_audio(Some(AudioHostState::EndpointLoopbackNoMute), false);
+    legacy_snap.desktop_stream.set_test_playback(ViewerStatus {
+        phase: ViewerPhase::Live,
+        audio_state: AudioHostState::EndpointLoopbackNoMute,
+        host_muted: false,
+        audio_enabled: true,
+        ..Default::default()
+    });
+    let legacy_texts = collect_texts(legacy_snap.clone());
+    assert!(
+        legacy_texts.iter().any(|t| t == "音频：兼容回环（不静音本机）"),
+        "{legacy_texts:?}"
+    );
+    let diag_legacy = diagnostics::Summary::from_snapshot(&legacy_snap).to_clipboard_text();
+    assert!(diag_legacy.contains("音频：兼容回环（不静音本机）"), "{diag_legacy}");
+
+    // Case 3: No output device / audio unavailable (video-only degradation).
+    let mut unavail_snap = Snapshot {
+        stage: Stage::Ready,
+        ..Default::default()
+    };
+    unavail_snap
+        .desktop_stream
+        .set_test_host_audio(Some(AudioHostState::Unavailable), false);
+    unavail_snap.desktop_stream.set_test_playback(ViewerStatus {
+        phase: ViewerPhase::Live,
+        audio_state: AudioHostState::Unavailable,
+        host_muted: false,
+        audio_enabled: true,
+        ..Default::default()
+    });
+    let unavail_texts = collect_texts(unavail_snap.clone());
+    assert!(
+        unavail_texts.iter().any(|t| t == "音频：无输出设备（仅画面）"),
+        "{unavail_texts:?}"
+    );
+    let diag_unavail = diagnostics::Summary::from_snapshot(&unavail_snap).to_clipboard_text();
+    assert!(diag_unavail.contains("音频：无输出设备（仅画面）"), "{diag_unavail}");
+
+    // Case 4: Viewer-local audio playback failure stays distinct from remote host
+    // audio state & host mute status while keeping video live.
+    let mut local_err_snap = Snapshot {
+        stage: Stage::Ready,
+        ..Default::default()
+    };
+    local_err_snap
+        .desktop_stream
+        .set_test_host_audio(Some(AudioHostState::ProcessLoopback), true);
+    local_err_snap.desktop_stream.set_test_playback(ViewerStatus {
+        phase: ViewerPhase::Live,
+        audio_state: AudioHostState::ProcessLoopback,
+        audio_playback_error: Some("本地音频输出不可用".into()),
+        host_muted: true,
+        audio_enabled: true,
+        ..Default::default()
+    });
+    let local_err_texts = collect_texts(local_err_snap.clone());
+    assert!(
+        local_err_texts
+            .iter()
+            .any(|t| t.contains("音频：本地播放异常（仅画面） · 主机已静音")),
+        "{local_err_texts:?}"
+    );
+    let diag_local_err = diagnostics::Summary::from_snapshot(&local_err_snap).to_clipboard_text();
+    assert!(
+        diag_local_err.contains("音频：本地播放异常（仅画面） · 主机已静音"),
+        "{diag_local_err}"
+    );
+}

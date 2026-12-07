@@ -102,6 +102,10 @@ mod session_tests;
 mod viewer_input;
 pub use playback_status::{PlaybackSnapshot, PlaybackStatus};
 #[cfg(windows)]
+mod windows_audio_host;
+#[cfg(windows)]
+mod windows_audio_player;
+#[cfg(windows)]
 mod windows_capture_host;
 #[cfg(windows)]
 mod windows_control;
@@ -113,6 +117,12 @@ mod windows_media;
 mod windows_player;
 #[cfg(windows)]
 pub mod windows_view;
+#[cfg(windows)]
+pub use windows_audio_host::recover_host_audio_mute;
+#[cfg(not(windows))]
+pub fn recover_host_audio_mute(_directory: &std::path::Path) -> io::Result<bool> {
+    Ok(false)
+}
 #[cfg(windows)]
 pub use windows_capture_host::{WindowsCaptureHost, WindowsVideoEncoder, recover_display_modes};
 #[cfg(windows)]
@@ -260,6 +270,13 @@ pub struct ViewerStatus {
     pub audio_bitrate_kbps: u32,
     /// Estimated audio jitter buffer jitter in milliseconds.
     pub audio_jitter_ms: u32,
+    /// Real current audio playback jitter-buffer fill in milliseconds.
+    pub audio_buffer_ms: u16,
+    /// Cumulative decoded non-silent 20 ms PCM frames rendered on the viewer.
+    pub audio_non_silent_frames: u64,
+    /// Local viewer audio playback degradation reason, strictly independent of
+    /// remote host `audio_state` so video and input stay uninterrupted.
+    pub audio_playback_error: Option<String>,
     /// Cumulative audio jitter buffer underrun frame count.
     pub audio_underruns: u64,
     /// Cumulative independent audio stream epoch resets.
@@ -292,6 +309,9 @@ impl Default for ViewerStatus {
             audio_state: AudioHostState::Unavailable,
             audio_bitrate_kbps: 0,
             audio_jitter_ms: 0,
+            audio_buffer_ms: 0,
+            audio_non_silent_frames: 0,
+            audio_playback_error: None,
             audio_underruns: 0,
             audio_resets: 0,
             host_muted: false,
@@ -319,6 +339,10 @@ pub struct DesktopStreamStatus {
     pub encoder: Option<Codec>,
     pub encoder_backend: Option<EncoderBackend>,
     pub route: Option<MemberPathKind>,
+    /// Active host audio capture state while a viewer session is running.
+    pub audio_state: Option<AudioHostState>,
+    /// Whether MioCube currently has the host's default speaker muted.
+    pub host_muted: bool,
     pub last_issue: Option<StreamIssue>,
     pub last_issue_at: Option<IssueTime>,
 }
@@ -733,6 +757,7 @@ pub struct HostSession {
     topology: DisplayTopology,
     initial_audio_state: AudioHostState,
     initial_host_muted: bool,
+    audio_status: Arc<Mutex<Option<(AudioHostState, bool)>>>,
     #[cfg(windows)]
     lease: Arc<SessionLease>,
 }
@@ -747,6 +772,10 @@ impl HostSession {
     pub fn set_initial_audio_state(&mut self, state: AudioHostState, host_muted: bool) {
         self.initial_audio_state = state;
         self.initial_host_muted = host_muted;
+        *self
+            .audio_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((state, host_muted));
     }
 
     /// Creates a decoupled resettable [`AudioStreamSender`] bound to this session's
@@ -766,6 +795,7 @@ impl HostSession {
             initial_epoch,
             self.initial_audio_state,
             self.initial_host_muted,
+            self.audio_status.clone(),
             self.session_done.clone(),
             self.ready_tx.subscribe(),
             self.settings_tx.subscribe(),
@@ -2687,6 +2717,7 @@ struct Active {
     transport: ServiceTransport,
     cancel: CancellationToken,
     encoder: Arc<Mutex<Option<(Codec, Option<EncoderBackend>)>>>,
+    audio: Arc<Mutex<Option<(AudioHostState, bool)>>>,
     motion_fence: Option<Arc<MotionFence>>,
 }
 
@@ -2767,6 +2798,10 @@ impl Provider {
             .active
             .as_ref()
             .and_then(|active| *active.encoder.lock().unwrap());
+        let active_audio = state
+            .active
+            .as_ref()
+            .and_then(|active| *active.audio.lock().unwrap_or_else(|e| e.into_inner()));
         let enabled = state.access.as_ref().is_some_and(persisted_master_enabled);
         let allowed = state
             .access
@@ -2791,6 +2826,8 @@ impl Provider {
                         .find(|path| path.is_selected())
                         .and_then(|path| classify(path.remote_addr()))
                 }),
+            audio_state: active_audio.map(|(audio_state, _)| audio_state),
+            host_muted: active_audio.is_some_and(|(_, muted)| muted),
             last_issue: state.last_issue.map(|(issue, _)| issue),
             last_issue_at: state.last_issue.map(|(_, at)| at),
         }
@@ -2991,6 +3028,7 @@ impl Provider {
             InstalledHost,
             CancellationToken,
             Arc<Mutex<Option<(Codec, Option<EncoderBackend>)>>>,
+            Arc<Mutex<Option<(AudioHostState, bool)>>>,
             Arc<SessionLease>,
         ),
         u32,
@@ -3023,15 +3061,23 @@ impl Provider {
                     let host = state.host.clone().ok_or(STOP_DENIED)?;
                     let cancel = CancellationToken::new();
                     let encoder = Arc::new(Mutex::new(None));
+                    let audio = Arc::new(Mutex::new(None));
                     state.last_issue = None;
                     state.active = Some(Active {
                         peer,
                         transport: transport.clone(),
                         cancel: cancel.clone(),
                         encoder: encoder.clone(),
+                        audio: audio.clone(),
                         motion_fence: None,
                     });
-                    return Ok((host, cancel, encoder, Arc::new(SessionLease(self.clone()))));
+                    return Ok((
+                        host,
+                        cancel,
+                        encoder,
+                        audio,
+                        Arc::new(SessionLease(self.clone())),
+                    ));
                 }
             };
             if need_wait
@@ -3056,7 +3102,8 @@ impl Provider {
                 return;
             }
         };
-        let (host, cancel, encoder, _lease) = match self.claim_or_handoff(peer, &transport).await {
+        let (host, cancel, encoder, audio_status, _lease) =
+            match self.claim_or_handoff(peer, &transport).await {
             Ok(session) => session,
             Err(code) => {
                 transport.abort(code, b"desktop stream unauthorized or unavailable");
@@ -3120,6 +3167,7 @@ impl Provider {
                 topology: DisplayTopology::default(),
                 initial_audio_state: AudioHostState::Unavailable,
                 initial_host_muted: false,
+                audio_status,
                 #[cfg(windows)]
                 lease: _lease.clone(),
             })

@@ -88,6 +88,21 @@ impl PlaybackStatus {
             } else {
                 state.status.audio_jitter_ms
             },
+            audio_buffer_ms: if reset_session {
+                0
+            } else {
+                state.status.audio_buffer_ms
+            },
+            audio_non_silent_frames: if reset_session {
+                0
+            } else {
+                state.status.audio_non_silent_frames
+            },
+            audio_playback_error: if reset_session {
+                None
+            } else {
+                state.status.audio_playback_error.clone()
+            },
             audio_underruns: if reset_session {
                 0
             } else {
@@ -138,6 +153,17 @@ impl PlaybackStatus {
         state.status.audio_bitrate_kbps = bitrate_kbps;
         state.status.audio_jitter_ms = jitter_ms;
         state.status.audio_underruns = underruns;
+    }
+
+    pub fn update_audio_render_metrics(&self, buffer_ms: u16, non_silent_frames: u64) {
+        let mut state = self.0.lock().unwrap();
+        state.status.audio_buffer_ms = buffer_ms;
+        state.status.audio_non_silent_frames = non_silent_frames;
+    }
+
+    pub fn set_audio_playback_error(&self, error: Option<String>) {
+        let mut state = self.0.lock().unwrap();
+        state.status.audio_playback_error = error;
     }
 
     /// Counts host-requested media resets that cost video frames

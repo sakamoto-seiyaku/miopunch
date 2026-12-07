@@ -35,6 +35,7 @@ Scenarios:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
@@ -652,6 +653,278 @@ STREAM_BITRATE_LABELS = ("自动", "3 Mbps", "5 Mbps", "10 Mbps", "20 Mbps", "30
 STREAM_VSYNC_LABEL = "垂直同步"
 STREAM_HIDE_BUTTON_LABEL = "隐藏悬浮按钮"
 STREAM_IMMERSIVE_LABEL = "沉浸热键"
+STREAM_HOST_MUTE_LABEL = "被观看时自动静音本机扬声器"
+STREAM_AUDIO_ON_LABEL = "声音：开"
+STREAM_AUDIO_OFF_LABEL = "声音：关"
+STREAM_AUDIO_VOLUME_LABELS = ("25%", "50%", "75%", "100%")
+
+
+def viewer_sound_state(texts: list[str]) -> bool | None:
+    """Current on/off state of viewer `声音：开` / `声音：关`, or None when absent."""
+    texts = list(texts)
+    if STREAM_AUDIO_ON_LABEL in texts:
+        return True
+    if STREAM_AUDIO_OFF_LABEL in texts:
+        return False
+    return None
+
+
+def parse_stream_audio_status(line: str) -> dict | None:
+    """Parse structured audio status from a desktop stream host or viewer status line."""
+    if not line:
+        return None
+    state = None
+    if "音频：系统采音" in line:
+        state = "ProcessLoopback"
+    elif "音频：兼容回环" in line:
+        state = "EndpointLoopbackNoMute"
+    elif "音频：无输出设备" in line:
+        state = "Unavailable"
+    elif "声音：关" in line:
+        state = "MutedByViewer"
+    if state is None:
+        return None
+    tail = line.split("音频：", 1)[1] if "音频：" in line else line
+    kbps_m = re.search(r"(\d+)\s*kbps", tail, re.IGNORECASE)
+    jitter_m = re.search(r"抖动\s*(\d+)\s*ms", tail)
+    buffer_m = re.search(r"缓冲\s*(\d+)\s*ms", tail)
+    frames_m = re.search(r"解码帧\s*(\d+)", tail)
+    underruns_m = re.search(r"欠载\s*(\d+)", tail)
+    return {
+        "audioState": state,
+        "hostMuted": ("已静音本机" in line) or ("主机已静音" in line),
+        "audioKbps": int(kbps_m.group(1)) if kbps_m else None,
+        "audioJitterMs": int(jitter_m.group(1)) if jitter_m else None,
+        "audioBufferMs": int(buffer_m.group(1)) if buffer_m else None,
+        "audioDecodedFrames": int(frames_m.group(1)) if frames_m else None,
+        "audioUnderruns": int(underruns_m.group(1)) if underruns_m else None,
+        "audioPlaybackError": ("本地播放异常" in line) or ("本地音频异常" in line),
+    }
+
+
+def _host_audio_mute_probe_type_ps() -> str:
+    """Shared C# COM interop helper for querying/setting eConsole default render endpoint mute."""
+    return r"""
+if (-not ('MioAudioMuteProbeV2' -as [type])) {
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public sealed class MioAudioMuteProbeResult {
+    public bool HasOutputDevice;
+    public bool NoOutputDevice;
+    public bool Muted;
+    public string DeviceId;
+    public int HResult;
+    public string HResultHex;
+    public string Error;
+}
+
+public static class MioAudioMuteProbeV2 {
+    private const int ERender = 0;
+    private const int ERoleConsole = 0;
+    private const int ClsCtxAll = 23;
+    private const int HrNotFound = unchecked((int)0x80070490);
+
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+    private class MMDeviceEnumeratorComObject {}
+
+    [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMDeviceEnumerator {
+        [PreserveSig] int EnumAudioEndpoints(int dataFlow, int dwStateMask, out IntPtr ppDevices);
+        [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppEndpoint);
+        [PreserveSig] int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string pwstrId, out IMMDevice ppDevice);
+    }
+
+    [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMDevice {
+        [PreserveSig] int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+        [PreserveSig] int OpenPropertyStore(int stgmAccess, out IntPtr ppProperties);
+        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
+        [PreserveSig] int GetState(out int pdwState);
+    }
+
+    [Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAudioEndpointVolume {
+        [PreserveSig] int RegisterControlChangeNotify(IntPtr pNotify);
+        [PreserveSig] int UnregisterControlChangeNotify(IntPtr pNotify);
+        [PreserveSig] int GetChannelCount(out uint pnChannelCount);
+        [PreserveSig] int SetMasterVolumeLevel(float fLevelDB, IntPtr pguidEventContext);
+        [PreserveSig] int SetMasterVolumeLevelScalar(float fLevel, IntPtr pguidEventContext);
+        [PreserveSig] int GetMasterVolumeLevel(out float pfLevelDB);
+        [PreserveSig] int GetMasterVolumeLevelScalar(out float pfLevel);
+        [PreserveSig] int SetChannelVolumeLevel(uint nChannel, float fLevelDB, IntPtr pguidEventContext);
+        [PreserveSig] int SetChannelVolumeLevelScalar(uint nChannel, float fLevel, IntPtr pguidEventContext);
+        [PreserveSig] int GetChannelVolumeLevel(uint nChannel, out float pfLevelDB);
+        [PreserveSig] int GetChannelVolumeLevelScalar(uint nChannel, out float pfLevel);
+        [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, IntPtr pguidEventContext);
+        [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool pbMute);
+    }
+
+    private static MioAudioMuteProbeResult MakeError(string step, int hr, bool isLookup) {
+        bool noDevice = isLookup && (hr == HrNotFound);
+        return new MioAudioMuteProbeResult {
+            HasOutputDevice = false,
+            NoOutputDevice = noDevice,
+            Muted = false,
+            DeviceId = null,
+            HResult = hr,
+            HResultHex = string.Format("0x{0:X8}", unchecked((uint)hr)),
+            Error = noDevice ? null : (step + " failed: 0x" + string.Format("{0:X8}", unchecked((uint)hr)))
+        };
+    }
+
+    public static MioAudioMuteProbeResult QueryOrSetDefaultMute(bool doSet, bool targetMute, string pinnedDeviceId) {
+        IMMDeviceEnumerator enumerator = null;
+        IMMDevice device = null;
+        IAudioEndpointVolume vol = null;
+        try {
+            enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
+            int hr;
+            if (!string.IsNullOrEmpty(pinnedDeviceId)) {
+                hr = enumerator.GetDevice(pinnedDeviceId, out device);
+                if (hr != 0 || device == null) {
+                    return MakeError("IMMDeviceEnumerator.GetDevice", hr == 0 ? unchecked((int)0x80004005) : hr, false);
+                }
+            } else {
+                hr = enumerator.GetDefaultAudioEndpoint(ERender, ERoleConsole, out device);
+                if (hr != 0 || device == null) {
+                    return MakeError("GetDefaultAudioEndpoint(eRender,eConsole)", hr == 0 ? unchecked((int)0x80004005) : hr, true);
+                }
+            }
+            string deviceId = null;
+            hr = device.GetId(out deviceId);
+            if (hr != 0 || string.IsNullOrEmpty(deviceId)) {
+                return MakeError("IMMDevice.GetId", hr == 0 ? unchecked((int)0x80004005) : hr, false);
+            }
+            Guid iid = typeof(IAudioEndpointVolume).GUID;
+            object obj = null;
+            hr = device.Activate(ref iid, ClsCtxAll, IntPtr.Zero, out obj);
+            if (hr != 0 || obj == null) {
+                return MakeError("IMMDevice.Activate(IAudioEndpointVolume)", hr == 0 ? unchecked((int)0x80004005) : hr, false);
+            }
+            vol = (IAudioEndpointVolume)obj;
+            if (doSet) {
+                hr = vol.SetMute(targetMute, IntPtr.Zero);
+                if (hr != 0) {
+                    return MakeError("IAudioEndpointVolume.SetMute", hr, false);
+                }
+            }
+            bool muted = false;
+            hr = vol.GetMute(out muted);
+            if (hr != 0) {
+                return MakeError("IAudioEndpointVolume.GetMute", hr, false);
+            }
+            return new MioAudioMuteProbeResult {
+                HasOutputDevice = true,
+                NoOutputDevice = false,
+                Muted = muted,
+                DeviceId = deviceId,
+                HResult = 0,
+                HResultHex = "0x00000000",
+                Error = null
+            };
+        } finally {
+            if (vol != null) Marshal.ReleaseComObject(vol);
+            if (device != null) Marshal.ReleaseComObject(device);
+            if (enumerator != null) Marshal.ReleaseComObject(enumerator);
+        }
+    }
+}
+"@ -ErrorAction Stop
+}
+"""
+
+
+def build_host_audio_mute_query_ps(pinned_device_id: str | None = None) -> str:
+    """PowerShell script: query the default (or pinned) eConsole render endpoint master mute state via COM."""
+    pinned_ps = ps_quote(pinned_device_id) if pinned_device_id else "$null"
+    return (
+        _host_audio_mute_probe_type_ps()
+        + f"""
+$r = [MioAudioMuteProbeV2]::QueryOrSetDefaultMute($false, $false, {pinned_ps})
+[ordered]@{{
+    hasOutputDevice = [bool]$r.HasOutputDevice
+    noOutputDevice = [bool]$r.NoOutputDevice
+    muted = [bool]$r.Muted
+    deviceId = $r.DeviceId
+    hresult = [int]$r.HResult
+    hresultHex = $r.HResultHex
+    error = $r.Error
+}} | ConvertTo-Json -Compress
+"""
+    )
+
+
+def build_host_audio_mute_set_ps(muted: bool, pinned_device_id: str | None = None) -> str:
+    """PowerShell script: set the default (or pinned) eConsole render endpoint master mute state via COM."""
+    target = "$true" if muted else "$false"
+    pinned_ps = ps_quote(pinned_device_id) if pinned_device_id else "$null"
+    return (
+        _host_audio_mute_probe_type_ps()
+        + f"""
+$r = [MioAudioMuteProbeV2]::QueryOrSetDefaultMute($true, {target}, {pinned_ps})
+[ordered]@{{
+    hasOutputDevice = [bool]$r.HasOutputDevice
+    noOutputDevice = [bool]$r.NoOutputDevice
+    muted = [bool]$r.Muted
+    deviceId = $r.DeviceId
+    hresult = [int]$r.HResult
+    hresultHex = $r.HResultHex
+    error = $r.Error
+}} | ConvertTo-Json -Compress
+"""
+    )
+
+
+def build_play_tone_ps(freq_hz: int = 440, duration_ms: int = 2400) -> str:
+    """PowerShell script: synthesize a 48kHz stereo sine WAV in memory and play it synchronously."""
+    freq = max(100, min(int(freq_hz), 4000))
+    dur_ms = max(200, min(int(duration_ms), 25000))
+    return f"""
+$sampleRate = 48000
+$channels = 2
+$bitsPerSample = 16
+$durationMs = {dur_ms}
+$freq = {freq}.0
+$numFrames = [int](($sampleRate * $durationMs) / 1000)
+$dataSize = $numFrames * $channels * ($bitsPerSample / 8)
+$ms = New-Object System.IO.MemoryStream
+$bw = New-Object System.IO.BinaryWriter($ms)
+try {{
+    $bw.Write([Text.Encoding]::ASCII.GetBytes('RIFF'))
+    $bw.Write([int](36 + $dataSize))
+    $bw.Write([Text.Encoding]::ASCII.GetBytes('WAVE'))
+    $bw.Write([Text.Encoding]::ASCII.GetBytes('fmt '))
+    $bw.Write([int]16)
+    $bw.Write([int16]1)
+    $bw.Write([int16]$channels)
+    $bw.Write([int]$sampleRate)
+    $bw.Write([int]($sampleRate * $channels * ($bitsPerSample / 8)))
+    $bw.Write([int16]($channels * ($bitsPerSample / 8)))
+    $bw.Write([int16]$bitsPerSample)
+    $bw.Write([Text.Encoding]::ASCII.GetBytes('data'))
+    $bw.Write([int]$dataSize)
+    $twoPiF = 2.0 * [Math]::PI * $freq / $sampleRate
+    for ($i = 0; $i -lt $numFrames; $i++) {{
+        $sample = [int16]([Math]::Round(11000.0 * [Math]::Sin($twoPiF * $i)))
+        $bw.Write($sample)
+        $bw.Write($sample)
+    }}
+    $bw.Flush()
+    $ms.Position = 0
+    $player = New-Object System.Media.SoundPlayer($ms)
+    try {{
+        $player.PlaySync()
+    }} finally {{
+        $player.Dispose()
+    }}
+    [ordered]@{{ ok = $true; freqHz = {freq}; durationMs = $durationMs }} | ConvertTo-Json -Compress
+}} finally {{
+    $bw.Dispose()
+    $ms.Dispose()
+}}
+"""
 
 
 def toggle_label(base: str, enabled: bool) -> str:
@@ -756,6 +1029,7 @@ def parse_stream_media_line(line: str) -> dict | None:
         "rttMs": (int(rtt_ms) if (rtt_ms is not None and rtt_ms.is_integer()) else rtt_ms),
         "encoder": enc_m.group(1) if enc_m else None,
         "decoder": dec_m.group(1) if dec_m else None,
+        "audio": parse_stream_audio_status(line),
     }
 
 
@@ -2289,6 +2563,120 @@ def _hot_switch_stream_display(peer: HostBinding, codec: str) -> dict:
     }
 
 
+def _query_host_audio_mute(host: HostBinding, pinned_device_id: str | None = None) -> dict:
+    res = parse_exec_ps_json(
+        exec_ps_on_host(
+            host.target,
+            build_host_audio_mute_query_ps(pinned_device_id),
+            session1=True,
+            sta=False,
+            timeout=20,
+        ),
+        host.target.name,
+    )
+    if res.get("error"):
+        raise RuntimeError(
+            f"host COM audio mute probe failed on {host.target.name}: "
+            f"{res.get('error')} (hresult={res.get('hresultHex')})"
+        )
+    if res.get("hasOutputDevice") and not str(res.get("deviceId") or "").strip():
+        raise RuntimeError(f"host COM audio mute probe returned empty deviceId on {host.target.name}: {res}")
+    return res
+
+
+def _set_host_audio_mute(host: HostBinding, muted: bool, pinned_device_id: str | None = None) -> dict:
+    res = parse_exec_ps_json(
+        exec_ps_on_host(
+            host.target,
+            build_host_audio_mute_set_ps(muted, pinned_device_id),
+            session1=True,
+            sta=False,
+            timeout=20,
+        ),
+        host.target.name,
+    )
+    if res.get("error"):
+        raise RuntimeError(
+            f"host COM audio set-mute({muted}) failed on {host.target.name}: "
+            f"{res.get('error')} (hresult={res.get('hresultHex')})"
+        )
+    return res
+
+
+def _assert_same_audio_device(expected_id: str | None, probe: dict, context: str) -> None:
+    if expected_id and probe.get("deviceId") != expected_id:
+        raise RuntimeError(
+            f"host default eConsole audio device changed unexpectedly during {context}: "
+            f"expected={expected_id!r}, got={probe.get('deviceId')!r}"
+        )
+
+
+def _set_viewer_volume_choice(peer: HostBinding, target_label: str) -> None:
+    texts = _stream_panel_texts(peer)
+    current = selected_choice(texts, STREAM_AUDIO_VOLUME_LABELS)
+    if current == target_label:
+        return
+    ui_click(peer.target, text=target_label, after_text="观看端", after_exact=True)
+    ok, _ = _poll_ui(
+        peer.target,
+        lambda d: selected_choice(d.get("texts") or [], STREAM_AUDIO_VOLUME_LABELS) == target_label,
+        timeout=4.0,
+    )
+    if not ok:
+        raise RuntimeError(f"desktop stream viewer volume did not restore to {target_label!r}")
+
+
+def _set_viewer_sound_enabled(peer: HostBinding, enabled: bool) -> dict:
+    texts = _stream_panel_texts(peer)
+    state = viewer_sound_state(texts)
+    if state is None:
+        raise RuntimeError("desktop stream viewer sound toggle (声音：开/关) not found in NSH panel")
+    if state != enabled:
+        ui_click(peer.target, text=STREAM_AUDIO_ON_LABEL if state else STREAM_AUDIO_OFF_LABEL)
+        ok, _ = _poll_ui(
+            peer.target,
+            lambda d: viewer_sound_state(d.get("texts") or []) == enabled,
+            timeout=4.0,
+        )
+        if not ok:
+            raise RuntimeError(f"desktop stream viewer sound toggle did not become {enabled}")
+    return {"from": state, "to": enabled}
+
+
+def _round_trip_viewer_audio_controls(
+    peer: HostBinding,
+    codec: str,
+    host: HostBinding | None = None,
+    expected_device_id: str | None = None,
+) -> dict:
+    vol = _hot_switch_stream_choice(peer, "audioVolume", STREAM_AUDIO_VOLUME_LABELS, codec)
+    texts = _stream_panel_texts(peer)
+    original = viewer_sound_state(texts)
+    if original is None:
+        raise RuntimeError("desktop stream viewer sound toggle not found during audio hot-control check")
+    _set_viewer_sound_enabled(peer, not original)
+    _wait_stream_alive(peer, codec)
+    host_mute_while_viewer_off = None
+    if host is not None and original is True:
+        # Viewer toggled sound OFF: host speaker auto-mute must remain engaged!
+        host_mute_while_viewer_off = _query_host_audio_mute(host)
+        _assert_same_audio_device(expected_device_id, host_mute_while_viewer_off, "viewer sound OFF")
+        if host_mute_while_viewer_off.get("hasOutputDevice") and not host_mute_while_viewer_off.get("muted"):
+            raise RuntimeError(
+                f"toggling viewer sound OFF unexpectedly unmuted host speaker: {host_mute_while_viewer_off}"
+            )
+    _set_viewer_sound_enabled(peer, original)
+    _wait_stream_alive(peer, codec)
+    return {
+        "volume": vol,
+        "soundToggle": {
+            "original": original,
+            "roundTrip": True,
+            "hostMuteWhileViewerOff": host_mute_while_viewer_off,
+        },
+    }
+
+
 def run_stream_parsec_checks(peer: HostBinding, codec: str) -> dict:
     """Parsec-style live checks on an open viewer: every setting is restored afterwards."""
     return {
@@ -2312,11 +2700,15 @@ def run_stream_scenario(
     stream_codecs: list[str] | None = None,
     stream_fullscreen: bool = False,
     stream_parsec: bool = False,
+    stream_audio: bool = False,
     shot_prefix: str = "stream",
 ) -> dict:
     init_name = names[initiator.target.name]
     peer_name = names[peer.target.name]
-    codecs = stream_codecs or ["h264"]
+    codecs = list(stream_codecs or ["h264"])
+    if stream_audio and len(codecs) < 2:
+        # --stream-audio always verifies live audio survival across a video codec switch (H.264 -> HEVC).
+        codecs.append("hevc" if codecs[0] != "hevc" else "h264")
     # Parsec acceptance always covers F11 + Ctrl+Alt+~ (with Immersive on).
     stream_fullscreen = stream_fullscreen or stream_parsec
 
@@ -2352,22 +2744,65 @@ def run_stream_scenario(
             time.sleep(0.35)
         elif toggled_master:
             time.sleep(0.35)
-        return wake, h_anchor, granted, toggled_master
+        h_texts = list(h_dump.get("texts") or [])
+        orig_host_mute_toggle = toggle_state(h_texts, STREAM_HOST_MUTE_LABEL)
+        return wake, h_anchor, granted, toggled_master, orig_host_mute_toggle
 
     def _prep_stream_viewer():
         ui_click(peer.target, text="桌面串流")
         return ui_dump(peer.target)
 
-    (wake_info, host_anchor, granted_access, toggled_master), v_dump = _parallel_two(_prep_stream_host, _prep_stream_viewer)
+    (wake_info, host_anchor, granted_access, toggled_master, orig_host_mute_toggle), v_dump = _parallel_two(
+        _prep_stream_host, _prep_stream_viewer
+    )
+    v_texts = list(v_dump.get("texts") or [])
+    orig_viewer_sound_toggle = viewer_sound_state(v_texts)
+    orig_viewer_volume_choice = selected_choice(v_texts, STREAM_AUDIO_VOLUME_LABELS)
+    if orig_host_mute_toggle is None:
+        raise RuntimeError(f"host audio mute toggle {STREAM_HOST_MUTE_LABEL!r} not found in NSH panel")
+    if orig_viewer_sound_toggle is None or orig_viewer_volume_choice is None:
+        raise RuntimeError(
+            f"viewer audio controls missing in NSH panel: sound={orig_viewer_sound_toggle!r}, volume={orig_viewer_volume_choice!r}"
+        )
 
+    pre_host_mute: dict | None = None
+    orig_host_hw_muted: bool | None = None
+    pinned_device_id: str | None = None
     viewer_opened = False
     codec_results: list[dict] = []
     fullscreen_info: dict | None = None
     parsec_info: dict | None = None
+    audio_info: dict | None = None
     suspended_seen = False
     restored_seen = False
     shot_list: list[str] = []
+    tone_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1) if stream_audio else None
+    switch_tone_future: concurrent.futures.Future | None = None
+    frames_before_switch = 0
+    underruns_before_switch = 0
     try:
+        # Perform all preference and hardware-mute mutations INSIDE `try` so `finally`
+        # always restores original snapshots even if setup fails mid-way.
+        if stream_audio:
+            if orig_host_mute_toggle is False:
+                _set_stream_toggle(initiator, STREAM_HOST_MUTE_LABEL, True)
+            if orig_viewer_sound_toggle is False:
+                _set_viewer_sound_enabled(peer, True)
+            pre_host_mute = _query_host_audio_mute(initiator)
+            if not pre_host_mute.get("hasOutputDevice") or not str(pre_host_mute.get("deviceId") or "").strip():
+                raise RuntimeError(
+                    f"--stream-audio requires a usable eConsole output device on {initiator.target.name}: {pre_host_mute}"
+                )
+            pinned_device_id = str(pre_host_mute["deviceId"])
+            orig_host_hw_muted = bool(pre_host_mute.get("muted"))
+            if orig_host_hw_muted:
+                # Host speaker started muted; unmute the pinned endpoint so we verify a
+                # real unmuted -> muted -> restored transition, and restore it in `finally`.
+                unmuted = _set_host_audio_mute(initiator, False, pinned_device_id=pinned_device_id)
+                _assert_same_audio_device(pinned_device_id, unmuted, "pre-test pinned unmute")
+                if unmuted.get("muted"):
+                    raise RuntimeError(f"failed to unmute pinned host speaker prior to --stream-audio test: {unmuted}")
+                pre_host_mute = unmuted
         # Ensure initiator peer is selected on viewer (peer button appears after "观看端" as "<NAME> · <short_id>").
         if not any(init_name.lower() in t.lower() and "已选" in t for t in v_dump.get("texts") or []):
             seen_viewer_section = False
@@ -2408,6 +2843,21 @@ def run_stream_scenario(
             meta = STREAM_CODEC_META[codec]
             btn_label = meta["button"]
             if idx > 0:
+                if stream_audio and tone_pool is not None and pre_host_mute and pre_host_mute.get("hasOutputDevice"):
+                    # Keep a continuous 440Hz tone playing across every live video codec switch.
+                    switch_tone_future = tone_pool.submit(
+                        lambda: parse_exec_ps_json(
+                            exec_ps_on_host(
+                                initiator.target,
+                                build_play_tone_ps(440, 10000),
+                                session1=True,
+                                sta=False,
+                                timeout=30,
+                            ),
+                            initiator.target.name,
+                        )
+                    )
+                    time.sleep(0.35)
                 cur_dump = ui_dump(peer.target)
                 if not any(t == f"{btn_label} · 已选" for t in cur_dump.get("texts") or []):
                     ui_click(peer.target, text=btn_label, after_text="观看端", after_exact=True)
@@ -2473,9 +2923,170 @@ def run_stream_scenario(
                     "rttMs": parsed["rttMs"],
                     "encoder": parsed["encoder"],
                     "decoder": parsed["decoder"],
+                    "audio": parsed.get("audio"),
                     "screenshots": codec_shots,
                 }
             )
+
+            if stream_audio and idx == 0:
+                expected_dev_id = pre_host_mute.get("deviceId") if pre_host_mute else None
+
+                def _poll_live_audio(min_frames_exclusive: int = 0, require_advance: bool = True):
+                    deadline = time.monotonic() + 10.0
+                    last_line = matched_line
+                    last_audio = parsed.get("audio")
+                    first_seen_frames: int | None = None
+                    while time.monotonic() < deadline:
+                        d = ui_dump(peer.target)
+                        for t in d.get("texts") or []:
+                            if matches_stream_codec(t, codec):
+                                last_line = t
+                                p = parse_stream_media_line(t)
+                                last_audio = p.get("audio") if p else None
+                                if last_audio and (
+                                    last_audio.get("audioState") == "ProcessLoopback"
+                                    and not last_audio.get("audioPlaybackError")
+                                    and (last_audio.get("audioKbps") or 0) > 0
+                                ):
+                                    frames = last_audio.get("audioDecodedFrames") or 0
+                                    if frames > min_frames_exclusive:
+                                        if not require_advance:
+                                            return last_line, last_audio
+                                        if first_seen_frames is None:
+                                            first_seen_frames = frames
+                                        elif frames > first_seen_frames:
+                                            return last_line, last_audio
+                                break
+                        time.sleep(0.25)
+                    return last_line, last_audio
+
+                tone_res, (live_audio_line, live_audio_status) = _parallel_two(
+                    lambda: parse_exec_ps_json(
+                        exec_ps_on_host(
+                            initiator.target,
+                            build_play_tone_ps(440, 5000),
+                            session1=True,
+                            sta=False,
+                            timeout=25,
+                        ),
+                        initiator.target.name,
+                    ),
+                    lambda: _poll_live_audio(0, True),
+                )
+                if not tone_res.get("ok"):
+                    raise RuntimeError(f"host 440Hz tone playback failed: {tone_res}")
+                during_host_mute = _query_host_audio_mute(initiator)
+                _assert_same_audio_device(expected_dev_id, during_host_mute, "active stream")
+                host_audio_texts = _stream_panel_texts(initiator)
+                host_audio_line = next(
+                    (t for t in host_audio_texts if t.startswith("音频：")),
+                    None,
+                )
+                controls_check = _round_trip_viewer_audio_controls(peer, codec, initiator, expected_dev_id)
+                if not during_host_mute.get("muted"):
+                    raise RuntimeError(
+                        f"host speaker was not auto-muted while viewer was active: {during_host_mute}"
+                    )
+                if not live_audio_status or live_audio_status.get("audioState") != "ProcessLoopback":
+                    raise RuntimeError(
+                        f"viewer did not report ProcessLoopback audio during 440Hz tone: line={live_audio_line!r}, parsed={live_audio_status}"
+                    )
+                if live_audio_status.get("audioPlaybackError"):
+                    raise RuntimeError(
+                        f"viewer reported local audio playback error during 440Hz tone: line={live_audio_line!r}"
+                    )
+                if (live_audio_status.get("audioKbps") or 0) <= 0:
+                    raise RuntimeError(
+                        f"viewer reported 0 audio kbps during 440Hz tone: line={live_audio_line!r}"
+                    )
+                if (live_audio_status.get("audioDecodedFrames") or 0) <= 0:
+                    raise RuntimeError(
+                        f"viewer did not report rendered non-silent audio frames during 440Hz tone: "
+                        f"line={live_audio_line!r}, parsed={live_audio_status}"
+                    )
+                if live_audio_status.get("audioBufferMs") is None or int(live_audio_status["audioBufferMs"]) > 250:
+                    raise RuntimeError(
+                        f"viewer audio buffer fill out of healthy range during 440Hz tone: {live_audio_status}"
+                    )
+                frames_before_switch = int(live_audio_status.get("audioDecodedFrames") or 0)
+                underruns_before_switch = int(live_audio_status.get("audioUnderruns") or 0)
+                audio_info = {
+                    "tone": tone_res,
+                    "preHostMute": pre_host_mute,
+                    "duringHostMute": during_host_mute,
+                    "hostAudioLine": host_audio_line,
+                    "viewerAudioStatus": live_audio_status,
+                    "controls": controls_check,
+                    "survivedCodecSwitch": False,
+                    "afterCodecSwitchAudio": None,
+                    "postHostMute": None,
+                    "crashRecovery": None,
+                }
+            elif stream_audio and idx > 0 and audio_info is not None:
+                expected_dev_id = pre_host_mute.get("deviceId") if pre_host_mute else None
+                deadline = time.monotonic() + 10.0
+                after_switch_line = matched_line
+                after_switch_audio = parsed.get("audio")
+                while time.monotonic() < deadline:
+                    d = ui_dump(peer.target)
+                    for t in d.get("texts") or []:
+                        if matches_stream_codec(t, codec):
+                            after_switch_line = t
+                            p = parse_stream_media_line(t)
+                            after_switch_audio = p.get("audio") if p else None
+                            break
+                    if (
+                        after_switch_audio
+                        and after_switch_audio.get("audioState") == "ProcessLoopback"
+                        and not after_switch_audio.get("audioPlaybackError")
+                        and (after_switch_audio.get("audioKbps") or 0) > 0
+                        and (after_switch_audio.get("audioDecodedFrames") or 0) > frames_before_switch + 5
+                    ):
+                        break
+                    time.sleep(0.25)
+                switch_tone_res = switch_tone_future.result(timeout=30) if switch_tone_future is not None else None
+                switch_tone_future = None
+                if switch_tone_res is not None and not switch_tone_res.get("ok"):
+                    raise RuntimeError(f"host 440Hz tone across codec switch failed: {switch_tone_res}")
+                after_switch_mute = _query_host_audio_mute(initiator)
+                _assert_same_audio_device(expected_dev_id, after_switch_mute, f"codec switch to {codec}")
+                if not after_switch_mute.get("muted"):
+                    raise RuntimeError(
+                        f"host speaker lost auto-mute after video codec switch to {codec}: {after_switch_mute}"
+                    )
+                if (
+                    not after_switch_audio
+                    or after_switch_audio.get("audioState") != "ProcessLoopback"
+                    or after_switch_audio.get("audioPlaybackError")
+                ):
+                    raise RuntimeError(
+                        f"audio did not survive live video codec switch to {codec}: line={after_switch_line!r}"
+                    )
+                if (after_switch_audio.get("audioKbps") or 0) <= 0:
+                    raise RuntimeError(
+                        f"audio bitrate dropped to 0 after video codec switch to {codec}: line={after_switch_line!r}"
+                    )
+                if (after_switch_audio.get("audioDecodedFrames") or 0) <= frames_before_switch + 5:
+                    raise RuntimeError(
+                        f"rendered non-silent audio frames did not continuously advance across video codec switch to {codec}: "
+                        f"before={frames_before_switch}, after={after_switch_audio}, line={after_switch_line!r}"
+                    )
+                if after_switch_audio.get("audioBufferMs") is None or int(after_switch_audio["audioBufferMs"]) > 250:
+                    raise RuntimeError(
+                        f"viewer audio buffer fill out of healthy range after codec switch to {codec}: {after_switch_audio}"
+                    )
+                underruns_after_switch = int(after_switch_audio.get("audioUnderruns") or 0)
+                if underruns_after_switch - underruns_before_switch > 5:
+                    raise RuntimeError(
+                        f"excessive audio underruns across video codec switch to {codec}: "
+                        f"before={underruns_before_switch}, after={underruns_after_switch}"
+                    )
+                frames_before_switch = int(after_switch_audio.get("audioDecodedFrames") or frames_before_switch)
+                underruns_before_switch = underruns_after_switch
+                audio_info["survivedCodecSwitch"] = True
+                audio_info["switchTone"] = switch_tone_res
+                audio_info["afterCodecSwitchAudio"] = after_switch_audio
+                audio_info["afterCodecSwitchMute"] = after_switch_mute
 
         if stream_parsec:
             parsec_info = run_stream_parsec_checks(peer, codecs[-1])
@@ -2533,19 +3144,138 @@ def run_stream_scenario(
         _poll_ui(peer.target, lambda d: any(t == "关闭观看窗口" for t in d.get("texts") or []), timeout=3.0)
         ui_click(peer.target, text="关闭观看窗口")
         viewer_opened = False
+        if stream_audio and audio_info is not None and pre_host_mute is not None:
+            expected_dev_id = pre_host_mute.get("deviceId")
+            deadline = time.monotonic() + 5.0
+            post_mute = _query_host_audio_mute(initiator)
+            while (
+                pre_host_mute.get("hasOutputDevice")
+                and post_mute.get("muted") != pre_host_mute.get("muted")
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.25)
+                post_mute = _query_host_audio_mute(initiator)
+            _assert_same_audio_device(expected_dev_id, post_mute, "viewer close restore")
+            audio_info["postHostMute"] = post_mute
+            if pre_host_mute.get("hasOutputDevice") and post_mute.get("muted") != pre_host_mute.get("muted"):
+                raise RuntimeError(
+                    f"host speaker mute state did not restore after viewer close: pre={pre_host_mute}, post={post_mute}"
+                )
         ui_click(peer.target, text="键鼠共享")
         restored_seen, _ = _poll_ui(
             peer.target,
             lambda d: not any("已因桌面串流暂停" in t for t in d.get("texts") or []),
             timeout=5.0,
         )
+
+        # Forced host kill + restart startup-recovery verification (--stream-audio).
+        if stream_audio and audio_info is not None and pre_host_mute and pre_host_mute.get("hasOutputDevice"):
+            expected_dev_id = pre_host_mute.get("deviceId")
+            ui_click(peer.target, text="桌面串流")
+            _poll_ui(peer.target, lambda d: any(t == "打开观看窗口" for t in d.get("texts") or []), timeout=4.0)
+            ui_click(peer.target, text="打开观看窗口", after_text="观看端", after_exact=True)
+            viewer_opened = True
+            mute_deadline = time.monotonic() + 12.0
+            crash_engaged = _query_host_audio_mute(initiator)
+            while not crash_engaged.get("muted") and time.monotonic() < mute_deadline:
+                time.sleep(0.25)
+                crash_engaged = _query_host_audio_mute(initiator)
+            _assert_same_audio_device(expected_dev_id, crash_engaged, "pre-kill auto-mute")
+            if not crash_engaged.get("muted"):
+                raise RuntimeError(f"host speaker did not re-engage auto-mute before crash-recovery check: {crash_engaged}")
+            # Hard-kill host (Stop-Process -Force, no Drop handlers run) while muted,
+            # and verify the original PID(s) actually exited before restarting.
+            kill_info = stop_host(initiator.target, install_dir=initiator.install_dir)
+            killed_pids = set(kill_info.get("stoppedPids") or [])
+            if not killed_pids:
+                raise RuntimeError(f"stop_host did not kill any running host PID: {kill_info}")
+            exit_deadline = time.monotonic() + 8.0
+            still_alive = killed_pids
+            while still_alive and time.monotonic() < exit_deadline:
+                st = run_powershell_json(
+                    initiator.target,
+                    build_status_ps(initiator.install_dir),
+                    timeout=15,
+                )
+                live_pids = {int(p.get("pid")) for p in (st.get("running") or []) if p.get("pid") is not None}
+                still_alive = killed_pids & live_pids
+                if still_alive:
+                    time.sleep(0.25)
+            if still_alive:
+                raise RuntimeError(f"host PID(s) survived forced kill before restart check: {sorted(still_alive)}")
+            muted_after_kill = _query_host_audio_mute(initiator)
+            _assert_same_audio_device(expected_dev_id, muted_after_kill, "post-kill mute persistence")
+            if not muted_after_kill.get("muted"):
+                raise RuntimeError(
+                    f"host speaker unexpectedly unmuted immediately on forced kill before restart recovery: {muted_after_kill}"
+                )
+            # Close viewer first so restarting host does not immediately re-enter an active stream and re-mute.
+            ui_click(peer.target, text="桌面串流")
+            _poll_ui(peer.target, lambda d: any(t == "关闭观看窗口" for t in d.get("texts") or []), timeout=4.0)
+            ui_click(peer.target, text="关闭观看窗口")
+            viewer_opened = False
+            restart_info = start_host(
+                initiator.target,
+                install_dir=initiator.install_dir,
+                data_dir=initiator.data_dir,
+                extra_args=[],
+            )
+            recover_deadline = time.monotonic() + 12.0
+            recovered_mute = _query_host_audio_mute(initiator)
+            while recovered_mute.get("muted") and time.monotonic() < recover_deadline:
+                time.sleep(0.25)
+                recovered_mute = _query_host_audio_mute(initiator)
+            _assert_same_audio_device(expected_dev_id, recovered_mute, "post-restart mute recovery")
+            if recovered_mute.get("muted"):
+                raise RuntimeError(
+                    f"host speaker mute did not recover on NSH startup after forced kill: {recovered_mute}"
+                )
+            # Wait for the freshly restarted host to re-establish its live peer link
+            # before post-run cleanup or reverse-direction scenarios start.
+            reconnect_doctor = run_doctor([initiator, peer], wait_direct=20)
+            audio_info["crashRecovery"] = {
+                "kill": kill_info,
+                "mutedAfterKill": muted_after_kill,
+                "restart": restart_info,
+                "recoveredAfterRestart": recovered_mute,
+                "reconnectDoctor": reconnect_doctor,
+            }
     finally:
+        if switch_tone_future is not None:
+            try:
+                switch_tone_future.result(timeout=5)
+            except Exception:
+                pass
+        if tone_pool is not None:
+            tone_pool.shutdown(wait=False)
         if viewer_opened:
             try:
                 ui_click(peer.target, text="桌面串流")
                 ui_click(peer.target, text="关闭观看窗口")
             except Exception:
                 pass
+        if stream_audio:
+            # Always restore persisted audio preferences & pinned hardware mute state from original snapshots.
+            if orig_viewer_sound_toggle is not None:
+                try:
+                    _set_viewer_sound_enabled(peer, orig_viewer_sound_toggle)
+                except Exception:
+                    pass
+            if orig_viewer_volume_choice is not None:
+                try:
+                    _set_viewer_volume_choice(peer, orig_viewer_volume_choice)
+                except Exception:
+                    pass
+            if orig_host_mute_toggle is not None:
+                try:
+                    _set_stream_toggle(initiator, STREAM_HOST_MUTE_LABEL, orig_host_mute_toggle)
+                except Exception:
+                    pass
+            if orig_host_hw_muted is not None:
+                try:
+                    _set_host_audio_mute(initiator, orig_host_hw_muted, pinned_device_id=pinned_device_id)
+                except Exception:
+                    pass
         if granted_access:
             try:
                 ui_click(initiator.target, text="桌面串流")
@@ -2570,10 +3300,17 @@ def run_stream_scenario(
         "displayWake": wake_info,
         "mediaLine": codec_results[-1]["statusLine"],
         "codecs": codec_results,
+        "audioUi": {
+            "hostAutoMute": orig_host_mute_toggle,
+            "viewerSound": orig_viewer_sound_toggle,
+            "viewerVolume": orig_viewer_volume_choice,
+        },
         "desktopInputSuspended": suspended_seen,
         "desktopInputRestored": restored_seen,
         "screenshots": shot_list,
     }
+    if audio_info is not None:
+        result["audio"] = audio_info
     if fullscreen_info is not None:
         result["fullscreen"] = fullscreen_info
     if parsec_info is not None:
@@ -2642,6 +3379,14 @@ def build_parser() -> argparse.ArgumentParser:
             "--stream-fullscreen)"
         ),
     )
+    parser.add_argument(
+        "--stream-audio",
+        action="store_true",
+        help=(
+            "verify live system audio streaming, host speaker auto-mute during 440Hz tone playback, "
+            "viewer sound/volume hot-controls, survival across codec switch, and mute restoration on close"
+        ),
+    )
     parser.add_argument("--wait-direct", type=int, default=25, help="seconds to wait for direct path convergence")
     parser.add_argument("--keep-runs", type=int, default=DEFAULT_KEEP_RUNS, help=argparse.SUPPRESS)
     return parser
@@ -2657,7 +3402,11 @@ def main(argv: list[str] | None = None) -> int:
 
     scenarios = parse_scenarios(args.scenario)
     link_modes = parse_link_modes(args.link_modes)
-    stream_codecs = parse_stream_codecs(args.stream_codecs)
+    raw_argv = argv if argv is not None else sys.argv[1:]
+    if args.stream_audio and "--stream-codecs" not in raw_argv:
+        stream_codecs = parse_stream_codecs("h264,hevc")
+    else:
+        stream_codecs = parse_stream_codecs(args.stream_codecs)
     bindings = resolve_bindings(pair=args.pair, hosts=args.hosts, pairs_file=args.pairs_file)
     if len(bindings) != 2:
         raise SystemExit(f"nsh_windows_e2e.py requires exactly 2 hosts, got {len(bindings)}")
@@ -2676,6 +3425,7 @@ def main(argv: list[str] | None = None) -> int:
         "streamCodecs": stream_codecs,
         "streamFullscreen": bool(args.stream_fullscreen or args.stream_parsec),
         "streamParsec": bool(args.stream_parsec),
+        "streamAudio": bool(args.stream_audio),
         "results": {},
         "ok": False,
     }
@@ -2789,6 +3539,7 @@ def main(argv: list[str] | None = None) -> int:
                             stream_codecs=stream_codecs,
                             stream_fullscreen=args.stream_fullscreen,
                             stream_parsec=args.stream_parsec,
+                            stream_audio=args.stream_audio,
                             shot_prefix=f"stream-{role}-host",
                         )
                         sub["role"] = role
@@ -2821,6 +3572,7 @@ def main(argv: list[str] | None = None) -> int:
                     stream_codecs=stream_codecs,
                     stream_fullscreen=args.stream_fullscreen,
                     stream_parsec=args.stream_parsec,
+                    stream_audio=args.stream_audio,
                 )
             res["seconds"] = round(time.monotonic() - t0, 2)
             if not res.get("ok", True):
