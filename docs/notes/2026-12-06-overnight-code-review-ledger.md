@@ -59,3 +59,20 @@
 18. **`ServiceLedger` 4096 条上限与撤权预留（5A P1-3，高优先建议尽早讨论）**：当前账本达 4096 条后会拒绝新的 `EndGuest`/`SetRule` 撤权甚至导致启动写禁用声明失败；因涉及 Native+WASM 同步协议（`service_protocol.rs`），需设计带签名的压缩检查点或分页同步 + 撤权保留额度。
 19. **并发 ACL 编辑冲突收敛与 `admission_gate` 失效粒度（5A）**：并发编辑 `StaleRevision` 提示/重提机制，以及单服务 ACL 变更是否收窄失效范围而非推进全局路径版本。
 20. **NSH 重复外部分享草稿策略与登录自启（5B）**：已有未发草稿时二次分享是否提示替换/取消；Windows 登录自启（静默联网 vs 窗口唤起）的注册与验收归属。
+
+---
+
+## 三、双机实机回归验收与拦截的真机缺陷
+
+在完成全部 12 个切片审查与提交后，以 Release 模式重编 Windows `MioCube-Onboarding.exe` + `miocube_ffmpeg_bridge.dll` 并部署到 `MAIN ↔ LAPTOP` 执行真实双机回归（检测 `MAIN` 处于锁屏状态，按约定跳过锁屏敏感的 `clipboard` / `input`）：
+
+1. **实机捕获并修复 1 个隐蔽的 D3D11 运行时缺陷（跨 AMD AMF 与 NVIDIA NVENC 共现）**：
+   - **现象**：首次 `H.264` 串流正常，但在会话内切 `HEVC` 触发 `repeat_cached_frame()` 时，`ID3D11VideoDevice::CreateVideoProcessorInputView` 返回 `E_INVALIDARG (0x80070057)`，双方向均报 `被控设备采集或远控失败`。
+   - **根因**：`platform/windows-media/src/capture.rs` 的 `cached_frame` 与 `platform/windows-media/native/ffmpeg_bridge.c` 的跨显卡 `upload_texture` 仅绑定了 `D3D11_BIND_SHADER_RESOURCE`，违反 D3D11 Video Processor Input View 规范（仅 `SHADER_RESOURCE` 会被 `d3d11.dll` 拒绝，必须包含 `D3D11_BIND_RENDER_TARGET` 等许可标志）。
+   - **修复**：两处统一改为 `D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE`（并显式固定 `MipLevels=1 / ArraySize=1 / SampleDesc=1,0`），同步修复 `scripts/nsh_windows_ops.py` 的 `doctor` 零切路直连会话解析（`member-session` `pathDetails`）并补齐第 55 条 Python 运维单测。
+2. **最终实机双端回归全绿（`.artifacts/runs/win-e2e-20261207T011803Z-a80c25`，83.66s，`ok: true`，0 panic，0 切路抖动）**：
+   - **链路对称收敛**：`MAIN` 与 `LAPTOP` 均稳定锁定 `private-lan / udp / path 5`（`minRtt 3.13 / 3.15 ms`），`Ping #176` `7.3 ms`，`通道 1流` `183.96 Mbps`（`pathSwitches: 0`）。
+   - **文件分享**：`8 MiB` 目录树（含空子目录）+ 同名冲突重命名 ` (2).txt` 双端 SHA-256 逐字节一致（`1.93s`）。
+   - **双向三编码实时热切换**：`MAIN (RTX 5060) → LAPTOP`（`h264_nvenc → hevc_nvenc → av1_nvenc -> d3d11va`，RTT `8–12 ms`）与 `LAPTOP (AMD 780M) → MAIN`（`h264_amf → hevc_amf → av1_amf -> d3d11va`，解码及绘制 `0 ms`，RTT `8 ms`）全部在单次会话内热切换成功，且 `DesktopInput` 串流互斥暂停与关闭自动恢复均通过。
+   - **全量门禁与缓存**：7 步 `cargo_cache.py gate --with-windows` 16 秒全绿，55/55 Python 运维脚本单测通过；缓存收口至 `64.17 GiB`（磁盘剩余 `525.2 GiB`）。
+   - **待用户解锁 `MAIN` 后可随时补跑**：`python3 scripts/nsh_windows_e2e.py --pair main-laptop --scenario clipboard,input --screenshots`。

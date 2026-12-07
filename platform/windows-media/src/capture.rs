@@ -17,10 +17,11 @@ use windows::{
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
             Direct3D11::{
-                D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-                D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-                D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+                D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
+                D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice,
+                ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
             },
             Dxgi::{
                 Common::{
@@ -526,7 +527,9 @@ impl DesktopCapture {
     }
 
     /// GPU-copies the freshly acquired desktop texture into the lazily
-    /// allocated `DEFAULT`/`SHADER_RESOURCE` cache (zero CPU readback).
+    /// allocated `DEFAULT`/`RENDER_TARGET | SHADER_RESOURCE` cache (zero CPU
+    /// readback). D3D11 `CreateVideoProcessorInputView` rejects textures bound
+    /// solely as `SHADER_RESOURCE` with `E_INVALIDARG (0x80070057)`.
     unsafe fn update_cached_frame(
         &mut self,
         source: &ID3D11Texture2D,
@@ -534,8 +537,12 @@ impl DesktopCapture {
     ) -> io::Result<()> {
         unsafe {
             if self.cached_frame.is_none() {
+                desc.MipLevels = 1;
+                desc.ArraySize = 1;
+                desc.SampleDesc.Count = 1;
+                desc.SampleDesc.Quality = 0;
                 desc.Usage = D3D11_USAGE_DEFAULT;
-                desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+                desc.BindFlags = (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32;
                 desc.CPUAccessFlags = 0;
                 desc.MiscFlags = 0;
                 desc.Width = self.info.width;

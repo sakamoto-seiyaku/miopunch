@@ -73,6 +73,33 @@ class NshWindowsOpsTests(unittest.TestCase):
         self.assertEqual(summary["pathSwitches"], 1)
         self.assertEqual(summary["minRttUs"], 2100)
 
+    def test_summarize_link_log_lines_accepts_zero_switch_established_direct_session(self):
+        lines = [
+            json.dumps({
+                "event": "member-session",
+                "result": "established",
+                "peer": "peer-a",
+                "detail": {
+                    "paths": [{"id": "0", "kind": "direct", "selected": True, "rttUs": 5600}],
+                    "pathDetails": [{
+                        "pathId": "0",
+                        "kind": "direct",
+                        "selected": True,
+                        "transport": {"transport": "udp", "addressScope": "private-lan"},
+                        "stats": {"minRttUs": 3551, "rttUs": 5600},
+                    }],
+                },
+            }),
+        ]
+        summary = ops.summarize_link_log_lines(lines)
+        self.assertEqual(summary["selectedKind"], "direct")
+        self.assertEqual(summary["selectedPathId"], "0")
+        self.assertEqual(summary["addressScope"], "private-lan")
+        self.assertEqual(summary["transport"], "udp")
+        self.assertEqual(summary["pathSwitches"], 0)
+        self.assertEqual(summary["minRttUs"], 3551)
+        self.assertEqual(summary["rttUs"], 5600)
+
     def test_ui_helpers_and_json_parser(self):
         ps = ops.build_ui_helpers_ps()
         self.assertIn("TreeWalker]::RawViewWalker", ps)

@@ -1018,19 +1018,34 @@ def summarize_link_log_lines(lines: list[str]) -> dict:
                 min_rtt_us = stats.get("minRttUs")
             if stats.get("rttUs") is not None:
                 rtt_us = stats.get("rttUs")
-        elif isinstance(detail.get("paths"), list):
-            for p in detail["paths"]:
+        elif isinstance(detail.get("pathDetails"), list) or isinstance(detail.get("paths"), list):
+            candidates = (
+                detail.get("pathDetails")
+                if isinstance(detail.get("pathDetails"), list)
+                else detail.get("paths")
+            )
+            for p in candidates:
                 if isinstance(p, dict) and p.get("selected"):
                     selected_kind = p.get("kind") or selected_kind
-                    selected_path_id = p.get("pathId") or selected_path_id
-                    address_scope = p.get("addressScope") or address_scope
+                    selected_path_id = p.get("pathId") or p.get("id") or selected_path_id
                     if isinstance(p.get("transport"), dict):
-                        transport = p["transport"].get("transport") or transport
+                        t = p["transport"]
+                        transport = t.get("transport") or transport
+                        address_scope = (
+                            t.get("addressScope")
+                            or t.get("ipScope")
+                            or p.get("addressScope")
+                            or address_scope
+                        )
+                    elif p.get("addressScope"):
+                        address_scope = p.get("addressScope")
                     stats = p.get("stats") if isinstance(p.get("stats"), dict) else {}
                     if stats.get("minRttUs") is not None:
                         min_rtt_us = stats.get("minRttUs")
                     if stats.get("rttUs") is not None:
                         rtt_us = stats.get("rttUs")
+                    elif p.get("rttUs") is not None:
+                        rtt_us = p.get("rttUs")
     peer_count = len(peers_seen)
     return {
         "peersSeen": peer_count,
@@ -1064,7 +1079,7 @@ def evaluate_doctor_once(bindings: list[HostBinding]) -> dict:
                 data_dir=b.data_dir,
                 kind="link",
                 tail=200,
-                event_filter="member-path",
+                event_filter='"event":"member-',
                 pid=pid,
             )
         logs = {name: fut.result() for name, fut in log_futs.items()}

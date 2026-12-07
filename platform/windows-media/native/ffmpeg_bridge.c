@@ -496,7 +496,8 @@ static int ensure_cross_adapter_surfaces(MioEncoder *encoder, ID3D11Device *capt
         upload_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         upload_desc.SampleDesc.Count = 1;
         upload_desc.Usage = D3D11_USAGE_DEFAULT;
-        upload_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        /* CreateVideoProcessorInputView rejects SHADER_RESOURCE-only textures with E_INVALIDARG. */
+        upload_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
 
         HRESULT hr = ID3D11Device_CreateTexture2D(
             encoder_dev, &upload_desc, NULL, &encoder->upload_texture);
