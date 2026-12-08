@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify MioCube manifests, local tests, and cross-environment scenarios."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, redirect_stdout
 import json
 import os
@@ -137,9 +138,11 @@ def l1(args):
     return rust or nsh or node
 
 
-def browser_package(args, mode):
+def browser_package(args, mode, output=None):
     argv = [sys.executable, str(ROOT / "scripts/build_browser_client.py"), mode]
     if mode == "--if-needed":
+        if output is not None:
+            argv.extend(["--output", str(output)])
         if args.max_cache_gib is not None:
             argv.extend(["--max-cache-gib", str(args.max_cache_gib)])
         if args.jobs is not None:
@@ -160,24 +163,102 @@ def integration_suites(all_targets):
     return regular, rtc
 
 
+def integration_shards(suite, binary, output):
+    log = output / f"{suite}.list.log"
+    listing = subprocess.run([binary, "--list"], cwd=ROOT, capture_output=True,
+                             text=True, errors="replace")
+    log.write_text(listing.stdout + listing.stderr)
+    require(listing.returncode == 0, f"{suite} --list failed; see {log}")
+    modules = {}
+    for line in listing.stdout.splitlines():
+        name, sep, kind = line.rpartition(": ")
+        if sep and kind in ("test", "benchmark"):
+            module, nested, _ = name.partition("::")
+            modules.setdefault(module if nested else "<root>", []).append(name)
+    require(modules, f"{suite} listed no tests; see {log}")
+    return [(f"{suite}/{module}", binary, names, output / f"{suite}.{index}")
+            for index, (module, names) in enumerate(modules.items(), start=1)]
+
+
+def run_shard(name, binary, tests, logs):
+    stdout, stderr = Path(f"{logs}.stdout.log"), Path(f"{logs}.stderr.log")
+    # Exact names keep root tests and modules with similar names disjoint.
+    argv = [binary, "--exact", "--test-threads=2", *tests]
+
+    def run():
+        with stdout.open("w") as out, stderr.open("w") as err:
+            return subprocess.run(argv, cwd=ROOT, stdout=out, stderr=err).returncode
+
+    step = timed(name, run)
+    lines = stdout.read_text(errors="replace").splitlines() if stdout.is_file() else []
+    failed = [line.removeprefix("test ").removesuffix(" ... FAILED") for line in lines
+              if line.startswith("test ") and line.endswith(" ... FAILED")]
+    summary = next((line for line in reversed(lines) if line.startswith("test result: ")), "")
+    return step | {"summary": summary, "failedTests": failed, "stdout": str(stdout), "stderr": str(stderr)}
+
+
 def l2(args):
+    started = time.monotonic()
     if not check_manifests()[0]:
         return 1
     ensure_worktree_allowed(allow_worktree=args.allow_worktree_build)
-    wasm = browser_package(args, "--if-needed")
-    regular_exit = rtc_exit = 0
-    if not wasm:
-        regular, rtc = integration_suites(args.all_targets)
-        if not (regular or rtc):
-            raise RuntimeError("No integration suites found in tests/")
-        if regular:
-            regular_exit = cargo_test(args, ["--no-fail-fast", *regular], "verify-l2", threads=6)
-        if rtc:
-            rtc_exit = cargo_test(args, ["--no-fail-fast", "--features", "rtc-probe", *rtc], "verify-l2-rtc", threads=4)
-    crash_exit = cargo_test(args, ["--no-fail-fast", "--features", "replica-test-hooks",
-                                  "--test", "management_it"], "verify-l2-offline-replica",
-                            threads=6, test_filter="offline_replica")
-    return wasm or regular_exit or rtc_exit or crash_exit
+    regular, rtc = integration_suites(args.all_targets)
+    require(regular or rtc, "No integration suites found in tests/")
+    output = allocate_receipt_directory(label="verify-l2")
+    output.mkdir()
+
+    steps = [timed("browser-wasm", lambda: browser_package(args, "--if-needed", output / "browser-wasm"))]
+    binaries = {}
+
+    def build(label, selection, features):
+        binaries.update(build_executables(args, output / label, "test",
+                                          ["--no-run", *features, *selection],
+                                          "test", selection[1::2]))
+        return 0
+
+    for label, selection, features in (("regular", regular, ()), ("rtc", rtc, ("--features", "rtc-probe"))):
+        if selection:
+            steps.append(timed(f"build-{label}", lambda: build(label, selection, features)))
+
+    shards = []
+    for suite, binary in binaries.items():
+        try:
+            shards.extend(integration_shards(suite, binary, output))
+        except (OSError, RuntimeError) as error:
+            print(f"{suite}: {error}", file=sys.stderr)
+            steps.append({"name": f"list-{suite}", "passed": False, "exit": 1, "error": str(error)})
+
+    # Each libtest process can run two tests, on top of fixture I/O tasks.
+    workers = min(8, args.jobs or max(1, (os.cpu_count() or 1) // 2))
+    sweep_started = time.monotonic()
+    print(f"L2: {len(shards)} shards, up to {workers} processes, 2 test threads each", flush=True)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        # Start larger shards first so they don't dominate the tail of the sweep.
+        futures = [pool.submit(run_shard, *shard) for shard in sorted(shards, key=lambda shard: -len(shard[2]))]
+        for future in as_completed(futures):
+            step = future.result()
+            status = step["summary"] or f"exit {step['exit']}"
+            print(f"{step['name']}: {status} ({step['seconds']:.1f}s)", flush=True)
+            if not step["passed"]:
+                for name in step["failedTests"]:
+                    print(f"  FAILED: {name}")
+                print(f"  Logs: {step['stdout']}, {step['stderr']}", flush=True)
+        steps.extend(future.result() for future in futures)
+    sweep_seconds = round(time.monotonic() - sweep_started, 3)
+
+    steps.append(timed("offline-replica", lambda: cargo_run(
+        args, "test", ["--features", "replica-test-hooks", "--test", "management_it"],
+        label="verify-l2-offline-replica", output=output / "offline-replica",
+        test_args=["offline_replica", "--test-threads=6"],
+    )))
+    code = next((step["exit"] for step in steps if not step["passed"]), 0)
+    receipt = output / "receipt.json"
+    receipt.write_text(json.dumps({
+        "layer": "l2", "exit": code, "seconds": round(time.monotonic() - started, 3),
+        "shardSeconds": sweep_seconds, "steps": steps,
+    }, indent=2) + "\n")
+    print(f"L2 receipt: {receipt}")
+    return code
 
 
 def executable(value, hint):
@@ -206,7 +287,7 @@ def chromium_path():
 
 def build_executables(args, output, action, selection, kind, names):
     ensure_worktree_allowed(allow_worktree=args.allow_worktree_build)
-    if cargo_run(args, action, selection, label="verify-l3", output=output):
+    if cargo_run(args, action, selection, label=output.name, output=output):
         raise RuntimeError(f"build for {', '.join(names)} failed; see {output / 'receipt.json'}")
     paths = {}
     for artifact in cargo_artifacts(output / "cargo.jsonl"):
@@ -454,7 +535,7 @@ def main():
     manifest.add_argument("--dry-run", action="store_true", help="explicit read-only check (the default)")
     manifest.add_argument("--strict-patch-parity", action="store_true", help="compatibility flag; parity is always strict")
     layers = {"l1": l1, "l2": l2, "l3": l3}
-    help_text = {"l1": "run Rust library and Node unit tests", "l2": "refresh WASM and batch integration tests",
+    help_text = {"l1": "run Rust library and Node unit tests", "l2": "refresh WASM and run integration shards in parallel",
                  "l3": "run native/Chromium onboarding and Docker labs", "all": "run L1, L2, and L3 in order"}
     for name, description in help_text.items():
         layer = sub.add_parser(name, help=description)

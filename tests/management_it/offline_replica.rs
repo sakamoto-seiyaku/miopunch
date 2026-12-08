@@ -4,7 +4,7 @@ mod native_connections;
 
 use super::{create_local_node, join_local_node};
 
-use std::net::Ipv4Addr;
+use crate::common::bind_ipv4_loopback;
 use std::time::Duration;
 
 use iroh::{EndpointAddr, endpoint::Connection};
@@ -812,8 +812,8 @@ async fn unauthorized_records_and_private_material_are_excluded_from_served_repl
 
 async fn join(c: &mut NativeNetwork, path: &std::path::Path) -> NativeNetwork {
     let mut node = join_local_node(path, c.manual_invitation().unwrap()).await;
-    let ce = c.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
-    let ne = node.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
+    let ce = bind_ipv4_loopback(c, &[ADMISSION_REQUEST_ALPN]).await;
+    let ne = bind_ipv4_loopback(&node, &[ADMISSION_REQUEST_ALPN]).await;
     let (client, server) = native_connections::control_pair(&ne, &ce, ADMISSION_REQUEST_ALPN).await;
     let (request, served) = tokio::join!(
         node.request_manual_admission(&client),
@@ -843,9 +843,7 @@ async fn join(c: &mut NativeNetwork, path: &std::path::Path) -> NativeNetwork {
 async fn endpoint(node: &NativeNetwork) -> iroh::endpoint::RestrictedEndpoint {
     node.admission_gate()
         .register_protocol(REPLICA_ALPN, ProtocolScope::Member);
-    let endpoint = node.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
-    endpoint.set_alpns(vec![REPLICA_ALPN.to_vec()]);
-    endpoint
+    bind_ipv4_loopback(node, &[REPLICA_ALPN]).await
 }
 
 #[tokio::test]

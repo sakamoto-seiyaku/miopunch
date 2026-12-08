@@ -1,9 +1,9 @@
 //! Management through the public node, real admission, TLS/QUIC and durable replicas.
 #[path = "../support/native_connections.rs"]
 mod native_connections;
+use crate::common::bind_ipv4_loopback;
 use iroh::endpoint::RestrictedEndpoint;
 
-use std::net::Ipv4Addr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -41,8 +41,8 @@ async fn join(admin: &mut NativeNetwork, path: &Path) -> NativeNetwork {
     for peer in [&*admin, &node] {
         peer.save_resource_configuration(&resources).unwrap();
     }
-    let ae = admin.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
-    let ne = node.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
+    let ae = bind_ipv4_loopback(admin, &[ADMISSION_REQUEST_ALPN]).await;
+    let ne = bind_ipv4_loopback(&node, &[ADMISSION_REQUEST_ALPN]).await;
     let (client, server) = native_connections::control_pair(&ne, &ae, ADMISSION_REQUEST_ALPN).await;
     let (request, served) = tokio::join!(
         node.request_manual_admission(&client),
@@ -72,9 +72,7 @@ async fn join(admin: &mut NativeNetwork, path: &Path) -> NativeNetwork {
 async fn endpoint(node: &NativeNetwork) -> RestrictedEndpoint {
     node.admission_gate()
         .register_protocol(REPLICA_ALPN, ProtocolScope::Member);
-    let endpoint = node.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
-    endpoint.set_alpns(vec![REPLICA_ALPN.to_vec()]);
-    endpoint
+    bind_ipv4_loopback(node, &[REPLICA_ALPN]).await
 }
 
 async fn replicate(source: &NativeNetwork, receiver: &mut NativeNetwork) {
@@ -98,16 +96,13 @@ const BUSINESS: &[u8] = b"miopunch/revocation-business/1";
 async fn business_endpoint(node: &NativeNetwork) -> RestrictedEndpoint {
     node.admission_gate()
         .register_protocol(BUSINESS, ProtocolScope::Member);
-    let endpoint = node.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
     node.admission_gate()
         .register_protocol(REPLICA_ALPN, ProtocolScope::Member);
-    endpoint.set_alpns(vec![
-        BUSINESS.to_vec(),
-        ADMISSION_REQUEST_ALPN.to_vec(),
-        CONTROL_ALPN.to_vec(),
-        REPLICA_ALPN.to_vec(),
-    ]);
-    endpoint
+    bind_ipv4_loopback(
+        node,
+        &[BUSINESS, ADMISSION_REQUEST_ALPN, CONTROL_ALPN, REPLICA_ALPN],
+    )
+    .await
 }
 
 #[tokio::test]

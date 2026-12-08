@@ -87,12 +87,18 @@ async fn admit(admin: &mut NativeNetwork, directory: &std::path::Path) -> Native
     // Both admission endpoints use the fixture's local-only resource configuration.
     peer.save_resource_configuration(&admin.resource_configuration().unwrap())
         .unwrap();
+    let loopback = || {
+        iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+    };
     let server = admin
-        .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+        .bind_configured_endpoint_with(loopback())
         .await
         .unwrap();
     let client = peer
-        .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+        .bind_configured_endpoint_with(loopback())
         .await
         .unwrap();
     // Admission seeds the two identities before the maintained hosts start.
@@ -116,7 +122,10 @@ async fn admit(admin: &mut NativeNetwork, directory: &std::path::Path) -> Native
             AttemptContext::new(deadline, cancellation.clone()),
         ),
         async {
-            let incoming = server.endpoint().accept().await.unwrap();
+            let incoming = tokio::time::timeout_at(deadline, server.endpoint().accept())
+                .await
+                .expect("startup admission must reach the loopback server")
+                .unwrap();
             server_coordinator
                 .accept_control(
                     incoming,
@@ -218,14 +227,26 @@ pub(super) async fn startup_story(
     disable_contact: bool,
     maintain: impl AsyncFn(StartupEndpoint) -> MaintainedNetwork,
 ) {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        run_startup_story(with_rtc, disable_contact, maintain),
+    )
+    .await
+    .expect("local maintained-contact story must finish, including shutdown");
+}
+
+async fn run_startup_story(
+    with_rtc: bool,
+    disable_contact: bool,
+    maintain: impl AsyncFn(StartupEndpoint) -> MaintainedNetwork,
+) {
     let directory = tempfile::tempdir().unwrap();
     let broker =
         member_priority_broker::Broker::new(member_contact_observation::Events::default()).await;
     let mut receiver = NativeNetwork::create(directory.path().join("receiver"))
         .await
         .unwrap();
-    let mut config = receiver.resource_configuration().unwrap();
-    config.replacement = Some(vec![]);
+    let mut config = crate::common::local_custom_resource_config(vec![], true);
     receiver.save_resource_configuration(&config).unwrap();
     let caller = admit(&mut receiver, &directory.path().join("caller")).await;
     config.replacement = Some(vec![Resource {
