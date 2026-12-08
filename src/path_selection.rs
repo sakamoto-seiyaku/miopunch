@@ -1,4 +1,7 @@
 //! Connection quality and explicit preference within the already qualified paths.
+#[cfg(not(target_arch = "wasm32"))]
+pub use miocube_types::links::MemberPathKind;
+
 use iroh::endpoint::transports::{
     ConnectionPathSelector, FourTuple, PathSelection, PathSelectionContext, PathStatus,
 };
@@ -76,15 +79,6 @@ impl PathSelectionPolicy {
 pub(crate) struct CarrierClasses {
     direct: Arc<[u64]>,
     relay: Arc<[u64]>,
-}
-
-/// Kind of data carrier observed on a member session.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum MemberPathKind {
-    Direct,
-    Relay,
 }
 
 impl CarrierClasses {

@@ -11,7 +11,7 @@ crate-type = ["rlib"]
 
 [workspace]
 resolver = "2"
-members = ["browser-probe", "vendor/p2panda-auth", "vendor/p2panda-net", "tools/native", "platform/windows-media"]
+members = ["browser-probe", "crates/miocube-types", "vendor/p2panda-auth", "vendor/p2panda-net", "tools/native", "platform/windows-media"]
 default-members = ["."]
 exclude = ["vendor/iroh", "vendor/noq", "vendor/noq-proto", "vendor/netwatch", "vendor/portmapper"]
 
@@ -67,6 +67,7 @@ rcgen = "0.14.8"
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std"] }
 
 [dependencies]
+miocube-types = { path = "crates/miocube-types" }
 ring.workspace = true
 base64.workspace = true
 blake3.workspace = true

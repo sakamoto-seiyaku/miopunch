@@ -45,6 +45,7 @@ use super::{
     display_routing::{descriptor_name, pick_display},
     rate_control::{CongestionRateController, RateAction, TransportSample, tight_vbv_buffer_bits},
     windows_audio_host,
+    windows_media::media_codec,
     windows_control::{ActiveMonitor, STREAM_INPUT_MARKER},
     windows_evidence::{
         CapturePoint, QueuePoint, Timeline, attempt_directory, hardware_session, micros, write_json,
@@ -802,7 +803,7 @@ where
                     initial_settings.resolution_cap,
                 )?;
                 let mut active_codec = initial_settings.codec;
-                let mut media_codec: miocube_windows_media::Codec = active_codec.into();
+                let mut encoder_codec = media_codec(active_codec);
                 let clock = Instant::now();
                 let mut rate_ctrl = CongestionRateController::new(
                     initial_settings,
@@ -820,7 +821,7 @@ where
                      bitrate_kbps: u32|
                      -> io::Result<(E, EncoderParameters, String, bool)> {
                         let params = EncoderConfig::desktop_stream(
-                            target_codec.into(),
+                            media_codec(target_codec),
                             width,
                             height,
                             fps,
@@ -1036,7 +1037,7 @@ where
                             )?;
                             encoder = Some(reopened);
                             active_codec = applied_settings.codec;
-                            media_codec = active_codec.into();
+                            encoder_codec = media_codec(active_codec);
                             active_width = next_w;
                             active_height = next_h;
                             active_fps = next_fps;
@@ -1091,7 +1092,7 @@ where
                                 )?;
                                 encoder = Some(reopened);
                                 active_codec = updated.codec;
-                                media_codec = active_codec.into();
+                                encoder_codec = media_codec(active_codec);
                                 active_width = next_w;
                                 active_height = next_h;
                                 active_fps = next_fps;
@@ -1489,7 +1490,7 @@ where
                             continue;
                         }
                         let mut repeat_hit_full = false;
-                        for unit in map_encoded_video(media_codec, packets)?.frames {
+                        for unit in map_encoded_video(encoder_codec, packets)?.frames {
                             let time = u64::try_from(unit.pts_ms).map_err(io::Error::other)?;
                             let frame = Frame {
                                 sequence,

@@ -19,7 +19,7 @@ nsh-core = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1" }
 nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1" }
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "sync", "time"] }
 serde_json = "1.0.151"
-p2panda-auth = { path = "../../vendor/p2panda-auth" }
+miocube-types = { path = "../../crates/miocube-types" }
 qrcodegen = "=1.8.0"
 quircs = "=0.10.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

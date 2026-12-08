@@ -22,7 +22,7 @@ pub mod windows_share;
 #[cfg(any(windows, test))]
 pub(crate) mod windows_share_ipc;
 
-use miopunch_native_probe::device_operation::DeviceAction;
+use miocube_types::device::DeviceAction;
 use node::{Action, Snapshot, Stage, Worker, worker};
 use nsh_base::{button, input, theme};
 use nsh_core::{

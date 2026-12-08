@@ -2414,6 +2414,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "miocube-types"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "miocube-windows-media"
 version = "0.1.0"
 dependencies = [
@@ -2435,6 +2444,7 @@ dependencies = [
  "iroh",
  "iroh-base",
  "js-sys",
+ "miocube-types",
  "n0-future",
  "n0-watcher",
  "noq-udp",
@@ -2474,6 +2484,7 @@ dependencies = [
  "iroh-mdns-address-lookup",
  "iroh-relay",
  "jni 0.21.1",
+ "miocube-types",
  "miocube-windows-media",
  "n0-future",
  "n0-watcher",

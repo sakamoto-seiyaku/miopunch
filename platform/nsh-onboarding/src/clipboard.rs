@@ -184,7 +184,7 @@ impl Panel {
     }
 
     pub(crate) fn from_service_snapshot(
-        snapshot: &miopunch_native_probe::windows_service::user_protocol::ServiceClipboardSnapshot,
+        snapshot: &miocube_types::host_ipc::ServiceClipboardSnapshot,
         devices: &[crate::node::Device],
     ) -> Result<Self, ClientError> {
         let status: ClipboardStatus = serde_json::from_value(snapshot.clipboard_status.clone())?;

@@ -479,12 +479,10 @@ impl Controller {
     #[cfg(any(windows, test))]
     pub(crate) async fn perform_service(
         &mut self,
-        client: &miopunch_native_probe::windows_service::user_bridge::UserControlClient,
+        client: &dyn miocube_types::host_ipc::HostControl,
         action: Action,
     ) -> Result<(), ClientError> {
-        use miopunch_native_probe::windows_service::user_protocol::{
-            UserControlRequest, UserControlResponse,
-        };
+        use miocube_types::host_ipc::{FileReceiveFolderDto, UserControlRequest, UserControlResponse};
         let expect_ok = |resp: UserControlResponse| -> Result<(), ClientError> {
             match resp {
                 UserControlResponse::Ok | UserControlResponse::Message { .. } => Ok(()),
@@ -548,7 +546,7 @@ impl Controller {
             Action::SetReceiveFolder(folder) => {
                 let resp = client
                     .call(UserControlRequest::SetFileReceiveFolder {
-                        folder: miopunch_native_probe::windows_service::user_protocol::FileReceiveFolderDto::from(&folder),
+                        folder: FileReceiveFolderDto::from(&folder),
                     })
                     .await
                     .map_err(|e| ClientError::from(e.to_string()))?;
@@ -618,7 +616,7 @@ impl Controller {
     #[cfg(any(windows, test))]
     pub(crate) fn snapshot_from_service(
         &mut self,
-        dto: &miopunch_native_probe::windows_service::user_protocol::ServiceFilesSnapshot,
+        dto: &miocube_types::host_ipc::ServiceFilesSnapshot,
     ) -> Snapshot {
         let mut targets = dto.targets.clone();
         targets.sort_unstable();
@@ -1424,6 +1422,56 @@ fn open_saved_path(ui: Ui, task: String, open_parent: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_receive_actions_use_host_control_and_surface_host_errors() {
+        use miocube_types::host_ipc::{
+            HostControl, HostControlCall, UserControlRequest, UserControlResponse,
+        };
+
+        #[derive(Default)]
+        struct FakeHost(std::sync::Mutex<Vec<bool>>);
+
+        impl HostControl for FakeHost {
+            fn call(&self, request: UserControlRequest) -> HostControlCall<'_> {
+                let UserControlRequest::SetFilesEnabled { enabled } = request else {
+                    panic!("unexpected host request: {request:?}");
+                };
+                self.0.lock().unwrap().push(enabled);
+                Box::pin(async move {
+                    Ok(if enabled {
+                        UserControlResponse::Error {
+                            message: "folder unavailable".into(),
+                        }
+                    } else {
+                        UserControlResponse::Ok
+                    })
+                })
+            }
+
+            fn try_force_release_desktop_input(&self) -> bool {
+                panic!("file sharing must not issue an emergency desktop input release")
+            }
+        }
+
+        let host = FakeHost::default();
+        let mut controller = Controller::default();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let error = controller
+                    .perform_service(&host, Action::Receive(true))
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.to_string(), "无法开启文件接收：folder unavailable");
+                controller
+                    .perform_service(&host, Action::Receive(false))
+                    .await
+                    .unwrap();
+            });
+        assert_eq!(*host.0.lock().unwrap(), [true, false]);
+    }
 
     fn sample_task(id: &str, state: FileState, bytes: u64, size: u64) -> FileTaskStatus {
         FileTaskStatus {

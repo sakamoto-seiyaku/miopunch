@@ -31,13 +31,14 @@ use crate::{
 use super::{
     Codec, DisplayTopology, Frame, HostDisplayMode, KeyframeReason, PlaybackStatus, StreamIssue,
     StreamSettings, Viewer, ViewerEvent, ViewerInput, ViewerMediaEvent, ViewerPhase, ViewerVideo,
-    interrupted, retry_open,
+    interrupted, retry_open, stream_issue_from_error,
     viewer_input::HeldControls,
     viewer_prefs::{ViewerPrefs, ViewerPrefsStore},
     windows_audio_player::{self, ViewerAudioControls, ViewerAudioSource},
     windows_evidence::{
         DecodePoint, Sample, Timeline, attempt_directory, hardware_session, micros, write_json,
     },
+    windows_media::stream_codec,
     windows_view::{BgraFrame, ViewerWindow, WindowSignal},
 };
 
@@ -446,7 +447,7 @@ async fn play_product_with_source<P: WindowsVideoPresenter>(
     status.transition(
         ViewerPhase::Closed,
         None,
-        result.as_ref().err().map(StreamIssue::from_error),
+        result.as_ref().err().map(stream_issue_from_error),
     );
     result
 }
@@ -692,7 +693,7 @@ async fn play<P: WindowsVideoPresenter>(
                 Ok(viewer) => break viewer,
                 Err(error) => {
                     let switch_handoff_busy = phase == ViewerPhase::Switching
-                        && StreamIssue::from_error(&error) == StreamIssue::Busy;
+                        && stream_issue_from_error(&error) == StreamIssue::Busy;
                     let can_retry = (retry_open(&error) || switch_handoff_busy)
                         && ((!product && phase != ViewerPhase::Connecting)
                             || Instant::now() < deadline);
@@ -1097,7 +1098,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                 let info = decoder.hardware_session();
                 super::wire::validate_decoder(
                     active_codec,
-                    info.codec.into(),
+                    stream_codec(info.codec),
                     &info.implementation,
                     &info.hardware_frame_format,
                 )?;
@@ -1134,7 +1135,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                             let info = decoder.hardware_session();
                             super::wire::validate_decoder(
                                 active_codec,
-                                info.codec.into(),
+                                stream_codec(info.codec),
                                 &info.implementation,
                                 &info.hardware_frame_format,
                             )?;
@@ -1269,7 +1270,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                                 let info = decoder.hardware_session();
                                 super::wire::validate_decoder(
                                     active_codec,
-                                    info.codec.into(),
+                                    stream_codec(info.codec),
                                     &info.implementation,
                                     &info.hardware_frame_format,
                                 )?;
@@ -1321,7 +1322,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         let info = decoder.hardware_session();
                         super::wire::validate_decoder(
                             active_codec,
-                            info.codec.into(),
+                            stream_codec(info.codec),
                             &info.implementation,
                             &picture.hardware.format,
                         )?;

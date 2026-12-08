@@ -6,6 +6,7 @@ use crate::{
         ClientError, ClientInvitation, ClientStateSnapshot, ClientStatus, NativeClient,
     },
 };
+use miocube_types::{DigestId, EndpointAddress, NodeId, VerifyingKeyId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{fs::OpenOptions, io::Write};
@@ -50,23 +51,23 @@ pub enum Command {
     },
     #[cfg(feature = "nat-lab-test-hooks")]
     TestPingMemberPaths {
-        peer: iroh::EndpointId,
+        peer: NodeId,
         stable: usize,
         paths: [u32; 2],
     },
     TerminalEnvironments,
     TerminalCreate {
-        address: iroh::EndpointAddr,
+        address: EndpointAddress,
     },
     TerminalList {
-        address: iroh::EndpointAddr,
+        address: EndpointAddress,
     },
     TerminalEnd {
-        address: iroh::EndpointAddr,
+        address: EndpointAddress,
         workspace: String,
     },
     TerminalAttach {
-        address: iroh::EndpointAddr,
+        address: EndpointAddress,
         workspace: String,
         #[serde(default = "terminal_columns")]
         columns: u16,
@@ -89,7 +90,7 @@ pub enum Command {
         attachment: String,
     },
     WebSocketOpen {
-        address: iroh::EndpointAddr,
+        address: EndpointAddress,
         url: String,
         #[serde(default)]
         headers: Vec<(String, String)>,
@@ -107,7 +108,7 @@ pub enum Command {
         socket: String,
     },
     WebOpen {
-        address: iroh::EndpointAddr,
+        address: EndpointAddress,
         url: String,
         #[serde(default)]
         method: Option<String>,
@@ -117,7 +118,7 @@ pub enum Command {
         body: String,
     },
     WebBegin {
-        address: iroh::EndpointAddr,
+        address: EndpointAddress,
         url: String,
         #[serde(default)]
         method: Option<String>,
@@ -130,7 +131,7 @@ pub enum Command {
         job: String,
     },
     WebResponseBegin {
-        address: iroh::EndpointAddr,
+        address: EndpointAddress,
         url: String,
         #[serde(default)]
         method: Option<String>,
@@ -153,7 +154,7 @@ pub enum Command {
         protocol: crate::forwarding::Protocol,
     },
     ForwardStart {
-        address: iroh::EndpointAddr,
+        address: EndpointAddress,
         protocol: crate::forwarding::Protocol,
         target: std::net::SocketAddr,
         bind: std::net::SocketAddr,
@@ -173,12 +174,12 @@ pub enum Command {
     },
     ReplacementStatus,
     ReplacementComplete {
-        address: iroh::EndpointAddr,
+        address: EndpointAddress,
         receipt_path: String,
     },
     CustodyStatus,
     ManagementRecover {
-        address: iroh::EndpointAddr,
+        address: EndpointAddress,
     },
     ManagementRecoveryStatus,
     BeginAdmissionRotation {
@@ -200,44 +201,44 @@ pub enum Command {
         password_path: Option<String>,
     },
     CustodyPropose {
-        recipient: p2panda_core::VerifyingKey,
+        recipient: VerifyingKeyId,
     },
     CustodyAccept {
-        offer: p2panda_core::Hash,
+        offer: DigestId,
     },
     CustodyTransfer {
-        offer: p2panda_core::Hash,
-        address: iroh::EndpointAddr,
+        offer: DigestId,
+        address: EndpointAddress,
     },
     CustodyCheck {
         #[serde(default)]
-        addresses: Vec<iroh::EndpointAddr>,
+        addresses: Vec<EndpointAddress>,
     },
     CustodyStop {
-        check: p2panda_core::Hash,
+        check: DigestId,
         #[serde(default)]
         force_without_confirmed_copy: bool,
     },
     GenesisPropose {
         action: crate::device_operation::DeviceAction,
-        target: p2panda_core::VerifyingKey,
+        target: VerifyingKeyId,
     },
     DeviceOperations,
     GenesisConfirm {
-        operation: p2panda_core::Hash,
+        operation: DigestId,
         card_path: Option<String>,
         password_path: Option<String>,
     },
     GenesisRequest {
-        operation: p2panda_core::Hash,
-        address: iroh::EndpointAddr,
+        operation: DigestId,
+        address: EndpointAddress,
     },
     GenesisResult {
-        operation: p2panda_core::Hash,
-        address: iroh::EndpointAddr,
+        operation: DigestId,
+        address: EndpointAddress,
     },
     DeviceExecute {
-        operation: p2panda_core::Hash,
+        operation: DigestId,
     },
     ExportRecoveryCard {
         path: String,
@@ -316,7 +317,7 @@ pub enum Command {
         request_id: String,
     },
     Ping {
-        address: iroh::EndpointAddr,
+        address: EndpointAddress,
     },
     FilesEnable {
         directory: String,
@@ -325,29 +326,29 @@ pub enum Command {
     FilesStatus,
     ServiceStatus,
     ServiceRule {
-        provider: p2panda_core::VerifyingKey,
+        provider: VerifyingKeyId,
         service: crate::service_policy::Service,
-        previous: Option<p2panda_core::Hash>,
+        previous: Option<DigestId>,
         rule: crate::service_policy::ServiceRule,
     },
     ServiceSync {
-        address: iroh::EndpointAddr,
+        address: EndpointAddress,
     },
     CheckMembershipRemoval {
-        address: iroh::EndpointAddr,
+        address: EndpointAddress,
     },
     GuestIssue {
         #[serde(default)]
         service: Option<crate::service_policy::Service>,
         path: String,
-        provider: iroh::EndpointAddr,
+        provider: EndpointAddress,
         seconds: u64,
     },
     GuestRedeem,
     GuestStatus,
     GuestEnd,
     GuestRevoke {
-        invitation: p2panda_core::Hash,
+        invitation: DigestId,
     },
     FileApprove {
         task: String,
@@ -356,7 +357,7 @@ pub enum Command {
         task: String,
     },
     FileSend {
-        address: iroh::EndpointAddr,
+        address: EndpointAddress,
         path: String,
     },
     FileContinue {
@@ -374,16 +375,22 @@ pub enum Command {
         permanent: bool,
     },
     FileShareSend {
-        peer: iroh::EndpointId,
+        peer: NodeId,
         paths: Vec<std::path::PathBuf>,
     },
     FileSharesStatus,
     FileShareCancel {
         group: u64,
     },
-    FileAbandon { task: String },
-    FileClearPartial { task: String },
-    FileCheckResult { task: String },
+    FileAbandon {
+        task: String,
+    },
+    FileClearPartial {
+        task: String,
+    },
+    FileCheckResult {
+        task: String,
+    },
     FileCancel {
         task: String,
     },
@@ -485,6 +492,8 @@ fn admission_request_json(request: &AdmissionRequest, name: Option<&str>) -> Val
     )
 }
 pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, ClientError> {
+    use crate::protocol_types::{digest, endpoint_address, endpoint_id, verifying_key};
+
     match command {
         #[cfg(feature = "replica-test-hooks")]
         Command::InterruptAdmission { after } => {
@@ -579,15 +588,23 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             Ok(json!({"interrupted":client.test_interrupt_terminal_control(&attachment)}))
         }
         #[cfg(feature = "nat-lab-test-hooks")]
-        Command::TestPingMemberPaths { peer, stable, paths } => {
-            let connection = client.test_member_connection(peer).await?;
+        Command::TestPingMemberPaths {
+            peer,
+            stable,
+            paths,
+        } => {
+            let connection = client.test_member_connection(endpoint_id(peer)?).await?;
             if connection.stable_id() != stable || paths[0] == paths[1] {
                 return Err("expected two distinct paths on the original connection".into());
             }
             let candidates = connection.paths();
             let [first, second] = paths;
-            let first = candidates.get(first.into()).ok_or("fixture path is closed")?;
-            let second = candidates.get(second.into()).ok_or("fixture path is closed")?;
+            let first = candidates
+                .get(first.into())
+                .ok_or("fixture path is closed")?;
+            let second = candidates
+                .get(second.into())
+                .ok_or("fixture path is closed")?;
             let verified = [&first, &second];
             let mut sent = [0; 2];
             for (index, path) in verified.into_iter().enumerate() {
@@ -605,17 +622,26 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
         Command::TerminalEnvironments => client.terminal_environments().await,
         Command::TerminalCreate { address } => {
             client
-                .request_terminal(address, crate::terminal::TerminalRequest::Create)
+                .request_terminal(
+                    endpoint_address(address)?,
+                    crate::terminal::TerminalRequest::Create,
+                )
                 .await
         }
         Command::TerminalList { address } => {
             client
-                .request_terminal(address, crate::terminal::TerminalRequest::List)
+                .request_terminal(
+                    endpoint_address(address)?,
+                    crate::terminal::TerminalRequest::List,
+                )
                 .await
         }
         Command::TerminalEnd { address, workspace } => {
             client
-                .request_terminal(address, crate::terminal::TerminalRequest::End { workspace })
+                .request_terminal(
+                    endpoint_address(address)?,
+                    crate::terminal::TerminalRequest::End { workspace },
+                )
                 .await
         }
         Command::TerminalAttach {
@@ -625,7 +651,7 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             rows,
         } => {
             client
-                .attach_terminal(address, workspace, columns, rows)
+                .attach_terminal(endpoint_address(address)?, workspace, columns, rows)
                 .await
         }
         Command::TerminalSend {
@@ -664,7 +690,7 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             use base64::Engine;
             client
                 .begin_web_response(
-                    address,
+                    endpoint_address(address)?,
                     crate::web::WebRequest {
                         url,
                         method: method.unwrap_or_else(|| "GET".into()),
@@ -688,13 +714,19 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
                 headers,
                 body: base64::engine::general_purpose::STANDARD.decode(body)?,
             };
-            client.begin_web_request(address, request).await
+            client
+                .begin_web_request(endpoint_address(address)?, request)
+                .await
         }
         Command::WebSocketOpen {
             address,
             url,
             headers,
-        } => client.open_web_socket(address, url, headers).await,
+        } => {
+            client
+                .open_web_socket(endpoint_address(address)?, url, headers)
+                .await
+        }
         Command::WebSocketSend { socket, message } => {
             client.send_web_socket(&socket, message).await?;
             Ok(json!({"queued":true}))
@@ -720,7 +752,9 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
                 body: base64::engine::general_purpose::STANDARD.decode(body)?,
             };
             Ok(serde_json::to_value(
-                client.request_web(address, request).await?,
+                client
+                    .request_web(endpoint_address(address)?, request)
+                    .await?,
             )?)
         }
         Command::ForwardEnable { protocol, targets } => {
@@ -734,7 +768,7 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             bind,
         } => {
             client
-                .start_forwarding(address, protocol, target, bind)
+                .start_forwarding(endpoint_address(address)?, protocol, target, bind)
                 .await
         }
         Command::ForwardStop { task } => client.stop_forwarding(&task).await,
@@ -757,7 +791,9 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             address,
             receipt_path,
         } => {
-            let result = client.complete_node_replacement(address).await?;
+            let result = client
+                .complete_node_replacement(endpoint_address(address)?)
+                .await?;
             let bytes = serde_json::to_vec(&result["receipt"])?;
             if std::path::Path::new(&receipt_path).exists() {
                 if std::fs::read(&receipt_path)? != bytes {
@@ -769,7 +805,9 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             Ok(result)
         }
         Command::ManagementRecover { address } => {
-            client.restore_management_authority(address).await
+            client
+                .restore_management_authority(endpoint_address(address)?)
+                .await
         }
         Command::ManagementRecoveryStatus => client.management_recovery_status().await,
         Command::BeginAdmissionRotation {
@@ -798,12 +836,22 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             .await?
             .map_or(Value::Null, rotation_progress_json)),
         Command::CustodyStatus => client.credential_custody().await,
-        Command::CustodyPropose { recipient } => client.propose_credential_custody(recipient).await,
-        Command::CustodyAccept { offer } => client.accept_credential_custody(offer).await,
+        Command::CustodyPropose { recipient } => {
+            client
+                .propose_credential_custody(verifying_key(recipient)?)
+                .await
+        }
+        Command::CustodyAccept { offer } => client.accept_credential_custody(digest(offer)).await,
         Command::CustodyTransfer { offer, address } => {
-            client.transfer_credential_custody(offer, address).await
+            client
+                .transfer_credential_custody(digest(offer), endpoint_address(address)?)
+                .await
         }
         Command::CustodyCheck { addresses } => {
+            let addresses = addresses
+                .into_iter()
+                .map(endpoint_address)
+                .collect::<Result<_, _>>()?;
             client.check_other_credential_custodians(addresses).await
         }
         Command::CustodyStop {
@@ -811,11 +859,13 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             force_without_confirmed_copy,
         } => {
             client
-                .stop_credential_custody(check, force_without_confirmed_copy)
+                .stop_credential_custody(digest(check), force_without_confirmed_copy)
                 .await
         }
         Command::GenesisPropose { action, target } => {
-            client.propose_device_operation(action, target).await
+            client
+                .propose_device_operation(action, verifying_key(target)?)
+                .await
         }
         Command::DeviceOperations => client.device_operations().await,
         Command::GenesisConfirm {
@@ -825,19 +875,25 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
         } => {
             if let Some(card) = read_optional_recovery_card(card_path, password_path)? {
                 client
-                    .confirm_device_operation_offline(operation, &card)
+                    .confirm_device_operation_offline(digest(operation), &card)
                     .await
             } else {
-                client.confirm_device_operation(operation).await
+                client.confirm_device_operation(digest(operation)).await
             }
         }
         Command::GenesisRequest { operation, address } => {
-            client.request_device_confirmation(operation, address).await
+            client
+                .request_device_confirmation(digest(operation), endpoint_address(address)?)
+                .await
         }
         Command::GenesisResult { operation, address } => {
-            client.collect_device_result(operation, address).await
+            client
+                .collect_device_result(digest(operation), endpoint_address(address)?)
+                .await
         }
-        Command::DeviceExecute { operation } => client.execute_device_operation(operation).await,
+        Command::DeviceExecute { operation } => {
+            client.execute_device_operation(digest(operation)).await
+        }
         Command::ExportRecoveryCard {
             path,
             password_path,
@@ -1007,7 +1063,7 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             };
             Ok(json!({"stage":format!("{:?}",client.approve(&request).await?)}))
         }
-        Command::Ping { address } => client.ping(address).await,
+        Command::Ping { address } => client.ping(endpoint_address(address)?).await,
         Command::FilesEnable { directory } => {
             client.enable_files(directory).await?;
             Ok(json!({"enabled":client.files_enabled()}))
@@ -1029,11 +1085,14 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             previous,
             rule,
         } => Ok(
-            json!({"revision":client.set_service_rule(provider, service, previous, rule).await?,"saved_locally":true}),
+            json!({"revision":client.set_service_rule(verifying_key(provider)?, service, previous.map(digest), rule).await?,"saved_locally":true}),
         ),
-        Command::ServiceSync { address } => client.sync_services(address).await,
+        Command::ServiceSync { address } => client.sync_services(endpoint_address(address)?).await,
         Command::CheckMembershipRemoval { address } => {
-            let stage = match client.check_membership_removal(address).await {
+            let stage = match client
+                .check_membership_removal(endpoint_address(address)?)
+                .await
+            {
                 Ok(true) => "Removed",
                 Ok(false) => "NoNotice",
                 Err(error)
@@ -1058,7 +1117,7 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
                 .ok_or("invalid guest deadline")?;
             let invitation = client
                 .issue_service_guest(
-                    provider,
+                    endpoint_address(provider)?,
                     service.unwrap_or(crate::service_policy::Service::Files),
                     expires,
                 )
@@ -1068,13 +1127,13 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
         Command::GuestRedeem => client.redeem_guest().await,
         Command::GuestStatus => Ok(client.guest_status().await?.unwrap_or(Value::Null)),
         Command::GuestEnd => client.end_guest().await,
-        Command::GuestRevoke { invitation } => {
-            Ok(json!({"revision":client.revoke_guest(invitation).await?,"saved_locally":true}))
-        }
+        Command::GuestRevoke { invitation } => Ok(
+            json!({"revision":client.revoke_guest(digest(invitation)).await?,"saved_locally":true}),
+        ),
         Command::FileApprove { task } => Ok(json!({"approved":client.approve_file(&task)?})),
         Command::FileReject { task } => Ok(json!({"rejected":client.reject_file(&task)?})),
         Command::FileSend { address, path } => {
-            Ok(json!({"task":client.send_file(address,path).await?}))
+            Ok(json!({"task":client.send_file(endpoint_address(address)?,path).await?}))
         }
         Command::FileContinue { task, path } => {
             match path {
@@ -1089,13 +1148,17 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             Ok(json!({"cut":true}))
         }
         #[cfg(feature = "nat-lab-test-hooks")]
-        Command::FileCutAfter { name, after, permanent } => {
+        Command::FileCutAfter {
+            name,
+            after,
+            permanent,
+        } => {
             client.test_cut_file_after(name, after, permanent);
             Ok(json!({"armed":true}))
         }
         Command::FileShareSend { peer, paths } => {
             let selection = crate::native_client::OwnedFileSelection::open(paths).await?;
-            Ok(json!({"group":client.submit_share(peer, selection).await?}))
+            Ok(json!({"group":client.submit_share(endpoint_id(peer)?, selection).await?}))
         }
         Command::FileSharesStatus => Ok(json!({"groups":client.file_shares()})),
         Command::FileShareCancel { group } => {

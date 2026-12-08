@@ -2,6 +2,8 @@
 //! - Real paired `BusinessChannel` (`Channel1` / `Channel4`), surviving path upgrades/fallbacks
 //! - Ephemeral OS `TcpStream` physical baseline (`RawTcp1` / `RawTcp4`)
 
+pub use miocube_types::links::LinkThroughputMode;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -63,41 +65,6 @@ const MAX_CONTROL_MSG: usize = 4096;
 const CHUNK: Bytes = Bytes::from_static(&[0; 256 * 1024]);
 const MAX_IPS: usize = 8;
 const OK: u8 = 0;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LinkThroughputMode {
-    Channel1,
-    Channel4,
-    RawTcp1,
-    RawTcp4,
-}
-
-impl LinkThroughputMode {
-    pub fn streams(self) -> u8 {
-        match self {
-            Self::Channel1 | Self::RawTcp1 => 1,
-            Self::Channel4 | Self::RawTcp4 => 4,
-        }
-    }
-
-    pub fn is_raw_tcp(self) -> bool {
-        matches!(self, Self::RawTcp1 | Self::RawTcp4)
-    }
-
-    pub fn is_channel(self) -> bool {
-        matches!(self, Self::Channel1 | Self::Channel4)
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Channel1 => "channel-1",
-            Self::Channel4 => "channel-4",
-            Self::RawTcp1 => "raw-tcp-1",
-            Self::RawTcp4 => "raw-tcp-4",
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinkThroughputFailure {

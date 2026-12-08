@@ -111,7 +111,7 @@ impl UserControlBackend for MockControlBackend {
                         runtime,
                         stage: ServiceNodeStage::Ready,
                         node_id: Some(self.anchor.root.to_string()),
-                        network_anchor: Some(self.anchor),
+                        network_anchor: Some(self.anchor.into()),
                         display_name: Some("Service Host".to_owned()),
                         has_device_alias: true,
                         administrator: true,
@@ -120,7 +120,7 @@ impl UserControlBackend for MockControlBackend {
                         devices: Vec::new(),
                         requests: Vec::new(),
                         links: Some(MemberLinksDto {
-                            network: self.anchor,
+                            network: self.anchor.into(),
                             peers: Vec::new(),
                             member_data_relay_enabled: true,
                             member_data_relay_available: true,
@@ -193,14 +193,14 @@ impl UserControlBackend for MockControlBackend {
                 UserControlRequest::PingMember { .. } => UserControlResponse::PingResult {
                     ping: MemberPingDto {
                         request_id: 1,
-                        network: self.anchor,
+                        network: self.anchor.into(),
                         session_id: Some("sess-1".to_owned()),
                         total_time_us: 4_500,
                         response_time_us: Some(4_200),
                         failure: None,
                     },
                     links: MemberLinksDto {
-                        network: self.anchor,
+                        network: self.anchor.into(),
                         peers: Vec::new(),
                         member_data_relay_enabled: true,
                         member_data_relay_available: true,
