@@ -522,7 +522,7 @@ impl Controller {
         network: NetworkAnchor,
         peer: EndpointId,
     ) {
-        use miopunch_native_probe::windows_service::user_protocol::{
+        use miocube_types::host_ipc::{
             UserControlRequest, UserControlResponse,
         };
         let snapshot_seq = self.snapshot_seq.clone();
@@ -628,7 +628,7 @@ impl Controller {
         peer: EndpointId,
         mode: LinkThroughputMode,
     ) {
-        use miopunch_native_probe::windows_service::user_protocol::{
+        use miocube_types::host_ipc::{
             UserControlEvent, UserControlRequest, UserControlResponse,
         };
         let run_id = {
@@ -733,7 +733,7 @@ impl Controller {
         network: NetworkAnchor,
         peer: EndpointId,
     ) {
-        use miopunch_native_probe::windows_service::user_protocol::UserControlRequest;
+        use miocube_types::host_ipc::UserControlRequest;
         if let Some((_, handle)) = self.service_throughput_tasks.remove(&peer) {
             handle.abort();
         }

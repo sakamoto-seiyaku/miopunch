@@ -1,3 +1,5 @@
+pub use miocube_types::desktop_input::{DesktopInputEndReason, DesktopInputIssue};
+
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
@@ -152,29 +154,6 @@ pub struct DesktopInputStatus {
 
 pub type DesktopLayoutVersion = (u64, VerifyingKey);
 
-/// Local, path-free reasons suitable for status and exported diagnostics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DesktopInputEndReason {
-    ForceReleased,
-    Escape,
-    LocalInput,
-    SessionLocked,
-    Suspended,
-    DesktopStream,
-    DisplayChanged,
-    MotionBlocked,
-    AckTimeout,
-    Disconnected,
-    PeerReleased,
-    PeerRevoked,
-    Disabled,
-    LayoutChanged,
-    InputQueueFull,
-    Returned,
-    Closed,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DesktopDragStatus {
     #[default]
@@ -182,28 +161,6 @@ pub enum DesktopDragStatus {
     Hovering,
     Transferring(usize),
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DesktopInputIssue {
-    Unavailable,
-    PermissionDenied,
-    Busy,
-    LayoutChanged,
-    NoSharedEdge,
-    AmbiguousEdge,
-    DisplayChanged,
-    Transport,
-    InputQueueFull,
-}
-
-impl std::fmt::Display for DesktopInputIssue {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{self:?}")
-    }
-}
-
-impl std::error::Error for DesktopInputIssue {}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Settings {

@@ -2,6 +2,9 @@
 //!
 //! A request is a description, never a bearer or an elevation window. A signed
 //! approval binds its complete description to exactly one management record.
+
+pub use miocube_types::device::DeviceAction;
+
 use std::io;
 
 use p2panda_auth::{Access, GroupsExtensionArgs};
@@ -18,15 +21,6 @@ pub const DEVICE_ALPN: &[u8] = b"miopunch/device-management/1";
 /// A result-only scope remains usable after the initiator's own departure.
 pub const DEVICE_RESULT_ALPN: &[u8] = b"miopunch/device-result/1";
 pub const MAX_OPERATIONS: usize = 4096;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum DeviceAction {
-    AppointAdministrator,
-    DemoteAdministrator,
-    RemoveMember,
-    Leave,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

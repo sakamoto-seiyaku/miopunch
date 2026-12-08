@@ -43,6 +43,7 @@ pub mod genesis_recovery;
 pub mod irc_datagram;
 pub mod irc_transport;
 pub mod management_auth;
+pub mod protocol_types;
 pub mod management_recovery;
 pub mod management_recovery_wire;
 #[cfg(not(target_arch = "wasm32"))]

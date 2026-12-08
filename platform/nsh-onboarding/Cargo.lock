@@ -2670,17 +2670,26 @@ name = "miocube-onboarding"
 version = "0.1.0"
 dependencies = [
  "image",
+ "miocube-types",
  "miopunch-native-probe",
  "nsh-base",
  "nsh-core",
  "nsh-platform-android",
  "nsh-platform-windows",
- "p2panda-auth",
  "qrcodegen",
  "quircs",
  "serde_json",
  "tokio",
  "windows",
+]
+
+[[package]]
+name = "miocube-types"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2709,6 +2718,7 @@ dependencies = [
  "iroh-base",
  "iroh-relay",
  "jni 0.21.1",
+ "miocube-types",
  "miocube-windows-media",
  "n0-future",
  "n0-watcher",

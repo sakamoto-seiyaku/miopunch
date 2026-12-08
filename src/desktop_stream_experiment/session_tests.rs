@@ -60,14 +60,14 @@ fn desktop_stream_retries_wrapped_member_transport_drops_but_not_rejections() {
 #[test]
 fn desktop_stream_no_display_is_a_distinct_diagnostic_not_a_timeout() {
     let missing = io::Error::new(io::ErrorKind::NotFound, "no display");
-    assert_eq!(StreamIssue::from_io(&missing), StreamIssue::NoDisplay);
+    assert_eq!(stream_issue_from_io(&missing), StreamIssue::NoDisplay);
     assert_eq!(
         issue_to_io(StreamIssue::NoDisplay, "x".into()).kind(),
         io::ErrorKind::NotFound
     );
     let remote = remote_stream_error(ReadError::Reset(STOP_NO_DISPLAY.into()).into());
     assert_eq!(
-        StreamIssue::from_error(&remote.into()),
+        stream_issue_from_error(&remote.into()),
         StreamIssue::NoDisplay
     );
     assert_ne!(StreamIssue::NoDisplay, StreamIssue::Interrupted);
@@ -271,7 +271,7 @@ async fn refused(viewer: &NativeClient, host: &NativeClient, issue: StreamIssue)
     else {
         panic!("desktop stream unexpectedly opened")
     };
-    assert_eq!(StreamIssue::from_error(&error), issue, "{error}");
+    assert_eq!(stream_issue_from_error(&error), issue, "{error}");
 }
 
 #[tokio::test]
@@ -433,7 +433,7 @@ async fn desktop_stream_product_rules_and_fresh_epochs_on_admitted_member_nodes(
                 .unwrap();
             assert_eq!(observation(&mut events).await, Observed::Released);
             assert_eq!(
-                StreamIssue::from_io(&video.next().await.unwrap_err()),
+                stream_issue_from_io(&video.next().await.unwrap_err()),
                 StreamIssue::Denied
             );
             refused(&viewer, &host, StreamIssue::Denied).await;
@@ -530,7 +530,7 @@ async fn desktop_stream_persists_master_toggle_and_allowlist_across_host_restart
         .unwrap();
     assert_eq!(observation(&mut events).await, Observed::Released);
     assert_eq!(
-        StreamIssue::from_io(&video.next().await.unwrap_err()),
+        stream_issue_from_io(&video.next().await.unwrap_err()),
         StreamIssue::Denied
     );
     drop(live);

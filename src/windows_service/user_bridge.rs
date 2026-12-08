@@ -52,14 +52,14 @@ use super::{
     },
     leases::{ConnectionLeaseGuard, LeaseAcquireError, LeaseKind, LeaseRegistry},
     user_protocol::{
-        DesktopInputStatusDto, DesktopStreamHostStatusDto, FileReceiveFolderDto,
-        FileShareStatusDto, FileTaskStatusDto, MAX_PENDING_USER_RPCS, MemberLinksDto,
-        MemberPingDto, MemberRoleDto, ServiceClipboardSnapshot, ServiceDeviceDto,
-        ServiceDiagnosticsSnapshot, ServiceFilesSnapshot, ServiceJoinRequestDto, ServiceNodeStage,
-        ServiceRuntimeSnapshot, ServiceUiSnapshot, ThroughputResultDto, ThroughputSampleDto,
-        USER_CONTROL_EVENT_CAPACITY, USER_VIEWER_AUDIO_CAPACITY, USER_VIEWER_CONTROL_CAPACITY,
-        USER_VIEWER_VIDEO_CAPACITY, UserControlEnvelope, UserControlEvent, UserControlRequest,
-        UserControlResponse, UserControlServerMessage, UserViewerClientMessage, UserViewerOpenInfo,
+        DesktopInputStatusDto, FileReceiveFolderDto, FileShareStatusDto, FileTaskStatusDto,
+        MAX_PENDING_USER_RPCS, MemberLinksDto, MemberPingDto, MemberRoleDto,
+        ServiceClipboardSnapshot, ServiceDeviceDto, ServiceDiagnosticsSnapshot,
+        ServiceFilesSnapshot, ServiceJoinRequestDto, ServiceNodeStage, ServiceRuntimeSnapshot,
+        ServiceUiSnapshot, ThroughputResultDto, ThroughputSampleDto, USER_CONTROL_EVENT_CAPACITY,
+        USER_VIEWER_AUDIO_CAPACITY, USER_VIEWER_CONTROL_CAPACITY, USER_VIEWER_VIDEO_CAPACITY,
+        UserControlEnvelope, UserControlEvent, UserControlRequest, UserControlResponse,
+        UserControlServerMessage, UserViewerClientMessage, UserViewerOpenInfo,
         UserViewerServerMessage, format_admission_request_id, map_admission_stage,
     },
 };
@@ -628,7 +628,7 @@ impl ServiceNodeHost {
         };
 
         let desktop_input = Some(DesktopInputStatusDto::from(&client.desktop_input_status()));
-        let desktop_stream = Some(DesktopStreamHostStatusDto::from_status(
+        let desktop_stream = Some(super::user_protocol::desktop_stream_host_status(
             &client.desktop_stream_status(),
             self.agent_hub.host_mute_enabled(),
         ));
@@ -644,7 +644,7 @@ impl ServiceNodeHost {
             runtime,
             stage,
             node_id: Some(self_id.to_string()),
-            network_anchor: Some(status.node.anchor),
+            network_anchor: Some(status.node.anchor.into()),
             display_name: status.display_name,
             has_device_alias: status.has_device_alias,
             administrator,
@@ -1606,6 +1606,18 @@ impl UserControlBackend for ServiceNodeHost {
                             }
                         },
                         None => None,
+                    };
+                    let placements = match placements
+                        .into_iter()
+                        .map(crate::desktop_input::Placement::try_from)
+                        .collect::<Result<Vec<_>, _>>()
+                    {
+                        Ok(placements) => placements,
+                        Err(err) => {
+                            return UserControlResponse::Error {
+                                message: err.to_string(),
+                            };
+                        }
                     };
                     match client
                         .save_desktop_input_layout(placements, parsed_version)
@@ -3322,6 +3334,16 @@ pub struct UserControlClient {
     events_tx: broadcast::Sender<UserControlEvent>,
     closed: Arc<AtomicBool>,
     cancel: CancellationToken,
+}
+
+impl miocube_types::host_ipc::HostControl for UserControlClient {
+    fn call(&self, request: UserControlRequest) -> miocube_types::host_ipc::HostControlCall<'_> {
+        Box::pin(async move { UserControlClient::call(self, request).await.map_err(Into::into) })
+    }
+
+    fn try_force_release_desktop_input(&self) -> bool {
+        UserControlClient::try_force_release_desktop_input(self)
+    }
 }
 
 impl UserControlClient {

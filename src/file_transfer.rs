@@ -1,5 +1,8 @@
 //! Shared bounded file protocol and task state. Platform adapters own actual
 //! sources and saves; a successful receipt is emitted only after `save` returns.
+
+pub use miocube_types::files::{FileError, FileReceipt};
+
 use std::{
     collections::VecDeque,
     future::Future,
@@ -69,45 +72,6 @@ pub(crate) fn legacy_stop(code: u64, reason: &[u8]) -> (iroh::endpoint::VarInt, 
         6 => (1u32.into(), b"file rejected"),
         _ => (iroh::endpoint::VarInt::from_u64(code).unwrap(), reason),
     }
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, thiserror::Error)]
-#[serde(rename_all = "snake_case")]
-pub enum FileError {
-    #[error("cancelled")]
-    Cancelled,
-    #[error("access_revoked")]
-    AccessRevoked,
-    #[error("service_disabled")]
-    ServiceDisabled,
-    #[error("busy")]
-    Busy,
-    #[error("source_failed")]
-    SourceFailed,
-    #[error("save_failed")]
-    SaveFailed,
-    #[error("invalid_file")]
-    InvalidFile,
-    #[error("destination already exists")]
-    NameConflict,
-    #[error("directory transfer is unsupported")]
-    UnsupportedDirectory,
-    #[error("integrity_mismatch")]
-    IntegrityMismatch,
-    #[error("interrupted")]
-    Interrupted,
-    #[error("paused")]
-    Paused,
-    #[error("not_sent")]
-    NotSent,
-    #[error("result_unconfirmed")]
-    ResultUnconfirmed,
-    #[error("rejected")]
-    Rejected,
-    #[error("restart_required")]
-    RestartRequired,
-    #[error("unknown_task")]
-    UnknownTask,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -235,14 +199,6 @@ fn valid_saved_name(original: &str, saved: &str) -> bool {
                 limit <= MAX_BASENAME
                     && collision_name(original, sequence, limit, units).as_deref() == Some(saved)
             })
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct FileReceipt {
-    pub id: String,
-    pub size: u64,
-    pub sha256: String,
-    pub saved_name: String,
 }
 
 #[derive(Serialize, Deserialize)]

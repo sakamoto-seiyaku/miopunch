@@ -17,6 +17,7 @@ name = "browser_executor"
 crate-type = ["cdylib"]
 
 [dependencies]
+miocube-types = { path = "../crates/miocube-types" }
 ring = "=0.17.14"
 base64 = "=0.22.1"
 iroh = { version = "=1.6.0", default-features = false, features = ["tls-ring", "unstable-custom-transports"] }

@@ -231,23 +231,19 @@ impl WindowsMedia {
     }
 }
 
-impl From<Codec> for miocube_windows_media::Codec {
-    fn from(codec: Codec) -> Self {
-        match codec {
-            Codec::H264 => Self::H264,
-            Codec::Hevc => Self::Hevc,
-            Codec::Av1 => Self::Av1,
-        }
+pub(super) fn media_codec(codec: Codec) -> miocube_windows_media::Codec {
+    match codec {
+        Codec::H264 => miocube_windows_media::Codec::H264,
+        Codec::Hevc => miocube_windows_media::Codec::Hevc,
+        Codec::Av1 => miocube_windows_media::Codec::Av1,
     }
 }
 
-impl From<miocube_windows_media::Codec> for Codec {
-    fn from(codec: miocube_windows_media::Codec) -> Self {
-        match codec {
-            miocube_windows_media::Codec::H264 => Self::H264,
-            miocube_windows_media::Codec::Hevc => Self::Hevc,
-            miocube_windows_media::Codec::Av1 => Self::Av1,
-        }
+pub(super) fn stream_codec(codec: miocube_windows_media::Codec) -> Codec {
+    match codec {
+        miocube_windows_media::Codec::H264 => Codec::H264,
+        miocube_windows_media::Codec::Hevc => Codec::Hevc,
+        miocube_windows_media::Codec::Av1 => Codec::Av1,
     }
 }
 
@@ -274,7 +270,7 @@ impl WindowsVideoPresenter for HwPresenter {
     type Decoder = HwZeroCopyDecoder;
 
     fn open_decoder(&self, codec: Codec) -> io::Result<Self::Decoder> {
-        HwPresenter::open_decoder(self, codec.into())
+        HwPresenter::open_decoder(self, media_codec(codec))
     }
 
     fn resize(&mut self, width: u32, height: u32) -> io::Result<()> {

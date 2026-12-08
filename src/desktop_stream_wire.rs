@@ -33,8 +33,12 @@ pub const AUDIO_RESET_DEVICE_CHANGED: u32 = 0x23;
 /// plus the JSON envelope, below this 384 KiB bounded ceiling.
 pub(crate) const HOST_CONTROL_BYTES: usize = 384 * 1024;
 pub(crate) const MAX_MEDIA_FRAME_BYTES: usize = 4 * 1024 * 1024;
-pub(crate) const MAX_STREAM_WIDTH: u32 = 3840;
-pub(crate) const MAX_STREAM_HEIGHT: u32 = 2160;
+pub use miocube_types::desktop_stream::{
+    AudioHostState, AudioResetReason, Codec, CtrlAltDelOutcome, DisplayDescriptor, DisplayTopology,
+    EncodeResolutionCap, EncoderBackend, HostDisplayMode, KeyframeReason, MaxBitrate,
+    MediaResetReason, MouseButton, StreamIssue, StreamSettings, TargetFps,
+};
+use miocube_types::desktop_stream::{MAX_STREAM_HEIGHT, MAX_STREAM_WIDTH};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ReadySession {
@@ -98,309 +102,6 @@ pub(crate) fn validate_stream_size(width: u32, height: u32) -> io::Result<(u32, 
     Ok((width, height))
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[repr(u8)]
-pub enum Codec {
-    H264 = 1,
-    Hevc = 2,
-    Av1 = 3,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[repr(u8)]
-pub enum EncoderBackend {
-    Amf = 1,
-    Nvenc = 2,
-    Qsv = 3,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MouseButton {
-    Left,
-    Middle,
-    Right,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StreamIssue {
-    Denied,
-    Busy,
-    Interrupted,
-    Hardware,
-    InvalidMedia,
-    HostFailed,
-    Connection,
-    Window,
-    /// The host has no active unrotated SDR display to capture.
-    NoDisplay,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum KeyframeReason {
-    SequenceGap,
-    DecoderError,
-    EpochMismatch,
-    Explicit,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MediaResetReason {
-    SendBacklog,
-    KeyframeRequested,
-    SettingsChanged,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DisplayDescriptor {
-    /// Stable host display id (trailing number of the GDI name, e.g. 2 for DISPLAY2).
-    pub id: u32,
-    pub name: String,
-    pub width: u32,
-    pub height: u32,
-    #[serde(default)]
-    pub refresh_hz: u32,
-    /// Physical desktop-rectangle origin (may be negative).
-    #[serde(default)]
-    pub origin_x: i32,
-    #[serde(default)]
-    pub origin_y: i32,
-    pub primary: bool,
-    /// Windows GDI device name used for display-mode changes.
-    #[serde(default)]
-    pub device_name: String,
-}
-
-/// Host display topology advertised in `HostReady` and `HostControl::DisplaysUpdated`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DisplayTopology {
-    pub displays: Vec<DisplayDescriptor>,
-    pub active_display_id: Option<u32>,
-    pub mode_notice: Option<String>,
-}
-
-/// Host display mode, independent from `EncodeResolutionCap`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HostDisplayMode {
-    /// Keep the host's physical resolution; only GPU-scale the encode.
-    #[default]
-    KeepHost,
-    /// Switch the captured host display to the closest mode not larger than the
-    /// viewer window's physical monitor.
-    UseClient,
-}
-
-impl HostDisplayMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::KeepHost => "保持主机",
-            Self::UseClient => "跟随观看端",
-        }
-    }
-
-    pub fn toggled(self) -> Self {
-        match self {
-            Self::KeepHost => Self::UseClient,
-            Self::UseClient => Self::KeepHost,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EncodeResolutionCap {
-    #[default]
-    Original,
-    P1440,
-    P1080,
-    P720,
-}
-
-impl EncodeResolutionCap {
-    pub fn max_dimensions(self) -> (u32, u32) {
-        match self {
-            Self::Original => (MAX_STREAM_WIDTH, MAX_STREAM_HEIGHT),
-            Self::P1440 => (2560, 1440),
-            Self::P1080 => (1920, 1080),
-            Self::P720 => (1280, 720),
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Original => "Original",
-            Self::P1440 => "1440p",
-            Self::P1080 => "1080p",
-            Self::P720 => "720p",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TargetFps {
-    Fps30,
-    #[default]
-    Fps60,
-    Fps120,
-}
-
-impl TargetFps {
-    pub fn as_u16(self) -> u16 {
-        match self {
-            Self::Fps30 => 30,
-            Self::Fps60 => 60,
-            Self::Fps120 => 120,
-        }
-    }
-
-    pub fn as_u32(self) -> u32 {
-        u32::from(self.as_u16())
-    }
-
-    pub fn from_u16(fps: u16) -> Option<Self> {
-        match fps {
-            30 => Some(Self::Fps30),
-            60 => Some(Self::Fps60),
-            120 => Some(Self::Fps120),
-            _ => None,
-        }
-    }
-
-    pub fn step_down(self) -> Option<Self> {
-        match self {
-            Self::Fps120 => Some(Self::Fps60),
-            Self::Fps60 => Some(Self::Fps30),
-            Self::Fps30 => None,
-        }
-    }
-
-    pub fn step_up(self) -> Option<Self> {
-        match self {
-            Self::Fps30 => Some(Self::Fps60),
-            Self::Fps60 => Some(Self::Fps120),
-            Self::Fps120 => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MaxBitrate {
-    Auto,
-    Mbps3,
-    Mbps5,
-    #[default]
-    Mbps10,
-    Mbps20,
-    Mbps30,
-    Mbps50,
-}
-
-impl MaxBitrate {
-    pub fn cap_kbps(self) -> Option<u32> {
-        match self {
-            Self::Auto => None,
-            Self::Mbps3 => Some(3_000),
-            Self::Mbps5 => Some(5_000),
-            Self::Mbps10 => Some(10_000),
-            Self::Mbps20 => Some(20_000),
-            Self::Mbps30 => Some(30_000),
-            Self::Mbps50 => Some(50_000),
-        }
-    }
-}
-
-fn default_audio_enabled() -> bool {
-    true
-}
-
-/// Host audio capture capability / live status reported in `HostReady` and
-/// `HostControl::AudioState`. Audio degradation or unavailability never
-/// disrupts video or input.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AudioHostState {
-    /// Host has no active audio capture (no output device, unattached, or init failed).
-    #[default]
-    Unavailable,
-    /// Active via process-tree loopback (supports local host speaker mute).
-    ProcessLoopback,
-    /// Active via endpoint loopback fallback (local host speaker mute unavailable).
-    EndpointLoopbackNoMute,
-    /// Paused because viewer disabled audio (`audio_enabled == false`).
-    DisabledByViewer,
-}
-
-/// Reason a host-side resettable audio stream advanced its `audio_epoch`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AudioResetReason {
-    /// Audio QUIC stream exceeded its 150 ms send backlog budget or errored.
-    SendBacklog,
-    /// Viewer toggled `audio_enabled` from `false` back to `true`.
-    ViewerResumed,
-    /// Host audio output device changed or recovered mid-session.
-    DeviceChanged,
-}
-
-/// Viewer-selected streaming profile carried in `ClientHello` and live
-/// `ViewerControl::UpdateSettings`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct StreamSettings {
-    pub codec: Codec,
-    #[serde(default)]
-    pub resolution_cap: EncodeResolutionCap,
-    #[serde(default)]
-    pub target_fps: TargetFps,
-    #[serde(default)]
-    pub max_bitrate: MaxBitrate,
-    #[serde(default)]
-    pub host_display_mode: HostDisplayMode,
-    /// Requested host display id; `None` selects the primary display.
-    #[serde(default)]
-    pub display_id: Option<u32>,
-    /// Viewer window's physical monitor size, used by `HostDisplayMode::UseClient`.
-    #[serde(default)]
-    pub client_monitor_size: Option<(u32, u32)>,
-    /// Parsec-style Constant FPS (`恒定帧率`): repeat the last desktop frame
-    /// on the GPU when nothing changed so a static desktop still encodes at
-    /// the target rate. Off by default; hot-applied without a media reset.
-    #[serde(default)]
-    pub constant_fps: bool,
-    /// Whether the viewer wants the host's desktop audio stream (`true` by default).
-    #[serde(default = "default_audio_enabled")]
-    pub audio_enabled: bool,
-}
-
-impl StreamSettings {
-    pub fn with_codec(codec: Codec) -> Self {
-        Self {
-            codec,
-            resolution_cap: EncodeResolutionCap::default(),
-            target_fps: TargetFps::default(),
-            max_bitrate: MaxBitrate::default(),
-            host_display_mode: HostDisplayMode::default(),
-            display_id: None,
-            client_monitor_size: None,
-            constant_fps: false,
-            audio_enabled: true,
-        }
-    }
-}
-
-impl Default for StreamSettings {
-    fn default() -> Self {
-        Self::with_codec(Codec::Av1)
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ClientHello {
     pub version: u16,
@@ -422,6 +123,10 @@ pub struct ClientHello {
     pub constant_fps: bool,
     #[serde(default = "default_audio_enabled")]
     pub audio_enabled: bool,
+}
+
+fn default_audio_enabled() -> bool {
+    true
 }
 
 impl ClientHello {
@@ -533,19 +238,6 @@ impl HostControl {
             clear_shape: update.clear_shape,
         }
     }
-}
-
-/// Non-fatal outcome of a viewer `SendCtrlAltDel` request on the host.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CtrlAltDelOutcome {
-    /// `SendSAS(FALSE)` succeeded (or was dispatched by the Session 0 Host service).
-    Sent,
-    /// Blocked by Windows policy (`SoftwareSASGeneration` missing/disabled) or
-    /// running in unprivileged standalone mode without the Host service.
-    PolicyBlocked,
-    /// Host platform or current runtime does not support SAS dispatch.
-    Unavailable,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -808,68 +500,6 @@ impl AudioFrame {
             return Err(invalid("desktop audio frame payload length out of range"));
         }
         Ok((seq, timestamp_us, flags, length))
-    }
-}
-
-impl EncoderBackend {
-    pub fn from_wire(value: u8) -> Option<Self> {
-        match value {
-            1 => Some(Self::Amf),
-            2 => Some(Self::Nvenc),
-            3 => Some(Self::Qsv),
-            _ => None,
-        }
-    }
-
-    pub fn implementation_name(self, codec: Codec) -> &'static str {
-        match (self, codec) {
-            (Self::Amf, Codec::H264) => "h264_amf",
-            (Self::Amf, Codec::Hevc) => "hevc_amf",
-            (Self::Amf, Codec::Av1) => "av1_amf",
-            (Self::Nvenc, Codec::H264) => "h264_nvenc",
-            (Self::Nvenc, Codec::Hevc) => "hevc_nvenc",
-            (Self::Nvenc, Codec::Av1) => "av1_nvenc",
-            (Self::Qsv, Codec::H264) => "h264_qsv",
-            (Self::Qsv, Codec::Hevc) => "hevc_qsv",
-            (Self::Qsv, Codec::Av1) => "av1_qsv",
-        }
-    }
-}
-
-impl Codec {
-    pub fn from_wire(value: u8) -> Option<Self> {
-        match value {
-            1 => Some(Self::H264),
-            2 => Some(Self::Hevc),
-            3 => Some(Self::Av1),
-            _ => None,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::H264 => "H.264",
-            Self::Hevc => "HEVC",
-            Self::Av1 => "AV1",
-        }
-    }
-
-    pub fn hardware_encoder_name(self) -> &'static str {
-        EncoderBackend::Amf.implementation_name(self)
-    }
-
-    pub fn hardware_encoder_backend(self, implementation: &str) -> Option<EncoderBackend> {
-        [EncoderBackend::Amf, EncoderBackend::Nvenc, EncoderBackend::Qsv]
-            .into_iter()
-            .find(|backend| backend.implementation_name(self) == implementation)
-    }
-
-    pub fn hardware_decoder_name(self) -> &'static str {
-        match self {
-            Self::H264 => "h264/d3d11va",
-            Self::Hevc => "hevc/d3d11va",
-            Self::Av1 => "av1/d3d11va",
-        }
     }
 }
 

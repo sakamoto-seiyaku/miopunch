@@ -7,20 +7,17 @@ use miopunch_native_probe::{
     manual_admission::{AdmissionRequest, AdmissionStage},
     native_client::{ClientError, ClientInvitation, DeviceAlias, NativeClient},
     native_pairing::NativePairing,
-    windows_service::{
-        config::ServiceConfig,
-        user_bridge::UserControlClient,
-        user_protocol::{
-            ServiceNodeStage, ServiceUiSnapshot, UserControlRequest, UserControlResponse,
-        },
-    },
+    windows_service::{config::ServiceConfig, user_bridge::UserControlClient},
 };
 #[cfg(any(windows, test))]
 use miopunch_native_probe::{
     management_auth::NetworkAnchor,
     native_client::{EndpointId, LinkThroughputMode, OwnedFileSelection},
 };
-use p2panda_auth::Access;
+use miocube_types::{
+    MemberAccess,
+    host_ipc::{ServiceNodeStage, ServiceUiSnapshot, UserControlRequest, UserControlResponse},
+};
 use std::{
     net::Ipv4Addr,
     path::PathBuf,
@@ -1252,7 +1249,7 @@ impl Controller {
                 if matches!(action, crate::shares::Action::Clear(_)) {
                     self.cancel_pending_selection();
                 }
-                self.shares.perform_service(&control, action).await?;
+                self.shares.perform_service(control.as_ref(), action).await?;
             }
             #[cfg(windows)]
             Action::ExternalShare(_selection, done) => {
@@ -1262,13 +1259,13 @@ impl Controller {
             }
             #[cfg(any(windows, test))]
             Action::DesktopInput(action) => action
-                .run_via_service(&control)
+                .run_via_service(control.as_ref())
                 .await
                 .map_err(|error| crate::desktop_input::settings_error(&error))?,
             #[cfg(windows)]
             Action::DesktopStream(action) => {
                 if let Some(stream) = self.desktop_stream.as_mut() {
-                    stream.perform_service(&control, action).await;
+                    stream.perform_service(control.as_ref(), action).await;
                 }
             }
             #[cfg(all(test, not(windows)))]
@@ -1754,7 +1751,8 @@ impl Controller {
                 id: key.to_string(),
                 display_name: status.member_display_names.get(key).cloned(),
                 own: *key == status.node.node_id,
-                administrator: *role == Access::manage(),
+                administrator: miopunch_native_probe::protocol_types::member_access(role.clone())
+                    == MemberAccess::manage(),
             })
             .collect();
         let administrator = devices
@@ -1869,7 +1867,7 @@ impl Controller {
                 display_name: dev.name.clone(),
                 own: dev.current,
                 administrator: dev.role
-                    == miopunch_native_probe::windows_service::user_protocol::MemberRoleDto::Administrator,
+                    == miocube_types::host_ipc::MemberRoleDto::Administrator,
             })
             .collect();
         let requests: Vec<PendingRequest> = snapshot

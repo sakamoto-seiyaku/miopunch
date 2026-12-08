@@ -83,11 +83,9 @@ impl Action {
     #[cfg(any(windows, test))]
     pub(crate) async fn run_via_service(
         self,
-        client: &miopunch_native_probe::windows_service::user_bridge::UserControlClient,
+        client: &dyn miocube_types::host_ipc::HostControl,
     ) -> Result<(), ClientError> {
-        use miopunch_native_probe::windows_service::user_protocol::{
-            UserControlRequest, UserControlResponse,
-        };
+        use miocube_types::host_ipc::{PlacementDto, UserControlRequest, UserControlResponse};
         match self {
             Self::Enable(enabled) => {
                 match client
@@ -140,7 +138,9 @@ impl Action {
             } => {
                 let rpc = client
                     .call(UserControlRequest::SaveDesktopInputLayout {
-                        placements,
+                        placements: placements.iter()
+                            .map(PlacementDto::from)
+                            .collect(),
                         version: version.map(|(rev, vk)| (rev, vk.to_string())),
                     })
                     .await
@@ -194,13 +194,16 @@ impl ViewState {
 
     #[cfg(any(windows, test))]
     pub(crate) fn from_service_dto(
-        dto: &miopunch_native_probe::windows_service::user_protocol::DesktopInputStatusDto,
+        dto: &miocube_types::host_ipc::DesktopInputStatusDto,
         previous: &Self,
     ) -> Self {
-        let mut next = Self {
-            input: dto.clone().into_status(),
-            error: None,
-            latest_error: None,
+        let mut next = match DesktopInputStatus::try_from(dto.clone()) {
+            Ok(input) => Self { input, ..Self::default() },
+            Err(error) => Self {
+                input: previous.input.clone(),
+                error: Some(format!("后台服务的键鼠共享布局无效：{error}")),
+                latest_error: None,
+            },
         };
         next.sync_error_from(previous);
         next

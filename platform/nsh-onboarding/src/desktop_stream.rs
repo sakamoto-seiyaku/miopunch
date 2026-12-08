@@ -65,7 +65,7 @@ impl ViewState {
     #[cfg(all(test, not(windows)))]
     pub(crate) fn apply_service_dto(
         &mut self,
-        dto: &miopunch_native_probe::windows_service::user_protocol::DesktopStreamHostStatusDto,
+        dto: &miocube_types::host_ipc::DesktopStreamHostStatusDto,
     ) {
         self.host_enabled = dto.enabled;
         self.host_ready = dto.host_ready;
@@ -914,7 +914,7 @@ mod windows {
     use miopunch_native_probe::{
         desktop_stream_experiment::{
             PlaybackStatus, ViewerCommand, ViewerPrefsStore, WindowsMedia, recover_display_modes,
-            recover_host_audio_mute,
+            recover_host_audio_mute, stream_issue_from_error,
         },
         native_client::{ClientError, NativeClient},
     };
@@ -1024,7 +1024,7 @@ mod windows {
                 self.open_requests += 1;
             }
             self.action_issue = self.apply(client, action).await.err().map(|error| {
-                let issue = StreamIssue::from_error(&error);
+                let issue = stream_issue_from_error(&error);
                 eprintln!(
                     "MioCube desktop stream action failed: {}",
                     crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
@@ -1055,7 +1055,7 @@ mod windows {
             }
             .await;
             if let Err(error) = result {
-                let issue = StreamIssue::from_error(&error);
+                let issue = stream_issue_from_error(&error);
                 eprintln!(
                     "MioCube desktop stream host restore failed: {}",
                     crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
@@ -1216,7 +1216,7 @@ mod windows {
 
         pub(crate) async fn perform_service(
             &mut self,
-            control: &miopunch_native_probe::windows_service::user_bridge::UserControlClient,
+            control: &dyn miocube_types::host_ipc::HostControl,
             action: Action,
         ) {
             self.reap().await;
@@ -1224,7 +1224,7 @@ mod windows {
                 self.open_requests += 1;
             }
             self.action_issue = self.apply_service(control, action).await.err().map(|error| {
-                let issue = StreamIssue::from_error(&error);
+                let issue = stream_issue_from_error(&error);
                 eprintln!(
                     "MioCube desktop stream service action failed: {}",
                     crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
@@ -1235,10 +1235,10 @@ mod windows {
 
         async fn apply_service(
             &mut self,
-            control: &miopunch_native_probe::windows_service::user_bridge::UserControlClient,
+            control: &dyn miocube_types::host_ipc::HostControl,
             action: Action,
         ) -> Result<(), ClientError> {
-            use miopunch_native_probe::windows_service::user_protocol::{
+            use miocube_types::host_ipc::{
                 UserControlRequest, UserControlResponse,
             };
             let expect_ok = |resp: UserControlResponse| -> Result<(), ClientError> {
@@ -1338,7 +1338,7 @@ mod windows {
         pub(crate) async fn snapshot_from_service(
             &mut self,
             host_dto: Option<
-                &miopunch_native_probe::windows_service::user_protocol::DesktopStreamHostStatusDto,
+                &miocube_types::host_ipc::DesktopStreamHostStatusDto,
             >,
             prev: &ViewState,
         ) -> ViewState {

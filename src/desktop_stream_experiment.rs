@@ -17,6 +17,8 @@
 //!    priority 0): host-opened per `media_epoch` stream carrying 26-byte header
 //!    + framed access units; reset on send backlog (`~200 ms`) or keyframe
 //!    request while keeping the control and audio streams alive.
+pub use miocube_types::desktop_stream::ViewerEvent;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -162,52 +164,50 @@ const STOP_HARDWARE: u32 = 6;
 const STOP_INVALID_MEDIA: u32 = 7;
 const STOP_NO_DISPLAY: u32 = 8;
 
-impl StreamIssue {
-    pub fn from_error(error: &ClientError) -> Self {
-        error
-            .downcast_ref::<RemoteIssue>()
-            .map(|issue| issue.0)
-            .or_else(|| {
-                error
-                    .downcast_ref::<RemoteIssueOwned>()
-                    .map(|issue| issue.0)
-            })
-            .or_else(|| error.downcast_ref::<io::Error>().map(Self::from_io))
-            .unwrap_or(if error.is::<tokio::time::error::Elapsed>() {
-                Self::Interrupted
-            } else {
-                Self::Connection
-            })
-    }
+pub fn stream_issue_from_error(error: &ClientError) -> StreamIssue {
+    error
+        .downcast_ref::<RemoteIssue>()
+        .map(|issue| issue.0)
+        .or_else(|| {
+            error
+                .downcast_ref::<RemoteIssueOwned>()
+                .map(|issue| issue.0)
+        })
+        .or_else(|| error.downcast_ref::<io::Error>().map(stream_issue_from_io))
+        .unwrap_or(if error.is::<tokio::time::error::Elapsed>() {
+            StreamIssue::Interrupted
+        } else {
+            StreamIssue::Connection
+        })
+}
 
-    pub(crate) fn from_io(error: &io::Error) -> Self {
-        if let Some(issue) = error
-            .get_ref()
-            .and_then(|error| error.downcast_ref::<RemoteIssue>())
-        {
-            return issue.0;
-        }
-        if let Some(issue) = error
-            .get_ref()
-            .and_then(|error| error.downcast_ref::<RemoteIssueOwned>())
-        {
-            return issue.0;
-        }
-        match error.kind() {
-            io::ErrorKind::PermissionDenied => Self::Denied,
-            io::ErrorKind::WouldBlock => Self::Busy,
-            io::ErrorKind::InvalidData => Self::InvalidMedia,
-            io::ErrorKind::Unsupported => Self::Hardware,
-            io::ErrorKind::NotFound => Self::NoDisplay,
-            io::ErrorKind::TimedOut
-            | io::ErrorKind::UnexpectedEof
-            | io::ErrorKind::BrokenPipe
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::Interrupted
-            | io::ErrorKind::NotConnected => Self::Interrupted,
-            _ => Self::Connection,
-        }
+fn stream_issue_from_io(error: &io::Error) -> StreamIssue {
+    if let Some(issue) = error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<RemoteIssue>())
+    {
+        return issue.0;
+    }
+    if let Some(issue) = error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<RemoteIssueOwned>())
+    {
+        return issue.0;
+    }
+    match error.kind() {
+        io::ErrorKind::PermissionDenied => StreamIssue::Denied,
+        io::ErrorKind::WouldBlock => StreamIssue::Busy,
+        io::ErrorKind::InvalidData => StreamIssue::InvalidMedia,
+        io::ErrorKind::Unsupported => StreamIssue::Hardware,
+        io::ErrorKind::NotFound => StreamIssue::NoDisplay,
+        io::ErrorKind::TimedOut
+        | io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::Interrupted
+        | io::ErrorKind::NotConnected => StreamIssue::Interrupted,
+        _ => StreamIssue::Connection,
     }
 }
 
@@ -462,37 +462,6 @@ fn interrupted(error: &io::Error) -> bool {
             | io::ErrorKind::UnexpectedEof
             | io::ErrorKind::WouldBlock
     )
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ViewerEvent {
-    Presented {
-        media_epoch: u64,
-        sequence: u64,
-    },
-    RequestKeyframe {
-        media_epoch: u64,
-        reason: KeyframeReason,
-    },
-    Pointer {
-        x: u16,
-        y: u16,
-    },
-    Button {
-        button: MouseButton,
-        down: bool,
-    },
-    Key {
-        usage: u16,
-        down: bool,
-    },
-    Wheel {
-        delta: i16,
-    },
-    ReleaseInput,
-    SendCtrlAltDel,
-    KeepAlive,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -3394,7 +3363,7 @@ impl Provider {
                     io::ErrorKind::NotFound => StreamIssue::NoDisplay,
                     io::ErrorKind::Unsupported => StreamIssue::Hardware,
                     io::ErrorKind::InvalidData => StreamIssue::InvalidMedia,
-                    _ if StreamIssue::from_io(&error) == StreamIssue::Interrupted => {
+                    _ if stream_issue_from_io(&error) == StreamIssue::Interrupted => {
                         StreamIssue::Interrupted
                     }
                     _ => StreamIssue::HostFailed,
