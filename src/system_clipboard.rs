@@ -1,13 +1,20 @@
 //! The native relay's system boundary for delayed clipboard representations.
 use crate::{
-    clipboard::{self, ClipboardCapability, ClipboardError, EntryRef, Format, HostRevision},
+    clipboard::{
+        self, ClipboardCapability, ClipboardError, EntryRef, FileSelectionManifest, Format,
+        HostRevision,
+    },
+    clipboard_files::{self, ScannedSelection, SelectionRoots},
     service_policy::{Service, ServiceAccess},
 };
+use bytes::Bytes;
 use p2panda_core::VerifyingKey;
 #[cfg(not(target_os = "windows"))]
 use std::path::PathBuf;
 use std::{
-    sync::{Arc, Mutex},
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex, OnceLock},
     time::Instant,
 };
 use tokio::sync::{mpsc, oneshot, watch};
@@ -23,6 +30,7 @@ pub(crate) struct Snapshot {
 pub(crate) struct PeerPermit {
     pub peer: VerifyingKey,
     access: Mutex<Option<Arc<ServiceAccess>>>,
+    companion_local: bool,
     pub cancel: CancellationToken,
     file_cancel: Mutex<CancellationToken>,
     source_cancel: Mutex<CancellationToken>,
@@ -74,6 +82,30 @@ impl PeerPermit {
         Self {
             peer,
             access: Mutex::new(Some(access)),
+            companion_local: false,
+            cancel,
+            file_cancel: Mutex::new(file_cancel),
+            source_cancel: Mutex::new(source_cancel),
+            source_file_cancel: Mutex::new(source_file_cancel),
+            refresh: CurrentQueries::default(),
+        }
+    }
+
+    /// Local-only permit used exclusively by the Session N User Companion when
+    /// bridging Win32 `RelayHost` to Conn #3. All peer authorization is enforced
+    /// in the Session 0 Service before any RPC reaches or leaves the Companion.
+    pub fn companion_local() -> Self {
+        let cancel = CancellationToken::new();
+        let file_cancel = cancel.child_token();
+        let source_cancel = cancel.child_token();
+        let source_file_cancel = source_cancel.child_token();
+        Self {
+            peer: VerifyingKey::from_bytes(
+                iroh::SecretKey::from_bytes(&[1u8; 32]).public().as_bytes(),
+            )
+            .expect("valid ed25519 verifying key"),
+            access: Mutex::new(None),
+            companion_local: true,
             cancel,
             file_cancel: Mutex::new(file_cancel),
             source_cancel: Mutex::new(source_cancel),
@@ -125,6 +157,12 @@ impl PeerPermit {
         require_files: bool,
         effect: impl FnOnce() -> Result<T, ClipboardError>,
     ) -> Result<T, ClipboardError> {
+        if self.companion_local {
+            if self.cancel.is_cancelled() {
+                return Err(ClipboardError::Gone);
+            }
+            return effect();
+        }
         let saved = self.access.lock().unwrap();
         let access = saved.as_ref().ok_or(ClipboardError::Denied)?;
         if !clipboard::permitted(access, self.peer)
@@ -147,6 +185,12 @@ impl PeerPermit {
         &self,
         effect: impl FnOnce() -> Result<T, ClipboardError>,
     ) -> Result<T, ClipboardError> {
+        if self.companion_local {
+            if self.cancel.is_cancelled() {
+                return Err(ClipboardError::Gone);
+            }
+            return effect();
+        }
         let access = self.access.lock().unwrap();
         if !access
             .as_ref()
@@ -161,6 +205,12 @@ impl PeerPermit {
         &self,
         effect: impl FnOnce() -> Result<T, ClipboardError>,
     ) -> Result<T, ClipboardError> {
+        if self.companion_local {
+            if self.cancel.is_cancelled() {
+                return Err(ClipboardError::Gone);
+            }
+            return effect();
+        }
         let access = self.access.lock().unwrap();
         let Some(access) = access.as_ref() else {
             return Err(ClipboardError::Denied);
@@ -241,7 +291,6 @@ pub(crate) struct PasteLease {
 }
 
 impl PasteLease {
-    #[cfg(any(target_os = "windows", test))]
     pub fn new() -> Self {
         let aborted = CancellationToken::new();
         Self {
@@ -372,7 +421,6 @@ impl DelayedEntry {
         }
     }
 
-    #[cfg(any(target_os = "windows", test))]
     pub fn start_file(
         self: &Arc<Self>,
         paste: Option<&PasteLease>,
@@ -870,6 +918,278 @@ pub(crate) fn capability() -> ClipboardCapability {
 #[cfg(not(target_os = "windows"))]
 pub(crate) async fn current_capability() -> ClipboardCapability {
     std::future::ready(capability()).await
+}
+
+/// Chunk size used when streaming local pinned clipboard files to remote peers.
+pub(crate) const LOCAL_CLIPBOARD_FILE_CHUNK_BYTES: usize = 256 * 1024;
+
+pub(crate) type ClipboardFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, ClipboardError>> + Send + 'a>>;
+
+/// Sequential chunked reader over one pinned clipboard file opened at an offset.
+pub(crate) trait ClipboardLocalFileStream: Send {
+    fn size(&self) -> u64;
+    fn next_chunk(&mut self) -> ClipboardFuture<'_, Option<Bytes>>;
+}
+
+/// Pinned local or remote (User Companion) file selection captured from a clipboard revision.
+pub(crate) trait PinnedFileSelection: Send + Sync {
+    fn manifest(&self) -> ClipboardFuture<'_, FileSelectionManifest>;
+    fn open_stream(
+        &self,
+        index: u32,
+        offset: u64,
+    ) -> ClipboardFuture<'_, Box<dyn ClipboardLocalFileStream>>;
+}
+
+/// System boundary abstraction for [`crate::native_clipboard::NativeClipboard`].
+///
+/// Standalone / test builds use [`LocalClipboardHost`] wrapping [`RelayHost`];
+/// Windows Service mode (Session 0) uses `ServiceClipboardHost` proxying every
+/// clipboard & user-disk file operation to the active Session N User Companion
+/// over Conn #3 (`PipeRole::UserCollab`).
+pub(crate) trait ClipboardHost: Send + Sync {
+    fn is_available(&self) -> bool {
+        true
+    }
+    fn unavailable_reason(&self) -> Option<&'static str> {
+        None
+    }
+    fn capability(&self) -> ClipboardCapability {
+        capability()
+    }
+    fn observed(&self) -> Snapshot;
+    fn still_current(&self, revision: HostRevision) -> bool;
+    fn formats(&self) -> Vec<Format>;
+    fn read_if_current(&self, request: SourceRead) -> ClipboardFuture<'_, Vec<u8>>;
+    fn pin_file_selection(
+        &self,
+        revision: HostRevision,
+    ) -> ClipboardFuture<'_, Arc<dyn PinnedFileSelection>>;
+    fn install_delayed(
+        &self,
+        entry: Arc<DelayedEntry>,
+        expected: HostRevision,
+        formats: Vec<Format>,
+    ) -> ClipboardFuture<'_, ()>;
+    fn clear_retired(&self);
+    fn close(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+struct LocalPinnedFileSelection {
+    roots: Arc<SelectionRoots>,
+    scanned: OnceLock<Result<Arc<ScannedSelection>, ClipboardError>>,
+}
+
+impl LocalPinnedFileSelection {
+    fn new(roots: SelectionRoots) -> Self {
+        Self {
+            roots: Arc::new(roots),
+            scanned: OnceLock::new(),
+        }
+    }
+
+    async fn scanned(&self) -> Result<Arc<ScannedSelection>, ClipboardError> {
+        if let Some(cached) = self.scanned.get() {
+            return cached.clone();
+        }
+        let roots = self.roots.clone();
+        let scanned = tokio::task::spawn_blocking(move || {
+            clipboard_files::scan_selection(&roots).map(Arc::new)
+        })
+        .await
+        .map_err(|_| ClipboardError::SourceUnavailable)?;
+        self.scanned.get_or_init(|| scanned).clone()
+    }
+}
+
+struct LocalClipboardFileStream {
+    size: u64,
+    chunk_rx: mpsc::Receiver<Result<Option<Bytes>, ClipboardError>>,
+    _stop_guard: tokio_util::sync::DropGuard,
+    reader_task: Option<tokio::task::JoinHandle<()>>,
+    finished: bool,
+}
+
+impl LocalClipboardFileStream {
+    fn start(file: crate::clipboard_files::PinnedFile, offset: u64) -> Result<Self, ClipboardError> {
+        let size = file.size();
+        if offset > size {
+            return Err(ClipboardError::Protocol);
+        }
+        let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Option<Bytes>, ClipboardError>>(8);
+        let reader_stop = CancellationToken::new();
+        let stop_guard = reader_stop.clone().drop_guard();
+        let reader_cancel = reader_stop;
+        let reader_task = tokio::task::spawn_blocking(move || {
+            let mut pos = offset;
+            let mut buf = vec![0u8; LOCAL_CLIPBOARD_FILE_CHUNK_BYTES];
+            while pos < size {
+                if reader_cancel.is_cancelled() {
+                    return;
+                }
+                let want = (size - pos).min(buf.len() as u64) as usize;
+                match file.read_at(pos, &mut buf[..want]) {
+                    Ok(0) => {
+                        let _ = chunk_tx.blocking_send(Err(ClipboardError::SourceUnavailable));
+                        return;
+                    }
+                    Ok(read) => {
+                        pos += read as u64;
+                        let chunk = Bytes::copy_from_slice(&buf[..read]);
+                        if chunk_tx.blocking_send(Ok(Some(chunk))).is_err() {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = chunk_tx.blocking_send(Err(error));
+                        return;
+                    }
+                }
+            }
+            if reader_cancel.is_cancelled() {
+                return;
+            }
+            match file.validate_version() {
+                Ok(()) => {
+                    let _ = chunk_tx.blocking_send(Ok(None));
+                }
+                Err(error) => {
+                    let _ = chunk_tx.blocking_send(Err(error));
+                }
+            }
+        });
+        Ok(Self {
+            size,
+            chunk_rx,
+            _stop_guard: stop_guard,
+            reader_task: Some(reader_task),
+            finished: false,
+        })
+    }
+}
+
+impl ClipboardLocalFileStream for LocalClipboardFileStream {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn next_chunk(&mut self) -> ClipboardFuture<'_, Option<Bytes>> {
+        Box::pin(async move {
+            if self.finished {
+                return Ok(None);
+            }
+            match self.chunk_rx.recv().await {
+                Some(Ok(Some(chunk))) => Ok(Some(chunk)),
+                Some(Ok(None)) => {
+                    self.finished = true;
+                    if let Some(task) = self.reader_task.take() {
+                        let _ = task.await;
+                    }
+                    Ok(None)
+                }
+                Some(Err(err)) => {
+                    self.finished = true;
+                    Err(err)
+                }
+                None => {
+                    self.finished = true;
+                    Err(ClipboardError::SourceUnavailable)
+                }
+            }
+        })
+    }
+}
+
+impl PinnedFileSelection for LocalPinnedFileSelection {
+    fn manifest(&self) -> ClipboardFuture<'_, FileSelectionManifest> {
+        Box::pin(async move { Ok(self.scanned().await?.manifest().clone()) })
+    }
+
+    fn open_stream(
+        &self,
+        index: u32,
+        offset: u64,
+    ) -> ClipboardFuture<'_, Box<dyn ClipboardLocalFileStream>> {
+        Box::pin(async move {
+            let file = self.scanned().await?.file(index)?;
+            let file = tokio::task::spawn_blocking(move || file.open_stream())
+                .await
+                .map_err(|_| ClipboardError::SourceUnavailable)??;
+            let stream = LocalClipboardFileStream::start(file, offset)?;
+            Ok(Box::new(stream) as Box<dyn ClipboardLocalFileStream>)
+        })
+    }
+}
+
+/// Default local [`ClipboardHost`] backed directly by the process's [`RelayHost`].
+pub(crate) struct LocalClipboardHost {
+    inner: Arc<RelayHost>,
+}
+
+impl LocalClipboardHost {
+    pub(crate) fn new(inner: Arc<RelayHost>) -> Arc<Self> {
+        Arc::new(Self { inner })
+    }
+
+    pub(crate) fn start(
+        requests: mpsc::Sender<RenderRequest>,
+        wake: Arc<tokio::sync::Notify>,
+        rendered: Arc<dyn Fn(Result<(), ClipboardError>) + Send + Sync>,
+    ) -> Result<(Arc<dyn ClipboardHost>, watch::Receiver<Snapshot>), ClipboardError> {
+        let (host, changes) = RelayHost::start(requests, wake, rendered)?;
+        Ok((Self::new(host), changes))
+    }
+}
+
+impl ClipboardHost for LocalClipboardHost {
+    fn observed(&self) -> Snapshot {
+        self.inner.observed()
+    }
+
+    fn still_current(&self, revision: HostRevision) -> bool {
+        self.inner.still_current(revision)
+    }
+
+    fn formats(&self) -> Vec<Format> {
+        self.inner.formats()
+    }
+
+    fn read_if_current(&self, request: SourceRead) -> ClipboardFuture<'_, Vec<u8>> {
+        Box::pin(async move { self.inner.read_if_current(request).await })
+    }
+
+    fn pin_file_selection(
+        &self,
+        revision: HostRevision,
+    ) -> ClipboardFuture<'_, Arc<dyn PinnedFileSelection>> {
+        Box::pin(async move {
+            let roots = self.inner.read_file_roots(revision).await?;
+            let pinned = tokio::task::spawn_blocking(move || SelectionRoots::pin(roots))
+                .await
+                .map_err(|_| ClipboardError::SourceUnavailable)??;
+            Ok(Arc::new(LocalPinnedFileSelection::new(pinned)) as Arc<dyn PinnedFileSelection>)
+        })
+    }
+
+    fn install_delayed(
+        &self,
+        entry: Arc<DelayedEntry>,
+        expected: HostRevision,
+        formats: Vec<Format>,
+    ) -> ClipboardFuture<'_, ()> {
+        Box::pin(async move { self.inner.install_delayed(entry, expected, formats).await })
+    }
+
+    fn clear_retired(&self) {
+        self.inner.clear_retired();
+    }
+
+    fn close(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.inner.close().await;
+        })
+    }
 }
 
 #[cfg(test)]

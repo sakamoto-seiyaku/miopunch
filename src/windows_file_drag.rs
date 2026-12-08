@@ -1,11 +1,18 @@
 //! Windows owns both sides of an Explorer gesture. Only an OLE file offer at an
 //! arranged edge can hand off a held button. The receiver chooses its own path.
-use std::{cell::RefCell, ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, sync::Arc};
+use std::{
+    cell::RefCell,
+    ffi::OsString,
+    os::windows::ffi::OsStringExt,
+    path::PathBuf,
+    sync::{Arc, Mutex, mpsc as std_mpsc},
+    thread,
+};
 
 use tokio_util::sync::CancellationToken;
 use windows::{
     Win32::{
-        Foundation::{HWND, POINTL},
+        Foundation::{HWND, LPARAM, POINTL, WPARAM},
         System::{
             Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL},
             Ole::{
@@ -13,13 +20,15 @@ use windows::{
                 OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
             },
             SystemServices::MODIFIERKEYS_FLAGS,
+            Threading::GetCurrentThreadId,
         },
         UI::{
             Shell::{DragQueryFileW, HDROP},
             WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, LWA_ALPHA, SW_SHOWNOACTIVATE,
-                SetLayeredWindowAttributes, ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, LWA_ALPHA, MSG,
+                PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SW_SHOWNOACTIVATE,
+                SetLayeredWindowAttributes, ShowWindow, TranslateMessage, WM_APP, WM_QUIT,
+                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
@@ -186,7 +195,7 @@ impl IDropTarget_Impl for EdgeTarget_Impl {
             if self.events.push(Capture::FileDrag {
                 cursor: Point::new(at.x, at.y),
                 delta: self.delta,
-                paths,
+                source: crate::native_desktop_input::FileDragSource::LocalPaths(paths),
                 live: live.clone(),
             }) {
                 self.live.replace(Some(live));
@@ -221,5 +230,90 @@ impl IDropTarget_Impl for EdgeTarget_Impl {
             unsafe { *effect = DROPEFFECT_NONE }
         }
         self.DragLeave()
+    }
+}
+
+const WM_COMPANION_EDGE_UPDATE: u32 = WM_APP + 0x41;
+
+/// Dedicated STA Win32 message-pump thread that hosts the Explorer edge
+/// `IDropTarget` window inside the Session N User Companion process.
+pub(crate) struct EdgeTargetThread {
+    thread_id: u32,
+    edge: Arc<Mutex<Option<(Point, Point)>>>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl EdgeTargetThread {
+    pub(crate) fn start(events: Arc<CaptureQueue>) -> std::io::Result<Self> {
+        let edge: Arc<Mutex<Option<(Point, Point)>>> = Arc::new(Mutex::new(None));
+        let thread_edge = edge.clone();
+        let (ready_tx, ready_rx) = std_mpsc::channel::<u32>();
+        let join = thread::Builder::new()
+            .name("miocube-companion-drag-edge".into())
+            .spawn(move || {
+                // Force creation of the thread message queue before signaling ready.
+                let mut msg = MSG::default();
+                unsafe {
+                    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                }
+                let tid = unsafe { GetCurrentThreadId() };
+                let _ = ready_tx.send(tid);
+                while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+                    if msg.message == WM_COMPANION_EDGE_UPDATE {
+                        let desired = *thread_edge.lock().unwrap_or_else(|e| e.into_inner());
+                        update_edge(desired, events.clone());
+                        continue;
+                    }
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                close_edge();
+            })?;
+        let thread_id = ready_rx
+            .recv()
+            .map_err(|_| std::io::Error::other("companion drag edge thread exited early"))?;
+        Ok(Self {
+            thread_id,
+            edge,
+            join: Some(join),
+        })
+    }
+
+    pub(crate) fn arm(&self, cursor: Point, delta: Point) {
+        *self.edge.lock().unwrap_or_else(|e| e.into_inner()) = Some((cursor, delta));
+        unsafe {
+            let _ = PostThreadMessageW(
+                self.thread_id,
+                WM_COMPANION_EDGE_UPDATE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        *self.edge.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        unsafe {
+            let _ = PostThreadMessageW(
+                self.thread_id,
+                WM_COMPANION_EDGE_UPDATE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+impl Drop for EdgeTargetThread {
+    fn drop(&mut self) {
+        *self.edge.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
     }
 }

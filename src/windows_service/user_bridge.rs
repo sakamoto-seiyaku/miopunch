@@ -1759,11 +1759,15 @@ pub struct UserBridgeHub {
     control_backend: Arc<dyn UserControlBackend>,
     viewer_opener: Arc<dyn UserViewerSessionOpener>,
     service_node_host: Option<Arc<ServiceNodeHost>>,
+    collab_hub: Arc<super::collab_bridge::CollabHub>,
     active_companion: Mutex<Option<ActiveCompanionSession>>,
     next_companion_gen: AtomicU64,
     control_permits: Arc<tokio::sync::Semaphore>,
     viewer_permits: Arc<tokio::sync::Semaphore>,
+    collab_permits: Arc<tokio::sync::Semaphore>,
 }
+
+const MAX_COLLAB_CONNECTIONS: usize = 2;
 
 impl UserBridgeHub {
     pub fn new(
@@ -1784,10 +1788,12 @@ impl UserBridgeHub {
             control_backend,
             viewer_opener,
             service_node_host: None,
+            collab_hub: Arc::new(super::collab_bridge::CollabHub::new()),
             active_companion: Mutex::new(None),
             next_companion_gen: AtomicU64::new(1),
             control_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONTROL_HANDSHAKES)),
             viewer_permits: Arc::new(tokio::sync::Semaphore::new(MAX_VIEWER_CONNECTIONS)),
+            collab_permits: Arc::new(tokio::sync::Semaphore::new(MAX_COLLAB_CONNECTIONS)),
         })
     }
 
@@ -1815,11 +1821,17 @@ impl UserBridgeHub {
             control_backend: Arc::clone(&host) as Arc<dyn UserControlBackend>,
             viewer_opener: opener as Arc<dyn UserViewerSessionOpener>,
             service_node_host: Some(host),
+            collab_hub: Arc::new(super::collab_bridge::CollabHub::new()),
             active_companion: Mutex::new(None),
             next_companion_gen: AtomicU64::new(1),
             control_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONTROL_HANDSHAKES)),
             viewer_permits: Arc::new(tokio::sync::Semaphore::new(MAX_VIEWER_CONNECTIONS)),
+            collab_permits: Arc::new(tokio::sync::Semaphore::new(MAX_COLLAB_CONNECTIONS)),
         })
+    }
+
+    pub fn collab_hub(&self) -> &Arc<super::collab_bridge::CollabHub> {
+        &self.collab_hub
     }
 
     pub fn service_node_host(&self) -> Option<&Arc<ServiceNodeHost>> {
@@ -2070,6 +2082,62 @@ impl UserBridgeHub {
                     )
                     .await;
                 drop(viewer_permit);
+                res
+            }
+            PipeRole::UserCollab => {
+                drop(lease_guard);
+                let companion_binding = {
+                    let slot = self
+                        .active_companion
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    slot.as_ref()
+                        .filter(|active| {
+                            active.pid == client.pid && active.session_id == client.session_id
+                        })
+                        .map(|active| (active.generation, active.cancel.child_token()))
+                };
+                let Some((companion_gen, companion_cancel)) = companion_binding else {
+                    let reason =
+                        "UserCollab rejected: no matching active UserCompanion Conn #1".to_owned();
+                    let _ = write_control_with_timeout(
+                        &mut stream,
+                        &ControlMessage::Shutdown {
+                            reason: Some(reason.clone()),
+                        },
+                        WRITE_TIMEOUT,
+                    )
+                    .await;
+                    return Err(IpcError::UnauthorizedClient(reason));
+                };
+                let Ok(collab_permit) = Arc::clone(&self.collab_permits).try_acquire_owned() else {
+                    let reason = "too many concurrent UserCollab bridge sessions".to_owned();
+                    let _ = write_control_with_timeout(
+                        &mut stream,
+                        &ControlMessage::Shutdown {
+                            reason: Some(reason.clone()),
+                        },
+                        WRITE_TIMEOUT,
+                    )
+                    .await;
+                    return Err(IpcError::UnauthorizedClient(reason));
+                };
+                // Drop pre-handshake admission permit immediately after classification
+                // (matching UserViewer) so active Conn #3 cannot starve Conn #1/#2 handshakes.
+                drop(handshake_permit);
+                let res = self
+                    .collab_hub
+                    .serve_connection(
+                        stream,
+                        reader,
+                        client,
+                        companion_gen,
+                        shutdown,
+                        session_cancel,
+                        companion_cancel,
+                    )
+                    .await;
+                drop(collab_permit);
                 res
             }
             PipeRole::Agent => Err(IpcError::ProtocolViolation(
@@ -4453,7 +4521,7 @@ impl UserViewerClient {
 }
 
 #[cfg(windows)]
-fn current_windows_session_id() -> Option<u32> {
+pub(crate) fn current_windows_session_id() -> Option<u32> {
     use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     let mut session_id = 0u32;
     let ok = unsafe { ProcessIdToSessionId(std::process::id(), &mut session_id) }.is_ok();

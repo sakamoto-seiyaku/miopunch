@@ -98,6 +98,10 @@ pub enum PipeRole {
     /// (Conn #2 — zero-HoL media stream proxy; acquires `StreamInputSuspension`
     /// rather than a duplicate `UserCompanion` lease).
     UserViewer,
+    /// Active console Session N User companion Collaboration bridge
+    /// (Conn #3 — user-context Clipboard, cross-screen FileDrag, and T5-B file I/O;
+    /// requires an active matching `UserCompanion` Conn #1).
+    UserCollab,
 }
 
 impl PipeRole {
@@ -105,7 +109,7 @@ impl PipeRole {
     pub const fn sddl(self) -> &'static str {
         match self {
             Self::Agent => AGENT_PIPE_SDDL,
-            Self::UserCompanion | Self::UserViewer => USER_COMPANION_PIPE_SDDL,
+            Self::UserCompanion | Self::UserViewer | Self::UserCollab => USER_COMPANION_PIPE_SDDL,
         }
     }
 }
@@ -337,6 +341,20 @@ pub enum ControlMessage {
         buttons: Vec<u8>,
         dragging: bool,
     },
+    /// Companion -> Service (Conn #3 `PipeRole::UserCollab` only): attach collaboration bridge.
+    CollabAttach {
+        capabilities: Vec<String>,
+    },
+    /// Service -> Companion (Conn #3 `PipeRole::UserCollab` only): confirm bridge generation.
+    CollabAttached {
+        bridge_id: u64,
+        session_id: u32,
+        capabilities: Vec<String>,
+    },
+    /// Bidirectional Conn #3 (`PipeRole::UserCollab` only) collaboration control envelope.
+    CollabMessage {
+        message: super::collab_proto::CollabControl,
+    },
     Shutdown {
         reason: Option<String>,
     },
@@ -405,7 +423,7 @@ pub fn check_pipe_client_session(
         ));
     }
     match role {
-        PipeRole::UserCompanion | PipeRole::UserViewer => {
+        PipeRole::UserCompanion | PipeRole::UserViewer | PipeRole::UserCollab => {
             let Some(active) = active_console_session else {
                 return Err(IpcError::UnauthorizedClient(format!(
                     "rejecting {role:?} pid={client_pid} session={client_session_id}: no active console session"
@@ -799,9 +817,12 @@ where
             protocol_version,
             ..
         }) => {
-            if !matches!(role, PipeRole::UserCompanion | PipeRole::UserViewer) {
+            if !matches!(
+                role,
+                PipeRole::UserCompanion | PipeRole::UserViewer | PipeRole::UserCollab
+            ) {
                 let reason = format!(
-                    "Hello role mismatch on user pipe: expected UserCompanion or UserViewer, got {:?}",
+                    "Hello role mismatch on user pipe: expected UserCompanion, UserViewer, or UserCollab, got {:?}",
                     role
                 );
                 let _ = write_control_with_timeout(
@@ -870,13 +891,13 @@ where
             .await;
             return Err(IpcError::UnauthorizedClient(reason));
         }
-    } else if role == PipeRole::UserViewer {
+    } else if matches!(role, PipeRole::UserViewer | PipeRole::UserCollab) {
         match leases.active_user_companion() {
             Some((owner_pid, owner_session))
                 if owner_pid == client.pid && owner_session == client.session_id => {}
             Some((owner_pid, owner_session)) => {
                 let reason = format!(
-                    "UserViewer (pid={} session={}) does not match active UserCompanion (pid={} session={})",
+                    "{role:?} (pid={} session={}) does not match active UserCompanion (pid={} session={})",
                     client.pid, client.session_id, owner_pid, owner_session
                 );
                 let _ = write_control_with_timeout(
@@ -890,7 +911,7 @@ where
                 return Err(IpcError::UnauthorizedClient(reason));
             }
             None => {
-                let reason = "UserViewer requires an active UserCompanion Conn #1 session".to_owned();
+                let reason = format!("{role:?} requires an active UserCompanion Conn #1 session");
                 let _ = write_control_with_timeout(
                     stream,
                     &ControlMessage::Shutdown {

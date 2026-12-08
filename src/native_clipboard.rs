@@ -10,7 +10,6 @@ use crate::{
         EntryVersion, FileReceipt, Format, HostRevision, LocalCurrent, OPERATION_TIMEOUT, Offer,
         PASTE_LEASE_TTL, PASTE_TIMEOUT, Reply, Request, WireVersion, sanitize_clipboard_error,
     },
-    clipboard_files::{self, ScannedSelection, SelectionRoots},
     data_stream::{CHUNK_BYTES, DataStream},
     forwarding::ChannelReady,
     native_client::{ClientError, NativeClient, NativeClientRuntime},
@@ -21,8 +20,8 @@ use crate::{
     resources::ResourceEndpoint,
     service_policy::{Service, ServiceAccess},
     system_clipboard::{
-        self, DelayedEntry, FileAccess, FileChunk, PasteLease, PeerPermit, RelayHost,
-        RenderRequest, Snapshot, SourceRead,
+        self, ClipboardHost, DelayedEntry, FileAccess, FileChunk, LocalClipboardHost, PasteLease,
+        PeerPermit, PinnedFileSelection, RenderRequest, Snapshot, SourceRead,
     },
 };
 #[cfg(test)]
@@ -34,7 +33,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     future::Future,
     io,
-    sync::{Arc, Mutex as SyncMutex, OnceLock},
+    sync::{Arc, Mutex as SyncMutex},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -53,27 +52,7 @@ const PASTE_RATE_IDLE_DECAY: Duration = Duration::from_secs(2);
 
 struct PublishedSelection {
     key: EntryRef,
-    roots: SelectionRoots,
-    scanned: OnceLock<Result<Arc<ScannedSelection>, ClipboardError>>,
-}
-
-impl PublishedSelection {
-    async fn scanned(self: &Arc<Self>) -> Result<Arc<ScannedSelection>, ClipboardError> {
-        if let Some(scanned) = self.scanned.get() {
-            return scanned.clone();
-        }
-        let selection = self.clone();
-        // Keep the initialization in the blocking task. A timed-out caller
-        // must not start a parallel crawl on the same held directory handles.
-        tokio::task::spawn_blocking(move || {
-            selection
-                .scanned
-                .get_or_init(|| clipboard_files::scan_selection(&selection.roots).map(Arc::new))
-                .clone()
-        })
-        .await
-        .map_err(|_| ClipboardError::SourceUnavailable)?
-    }
+    pinned: Arc<dyn PinnedFileSelection>,
 }
 
 struct PasteLeaseRecord {
@@ -298,7 +277,7 @@ impl RelayState {
 }
 
 struct Session {
-    host: Arc<RelayHost>,
+    host: Arc<dyn ClipboardHost>,
     node: Arc<Mutex<NativeNetwork>>,
     services: Arc<Mutex<NativeServices>>,
     resources: Arc<ResourceEndpoint>,
@@ -586,6 +565,47 @@ impl NativeClipboard {
         }
     }
 
+    /// Retires all user-session clipboard state immediately when the Session N
+    /// User Companion disconnects (console switch / logoff / UI exit), while
+    /// keeping the Service clipboard relay enabled and ready for reattach.
+    pub(crate) fn retire_companion_state(&self) {
+        let host_capability = self.session().map(|s| s.host.capability());
+        let mut state = self.state.lock().unwrap();
+        state.status.current_formats.clear();
+        if let Some(cap) = host_capability {
+            state.status.capability = cap;
+        }
+        state.local.retire();
+        state.source_cancel.cancel();
+        state.source_cancel = CancellationToken::new();
+        state.current_files = None;
+        state.enforced_pullable_peers.clear();
+        state.paste_leases.clear();
+        state.active_lease_channels.clear();
+        state.paste_rate.reset();
+        if let Some((pending, _)) = state.pending.take() {
+            pending.retire();
+        }
+        if let Some(installed) = state.installed.take() {
+            installed.retire();
+        }
+        drop(state);
+
+        let active_channels: Vec<ActiveFileChannel> =
+            std::mem::take(&mut *self.file_channels.lock().unwrap())
+                .into_values()
+                .collect();
+        for channel in active_channels {
+            channel.abort.cancel();
+            if let Some(transport) = channel.active_transport.lock().unwrap().as_ref() {
+                transport.abort(
+                    clipboard_stop_code(ClipboardError::Unavailable),
+                    b"clipboard companion unavailable",
+                );
+            }
+        }
+    }
+
     pub async fn close(&self) {
         self.stop_now();
         let _setup = self.setup.lock().await;
@@ -731,14 +751,16 @@ impl NativeClipboard {
                     // The STA can ask us to render while its command queue has
                     // a pending roots read. Never await that queue in this loop.
                     notification = Some(tasks.spawn(async move {
-                        let roots = if change.formats.contains(&Format::FileSelection) {
-                            match session.host.read_file_roots(change.revision).await {
-                                Ok(roots) => tokio::task::spawn_blocking(move || SelectionRoots::pin(roots))
-                                    .await.unwrap_or(Err(ClipboardError::SourceUnavailable)).map(Some),
-                                Err(error) => Err(error),
-                            }
-                        } else { Ok(None) };
-                        if let Some(entry) = relay.local_changed(&session, change, roots) {
+                        let pinned = if change.formats.contains(&Format::FileSelection) {
+                            session
+                                .host
+                                .pin_file_selection(change.revision)
+                                .await
+                                .map(Some)
+                        } else {
+                            Ok(None)
+                        };
+                        if let Some(entry) = relay.local_changed(&session, change, pinned) {
                             relay.notify(&session, entry).await;
                         }
                     }));
@@ -772,14 +794,17 @@ impl NativeClipboard {
         &self,
         session: &Session,
         mut snapshot: Snapshot,
-        file_roots: Result<Option<SelectionRoots>, ClipboardError>,
+        file_selection: Result<Option<Arc<dyn PinnedFileSelection>>, ClipboardError>,
     ) -> Option<EntryRef> {
         let mut state = self.state.lock().unwrap();
-        if !state.status.enabled || !session.host.still_current(snapshot.revision) {
+        if !state.status.enabled
+            || !session.host.is_available()
+            || !session.host.still_current(snapshot.revision)
+        {
             return None;
         }
-        let roots = match file_roots {
-            Ok(roots) => roots,
+        let pinned = match file_selection {
+            Ok(pinned) => pinned,
             Err(error) => {
                 snapshot
                     .formats
@@ -806,12 +831,8 @@ impl NativeClipboard {
         let published = state
             .local
             .publish(snapshot.revision, snapshot.formats, now);
-        state.current_files = published.zip(roots).map(|(key, roots)| {
-            Arc::new(PublishedSelection {
-                key,
-                roots,
-                scanned: OnceLock::new(),
-            })
+        state.current_files = published.zip(pinned).map(|(key, pinned)| {
+            Arc::new(PublishedSelection { key, pinned })
         });
         published
     }
@@ -1142,6 +1163,9 @@ impl NativeClipboard {
         permit: &PeerPermit,
         formats: &[Format],
     ) -> Result<Option<Offer>, ClipboardError> {
+        if !session.host.is_available() {
+            return Err(ClipboardError::Unavailable);
+        }
         let state = self.state.lock().unwrap();
         permit.apply(|| {
             let local = &state.local;
@@ -1255,6 +1279,9 @@ impl NativeClipboard {
         permit: &Arc<PeerPermit>,
         entry: EntryVersion,
     ) -> Result<Arc<PublishedSelection>, ClipboardError> {
+        if !session.host.is_available() {
+            return Err(ClipboardError::Unavailable);
+        }
         let now = Instant::now();
         let mut state = self.state.lock().unwrap();
         permit.apply(|| Ok(()))?;
@@ -1281,6 +1308,9 @@ impl NativeClipboard {
         entry: EntryVersion,
         paste_id: Option<&str>,
     ) -> Result<(Arc<PublishedSelection>, Option<ActiveLeaseChannel<'a>>), ClipboardError> {
+        if !session.host.is_available() {
+            return Err(ClipboardError::Unavailable);
+        }
         let now = Instant::now();
         let ttl = self.paste_lease_ttl();
         let mut state = self.state.lock().unwrap();
@@ -1341,6 +1371,9 @@ impl NativeClipboard {
         permit: &Arc<PeerPermit>,
         entry: EntryVersion,
     ) -> Result<(String, Duration), ClipboardError> {
+        if !session.host.is_available() {
+            return Err(ClipboardError::Unavailable);
+        }
         let now = Instant::now();
         let ttl = self.paste_lease_ttl();
         let mut state = self.state.lock().unwrap();
@@ -1457,7 +1490,7 @@ impl NativeClipboard {
         let wire = bounded(session, &permit.cancel, deadline, async {
             permit.apply(|| Ok(()))?;
             let selection = self.file_selection(session, permit, entry)?;
-            let wire = selection.scanned().await?.manifest().to_wire()?;
+            let wire = selection.pinned.clone().manifest().await?.to_wire()?;
             self.file_selection(session, permit, entry)?;
             Ok(wire)
         })
@@ -1564,7 +1597,7 @@ impl NativeClipboard {
             }
             let key = (remote, open.channel.id.clone());
             let authorized_permit = match self.session() {
-                Some(session) => match self.authority(&session, peer).await {
+                Some(session) if session.host.is_available() => match self.authority(&session, peer).await {
                     Ok(permit) => {
                         let allowed = self.state.lock().unwrap().status.enabled
                             && permit
@@ -1579,7 +1612,7 @@ impl NativeClipboard {
                     }
                     Err(_) => None,
                 },
-                None => None,
+                _ => None,
             };
             let Some(permit) = authorized_permit else {
                 if let Some(active) = self.file_channels.lock().unwrap().remove(&key) {
@@ -1738,6 +1771,21 @@ impl NativeClipboard {
             .await;
             return;
         };
+        if !session.host.is_available() {
+            self.state
+                .lock()
+                .unwrap()
+                .record_failure(ClipboardError::Unavailable);
+            send_file_channel_unavailable(
+                &mut writer,
+                &mut reader,
+                &abort_driver,
+                &active_transport,
+                ClipboardError::Unavailable,
+            )
+            .await;
+            return;
+        }
         let permit = match self.authority(&session, peer).await {
             Ok(permit) => permit,
             Err(error) => {
@@ -1773,6 +1821,9 @@ impl NativeClipboard {
             if !self.state.lock().unwrap().status.enabled {
                 return Err(ClipboardError::Disabled);
             }
+            if !session.host.is_available() {
+                return Err(ClipboardError::Unavailable);
+            }
             permit.apply_files(|| {
                 self.files
                     .enabled()
@@ -1797,20 +1848,21 @@ impl NativeClipboard {
                     open.entry,
                     open.paste_id.as_deref(),
                 )?;
-                let file = selection.scanned().await?.file(open.index)?;
-                let file = tokio::task::spawn_blocking(move || file.open_stream())
-                    .await
-                    .map_err(|_| ClipboardError::SourceUnavailable)??;
-                if open.offset > file.size() {
+                let file_stream = selection
+                    .pinned
+                    .clone()
+                    .open_stream(open.index, open.offset)
+                    .await?;
+                if open.offset > file_stream.size() {
                     return Err(ClipboardError::Protocol);
                 }
                 authorize()?;
-                Ok((file, file_cancel, lease_channel))
+                Ok((file_stream, file_cancel, lease_channel))
             },
         )
         .await;
 
-        let (file, file_cancel, _lease_channel) = match opened {
+        let (mut file_stream, file_cancel, _lease_channel) = match opened {
             Ok(opened) => opened,
             Err(error) => {
                 clipboard::warn_file_failure!(
@@ -1834,54 +1886,10 @@ impl NativeClipboard {
 
         let idle_timeout = channel_idle_timeout(&budget);
         let permit_file_cancel = permit.file_cancel_token();
-        let size = file.size();
+        let size = file_stream.size();
         let remaining = size - open.offset;
         let mut sent = 0u64;
         let paste_stream = ActivePasteStream::start(self);
-        let reader_stop = CancellationToken::new();
-        let reader_stop_guard = reader_stop.clone().drop_guard();
-
-        let (chunk_tx, mut chunk_rx) = mpsc::channel::<Result<Option<Bytes>, ClipboardError>>(8);
-        let reader_cancel = reader_stop.clone();
-        let start_offset = open.offset;
-        let disk_reader = tokio::task::spawn_blocking(move || {
-            let mut pos = start_offset;
-            let mut buf = vec![0u8; CLIPBOARD_FILE_CHUNK_BYTES];
-            while pos < size {
-                if reader_cancel.is_cancelled() {
-                    return;
-                }
-                let want = (size - pos).min(buf.len() as u64) as usize;
-                match file.read_at(pos, &mut buf[..want]) {
-                    Ok(0) => {
-                        let _ = chunk_tx.blocking_send(Err(ClipboardError::SourceUnavailable));
-                        return;
-                    }
-                    Ok(read) => {
-                        pos += read as u64;
-                        let chunk = Bytes::copy_from_slice(&buf[..read]);
-                        if chunk_tx.blocking_send(Ok(Some(chunk))).is_err() {
-                            return;
-                        }
-                    }
-                    Err(error) => {
-                        let _ = chunk_tx.blocking_send(Err(error));
-                        return;
-                    }
-                }
-            }
-            if reader_cancel.is_cancelled() {
-                return;
-            }
-            match file.validate_version() {
-                Ok(()) => {
-                    let _ = chunk_tx.blocking_send(Ok(None));
-                }
-                Err(error) => {
-                    let _ = chunk_tx.blocking_send(Err(error));
-                }
-            }
-        });
 
         let stream_result = async {
             authorize()?;
@@ -1897,10 +1905,9 @@ impl NativeClipboard {
                 if let Some(paste_id) = open.paste_id.as_deref() {
                     self.touch_paste_lease(&permit, paste_id)?;
                 }
-                let next = tokio::time::timeout(FILE_CHUNK_TIMEOUT, chunk_rx.recv())
+                let next = tokio::time::timeout(FILE_CHUNK_TIMEOUT, file_stream.next_chunk())
                     .await
-                    .map_err(|_| ClipboardError::SourceUnavailable)?
-                    .ok_or(ClipboardError::SourceUnavailable)??;
+                    .map_err(|_| ClipboardError::SourceUnavailable)??;
                 let Some(chunk) = next else {
                     return Err(ClipboardError::SourceUnavailable);
                 };
@@ -1917,10 +1924,9 @@ impl NativeClipboard {
                 paste_stream.record(len);
             }
 
-            let end = tokio::time::timeout(FILE_CHUNK_TIMEOUT, chunk_rx.recv())
+            let end = tokio::time::timeout(FILE_CHUNK_TIMEOUT, file_stream.next_chunk())
                 .await
-                .map_err(|_| ClipboardError::SourceUnavailable)?
-                .ok_or(ClipboardError::SourceUnavailable)??;
+                .map_err(|_| ClipboardError::SourceUnavailable)??;
             if end.is_some() {
                 return Err(ClipboardError::Protocol);
             }
@@ -1957,14 +1963,12 @@ impl NativeClipboard {
             result = tokio::time::timeout(PASTE_TIMEOUT, stream_result) => result.unwrap_or(Err(ClipboardError::Gone)),
         };
 
-        drop(reader_stop_guard);
-        drop(chunk_rx);
+        drop(file_stream);
         drop(paste_stream);
 
         match stream_result {
             Ok(()) => {
                 self.state.lock().unwrap().status.served += 1;
-                let _ = tokio::time::timeout(FILE_CHUNK_TIMEOUT, disk_reader).await;
             }
             Err(error) => {
                 clipboard::warn_file_failure!(
@@ -1977,7 +1981,6 @@ impl NativeClipboard {
                 );
                 abort_file_channel(&mut writer, &abort_driver, &active_transport, error);
                 self.state.lock().unwrap().record_failure(error);
-                let _ = tokio::time::timeout(FILE_CHUNK_TIMEOUT, disk_reader).await;
             }
         }
     }
@@ -2005,6 +2008,9 @@ impl NativeClipboard {
         version: EntryVersion,
         observed: Option<(HostRevision, u64)>,
     ) -> Result<(Arc<DelayedEntry>, HostRevision, Instant), ClipboardError> {
+        if !session.host.is_available() {
+            return Err(ClipboardError::Unavailable);
+        }
         let mut state = self.state.lock().unwrap();
         permit.apply_source(false, || Ok(()))?;
         let expected = session.host.observed().revision;
@@ -4771,41 +4777,20 @@ async fn send_request(stream: &mut DataStream, request: &Request) -> Result<(), 
     finish(stream)
 }
 
-impl NativeClient {
-    pub async fn enable_clipboard(&self) -> Result<serde_json::Value, ClientError> {
-        let runtime = self.runtime();
-        runtime.require_ready()?;
-        let relay = &runtime.clipboard;
-        let _setup = relay.setup.lock().await;
-        if relay.status().enabled {
-            return self.clipboard_status().await;
+impl NativeClipboard {
+    pub(crate) async fn enable_with_host(
+        self: &Arc<Self>,
+        runtime: &NativeClientRuntime,
+        host: Arc<dyn ClipboardHost>,
+        mut changes: watch::Receiver<Snapshot>,
+        renders: mpsc::Receiver<RenderRequest>,
+        wake: Arc<Notify>,
+    ) -> Result<ClipboardStatus, ClientError> {
+        let _setup = self.setup.lock().await;
+        if self.status().enabled {
+            host.close().await;
+            return Ok(self.status());
         }
-        let (render, renders) = mpsc::channel(16);
-        let weak = Arc::downgrade(relay);
-        let wake = Arc::new(Notify::new());
-        let (host, mut changes) = match RelayHost::start(
-            render,
-            wake.clone(),
-            Arc::new(move |result| {
-                if let Some(relay) = weak.upgrade() {
-                    let mut state = relay.state.lock().unwrap();
-                    match result {
-                        Ok(()) => {
-                            state.status.rendered += 1;
-                        }
-                        Err(error) => {
-                            state.record_failure(error);
-                        }
-                    }
-                }
-            }),
-        ) {
-            Ok(started) => started,
-            Err(error) => {
-                relay.state.lock().unwrap().record_error_only(error);
-                return Err(error.into());
-            }
-        };
         // The startup observation is just a baseline. Do not read or publish it.
         changes.borrow_and_update();
         {
@@ -4823,6 +4808,7 @@ impl NativeClient {
                 return Err(error);
             }
         }
+        let capability = host.capability();
         let session = Arc::new(Session {
             host,
             node: runtime.node.clone(),
@@ -4832,18 +4818,81 @@ impl NativeClient {
             cancel: CancellationToken::new(),
         });
         {
-            let mut runtime = relay.file_channel_runtime.lock().unwrap();
-            runtime.cancel = CancellationToken::new();
-            runtime.accepting = true;
+            let mut file_runtime = self.file_channel_runtime.lock().unwrap();
+            file_runtime.cancel = CancellationToken::new();
+            file_runtime.accepting = true;
         }
         {
-            let mut state = relay.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             state.status.enabled = true;
-            state.status.capability = system_clipboard::capability();
+            state.status.capability = capability;
         }
         session.wake.notify_one();
-        let task = tokio::spawn(relay.clone().monitor(session.clone(), changes, renders));
-        *relay.running.lock().unwrap() = Some(Running { session, task });
+        let task = tokio::spawn(self.clone().monitor(session.clone(), changes, renders));
+        *self.running.lock().unwrap() = Some(Running { session, task });
+        Ok(self.status())
+    }
+
+    pub(crate) fn render_outcome_callback(
+        self: &Arc<Self>,
+    ) -> Arc<dyn Fn(Result<(), ClipboardError>) + Send + Sync> {
+        let weak = Arc::downgrade(self);
+        Arc::new(move |result| {
+            if let Some(relay) = weak.upgrade() {
+                let mut state = relay.state.lock().unwrap();
+                match result {
+                    Ok(()) => {
+                        state.status.rendered += 1;
+                    }
+                    Err(error) => {
+                        state.record_failure(error);
+                    }
+                }
+            }
+        })
+    }
+}
+
+impl NativeClient {
+    pub async fn enable_clipboard(&self) -> Result<serde_json::Value, ClientError> {
+        let runtime = self.runtime();
+        runtime.require_ready()?;
+        let relay = &runtime.clipboard;
+        if relay.status().enabled {
+            return self.clipboard_status().await;
+        }
+        let (render, renders) = mpsc::channel(16);
+        let wake = Arc::new(Notify::new());
+        let (host, changes) = match LocalClipboardHost::start(
+            render,
+            wake.clone(),
+            relay.render_outcome_callback(),
+        ) {
+            Ok(started) => started,
+            Err(error) => {
+                relay.state.lock().unwrap().record_error_only(error);
+                return Err(error.into());
+            }
+        };
+        relay
+            .enable_with_host(&runtime, host, changes, renders, wake)
+            .await?;
+        self.clipboard_status().await
+    }
+
+    pub(crate) async fn enable_clipboard_with_host(
+        &self,
+        host: Arc<dyn ClipboardHost>,
+        changes: watch::Receiver<Snapshot>,
+        renders: mpsc::Receiver<RenderRequest>,
+        wake: Arc<Notify>,
+    ) -> Result<serde_json::Value, ClientError> {
+        let runtime = self.runtime();
+        runtime.require_ready()?;
+        runtime
+            .clipboard
+            .enable_with_host(&runtime, host, changes, renders, wake)
+            .await?;
         self.clipboard_status().await
     }
 
@@ -4853,7 +4902,9 @@ impl NativeClient {
 
     pub async fn clipboard_status(&self) -> Result<serde_json::Value, ClientError> {
         let mut status = self.runtime().clipboard.status();
-        if !status.enabled {
+        if let Some(session) = self.runtime().clipboard.session() {
+            status.capability = session.host.capability();
+        } else if !status.enabled {
             status.capability = system_clipboard::current_capability().await;
         }
         Ok(serde_json::to_value(status)?)

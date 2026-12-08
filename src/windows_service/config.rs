@@ -127,7 +127,9 @@ impl ServiceConfig {
     pub fn pipe_name(&self, role: PipeRole) -> String {
         match role {
             PipeRole::Agent => self.agent_pipe_name(),
-            PipeRole::UserCompanion | PipeRole::UserViewer => self.user_pipe_name(),
+            PipeRole::UserCompanion | PipeRole::UserViewer | PipeRole::UserCollab => {
+                self.user_pipe_name()
+            }
         }
     }
 

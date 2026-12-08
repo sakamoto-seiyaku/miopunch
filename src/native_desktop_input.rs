@@ -481,6 +481,13 @@ impl HeldInput {
 }
 
 #[cfg(any(windows, test))]
+pub(crate) enum FileDragSource {
+    LocalPaths(Vec<PathBuf>),
+    #[allow(dead_code)]
+    OpenedSelection(OwnedFileSelection),
+}
+
+#[cfg(any(windows, test))]
 pub(crate) enum Capture {
     #[cfg(windows)]
     Motion {
@@ -488,11 +495,10 @@ pub(crate) enum Capture {
         delta: Point,
         left_held: bool,
     },
-    #[cfg(windows)]
     FileDrag {
         cursor: Point,
         delta: Point,
-        paths: Vec<PathBuf>,
+        source: FileDragSource,
         live: CancellationToken,
     },
     Event {
@@ -543,7 +549,7 @@ impl CaptureQueue {
             }
             let priority = match &event {
                 Capture::Event { generation, .. } => Some(*generation),
-                #[cfg(windows)]
+                #[cfg(any(windows, test))]
                 _ => None,
             };
             let obsolete_motion = state.events.iter().position(Capture::is_motion);
@@ -656,10 +662,8 @@ pub(crate) trait DesktopDragHost: Send + Sync {
         focus: CancellationToken,
         callbacks: DropCallbacks,
     ) -> PrepareDrop;
-    #[cfg(windows)]
-    fn arm_drag_edge(&self, cursor: Point, delta: Point);
-    #[cfg(windows)]
-    fn clear_drag_edge(&self);
+    fn arm_drag_edge(&self, _cursor: Point, _delta: Point) {}
+    fn clear_drag_edge(&self) {}
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -773,6 +777,8 @@ struct State {
     host: Option<Arc<dyn DesktopHost>>,
     #[cfg(any(windows, test))]
     drag_host: Option<Arc<dyn DesktopDragHost>>,
+    #[cfg(any(windows, test))]
+    captured: Option<Arc<CaptureQueue>>,
     access: Option<ServiceAccess>,
     focus: Option<Focus>,
     next_generation: u64,
@@ -853,6 +859,8 @@ impl NativeDesktopInput {
                 host: None,
                 #[cfg(any(windows, test))]
                 drag_host: None,
+                #[cfg(any(windows, test))]
+                captured: None,
                 access: None,
                 focus: None,
                 next_generation: 1,
@@ -1087,7 +1095,7 @@ impl NativeDesktopInput {
         self.save(&mut state, settings)?;
         if !enabled {
             Self::end_focus(&mut state, DesktopInputEndReason::Disabled);
-            #[cfg(windows)]
+            #[cfg(any(windows, test))]
             if let Some(drag_host) = state.drag_host.as_ref() {
                 drag_host.clear_drag_edge();
             }
@@ -1119,9 +1127,12 @@ impl NativeDesktopInput {
             host.capture(false);
         }
         #[cfg(any(windows, test))]
-        if let Some(_drag_host) = state.drag_host.take() {
-            #[cfg(windows)]
-            _drag_host.clear_drag_edge();
+        if let Some(drag_host) = state.drag_host.take() {
+            drag_host.clear_drag_edge();
+        }
+        #[cfg(any(windows, test))]
+        {
+            state.captured = None;
         }
     }
 
@@ -1173,6 +1184,7 @@ impl NativeDesktopInput {
         state.runtime = Arc::downgrade(runtime);
         state.host = Some(host);
         state.drag_host = drag_host;
+        state.captured = Some(captured.clone());
         self.tasks.lock().unwrap().extend([
             tokio::spawn(Arc::clone(self).capture_loop(runtime.resources.clone(), captured)),
             tokio::spawn(Arc::clone(self).maintain_layout(Arc::downgrade(runtime))),
@@ -1185,11 +1197,35 @@ impl NativeDesktopInput {
     #[allow(dead_code)]
     pub(crate) fn set_drag_host(&self, drag_host: Option<Arc<dyn DesktopDragHost>>) {
         let previous = std::mem::replace(&mut self.state.lock().unwrap().drag_host, drag_host);
-        #[cfg(windows)]
         if let Some(previous) = previous {
             previous.clear_drag_edge();
         }
-        let _ = previous;
+    }
+
+    #[cfg(any(windows, test))]
+    #[allow(dead_code)]
+    pub(crate) fn has_drag_host(&self) -> bool {
+        self.state.lock().unwrap().drag_host.is_some()
+    }
+
+    #[cfg(any(windows, test))]
+    #[allow(dead_code)]
+    pub(crate) fn push_file_drag(
+        &self,
+        cursor: Point,
+        delta: Point,
+        source: FileDragSource,
+        live: CancellationToken,
+    ) -> bool {
+        let captured = self.state.lock().unwrap().captured.clone();
+        captured.is_some_and(|queue| {
+            queue.push(Capture::FileDrag {
+                cursor,
+                delta,
+                source,
+                live,
+            })
+        })
     }
 
     fn host_and_access(&self) -> Result<(Arc<dyn DesktopHost>, ServiceAccess), ClientError> {
@@ -1753,9 +1789,9 @@ impl NativeDesktopInput {
                 Capture::FileDrag {
                     cursor,
                     delta,
-                    paths,
+                    source,
                     live,
-                } => (cursor, delta, true, Some((paths, live))),
+                } => (cursor, delta, true, Some((source, live))),
                 Capture::Event { .. } => continue,
             };
             let context = {
@@ -1826,9 +1862,15 @@ impl NativeDesktopInput {
                 self.report_handoff(target, DesktopInputIssue::PermissionDenied);
                 continue;
             }
-            let file = if let Some((paths, live)) = source {
-                let Ok(file) = OwnedFileSelection::open(paths).await else {
-                    continue;
+            let file = if let Some((source, live)) = source {
+                let file = match source {
+                    FileDragSource::LocalPaths(paths) => {
+                        let Ok(file) = OwnedFileSelection::open(paths).await else {
+                            continue;
+                        };
+                        file
+                    }
+                    FileDragSource::OpenedSelection(file) => file,
                 };
                 if live.is_cancelled() {
                     continue;
