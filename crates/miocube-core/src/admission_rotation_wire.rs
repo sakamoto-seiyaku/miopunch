@@ -1,0 +1,563 @@
+//! Signed rotation statements and control framing shared by both SDK runtimes.
+use crate::{control_protocol::AuthenticatedControl, management_auth::NetworkAnchor};
+use iroh::endpoint::{ControlExchange, ControlMessageFormat};
+use n0_future::time::{Duration, Instant, timeout};
+use p2panda_core::{Hash, Signature, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum WireError {
+    #[error("rotation identity, generation, signature or current membership rejected")]
+    Rejected,
+    #[error("rotation connection failed; saved progress remains retryable")]
+    PathUnavailable,
+}
+
+pub const ADMISSION_ROTATION_ALPN: &[u8] = b"miopunch/admission-rotation/1";
+/// Existing approved-material delivery exception, limited to a current
+/// durable pending grant and this root-authorized retained replacement.
+pub const ROTATION_DELIVERY_ALPN: &[u8] = b"miopunch/admission-rotation-delivery/1";
+const MAX_FRAME: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_MEMBERS: usize = 4096;
+const TIMEOUT: Duration = Duration::from_secs(15);
+pub const PROPOSAL_DOMAIN: &[u8] = b"miopunch/admission-rotation/proposal/1\0";
+pub const ACK_DOMAIN: &[u8] = b"miopunch/admission-rotation/durable-ack/1\0";
+pub const COMMIT_DOMAIN: &[u8] = b"miopunch/admission-rotation/commit/1\0";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RotationStage {
+    Distributing,
+    Complete,
+}
+
+/// Local durable progress, not a claim of global propagation or convergence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RotationProgress {
+    pub id: [u8; 16],
+    pub generation: u64,
+    pub initiator: VerifyingKey,
+    pub retained: Vec<VerifyingKey>,
+    pub acknowledged: Vec<VerifyingKey>,
+    pub stage: RotationStage,
+}
+
+impl RotationProgress {
+    pub fn forwarding_pending(&self, local: VerifyingKey) -> bool {
+        self.stage == RotationStage::Distributing
+            && self.acknowledged.len() != self.retained.len()
+            && self.acknowledged.contains(&local)
+    }
+
+    pub fn recipients(
+        &self,
+        rotation: &SavedRotation,
+        local: VerifyingKey,
+        is_member: impl Fn(VerifyingKey) -> bool,
+        pending: impl Fn(VerifyingKey) -> bool,
+    ) -> Result<std::collections::BTreeMap<iroh_base::EndpointId, &'static [u8]>, WireError> {
+        let forwarding = self.forwarding_pending(local);
+        let announce = local == self.initiator
+            && (self.stage == RotationStage::Complete
+                || self.acknowledged.len() != self.retained.len());
+        let mut peers = std::collections::BTreeMap::new();
+        for &peer in &self.retained {
+            if peer == local
+                || !is_member(peer)
+                || rotation
+                    .proposal
+                    .retained
+                    .binary_search(peer.as_bytes())
+                    .is_err()
+            {
+                continue;
+            }
+            // A pending recipient can use its original provider only for the
+            // replacement material. Its durable acknowledgement settles that route.
+            let alpn = if forwarding && pending(peer) {
+                if self.acknowledged.contains(&peer) {
+                    continue;
+                }
+                ROTATION_DELIVERY_ALPN
+            } else if announce {
+                ADMISSION_ROTATION_ALPN
+            } else {
+                continue;
+            };
+            peers.insert(
+                iroh_base::EndpointId::from_bytes(peer.as_bytes())
+                    .map_err(|_| WireError::Rejected)?,
+                alpn,
+            );
+        }
+        Ok(peers)
+    }
+
+    pub fn public_json(&self) -> serde_json::Value {
+        serde_json::json!({"id":hex::encode(self.id), "generation":self.generation,
+            "initiator":self.initiator.to_string(), "stage":format!("{:?}",self.stage),
+            "retained":self.retained.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "acknowledged":self.acknowledged.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "waiting":self.retained.iter().filter(|peer| !self.acknowledged.contains(peer))
+                .map(ToString::to_string).collect::<Vec<_>>()})
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signed {
+    pub(crate) statement: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, WireError> {
+    p2panda_core::cbor::encode_cbor(value).map_err(|_| WireError::Rejected)
+}
+
+pub fn decode<T: for<'de> Deserialize<'de>>(value: &[u8]) -> Result<T, WireError> {
+    p2panda_core::cbor::decode_cbor(value).map_err(|_| WireError::Rejected)
+}
+
+impl Signed {
+    pub fn sign<T: Serialize>(
+        domain: &[u8],
+        value: &T,
+        key: &SigningKey,
+    ) -> Result<Self, WireError> {
+        let mut statement = domain.to_vec();
+        statement.extend(encode(value)?);
+        Ok(Self {
+            signature: key.sign(&statement).to_bytes().to_vec(),
+            statement,
+        })
+    }
+
+    pub(crate) fn verify<T: for<'de> Deserialize<'de>>(
+        &self,
+        domain: &[u8],
+        key: VerifyingKey,
+    ) -> Result<T, WireError> {
+        let signature = Signature::from_bytes(
+            &self
+                .signature
+                .as_slice()
+                .try_into()
+                .map_err(|_| WireError::Rejected)?,
+        );
+        if !self.statement.starts_with(domain) || !key.verify(&self.statement, &signature) {
+            return Err(WireError::Rejected);
+        }
+        decode(&self.statement[domain.len()..])
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Proposal {
+    pub network: [u8; 32],
+    pub genesis: [u8; 32],
+    pub id: [u8; 16],
+    pub initiator: [u8; 32],
+    pub previous_generation: u64,
+    pub generation: u64,
+    pub retained: Vec<[u8; 32]>,
+    pub fingerprint: [u8; 32],
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Acknowledgement {
+    pub proposal: [u8; 32],
+    pub member: [u8; 32],
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Completion {
+    pub proposal: [u8; 32],
+    pub retained: Vec<[u8; 32]>,
+    pub acknowledgements: Vec<Signed>,
+}
+
+pub struct SavedRotation {
+    pub signed: Signed,
+    pub proposal: Proposal,
+    pub completion: Option<Signed>,
+    pub proposal_hash: [u8; 32],
+}
+
+impl SavedRotation {
+    pub fn new(
+        signed: Signed,
+        proposal: Proposal,
+        completion: Option<Signed>,
+    ) -> Result<Self, WireError> {
+        let proposal_hash = *Hash::digest(encode(&signed)?).as_bytes();
+        Ok(Self {
+            signed,
+            proposal,
+            completion,
+            proposal_hash,
+        })
+    }
+
+    pub fn stage(&self) -> RotationStage {
+        if self.completion.is_some() {
+            RotationStage::Complete
+        } else {
+            RotationStage::Distributing
+        }
+    }
+
+    pub fn completed_progress(
+        &self,
+        root: VerifyingKey,
+    ) -> Result<Option<RotationProgress>, WireError> {
+        self.completion
+            .as_ref()
+            .map(|signed| {
+                let complete = verify_completion(self, root, signed)?;
+                self.progress(&complete.retained, complete.retained.iter().copied())
+            })
+            .transpose()
+    }
+
+    pub fn progress(
+        &self,
+        retained: &[[u8; 32]],
+        acknowledged: impl IntoIterator<Item = [u8; 32]>,
+    ) -> Result<RotationProgress, WireError> {
+        let acknowledged: Vec<_> = acknowledged
+            .into_iter()
+            .filter(|peer| retained.binary_search(peer).is_ok())
+            .collect();
+        Ok(RotationProgress {
+            id: self.proposal.id,
+            generation: self.proposal.generation,
+            initiator: VerifyingKey::from_bytes(&self.proposal.initiator)
+                .map_err(|_| WireError::Rejected)?,
+            retained: keys(retained)?,
+            acknowledged: keys(&acknowledged)?,
+            stage: self.stage(),
+        })
+    }
+
+    pub fn sign_ack(&self, key: &SigningKey) -> Result<Signed, WireError> {
+        Signed::sign(
+            ACK_DOMAIN,
+            &Acknowledgement {
+                proposal: self.proposal_hash,
+                member: *key.verifying_key().as_bytes(),
+            },
+            key,
+        )
+    }
+}
+
+pub(crate) type HistoryFrame = (
+    Signed,
+    Option<Signed>,
+    Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    Option<(Signed, Signed)>,
+);
+
+/// A distinct CBOR map keeps an old single-frame reader from mistaking the
+/// page offer for completed history or the following bytes for a secret.
+#[derive(Serialize, Deserialize)]
+struct PagedHistoryFrame {
+    version: u8,
+    proposal: Signed,
+    completion: Option<Signed>,
+    predecessor: Option<(Signed, Signed)>,
+}
+
+pub struct RotationHistory {
+    pub proposal: Signed,
+    pub completion: Option<Signed>,
+    pub predecessor: Option<(Signed, Signed)>,
+    pub inline: Option<crate::admission_history_wire::Records>,
+}
+
+impl RotationHistory {
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        if let Ok((proposal, completion, history, predecessor)) = decode::<HistoryFrame>(bytes) {
+            if history.len() > MAX_MEMBERS {
+                return Err(WireError::Rejected);
+            }
+            return Ok(Self {
+                proposal,
+                completion,
+                predecessor,
+                inline: Some(history),
+            });
+        }
+        let frame: PagedHistoryFrame = decode(bytes)?;
+        if frame.version != 1 {
+            return Err(WireError::Rejected);
+        }
+        Ok(Self {
+            proposal: frame.proposal,
+            completion: frame.completion,
+            predecessor: frame.predecessor,
+            inline: None,
+        })
+    }
+
+    pub fn binding(
+        &self,
+        anchor: NetworkAnchor,
+        provider: [u8; 32],
+    ) -> Result<(crate::admission_history_wire::HistoryBinding, Hash), WireError> {
+        let proposal = verify_proposal(anchor, &self.proposal)?;
+        Ok((
+            crate::admission_history_wire::HistoryBinding {
+                anchor,
+                provider,
+                request: proposal.id,
+                generation: proposal.generation,
+            },
+            Hash::digest(encode(&self.proposal)?),
+        ))
+    }
+}
+
+/// Retain the exact original four-tuple for small histories. Longer transfers
+/// use the admission history's verified page/cursor protocol unchanged.
+pub async fn send_history(
+    exchange: &RotationExchange,
+    rotation: &SavedRotation,
+    predecessor: Option<(Signed, Signed)>,
+    records: &crate::admission_history_wire::Records,
+) -> Result<(), WireError> {
+    if crate::admission_history_wire::fits_single_page(records) {
+        return exchange
+            .write_frame(&encode(&(
+                &rotation.signed,
+                &rotation.completion,
+                records,
+                &predecessor,
+            ))?)
+            .await;
+    }
+    let history = crate::admission_history_wire::History::paged(
+        Hash::from_bytes(rotation.proposal_hash),
+        records,
+    )
+    .map_err(|_| WireError::Rejected)?;
+    let frame = PagedHistoryFrame {
+        version: 1,
+        proposal: rotation.signed.clone(),
+        completion: rotation.completion.clone(),
+        predecessor,
+    };
+    exchange.write_frame(&encode(&frame)?).await?;
+    wire_io(exchange.deadline, history.send(&exchange.control)).await
+}
+
+/// The dialing side names its active generation on a separate stream before
+/// either side attempts SCRAM. Only the listener can select staged material.
+pub async fn negotiate_generation(
+    connection: &(impl AuthenticatedControl + ?Sized),
+    active: u64,
+) -> Result<u64, WireError> {
+    let deadline =
+        Instant::now() + crate::connection_budget::remaining(connection.caller_deadline());
+    let exchange = if connection.side().is_client() {
+        let wire = RotationExchange {
+            control: wire_io(deadline, connection.open_control_exchange()).await?,
+            deadline,
+        };
+        wire.write_fixed(&active.to_be_bytes()).await?;
+        wire.finish_send().await?;
+        return Ok(active);
+    } else {
+        wire_io(deadline, connection.accept_control_exchange()).await?
+    };
+    let wire = RotationExchange {
+        control: exchange,
+        deadline,
+    };
+    let mut selected = [0; 8];
+    wire.read_fixed(&mut selected).await?;
+    wire.finish_send().await?;
+    Ok(u64::from_be_bytes(selected))
+}
+
+pub fn retained_members(
+    auth: &crate::management_auth::ManagementAuth,
+    root: VerifyingKey,
+) -> Vec<[u8; 32]> {
+    let mut retained: Vec<_> = auth
+        .nodes()
+        .into_iter()
+        .map(|(id, _)| id)
+        .filter(|id| *id != root)
+        .map(|id| *id.as_bytes())
+        .collect();
+    retained.sort();
+    retained
+}
+
+pub(crate) fn keys(values: &[[u8; 32]]) -> Result<Vec<VerifyingKey>, WireError> {
+    values
+        .iter()
+        .map(|bytes| VerifyingKey::from_bytes(bytes).map_err(|_| WireError::Rejected))
+        .collect()
+}
+
+fn ordered_members(values: &[[u8; 32]]) -> bool {
+    !values.is_empty()
+        && values.len() <= MAX_MEMBERS
+        && values.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+pub fn verify_proposal(
+    anchor: NetworkAnchor,
+    signed: &Signed,
+) -> Result<Proposal, WireError> {
+    let proposal: Proposal = signed.verify(PROPOSAL_DOMAIN, anchor.root)?;
+    if proposal.network != *anchor.root.as_bytes()
+        || proposal.genesis != *anchor.genesis.as_bytes()
+        || proposal.previous_generation.checked_add(1) != Some(proposal.generation)
+        || proposal.generation > i64::MAX as u64
+        || !ordered_members(&proposal.retained)
+        || proposal.retained.contains(anchor.root.as_bytes())
+        || !proposal.retained.contains(&proposal.initiator)
+    {
+        return Err(WireError::Rejected);
+    }
+    keys(&proposal.retained)?;
+    Ok(proposal)
+}
+
+pub fn verify_ack(signed: &Signed, rotation: &SavedRotation) -> Result<[u8; 32], WireError> {
+    // Decode only to identify the signature key; no fact is counted until the
+    // actual Ed25519 signature and exact durable proposal binding verify.
+    if !signed.statement.starts_with(ACK_DOMAIN) {
+        return Err(WireError::Rejected);
+    }
+    let claimed: Acknowledgement = decode(&signed.statement[ACK_DOMAIN.len()..])?;
+    let key = VerifyingKey::from_bytes(&claimed.member).map_err(|_| WireError::Rejected)?;
+    let ack: Acknowledgement = signed.verify(ACK_DOMAIN, key)?;
+    if ack.proposal != rotation.proposal_hash
+        || rotation
+            .proposal
+            .retained
+            .binary_search(&ack.member)
+            .is_err()
+    {
+        return Err(WireError::Rejected);
+    }
+    Ok(ack.member)
+}
+
+/// Validate all receipts against the same live membership snapshot before the
+/// caller persists any of them. Only the first receipt speaks for the TLS peer.
+pub fn verify_delivery_acks(
+    rotation: &SavedRotation,
+    peer: VerifyingKey,
+    retained: &[[u8; 32]],
+    direct: Signed,
+    forwarded: Vec<Signed>,
+) -> Result<Vec<(VerifyingKey, Signed)>, WireError> {
+    if forwarded.len() > MAX_MEMBERS {
+        return Err(WireError::Rejected);
+    }
+    std::iter::once(direct).chain(forwarded).enumerate().map(|(index, signed)| {
+        let member = verify_ack(&signed, rotation)?;
+        if (index == 0 && &member != peer.as_bytes()) || !retained.contains(&member) {
+            return Err(WireError::Rejected);
+        }
+        let member = VerifyingKey::from_bytes(&member).map_err(|_| WireError::Rejected)?;
+        Ok((member, signed))
+    }).collect()
+}
+
+pub fn verify_completion(
+    rotation: &SavedRotation,
+    root: VerifyingKey,
+    signed: &Signed,
+) -> Result<Completion, WireError> {
+    let completion: Completion = signed.verify(COMMIT_DOMAIN, root)?;
+    if completion.proposal != rotation.proposal_hash
+        || !ordered_members(&completion.retained)
+        || !completion.retained.contains(&rotation.proposal.initiator)
+        || completion
+            .retained
+            .iter()
+            .any(|member| rotation.proposal.retained.binary_search(member).is_err())
+        || completion.acknowledgements.len() != completion.retained.len()
+    {
+        return Err(WireError::Rejected);
+    }
+    let mut acknowledged = completion
+        .acknowledgements
+        .iter()
+        .map(|ack| verify_ack(ack, rotation))
+        .collect::<Result<Vec<_>, _>>()?;
+    acknowledged.sort();
+    if acknowledged != completion.retained {
+        return Err(WireError::Rejected);
+    }
+    Ok(completion)
+}
+
+pub fn rotation_deadline(connection: &(impl AuthenticatedControl + ?Sized)) -> Instant {
+    let local = Instant::now() + TIMEOUT;
+    connection
+        .caller_deadline()
+        .map_or(local, |deadline| local.min(deadline))
+}
+pub async fn wire_io<T>(
+    deadline: Instant,
+    operation: impl Future<Output = std::io::Result<T>>,
+) -> Result<T, WireError> {
+    if deadline <= Instant::now() {
+        return Err(WireError::PathUnavailable);
+    }
+    timeout(
+        deadline.saturating_duration_since(Instant::now()),
+        operation,
+    )
+    .await
+    .map_err(|_| WireError::PathUnavailable)?
+    .map_err(|error| match error.kind() {
+        std::io::ErrorKind::InvalidData => WireError::Rejected,
+        _ => WireError::PathUnavailable,
+    })
+}
+pub struct RotationExchange {
+    pub control: ControlExchange,
+    pub deadline: Instant,
+}
+impl RotationExchange {
+    pub async fn write_fixed(&self, bytes: &[u8]) -> Result<(), WireError> {
+        let format = ControlMessageFormat::Fixed {
+            length: bytes.len(),
+        };
+        wire_io(self.deadline, self.control.send_message(format, bytes)).await
+    }
+
+    pub async fn read_fixed<const N: usize>(
+        &self,
+        bytes: &mut [u8; N],
+    ) -> Result<(), WireError> {
+        let format = ControlMessageFormat::Fixed { length: N };
+        let message = wire_io(self.deadline, self.control.recv_message(format)).await?;
+        bytes.copy_from_slice(&message);
+        Ok(())
+    }
+
+    pub async fn write_frame(&self, bytes: &[u8]) -> Result<(), WireError> {
+        if bytes.len() > MAX_FRAME {
+            return Err(WireError::Rejected);
+        }
+        let format = ControlMessageFormat::LengthPrefixed32 { maximum: MAX_FRAME };
+        wire_io(self.deadline, self.control.send_message(format, bytes)).await
+    }
+
+    pub async fn read_frame(&self) -> Result<Vec<u8>, WireError> {
+        let format = ControlMessageFormat::LengthPrefixed32 { maximum: MAX_FRAME };
+        wire_io(self.deadline, self.control.recv_message(format)).await
+    }
+
+    pub async fn finish_send(&self) -> Result<(), WireError> {
+        wire_io(self.deadline, self.control.finish_send()).await
+    }
+}

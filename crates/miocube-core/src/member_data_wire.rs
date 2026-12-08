@@ -1,0 +1,121 @@
+//! Existing MID1 client envelope and datagram frame shared with signaling.
+use iroh::endpoint::SendStream;
+use std::io;
+use tokio_util::bytes::Bytes;
+
+pub const MAGIC: &[u8; 4] = b"MID1";
+pub use crate::transport_ids::MEMBER_DATA_TRANSPORT_ID as DATA_TRANSPORT_ID;
+pub(super) const MAX_DATAGRAM: usize = 2048;
+pub const QUEUE_DEPTH: usize = 64;
+pub type Route = [u8; 16];
+
+pub fn hello(own: Route) -> [u8; 20] {
+    let mut bytes = [0; 20];
+    bytes[..4].copy_from_slice(MAGIC);
+    bytes[4..].copy_from_slice(&own);
+    bytes
+}
+
+pub fn address_data(via: &[u8; 32], route: Route) -> [u8; 48] {
+    let mut bytes = [0; 48];
+    bytes[..32].copy_from_slice(via);
+    bytes[32..].copy_from_slice(&route);
+    bytes
+}
+
+pub fn route(id: u64, bytes: &[u8], via: &[u8; 32]) -> io::Result<Route> {
+    if id != DATA_TRANSPORT_ID || bytes.len() != 48 || bytes[..32] != *via {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "wrong MID1 data route",
+        ));
+    }
+    Ok(bytes[32..].try_into().expect("checked MID1 route length"))
+}
+
+pub fn valid_payload_len(bytes: usize) -> bool {
+    (1..=MAX_DATAGRAM).contains(&bytes)
+}
+
+fn header(peer: Route, bytes: usize) -> [u8; 18] {
+    debug_assert!(valid_payload_len(bytes));
+    let mut header = [0; 18];
+    header[..16].copy_from_slice(&peer);
+    header[16..].copy_from_slice(&(bytes as u16).to_be_bytes());
+    header
+}
+
+/// Writes one datagram whose length was checked before queueing.
+pub async fn write_packet(
+    send: &mut SendStream,
+    peer: Route,
+    bytes: Vec<u8>,
+) -> io::Result<()> {
+    // Offer both chunks together so Noq needs only one write when credit allows.
+    let mut frame = [
+        Bytes::copy_from_slice(&header(peer, bytes.len())),
+        Bytes::from(bytes),
+    ];
+    send.write_all_chunks(&mut frame).await?;
+    Ok(())
+}
+
+pub fn parse_header(header: &[u8; 18]) -> io::Result<(Route, usize)> {
+    let length = usize::from(u16::from_be_bytes(header[16..].try_into().unwrap()));
+    if !valid_payload_len(length) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid MID1 datagram size",
+        ));
+    }
+    Ok((header[..16].try_into().unwrap(), length))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_hello_is_exactly_magic_then_one_random_route() {
+        let route = [0x71; 16];
+        let mut native = b"MID1".to_vec();
+        native.extend_from_slice(&route);
+        assert_eq!(hello(route).as_slice(), native);
+        assert_ne!(&hello(route)[..4], b"MIM1");
+    }
+
+    #[test]
+    fn native_address_preserves_forwarding_identity_and_route() {
+        let via = [0x53; 32];
+        let own = [0x27; 16];
+        let address = address_data(&via, own);
+        assert_eq!(route(DATA_TRANSPORT_ID, &address, &via).unwrap(), own);
+        assert!(route(0x6d696f6d656d, &address, &via).is_err());
+        assert!(route(DATA_TRANSPORT_ID, &address[..47], &via).is_err());
+        assert!(route(DATA_TRANSPORT_ID, &address, &[0x54; 32]).is_err());
+    }
+
+    #[test]
+    fn native_datagram_header_and_bounded_payload_length_match() {
+        let peer = [0x42; 16];
+        for length in [1, 1200, MAX_DATAGRAM] {
+            let encoded = header(peer, length);
+            assert_eq!(&encoded[..16], peer);
+            assert_eq!(&encoded[16..], &(length as u16).to_be_bytes());
+            assert_eq!(parse_header(&encoded).unwrap(), (peer, length));
+        }
+    }
+
+    #[test]
+    fn zero_and_oversized_lengths_cannot_allocate_or_enqueue_payloads() {
+        for length in [0, MAX_DATAGRAM + 1, u16::MAX as usize] {
+            assert!(!valid_payload_len(length));
+            let mut raw = [0; 18];
+            raw[16..].copy_from_slice(&(length as u16).to_be_bytes());
+            assert_eq!(
+                parse_header(&raw).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+}

@@ -85,11 +85,16 @@ fn host_device_name() -> Option<String> {
 
 pub use crate::client_invitation::ClientInvitation;
 pub use crate::native_migration::{NativeMigrationProgress, SourceExit};
-impl ClientInvitation {
-    pub(crate) fn material(&self) -> Result<ManualInvitation, ClientError> {
+pub(crate) trait NativeInvitationExt {
+    fn material(&self) -> Result<ManualInvitation, ClientError>;
+    fn code(&self) -> Result<Option<Precode>, ClientError>;
+}
+
+impl NativeInvitationExt for ClientInvitation {
+    fn material(&self) -> Result<ManualInvitation, ClientError> {
         Ok(ManualInvitation::decode(&self.material_bytes()?)?)
     }
-    pub(crate) fn code(&self) -> Result<Option<Precode>, ClientError> {
+    fn code(&self) -> Result<Option<Precode>, ClientError> {
         self.precode_bytes()?
             .as_ref()
             .map(|bytes| Ok(Precode::decode(bytes)?))

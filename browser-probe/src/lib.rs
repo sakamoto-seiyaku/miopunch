@@ -2,98 +2,59 @@
 // shared SDK. Native workspace checks must not compile it as a native host.
 #![cfg(target_arch = "wasm32")]
 
-#[path = "../../src/business_channel.rs"]
-mod business_channel;
-#[path = "../../src/connection_budget.rs"]
-mod connection_budget;
-#[path = "../../src/maintenance_policy.rs"]
-mod maintenance_policy;
-#[path = "../../src/connection_coordinator.rs"]
-pub mod connection_coordinator;
-#[path = "../../src/control_protocol.rs"]
-pub mod control_protocol;
-#[path = "../../src/credential_custody.rs"]
-pub mod credential_custody;
-#[path = "../../src/custody_protocol.rs"]
-pub mod custody_protocol;
+use miocube_core::business_channel;
+use miocube_core::connection_budget;
+use miocube_core::maintenance_policy;
+pub use miocube_core::connection_coordinator;
+pub use miocube_core::control_protocol;
+pub use miocube_core::credential_custody;
+pub use miocube_core::custody_protocol;
 mod custom_datagram;
-#[path = "../../src/data_stream.rs"]
-pub mod data_stream;
-#[path = "../../src/device_operation.rs"]
-pub mod device_operation;
-#[path = "../../src/device_protocol.rs"]
-pub mod device_protocol;
-#[path = "../../src/file_transfer.rs"]
-pub mod file_transfer;
-#[path = "../../src/forwarding.rs"]
-pub mod forwarding;
-#[path = "../../src/web.rs"]
-pub mod web;
-#[path = "../../src/terminal.rs"]
-pub mod terminal;
-#[path = "../../src/node_backup.rs"]
-pub mod node_backup;
-#[path = "../../src/node_control_backup.rs"]
-pub mod node_control_backup;
+pub use miocube_core::data_stream;
+pub use miocube_core::device_operation;
+pub use miocube_core::device_protocol;
+pub use miocube_core::file_transfer;
+pub use miocube_core::forwarding;
+pub use miocube_core::web;
+pub use miocube_core::terminal;
+pub use miocube_core::node_backup;
+pub use miocube_core::node_control_backup;
 mod rtc_capability;
-#[path = "../../src/service_policy.rs"]
-pub mod service_policy;
-#[path = "../../src/service_protocol.rs"]
-pub mod service_protocol;
-#[path = "../../src/admission_request_wire.rs"]
-mod admission_request_wire;
-#[path = "../../src/admission_history_wire.rs"]
-mod admission_history_wire;
-#[path = "../../src/device_name.rs"]
-mod device_name;
+pub use miocube_core::service_policy;
+pub use miocube_core::service_protocol;
+use miocube_core::admission_request_wire;
+use miocube_core::admission_history_wire;
+use miocube_core::device_name;
 use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets};
 use iroh_base::{PublicKey, RelayUrl, SecretKey};
 use p2panda_core::SigningKey;
 use wasm_bindgen::prelude::*;
 
 // Use the native verifier and admission proof unchanged on the browser platform.
-#[path = "../../src/admission_rotation_wire.rs"]
-mod admission_rotation_wire;
-#[path = "../../src/admission_proof.rs"]
+use miocube_core::admission_rotation_wire;
 #[allow(dead_code)] // The browser uses the client qualification from this shared module.
-pub mod admission_proof;
-#[path = "../../src/client_invitation.rs"]
-pub mod client_invitation;
-#[path = "../../src/clipboard.rs"]
-pub mod clipboard;
-#[path = "../../src/connection_recovery_core.rs"]
-mod connection_recovery_core;
-#[path = "../../src/invitation_pairing.rs"]
-pub mod invitation_pairing;
+pub use miocube_core::admission_proof;
+pub use miocube_core::client_invitation;
+pub use miocube_core::clipboard;
+use miocube_core::connection_recovery_core;
+pub use miocube_core::invitation_pairing;
 mod irc;
-#[path = "../../src/irc_datagram.rs"]
-pub mod irc_datagram;
-#[path = "../../src/management_auth.rs"]
+pub use miocube_core::irc_datagram;
 #[allow(dead_code)] // Durable native-store helpers are outside this platform adapter.
-pub mod management_auth;
-#[path = "../../src/management_recovery_wire.rs"]
-pub mod management_recovery_wire;
-#[path = "../../src/migration_progress.rs"]
-mod migration_progress;
+pub use miocube_core::management_auth;
+pub use miocube_core::management_recovery_wire;
+use miocube_core::migration_progress;
 mod member_data;
-#[path = "../../src/member_data_wire.rs"]
-mod member_data_wire;
-#[path = "../../src/endpoint_crypto.rs"]
-mod endpoint_crypto;
-#[path = "../../src/shared_member_relay.rs"]
-mod shared_member_relay;
-#[path = "../../src/member_path_protocol.rs"]
-pub mod member_path_protocol;
+use miocube_core::member_data_wire;
+use miocube_core::endpoint_crypto;
+use miocube_core::shared_member_relay;
+pub use miocube_core::member_path_protocol;
 mod mqtt;
-#[path = "../../src/mqtt_datagram.rs"]
-pub mod mqtt_datagram;
+pub use miocube_core::mqtt_datagram;
 mod network;
-#[path = "../../src/path_selection.rs"]
-mod path_selection;
-#[path = "../../src/recovery_card.rs"]
-pub mod recovery_card;
-#[path = "../../src/session_maintenance.rs"]
-pub(crate) mod session_maintenance;
+use miocube_core::path_selection;
+pub use miocube_core::recovery_card;
+pub(crate) use miocube_core::session_maintenance;
 pub use mqtt::BrowserMqttDatagram;
 pub use network::{BrowserMemberAcceptAttempt, BrowserMemberConnection, BrowserNetwork};
 
@@ -172,51 +133,33 @@ impl BrowserNode {
     }
 }
 
-#[path = "../../vendor/p2panda-net/src/codec.rs"]
-#[allow(dead_code)]
-mod codec;
-#[path = "../../src/management_record.rs"]
-mod management_record;
-#[path = "../../src/replica_snapshot.rs"]
-mod replica_snapshot;
+use miocube_core::codec;
+use miocube_core::management_record;
+use miocube_core::replica_snapshot;
 
-#[path = "../../src/admission_request_id.rs"]
-mod admission_request_id;
-#[path = "../../src/admission_progress.rs"]
-pub mod admission_progress;
+use miocube_core::admission_request_id;
+pub use miocube_core::admission_progress;
 
-#[path = "../../src/management_action.rs"]
-mod management_action;
-#[path = "../../src/state_observation.rs"]
-mod state_observation;
+use miocube_core::management_action;
+use miocube_core::state_observation;
 
-#[path = "../../src/precode_policy.rs"]
-mod precode_policy;
+use miocube_core::precode_policy;
 
 #[cfg(feature = "rtc-probe")]
-#[path = "../../src/rtc_association.rs"]
-mod rtc_association;
+use miocube_core::rtc_association;
 #[cfg(feature = "rtc-probe")]
-#[path = "../../src/rtc_ice_profile.rs"]
-mod rtc_ice_profile;
+use miocube_core::rtc_ice_profile;
 #[cfg(feature = "rtc-probe")]
-#[path = "../../src/rtc_invalidation_fixture.rs"]
-mod rtc_invalidation_fixture;
+use miocube_core::rtc_invalidation_fixture;
 #[cfg(feature = "rtc-probe")]
-#[path = "../../src/rtc_transport.rs"]
-mod rtc_transport;
+use miocube_core::rtc_transport;
 #[cfg(feature = "rtc-probe")]
-#[path = "../../src/rtc_wire.rs"]
-mod rtc_wire;
+use miocube_core::rtc_wire;
 
-#[path = "../../src/applied_history.rs"]
-mod applied_history;
+use miocube_core::applied_history;
 mod saved_services;
-mod pending_management;
+use miocube_core::pending_management;
 
-#[path = "../../src/member_service.rs"]
-mod member_service;
-#[path = "../../src/channel_stream.rs"]
-mod channel_stream;
-#[path = "../../src/member_message.rs"]
-mod member_message;
+use miocube_core::member_service;
+use miocube_core::channel_stream;
+use miocube_core::member_message;

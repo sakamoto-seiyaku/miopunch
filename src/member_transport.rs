@@ -29,9 +29,9 @@ use tokio_util::sync::{CancellationToken, PollSender};
 #[cfg(feature = "member-signaling-test-hooks")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-pub const TRANSPORT_ID: u64 = 0x6d696f6d656d; // "miomem"
+pub use miocube_core::transport_ids::MEMBER_SIGNALING_TRANSPORT_ID as TRANSPORT_ID; // "miomem"
 /// Independently qualified ordinary-member data carrier; never a signaling ID.
-pub const DATA_TRANSPORT_ID: u64 = wire::DATA_TRANSPORT_ID;
+pub use miocube_core::transport_ids::MEMBER_DATA_TRANSPORT_ID as DATA_TRANSPORT_ID;
 #[derive(Clone, Copy, Debug)]
 enum Carrier {
     Signaling,

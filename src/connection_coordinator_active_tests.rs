@@ -4,7 +4,11 @@ use super::*;
 use crate::{
     admission_gate::ProtocolScope, manual_admission::ManualExchange, native_network::NativeNetwork,
 };
-use iroh::EndpointAddr;
+use crate::connection_coordinator::connection_diagnostic::AttemptLog;
+use crate::control_protocol::AuthenticatedControl;
+use iroh::{Endpoint, EndpointAddr, TransportAddr, endpoint::{Connection, ControlMessageFormat}};
+use serde_json::{Value, json};
+use std::io;
 use std::{
     net::Ipv4Addr,
     sync::{

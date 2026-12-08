@@ -2414,6 +2414,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "miocube-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "futures-util",
+ "hex",
+ "iroh",
+ "iroh-base",
+ "js-sys",
+ "n0-future",
+ "n0-watcher",
+ "noq",
+ "noq-udp",
+ "p2panda-auth",
+ "p2panda-core",
+ "p2panda-net",
+ "p2panda-store",
+ "p2panda-sync",
+ "rand 0.10.3",
+ "rcgen",
+ "ring",
+ "rsasl",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "webrtc",
+]
+
+[[package]]
 name = "miocube-windows-media"
 version = "0.1.0"
 dependencies = [
@@ -2435,6 +2472,7 @@ dependencies = [
  "iroh",
  "iroh-base",
  "js-sys",
+ "miocube-core",
  "n0-future",
  "n0-watcher",
  "noq-udp",
@@ -2474,6 +2512,7 @@ dependencies = [
  "iroh-mdns-address-lookup",
  "iroh-relay",
  "jni 0.21.1",
+ "miocube-core",
  "miocube-windows-media",
  "n0-future",
  "n0-watcher",

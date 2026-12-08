@@ -1,0 +1,550 @@
+//! Bounded application records on an admitted SDK stream, on Native and WASM.
+//!
+//! Each operation carries at most one 64 KiB record. QUIC supplies backpressure;
+//! callers do not enqueue an entire file or retain an unbounded output queue.
+use std::{io, time::Duration};
+
+use iroh::endpoint::{Connection, RecvStream, SendStream};
+use serde::{Serialize, de::DeserializeOwned};
+
+pub const CHUNK_BYTES: usize = 64 * 1024;
+const IDLE: Duration = Duration::from_secs(60);
+const CONTROL_BYTES: usize = 4096;
+/// Hard ceiling of an explicitly bounded control record (`*_control_limited`).
+/// Default records stay at [`CHUNK_BYTES`]; only validated, bounded messages
+/// (a High-DPI cursor shape) may opt in to more.
+pub(crate) const CONTROL_LIMITED_MAX_BYTES: usize = 384 * 1024;
+
+pub struct DataStream {
+    send: DataWriter,
+    recv: DataReader,
+}
+
+pub struct DataWriter(Writer);
+pub struct DataReader(Reader, ReadRecord);
+#[derive(Default)]
+struct ReadRecord {
+    length: [u8; 4],
+    length_read: usize,
+    bytes: Option<Vec<u8>>,
+    bytes_read: usize,
+}
+enum Writer {
+    Quic(SendStream),
+    Local(Option<tokio::io::DuplexStream>),
+}
+enum Reader {
+    Quic(RecvStream),
+    Local(tokio::io::DuplexStream),
+}
+
+fn transport(error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(error.to_string())
+}
+
+impl DataStream {
+    pub fn from_parts(send: SendStream, recv: RecvStream) -> Self {
+        Self {
+            send: DataWriter(Writer::Quic(send)),
+            recv: DataReader(Reader::Quic(recv), ReadRecord::default()),
+        }
+    }
+
+    pub(crate) fn into_quic_parts(self) -> (SendStream, RecvStream) {
+        match (self.send.0, self.recv.0) {
+            (Writer::Quic(send), Reader::Quic(recv)) => (send, recv),
+            _ => unreachable!("a carrier control stream is QUIC-backed"),
+        }
+    }
+
+    pub(crate) fn quic_control(&self) -> iroh::endpoint::StreamControl {
+        match &self.send.0 {
+            Writer::Quic(send) => send.control(),
+            Writer::Local(_) => unreachable!("a carrier control stream is QUIC-backed"),
+        }
+    }
+
+    /// The application-facing record stream on a retained byte channel.
+    pub fn local(
+        capacity: usize,
+    ) -> (Self, tokio::io::DuplexStream, tokio::io::DuplexStream) {
+        let (send, read) = tokio::io::duplex(capacity);
+        let (write, recv) = tokio::io::duplex(capacity);
+        (
+            Self {
+                send: DataWriter(Writer::Local(Some(send))),
+                recv: DataReader(Reader::Local(recv), ReadRecord::default()),
+            },
+            read,
+            write,
+        )
+    }
+    pub(crate) fn stream_id(&self) -> Option<u64> {
+        match &self.send.0 {
+            Writer::Quic(stream) => Some(stream.id().into()),
+            Writer::Local(_) => None,
+        }
+    }
+
+    pub async fn open(connection: &Connection) -> io::Result<Self> {
+        let (send, recv) = n0_future::time::timeout(IDLE, connection.open_bi())
+            .await
+            .map_err(transport)?
+            .map_err(transport)?;
+        Ok(Self::from_parts(send, recv))
+    }
+
+    pub async fn accept(connection: &Connection) -> io::Result<Self> {
+        let (send, recv) = n0_future::time::timeout(IDLE, connection.accept_bi())
+            .await
+            .map_err(transport)?
+            .map_err(transport)?;
+        Ok(Self::from_parts(send, recv))
+    }
+
+    pub async fn write_chunk(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.send.write_chunk(bytes).await
+    }
+
+    pub async fn read_chunk(&mut self) -> io::Result<Vec<u8>> {
+        self.recv.read_chunk().await
+    }
+
+    pub async fn read_chunk_or_end(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.recv.read_chunk_or_end().await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn read_chunk_without_timeout(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.recv.read_chunk_without_timeout().await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn wait_until_sent(&self) -> io::Result<()> {
+        match &self.send.0 {
+            Writer::Quic(stream) if stream.stopped().await.map_err(transport)?.is_some() =>
+                Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Independent read/write ownership permits duplex consumers to await a
+    /// read while writing, without introducing a runtime queue between them.
+    pub fn split(self) -> (DataWriter, DataReader) {
+        (self.send, self.recv)
+    }
+
+    pub fn finish(&mut self) -> io::Result<()> {
+        self.send.finish()
+    }
+
+    pub fn cancel(&mut self) {
+        self.send.cancel();
+        self.recv.cancel();
+    }
+
+    pub async fn write_control(&mut self, value: &impl Serialize) -> io::Result<()> {
+        self.send.write_control(value).await
+    }
+
+    pub async fn read_control<T: DeserializeOwned>(&mut self) -> io::Result<T> {
+        self.recv.read_control().await
+    }
+
+    pub async fn write_control_limited(
+        &mut self,
+        value: &impl Serialize,
+        limit: usize,
+    ) -> io::Result<()> {
+        self.send.write_control_limited(value, limit).await
+    }
+
+    pub async fn read_control_limited<T: DeserializeOwned>(
+        &mut self,
+        limit: usize,
+    ) -> io::Result<T> {
+        self.recv.read_control_limited(limit).await
+    }
+}
+
+impl DataWriter {
+    pub async fn write_control(&mut self, value: &impl Serialize) -> io::Result<()> {
+        self.write_control_limited(value, CONTROL_BYTES).await
+    }
+
+    /// Like [`Self::write_control`] with a caller chosen record budget, capped
+    /// at [`CONTROL_LIMITED_MAX_BYTES`]. Only for messages whose bounded size is
+    /// validated.
+    pub async fn write_control_limited(
+        &mut self,
+        value: &impl Serialize,
+        limit: usize,
+    ) -> io::Result<()> {
+        let limit = limit.min(CONTROL_LIMITED_MAX_BYTES);
+        let bytes = serde_json::to_vec(value)?;
+        if bytes.len() > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "control record too large",
+            ));
+        }
+        if matches!(self.0, Writer::Local(_)) {
+            return self.write_record_without_timeout(&bytes, limit).await;
+        }
+        n0_future::time::timeout(IDLE, self.write_record_without_timeout(&bytes, limit))
+            .await
+            .map_err(transport)?
+    }
+
+    pub async fn write_chunk(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if matches!(self.0, Writer::Local(_)) {
+            return self.write_chunk_without_timeout(bytes).await;
+        }
+        n0_future::time::timeout(IDLE, self.write_chunk_without_timeout(bytes))
+            .await
+            .map_err(transport)?
+    }
+    pub(crate) async fn write_chunk_without_timeout(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.write_record_without_timeout(bytes, CHUNK_BYTES).await
+    }
+
+    async fn write_record_without_timeout(
+        &mut self,
+        bytes: &[u8],
+        max_record: usize,
+    ) -> io::Result<()> {
+        if bytes.len() > max_record {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "record too large",
+            ));
+        }
+        let mut frame = Vec::with_capacity(4 + bytes.len());
+        frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        frame.extend_from_slice(bytes);
+        match &mut self.0 {
+            Writer::Quic(stream) => stream.write_all(&frame).await.map_err(Into::into),
+            Writer::Local(Some(stream)) => {
+                use tokio::io::AsyncWriteExt;
+                stream.write_all(&frame).await
+            }
+            Writer::Local(None) => Err(io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+
+    pub fn finish(&mut self) -> io::Result<()> {
+        match &mut self.0 {
+            Writer::Quic(stream) => stream.finish().map_err(transport),
+            Writer::Local(stream) => {
+                stream.take();
+                Ok(())
+            }
+        }
+    }
+    pub fn cancel(&mut self) {
+        match &mut self.0 {
+            Writer::Quic(stream) => {
+                let _ = stream.reset(1u32.into());
+            }
+            Writer::Local(stream) => {
+                stream.take();
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn reset(&mut self, code: u32) {
+        match &mut self.0 {
+            Writer::Quic(stream) => {
+                let _ = stream.reset(code.into());
+            }
+            Writer::Local(stream) => {
+                stream.take();
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn write_raw(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match &mut self.0 {
+            Writer::Quic(stream) => stream.write_all(bytes).await.map_err(Into::into),
+            Writer::Local(Some(stream)) => {
+                use tokio::io::AsyncWriteExt;
+                stream.write_all(bytes).await
+            }
+            Writer::Local(None) => Err(io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+}
+
+impl Reader {
+    async fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Reader::Quic(stream) => stream
+                .read(bytes)
+                .await
+                .map(|n| n.unwrap_or(0))
+                .map_err(Into::into),
+            Reader::Local(stream) => {
+                use tokio::io::AsyncReadExt;
+                stream.read(bytes).await
+            }
+        }
+    }
+}
+
+pub(crate) fn decode_control<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
+    decode_control_limited(bytes, CONTROL_BYTES)
+}
+
+pub(crate) fn decode_control_limited<T: DeserializeOwned>(
+    bytes: &[u8],
+    limit: usize,
+) -> io::Result<T> {
+    if bytes.len() > limit.min(CONTROL_LIMITED_MAX_BYTES) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "control record too large",
+        ));
+    }
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+impl DataReader {
+    pub async fn read_control<T: DeserializeOwned>(&mut self) -> io::Result<T> {
+        let bytes = self
+            .read_record_or_end(CONTROL_BYTES)
+            .await?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "application stream ended"))?;
+        decode_control(&bytes)
+    }
+
+    pub async fn read_control_limited<T: DeserializeOwned>(
+        &mut self,
+        limit: usize,
+    ) -> io::Result<T> {
+        let limit = limit.min(CONTROL_LIMITED_MAX_BYTES);
+        let bytes = self
+            .read_record_or_end(limit)
+            .await?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "application stream ended"))?;
+        decode_control_limited(&bytes, limit)
+    }
+
+    pub async fn read_control_or_end<T: DeserializeOwned>(
+        &mut self,
+    ) -> io::Result<Option<T>> {
+        let Some(bytes) = self.read_record_or_end(CONTROL_BYTES).await? else {
+            return Ok(None);
+        };
+        decode_control(&bytes).map(Some)
+    }
+
+    pub async fn read_chunk(&mut self) -> io::Result<Vec<u8>> {
+        self.read_chunk_or_end()
+            .await?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "application stream ended"))
+    }
+
+    /// Clean FIN is distinct from a truncated record or a reset. Duplex TCP
+    /// consumers can half-close without suppressing actual transport failures.
+    pub async fn read_chunk_or_end(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.read_record_or_end(CHUNK_BYTES).await
+    }
+
+    async fn read_record_or_end(&mut self, max_record: usize) -> io::Result<Option<Vec<u8>>> {
+        if matches!(self.0, Reader::Local(_)) {
+            return self.read_record_without_timeout(max_record).await;
+        }
+        n0_future::time::timeout(IDLE, self.read_record_without_timeout(max_record))
+            .await
+            .map_err(transport)?
+    }
+
+    pub async fn read_chunk_without_timeout(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.read_record_without_timeout(CHUNK_BYTES).await
+    }
+
+    async fn read_record_without_timeout(
+        &mut self,
+        max_record: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        // Keep framing progress in the reader, rather than the read future.
+        // Terminal completion can stop consuming input and then use this same
+        // reader to drain the final input record before its empty receipt.
+        let Self(reader, record) = self;
+        while record.length_read < record.length.len() {
+            let count = reader
+                .read(&mut record.length[record.length_read..])
+                .await?;
+            if count == 0 {
+                return if record.length_read == 0 {
+                    Ok(None)
+                } else {
+                    Err(io::ErrorKind::UnexpectedEof.into())
+                };
+            }
+            record.length_read += count;
+        }
+        if record.bytes.is_none() {
+            let length = u32::from_be_bytes(record.length) as usize;
+            if length > max_record {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "record too large",
+                ));
+            }
+            record.bytes = Some(vec![0; length]);
+        }
+        let bytes = record.bytes.as_mut().expect("record length was read");
+        while record.bytes_read < bytes.len() {
+            let count = reader.read(&mut bytes[record.bytes_read..]).await?;
+            if count == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            record.bytes_read += count;
+        }
+        let bytes = record.bytes.take().expect("record body was read");
+        record.length_read = 0;
+        record.bytes_read = 0;
+        Ok(Some(bytes))
+    }
+
+    pub fn cancel(&mut self) {
+        if let Reader::Quic(stream) = &mut self.0 {
+            let _ = stream.stop(1u32.into());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stop(&mut self, code: u32) {
+        if let Reader::Quic(stream) = &mut self.0 {
+            let _ = stream.stop(code.into());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn read_raw(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf).await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn read_raw_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        let mut read = 0;
+        while read < buf.len() {
+            let count = self.0.read(&mut buf[read..]).await?;
+            if count == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            read += count;
+        }
+        Ok(())
+    }
+
+    /// Reads an exact `buf.len()` prefix; returns `Ok(false)` on clean EOF at
+    /// byte 0, `Ok(true)` when filled, or `UnexpectedEof` on a truncated read.
+    #[cfg(all(any(test, feature = "miopunch-test-hooks"), not(target_arch = "wasm32")))]
+    pub async fn read_raw_or_eof(&mut self, buf: &mut [u8]) -> io::Result<bool> {
+        let mut read = 0;
+        while read < buf.len() {
+            let count = self.0.read(&mut buf[read..]).await?;
+            if count == 0 {
+                return if read == 0 {
+                    Ok(false)
+                } else {
+                    Err(io::ErrorKind::UnexpectedEof.into())
+                };
+            }
+            read += count;
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn limited_control_carries_records_above_chunk_but_defaults_stay_bounded() {
+        let big = vec!["x".repeat(CHUNK_BYTES + 1024)];
+        let (mut stream, mut outbound, _peer) = DataStream::local(CONTROL_LIMITED_MAX_BYTES * 2);
+        assert!(stream.write_control(&big).await.is_err());
+        assert!(stream
+            .write_control_limited(&big, CONTROL_LIMITED_MAX_BYTES + 1)
+            .await
+            .is_ok());
+        let too_big = vec!["x".repeat(CONTROL_LIMITED_MAX_BYTES)];
+        assert!(stream
+            .write_control_limited(&too_big, usize::MAX)
+            .await
+            .is_err());
+        use tokio::io::AsyncReadExt;
+        let mut len = [0u8; 4];
+        outbound.read_exact(&mut len).await.unwrap();
+        let mut body = vec![0; u32::from_be_bytes(len) as usize];
+        outbound.read_exact(&mut body).await.unwrap();
+        // The default reader rejects an oversized record; the limited one accepts it.
+        let (stream2, _o, mut feed) = DataStream::local(CONTROL_LIMITED_MAX_BYTES * 2);
+        let (_, mut reader) = stream2.split();
+        let frame = [&(body.len() as u32).to_be_bytes()[..], &body].concat();
+        feed.write_all(&frame).await.unwrap();
+        let back: Vec<String> = reader
+            .read_control_limited(CONTROL_LIMITED_MAX_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(back, big);
+        feed.write_all(&frame).await.unwrap();
+        assert!(reader.read_control::<Vec<String>>().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancelled_record_read_keeps_prefix_and_payload_progress() {
+        let payload = b"record";
+        let frame = [&(payload.len() as u32).to_be_bytes()[..], payload].concat();
+        for split in [1, 3, 4, 5, 8] {
+            let (stream, _outbound, mut peer) = DataStream::local(64);
+            let (_, mut reader) = stream.split();
+            peer.write_all(&frame[..split]).await.unwrap();
+            {
+                let reading = reader.read_chunk();
+                tokio::pin!(reading);
+                assert!(futures_util::poll!(&mut reading).is_pending());
+            }
+            peer.write_all(&frame[split..]).await.unwrap();
+            assert_eq!(reader.read_chunk().await.unwrap(), payload);
+            peer.shutdown().await.unwrap();
+            assert!(reader.read_chunk_or_end().await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_control_header_is_rejected_before_reading_payload() {
+        let header = ((CONTROL_BYTES + 1) as u32).to_be_bytes();
+
+        let (stream, _outbound, mut peer) = DataStream::local(64);
+        let (_, mut reader) = stream.split();
+        peer.write_all(&header).await.unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_millis(200),
+            reader.read_control::<String>(),
+        )
+        .await
+        .expect("read_control must reject oversized length header without waiting for payload")
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let (stream, _outbound, mut peer) = DataStream::local(64);
+        let (_, mut reader) = stream.split();
+        peer.write_all(&header).await.unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_millis(200),
+            reader.read_control_or_end::<String>(),
+        )
+        .await
+        .expect("read_control_or_end must reject oversized length header without waiting for payload")
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+}

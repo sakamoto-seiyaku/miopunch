@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -25,9 +25,10 @@ use n0_watcher::{Direct, Watchable};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
-const TRANSPORT_ID: u64 = 0x6d696f746370; // "miotcp", retained from MIOPUNCH-18.
 /// Current custom carrier that is eligible for admitted member data.
-pub const DATA_TRANSPORT_ID: u64 = TRANSPORT_ID;
+pub use miocube_core::transport_ids::TCP_DATA_TRANSPORT_ID as DATA_TRANSPORT_ID;
+const TRANSPORT_ID: u64 = DATA_TRANSPORT_ID;
+use miocube_core::transport_ids::{decode, encode, socket_addr as decode_custom};
 const MAX_FRAME: usize = 2048;
 const INBOUND_QUEUE_DEPTH: usize = 1024;
 const OUTBOUND_QUEUE_DEPTH: usize = 512;
@@ -398,7 +399,7 @@ impl TcpTransport {
     }
 
     pub fn address(addr: impl Into<SocketAddr>) -> CustomAddr {
-        CustomAddr::from_parts(TRANSPORT_ID, &encode(addr.into()))
+        miocube_core::transport_ids::tcp_address(addr.into())
     }
 
     pub fn socket_addr(addr: &CustomAddr) -> io::Result<SocketAddr> {
@@ -450,55 +451,6 @@ impl TcpTransport {
     pub(crate) fn test_channel_source(&self, peer: SocketAddr) -> Option<SocketAddr> {
         self.shared.lock().unwrap().upgrade()?.channel_source(peer)
     }
-}
-
-fn encode(addr: SocketAddr) -> Vec<u8> {
-    let mut bytes = match addr {
-        SocketAddr::V4(addr) => addr.ip().octets().to_vec(),
-        SocketAddr::V6(addr) => addr.ip().octets().to_vec(),
-    };
-    bytes.extend(addr.port().to_be_bytes());
-    bytes
-}
-
-fn decode(bytes: &[u8]) -> io::Result<SocketAddr> {
-    let addr = match bytes.len() {
-        6 => SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::from(<[u8; 4]>::try_from(&bytes[..4]).unwrap()),
-            u16::from_be_bytes(bytes[4..].try_into().unwrap()),
-        )),
-        18 => SocketAddr::V6(SocketAddrV6::new(
-            Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[..16]).unwrap()),
-            u16::from_be_bytes(bytes[16..].try_into().unwrap()),
-            0,
-            0,
-        )),
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid TCP carrier address",
-            ));
-        }
-    };
-    if addr.port() == 0
-        || matches!(addr, SocketAddr::V6(addr) if addr.ip().to_ipv4_mapped().is_some())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid TCP carrier port or mapped IPv6 address",
-        ));
-    }
-    Ok(addr)
-}
-
-fn decode_custom(addr: &CustomAddr) -> io::Result<SocketAddr> {
-    if addr.id() != TRANSPORT_ID {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "wrong transport ID",
-        ));
-    }
-    decode(addr.data())
 }
 
 #[derive(Debug)]

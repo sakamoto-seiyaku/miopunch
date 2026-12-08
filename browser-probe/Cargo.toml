@@ -6,8 +6,8 @@ rust-version = "1.96"
 publish = false
 
 [features]
-rtc-probe = []
-member-data-test-hooks = []
+rtc-probe = ["miocube-core/rtc-probe"]
+member-data-test-hooks = ["miocube-core/member-data-test-hooks"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -17,6 +17,7 @@ name = "browser_executor"
 crate-type = ["cdylib"]
 
 [dependencies]
+miocube-core = { path = "../crates/miocube-core" }
 ring = "=0.17.14"
 base64 = "=0.22.1"
 iroh = { version = "=1.2.0", default-features = false, features = ["tls-ring", "unstable-custom-transports"] }
