@@ -3,10 +3,11 @@
 //! Eventually consistent, local-first sync protocol based on append-only logs.
 mod api;
 mod builder;
+mod session;
 #[cfg(test)]
 mod tests;
 
-pub use api::{LogSync, LogSyncError};
+pub use api::{LogSync, LogSyncError, LogSyncRejected};
 pub use builder::Builder;
 
-const LOG_SYNC_PROTOCOL_ID: &[u8] = b"p2panda/log_sync/v1";
+pub const LOG_SYNC_PROTOCOL_ID: &[u8] = b"p2panda/log_sync/v1";

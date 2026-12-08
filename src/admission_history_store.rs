@@ -103,7 +103,7 @@ impl HistoryStage {
             return Ok(None);
         };
         let binding: Vec<u8> = meta.try_get("binding")?;
-        let binding: HistoryBinding = p2panda_core::cbor::decode_cbor(binding.as_slice())?;
+        let binding: HistoryBinding = p2panda_core::cbor::decode_cbor_strict(binding.as_slice())?;
         let authorization: Vec<u8> = meta.try_get("authorization")?;
         let authorization = p2panda_core::Hash::from_bytes(
             authorization

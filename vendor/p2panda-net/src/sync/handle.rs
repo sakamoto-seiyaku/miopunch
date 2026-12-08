@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::fmt::Debug;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures_util::{Stream, StreamExt};
 use p2panda_core::Topic;
 use p2panda_sync::FromSync;
 use ractor::{ActorRef, call};
 use thiserror::Error;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
@@ -24,7 +25,8 @@ where
 {
     topic: Topic,
     manager_ref: ActorRef<ToSyncManager<M, E>>,
-    topic_manager_ref: ActorRef<ToTopicManager<M>>,
+    topic_manager_ref: ActorRef<ToTopicManager<M, E>>,
+    has_closed: AtomicBool,
 }
 
 impl<M, E> SyncHandle<M, E>
@@ -35,17 +37,27 @@ where
     pub(crate) fn new(
         topic: Topic,
         manager_ref: ActorRef<ToSyncManager<M, E>>,
-        topic_manager_ref: ActorRef<ToTopicManager<M>>,
+        topic_manager_ref: ActorRef<ToTopicManager<M, E>>,
     ) -> Self {
         Self {
             topic,
             manager_ref,
             topic_manager_ref,
+            has_closed: AtomicBool::new(false),
         }
+    }
+
+    fn ensure_open(&self) -> Result<(), SyncHandleError<M, E>> {
+        if self.has_closed.load(Ordering::Relaxed) {
+            return Err(SyncHandleError::Closed);
+        }
+        Ok(())
     }
 
     /// Publishes a message to the stream.
     pub fn publish(&self, data: M) -> Result<(), SyncHandleError<M, E>> {
+        self.ensure_open()?;
+
         // This would likely be a critical failure for this stream handle, since we are unable to
         // send messages to the sync manager.
         self.topic_manager_ref
@@ -59,8 +71,14 @@ where
     /// The returned `SyncSubscription` provides a means of receiving messages from
     /// the stream.
     pub async fn subscribe(&self) -> Result<SyncSubscription<E>, SyncHandleError<M, E>> {
-        if let Some(stream) =
-            call!(self.manager_ref, ToSyncManager::Subscribe, self.topic).map_err(Box::new)?
+        self.ensure_open()?;
+
+        if let Some(stream) = call!(
+            self.manager_ref,
+            ToSyncManager::Subscribe,
+            self.topic_manager_ref.get_id()
+        )
+        .map_err(Box::new)?
         {
             Ok(SyncSubscription::<E>::new(self.topic, stream))
         } else {
@@ -84,6 +102,31 @@ where
             .send_message(ToSyncManager::InitiateSync(self.topic, node_id))
             .unwrap();
     }
+
+    /// Release this handle and gracefully close all sync sessions for this topic if it was the
+    /// last one.
+    ///
+    /// This is the same as dropping the handle, except that it can be awaited to ensure that all
+    /// sync-related state has been cleaned up.
+    pub async fn close(&self) -> Result<(), SyncHandleError<M, E>> {
+        if self.has_closed.swap(true, Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        let (reply, reply_rx) = oneshot::channel();
+
+        self.manager_ref
+            .send_message(ToSyncManager::ReleaseHandle(
+                self.topic_manager_ref.get_id(),
+                reply,
+            ))
+            .map_err(Box::new)?;
+
+        // Await the termination completion signal.
+        let _ = reply_rx.await;
+
+        Ok(())
+    }
 }
 
 impl<M, E> Drop for SyncHandle<M, E>
@@ -92,10 +135,15 @@ where
     E: Clone + Send + 'static,
 {
     fn drop(&mut self) {
-        // Ignore error here as the actor might already be dropped.
-        let _ = self
-            .manager_ref
-            .send_message(ToSyncManager::Close(self.topic));
+        if !self.has_closed.swap(true, Ordering::Relaxed) {
+            let (reply, _reply_rx) = oneshot::channel();
+
+            // Ignore error here as the actor might already be dropped.
+            let _ = self.manager_ref.send_message(ToSyncManager::ReleaseHandle(
+                self.topic_manager_ref.get_id(),
+                reply,
+            ));
+        }
     }
 }
 
@@ -146,8 +194,14 @@ pub enum SyncHandleError<M, E> {
     ActorRpc(#[from] Box<ractor::RactorErr<ToSyncManager<M, E>>>),
 
     #[error(transparent)]
-    Publish(#[from] Box<ractor::MessagingErr<ToTopicManager<M>>>),
+    Publish(#[from] Box<ractor::MessagingErr<ToTopicManager<M, E>>>),
 
     #[error("no stream exists for the given topic")]
     StreamNotFound,
+
+    #[error("sync handle was closed")]
+    Closed,
+
+    #[error(transparent)]
+    Close(#[from] Box<ractor::MessagingErr<ToSyncManager<M, E>>>),
 }

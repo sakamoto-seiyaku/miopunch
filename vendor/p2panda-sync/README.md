@@ -22,14 +22,14 @@
   </h3>
 </div>
 
-Data-type agnostic interfaces for implementing sync protocols and managers which can be used
+Data-type agnostic interfaces for implementing sync protocols which can be used
 stand-alone or as part of the local-first stack provided by [`p2panda-net`].
 
-Users can implement two-party sync protocols over a `Sink` / `Stream` pair with the `Protocol` trait
-and a system for instantiating and orchestrating concurrent sync sessions with the `Manager` trait.
+Users can implement two-party sync protocols over a `Sink` / `Stream` pair with the `Protocol` trait.
+The `p2panda-net` stack manages concurrent sync sessions.
 
 Concrete implementations for performing sync over p2panda append-only logs associated with a generic
-topic can be found in the `manager` and `protocols` modules.
+topic can be found in the `protocols` module.
 
 For most high-level users `p2panda-net` will be the entry point into local-first development with
 p2panda. Interfaces in this crate are intended for cases where users want to integrate their own

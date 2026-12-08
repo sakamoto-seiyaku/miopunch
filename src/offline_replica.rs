@@ -195,7 +195,7 @@ impl NativeNetwork {
                 if bytes.is_empty() {
                     return Err(ReplicaError::Rejected);
                 }
-                let mut manifest: Manifest = p2panda_core::cbor::decode_cbor(bytes.as_slice())
+                let mut manifest: Manifest = p2panda_core::cbor::decode_cbor_strict(bytes.as_slice())
                     .map_err(|_| ReplicaError::Rejected)?;
                 let more = manifest.more;
                 if manifest.ids.len() > MAX_RECORDS {

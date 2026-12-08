@@ -93,6 +93,12 @@ class CargoCacheTests(unittest.TestCase):
         with self.assertRaises(cache.CacheError):
             cache.cargo_command(['build', '--target-dir=/tmp/clone'], target)
 
+    def test_fetch_keeps_targets_without_a_compiler_message_format(self):
+        target = Path('/tmp/shared')
+        args = ['fetch', '--locked', '--manifest-path', 'platform/nsh-onboarding/Cargo.toml',
+                '--target', 'x86_64-unknown-linux-gnu', '--target', 'wasm32-unknown-unknown']
+        self.assertEqual(cache.cargo_command(args, target), ['rtk', 'proxy', 'cargo', *args])
+
     def test_incremental_cleanup_does_not_follow_symlinked_profile_ancestors(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -171,7 +177,7 @@ class CargoCacheTests(unittest.TestCase):
                 os.utime(exe, (1000 + idx, 1000 + idx))
                 if idx < 4:
                     batch.append(exe)
-            stale = deps / 'older-suite-0'
+            stale = deps / 'suite-older'
             stale.write_bytes(b'old')
             stale.chmod(0o755)
             os.utime(stale, (500, 500))

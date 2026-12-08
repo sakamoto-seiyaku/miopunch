@@ -4,11 +4,12 @@ mod members;
 pub(crate) mod state;
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::marker::PhantomData;
 
 use p2panda_core::traits::{Author, OperationId};
+use petgraph::algo::toposort;
 use petgraph::prelude::DiGraphMap;
 use petgraph::visit::{Bfs, DfsPostOrder, IntoNodeIdentifiers, Reversed};
 #[cfg(any(test, feature = "serde"))]
@@ -62,8 +63,7 @@ where
 
 /// Errors returned by application-policy-checked group processing.
 ///
-/// The ordinary group error keeps its original exhaustive contract. A checked
-/// caller can distinguish those errors from rejection by its own policy.
+/// A checked caller can distinguish group errors from rejection by its own policy.
 #[derive(Debug, Error)]
 pub enum CheckedGroupCrdtError<ID, OP, M, C, RS>
 where
@@ -80,8 +80,11 @@ where
 
 pub(crate) type GroupStates<ID, C> = HashMap<ID, GroupMembersState<GroupMember<ID>, C>>;
 
-/// Inner state object for `GroupCrdt` which contains the actual groups state,
-/// including operation graph and membership snapshots.
+/// Inner state object for `GroupCrdt` which contains the actual groups state, including operation
+/// graph and membership snapshots.
+///
+/// TODO: We no longer need a separation between the inner and outer state objects, they can be
+/// merged into one.
 #[derive(Clone, Debug)]
 #[cfg_attr(
     any(test, feature = "serde"),
@@ -143,7 +146,7 @@ where
     M: Operation<ID, OP, C>,
     C: Conditions,
 {
-    /// Current tips for the groups operation graph.
+    /// Current tips for all groups in the operation graph.
     pub fn heads(&self) -> HashSet<OP> {
         self.graph
             .nodes()
@@ -156,11 +159,9 @@ where
             .collect()
     }
 
-    /// Get graph tips filtered to only those which included "create" operation for passed group
-    /// ids in their causal history.
+    /// Global tips whose causal history includes a create operation for one of the groups.
     pub fn heads_filtered(&self, groups: &[ID]) -> HashSet<OP> {
-        let global_heads = self.heads();
-        global_heads
+        self.heads()
             .into_iter()
             .filter(|id| {
                 let reversed = Reversed(&self.graph);
@@ -179,10 +180,110 @@ where
             .collect()
     }
 
+    /// Returns graph tips for a section of the operation graph covering only the passed groups
+    /// (and their dependencies).
+    pub fn heads_for_groups(&self, groups: &[ID]) -> HashSet<OP> {
+        let group_dependencies = self.group_dependencies(groups);
+        // A node survives the filtered graph unless its known operation belongs
+        // to an unrelated group. Test outgoing neighbours directly instead of
+        // cloning and converting the whole history for every append.
+        let included = |id: OP| {
+            self.operations
+                .get(&id)
+                .is_none_or(|operation| group_dependencies.contains(&operation.group_id()))
+        };
+        self.graph
+            .nodes()
+            .filter(|id| {
+                included(*id)
+                    && !self
+                        .graph
+                        .neighbors_directed(*id, petgraph::Direction::Outgoing)
+                        .any(included)
+            })
+            .collect()
+    }
+
+    /// Returns a vector of operation ids in their topologically sorted order where only
+    /// operations relating to the passed groups (and their dependencies) are included.
+    pub fn toposort(&self, groups: &[ID]) -> Vec<OP> {
+        let graph = self.filtered_graph(groups);
+        toposort(&graph, None).expect("graph has a cycle")
+    }
+
+    /// Returns a graph filtered to only the operations which contain actions effecting the passed
+    /// groups (and their dependencies). This is required when selectively merging changes from
+    /// one groups graph into another.
+    pub(crate) fn filtered_graph(&self, groups: &[ID]) -> DiGraphMap<OP, ()> {
+        let group_dependencies = self.group_dependencies(groups);
+        let mut graph = self.graph.clone();
+        for (id, operation) in self.operations.iter() {
+            if !group_dependencies.contains(&operation.group_id()) {
+                graph.remove_node(*id);
+            }
+        }
+        graph
+    }
+
+    /// Gather nested group ids without cloning every individual membership.
+    /// Breadth-first traversal preserves the upstream nesting-depth limit even
+    /// when a group can be reached by paths of different lengths.
+    fn group_dependencies(&self, groups: &[ID]) -> HashSet<ID> {
+        let mut dependencies: HashSet<ID> = groups.iter().copied().collect();
+        if dependencies.is_empty() {
+            return dependencies;
+        }
+        let states = self.current_state();
+        let mut pending: VecDeque<(ID, u32)> = dependencies.iter().map(|id| (*id, 0)).collect();
+        while let Some((group_id, depth)) = pending.pop_front() {
+            let Some(group) = states.get(&group_id) else {
+                continue;
+            };
+            for (member, state) in group.members.iter() {
+                if let GroupMember::Group(child) = member
+                    && state.is_member()
+                    && dependencies.insert(*child)
+                    && depth + 1 < MAX_NESTED_DEPTH
+                {
+                    pending.push_back((*child, depth + 1));
+                }
+            }
+        }
+        dependencies
+    }
+
+    /// Return a graph with only predecessor nodes of the passed heads included. This is required
+    /// when wanting to validate an operation against a specific point in the groups graph
+    /// history.
+    pub(crate) fn trimmed_graph(&self, heads: &HashSet<OP>) -> DiGraphMap<OP, ()> {
+        // Collect predecessors of the given heads.
+        let mut graph = self.graph.clone();
+        let mut predecessors = HashSet::new();
+        for dependency in heads {
+            let reversed = Reversed(&graph);
+            let mut dfs_rev = DfsPostOrder::new(&reversed, *dependency);
+            while let Some(id) = dfs_rev.next(&reversed) {
+                predecessors.insert(id);
+            }
+        }
+
+        // Remove all other nodes from the graph.
+        let to_remove: Vec<_> = graph
+            .node_identifiers()
+            .filter(|n| !predecessors.contains(n))
+            .collect();
+
+        for node in &to_remove {
+            graph.remove_node(*node);
+        }
+
+        graph
+    }
+
     /// Current group states.
     ///
     /// This method gets the state at all graph tips and then merges them together into one new
-    /// state which represents the current state of the groups.
+    /// state which represents the current membership of all groups.
     pub fn current_state(&self) -> GroupStates<ID, C> {
         self.merge_states(&self.heads())
             .expect("states exist for processed operations")
@@ -281,6 +382,22 @@ where
                 self.members_inner(id, members, Some(next_access), depth)
             }
         }
+    }
+
+    /// Get all ancestor groups of the passed target group.
+    ///
+    /// A ancestor group is any group that the target group is a transitive child of. Said another
+    /// way, if the membership of the target group changed, a ancestor is any group which would be
+    /// effected by this change.
+    pub fn ancestors(&self, target: ID) -> Vec<ID> {
+        let mut ancestors = vec![];
+        for (id, _) in self.current_state() {
+            let children = self.groups(id);
+            if children.iter().any(|(id, _)| id == &target) {
+                ancestors.push(id)
+            }
+        }
+        ancestors
     }
 
     /// Get all current individual members of a group.
@@ -448,6 +565,24 @@ where
         self.inner.members(group_id)
     }
 
+    /// All groups which exist in the groups context.
+    ///
+    /// This includes groups which have no parent -> child relation to each other, as opposed to
+    /// the groups() method which traverses all sub-groups of a single parent.
+    pub fn groups_global(&self) -> Vec<ID> {
+        self.inner
+            .operations
+            .values()
+            .filter_map(|message| {
+                if let GroupAction::Create { .. } = message.action() {
+                    Some(message.group_id())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// Get all transitive groups inside a group.
     ///
     /// This method recurses into all sub-groups and returns a resolved list of nested group members
@@ -469,15 +604,19 @@ where
         self.inner.current_state().contains_key(&group_id)
     }
 
-    /// Current tips for the groups operation graph.
+    /// Current tips for all groups in the operation graph.
     pub fn heads(&self) -> Vec<OP> {
         self.inner.heads().into_iter().collect()
     }
 
-    /// Get graph tips filtered to only those which included "create" operation for passed group
-    /// ids in their causal history.
+    /// Global tips whose causal history includes a create operation for one of the groups.
     pub fn heads_filtered(&self, groups: &[ID]) -> Vec<OP> {
         self.inner.heads_filtered(groups).into_iter().collect()
+    }
+
+    /// Tips in the graph restricted to the passed groups and their dependencies.
+    pub fn heads_for_groups(&self, groups: &[ID]) -> Vec<OP> {
+        self.inner.heads_for_groups(groups).into_iter().collect()
     }
 }
 
@@ -518,8 +657,6 @@ where
 /// - RS : generic resolver which contains logic for deciding when group state
 ///   rebuilds are required, and how concurrent actions are handled. See the
 ///   `resolver` module for different implementations.
-/// - ORD: orderer which exposes an API for creating and processing operations
-///   with meta-data which allow them to be processed in partial order.
 #[derive(Clone, Debug, Default)]
 pub struct GroupCrdt<ID, OP, M, C, RS> {
     _phantom: PhantomData<(ID, OP, M, C, RS)>,
@@ -537,6 +674,24 @@ where
         GroupCrdtState {
             inner: GroupCrdtInnerState::default(),
         }
+    }
+
+    /// Calculate the graph heads which are required dependencies of a group action.
+    ///
+    /// This looks at the groups which are effected by the passed action, filters the global graph
+    /// to only operations for these groups, and then calculates the heads. This is required when
+    /// constructing a new operation to be processed and appended to the graph.
+    pub fn heads(
+        y: &GroupCrdtState<ID, OP, M, C>,
+        group_id: ID,
+        action: &GroupAction<ID, C>,
+    ) -> Vec<OP> {
+        // Compute the auth graph heads to include as dependencies based on the groups included in
+        // this action. This means any groups being added / removed in the action, plus the id of
+        // the parent group itself.
+        let mut include = action.required_groups();
+        include.push(group_id);
+        y.inner.heads_for_groups(&include).into_iter().collect()
     }
 
     /// Process an operation created locally or received from a remote peer.
@@ -689,6 +844,21 @@ where
     where
         E: From<GroupCrdtError<ID, OP, M, C, RS>>,
     {
+        if y.inner.operations.contains_key(&operation.id()) {
+            return Err(GroupCrdtError::<ID, OP, M, C, RS>::DuplicateOperation(
+                operation.id(),
+                operation.group_id(),
+            )
+            .into());
+        }
+        for dependency in operation.dependencies() {
+            if !y.inner.operations.contains_key(&dependency) {
+                return Err(GroupCrdtError::<ID, OP, M, C, RS>::Inner(
+                    GroupCrdtInnerError::StatesNotFound(vec![dependency]),
+                )
+                .into());
+            }
+        }
         let rebuild_required =
             RS::rebuild_required(&y.inner, operation).map_err(GroupCrdtError::Resolver)?;
 
@@ -704,7 +874,16 @@ where
         let groups_y = y
             .inner
             .state_at(&dependencies)
-            .map_err(GroupCrdtError::Inner)?;
+            .map_err(GroupCrdtError::<ID, OP, M, C, RS>::Inner)?;
+        if !operation.action().is_create() && !groups_y.contains_key(&operation.group_id()) {
+            return Err(GroupCrdtError::<ID, OP, M, C, RS>::StateChangeError(
+                operation.id(),
+                GroupMembershipError::UnrecognisedActor(GroupMember::Individual(
+                    operation.author(),
+                )),
+            )
+            .into());
+        }
         let groups_y = match apply_action(
             groups_y,
             operation.group_id(),
@@ -721,7 +900,8 @@ where
         Ok(Some(groups_y))
     }
 
-    /// Validate an action by applying it to the group state build to it's previous pointers.
+    /// Validate an action by applying it to the group state built to it's previous pointers if
+    /// they don't match the current heads.
     ///
     /// When processing a new operation we need to validate that the contained action is valid
     /// before including it in the graph. By valid we mean that the author who composed the action
@@ -729,9 +909,6 @@ where
     /// requirements. To check this we need to re-build the group state to the operations claimed
     /// previous state. This process involves pruning any operations which are not predecessors of
     /// the new operation resolving the group state again.
-    ///
-    /// This is a relatively expensive computation and should only be used when a re-build is
-    /// actually required.
     #[allow(clippy::type_complexity)]
     fn validate<E>(
         y: &GroupCrdtState<ID, OP, M, C>,
@@ -741,14 +918,6 @@ where
     where
         E: From<GroupCrdtError<ID, OP, M, C, RS>>,
     {
-        // Detect already processed operations.
-        if y.inner.operations.contains_key(&operation.id()) {
-            // The operation has already been processed.
-            return Err(
-                GroupCrdtError::DuplicateOperation(operation.id(), operation.group_id()).into(),
-            );
-        }
-
         // Adding a group as a manager of another group is currently not
         // supported.
         //
@@ -759,48 +928,26 @@ where
             GroupAction::Add { member, access } | GroupAction::Promote { member, access }
                 if member.is_group() && access.is_manage() =>
             {
-                return Err(GroupCrdtError::ManagerGroupsNotAllowed(member.id()).into());
+                return Err(GroupCrdtError::<ID, OP, M, C, RS>::ManagerGroupsNotAllowed(
+                    member.id(),
+                )
+                .into());
             }
             _ => (),
         };
 
-        let dependencies = HashSet::from_iter(operation.dependencies().clone());
+        let heads = HashSet::from_iter(operation.dependencies());
 
-        // If this operation is concurrent to our current local state we need to rebuild the graph
-        // to the operations' claimed dependencies in order to validate it correctly.
-        let temp_y = if y.inner.heads() != dependencies {
-            let mut temp_y = y.clone();
-
-            // Collect predecessors of the new operation.
-            let mut predecessors = HashSet::new();
-            for dependency in operation.dependencies() {
-                let reversed = Reversed(&temp_y.inner.graph);
-                let mut dfs_rev = DfsPostOrder::new(&reversed, dependency);
-                while let Some(id) = dfs_rev.next(&reversed) {
-                    predecessors.insert(id);
-                }
-            }
-
-            // Remove all other nodes from the graph.
-            let to_remove: Vec<_> = temp_y
-                .inner
-                .graph
-                .node_identifiers()
-                .filter(|n| !predecessors.contains(n))
-                .collect();
-
-            for node in &to_remove {
-                temp_y.inner.graph.remove_node(*node);
-            }
-
-            temp_y.inner = RS::process(temp_y.inner).map_err(GroupCrdtError::Resolver)?;
-            Cow::Owned(temp_y)
+        // Validate against the same causal predecessor for cycle detection,
+        // membership and application policy, regardless of delivery order.
+        let inner = if y.inner.heads_for_groups(&operation.required_groups()) != heads {
+            Cow::Owned(Self::rebuild_at(y.inner.clone(), heads)?)
         } else {
-            Cow::Borrowed(y)
+            Cow::Borrowed(&y.inner)
         };
 
         // Detect if this operation would cause a nested group cycle.
-        if temp_y.inner.would_create_cycle(operation) {
+        if inner.would_create_cycle(operation) {
             let parent_group = operation.group_id();
 
             // Only adds cause a cycle, we just access the member id here.
@@ -811,21 +958,35 @@ where
                 unreachable!()
             };
 
-            return Err(
-                GroupCrdtError::GroupCycle(parent_group, sub_group.id(), operation.id()).into(),
-            );
+            return Err(GroupCrdtError::<ID, OP, M, C, RS>::GroupCycle(
+                parent_group,
+                sub_group.id(),
+                operation.id(),
+            )
+            .into());
         }
 
-        // Apply the operation onto the temporary state.
-        let causal_state = temp_y.inner.current_state();
-        check(causal_state.get(&operation.group_id()), operation)?;
+        let groups_y = inner.current_state();
+
+        if !operation.action().is_create() && !groups_y.contains_key(&operation.group_id()) {
+            return Err(GroupCrdtError::<ID, OP, M, C, RS>::StateChangeError(
+                operation.id(),
+                GroupMembershipError::UnrecognisedActor(GroupMember::Individual(
+                    operation.author(),
+                )),
+            )
+            .into());
+        }
+
+        // The policy sees exactly the predecessor state used by CRDT validation.
+        check(groups_y.get(&operation.group_id()), operation)?;
         let result = apply_action(
-            causal_state,
+            groups_y,
             operation.group_id(),
             operation.id(),
             operation.author(),
             &operation.action(),
-            &temp_y.inner.ignore,
+            &inner.ignore,
         );
 
         match result {
@@ -833,7 +994,11 @@ where
             StateChangeResult::Error { error, .. } => {
                 // Noop shouldn't happen when processing new operations as the
                 // rebuild logic should have occurred instead.
-                return Err(GroupCrdtError::StateChangeError(operation.id(), error).into());
+                return Err(GroupCrdtError::<ID, OP, M, C, RS>::StateChangeError(
+                    operation.id(),
+                    error,
+                )
+                .into());
             }
             StateChangeResult::Filtered { .. } => {
                 // Operations can't be filtered out before they were processed.
@@ -842,6 +1007,34 @@ where
         };
 
         Ok(())
+    }
+
+    /// Rebuild the auth groups graph to a specific point in it's history.
+    ///
+    /// This is required for validating an operation which doesn't point at the current graph
+    /// heads. This method is optimized to only actually perform the rebuild if the request
+    /// rebuild point (heads) is not equal to the current graph heads.
+    pub(crate) fn rebuild_at(
+        mut y: GroupCrdtInnerState<ID, OP, M, C>,
+        heads: HashSet<OP>,
+    ) -> Result<GroupCrdtInnerState<ID, OP, M, C>, GroupCrdtError<ID, OP, M, C, RS>> {
+        y.graph = y.trimmed_graph(&heads);
+        RS::process(y).map_err(GroupCrdtError::Resolver)
+    }
+
+    /// Get group members and access levels at a specific point in a groups history.
+    #[allow(clippy::type_complexity)]
+    pub fn members_at(
+        y: &GroupCrdtState<ID, OP, M, C>,
+        heads: HashSet<OP>,
+        group_id: ID,
+    ) -> Result<Vec<(ID, Access<C>)>, GroupCrdtError<ID, OP, M, C, RS>> {
+        if y.inner.heads_for_groups(&[group_id]) != heads {
+            let inner = Self::rebuild_at(y.inner.clone(), heads)?;
+            Ok(inner.members(group_id))
+        } else {
+            Ok(y.members(group_id))
+        }
     }
 
     /// Add an operation to the auth graph and operation map.
@@ -1005,7 +1198,10 @@ pub(crate) mod tests {
     pub use p2panda_core::cbor::{decode_cbor, encode_cbor};
 
     use crate::Access;
-    use crate::group::{GroupCrdtError, GroupMember, GroupMembershipError};
+    use crate::group::{
+        CheckedGroupCrdtError, GroupCrdtError, GroupCrdtInnerError, GroupMember,
+        GroupMembershipError,
+    };
     use crate::test_utils::{
         TestGroup, TestGroupState, add_member, create_group, demote_member, promote_member,
         remove_member,
@@ -1022,6 +1218,122 @@ pub(crate) mod tests {
     const CLAIRE: char = 'C';
     const DAN: char = 'D';
     const EVE: char = 'E';
+
+    #[test]
+    fn checked_errors_preserve_state_and_ordinary_duplicates_are_rejected() {
+        let create = create_group(
+            ALICE,
+            0,
+            G1,
+            vec![(GroupMember::Individual(ALICE), Access::manage())],
+            vec![],
+        );
+        let mut state = TestGroup::process(TestGroupState::new(), &create).unwrap();
+        let duplicate = TestGroup::process(state.clone(), &create).unwrap_err();
+        assert_eq!(
+            duplicate.to_string(),
+            "duplicate operation 0 processed in group 1"
+        );
+        assert!(matches!(
+            duplicate,
+            GroupCrdtError::DuplicateOperation(0, G1)
+        ));
+        assert!(matches!(
+            TestGroup::process_checked_mut(&mut state, &create, |_, _| true),
+            Err(CheckedGroupCrdtError::Group(
+                GroupCrdtError::DuplicateOperation(0, G1)
+            ))
+        ));
+
+        let missing = add_member(
+            ALICE,
+            1,
+            G1,
+            GroupMember::Individual(BOB),
+            Access::read(),
+            vec![42],
+        );
+        assert!(matches!(
+            TestGroup::process_checked_mut(&mut state, &missing, |_, _| true),
+            Err(CheckedGroupCrdtError::Group(
+                GroupCrdtError::Inner(GroupCrdtInnerError::StatesNotFound(ids))
+            )) if ids == vec![42]
+        ));
+        let unknown = add_member(
+            ALICE,
+            2,
+            G2,
+            GroupMember::Individual(BOB),
+            Access::read(),
+            vec![],
+        );
+        assert!(matches!(
+            TestGroup::process_checked_mut(&mut state, &unknown, |_, _| true),
+            Err(CheckedGroupCrdtError::Group(
+                GroupCrdtError::StateChangeError(
+                    2,
+                    GroupMembershipError::UnrecognisedActor(GroupMember::Individual(ALICE))
+                )
+            ))
+        ));
+        assert_eq!(state.members(G1), vec![(ALICE, Access::manage())]);
+        assert_eq!(state.inner.operations.len(), 1);
+    }
+
+    #[test]
+    fn checked_policy_observes_causal_predecessor_after_concurrent_removal() {
+        let create = create_group(
+            ALICE,
+            0,
+            G1,
+            vec![
+                (GroupMember::Individual(ALICE), Access::manage()),
+                (GroupMember::Individual(BOB), Access::manage()),
+            ],
+            vec![],
+        );
+        let mut state = TestGroup::process(TestGroupState::new(), &create).unwrap();
+        let remove = remove_member(
+            ALICE,
+            1,
+            G1,
+            GroupMember::Individual(BOB),
+            vec![create.id()],
+        );
+        state = TestGroup::process(state, &remove).unwrap();
+        let concurrent = add_member(
+            BOB,
+            2,
+            G1,
+            GroupMember::Individual(CLAIRE),
+            Access::read(),
+            vec![create.id()],
+        );
+        let rejected = TestGroup::process_checked_mut(&mut state, &concurrent, |causal, _| {
+            assert!(
+                causal
+                    .unwrap()
+                    .members()
+                    .contains(&GroupMember::Individual(BOB))
+            );
+            false
+        });
+        assert!(matches!(
+            rejected,
+            Err(CheckedGroupCrdtError::PolicyRejected(2))
+        ));
+        assert_eq!(state.inner.operations.len(), 2);
+
+        TestGroup::process_checked_mut(&mut state, &concurrent, |causal, _| {
+            causal
+                .unwrap()
+                .members()
+                .contains(&GroupMember::Individual(BOB))
+        })
+        .unwrap();
+        assert_eq!(state.members(G1), vec![(ALICE, Access::manage())]);
+        assert_eq!(state.inner.operations.len(), 3);
+    }
 
     #[test]
     fn group_operations() {
@@ -1945,6 +2257,65 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn concurrent_nested_adds_validate_against_their_causal_predecessors() {
+        let create_a = create_group(
+            ALICE,
+            0,
+            G1,
+            vec![(GroupMember::Individual(ALICE), Access::manage())],
+            vec![],
+        );
+        let create_b = create_group(
+            BOB,
+            1,
+            G2,
+            vec![(GroupMember::Individual(BOB), Access::manage())],
+            vec![],
+        );
+        let initial = TestGroup::process(TestGroupState::new(), &create_a).unwrap();
+        let initial = TestGroup::process(initial, &create_b).unwrap();
+        let add_b = add_member(
+            ALICE,
+            2,
+            G1,
+            GroupMember::Group(G2),
+            Access::read(),
+            vec![0, 1],
+        );
+        let add_a = add_member(
+            BOB,
+            3,
+            G2,
+            GroupMember::Group(G1),
+            Access::read(),
+            vec![0, 1],
+        );
+
+        let first = TestGroup::process(initial.clone(), &add_b).unwrap();
+        let first = TestGroup::process(first, &add_a).unwrap();
+        let second = TestGroup::process(initial, &add_a).unwrap();
+        let second = TestGroup::process(second, &add_b).unwrap();
+        let first_groups = first.inner.current_state();
+        let second_groups = second.inner.current_state();
+        for group in [G1, G2] {
+            assert_eq!(
+                first_groups[&group].members(),
+                second_groups[&group].members()
+            );
+        }
+        assert!(
+            first_groups[&G1]
+                .members()
+                .contains(&GroupMember::Group(G2))
+        );
+        assert!(
+            first_groups[&G2]
+                .members()
+                .contains(&GroupMember::Group(G1))
+        );
+    }
+
+    #[test]
     fn serde_to_from_bytes() {
         let y = TestGroupState::new();
         let op1 = create_group(
@@ -1967,5 +2338,234 @@ pub(crate) mod tests {
         // Assert members are the same.
         let members = y_i_de.members(G1);
         assert_eq!(members, vec![(ALICE, Access::manage())]);
+    }
+
+    #[test]
+    fn partitioned_group_graphs() {
+        let y = TestGroupState::new();
+
+        let op1 = create_group(
+            ALICE,
+            0,
+            G1,
+            vec![(GroupMember::Individual(ALICE), Access::manage())],
+            vec![],
+        );
+
+        let y_i = TestGroup::process(y, &op1).unwrap();
+        let mut members = y_i.members(G1);
+        members.sort();
+        assert_eq!(members, vec![(ALICE, Access::manage())]);
+
+        let op2 = create_group(
+            BOB,
+            1,
+            G2,
+            vec![(GroupMember::Individual(BOB), Access::manage())],
+            vec![],
+        );
+
+        let y_ii = TestGroup::process(y_i, &op2).unwrap();
+        let mut members = y_ii.members(G2);
+        members.sort();
+        assert_eq!(members, vec![(BOB, Access::manage())]);
+
+        let op3 = add_member(
+            ALICE,
+            2,
+            G1,
+            GroupMember::Group(G2),
+            Access::read(),
+            vec![op1.id(), op2.id()],
+        );
+
+        let y_iii = TestGroup::process(y_ii, &op3).unwrap();
+        let mut individuals = y_iii.members(G1);
+        individuals.sort();
+        assert_eq!(
+            individuals,
+            vec![(ALICE, Access::manage()), (BOB, Access::read())]
+        );
+
+        let mut groups = y_iii.groups(G1);
+        groups.sort();
+        assert_eq!(groups, vec![(G2, Access::read())]);
+
+        let heads = y_iii.heads_for_groups(&[G1, G2]);
+        assert_eq!(heads, vec![op3.id()]);
+
+        let op4 = create_group(
+            BOB,
+            3,
+            G3,
+            vec![(GroupMember::Individual(BOB), Access::manage())],
+            vec![],
+        );
+
+        // Heads and sorted operations for group 1 & 2
+        let y_iv = TestGroup::process(y_iii, &op4).unwrap();
+        let mut global_heads = y_iv.heads();
+        global_heads.sort();
+        assert_eq!(global_heads, vec![op3.id(), op4.id()]);
+        assert_eq!(y_iv.heads_filtered(&[G2]), vec![op3.id()]);
+        assert_eq!(y_iv.heads_for_groups(&[G2]), vec![op2.id()]);
+        let heads = y_iv.heads_for_groups(&[G1, G2]);
+        assert_eq!(heads, vec![op3.id()]);
+        let mut sorted = y_iv.inner.toposort(&[G1, G2]);
+        sorted.sort();
+        assert_eq!(sorted, vec![0, 1, 2]);
+
+        // Heads and sorted operations for group 1 & 2
+        let heads = y_iv.heads_for_groups(&[G3]);
+        assert_eq!(heads, vec![op4.id()]);
+        let mut sorted = y_iv.inner.toposort(&[G3]);
+        sorted.sort();
+        assert_eq!(sorted, vec![3]);
+
+        let mut heads = y_iv.heads_for_groups(&[G1, G2, G3]);
+        heads.sort();
+        assert_eq!(heads, vec![op3.id(), op4.id()]);
+        let mut sorted = y_iv.inner.toposort(&[G1, G2, G3]);
+        sorted.sort();
+        assert_eq!(sorted, vec![0, 1, 2, 3]);
+
+        // The direct heads calculation must agree with the original filtered
+        // graph and its transitive group membership for each partition.
+        for groups in [&[][..], &[G1], &[G2], &[G3], &[G1, G3]] {
+            let mut dependencies: std::collections::HashSet<_> = groups.iter().copied().collect();
+            for group in groups {
+                dependencies.extend(y_iv.inner.groups(*group).into_iter().map(|(id, _)| id));
+            }
+            assert_eq!(y_iv.inner.group_dependencies(groups), dependencies);
+            let mut filtered = y_iv.inner.graph.clone();
+            for (id, operation) in &y_iv.inner.operations {
+                if !dependencies.contains(&operation.group_id()) {
+                    filtered.remove_node(*id);
+                }
+            }
+            let expected: std::collections::HashSet<_> = filtered
+                .nodes()
+                .filter(|id| {
+                    filtered
+                        .neighbors_directed(*id, petgraph::Direction::Outgoing)
+                        .next()
+                        .is_none()
+                })
+                .collect();
+            assert_eq!(y_iv.inner.heads_for_groups(groups), expected);
+        }
+
+        let next = add_member(
+            BOB,
+            4,
+            G3,
+            GroupMember::Individual(EVE),
+            Access::read(),
+            vec![op4.id()],
+        );
+        let prepared = TestGroup::prepare_checked(&y_iv, &next, |_, _| true).unwrap();
+        assert_eq!(prepared.members(G1).len(), 2);
+        assert_eq!(prepared.members(G3).len(), 2);
+        let mut applied = y_iv;
+        TestGroup::apply_prepared(&mut applied, prepared);
+        assert_eq!(applied.members(G1).len(), 2);
+        assert_eq!(applied.members(G3).len(), 2);
+    }
+
+    #[test]
+    fn promote_demote_group() {
+        let y = TestGroupState::new();
+
+        let op1 = create_group(
+            ALICE,
+            0,
+            G1,
+            vec![
+                (GroupMember::Individual(ALICE), Access::manage()),
+                (GroupMember::Individual(BOB), Access::write()),
+                (GroupMember::Individual(CLAIRE), Access::read()),
+            ],
+            vec![],
+        );
+
+        let y_i = TestGroup::process(y, &op1).unwrap();
+        let mut members = y_i.members(G1);
+        members.sort();
+        assert_eq!(
+            members,
+            vec![
+                (ALICE, Access::manage()),
+                (BOB, Access::write()),
+                (CLAIRE, Access::read()),
+            ]
+        );
+
+        let op2 = create_group(
+            DAN,
+            1,
+            G2,
+            vec![
+                (GroupMember::Individual(DAN), Access::manage()),
+                (GroupMember::Group(G1), Access::read()),
+            ],
+            vec![op1.id()],
+        );
+
+        let y_ii = TestGroup::process(y_i, &op2).unwrap();
+        let mut members = y_ii.members(G2);
+        members.sort();
+        assert_eq!(
+            members,
+            vec![
+                (ALICE, Access::read()),
+                (BOB, Access::read()),
+                (CLAIRE, Access::read()),
+                (DAN, Access::manage())
+            ]
+        );
+
+        let op3 = promote_member(
+            DAN,
+            2,
+            G2,
+            GroupMember::Group(G1),
+            Access::write(),
+            vec![op2.id()],
+        );
+
+        let y_iii = TestGroup::process(y_ii, &op3).unwrap();
+        let mut members = y_iii.members(G2);
+        members.sort();
+        assert_eq!(
+            members,
+            vec![
+                (ALICE, Access::write()),
+                (BOB, Access::write()),
+                (CLAIRE, Access::read()),
+                (DAN, Access::manage())
+            ]
+        );
+
+        let op4 = demote_member(
+            DAN,
+            3,
+            G2,
+            GroupMember::Group(G1),
+            Access::pull(),
+            vec![op3.id()],
+        );
+
+        let y_iv = TestGroup::process(y_iii, &op4).unwrap();
+        let mut members = y_iv.members(G2);
+        members.sort();
+        assert_eq!(
+            members,
+            vec![
+                (ALICE, Access::pull()),
+                (BOB, Access::pull()),
+                (CLAIRE, Access::pull()),
+                (DAN, Access::manage())
+            ]
+        );
     }
 }

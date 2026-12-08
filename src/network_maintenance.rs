@@ -308,6 +308,8 @@ struct PeerSampler {
 impl PeerSampler {
     async fn new(id: VerifyingKey) -> Result<Self, NodeError> {
         let store = SqliteStoreBuilder::memory()
+            .min_connections(1)
+            .max_connections(1)
             .build()
             .await
             .map_err(std::io::Error::other)?;
@@ -332,7 +334,7 @@ impl PeerSampler {
         }
         let permit = self.store.begin().await.map_err(std::io::Error::other)?;
         self.store
-            .insert_node_info(info)
+            .insert_node_info_tx(info)
             .await
             .map_err(std::io::Error::other)?;
         self.store

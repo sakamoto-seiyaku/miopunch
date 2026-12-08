@@ -211,6 +211,9 @@ impl ThreadLocalActor for GossipSession {
                         session_id,
                     });
                 }
+                // 0.101 is exhaustive; 0.103 marks Event as non-exhaustive.
+                #[allow(unreachable_patterns)]
+                _ => (),
             },
             ToGossipSession::JoinNodes(nodes) => {
                 debug!(

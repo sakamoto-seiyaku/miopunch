@@ -73,6 +73,10 @@ rtk proxy python3 scripts/cargo_cache.py quick --wasm
 rtk proxy python3 scripts/cargo_cache.py run -- \
   test --locked --offline -p miopunch-native-probe --lib --test admission_completion --jobs 2
 
+# Fetch and lock dependencies for selected targets before offline checks:
+rtk proxy python3 scripts/cargo_cache.py run -- \
+  fetch --target x86_64-unknown-linux-gnu --target wasm32-unknown-unknown
+
 # Windows MioCube-Onboarding.exe via host mingw-w64 + lld (no Docker required):
 # Use --debug for daily functional debugging/verification; reserve --release for
 # throughput/FPS performance measurements or final release sign-off.

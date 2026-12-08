@@ -756,7 +756,7 @@ impl ManagementStore {
                 Some(meta) => {
                     let binding: Vec<u8> = meta.try_get("binding")?;
                     let binding: crate::admission_history_wire::HistoryBinding =
-                        p2panda_core::cbor::decode_cbor(binding.as_slice())?;
+                        p2panda_core::cbor::decode_cbor_strict(binding.as_slice())?;
                     let authorization: Vec<u8> = meta.try_get("authorization")?;
                     let authorization = Hash::from_bytes(
                         authorization

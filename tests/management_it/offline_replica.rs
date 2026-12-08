@@ -945,8 +945,9 @@ mod paged_history {
     use iroh::endpoint::{ControlExchange, ControlMessageFormat};
     use miopunch_native_probe::management_auth::NetworkAnchor;
     use miopunch_native_probe::management_store::ManagementRecord;
+    use p2panda_core::VerifyingKey;
     use p2panda_net::codec::Codec;
-    use p2panda_sync::protocols::{LogSyncMessage, Logs};
+    use p2panda_sync::protocols::LogSyncMessage;
     use serde::{Deserialize, Serialize};
     use std::collections::BTreeMap;
     use tokio_util::{
@@ -960,7 +961,7 @@ mod paged_history {
     #[derive(Deserialize, Serialize)]
     struct WireManifest {
         anchor: NetworkAnchor,
-        logs: Logs<[u8; 16]>,
+        logs: p2panda_core::logs::Logs<VerifyingKey, [u8; 16]>,
         ids: Vec<Hash>,
         #[serde(default, skip_serializing_if = "is_false")]
         more: bool,
@@ -1084,7 +1085,7 @@ mod paged_history {
             .await
             .unwrap();
         assert!(!bytes.is_empty() && bytes.len() <= FRAME_BYTES);
-        let manifest: WireManifest = p2panda_core::cbor::decode_cbor(bytes.as_slice()).unwrap();
+        let manifest: WireManifest = p2panda_core::cbor::decode_cbor_strict(bytes.as_slice()).unwrap();
         assert!(manifest.ids.len() <= PAGE_RECORDS);
         assert!(manifest.logs.values().map(Vec::len).sum::<usize>() <= PAGE_RECORDS);
         manifest
@@ -1139,7 +1140,7 @@ mod paged_history {
         #[derive(Serialize)]
         struct LegacyManifest {
             anchor: NetworkAnchor,
-            logs: Logs<[u8; 16]>,
+            logs: BTreeMap<VerifyingKey, Vec<[u8; 16]>>,
             ids: Vec<Hash>,
         }
         let directory = tempfile::tempdir().unwrap();
@@ -1161,7 +1162,7 @@ mod paged_history {
                 })
                 .await
                 .unwrap();
-            let manifest: WireManifest = p2panda_core::cbor::decode_cbor(bytes.as_slice()).unwrap();
+            let manifest: WireManifest = p2panda_core::cbor::decode_cbor_strict(bytes.as_slice()).unwrap();
             assert!(!manifest.more);
             let legacy = LegacyManifest {
                 anchor: manifest.anchor,

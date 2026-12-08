@@ -206,7 +206,7 @@ pub async fn fetch_control_history(
             return Err(MemberBootstrapError::Rejected);
         }
         let raw: Vec<(Vec<u8>, Option<Vec<u8>>)> =
-            p2panda_core::cbor::decode_cbor(bytes.as_slice())
+            p2panda_core::cbor::decode_cbor_strict(bytes.as_slice())
                 .map_err(|_| MemberBootstrapError::Rejected)?;
         if raw.is_empty()
             || raw.len() > MAX_RECORDS

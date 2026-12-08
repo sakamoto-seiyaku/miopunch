@@ -305,7 +305,7 @@ fn cursor_bytes(count: usize, prefix: &Prefix) -> Vec<u8> {
 
 fn decode_single(bytes: &[u8]) -> io::Result<(Hash, Records)> {
     let (authorization, records): (Hash, Records) =
-        p2panda_core::cbor::decode_cbor(bytes).map_err(|_| invalid())?;
+        p2panda_core::cbor::decode_cbor_strict(bytes).map_err(|_| invalid())?;
     if records.is_empty() || records.len() > MAX_PAGE_RECORDS {
         return Err(invalid());
     }
@@ -341,7 +341,7 @@ pub(crate) async fn receive_pages<Fut>(
 ) -> io::Result<(Hash, Records, Option<ManagementAuth>)>
 where Fut: Future<Output = io::Result<()>> {
     let (authorization, total): (Hash, u64) =
-        p2panda_core::cbor::decode_cbor(exchange.recv_message(OFFER).await?.as_slice())
+        p2panda_core::cbor::decode_cbor_strict(exchange.recv_message(OFFER).await?.as_slice())
             .map_err(|_| invalid())?;
     if expected.is_some_and(|id| id != authorization) {
         return Err(invalid());

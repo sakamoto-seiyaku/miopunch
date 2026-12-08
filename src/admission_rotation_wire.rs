@@ -114,7 +114,7 @@ pub(crate) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, WireError> {
 }
 
 pub(crate) fn decode<T: for<'de> Deserialize<'de>>(value: &[u8]) -> Result<T, WireError> {
-    p2panda_core::cbor::decode_cbor(value).map_err(|_| WireError::Rejected)
+    p2panda_core::cbor::decode_cbor_strict(value).map_err(|_| WireError::Rejected)
 }
 
 impl Signed {
@@ -559,5 +559,21 @@ impl RotationExchange {
 
     pub(crate) async fn finish_send(&self) -> Result<(), WireError> {
         wire_io(self.deadline, self.control.finish_send()).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{decode, encode};
+
+    #[test]
+    fn rotation_decoding_remains_canonical() {
+        let value = BTreeMap::from([(1u8, 0u8), (2, 0)]);
+        let canonical = encode(&value).unwrap();
+        assert_eq!(decode::<BTreeMap<u8, u8>>(&canonical).unwrap(), value);
+        // The same map with its keys in reverse order is valid but non-canonical CBOR.
+        assert!(decode::<BTreeMap<u8, u8>>(&[0xa2, 0x02, 0x00, 0x01, 0x00]).is_err());
     }
 }

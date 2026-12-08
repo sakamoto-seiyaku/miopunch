@@ -8,22 +8,25 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, VarInt};
 use iroh::protocol::ProtocolHandler;
 use p2panda_core::Topic;
 use p2panda_sync::FromSync;
 use p2panda_sync::protocols::{TopicHandshakeAcceptor, TopicHandshakeEvent, TopicHandshakeMessage};
-use p2panda_sync::traits::{Manager as SyncManagerTrait, Protocol};
+use p2panda_sync::traits::Protocol;
 use ractor::thread_local::{ThreadLocalActor, ThreadLocalActorSpawner};
 use ractor::{ActorId, ActorProcessingErr, ActorRef, RpcReplyPort, SupervisionEvent};
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{RwLock, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::codec::{into_codec_sink, into_codec_stream};
 use crate::gossip::{Gossip, GossipEvent, GossipHandle};
 use crate::iroh_endpoint::Endpoint;
+use crate::sync::LogSyncRejected;
 use crate::sync::actors::{ToTopicManager, TopicManager};
+use crate::sync::hooks::{AfterHandshakeOutcome, SyncHooks, SyncHooksList};
+use crate::sync::session::SessionBuilder;
 use crate::utils::{ShortFormat, to_verifying_key};
 use crate::{NodeId, ProtocolId};
 
@@ -45,17 +48,28 @@ pub enum ToSyncManager<M, E> {
     Create(
         Topic,
         IsLiveModeEnabled,
-        RpcReplyPort<ActorRef<ToTopicManager<M>>>,
+        RpcReplyPort<ActorRef<ToTopicManager<M, E>>>,
     ),
 
-    /// Subscribe to the given topic to receive incoming sync events.
+    /// Subscribe to the given topic manager to receive incoming sync events.
+    ///
+    /// Returns nothing if the topic manager is not active anymore.
     Subscribe(
-        Topic,
+        ActorId,
         RpcReplyPort<Option<broadcast::Receiver<FromSync<E>>>>,
     ),
 
     /// Close all streams for the given topic.
-    Close(Topic),
+    ///
+    /// A response can be awaited on the receiver of the provided oneshot channel to ensure that
+    /// state cleanup has been completed for any relevant sync sessions.
+    Close(Topic, oneshot::Sender<()>),
+
+    /// Release one stream handle of the given topic manager.
+    ///
+    /// All streams for the topic are closed once the last handle was released. Releases for a topic
+    /// manager which is not active anymore are ignored.
+    ReleaseHandle(ActorId, oneshot::Sender<()>),
 
     /// Initiate sync session.
     InitiateSync(Topic, NodeId),
@@ -70,13 +84,15 @@ pub enum ToSyncManager<M, E> {
     RegisterProtocol,
 }
 
-/// Mapping of topic to the receiver channel from the associated sync manager.
-type TopicManagerReceivers<E> = HashMap<Topic, broadcast::Receiver<FromSync<E>>>;
+/// Mapping of topic to the receiver channel from the associated sync manager and whether it was
+/// already used once by a subscriber.
+type TopicManagerReceivers<E> = HashMap<Topic, (broadcast::Receiver<FromSync<E>>, bool)>;
 
 /// Mapping of the topic to the regarding manager.
-struct TopicManagers<T> {
-    topic_manager_map: HashMap<Topic, (ActorRef<ToTopicManager<T>>, IsLiveModeEnabled)>,
+struct TopicManagers<M, E> {
+    topic_manager_map: HashMap<Topic, (ActorRef<ToTopicManager<M, E>>, IsLiveModeEnabled)>,
     actor_topic_map: HashMap<ActorId, Topic>,
+    handle_counts: HashMap<ActorId, usize>,
 }
 
 /// Mapping of topic to the regarding gossip overlays dealing with the membership handling.
@@ -86,33 +102,36 @@ type GossipHandles = HashMap<Topic, (GossipHandle, JoinHandle<()>)>;
 /// used by sync.
 type GossipTopicMap = Arc<RwLock<HashMap<Topic, Topic>>>;
 
-impl<T> Default for TopicManagers<T> {
+impl<M, E> Default for TopicManagers<M, E> {
     fn default() -> Self {
         Self {
             topic_manager_map: Default::default(),
             actor_topic_map: Default::default(),
+            handle_counts: Default::default(),
         }
     }
 }
 
-pub struct SyncManagerState<M>
+pub struct SyncManagerState<S>
 where
-    M: SyncManagerTrait<Topic> + Send + 'static,
+    // Builds the protocol of each session, passed on to the topic managers.
+    S: SessionBuilder,
 {
     protocol_id: ProtocolId,
     endpoint: Endpoint,
     gossip: Gossip,
+    hooks: SyncHooksList<Topic>,
     gossip_handles: GossipHandles,
-    topic_managers: TopicManagers<M::Message>,
-    sync_receivers: TopicManagerReceivers<M::Event>,
+    topic_managers: TopicManagers<S::Operation, S::Event>,
+    sync_receivers: TopicManagerReceivers<S::Event>,
     gossip_topics: GossipTopicMap,
-    sync_args: M::Args,
+    session_builder: S,
     thread_pool: ThreadLocalActorSpawner,
 }
 
-impl<M> SyncManagerState<M>
+impl<S> SyncManagerState<S>
 where
-    M: SyncManagerTrait<Topic> + Send + 'static,
+    S: SessionBuilder,
 {
     /// Drop all internal state associated with the given topic.
     fn drop_topic_state(&mut self, topic: &Topic) {
@@ -127,19 +146,40 @@ where
         }
     }
 
+    /// Close all sync sessions running over this topic and drop the related topic manager.
+    async fn close_topic(&mut self, topic: &Topic) -> Result<(), ActorProcessingErr> {
+        if let Some((sync_manager, _)) = self.topic_managers.topic_manager_map.remove(topic) {
+            let (reply, reply_rx) = oneshot::channel();
+            sync_manager.send_message(ToTopicManager::CloseAll(reply))?;
+            let _ = reply_rx.await;
+
+            let actor_id = sync_manager.get_id();
+            self.topic_managers.actor_topic_map.remove(&actor_id);
+            self.topic_managers.handle_counts.remove(&actor_id);
+
+            // Finish processing all messages in the queue.
+            sync_manager.drain()?;
+        }
+
+        // Drop all channels and handles associated with the topic.
+        self.drop_topic_state(topic);
+
+        Ok(())
+    }
+
     /// Join gossip overlay to use HyParView membership algorithm for peer sampling.
     ///
     /// The spawned task listens for "neighbour up" events of that overlay and informs the manager
     /// to initiate sync sessions with the new node in the "active view".
     async fn spawn_membership_task(
         &mut self,
-        myself: &ActorRef<ToSyncManager<M::Message, M::Event>>,
+        myself: &ActorRef<ToSyncManager<S::Operation, S::Event>>,
         topic: Topic,
     ) -> Result<(), ActorProcessingErr> {
-        // To avoid collisions when topics are re-used across the application for different
-        // purposes (membership algorithms aiding sync protocols or ephemeral messaging gossip
-        // overlays), we're defining a constant with which topics from the user will be mixed to
-        // derive a new one.
+        // To avoid collisions when topics are re-used across the application for different purposes
+        // (membership algorithms aiding sync protocols or ephemeral messaging gossip overlays),
+        // we're defining a constant with which topics from the user will be mixed to derive a new
+        // one.
         let gossip_topic = derive_topic(topic, GOSSIP_TOPIC_MIX_VALUE);
         self.gossip_topics.write().await.insert(gossip_topic, topic);
 
@@ -210,11 +250,11 @@ where
     }
 }
 
-pub struct SyncManager<M> {
-    _phantom: PhantomData<M>,
+pub struct SyncManager<S> {
+    _phantom: PhantomData<S>,
 }
 
-impl<M> Default for SyncManager<M> {
+impl<S> Default for SyncManager<S> {
     fn default() -> Self {
         Self {
             _phantom: Default::default(),
@@ -222,26 +262,26 @@ impl<M> Default for SyncManager<M> {
     }
 }
 
-impl<M> ThreadLocalActor for SyncManager<M>
+impl<S> ThreadLocalActor for SyncManager<S>
 where
-    M: SyncManagerTrait<Topic> + Send + 'static,
+    S: SessionBuilder,
 {
-    type State = SyncManagerState<M>;
+    type State = SyncManagerState<S>;
 
-    type Msg = ToSyncManager<M::Message, M::Event>;
+    type Msg = ToSyncManager<S::Operation, S::Event>;
 
-    type Arguments = (ProtocolId, M::Args, Endpoint, Gossip);
+    type Arguments = (ProtocolId, S, Endpoint, Gossip, SyncHooksList<Topic>);
 
     async fn pre_start(
         &self,
         myself: ActorRef<Self::Msg>,
         args: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
-        let (protocol_id, sync_args, endpoint, gossip) = args;
+        let (protocol_id, session_builder, endpoint, gossip, hooks) = args;
 
         let gossip_handles = HashMap::new();
         let sync_receivers = HashMap::new();
-        let sync_managers = Default::default();
+        let sync_managers = TopicManagers::default();
 
         // Sync manager actors are all spawned in a dedicated thread.
         let thread_pool = ThreadLocalActorSpawner::new();
@@ -257,7 +297,8 @@ where
             topic_managers: sync_managers,
             gossip_topics: Arc::default(),
             sync_receivers,
-            sync_args,
+            session_builder,
+            hooks,
             thread_pool,
         })
     }
@@ -269,7 +310,9 @@ where
     ) -> Result<(), ActorProcessingErr> {
         // Close all active sync sessions.
         for (_, (actor, _)) in state.topic_managers.topic_manager_map.drain() {
-            actor.send_message(ToTopicManager::CloseAll)?;
+            let (reply, reply_rx) = oneshot::channel();
+            actor.send_message(ToTopicManager::CloseAll(reply))?;
+            let _ = reply_rx.await;
         }
 
         Ok(())
@@ -293,6 +336,7 @@ where
                     .accept(
                         state.protocol_id.clone(),
                         SyncProtocolHandler {
+                            hooks: state.hooks.clone(),
                             stream_ref: myself.clone(),
                         },
                     )
@@ -303,6 +347,11 @@ where
                 if let Some((sync_manager_ref, _)) =
                     state.topic_managers.topic_manager_map.get(&topic)
                 {
+                    *state
+                        .topic_managers
+                        .handle_counts
+                        .entry(sync_manager_ref.get_id())
+                        .or_default() += 1;
                     let _ = reply.send(sync_manager_ref.clone());
                     return Ok(());
                 }
@@ -318,17 +367,17 @@ where
 
                 // Store the sync receiver so it can later be used to create a subscription
                 // instance by the user.
-                state.sync_receivers.insert(topic, from_sync_rx);
+                state.sync_receivers.insert(topic, (from_sync_rx, false));
 
                 // TODO: Pass the from_sync_tx sender into the sync manager actor.
                 //
                 // Spawn a sync manager for this topic.
-                let (sync_manager_ref, _) = TopicManager::<M>::spawn_linked(
+                let (sync_manager_ref, _) = TopicManager::<S>::spawn_linked(
                     None,
                     (
                         state.protocol_id.clone(),
                         topic,
-                        state.sync_args.clone(),
+                        state.session_builder.clone(),
                         from_sync_tx,
                         state.endpoint.clone(),
                     ),
@@ -347,57 +396,79 @@ where
                     .actor_topic_map
                     .insert(sync_manager_ref.get_id(), topic);
 
+                state
+                    .topic_managers
+                    .handle_counts
+                    .insert(sync_manager_ref.get_id(), 1);
+
                 let _ = reply.send(sync_manager_ref);
             }
-            ToSyncManager::Subscribe(topic, reply) => {
-                // Remove the current subscription receiver and return this to the user. Replace
-                // it in the manager with a re-subscribed handle. This ensures that the user
-                // receives any buffered messages.
-                if let Some(from_sync_rx) = state.sync_receivers.remove(&topic) {
-                    let re_subscription = from_sync_rx.resubscribe();
-                    state.sync_receivers.insert(topic, re_subscription);
-                    let _ = reply.send(Some(from_sync_rx));
-                } else {
-                    let _ = reply.send(None);
-                }
-            }
-            ToSyncManager::Close(topic) => {
-                // Close all sync sessions running over this topic.
-                if let Some((actor, _)) = state.topic_managers.topic_manager_map.get(&topic) {
-                    actor.send_message(ToTopicManager::CloseAll)?;
-                }
+            ToSyncManager::Subscribe(actor_id, reply) => {
+                let from_sync_rx = state
+                    .topic_managers
+                    .actor_topic_map
+                    .get(&actor_id)
+                    .and_then(|topic| state.sync_receivers.get_mut(topic))
+                    .map(|(from_sync_rx, is_already_used)| {
+                        // The first subscriber receives all messages buffered since the topic
+                        // manager was created, later subscribers only the ones from now on.
+                        let re_subscription = from_sync_rx.resubscribe();
+                        if *is_already_used {
+                            re_subscription
+                        } else {
+                            *is_already_used = true;
+                            std::mem::replace(from_sync_rx, re_subscription)
+                        }
+                    });
 
-                // Drop the sync manager state for this topic.
-                if let Some((sync_manager, _)) =
-                    state.topic_managers.topic_manager_map.remove(&topic)
+                let _ = reply.send(from_sync_rx);
+            }
+            ToSyncManager::Close(topic, reply) => {
+                debug!(topic = topic.fmt_short(), "close sync in manager");
+                state.close_topic(&topic).await?;
+                let _ = reply.send(());
+            }
+            ToSyncManager::ReleaseHandle(actor_id, reply) => {
+                // Ignore releases for topic managers which have already been closed.
+                let Some(count) = state.topic_managers.handle_counts.get_mut(&actor_id) else {
+                    let _ = reply.send(());
+                    return Ok(());
+                };
+
+                *count = count.saturating_sub(1);
+
+                if *count == 0
+                    && let Some(topic) =
+                        state.topic_managers.actor_topic_map.get(&actor_id).copied()
                 {
-                    state
-                        .topic_managers
-                        .actor_topic_map
-                        .remove(&sync_manager.get_id());
-
-                    // Finish processing all messages in the manager's queue and then kill it.
-                    sync_manager.drain()?;
+                    debug!(
+                        topic = topic.fmt_short(),
+                        "last handle released, close sync"
+                    );
+                    state.close_topic(&topic).await?;
                 }
 
-                // Drop all channels and handles associated with the topic. The removed gossip
-                // overlay will automatically remove the entry from the address book.
-                state.drop_topic_state(&topic);
-
-                debug!(topic = topic.fmt_short(), "close sync manager");
+                let _ = reply.send(());
             }
-            ToSyncManager::InitiateSync(topic, node_id) => {
+            ToSyncManager::InitiateSync(topic, remote_node_id) => {
+                // Authorise outgoing sync session with the remote node.
+                if let AfterHandshakeOutcome::Reject =
+                    state.hooks.after_handshake(remote_node_id, &topic).await
+                {
+                    return Ok(());
+                }
+
                 if let Some((sync_manager_actor, live_mode)) =
                     state.topic_managers.topic_manager_map.get(&topic)
                 {
                     debug!(
                         topic = topic.fmt_short(),
-                        node_id = node_id.fmt_short(),
+                        remote_node_id = remote_node_id.fmt_short(),
                         "initiate sync session",
                     );
 
                     sync_manager_actor.send_message(ToTopicManager::Initiate {
-                        node_id,
+                        node_id: remote_node_id,
                         topic,
                         live_mode: *live_mode,
                     })?;
@@ -431,7 +502,9 @@ where
                         "end sync session",
                     );
 
-                    sync_manager_actor.send_message(ToTopicManager::Close { node_id })?;
+                    // We don't wish to await termination so we ignore / drop the receiver.
+                    let (reply, _reply_rx) = oneshot::channel();
+                    sync_manager_actor.send_message(ToTopicManager::Close { node_id, reply })?;
                 }
             }
         }
@@ -458,6 +531,7 @@ where
             }
             SupervisionEvent::ActorTerminated(actor, _last_state, reason) => {
                 let actor_id = actor.get_id();
+                state.topic_managers.handle_counts.remove(&actor_id);
                 if let Some(topic) = state.topic_managers.actor_topic_map.remove(&actor_id) {
                     debug!(
                         %actor_id,
@@ -481,7 +555,9 @@ where
                         "sync manager failed: {panic_msg:#?}",
                     );
 
-                    myself.send_message(ToSyncManager::Close(topic))?;
+                    let (reply, reply_rx) = oneshot::channel();
+                    myself.send_message(ToSyncManager::Close(topic, reply))?;
+                    let _ = reply_rx.await;
                 }
             }
             _ => (),
@@ -496,6 +572,7 @@ where
     M: Send + 'static,
     E: Send + 'static,
 {
+    hooks: SyncHooksList<Topic>,
     stream_ref: ActorRef<ToSyncManager<M, E>>,
 }
 
@@ -518,7 +595,7 @@ where
         &self,
         connection: iroh::endpoint::Connection,
     ) -> Result<(), iroh::protocol::AcceptError> {
-        let node_id = to_verifying_key(connection.remote_id());
+        let remote_node_id = to_verifying_key(connection.remote_id());
         let (tx, rx) = connection.accept_bi().await?;
 
         // As we are accepting a sync session here we don't yet know the topic which the initiator
@@ -535,18 +612,28 @@ where
         //
         // We don't need to observe these events here as the topic is returned as output when the
         // protocol completes, so these channels exist only to satisfy the API.
-        let (event_tx, _event_rx) =
-            futures_channel::mpsc::channel::<TopicHandshakeEvent<Topic>>(128);
+        let (event_tx, _event_rx) = mpsc::channel::<TopicHandshakeEvent<Topic>>(128);
         let protocol = TopicHandshakeAcceptor::new(event_tx);
         let topic = protocol
             .run(&mut tx, &mut rx)
             .await
             .map_err(|err| iroh::protocol::AcceptError::from_err(err))?;
 
+        // Authorise incoming sync session with the remote node.
+        if let AfterHandshakeOutcome::Reject =
+            self.hooks.after_handshake(remote_node_id, &topic).await
+        {
+            connection.close(VarInt::from_u32(0), b"not authorised");
+
+            return Err(iroh::protocol::AcceptError::from_err(LogSyncRejected::new(
+                "hooks rejected incoming sync session",
+            )));
+        }
+
         // We know the topic now and send an accept message to the stream actor where it will then
         // be routed to the correct sync manager.
         self.stream_ref
-            .send_message(ToSyncManager::Accept(node_id, topic, connection))
+            .send_message(ToSyncManager::Accept(remote_node_id, topic, connection))
             .map_err(|err| iroh::protocol::AcceptError::from_err(err))?;
 
         Ok(())

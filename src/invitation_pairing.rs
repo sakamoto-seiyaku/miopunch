@@ -177,7 +177,7 @@ pub(crate) async fn receive(
         })
         .await?;
     let delivery: Delivery =
-        p2panda_core::cbor::decode_cbor(bytes.as_slice()).map_err(|_| rejected())?;
+        p2panda_core::cbor::decode_cbor_strict(bytes.as_slice()).map_err(|_| rejected())?;
     let invitation = ClientInvitation::decode(&delivery.invitation)?;
     if invitation.contact() != connection.remote_id() {
         return Err(rejected());

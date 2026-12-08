@@ -279,7 +279,9 @@ impl ManagementAuth {
         if dependencies.is_empty() || dependencies.iter().any(|id| !self.contains_operation(*id)) {
             return Err(AuthError::MissingHistory);
         }
-        if dependencies.iter().copied().collect::<HashSet<_>>() == self.state.inner.heads() {
+        if dependencies.iter().copied().collect::<HashSet<_>>()
+            == self.state.inner.heads_for_groups(&[self.anchor.root])
+        {
             return Ok(Cow::Borrowed(&self.state));
         }
         // StrongRemove can rebuild stored historical states after a later
