@@ -14,10 +14,38 @@ impl ProfileDir {
         let name = validate_data_dir(&path)?;
         Ok(Self { path, name })
     }
+
+    /// Parses a machine-level `--data-dir` path for Windows service / agent /
+    /// installer modes, permitting spaces in directory names (e.g.
+    /// `C:\Program Data\MioCube`).
+    pub fn parse_service_data_dir(path: PathBuf) -> Result<Self, String> {
+        let name = validate_service_data_dir(&path)?;
+        Ok(Self { path, name })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LaunchMode {
+    #[default]
+    Default,
+    Standalone,
+    Tray,
+    Service,
+    DesktopAgent,
+    InstallService,
+    UninstallService,
+}
+
+impl LaunchMode {
+    pub const fn is_ui_mode(self) -> bool {
+        matches!(self, Self::Default | Self::Standalone | Self::Tray)
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LaunchConfig {
+    pub mode: LaunchMode,
+    pub service_name: Option<String>,
     pub profile: Option<ProfileDir>,
     pub host_only: bool,
     pub share_paths: Vec<PathBuf>,
@@ -34,17 +62,82 @@ impl LaunchConfig {
         let mut index = 0;
         let mut collecting_share = false;
         let mut saw_share = false;
+        let mut explicit_mode = false;
+        let mut raw_data_dir: Option<PathBuf> = None;
+
+        let set_mode = |config: &mut Self, explicit: &mut bool, next: LaunchMode| -> Result<(), String> {
+            if *explicit {
+                return Err("不能同时指定多个运行模式参数".into());
+            }
+            config.mode = next;
+            *explicit = true;
+            Ok(())
+        };
+
         while index < args.len() {
             let arg = &args[index];
+            if arg == "--standalone" {
+                collecting_share = false;
+                set_mode(&mut config, &mut explicit_mode, LaunchMode::Standalone)?;
+                index += 1;
+                continue;
+            }
+            if arg == "--tray" {
+                collecting_share = false;
+                set_mode(&mut config, &mut explicit_mode, LaunchMode::Tray)?;
+                index += 1;
+                continue;
+            }
+            if arg == "--service" {
+                collecting_share = false;
+                set_mode(&mut config, &mut explicit_mode, LaunchMode::Service)?;
+                index += 1;
+                continue;
+            }
+            if arg == "--desktop-agent" {
+                collecting_share = false;
+                set_mode(&mut config, &mut explicit_mode, LaunchMode::DesktopAgent)?;
+                index += 1;
+                continue;
+            }
+            if arg == "--install-service" {
+                collecting_share = false;
+                set_mode(&mut config, &mut explicit_mode, LaunchMode::InstallService)?;
+                index += 1;
+                continue;
+            }
+            if arg == "--uninstall-service" {
+                collecting_share = false;
+                set_mode(&mut config, &mut explicit_mode, LaunchMode::UninstallService)?;
+                index += 1;
+                continue;
+            }
+            if arg == "--service-name" {
+                collecting_share = false;
+                let Some(raw) = args.get(index + 1) else {
+                    return Err("缺少 --service-name 服务名称参数".into());
+                };
+                if config.service_name.is_some() {
+                    return Err("重复指定了 --service-name".into());
+                }
+                let Some(name) = raw.to_str() else {
+                    return Err("服务名称必须是有效的 ASCII 字符".into());
+                };
+                miopunch_native_probe::windows_service::validate_service_name(name)
+                    .map_err(|err| format!("无效的 --service-name：{err}"))?;
+                config.service_name = Some(name.to_owned());
+                index += 2;
+                continue;
+            }
             if arg == "--data-dir" {
                 collecting_share = false;
                 let Some(raw) = args.get(index + 1) else {
                     return Err("缺少 --data-dir 路径参数".into());
                 };
-                if config.profile.is_some() {
+                if raw_data_dir.is_some() {
                     return Err("重复指定了 --data-dir".into());
                 }
-                config.profile = Some(ProfileDir::parse(PathBuf::from(raw))?);
+                raw_data_dir = Some(PathBuf::from(raw));
                 index += 2;
                 continue;
             }
@@ -65,17 +158,41 @@ impl LaunchConfig {
             }
             index += 1;
         }
+        if let Some(path) = raw_data_dir {
+            let profile = if config.mode.is_ui_mode() {
+                ProfileDir::parse(path)?
+            } else {
+                ProfileDir::parse_service_data_dir(path)?
+            };
+            config.profile = Some(profile);
+        }
         if saw_share && config.share_paths.is_empty() {
             return Err("缺少要分享的文件或文件夹路径".into());
         }
         if config.host_only && saw_share {
             return Err("--share-host 不能与 --share 同时使用".into());
         }
+        if !config.mode.is_ui_mode() && (saw_share || config.host_only) {
+            return Err("后台服务或安装模式不能与 --share / --share-host 同时使用".into());
+        }
+        if config.mode == LaunchMode::Standalone && config.service_name.is_some() {
+            return Err("--standalone 不能与 --service-name 同时使用".into());
+        }
         Ok(config)
     }
 
     pub fn profile_name(&self) -> Option<&str> {
         self.profile.as_ref().map(|profile| profile.name.as_str())
+    }
+
+    /// Resolves the Windows Host service configuration from this launch config.
+    pub fn to_service_config(
+        &self,
+    ) -> Result<miopunch_native_probe::windows_service::ServiceConfig, String> {
+        miopunch_native_probe::windows_service::ServiceConfig::new(
+            self.service_name.clone(),
+            self.profile.as_ref().map(|profile| profile.path.clone()),
+        )
     }
 }
 
@@ -94,6 +211,25 @@ pub fn validate_data_dir(path: &Path) -> Result<String, String> {
         return Err("数据目录名称只能包含 ASCII 字母、数字或连字符".into());
     }
     Ok(profile_key_for_path(path, basename, cfg!(windows)))
+}
+
+pub fn validate_service_data_dir(path: &Path) -> Result<String, String> {
+    if !path.is_absolute() {
+        return Err("数据目录必须使用绝对路径".into());
+    }
+    let Some(basename) = path.file_name().and_then(|name| name.to_str()) else {
+        return Err("数据目录缺少有效的目录名".into());
+    };
+    if basename.trim().is_empty()
+        || path
+            .to_string_lossy()
+            .chars()
+            .any(|ch| ch.is_control() || ch == '"')
+    {
+        return Err("服务数据目录包含无效字符".into());
+    }
+    let sanitized = miopunch_native_probe::windows_service::sanitize_pipe_component(basename);
+    Ok(profile_key_for_path(path, &sanitized, cfg!(windows)))
 }
 
 pub(crate) fn profile_key_for_path(path: &Path, basename: &str, case_fold: bool) -> String {
@@ -299,5 +435,99 @@ mod tests {
         assert!(LaunchConfig::parse(["--data-dir", bad_profile]).is_err());
         assert!(LaunchConfig::parse(["--share"]).is_err());
         assert!(LaunchConfig::parse(["--share-host", "--share", "/tmp/a.txt"]).is_err());
+    }
+
+    #[test]
+    fn parses_all_windows_service_and_companion_modes() {
+        let dir = if cfg!(windows) {
+            r"C:\ProgramData\MioCube"
+        } else {
+            "/tmp/miocube-svc"
+        };
+
+        let standalone = LaunchConfig::parse(["--standalone"]).unwrap();
+        assert_eq!(standalone.mode, LaunchMode::Standalone);
+        assert!(standalone.mode.is_ui_mode());
+
+        let tray = LaunchConfig::parse(["--tray", "--service-name", "MioCubeE2E_1"]).unwrap();
+        assert_eq!(tray.mode, LaunchMode::Tray);
+        assert_eq!(tray.service_name.as_deref(), Some("MioCubeE2E_1"));
+        assert!(tray.mode.is_ui_mode());
+
+        let service =
+            LaunchConfig::parse(["--service", "--service-name", "MioCube-Test", "--data-dir", dir])
+                .unwrap();
+        assert_eq!(service.mode, LaunchMode::Service);
+        assert!(!service.mode.is_ui_mode());
+        let svc_cfg = service.to_service_config().unwrap();
+        assert_eq!(svc_cfg.service_name, "MioCube-Test");
+        assert_eq!(svc_cfg.data_dir, PathBuf::from(dir));
+        assert!(svc_cfg.is_custom_service_name());
+
+        let agent = LaunchConfig::parse(["--desktop-agent", "--data-dir", dir]).unwrap();
+        assert_eq!(agent.mode, LaunchMode::DesktopAgent);
+        let agent_cfg = agent.to_service_config().unwrap();
+        assert!(!agent_cfg.is_custom_service_name());
+        assert_eq!(agent_cfg.data_dir, PathBuf::from(dir));
+
+        let install = LaunchConfig::parse(["--install-service"]).unwrap();
+        assert_eq!(install.mode, LaunchMode::InstallService);
+
+        let uninstall =
+            LaunchConfig::parse(["--uninstall-service", "--service-name", "MioCubeTest"]).unwrap();
+        assert_eq!(uninstall.mode, LaunchMode::UninstallService);
+        assert_eq!(uninstall.service_name.as_deref(), Some("MioCubeTest"));
+    }
+
+    #[test]
+    fn allows_spaced_data_dir_in_service_modes_while_keeping_ui_profiles_strict() {
+        let spaced_dir = if cfg!(windows) {
+            r"C:\Program Data\MioCube Host Service"
+        } else {
+            "/tmp/MioCube Host Service"
+        };
+
+        // Flag order independent: --data-dir before or after --service both work.
+        let before = LaunchConfig::parse(["--data-dir", spaced_dir, "--service"]).unwrap();
+        assert_eq!(before.mode, LaunchMode::Service);
+        assert_eq!(
+            before.to_service_config().unwrap().data_dir,
+            PathBuf::from(spaced_dir)
+        );
+
+        let after = LaunchConfig::parse(["--desktop-agent", "--data-dir", spaced_dir]).unwrap();
+        assert_eq!(after.mode, LaunchMode::DesktopAgent);
+        assert_eq!(
+            after.to_service_config().unwrap().data_dir,
+            PathBuf::from(spaced_dir)
+        );
+
+        let install = LaunchConfig::parse(["--install-service", "--data-dir", spaced_dir]).unwrap();
+        assert_eq!(install.mode, LaunchMode::InstallService);
+        assert_eq!(
+            install.to_service_config().unwrap().data_dir,
+            PathBuf::from(spaced_dir)
+        );
+
+        // Legacy UI modes keep strict profile basename validation (spaces rejected).
+        assert!(LaunchConfig::parse(["--data-dir", spaced_dir]).is_err());
+        assert!(LaunchConfig::parse(["--standalone", "--data-dir", spaced_dir]).is_err());
+        // Service modes still reject relative paths.
+        assert!(LaunchConfig::parse(["--service", "--data-dir", "relative dir"]).is_err());
+    }
+
+    #[test]
+    fn rejects_conflicting_modes_and_invalid_service_name_flags() {
+        assert!(LaunchConfig::parse(["--service", "--tray"]).is_err());
+        assert!(LaunchConfig::parse(["--standalone", "--desktop-agent"]).is_err());
+        assert!(LaunchConfig::parse(["--install-service", "--uninstall-service"]).is_err());
+        assert!(LaunchConfig::parse(["--service", "--service"]).is_err());
+        assert!(LaunchConfig::parse(["--service", "--share", "/tmp/a.txt"]).is_err());
+        assert!(LaunchConfig::parse(["--install-service", "--share-host"]).is_err());
+        assert!(LaunchConfig::parse(["--standalone", "--service-name", "CustomSvc"]).is_err());
+        assert!(LaunchConfig::parse(["--service-name"]).is_err());
+        assert!(LaunchConfig::parse(["--service-name", "bad name"]).is_err());
+        assert!(LaunchConfig::parse(["--service-name", "-invalid"]).is_err());
+        assert!(LaunchConfig::parse(["--service-name", "A", "--service-name", "B"]).is_err());
     }
 }

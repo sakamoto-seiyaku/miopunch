@@ -2,6 +2,45 @@
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
+    use miocube_onboarding::launch::{LaunchConfig, LaunchMode};
+
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let launch = match LaunchConfig::parse(raw_args.iter().cloned()) {
+        Ok(config) => config,
+        Err(error) => {
+            if raw_args.iter().any(|arg| {
+                arg == "--service"
+                    || arg == "--desktop-agent"
+                    || arg == "--install-service"
+                    || arg == "--uninstall-service"
+            }) {
+                let default_logs =
+                    miopunch_native_probe::windows_service::ServiceConfig::default().logs_dir();
+                write_service_error_log(&default_logs, "cli-parse", &error);
+            }
+            nsh_platform_windows::debug_output(&error);
+            eprintln!("{error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+
+    if !launch.mode.is_ui_mode() {
+        return run_non_ui_mode(&launch);
+    }
+
+    // T1 silent `--tray` contract: `AppOptions` does not yet support starting
+    // hidden to the notification area (wired in T4), so avoid popping an
+    // unwanted standalone foreground window on machine-wide logon autostart.
+    if launch.mode == LaunchMode::Tray {
+        if let Ok(svc_cfg) = launch.to_service_config() {
+            install_panic_log(svc_cfg.logs_dir());
+        }
+        nsh_platform_windows::debug_output(
+            "MioCube --tray companion deferred to T4; exiting silently without opening foreground window",
+        );
+        return std::process::ExitCode::SUCCESS;
+    }
+
     let mut options = nsh_platform_windows::AppOptions {
         app_id: miocube_onboarding::APP_ID.into(),
         title: "MioCube".into(),
@@ -9,15 +48,6 @@ fn main() -> std::process::ExitCode {
         schemes: vec!["miocube-onboarding".into()],
         single_instance: true,
         ..Default::default()
-    };
-    let launch = match miocube_onboarding::launch::LaunchConfig::parse(std::env::args_os().skip(1))
-    {
-        Ok(config) => config,
-        Err(error) => {
-            nsh_platform_windows::debug_output(&error);
-            eprintln!("{error}");
-            return std::process::ExitCode::FAILURE;
-        }
     };
     if let Some(profile) = &launch.profile {
         options.app_id = format!("{}.{}", options.app_id, profile.name);
@@ -49,6 +79,74 @@ fn main() -> std::process::ExitCode {
     let root = miocube_onboarding::root().app_id(options.app_id.clone());
     nsh_platform_windows::set_ui_sets(vec![nsh_base::registry()]);
     nsh_platform_windows::run_app(nsh_platform_windows::AppSource::Rust(root), options)
+}
+
+#[cfg(windows)]
+fn run_non_ui_mode(launch: &miocube_onboarding::launch::LaunchConfig) -> std::process::ExitCode {
+    use miocube_onboarding::launch::LaunchMode;
+    use miopunch_native_probe::windows_service::scm;
+
+    let service_config = match launch.to_service_config() {
+        Ok(config) => config,
+        Err(error) => {
+            let default_logs =
+                miopunch_native_probe::windows_service::ServiceConfig::default().logs_dir();
+            write_service_error_log(&default_logs, "config", &error);
+            nsh_platform_windows::debug_output(&error);
+            eprintln!("{error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let logs_dir = service_config.logs_dir();
+    install_panic_log(logs_dir.clone());
+
+    let mode_label = match launch.mode {
+        LaunchMode::InstallService => "install-service",
+        LaunchMode::UninstallService => "uninstall-service",
+        LaunchMode::Service => "service",
+        LaunchMode::DesktopAgent => "desktop-agent",
+        LaunchMode::Default | LaunchMode::Standalone | LaunchMode::Tray => "ui",
+    };
+
+    let result = match launch.mode {
+        LaunchMode::InstallService => std::env::current_exe()
+            .map_err(|err| format!("failed to resolve current executable path: {err}"))
+            .and_then(|exe| scm::install_service(&exe, &service_config)),
+        LaunchMode::UninstallService => scm::uninstall_service(&service_config),
+        LaunchMode::Service => scm::run_host_service(service_config),
+        LaunchMode::DesktopAgent => scm::run_desktop_agent(service_config),
+        LaunchMode::Default | LaunchMode::Standalone | LaunchMode::Tray => Ok(()),
+    };
+
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            write_service_error_log(&logs_dir, mode_label, &error);
+            nsh_platform_windows::debug_output(&error);
+            eprintln!("{error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(windows)]
+fn write_service_error_log(logs: &std::path::Path, mode: &str, error: &str) {
+    use std::{fs, io::Write, time::SystemTime};
+
+    let millis = SystemTime::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_millis();
+    let path = logs.join(format!("service-{millis}-{}.log", std::process::id()));
+    let sanitized = error
+        .lines()
+        .map(miocube_onboarding::sanitize_diagnostic_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let line = format!("[mode={mode} pid={}] {sanitized}\n", std::process::id());
+    let _ = fs::create_dir_all(logs)
+        .and_then(|()| fs::OpenOptions::new().create(true).append(true).open(path))
+        .and_then(|mut file| file.write_all(line.as_bytes()));
 }
 
 #[cfg(windows)]

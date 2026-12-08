@@ -88,6 +88,8 @@ pub mod client_commands;
 pub mod client_host;
 #[cfg(target_os = "linux")]
 pub mod headless_host;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod windows_service;
 mod state_observation;
 mod native_control_backup;
 mod native_custody;

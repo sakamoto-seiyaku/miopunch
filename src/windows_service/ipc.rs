@@ -1,0 +1,1670 @@
+//! Versioned length-prefixed local IPC framing, role-enforced control sessions,
+//! and Windows hardened Named Pipes.
+//!
+//! Framing and the server-side connection handler operate over any
+//! `tokio::io::AsyncRead + AsyncWrite + Unpin` stream so handshake enforcement,
+//! role allowlists, server-owned companion identity, lease revocation on
+//! session change, timeouts, and cancel-safe framing are verified cross-platform
+//! over `tokio::io::duplex` while running over SDDL-hardened Windows Named Pipes
+//! in production.
+
+use std::{io, time::Duration};
+
+use bytes::{Buf, BytesMut};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::watch,
+};
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+use super::leases::{ConnectionLeaseGuard, LeaseKind, LeaseRegistry};
+
+/// 4-byte wire framing magic identifying MioCube local IPC frames.
+pub const FRAME_MAGIC: [u8; 4] = *b"MCIP";
+
+/// Current local IPC wire protocol version.
+pub const IPC_VERSION: u16 = 1;
+
+/// Maximum permitted payload length per frame (8 MiB).
+pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+/// Fixed frame header length: magic (4) + version (2) + kind (1) + reserved (1) + len (4).
+pub const FRAME_HEADER_BYTES: usize = 12;
+
+/// Maximum time allowed for a newly accepted IPC client to complete `Hello`.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum time allowed for writing a single IPC frame before treating the peer as stalled.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Non-inherited SDDL restricting the Service <-> Desktop agent pipe exclusively
+/// to `NT AUTHORITY\SYSTEM`.
+pub const AGENT_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)";
+
+/// Non-inherited SDDL restricting the Service <-> User companion pipe to
+/// `NT AUTHORITY\SYSTEM` (`GA`) and local interactive users (`IU`) with exact
+/// client-only access mask `0x0012019b` (`FILE_GENERIC_READ | FILE_WRITE_DATA |
+/// FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES`), strictly excluding
+/// `FILE_CREATE_PIPE_INSTANCE` (`0x00000004`) so interactive users cannot
+/// create rogue server instances of the pipe.
+pub const USER_COMPANION_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;0x0012019b;;;IU)";
+
+/// Exact Win32 access mask granted to `INTERACTIVE` (`IU`) on the companion pipe.
+pub const USER_COMPANION_IU_ACCESS_MASK: u32 = 0x0012_019b;
+
+/// Win32 `FILE_CREATE_PIPE_INSTANCE` bit (`0x00000004`) that must remain cleared in `IU` ACEs.
+pub const FILE_CREATE_PIPE_INSTANCE_BIT: u32 = 0x0000_0004;
+
+/// Top-level frame payload encoding kind.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameKind {
+    ControlJson = 1,
+    BinaryPayload = 2,
+}
+
+impl TryFrom<u8> for FrameKind {
+    type Error = IpcError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::ControlJson),
+            2 => Ok(Self::BinaryPayload),
+            other => Err(IpcError::UnknownFrameKind(other)),
+        }
+    }
+}
+
+/// Security role of a local IPC Named Pipe endpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipeRole {
+    /// Session N `SYSTEM` Desktop agent (`D:P(A;;GA;;;SY)`).
+    Agent,
+    /// Active console Session N User companion (`D:P(A;;GA;;;SY)(A;;0x0012019b;;;IU)`).
+    UserCompanion,
+}
+
+impl PipeRole {
+    /// Returns the non-inherited SDDL security descriptor string for this role.
+    pub const fn sddl(self) -> &'static str {
+        match self {
+            Self::Agent => AGENT_PIPE_SDDL,
+            Self::UserCompanion => USER_COMPANION_PIPE_SDDL,
+        }
+    }
+}
+
+/// Typed high-throughput binary data channels carried over [`FrameKind::BinaryPayload`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BinaryChannelKind {
+    VideoFrame = 1,
+    AudioFrame = 2,
+    CursorUpdate = 3,
+    DesktopInputEvent = 4,
+    FileChunk = 5,
+    ClipboardChunk = 6,
+}
+
+impl TryFrom<u8> for BinaryChannelKind {
+    type Error = IpcError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::VideoFrame),
+            2 => Ok(Self::AudioFrame),
+            3 => Ok(Self::CursorUpdate),
+            4 => Ok(Self::DesktopInputEvent),
+            5 => Ok(Self::FileChunk),
+            6 => Ok(Self::ClipboardChunk),
+            other => Err(IpcError::UnknownBinaryChannel(other)),
+        }
+    }
+}
+
+/// Typed binary payload frame (1-byte channel discriminant + raw payload bytes).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BinaryFrame {
+    pub channel: BinaryChannelKind,
+    pub payload: Vec<u8>,
+}
+
+/// Core control-plane handshake, heartbeat, lease, startup recovery, and
+/// lifecycle messages carried over local Named Pipe IPC.
+///
+/// Privileged operations such as `SendSAS(FALSE)` are intentionally excluded
+/// from the local IPC surface and invoked exclusively inside the Session 0
+/// Host service for authorized remote desktop stream sessions.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ControlMessage {
+    Hello {
+        role: PipeRole,
+        pid: u32,
+        session_id: u32,
+        protocol_version: u16,
+    },
+    Welcome {
+        service_name: String,
+        service_pid: u32,
+        active_console_session: Option<u32>,
+        protocol_version: u16,
+    },
+    Ping {
+        seq: u64,
+    },
+    Pong {
+        seq: u64,
+    },
+    AcquireLease {
+        lease: LeaseKind,
+    },
+    ReleaseLease {
+        lease: LeaseKind,
+    },
+    LeaseAck {
+        lease: LeaseKind,
+        acquired: bool,
+        message: Option<String>,
+    },
+    StartupRecoveryReport {
+        interactive_available: bool,
+        display_modes_restored: usize,
+        display_error: Option<String>,
+        audio_mute_restored: bool,
+        audio_error: Option<String>,
+    },
+    Shutdown {
+        reason: Option<String>,
+    },
+}
+
+/// Decoded local IPC frame.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IpcFrame {
+    Control(ControlMessage),
+    Binary(BinaryFrame),
+}
+
+/// Verified kernel-derived identity of a connected local Named Pipe client.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ValidatedPipeClient {
+    pub pid: u32,
+    pub session_id: u32,
+}
+
+/// Errors produced by local IPC framing, timeouts, or Windows client session validation.
+#[derive(Debug, Error)]
+pub enum IpcError {
+    #[error("IPC I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("invalid IPC frame magic: {0:?}")]
+    InvalidMagic([u8; 4]),
+    #[error("unsupported IPC protocol version: {0} (expected {IPC_VERSION})")]
+    UnsupportedVersion(u16),
+    #[error("unknown IPC frame kind: {0}")]
+    UnknownFrameKind(u8),
+    #[error("unknown IPC binary channel kind: {0}")]
+    UnknownBinaryChannel(u8),
+    #[error("IPC frame payload size {size} exceeds limit {limit}")]
+    FrameTooLarge { size: usize, limit: usize },
+    #[error("IPC binary frame payload is empty (missing channel tag)")]
+    EmptyBinaryFrame,
+    #[error("IPC JSON codec error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("IPC client rejected: {0}")]
+    UnauthorizedClient(String),
+    #[error("IPC operation timed out: {0}")]
+    Timeout(&'static str),
+    #[error("IPC protocol violation: {0}")]
+    ProtocolViolation(String),
+}
+
+/// Pure-Rust server-side validation of a Named Pipe client's kernel session
+/// against the current active console session.
+pub fn check_pipe_client_session(
+    role: PipeRole,
+    client_pid: u32,
+    client_session_id: u32,
+    active_console_session: Option<u32>,
+) -> Result<ValidatedPipeClient, IpcError> {
+    if client_pid == 0 {
+        return Err(IpcError::UnauthorizedClient(
+            "client PID must be non-zero".to_owned(),
+        ));
+    }
+    match role {
+        PipeRole::UserCompanion => {
+            let Some(active) = active_console_session else {
+                return Err(IpcError::UnauthorizedClient(format!(
+                    "rejecting UserCompanion pid={client_pid} session={client_session_id}: no active console session"
+                )));
+            };
+            if client_session_id == 0 || client_session_id != active {
+                return Err(IpcError::UnauthorizedClient(format!(
+                    "rejecting UserCompanion pid={client_pid}: session {client_session_id} does not match active console session {active}"
+                )));
+            }
+        }
+        PipeRole::Agent => {
+            let Some(active) = active_console_session else {
+                return Err(IpcError::UnauthorizedClient(format!(
+                    "rejecting Agent pid={client_pid} session={client_session_id}: no active console session"
+                )));
+            };
+            if client_session_id != active {
+                return Err(IpcError::UnauthorizedClient(format!(
+                    "rejecting Agent pid={client_pid}: session {client_session_id} does not match active console session {active}"
+                )));
+            }
+        }
+    }
+    Ok(ValidatedPipeClient {
+        pid: client_pid,
+        session_id: client_session_id,
+    })
+}
+
+/// Cancel-safe buffered frame reader backed by a persistent [`BytesMut`] buffer.
+///
+/// Safe to poll inside `tokio::select!` alongside timers or cancellation tokens:
+/// dropping an in-flight read future preserves all already-buffered bytes so
+/// subsequent calls continue decoding without stream desynchronization.
+#[derive(Debug)]
+pub struct FrameReader {
+    buf: BytesMut,
+}
+
+impl Default for FrameReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FrameReader {
+    const INITIAL_CAPACITY: usize = 8 * 1024;
+
+    pub fn new() -> Self {
+        Self {
+            buf: BytesMut::with_capacity(Self::INITIAL_CAPACITY),
+        }
+    }
+
+    fn try_decode_buffered(&mut self) -> Result<Option<(FrameKind, Vec<u8>)>, IpcError> {
+        if self.buf.len() < FRAME_HEADER_BYTES {
+            return Ok(None);
+        }
+        let magic = [self.buf[0], self.buf[1], self.buf[2], self.buf[3]];
+        if magic != FRAME_MAGIC {
+            return Err(IpcError::InvalidMagic(magic));
+        }
+        let version = u16::from_le_bytes([self.buf[4], self.buf[5]]);
+        if version != IPC_VERSION {
+            return Err(IpcError::UnsupportedVersion(version));
+        }
+        let kind = FrameKind::try_from(self.buf[6])?;
+        let len = u32::from_le_bytes([self.buf[8], self.buf[9], self.buf[10], self.buf[11]])
+            as usize;
+        if len > MAX_FRAME_BYTES {
+            return Err(IpcError::FrameTooLarge {
+                size: len,
+                limit: MAX_FRAME_BYTES,
+            });
+        }
+        let total = FRAME_HEADER_BYTES + len;
+        if self.buf.len() < total {
+            self.buf.reserve(total - self.buf.len());
+            return Ok(None);
+        }
+        self.buf.advance(FRAME_HEADER_BYTES);
+        let payload = self.buf.split_to(len).to_vec();
+        Ok(Some((kind, payload)))
+    }
+
+    /// Reads and validates a single raw frame without losing buffered bytes if cancelled.
+    pub async fn read_raw_frame<R>(&mut self, reader: &mut R) -> Result<(FrameKind, Vec<u8>), IpcError>
+    where
+        R: AsyncRead + Unpin,
+    {
+        loop {
+            if let Some(frame) = self.try_decode_buffered()? {
+                return Ok(frame);
+            }
+            let read = reader.read_buf(&mut self.buf).await?;
+            if read == 0 {
+                let detail = if self.buf.is_empty() {
+                    "IPC stream closed cleanly"
+                } else {
+                    "IPC stream closed mid-frame"
+                };
+                return Err(IpcError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    detail,
+                )));
+            }
+        }
+    }
+
+    /// Reads a typed [`IpcFrame`] with cancel-safety across `tokio::select!`.
+    pub async fn read_frame<R>(&mut self, reader: &mut R) -> Result<IpcFrame, IpcError>
+    where
+        R: AsyncRead + Unpin,
+    {
+        let (kind, payload) = self.read_raw_frame(reader).await?;
+        decode_frame(kind, payload)
+    }
+
+    /// Reads the next frame and asserts it is a [`ControlMessage`].
+    pub async fn read_control<R>(&mut self, reader: &mut R) -> Result<ControlMessage, IpcError>
+    where
+        R: AsyncRead + Unpin,
+    {
+        match self.read_frame(reader).await? {
+            IpcFrame::Control(msg) => Ok(msg),
+            IpcFrame::Binary(_) => Err(IpcError::UnknownFrameKind(FrameKind::BinaryPayload as u8)),
+        }
+    }
+}
+
+fn decode_frame(kind: FrameKind, payload: Vec<u8>) -> Result<IpcFrame, IpcError> {
+    match kind {
+        FrameKind::ControlJson => {
+            let msg: ControlMessage = serde_json::from_slice(&payload)?;
+            Ok(IpcFrame::Control(msg))
+        }
+        FrameKind::BinaryPayload => {
+            let (&tag, rest) = payload.split_first().ok_or(IpcError::EmptyBinaryFrame)?;
+            let channel = BinaryChannelKind::try_from(tag)?;
+            Ok(IpcFrame::Binary(BinaryFrame {
+                channel,
+                payload: rest.to_vec(),
+            }))
+        }
+    }
+}
+
+/// Writes a single versioned length-prefixed raw frame and flushes `writer`.
+pub async fn write_raw_frame<W>(
+    writer: &mut W,
+    kind: FrameKind,
+    payload: &[u8],
+) -> Result<(), IpcError>
+where
+    W: AsyncWrite + Unpin,
+{
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(IpcError::FrameTooLarge {
+            size: payload.len(),
+            limit: MAX_FRAME_BYTES,
+        });
+    }
+    let mut header = [0u8; FRAME_HEADER_BYTES];
+    header[0..4].copy_from_slice(&FRAME_MAGIC);
+    header[4..6].copy_from_slice(&IPC_VERSION.to_le_bytes());
+    header[6] = kind as u8;
+    header[7] = 0;
+    header[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+
+    writer.write_all(&header).await?;
+    if !payload.is_empty() {
+        writer.write_all(payload).await?;
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Reads and validates a single versioned length-prefixed raw frame.
+///
+/// For loops inside `tokio::select!`, prefer [`FrameReader`] so partial reads
+/// are preserved across cancellations.
+pub async fn read_raw_frame<R>(reader: &mut R) -> Result<(FrameKind, Vec<u8>), IpcError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut header = [0u8; FRAME_HEADER_BYTES];
+    reader.read_exact(&mut header).await?;
+
+    let magic: [u8; 4] = [header[0], header[1], header[2], header[3]];
+    if magic != FRAME_MAGIC {
+        return Err(IpcError::InvalidMagic(magic));
+    }
+    let version = u16::from_le_bytes([header[4], header[5]]);
+    if version != IPC_VERSION {
+        return Err(IpcError::UnsupportedVersion(version));
+    }
+    let kind = FrameKind::try_from(header[6])?;
+    let len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(IpcError::FrameTooLarge {
+            size: len,
+            limit: MAX_FRAME_BYTES,
+        });
+    }
+
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        reader.read_exact(&mut payload).await?;
+    }
+    Ok((kind, payload))
+}
+
+/// Writes a typed [`IpcFrame`] to `writer`.
+pub async fn write_frame<W>(writer: &mut W, frame: &IpcFrame) -> Result<(), IpcError>
+where
+    W: AsyncWrite + Unpin,
+{
+    match frame {
+        IpcFrame::Control(msg) => write_control(writer, msg).await,
+        IpcFrame::Binary(bin) => {
+            let total_len = bin.payload.len().saturating_add(1);
+            if total_len > MAX_FRAME_BYTES {
+                return Err(IpcError::FrameTooLarge {
+                    size: total_len,
+                    limit: MAX_FRAME_BYTES,
+                });
+            }
+            let mut header = [0u8; FRAME_HEADER_BYTES + 1];
+            header[0..4].copy_from_slice(&FRAME_MAGIC);
+            header[4..6].copy_from_slice(&IPC_VERSION.to_le_bytes());
+            header[6] = FrameKind::BinaryPayload as u8;
+            header[7] = 0;
+            header[8..12].copy_from_slice(&(total_len as u32).to_le_bytes());
+            header[12] = bin.channel as u8;
+
+            writer.write_all(&header).await?;
+            if !bin.payload.is_empty() {
+                writer.write_all(&bin.payload).await?;
+            }
+            writer.flush().await?;
+            Ok(())
+        }
+    }
+}
+
+/// Reads a typed [`IpcFrame`] from `reader`.
+pub async fn read_frame<R>(reader: &mut R) -> Result<IpcFrame, IpcError>
+where
+    R: AsyncRead + Unpin,
+{
+    let (kind, payload) = read_raw_frame(reader).await?;
+    decode_frame(kind, payload)
+}
+
+/// Convenience helper writing a [`ControlMessage`] as a `ControlJson` frame.
+pub async fn write_control<W>(writer: &mut W, msg: &ControlMessage) -> Result<(), IpcError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let encoded = serde_json::to_vec(msg)?;
+    write_raw_frame(writer, FrameKind::ControlJson, &encoded).await
+}
+
+/// Convenience helper writing a [`ControlMessage`] with a bounded write deadline.
+pub async fn write_control_with_timeout<W>(
+    writer: &mut W,
+    msg: &ControlMessage,
+    timeout: Duration,
+) -> Result<(), IpcError>
+where
+    W: AsyncWrite + Unpin,
+{
+    tokio::time::timeout(timeout, write_control(writer, msg))
+        .await
+        .map_err(|_| IpcError::Timeout("control frame write"))?
+}
+
+/// Convenience helper reading the next frame and asserting it is a [`ControlMessage`].
+pub async fn read_control<R>(reader: &mut R) -> Result<ControlMessage, IpcError>
+where
+    R: AsyncRead + Unpin,
+{
+    match read_frame(reader).await? {
+        IpcFrame::Control(msg) => Ok(msg),
+        IpcFrame::Binary(_) => Err(IpcError::UnknownFrameKind(FrameKind::BinaryPayload as u8)),
+    }
+}
+
+/// Configuration for [`serve_ipc_connection`].
+pub struct ConnectionServeConfig {
+    pub role: PipeRole,
+    pub client: ValidatedPipeClient,
+    pub service_name: String,
+    pub leases: LeaseRegistry,
+    pub active_session_rx: watch::Receiver<Option<u32>>,
+    pub shutdown: CancellationToken,
+    pub session_cancel: CancellationToken,
+    pub handshake_timeout: Duration,
+    pub write_timeout: Duration,
+}
+
+/// Runs the server-side hardened control loop for one validated IPC connection.
+///
+/// Security invariants enforced on every connection:
+/// 1. The very first frame MUST be [`ControlMessage::Hello`] matching `role`
+///    and [`IPC_VERSION`], arriving within `handshake_timeout`.
+/// 2. `LeaseKind::UserCompanion { pid, session_id }` is registered strictly by
+///    the server using kernel-derived `client.pid` and `client.session_id` only
+///    after handshake succeeds; client-supplied `UserCompanion` lease requests
+///    are always rejected.
+/// 3. Role-based command allowlist:
+///    - `UserCompanion`: `Ping`, `AcquireLease(StreamInputSuspension)`,
+///      `ReleaseLease(StreamInputSuspension)`, `Shutdown`.
+///    - `Agent`: `Ping`, `StartupRecoveryReport`, `Shutdown`.
+/// 4. Before executing any privileged command (`AcquireLease` / `ReleaseLease`),
+///    the server re-verifies that `client.session_id` still matches the live
+///    active console session via `verify_active_session`.
+/// 5. Cancelling either `shutdown` or `session_cancel` terminates the loop
+///    immediately and drops [`ConnectionLeaseGuard`], atomically releasing all
+///    leases held by this connection.
+pub async fn serve_ipc_connection<S, F>(
+    mut stream: S,
+    cfg: ConnectionServeConfig,
+    mut verify_active_session: F,
+) -> Result<(), IpcError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnMut() -> Option<u32>,
+{
+    let mut reader = FrameReader::new();
+    let guard = ConnectionLeaseGuard::allocate(cfg.leases);
+
+    // Phase 1: Mandatory Hello handshake within deadline.
+    let first_frame = tokio::select! {
+        _ = cfg.shutdown.cancelled() => return Ok(()),
+        _ = cfg.session_cancel.cancelled() => return Ok(()),
+        res = tokio::time::timeout(cfg.handshake_timeout, reader.read_frame(&mut stream)) => {
+            match res {
+                Ok(Ok(frame)) => frame,
+                Ok(Err(err)) => return Err(err),
+                Err(_) => return Err(IpcError::Timeout("initial Hello handshake")),
+            }
+        }
+    };
+
+    match first_frame {
+        IpcFrame::Control(ControlMessage::Hello {
+            role,
+            protocol_version,
+            ..
+        }) => {
+            if role != cfg.role {
+                let reason = format!(
+                    "Hello role mismatch: expected {:?}, got {:?}",
+                    cfg.role, role
+                );
+                let _ = write_control_with_timeout(
+                    &mut stream,
+                    &ControlMessage::Shutdown {
+                        reason: Some(reason.clone()),
+                    },
+                    cfg.write_timeout,
+                )
+                .await;
+                return Err(IpcError::ProtocolViolation(reason));
+            }
+            if protocol_version != IPC_VERSION {
+                let _ = write_control_with_timeout(
+                    &mut stream,
+                    &ControlMessage::Shutdown {
+                        reason: Some(format!("unsupported protocol version {protocol_version}")),
+                    },
+                    cfg.write_timeout,
+                )
+                .await;
+                return Err(IpcError::UnsupportedVersion(protocol_version));
+            }
+        }
+        other => {
+            let reason = format!("expected Hello as first frame, got {other:?}");
+            let _ = write_control_with_timeout(
+                &mut stream,
+                &ControlMessage::Shutdown {
+                    reason: Some(reason.clone()),
+                },
+                cfg.write_timeout,
+            )
+            .await;
+            return Err(IpcError::ProtocolViolation(reason));
+        }
+    }
+
+    // Re-check live active console session (never fall back to stale cached state when
+    // no active console session exists) and ensure this connection was not already revoked.
+    if cfg.shutdown.is_cancelled() || cfg.session_cancel.is_cancelled() {
+        return Err(IpcError::UnauthorizedClient(
+            "IPC connection revoked before handshake completion".to_owned(),
+        ));
+    }
+    let live_session = verify_active_session();
+    check_pipe_client_session(cfg.role, cfg.client.pid, cfg.client.session_id, live_session)?;
+
+    // Register server-owned UserCompanion lease using kernel-derived identity ONLY.
+    if cfg.role == PipeRole::UserCompanion {
+        guard.acquire(LeaseKind::UserCompanion {
+            pid: cfg.client.pid,
+            session_id: cfg.client.session_id,
+        });
+    }
+
+    let welcome = ControlMessage::Welcome {
+        service_name: cfg.service_name.clone(),
+        service_pid: std::process::id(),
+        active_console_session: live_session,
+        protocol_version: IPC_VERSION,
+    };
+    tokio::select! {
+        biased;
+        _ = cfg.shutdown.cancelled() => {
+            drop(guard);
+            return Ok(());
+        }
+        _ = cfg.session_cancel.cancelled() => {
+            drop(guard);
+            return Ok(());
+        }
+        res = write_control_with_timeout(&mut stream, &welcome, cfg.write_timeout) => {
+            res?;
+        }
+    }
+
+    // Phase 2: Post-handshake role-enforced command loop.
+    const REVOCATION_SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+    loop {
+        let frame = tokio::select! {
+            biased;
+            _ = cfg.shutdown.cancelled() => {
+                // Release all leases BEFORE any best-effort peer notification write.
+                drop(guard);
+                let _ = write_control_with_timeout(
+                    &mut stream,
+                    &ControlMessage::Shutdown {
+                        reason: Some("service_stopping".to_owned()),
+                    },
+                    REVOCATION_SHUTDOWN_WRITE_TIMEOUT,
+                )
+                .await;
+                return Ok(());
+            }
+            _ = cfg.session_cancel.cancelled() => {
+                // Release all leases IMMEDIATELY on session revocation.
+                drop(guard);
+                let _ = write_control_with_timeout(
+                    &mut stream,
+                    &ControlMessage::Shutdown {
+                        reason: Some("console_session_revoked".to_owned()),
+                    },
+                    REVOCATION_SHUTDOWN_WRITE_TIMEOUT,
+                )
+                .await;
+                return Ok(());
+            }
+            res = reader.read_frame(&mut stream) => match res {
+                Ok(frame) => frame,
+                Err(err) => return Err(err),
+            }
+        };
+
+        let IpcFrame::Control(msg) = frame else {
+            continue;
+        };
+
+        let response = match (cfg.role, msg) {
+            (_, ControlMessage::Ping { seq }) => Some(ControlMessage::Pong { seq }),
+            (_, ControlMessage::Shutdown { .. }) => break,
+            (PipeRole::UserCompanion, ControlMessage::AcquireLease { lease }) => {
+                let current_active = verify_active_session();
+                if check_pipe_client_session(
+                    cfg.role,
+                    cfg.client.pid,
+                    cfg.client.session_id,
+                    current_active,
+                )
+                .is_err()
+                {
+                    let _ = write_control_with_timeout(
+                        &mut stream,
+                        &ControlMessage::Shutdown {
+                            reason: Some("console_session_no_longer_active".to_owned()),
+                        },
+                        cfg.write_timeout,
+                    )
+                    .await;
+                    return Err(IpcError::UnauthorizedClient(
+                        "UserCompanion session is no longer the active console session".to_owned(),
+                    ));
+                }
+                match lease {
+                    LeaseKind::StreamInputSuspension { .. } => {
+                        let acquired = guard.acquire(lease.clone());
+                        Some(ControlMessage::LeaseAck {
+                            lease,
+                            acquired,
+                            message: None,
+                        })
+                    }
+                    LeaseKind::UserCompanion { .. } => Some(ControlMessage::LeaseAck {
+                        lease,
+                        acquired: false,
+                        message: Some(
+                            "UserCompanion identity lease is server-owned and cannot be acquired by clients"
+                                .to_owned(),
+                        ),
+                    }),
+                }
+            }
+            (PipeRole::UserCompanion, ControlMessage::ReleaseLease { lease }) => {
+                let current_active = verify_active_session();
+                if check_pipe_client_session(
+                    cfg.role,
+                    cfg.client.pid,
+                    cfg.client.session_id,
+                    current_active,
+                )
+                .is_err()
+                {
+                    let _ = write_control_with_timeout(
+                        &mut stream,
+                        &ControlMessage::Shutdown {
+                            reason: Some("console_session_no_longer_active".to_owned()),
+                        },
+                        cfg.write_timeout,
+                    )
+                    .await;
+                    return Err(IpcError::UnauthorizedClient(
+                        "UserCompanion session is no longer the active console session".to_owned(),
+                    ));
+                }
+                match lease {
+                    LeaseKind::StreamInputSuspension { .. } => {
+                        let released = guard.release(&lease);
+                        Some(ControlMessage::LeaseAck {
+                            lease,
+                            acquired: false,
+                            message: (!released).then(|| "lease not held by connection".to_owned()),
+                        })
+                    }
+                    LeaseKind::UserCompanion { .. } => Some(ControlMessage::LeaseAck {
+                        lease,
+                        acquired: false,
+                        message: Some(
+                            "UserCompanion identity lease is server-owned and cannot be released by clients"
+                                .to_owned(),
+                        ),
+                    }),
+                }
+            }
+            (
+                PipeRole::Agent,
+                ControlMessage::StartupRecoveryReport {
+                    interactive_available,
+                    display_modes_restored,
+                    display_error,
+                    audio_mute_restored,
+                    audio_error,
+                },
+            ) => {
+                info!(
+                    pid = cfg.client.pid,
+                    session_id = cfg.client.session_id,
+                    interactive_available,
+                    display_modes_restored,
+                    ?display_error,
+                    audio_mute_restored,
+                    ?audio_error,
+                    "received Session N Desktop agent startup recovery report"
+                );
+                None
+            }
+            (role, unexpected) => {
+                let reason = format!(
+                    "command not permitted for role {role:?} after handshake: {unexpected:?}"
+                );
+                warn!(
+                    ?role,
+                    pid = cfg.client.pid,
+                    session_id = cfg.client.session_id,
+                    %reason,
+                    "closing IPC connection on disallowed command"
+                );
+                let _ = write_control_with_timeout(
+                    &mut stream,
+                    &ControlMessage::Shutdown {
+                        reason: Some(reason.clone()),
+                    },
+                    cfg.write_timeout,
+                )
+                .await;
+                return Err(IpcError::ProtocolViolation(reason));
+            }
+        };
+
+        if let Some(reply) = response {
+            tokio::select! {
+                biased;
+                _ = cfg.shutdown.cancelled() => {
+                    drop(guard);
+                    return Ok(());
+                }
+                _ = cfg.session_cancel.cancelled() => {
+                    drop(guard);
+                    return Ok(());
+                }
+                res = write_control_with_timeout(&mut stream, &reply, cfg.write_timeout) => {
+                    res?;
+                }
+            }
+        }
+    }
+    Ok(())
+    // `guard` drops here on every remaining exit path, atomically releasing all leases.
+}
+
+#[cfg(windows)]
+mod win_pipe {
+    use std::{
+        io,
+        os::windows::io::{AsRawHandle, RawHandle},
+        time::{Duration, Instant},
+    };
+
+    use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
+    use windows::{
+        Win32::{
+            Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE, HLOCAL, LocalFree},
+            Security::{
+                Authorization::{
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+                },
+                PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+            },
+            Storage::FileSystem::{
+                CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+                FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_SHARE_MODE,
+                FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+            },
+            System::Pipes::{
+                CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeClientSessionId,
+                PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+                PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+            },
+        },
+        core::PCWSTR,
+    };
+
+    use super::{IpcError, PipeRole, ValidatedPipeClient, check_pipe_client_session};
+
+    const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
+    const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+    fn encode_wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(Some(0)).collect()
+    }
+
+    /// Creates a hardened overlapped Windows Named Pipe server instance with:
+    /// - `PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS`
+    /// - `PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED` (plus `FILE_FLAG_FIRST_PIPE_INSTANCE` when `first_instance`)
+    /// - Explicit non-inherited SDDL from [`PipeRole::sddl`]
+    ///
+    /// Wrapped into Tokio's [`NamedPipeServer`] for async I/O.
+    pub fn create_hardened_named_pipe_server(
+        pipe_name: &str,
+        role: PipeRole,
+        first_instance: bool,
+    ) -> io::Result<NamedPipeServer> {
+        let wide_name = encode_wide(pipe_name);
+        let wide_sddl = encode_wide(role.sddl());
+
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `wide_sddl` is a NUL-terminated UTF-16 string; on success Windows
+        // allocates `descriptor` with LocalAlloc and we always release it with LocalFree below.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(wide_sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )
+            .map_err(|err| io::Error::from_raw_os_error(err.code().0))?;
+        }
+
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: false.into(),
+        };
+
+        let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+        if first_instance {
+            open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+        } else {
+            open_mode |= FILE_FLAGS_AND_ATTRIBUTES(0);
+        }
+        let pipe_mode =
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+
+        // SAFETY: `wide_name` and `attributes` (referencing `descriptor`) stay valid for the
+        // duration of `CreateNamedPipeW`. The kernel copies the security descriptor before returning.
+        let handle = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wide_name.as_ptr()),
+                open_mode,
+                pipe_mode,
+                PIPE_UNLIMITED_INSTANCES,
+                PIPE_BUFFER_BYTES,
+                PIPE_BUFFER_BYTES,
+                0,
+                Some(&attributes),
+            )
+        };
+        let last_err = if handle.is_invalid() {
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
+
+        // SAFETY: `descriptor.0` was allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        }
+
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+
+        // SAFETY: `handle` is a valid, freshly created overlapped Named Pipe server handle.
+        // `NamedPipeServer::from_raw_handle` immediately wraps `handle` inside Mio's owned
+        // `NamedPipe` before fallible I/O registration, so on `Err` Mio closes the handle;
+        // we must NOT manually call `CloseHandle` on `Err`.
+        unsafe { NamedPipeServer::from_raw_handle(handle.0 as RawHandle) }
+    }
+
+    /// Queries the connected Named Pipe client's kernel session ID via
+    /// `GetNamedPipeClientSessionId` and PID via `GetNamedPipeClientProcessId`,
+    /// enforcing active-console-session policy for `role`.
+    pub fn validate_pipe_client_session(
+        raw_handle: RawHandle,
+        role: PipeRole,
+        active_console_session: Option<u32>,
+    ) -> Result<ValidatedPipeClient, IpcError> {
+        let mut client_pid = 0u32;
+        // SAFETY: `raw_handle` is an open connected Named Pipe server handle owned by the caller.
+        unsafe {
+            GetNamedPipeClientProcessId(HANDLE(raw_handle), &mut client_pid)
+                .map_err(|err| io::Error::from_raw_os_error(err.code().0))?;
+        }
+
+        let mut client_session_id = 0u32;
+        // SAFETY: `GetNamedPipeClientSessionId` reads the kernel session ID recorded when the
+        // client opened the pipe handle, avoiding any PID-reuse race.
+        unsafe {
+            GetNamedPipeClientSessionId(HANDLE(raw_handle), &mut client_session_id)
+                .map_err(|err| io::Error::from_raw_os_error(err.code().0))?;
+        }
+
+        check_pipe_client_session(role, client_pid, client_session_id, active_console_session)
+    }
+
+    /// Opens an overlapped Tokio Named Pipe client handle to `pipe_name` using
+    /// explicit client-only access rights (`FILE_GENERIC_READ | FILE_WRITE_DATA |
+    /// FILE_WRITE_ATTRIBUTES`, never `GENERIC_WRITE`) so interactive companions
+    /// match the hardened `0x0012019b` DACL without requesting `FILE_CREATE_PIPE_INSTANCE`.
+    pub fn open_named_pipe_client(pipe_name: &str) -> io::Result<NamedPipeClient> {
+        let wide_name = encode_wide(pipe_name);
+        let desired_access = (FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES).0;
+        // SAFETY: `wide_name` is a NUL-terminated UTF-16 string; `CreateFileW` opens an existing
+        // local Named Pipe instance in overlapped mode with explicit client access rights.
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide_name.as_ptr()),
+                desired_access,
+                FILE_SHARE_MODE(0),
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                None,
+            )
+        }
+        .map_err(|err| io::Error::from_raw_os_error(err.code().0))?;
+
+        // SAFETY: `handle` is a valid overlapped client pipe handle. `NamedPipeClient::from_raw_handle`
+        // takes ownership via Mio's `NamedPipe` before fallible I/O registration, so it owns closing
+        // `handle` on both `Ok` and `Err`.
+        unsafe { NamedPipeClient::from_raw_handle(handle.0 as RawHandle) }
+    }
+
+    /// Connects to a local Named Pipe, retrying transient `ERROR_PIPE_BUSY` and
+    /// `ERROR_FILE_NOT_FOUND` until `timeout` expires.
+    pub async fn connect_named_pipe_with_retry(
+        pipe_name: &str,
+        timeout: Duration,
+    ) -> io::Result<NamedPipeClient> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match open_named_pipe_client(pipe_name) {
+                Ok(client) => return Ok(client),
+                Err(err) => {
+                    let raw = err.raw_os_error().map(|code| code as u32);
+                    let retryable =
+                        raw == Some(ERROR_PIPE_BUSY.0) || raw == Some(ERROR_FILE_NOT_FOUND.0);
+                    if !retryable || Instant::now() >= deadline {
+                        return Err(err);
+                    }
+                    tokio::time::sleep(CONNECT_RETRY_DELAY).await;
+                }
+            }
+        }
+    }
+
+    /// Continuous multi-instance hardened Named Pipe listener with zero accept gap.
+    pub struct HardenedPipeListener {
+        pipe_name: String,
+        role: PipeRole,
+        pending: NamedPipeServer,
+    }
+
+    impl HardenedPipeListener {
+        /// Creates the first hardened server instance (`FILE_FLAG_FIRST_PIPE_INSTANCE`).
+        pub fn bind(pipe_name: String, role: PipeRole) -> io::Result<Self> {
+            let pending = create_hardened_named_pipe_server(&pipe_name, role, true)?;
+            Ok(Self {
+                pipe_name,
+                role,
+                pending,
+            })
+        }
+
+        pub fn pipe_name(&self) -> &str {
+            &self.pipe_name
+        }
+
+        pub fn role(&self) -> PipeRole {
+            self.role
+        }
+
+        /// Waits for the next client connection, pre-allocates the replacement
+        /// server instance immediately, and validates the client's session ID
+        /// against `active_console_session`.
+        pub async fn accept_validated<F>(
+            &mut self,
+            mut current_active_session: F,
+        ) -> io::Result<(NamedPipeServer, Result<ValidatedPipeClient, IpcError>)>
+        where
+            F: FnMut() -> Option<u32>,
+        {
+            self.pending.connect().await?;
+            let next = create_hardened_named_pipe_server(&self.pipe_name, self.role, false)?;
+            let connected = std::mem::replace(&mut self.pending, next);
+            let validation = validate_pipe_client_session(
+                connected.as_raw_handle(),
+                self.role,
+                current_active_session(),
+            );
+            Ok((connected, validation))
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use win_pipe::{
+    HardenedPipeListener, connect_named_pipe_with_retry, create_hardened_named_pipe_server,
+    open_named_pipe_client, validate_pipe_client_session,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sddl_constants_match_hardened_security_spec() {
+        assert_eq!(PipeRole::Agent.sddl(), "D:P(A;;GA;;;SY)");
+        assert_eq!(
+            PipeRole::UserCompanion.sddl(),
+            "D:P(A;;GA;;;SY)(A;;0x0012019b;;;IU)"
+        );
+        // Verify 0x0012019b strictly excludes FILE_CREATE_PIPE_INSTANCE (0x4).
+        assert_eq!(
+            USER_COMPANION_IU_ACCESS_MASK & FILE_CREATE_PIPE_INSTANCE_BIT,
+            0
+        );
+        // Verify it includes FILE_GENERIC_READ (0x00120089), FILE_WRITE_DATA (0x2),
+        // FILE_WRITE_EA (0x10), and FILE_WRITE_ATTRIBUTES (0x100).
+        assert_eq!(
+            USER_COMPANION_IU_ACCESS_MASK,
+            0x0012_0089 | 0x0000_0002 | 0x0000_0010 | 0x0000_0100
+        );
+    }
+
+    #[test]
+    fn client_session_validation_enforces_active_console_session() {
+        assert_eq!(
+            check_pipe_client_session(PipeRole::UserCompanion, 1234, 1, Some(1)).unwrap(),
+            ValidatedPipeClient {
+                pid: 1234,
+                session_id: 1,
+            }
+        );
+        assert_eq!(
+            check_pipe_client_session(PipeRole::Agent, 5678, 1, Some(1)).unwrap(),
+            ValidatedPipeClient {
+                pid: 5678,
+                session_id: 1,
+            }
+        );
+
+        assert!(matches!(
+            check_pipe_client_session(PipeRole::UserCompanion, 1234, 2, Some(1)),
+            Err(IpcError::UnauthorizedClient(_))
+        ));
+        assert!(matches!(
+            check_pipe_client_session(PipeRole::UserCompanion, 1234, 0, Some(0)),
+            Err(IpcError::UnauthorizedClient(_))
+        ));
+        assert!(matches!(
+            check_pipe_client_session(PipeRole::UserCompanion, 1234, 1, None),
+            Err(IpcError::UnauthorizedClient(_))
+        ));
+        assert!(matches!(
+            check_pipe_client_session(PipeRole::Agent, 5678, 2, Some(1)),
+            Err(IpcError::UnauthorizedClient(_))
+        ));
+        assert!(matches!(
+            check_pipe_client_session(PipeRole::Agent, 0, 1, Some(1)),
+            Err(IpcError::UnauthorizedClient(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn duplex_round_trips_all_control_and_binary_frames() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+
+        let messages = vec![
+            IpcFrame::Control(ControlMessage::Hello {
+                role: PipeRole::UserCompanion,
+                pid: 4242,
+                session_id: 1,
+                protocol_version: IPC_VERSION,
+            }),
+            IpcFrame::Control(ControlMessage::Welcome {
+                service_name: "MioCubeHostService".to_owned(),
+                service_pid: 100,
+                active_console_session: Some(1),
+                protocol_version: IPC_VERSION,
+            }),
+            IpcFrame::Control(ControlMessage::Ping { seq: 7 }),
+            IpcFrame::Control(ControlMessage::Pong { seq: 7 }),
+            IpcFrame::Control(ControlMessage::AcquireLease {
+                lease: LeaseKind::StreamInputSuspension { peer: [0x5A; 32] },
+            }),
+            IpcFrame::Control(ControlMessage::ReleaseLease {
+                lease: LeaseKind::StreamInputSuspension { peer: [0x5A; 32] },
+            }),
+            IpcFrame::Control(ControlMessage::StartupRecoveryReport {
+                interactive_available: true,
+                display_modes_restored: 1,
+                display_error: None,
+                audio_mute_restored: true,
+                audio_error: None,
+            }),
+            IpcFrame::Control(ControlMessage::Shutdown {
+                reason: Some("service_stop".to_owned()),
+            }),
+            IpcFrame::Binary(BinaryFrame {
+                channel: BinaryChannelKind::VideoFrame,
+                payload: vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42],
+            }),
+            IpcFrame::Binary(BinaryFrame {
+                channel: BinaryChannelKind::AudioFrame,
+                payload: vec![0xAA; 160],
+            }),
+            IpcFrame::Binary(BinaryFrame {
+                channel: BinaryChannelKind::CursorUpdate,
+                payload: vec![1, 2, 3],
+            }),
+            IpcFrame::Binary(BinaryFrame {
+                channel: BinaryChannelKind::DesktopInputEvent,
+                payload: vec![9, 8, 7, 6],
+            }),
+            IpcFrame::Binary(BinaryFrame {
+                channel: BinaryChannelKind::FileChunk,
+                payload: vec![0xEF; 4096],
+            }),
+            IpcFrame::Binary(BinaryFrame {
+                channel: BinaryChannelKind::ClipboardChunk,
+                payload: Vec::new(),
+            }),
+        ];
+
+        let expected = messages.clone();
+        let writer_task = tokio::spawn(async move {
+            for frame in messages {
+                write_frame(&mut client, &frame).await.unwrap();
+            }
+        });
+
+        let mut reader = FrameReader::new();
+        let mut received = Vec::with_capacity(expected.len());
+        for _ in 0..expected.len() {
+            received.push(reader.read_frame(&mut server).await.unwrap());
+        }
+        writer_task.await.unwrap();
+        assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_magic_unsupported_version_and_oversized_frames() {
+        let (mut tx, mut rx) = tokio::io::duplex(1024);
+        tx.write_all(b"BAD!\x01\x00\x01\x00\x00\x00\x00\x00")
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_frame(&mut rx).await,
+            Err(IpcError::InvalidMagic([b'B', b'A', b'D', b'!']))
+        ));
+
+        let (mut tx, mut rx) = tokio::io::duplex(1024);
+        let mut hdr = [0u8; FRAME_HEADER_BYTES];
+        hdr[0..4].copy_from_slice(&FRAME_MAGIC);
+        hdr[4..6].copy_from_slice(&99u16.to_le_bytes());
+        hdr[6] = FrameKind::ControlJson as u8;
+        tx.write_all(&hdr).await.unwrap();
+        assert!(matches!(
+            read_frame(&mut rx).await,
+            Err(IpcError::UnsupportedVersion(99))
+        ));
+
+        let (mut tx, mut rx) = tokio::io::duplex(1024);
+        let mut hdr = [0u8; FRAME_HEADER_BYTES];
+        hdr[0..4].copy_from_slice(&FRAME_MAGIC);
+        hdr[4..6].copy_from_slice(&IPC_VERSION.to_le_bytes());
+        hdr[6] = 250;
+        tx.write_all(&hdr).await.unwrap();
+        assert!(matches!(
+            read_frame(&mut rx).await,
+            Err(IpcError::UnknownFrameKind(250))
+        ));
+
+        let (mut tx, mut rx) = tokio::io::duplex(1024);
+        let mut hdr = [0u8; FRAME_HEADER_BYTES];
+        hdr[0..4].copy_from_slice(&FRAME_MAGIC);
+        hdr[4..6].copy_from_slice(&IPC_VERSION.to_le_bytes());
+        hdr[6] = FrameKind::BinaryPayload as u8;
+        hdr[8..12].copy_from_slice(&((MAX_FRAME_BYTES as u32) + 1).to_le_bytes());
+        tx.write_all(&hdr).await.unwrap();
+        assert!(matches!(
+            read_frame(&mut rx).await,
+            Err(IpcError::FrameTooLarge {
+                size,
+                limit: MAX_FRAME_BYTES,
+            }) if size == MAX_FRAME_BYTES + 1
+        ));
+
+        let (mut tx, _rx) = tokio::io::duplex(1024);
+        let huge = vec![0u8; MAX_FRAME_BYTES + 1];
+        assert!(matches!(
+            write_raw_frame(&mut tx, FrameKind::BinaryPayload, &huge).await,
+            Err(IpcError::FrameTooLarge { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn frame_reader_is_cancel_safe_across_split_writes_and_detects_partial_eof() {
+        let (mut tx, mut rx) = tokio::io::duplex(1024);
+        let msg = ControlMessage::Ping { seq: 123456 };
+        let payload = serde_json::to_vec(&msg).unwrap();
+        let mut wire = Vec::with_capacity(FRAME_HEADER_BYTES + payload.len());
+        wire.extend_from_slice(&FRAME_MAGIC);
+        wire.extend_from_slice(&IPC_VERSION.to_le_bytes());
+        wire.push(FrameKind::ControlJson as u8);
+        wire.push(0);
+        wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        wire.extend_from_slice(&payload);
+
+        // Trickle the frame in small chunks while cancelling select! on a short timer.
+        let writer = tokio::spawn(async move {
+            for chunk in wire.chunks(3) {
+                tx.write_all(chunk).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Also write a truncated second frame and close stream to verify partial-EOF detection.
+            tx.write_all(&FRAME_MAGIC).await.unwrap();
+            tx.shutdown().await.unwrap();
+        });
+
+        let mut reader = FrameReader::new();
+        let mut tick = tokio::time::interval(Duration::from_millis(2));
+        let mut cancelled_ticks = 0u32;
+        let decoded = loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    cancelled_ticks += 1;
+                }
+                res = reader.read_control(&mut rx) => {
+                    break res.unwrap();
+                }
+            }
+        };
+        assert_eq!(decoded, msg);
+        assert!(cancelled_ticks > 0, "expected select! cancellations mid-frame");
+
+        // Second read must report UnexpectedEof for the truncated trailing bytes.
+        let err = reader.read_control(&mut rx).await.unwrap_err();
+        assert!(matches!(
+            err,
+            IpcError::Io(ref io_err) if io_err.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_enforces_mandatory_hello_handshake_and_deadline() {
+        // 1. Sending Ping before Hello is rejected.
+        let (mut client, server) = tokio::io::duplex(8 * 1024);
+        let leases = LeaseRegistry::new();
+        let (_tx, rx) = watch::channel(Some(1));
+        let server_task = tokio::spawn(serve_ipc_connection(
+            server,
+            ConnectionServeConfig {
+                role: PipeRole::UserCompanion,
+                client: ValidatedPipeClient {
+                    pid: 100,
+                    session_id: 1,
+                },
+                service_name: "MioCubeHostService".to_owned(),
+                leases: leases.clone(),
+                active_session_rx: rx.clone(),
+                shutdown: CancellationToken::new(),
+                session_cancel: CancellationToken::new(),
+                handshake_timeout: Duration::from_secs(2),
+                write_timeout: Duration::from_secs(2),
+            },
+            || Some(1),
+        ));
+
+        write_control(&mut client, &ControlMessage::Ping { seq: 1 })
+            .await
+            .unwrap();
+        let reply = read_control(&mut client).await.unwrap();
+        assert!(matches!(reply, ControlMessage::Shutdown { .. }));
+        assert!(matches!(
+            server_task.await.unwrap(),
+            Err(IpcError::ProtocolViolation(_))
+        ));
+        assert_eq!(leases.total_lease_count(), 0);
+
+        // 2. Handshake deadline expires if client sends nothing.
+        let (_silent_client, server) = tokio::io::duplex(8 * 1024);
+        let result = serve_ipc_connection(
+            server,
+            ConnectionServeConfig {
+                role: PipeRole::UserCompanion,
+                client: ValidatedPipeClient {
+                    pid: 101,
+                    session_id: 1,
+                },
+                service_name: "MioCubeHostService".to_owned(),
+                leases: leases.clone(),
+                active_session_rx: rx,
+                shutdown: CancellationToken::new(),
+                session_cancel: CancellationToken::new(),
+                handshake_timeout: Duration::from_millis(40),
+                write_timeout: Duration::from_secs(2),
+            },
+            || Some(1),
+        )
+        .await;
+        assert!(matches!(result, Err(IpcError::Timeout(_))));
+        assert_eq!(leases.total_lease_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn server_enforces_role_allowlist_and_server_owned_companion_identity() {
+        // UserCompanion: server registers kernel identity, allows StreamInputSuspension,
+        // rejects caller-supplied UserCompanion lease, and rejects Agent-only StartupRecoveryReport.
+        let (mut client, server) = tokio::io::duplex(16 * 1024);
+        let leases = LeaseRegistry::new();
+        let (_tx, rx) = watch::channel(Some(1));
+        let server_task = tokio::spawn(serve_ipc_connection(
+            server,
+            ConnectionServeConfig {
+                role: PipeRole::UserCompanion,
+                client: ValidatedPipeClient {
+                    pid: 4321,
+                    session_id: 1,
+                },
+                service_name: "MioCubeHostService".to_owned(),
+                leases: leases.clone(),
+                active_session_rx: rx.clone(),
+                shutdown: CancellationToken::new(),
+                session_cancel: CancellationToken::new(),
+                handshake_timeout: Duration::from_secs(2),
+                write_timeout: Duration::from_secs(2),
+            },
+            || Some(1),
+        ));
+
+        // Client claims spoofed PID/session in Hello; server MUST ignore it and use kernel identity (4321, 1).
+        write_control(
+            &mut client,
+            &ControlMessage::Hello {
+                role: PipeRole::UserCompanion,
+                pid: 9999,
+                session_id: 99,
+                protocol_version: IPC_VERSION,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_control(&mut client).await.unwrap(),
+            ControlMessage::Welcome { .. }
+        ));
+        assert_eq!(leases.active_user_companion(), Some((4321, 1)));
+
+        // Caller-supplied UserCompanion lease MUST be rejected.
+        write_control(
+            &mut client,
+            &ControlMessage::AcquireLease {
+                lease: LeaseKind::UserCompanion {
+                    pid: 8888,
+                    session_id: 2,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        match read_control(&mut client).await.unwrap() {
+            ControlMessage::LeaseAck {
+                acquired, message, ..
+            } => {
+                assert!(!acquired);
+                assert!(message.is_some());
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert_eq!(leases.active_user_companion(), Some((4321, 1)));
+
+        // StreamInputSuspension is allowed.
+        let peer = [0x42; 32];
+        write_control(
+            &mut client,
+            &ControlMessage::AcquireLease {
+                lease: LeaseKind::StreamInputSuspension { peer },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_control(&mut client).await.unwrap(),
+            ControlMessage::LeaseAck { acquired: true, .. }
+        ));
+        assert!(leases.is_input_suspended_for(&peer));
+
+        // Agent-only StartupRecoveryReport sent by UserCompanion closes connection with ProtocolViolation.
+        write_control(
+            &mut client,
+            &ControlMessage::StartupRecoveryReport {
+                interactive_available: true,
+                display_modes_restored: 0,
+                display_error: None,
+                audio_mute_restored: false,
+                audio_error: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_control(&mut client).await.unwrap(),
+            ControlMessage::Shutdown { .. }
+        ));
+        assert!(matches!(
+            server_task.await.unwrap(),
+            Err(IpcError::ProtocolViolation(_))
+        ));
+        // All leases released automatically on disconnect.
+        assert_eq!(leases.total_lease_count(), 0);
+        assert_eq!(leases.active_user_companion(), None);
+        assert!(!leases.is_input_suspended_for(&peer));
+
+        // Agent role: accepts StartupRecoveryReport, rejects AcquireLease.
+        let (mut agent_client, agent_server) = tokio::io::duplex(16 * 1024);
+        let agent_task = tokio::spawn(serve_ipc_connection(
+            agent_server,
+            ConnectionServeConfig {
+                role: PipeRole::Agent,
+                client: ValidatedPipeClient {
+                    pid: 7000,
+                    session_id: 1,
+                },
+                service_name: "MioCubeHostService".to_owned(),
+                leases: leases.clone(),
+                active_session_rx: rx,
+                shutdown: CancellationToken::new(),
+                session_cancel: CancellationToken::new(),
+                handshake_timeout: Duration::from_secs(2),
+                write_timeout: Duration::from_secs(2),
+            },
+            || Some(1),
+        ));
+        write_control(
+            &mut agent_client,
+            &ControlMessage::Hello {
+                role: PipeRole::Agent,
+                pid: 7000,
+                session_id: 1,
+                protocol_version: IPC_VERSION,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_control(&mut agent_client).await.unwrap(),
+            ControlMessage::Welcome { .. }
+        ));
+        write_control(
+            &mut agent_client,
+            &ControlMessage::StartupRecoveryReport {
+                interactive_available: true,
+                display_modes_restored: 1,
+                display_error: None,
+                audio_mute_restored: false,
+                audio_error: None,
+            },
+        )
+        .await
+        .unwrap();
+        write_control(
+            &mut agent_client,
+            &ControlMessage::AcquireLease {
+                lease: LeaseKind::StreamInputSuspension { peer },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_control(&mut agent_client).await.unwrap(),
+            ControlMessage::Shutdown { .. }
+        ));
+        assert!(matches!(
+            agent_task.await.unwrap(),
+            Err(IpcError::ProtocolViolation(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn session_revocation_cancels_companion_and_releases_leases_atomically() {
+        let (mut client, server) = tokio::io::duplex(16 * 1024);
+        let leases = LeaseRegistry::new();
+        let peer = [0x99; 32];
+        let (_tx, rx) = watch::channel(Some(1));
+        let session_cancel = CancellationToken::new();
+
+        let server_task = tokio::spawn(serve_ipc_connection(
+            server,
+            ConnectionServeConfig {
+                role: PipeRole::UserCompanion,
+                client: ValidatedPipeClient {
+                    pid: 5555,
+                    session_id: 1,
+                },
+                service_name: "MioCubeHostService".to_owned(),
+                leases: leases.clone(),
+                active_session_rx: rx,
+                shutdown: CancellationToken::new(),
+                session_cancel: session_cancel.clone(),
+                handshake_timeout: Duration::from_secs(2),
+                write_timeout: Duration::from_secs(2),
+            },
+            || Some(1),
+        ));
+
+        write_control(
+            &mut client,
+            &ControlMessage::Hello {
+                role: PipeRole::UserCompanion,
+                pid: 5555,
+                session_id: 1,
+                protocol_version: IPC_VERSION,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_control(&mut client).await.unwrap(),
+            ControlMessage::Welcome { .. }
+        ));
+        write_control(
+            &mut client,
+            &ControlMessage::AcquireLease {
+                lease: LeaseKind::StreamInputSuspension { peer },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_control(&mut client).await.unwrap(),
+            ControlMessage::LeaseAck { acquired: true, .. }
+        ));
+        assert_eq!(leases.active_user_companion(), Some((5555, 1)));
+        assert!(leases.is_input_suspended_for(&peer));
+
+        // Simulate console switch / logoff revoking all active UserCompanion connections.
+        session_cancel.cancel();
+
+        let notice = read_control(&mut client).await.unwrap();
+        assert!(matches!(
+            notice,
+            ControlMessage::Shutdown {
+                reason: Some(ref r)
+            } if r == "console_session_revoked"
+        ));
+        server_task.await.unwrap().unwrap();
+        assert_eq!(leases.total_lease_count(), 0);
+        assert_eq!(leases.active_user_companion(), None);
+        assert!(!leases.is_input_suspended_for(&peer));
+    }
+}

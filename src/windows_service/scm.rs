@@ -1,0 +1,1810 @@
+//! Windows SCM lifecycle, registry policy/autostart setup, Session N `SYSTEM`
+//! Desktop agent spawning (with kill-on-close Job Object ownership),
+//! `SendSAS(FALSE)`, and hardened T1 service/agent runtime loops.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    ffi::c_void,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
+use windows::{
+    Win32::{
+        Foundation::{
+            CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, ERROR_FILE_NOT_FOUND,
+            ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
+            ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_SPECIFIC_ERROR, FreeLibrary, HANDLE, NO_ERROR,
+            WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
+        Security::{
+            DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TOKEN_ACCESS_MASK,
+            TokenPrimary, TokenSessionId,
+        },
+        System::{
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
+            },
+            LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+            Registry::{
+                HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
+                REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
+                RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+            },
+            RemoteDesktop::{
+                ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSSESSION_NOTIFICATION,
+            },
+            Services::{
+                ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
+                CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+                RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE,
+                SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SERVICE_ACCEPT_POWEREVENT,
+                SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
+                SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS,
+                SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_INTERROGATE,
+                SERVICE_CONTROL_POWEREVENT, SERVICE_CONTROL_SESSIONCHANGE,
+                SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL,
+                SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS,
+                SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
+                SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOP,
+                SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
+                SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
+            },
+            StationsAndDesktops::{
+                CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, OpenInputDesktop,
+            },
+            SystemServices::MAXIMUM_ALLOWED,
+            Threading::{
+                CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+                CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, INFINITE,
+                OpenProcessToken, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW,
+                TerminateProcess, WaitForSingleObject,
+            },
+        },
+        UI::WindowsAndMessaging::{
+            WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
+            WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
+        },
+    },
+    core::{BOOL, PCWSTR, PWSTR, s, w},
+};
+
+use super::{
+    config::{ServiceConfig, strip_verbatim_prefix, validate_production_install_path},
+    ipc::{
+        ConnectionServeConfig, ControlMessage, FrameReader, HANDSHAKE_TIMEOUT,
+        HardenedPipeListener, IPC_VERSION, IpcFrame, PipeRole, WRITE_TIMEOUT,
+        connect_named_pipe_with_retry, serve_ipc_connection, write_control_with_timeout,
+    },
+    leases::LeaseRegistry,
+    supervisor::{
+        SessionSupervisor, SupervisorCommand, SupervisorEvent, normalize_console_session,
+    },
+};
+
+const DELETE_RIGHT: u32 = 0x0001_0000;
+const UNINSTALL_STOP_TIMEOUT: Duration = Duration::from_secs(15);
+const UNINSTALL_STOP_POLL: Duration = Duration::from_millis(150);
+const AGENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const AGENT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+const AGENT_TERMINATE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const SERVICE_SPECIFIC_FATAL_EXIT_CODE: u32 = 1;
+const POLICY_SYSTEM_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+const SOFTWARE_SAS_VALUE: &str = "SoftwareSASGeneration";
+const RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE_NAME: &str = "MioCube";
+
+type ServiceRuntimeFn = Box<
+    dyn FnOnce(
+            ServiceConfig,
+            mpsc::UnboundedReceiver<SupervisorEvent>,
+            ServiceStatusReporter,
+        ) -> Result<(), String>
+        + Send,
+>;
+
+/// Cloneable SCM status reporter passed to the service runtime so
+/// `SERVICE_RUNNING` is published only after all local IPC listeners bind and
+/// `SERVICE_STOP_PENDING` publishes incrementing `dwCheckPoint` values during
+/// agent teardown.
+#[derive(Clone)]
+pub struct ServiceStatusReporter {
+    status_handle: SERVICE_STATUS_HANDLE,
+    checkpoint: Arc<AtomicU32>,
+}
+
+// SAFETY: `SERVICE_STATUS_HANDLE` is an opaque SCM token safe to pass to `SetServiceStatus`
+// from any thread during the service lifetime.
+unsafe impl Send for ServiceStatusReporter {}
+unsafe impl Sync for ServiceStatusReporter {}
+
+impl ServiceStatusReporter {
+    fn new(status_handle: SERVICE_STATUS_HANDLE) -> Self {
+        Self {
+            status_handle,
+            checkpoint: Arc::new(AtomicU32::new(1)),
+        }
+    }
+
+    pub fn report_start_pending(&self, wait_hint_ms: u32) {
+        let cp = self.checkpoint.fetch_add(1, Ordering::Relaxed);
+        report_service_status(
+            self.status_handle,
+            SERVICE_START_PENDING,
+            0,
+            NO_ERROR.0,
+            0,
+            cp,
+            wait_hint_ms,
+        );
+    }
+
+    pub fn report_running(&self) {
+        let accepted = SERVICE_ACCEPT_STOP
+            | SERVICE_ACCEPT_SHUTDOWN
+            | SERVICE_ACCEPT_SESSIONCHANGE
+            | SERVICE_ACCEPT_POWEREVENT;
+        report_service_status(
+            self.status_handle,
+            SERVICE_RUNNING,
+            accepted,
+            NO_ERROR.0,
+            0,
+            0,
+            0,
+        );
+    }
+
+    pub fn report_stop_pending(&self, wait_hint_ms: u32) {
+        let cp = self.checkpoint.fetch_add(1, Ordering::Relaxed);
+        report_service_status(
+            self.status_handle,
+            SERVICE_STOP_PENDING,
+            0,
+            NO_ERROR.0,
+            0,
+            cp,
+            wait_hint_ms,
+        );
+    }
+
+    fn report_stopped(&self, ok: bool) {
+        let (win32_code, specific_code) = if ok {
+            (NO_ERROR.0, 0)
+        } else {
+            (
+                ERROR_SERVICE_SPECIFIC_ERROR.0,
+                SERVICE_SPECIFIC_FATAL_EXIT_CODE,
+            )
+        };
+        report_service_status(
+            self.status_handle,
+            SERVICE_STOPPED,
+            0,
+            win32_code,
+            specific_code,
+            0,
+            0,
+        );
+    }
+}
+
+struct ServiceBootstrap {
+    config: ServiceConfig,
+    runtime_fn: ServiceRuntimeFn,
+    result_tx: std::sync::mpsc::Sender<Result<(), String>>,
+}
+
+struct HandlerState {
+    reporter: ServiceStatusReporter,
+    event_tx: mpsc::UnboundedSender<SupervisorEvent>,
+}
+
+static SERVICE_BOOTSTRAP: Mutex<Option<ServiceBootstrap>> = Mutex::new(None);
+static ACTIVE_HANDLER: Mutex<Option<Arc<HandlerState>>> = Mutex::new(None);
+
+struct ScHandleGuard(SC_HANDLE);
+
+impl Drop for ScHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an open SCM or service handle owned exclusively by this guard.
+            unsafe {
+                let _ = CloseServiceHandle(self.0);
+            }
+        }
+    }
+}
+
+struct HandleGuard(HANDLE);
+
+// SAFETY: Win32 kernel object handles (process/token/job handles) are thread-safe to
+// transfer across threads and close once when the last owner drops.
+unsafe impl Send for HandleGuard {}
+unsafe impl Sync for HandleGuard {}
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is a valid kernel handle owned exclusively by this guard.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an open HKEY owned exclusively by this guard.
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+/// Handle and metadata for a Session N `SYSTEM` Desktop agent process spawned
+/// by the Host service. Retains the original Win32 process handle so the
+/// supervisor never reopens a process by recycled PID.
+pub struct SpawnedAgentProcess {
+    pub pid: u32,
+    pub session_id: u32,
+    pub started_at: Instant,
+    handle: Arc<HandleGuard>,
+}
+
+impl SpawnedAgentProcess {
+    /// Returns a shared handle reference for deterministic termination and wait.
+    fn shared_handle(&self) -> Arc<HandleGuard> {
+        Arc::clone(&self.handle)
+    }
+
+    /// Blocks until the agent process exits and returns its Win32 exit code.
+    pub fn wait_for_exit(self) -> (u32, Duration) {
+        let handle = self.handle.0;
+        // SAFETY: `handle` stays alive via `self.handle` for `WaitForSingleObject`
+        // and `GetExitCodeProcess`.
+        unsafe {
+            let _ = WaitForSingleObject(handle, INFINITE);
+            let mut exit_code = 0u32;
+            let _ = GetExitCodeProcess(handle, &mut exit_code);
+            (exit_code, self.started_at.elapsed())
+        }
+    }
+}
+
+struct TrackedAgent {
+    pid: u32,
+    handle: Arc<HandleGuard>,
+    /// Dedicated per-generation kill-on-close Job Object. Windows pins a Job
+    /// Object to the Terminal Services session of its first assigned process,
+    /// so every spawned generation must own its own job to support migration.
+    _job: Arc<HandleGuard>,
+}
+
+fn encode_wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(Some(0)).collect()
+}
+
+fn append_durable_service_log(logs_dir: &Path, level: &str, message: &str) {
+    use std::{io::Write, time::SystemTime};
+
+    let millis = SystemTime::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_millis();
+    let path = logs_dir.join(format!("service-runtime-{}.log", std::process::id()));
+    let line = format!("[ts={millis} pid={} level={level}] {message}\n", std::process::id());
+    let _ = fs::create_dir_all(logs_dir)
+        .and_then(|()| fs::OpenOptions::new().create(true).append(true).open(path))
+        .and_then(|mut file| file.write_all(line.as_bytes()));
+}
+
+fn allowed_production_install_roots() -> Vec<(&'static str, PathBuf)> {
+    const VARS: [&str; 2] = ["ProgramFiles", "ProgramFiles(x86)"];
+    VARS.iter()
+        .filter_map(|&var| {
+            std::env::var_os(var)
+                .filter(|v| !v.is_empty())
+                .map(|v| (var, PathBuf::from(v)))
+        })
+        .collect()
+}
+
+fn create_kill_on_close_job() -> Result<Arc<HandleGuard>, String> {
+    // SAFETY: Creates an unnamed Win32 Job Object owned by the returned HandleGuard.
+    let job = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
+        .map(HandleGuard)
+        .map_err(|err| format!("CreateJobObjectW failed: {err}"))?;
+
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+    // SAFETY: `info` is a properly initialized `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`
+    // struct with matching byte length.
+    unsafe {
+        SetInformationJobObject(
+            job.0,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    }
+    .map_err(|err| format!("SetInformationJobObject(KILL_ON_JOB_CLOSE) failed: {err}"))?;
+
+    Ok(Arc::new(job))
+}
+
+/// Installs or updates the MioCube Windows Host service in SCM, sets automatic
+/// crash recovery actions, enables `SoftwareSASGeneration` if disabled, and
+/// registers the machine-wide tray autostart entry for default installations.
+pub fn install_service(exe_path: &Path, config: &ServiceConfig) -> Result<(), String> {
+    let canonical_raw = fs::canonicalize(exe_path).map_err(|err| {
+        format!(
+            "failed to canonicalize service executable '{}': {err}",
+            exe_path.display()
+        )
+    })?;
+    let clean_exe = strip_verbatim_prefix(&canonical_raw);
+    if !config.is_custom_service_name() {
+        let allowed = allowed_production_install_roots();
+        validate_production_install_path(&clean_exe, &allowed)?;
+    }
+
+    let _ = fs::create_dir_all(config.logs_dir());
+
+    // SAFETY: Null machine/database selects the local active SCM database.
+    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
+        .map(ScHandleGuard)
+        .map_err(|err| format!("OpenSCManagerW failed: {err}"))?;
+
+    let wide_name = encode_wide(&config.service_name);
+    let wide_display = encode_wide(&config.display_name());
+    let wide_bin = encode_wide(&config.service_command_line(&clean_exe));
+    let wide_account = encode_wide("LocalSystem");
+
+    // SAFETY: All PCWSTR pointers refer to NUL-terminated UTF-16 buffers alive across the call.
+    let service = match unsafe {
+        CreateServiceW(
+            scm.0,
+            PCWSTR(wide_name.as_ptr()),
+            PCWSTR(wide_display.as_ptr()),
+            SERVICE_ALL_ACCESS,
+            SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_AUTO_START,
+            SERVICE_ERROR_NORMAL,
+            PCWSTR(wide_bin.as_ptr()),
+            PCWSTR::null(),
+            None,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            PCWSTR::null(),
+        )
+    } {
+        Ok(handle) => ScHandleGuard(handle),
+        Err(err) if err.code() == ERROR_SERVICE_EXISTS.to_hresult() => {
+            // SAFETY: Service already exists; open with full access and update its config.
+            let existing =
+                unsafe { OpenServiceW(scm.0, PCWSTR(wide_name.as_ptr()), SERVICE_ALL_ACCESS) }
+                    .map(ScHandleGuard)
+                    .map_err(|open_err| format!("OpenServiceW failed: {open_err}"))?;
+            // SAFETY: All PCWSTR buffers remain valid through ChangeServiceConfigW.
+            unsafe {
+                ChangeServiceConfigW(
+                    existing.0,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL,
+                    PCWSTR(wide_bin.as_ptr()),
+                    PCWSTR::null(),
+                    None,
+                    PCWSTR::null(),
+                    PCWSTR(wide_account.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR(wide_display.as_ptr()),
+                )
+            }
+            .map_err(|cfg_err| format!("ChangeServiceConfigW failed: {cfg_err}"))?;
+            existing
+        }
+        Err(err) => return Err(format!("CreateServiceW failed: {err}")),
+    };
+
+    configure_failure_actions(service.0)?;
+    ensure_software_sas_policy()?;
+    if !config.is_custom_service_name() {
+        register_tray_autostart(&clean_exe)?;
+    }
+    Ok(())
+}
+
+fn configure_failure_actions(service: SC_HANDLE) -> Result<(), String> {
+    let mut actions = [
+        SC_ACTION {
+            Type: SC_ACTION_RESTART,
+            Delay: 2_000,
+        },
+        SC_ACTION {
+            Type: SC_ACTION_RESTART,
+            Delay: 5_000,
+        },
+        SC_ACTION {
+            Type: SC_ACTION_RESTART,
+            Delay: 10_000,
+        },
+    ];
+    let failure_actions = SERVICE_FAILURE_ACTIONSW {
+        dwResetPeriod: 300,
+        lpRebootMsg: PWSTR::null(),
+        lpCommand: PWSTR::null(),
+        cActions: actions.len() as u32,
+        lpsaActions: actions.as_mut_ptr(),
+    };
+    // SAFETY: `failure_actions` and its `actions` slice remain valid throughout the call.
+    unsafe {
+        ChangeServiceConfig2W(
+            service,
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            Some((&failure_actions as *const SERVICE_FAILURE_ACTIONSW).cast::<c_void>()),
+        )
+    }
+    .map_err(|err| format!("ChangeServiceConfig2W(FAILURE_ACTIONS) failed: {err}"))?;
+
+    let flag = SERVICE_FAILURE_ACTIONS_FLAG {
+        fFailureActionsOnNonCrashFailures: BOOL(1),
+    };
+    // SAFETY: `flag` is a valid SERVICE_FAILURE_ACTIONS_FLAG pointer for this call.
+    unsafe {
+        ChangeServiceConfig2W(
+            service,
+            SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+            Some((&flag as *const SERVICE_FAILURE_ACTIONS_FLAG).cast::<c_void>()),
+        )
+    }
+    .map_err(|err| format!("ChangeServiceConfig2W(FAILURE_ACTIONS_FLAG) failed: {err}"))?;
+
+    Ok(())
+}
+
+fn query_software_sas_policy() -> Result<Option<u32>, String> {
+    let subkey = encode_wide(POLICY_SYSTEM_KEY);
+    let value_name = encode_wide(SOFTWARE_SAS_VALUE);
+    let mut hkey = HKEY::default();
+    // SAFETY: `subkey` is NUL-terminated UTF-16; returned key is wrapped in RegKeyGuard.
+    let open_err = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+    };
+    if open_err == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if open_err != NO_ERROR {
+        return Err(format!(
+            "RegOpenKeyExW({POLICY_SYSTEM_KEY}) failed: error {}",
+            open_err.0
+        ));
+    }
+    let key = RegKeyGuard(hkey);
+
+    let mut reg_type = REG_VALUE_TYPE::default();
+    let mut buf = [0u8; 4];
+    let mut buf_len = buf.len() as u32;
+    // SAFETY: `buf` is a 4-byte writable buffer with `buf_len` matching its size.
+    let query_err = unsafe {
+        RegQueryValueExW(
+            key.0,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut buf_len),
+        )
+    };
+    if query_err == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if query_err != NO_ERROR {
+        return Err(format!(
+            "RegQueryValueExW({SOFTWARE_SAS_VALUE}) failed: error {}",
+            query_err.0
+        ));
+    }
+    if reg_type == REG_DWORD && buf_len == 4 {
+        Ok(Some(u32::from_le_bytes(buf)))
+    } else {
+        Err(format!(
+            "HKLM\\{POLICY_SYSTEM_KEY}\\{SOFTWARE_SAS_VALUE} has unexpected registry type {} (len={buf_len})",
+            reg_type.0
+        ))
+    }
+}
+
+fn ensure_software_sas_policy() -> Result<(), String> {
+    match query_software_sas_policy()? {
+        Some(1 | 3) => return Ok(()),
+        Some(_) | None => {}
+    }
+
+    let subkey = encode_wide(POLICY_SYSTEM_KEY);
+    let value_name = encode_wide(SOFTWARE_SAS_VALUE);
+    let mut hkey = HKEY::default();
+    // SAFETY: `subkey` is NUL-terminated UTF-16; returned key is closed by RegKeyGuard.
+    let err = unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if err != NO_ERROR {
+        return Err(format!(
+            "RegCreateKeyExW({POLICY_SYSTEM_KEY}) failed: error {}",
+            err.0
+        ));
+    }
+    let key = RegKeyGuard(hkey);
+    let value = 1u32.to_le_bytes();
+    // SAFETY: `value` holds a 4-byte little-endian REG_DWORD.
+    let set_err = unsafe {
+        RegSetValueExW(
+            key.0,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            REG_DWORD,
+            Some(&value),
+        )
+    };
+    if set_err != NO_ERROR {
+        return Err(format!(
+            "RegSetValueExW({SOFTWARE_SAS_VALUE}) failed: error {}",
+            set_err.0
+        ));
+    }
+    Ok(())
+}
+
+fn register_tray_autostart(exe_path: &Path) -> Result<(), String> {
+    let subkey = encode_wide(RUN_KEY);
+    let value_name = encode_wide(RUN_VALUE_NAME);
+    let wide_cmd = encode_wide(&ServiceConfig::tray_autostart_command_line(exe_path));
+    let mut hkey = HKEY::default();
+    // SAFETY: `subkey` is NUL-terminated UTF-16; returned key is closed by RegKeyGuard.
+    let err = unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if err != NO_ERROR {
+        return Err(format!("RegCreateKeyExW({RUN_KEY}) failed: error {}", err.0));
+    }
+    let key = RegKeyGuard(hkey);
+    let bytes: Vec<u8> = wide_cmd.iter().flat_map(|u| u.to_le_bytes()).collect();
+    // SAFETY: `bytes` contains NUL-terminated UTF-16LE bytes for REG_SZ.
+    let set_err = unsafe {
+        RegSetValueExW(
+            key.0,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            REG_SZ,
+            Some(&bytes),
+        )
+    };
+    if set_err != NO_ERROR {
+        return Err(format!(
+            "RegSetValueExW({RUN_VALUE_NAME}) failed: error {}",
+            set_err.0
+        ));
+    }
+    Ok(())
+}
+
+fn remove_tray_autostart() -> Result<(), String> {
+    let subkey = encode_wide(RUN_KEY);
+    let value_name = encode_wide(RUN_VALUE_NAME);
+    let mut hkey = HKEY::default();
+    // SAFETY: `subkey` is NUL-terminated UTF-16; returned key is closed by RegKeyGuard.
+    let open_err = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if open_err == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    if open_err != NO_ERROR {
+        return Err(format!(
+            "RegOpenKeyExW({RUN_KEY}) failed: error {}",
+            open_err.0
+        ));
+    }
+    let key = RegKeyGuard(hkey);
+    // SAFETY: `value_name` is NUL-terminated UTF-16.
+    let del_err = unsafe { RegDeleteValueW(key.0, PCWSTR(value_name.as_ptr())) };
+    if del_err != NO_ERROR && del_err != ERROR_FILE_NOT_FOUND {
+        return Err(format!(
+            "RegDeleteValueW({RUN_VALUE_NAME}) failed: error {}",
+            del_err.0
+        ));
+    }
+    Ok(())
+}
+
+/// Stops (waiting up to 15 seconds, gracefully handling already `STOP_PENDING`
+/// or `START_PENDING` states) and deletes the Windows Host service, and removes
+/// the machine-wide `Run\MioCube` entry for default installations.
+pub fn uninstall_service(config: &ServiceConfig) -> Result<(), String> {
+    // SAFETY: Opens local SCM database for service control and deletion.
+    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+        .map(ScHandleGuard)
+        .map_err(|err| format!("OpenSCManagerW failed: {err}"))?;
+
+    let wide_name = encode_wide(&config.service_name);
+    // SAFETY: `wide_name` is NUL-terminated UTF-16.
+    let service = match unsafe {
+        OpenServiceW(
+            scm.0,
+            PCWSTR(wide_name.as_ptr()),
+            SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE_RIGHT,
+        )
+    } {
+        Ok(handle) => Some(ScHandleGuard(handle)),
+        Err(err) if err.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => None,
+        Err(err) => return Err(format!("OpenServiceW failed: {err}")),
+    };
+
+    if let Some(service) = service {
+        let mut status = SERVICE_STATUS::default();
+        // SAFETY: `service.0` is an open service handle with SERVICE_QUERY_STATUS.
+        unsafe { QueryServiceStatus(service.0, &mut status) }
+            .map_err(|err| format!("QueryServiceStatus failed: {err}"))?;
+
+        let deadline = Instant::now() + UNINSTALL_STOP_TIMEOUT;
+        let mut stop_sent = false;
+        while status.dwCurrentState != SERVICE_STOPPED {
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "timed out waiting for service '{}' to stop (last state={})",
+                    config.service_name, status.dwCurrentState.0
+                ));
+            }
+            if status.dwCurrentState != SERVICE_STOP_PENDING
+                && status.dwCurrentState != SERVICE_START_PENDING
+                && !stop_sent
+            {
+                // SAFETY: Sends SERVICE_CONTROL_STOP once when service is in a stoppable state.
+                match unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } {
+                    Ok(()) => {
+                        stop_sent = true;
+                    }
+                    Err(err) if err.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult() => {
+                        break;
+                    }
+                    Err(err) if err.code() == ERROR_SERVICE_CANNOT_ACCEPT_CTRL.to_hresult() => {
+                        // Service transitioned to pending state concurrently; keep polling within deadline.
+                    }
+                    Err(err) => return Err(format!("ControlService(STOP) failed: {err}")),
+                }
+            }
+            if status.dwCurrentState == SERVICE_STOPPED {
+                break;
+            }
+            std::thread::sleep(UNINSTALL_STOP_POLL);
+            // SAFETY: Polling service status until SERVICE_STOPPED.
+            unsafe { QueryServiceStatus(service.0, &mut status) }
+                .map_err(|err| format!("QueryServiceStatus failed: {err}"))?;
+        }
+
+        // SAFETY: Service has stopped; mark for deletion in SCM.
+        unsafe { DeleteService(service.0) }
+            .map_err(|err| format!("DeleteService failed: {err}"))?;
+    }
+
+    if !config.is_custom_service_name() {
+        remove_tray_autostart()?;
+    }
+    Ok(())
+}
+
+/// Connects this process to the Windows Service Control Manager and runs
+/// `runtime_fn` inside the SCM `ServiceMain` lifecycle.
+pub fn run_service_dispatcher<F>(config: ServiceConfig, runtime_fn: F) -> Result<(), String>
+where
+    F: FnOnce(
+            ServiceConfig,
+            mpsc::UnboundedReceiver<SupervisorEvent>,
+            ServiceStatusReporter,
+        ) -> Result<(), String>
+        + Send
+        + 'static,
+{
+    let mut wide_name = encode_wide(&config.service_name);
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    {
+        let mut slot = SERVICE_BOOTSTRAP
+            .lock()
+            .expect("service bootstrap lock poisoned");
+        *slot = Some(ServiceBootstrap {
+            config,
+            runtime_fn: Box::new(runtime_fn),
+            result_tx,
+        });
+    }
+
+    let table = [
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: PWSTR(wide_name.as_mut_ptr()),
+            lpServiceProc: Some(service_main),
+        },
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: PWSTR::null(),
+            lpServiceProc: None,
+        },
+    ];
+
+    // SAFETY: `table` is properly NULL-terminated and `wide_name` stays alive until
+    // `StartServiceCtrlDispatcherW` returns after the service stops.
+    let dispatch_result = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
+    if let Err(err) = dispatch_result {
+        let mut slot = SERVICE_BOOTSTRAP
+            .lock()
+            .expect("service bootstrap lock poisoned");
+        let _ = slot.take();
+        return Err(format!("StartServiceCtrlDispatcherW failed: {err}"));
+    }
+
+    result_rx
+        .recv()
+        .unwrap_or_else(|_| Err("service runtime exited without reporting status".to_owned()))
+}
+
+fn report_service_status(
+    handle: SERVICE_STATUS_HANDLE,
+    state: SERVICE_STATUS_CURRENT_STATE,
+    controls_accepted: u32,
+    win32_exit_code: u32,
+    service_specific_exit_code: u32,
+    checkpoint: u32,
+    wait_hint_ms: u32,
+) {
+    let status = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: controls_accepted,
+        dwWin32ExitCode: win32_exit_code,
+        dwServiceSpecificExitCode: service_specific_exit_code,
+        dwCheckPoint: checkpoint,
+        dwWaitHint: wait_hint_ms,
+    };
+    // SAFETY: `handle` is the active handle returned by RegisterServiceCtrlHandlerExW.
+    unsafe {
+        let _ = SetServiceStatus(handle, &status);
+    }
+}
+
+unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
+    let bootstrap = {
+        let mut slot = SERVICE_BOOTSTRAP
+            .lock()
+            .expect("service bootstrap lock poisoned");
+        slot.take()
+    };
+    let Some(bootstrap) = bootstrap else {
+        return;
+    };
+
+    let wide_name = encode_wide(&bootstrap.config.service_name);
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+
+    // SAFETY: Registers `service_ctrl_handler_ex` with SCM for this service name.
+    let status_handle = match unsafe {
+        RegisterServiceCtrlHandlerExW(
+            PCWSTR(wide_name.as_ptr()),
+            Some(service_ctrl_handler_ex),
+            None,
+        )
+    } {
+        Ok(handle) => handle,
+        Err(err) => {
+            let _ = bootstrap
+                .result_tx
+                .send(Err(format!("RegisterServiceCtrlHandlerExW failed: {err}")));
+            return;
+        }
+    };
+
+    let reporter = ServiceStatusReporter::new(status_handle);
+    {
+        let mut active = ACTIVE_HANDLER
+            .lock()
+            .expect("active handler lock poisoned");
+        *active = Some(Arc::new(HandlerState {
+            reporter: reporter.clone(),
+            event_tx,
+        }));
+    }
+
+    // Remain in SERVICE_START_PENDING until the runtime finishes binding its pipes.
+    reporter.report_start_pending(10_000);
+
+    let logs_dir = bootstrap.config.logs_dir();
+    append_durable_service_log(
+        &logs_dir,
+        "INFO",
+        &format!(
+            "service_main starting service='{}' data_dir='{}'",
+            bootstrap.config.service_name,
+            bootstrap.config.data_dir.display()
+        ),
+    );
+
+    let runtime_result = (bootstrap.runtime_fn)(bootstrap.config, event_rx, reporter.clone());
+
+    reporter.report_stop_pending(5_000);
+
+    {
+        let mut active = ACTIVE_HANDLER
+            .lock()
+            .expect("active handler lock poisoned");
+        *active = None;
+    }
+
+    // Persist any fatal runtime reason BEFORE reporting SERVICE_STOPPED because SCM
+    // may terminate the service process immediately after SERVICE_STOPPED.
+    if let Err(err) = &runtime_result {
+        append_durable_service_log(&logs_dir, "ERROR", &format!("service fatal error: {err}"));
+    } else {
+        append_durable_service_log(&logs_dir, "INFO", "service stopped cleanly");
+    }
+
+    reporter.report_stopped(runtime_result.is_ok());
+    let _ = bootstrap.result_tx.send(runtime_result);
+}
+
+unsafe extern "system" fn service_ctrl_handler_ex(
+    control: u32,
+    event_type: u32,
+    event_data: *mut c_void,
+    _context: *mut c_void,
+) -> u32 {
+    let state = ACTIVE_HANDLER
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let Some(state) = state else {
+        return NO_ERROR.0;
+    };
+
+    match control {
+        SERVICE_CONTROL_INTERROGATE => NO_ERROR.0,
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            state.reporter.report_stop_pending(10_000);
+            let _ = state.event_tx.send(SupervisorEvent::StopRequested);
+            NO_ERROR.0
+        }
+        SERVICE_CONTROL_SESSIONCHANGE => {
+            let supported = matches!(
+                event_type,
+                WTS_CONSOLE_CONNECT
+                    | WTS_CONSOLE_DISCONNECT
+                    | WTS_SESSION_LOGON
+                    | WTS_SESSION_LOGOFF
+                    | WTS_SESSION_LOCK
+                    | WTS_SESSION_UNLOCK
+            );
+            if supported && !event_data.is_null() {
+                // SAFETY: SCM supplies a WTSSESSION_NOTIFICATION buffer for supported
+                // SERVICE_CONTROL_SESSIONCHANGE event types; we verify cbSize before reading.
+                let notif = unsafe { &*(event_data.cast::<WTSSESSION_NOTIFICATION>()) };
+                if notif.cbSize as usize >= size_of::<WTSSESSION_NOTIFICATION>() {
+                    let sid = notif.dwSessionId;
+                    let mapped = match event_type {
+                        WTS_CONSOLE_CONNECT => Some(SupervisorEvent::ConsoleConnect(sid)),
+                        WTS_CONSOLE_DISCONNECT => Some(SupervisorEvent::ConsoleDisconnect(sid)),
+                        WTS_SESSION_LOGON => Some(SupervisorEvent::SessionLogon(sid)),
+                        WTS_SESSION_LOGOFF => Some(SupervisorEvent::SessionLogoff(sid)),
+                        WTS_SESSION_LOCK => Some(SupervisorEvent::SessionLock(sid)),
+                        WTS_SESSION_UNLOCK => Some(SupervisorEvent::SessionUnlock(sid)),
+                        _ => None,
+                    };
+                    if let Some(event) = mapped {
+                        let _ = state.event_tx.send(event);
+                    }
+                }
+            }
+            NO_ERROR.0
+        }
+        SERVICE_CONTROL_POWEREVENT => NO_ERROR.0,
+        _ => ERROR_CALL_NOT_IMPLEMENTED.0,
+    }
+}
+
+/// Spawns the `NT AUTHORITY\SYSTEM` Desktop agent directly into `session_id`
+/// using the Win11-verified primary token duplication and `TokenSessionId`
+/// reassignment sequence.
+pub fn spawn_desktop_agent_in_session(
+    exe_path: &Path,
+    config: &ServiceConfig,
+    session_id: u32,
+) -> Result<SpawnedAgentProcess, String> {
+    spawn_desktop_agent_in_session_with_job(exe_path, config, session_id, None)
+}
+
+fn spawn_desktop_agent_in_session_with_job(
+    exe_path: &Path,
+    config: &ServiceConfig,
+    session_id: u32,
+    job: Option<HANDLE>,
+) -> Result<SpawnedAgentProcess, String> {
+    let mut raw_token = HANDLE::default();
+    // SAFETY: Opens the current LocalSystem service process token with MAXIMUM_ALLOWED.
+    unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ACCESS_MASK(MAXIMUM_ALLOWED),
+            &mut raw_token,
+        )
+    }
+    .map_err(|err| format!("OpenProcessToken failed: {err}"))?;
+    let token = HandleGuard(raw_token);
+
+    let mut raw_dup = HANDLE::default();
+    // SAFETY: Duplicates our SYSTEM token as a primary token suitable for CreateProcessAsUserW.
+    unsafe {
+        DuplicateTokenEx(
+            token.0,
+            TOKEN_ACCESS_MASK(MAXIMUM_ALLOWED),
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut raw_dup,
+        )
+    }
+    .map_err(|err| format!("DuplicateTokenEx failed: {err}"))?;
+    let dup_token = HandleGuard(raw_dup);
+
+    // SAFETY: `session_id` is a valid u32 buffer whose exact size is passed to SetTokenInformation.
+    unsafe {
+        SetTokenInformation(
+            dup_token.0,
+            TokenSessionId,
+            (&session_id as *const u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        )
+    }
+    .map_err(|err| format!("SetTokenInformation(TokenSessionId={session_id}) failed: {err}"))?;
+
+    let mut cmdline = encode_wide(&config.desktop_agent_command_line(exe_path));
+    let mut desktop = encode_wide(r"winsta0\default");
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: PWSTR(desktop.as_mut_ptr()),
+        ..Default::default()
+    };
+    let mut process_info = PROCESS_INFORMATION::default();
+    let creation_flags = if job.is_some() {
+        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED
+    } else {
+        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT
+    };
+
+    // SAFETY: `dup_token` is a primary token reassigned to `session_id`; `cmdline` and `desktop`
+    // are mutable NUL-terminated UTF-16 buffers valid for the duration of `CreateProcessAsUserW`.
+    unsafe {
+        CreateProcessAsUserW(
+            Some(dup_token.0),
+            PCWSTR::null(),
+            Some(PWSTR(cmdline.as_mut_ptr())),
+            None,
+            None,
+            false,
+            creation_flags,
+            None,
+            PCWSTR::null(),
+            &startup,
+            &mut process_info,
+        )
+    }
+    .map_err(|err| format!("CreateProcessAsUserW(session={session_id}) failed: {err}"))?;
+
+    let process_guard = HandleGuard(process_info.hProcess);
+    let thread_guard = HandleGuard(process_info.hThread);
+
+    if let Some(job_handle) = job {
+        // SAFETY: Assigns the suspended Desktop agent to its generation-scoped kill-on-close
+        // Job Object before its first instruction executes so it can never outlive a crashed service.
+        if let Err(err) = unsafe { AssignProcessToJobObject(job_handle, process_guard.0) } {
+            unsafe {
+                let _ = TerminateProcess(process_guard.0, 1);
+                let _ = WaitForSingleObject(
+                    process_guard.0,
+                    AGENT_TERMINATE_WAIT_TIMEOUT.as_millis() as u32,
+                );
+            }
+            return Err(format!(
+                "AssignProcessToJobObject(session={session_id}, pid={}) failed: {err}",
+                process_info.dwProcessId
+            ));
+        }
+        // SAFETY: Resumes the newly assigned primary thread; `u32::MAX` signals failure.
+        let prev_suspend = unsafe { ResumeThread(thread_guard.0) };
+        if prev_suspend == u32::MAX {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                let _ = TerminateProcess(process_guard.0, 1);
+                let _ = WaitForSingleObject(
+                    process_guard.0,
+                    AGENT_TERMINATE_WAIT_TIMEOUT.as_millis() as u32,
+                );
+            }
+            return Err(format!(
+                "ResumeThread(session={session_id}, pid={}) failed: {err}",
+                process_info.dwProcessId
+            ));
+        }
+    }
+
+    drop(thread_guard);
+
+    Ok(SpawnedAgentProcess {
+        pid: process_info.dwProcessId,
+        session_id,
+        started_at: Instant::now(),
+        handle: Arc::new(process_guard),
+    })
+}
+
+/// Triggers the Windows Secure Attention Sequence (`Ctrl+Alt+Del`) from the
+/// Session 0 `LocalSystem` Host service via `System32\sas.dll!SendSAS(FALSE)`.
+///
+/// Note: Win32 `SendSAS` returns `void`; returning `Ok(())` confirms that the
+/// policy check passed and the SAS request was issued to Windows, not that a
+/// secure desktop transition has completed.
+pub fn send_sas_as_service() -> Result<(), String> {
+    match query_software_sas_policy()? {
+        Some(policy) if (policy & 1) != 0 => {}
+        Some(policy) => {
+            return Err(format!(
+                "SendSAS blocked by Windows policy: HKLM\\{POLICY_SYSTEM_KEY}\\{SOFTWARE_SAS_VALUE}={policy} (expected 1 or 3)"
+            ));
+        }
+        None => {
+            return Err(format!(
+                "SendSAS blocked by Windows policy: HKLM\\{POLICY_SYSTEM_KEY}\\{SOFTWARE_SAS_VALUE} is not configured (expected 1 or 3)"
+            ));
+        }
+    }
+
+    // SAFETY: Loads `sas.dll` strictly from `%SystemRoot%\System32` via
+    // `LOAD_LIBRARY_SEARCH_SYSTEM32` to prevent DLL search-order hijacking.
+    let module = unsafe { LoadLibraryExW(w!("sas.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+        .map_err(|err| format!("LoadLibraryExW(sas.dll, SYSTEM32) failed: {err}"))?;
+
+    // SAFETY: Resolves the documented `VOID WINAPI SendSAS(BOOL AsUser)` export.
+    let proc = unsafe { GetProcAddress(module, s!("SendSAS")) };
+    let result = match proc {
+        Some(symbol) => {
+            // SAFETY: `SendSAS` in `sas.dll` has exact signature `extern "system" fn(BOOL)`.
+            let send_sas: unsafe extern "system" fn(BOOL) =
+                unsafe { std::mem::transmute(symbol) };
+            // SAFETY: Calling `SendSAS(FALSE)` from a LocalSystem service after verifying policy.
+            unsafe {
+                send_sas(BOOL(0));
+            }
+            Ok(())
+        }
+        None => Err("GetProcAddress(sas.dll, SendSAS) returned null".to_owned()),
+    };
+
+    // SAFETY: Releases the module handle obtained from LoadLibraryExW above.
+    unsafe {
+        let _ = FreeLibrary(module);
+    }
+    result
+}
+
+/// Runs the Session 0 Windows Host service under Windows SCM.
+pub fn run_host_service(config: ServiceConfig) -> Result<(), String> {
+    run_service_dispatcher(config, run_host_service_runtime)
+}
+
+fn run_host_service_runtime(
+    config: ServiceConfig,
+    event_rx: mpsc::UnboundedReceiver<SupervisorEvent>,
+    status_reporter: ServiceStatusReporter,
+) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .map_err(|err| format!("failed to build host service Tokio runtime: {err}"))?;
+    runtime.block_on(host_service_async_main(config, event_rx, status_reporter))
+}
+
+fn current_active_console_session() -> Option<u32> {
+    // SAFETY: `WTSGetActiveConsoleSessionId` takes no pointers and is always safe to call.
+    normalize_console_session(unsafe { WTSGetActiveConsoleSessionId() })
+}
+
+async fn host_service_async_main(
+    config: ServiceConfig,
+    mut scm_event_rx: mpsc::UnboundedReceiver<SupervisorEvent>,
+    status_reporter: ServiceStatusReporter,
+) -> Result<(), String> {
+    let logs_dir = config.logs_dir();
+    let exe_path = std::env::current_exe()
+        .map_err(|err| format!("failed to determine service executable path: {err}"))?;
+    let shutdown = CancellationToken::new();
+    let user_session_cancel = Arc::new(Mutex::new(CancellationToken::new()));
+    let leases = LeaseRegistry::new();
+    let (active_session_tx, active_session_rx) = watch::channel::<Option<u32>>(None);
+    let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<SupervisorEvent>();
+
+    // Bind BOTH hardened Named Pipe listeners BEFORE publishing SERVICE_RUNNING.
+    let agent_listener = HardenedPipeListener::bind(config.agent_pipe_name(), PipeRole::Agent)
+        .map_err(|err| {
+            format!(
+                "failed to bind agent pipe '{}': {err}",
+                config.agent_pipe_name()
+            )
+        })?;
+    let user_listener =
+        HardenedPipeListener::bind(config.user_pipe_name(), PipeRole::UserCompanion).map_err(
+            |err| {
+                format!(
+                    "failed to bind user pipe '{}': {err}",
+                    config.user_pipe_name()
+                )
+            },
+        )?;
+
+    let agent_task = tokio::spawn(run_pipe_accept_loop(
+        agent_listener,
+        config.service_name.clone(),
+        leases.clone(),
+        active_session_rx.clone(),
+        shutdown.clone(),
+        Arc::clone(&user_session_cancel),
+    ));
+    let user_task = tokio::spawn(run_pipe_accept_loop(
+        user_listener,
+        config.service_name.clone(),
+        leases.clone(),
+        active_session_rx.clone(),
+        shutdown.clone(),
+        Arc::clone(&user_session_cancel),
+    ));
+
+    // Only publish SERVICE_RUNNING now that both local IPC listeners are bound and accepting.
+    status_reporter.report_running();
+    append_durable_service_log(
+        &logs_dir,
+        "INFO",
+        &format!(
+            "SERVICE_RUNNING pipes bound agent='{}' user='{}'",
+            config.agent_pipe_name(),
+            config.user_pipe_name()
+        ),
+    );
+
+    let mut supervisor = SessionSupervisor::new();
+    let mut tracked_agents: HashMap<u64, TrackedAgent> = HashMap::new();
+    let mut restart_timer: Option<tokio::task::JoinHandle<()>> = None;
+
+    let initial_console = current_active_console_session();
+    let initial_cmds = supervisor.handle_event(SupervisorEvent::Started {
+        active_console_session: initial_console,
+    });
+    execute_supervisor_commands(
+        initial_cmds,
+        &mut supervisor,
+        &exe_path,
+        &config,
+        &active_session_tx,
+        &internal_tx,
+        &user_session_cancel,
+        &mut tracked_agents,
+        &mut restart_timer,
+    )
+    .await;
+
+    loop {
+        let next_event = tokio::select! {
+            ev = scm_event_rx.recv() => ev,
+            ev = internal_rx.recv() => ev,
+        };
+        let Some(event) = next_event else {
+            break;
+        };
+        let is_stop = matches!(event, SupervisorEvent::StopRequested);
+        let is_disconnect = matches!(event, SupervisorEvent::ConsoleDisconnect(_));
+        if let SupervisorEvent::AgentExited { generation, .. } = &event {
+            tracked_agents.remove(generation);
+        }
+
+        let mut cmds = supervisor.handle_event(event);
+        // Reconcile ConsoleDisconnect against live WTSGetActiveConsoleSessionId in case
+        // Windows fast-user-switching already attached a new console session.
+        if is_disconnect
+            && !supervisor.is_stopping()
+            && let Some(actual_sid) = current_active_console_session()
+            && supervisor.active_console_session() != Some(actual_sid)
+        {
+            cmds.extend(supervisor.handle_event(SupervisorEvent::ConsoleConnect(actual_sid)));
+        }
+
+        if is_stop {
+            // Close admission immediately before revoking connections and tearing down agents.
+            shutdown.cancel();
+            revoke_user_companions(&user_session_cancel, "service_stopping", true);
+            status_reporter.report_stop_pending(10_000);
+        }
+
+        execute_supervisor_commands(
+            cmds,
+            &mut supervisor,
+            &exe_path,
+            &config,
+            &active_session_tx,
+            &internal_tx,
+            &user_session_cancel,
+            &mut tracked_agents,
+            &mut restart_timer,
+        )
+        .await;
+        if is_stop {
+            break;
+        }
+    }
+
+    status_reporter.report_stop_pending(5_000);
+    if let Some(handle) = restart_timer.take() {
+        handle.abort();
+    }
+    shutdown.cancel();
+    revoke_user_companions(&user_session_cancel, "service_stopping", true);
+
+    let mut cleanup_errors: Vec<String> = Vec::new();
+    let remaining_gens: Vec<u64> = tracked_agents.keys().copied().collect();
+    for generation in remaining_gens {
+        if let Some(tracked) = tracked_agents.get(&generation) {
+            let pid = tracked.pid;
+            let handle = Arc::clone(&tracked.handle);
+            match terminate_and_wait_agent(pid, handle, AGENT_TERMINATE_WAIT_TIMEOUT).await {
+                Ok(()) => {
+                    tracked_agents.remove(&generation);
+                }
+                Err(err) => {
+                    append_durable_service_log(&logs_dir, "ERROR", &err);
+                    cleanup_errors.push(err);
+                }
+            }
+        }
+    }
+
+    status_reporter.report_stop_pending(3_000);
+    let _ = tokio::time::timeout(Duration::from_secs(2), agent_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), user_task).await;
+    if !cleanup_errors.is_empty() {
+        return Err(format!(
+            "Desktop agent teardown did not confirm clean exit: {}",
+            cleanup_errors.join("; ")
+        ));
+    }
+    Ok(())
+}
+
+fn revoke_user_companions(
+    slot: &Arc<Mutex<CancellationToken>>,
+    reason: &'static str,
+    close_permanently: bool,
+) {
+    let to_cancel = {
+        let mut guard = slot.lock().expect("user session cancel lock poisoned");
+        if close_permanently {
+            guard.clone()
+        } else {
+            std::mem::replace(&mut *guard, CancellationToken::new())
+        }
+    };
+    info!(
+        reason,
+        close_permanently, "revoking active UserCompanion IPC connections and leases"
+    );
+    to_cancel.cancel();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_supervisor_commands(
+    initial: Vec<SupervisorCommand>,
+    supervisor: &mut SessionSupervisor,
+    exe_path: &Path,
+    config: &ServiceConfig,
+    active_session_tx: &watch::Sender<Option<u32>>,
+    internal_tx: &mpsc::UnboundedSender<SupervisorEvent>,
+    user_session_cancel: &Arc<Mutex<CancellationToken>>,
+    tracked_agents: &mut HashMap<u64, TrackedAgent>,
+    restart_timer: &mut Option<tokio::task::JoinHandle<()>>,
+) {
+    let logs_dir = config.logs_dir();
+    let mut queue = VecDeque::from(initial);
+    while let Some(cmd) = queue.pop_front() {
+        match cmd {
+            SupervisorCommand::RevokeUserCompanions { reason } => {
+                revoke_user_companions(user_session_cancel, reason, supervisor.is_stopping());
+            }
+            SupervisorCommand::UpdateActiveConsoleSession(session) => {
+                let _ = active_session_tx.send(session);
+            }
+            SupervisorCommand::TerminateAgent { generation, pid } => {
+                if let Some(tracked) = tracked_agents.get(&generation) {
+                    let handle = Arc::clone(&tracked.handle);
+                    match terminate_and_wait_agent(
+                        tracked.pid,
+                        handle,
+                        AGENT_TERMINATE_WAIT_TIMEOUT,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            tracked_agents.remove(&generation);
+                        }
+                        Err(err) => {
+                            error!(generation, pid, %err, "failed to confirm Desktop agent exit");
+                            append_durable_service_log(&logs_dir, "ERROR", &err);
+                        }
+                    }
+                } else {
+                    warn!(
+                        generation,
+                        pid, "TerminateAgent requested for already-exited agent generation"
+                    );
+                }
+            }
+            SupervisorCommand::SpawnAgent {
+                generation,
+                session_id,
+            } => {
+                if let Some(handle) = restart_timer.take() {
+                    handle.abort();
+                }
+                if !tracked_agents.is_empty() {
+                    let err = format!(
+                        "refusing to spawn Desktop agent generation={generation} session={session_id} while {} previous agent handle(s) have not confirmed exit",
+                        tracked_agents.len()
+                    );
+                    error!(%err);
+                    append_durable_service_log(&logs_dir, "ERROR", &err);
+                    let follow_up = supervisor.record_agent_spawn_failed(generation, session_id);
+                    queue.extend(follow_up);
+                    continue;
+                }
+                let generation_job = match create_kill_on_close_job() {
+                    Ok(job) => job,
+                    Err(err) => {
+                        error!(generation, session_id, %err, "failed to create per-generation Job Object");
+                        append_durable_service_log(
+                            &logs_dir,
+                            "ERROR",
+                            &format!(
+                                "generation={generation} session={session_id} CreateJobObjectW failed: {err}"
+                            ),
+                        );
+                        let follow_up = supervisor.record_agent_spawn_failed(generation, session_id);
+                        queue.extend(follow_up);
+                        continue;
+                    }
+                };
+                match spawn_desktop_agent_in_session_with_job(
+                    exe_path,
+                    config,
+                    session_id,
+                    Some(generation_job.0),
+                ) {
+                    Ok(child) => {
+                        let pid = child.pid;
+                        info!(
+                            generation,
+                            session_id, pid, "spawned Session N SYSTEM Desktop agent"
+                        );
+                        append_durable_service_log(
+                            &logs_dir,
+                            "INFO",
+                            &format!(
+                                "spawned Desktop agent generation={generation} session={session_id} pid={pid}"
+                            ),
+                        );
+                        tracked_agents.insert(
+                            generation,
+                            TrackedAgent {
+                                pid,
+                                handle: child.shared_handle(),
+                                _job: generation_job,
+                            },
+                        );
+                        let follow_up = supervisor.record_agent_started(generation, session_id, pid);
+                        queue.extend(follow_up);
+                        let exit_tx = internal_tx.clone();
+                        std::thread::Builder::new()
+                            .name(format!("miocube-agent-wait-{generation}-{pid}"))
+                            .spawn(move || {
+                                let (exit_code, ran_for) = child.wait_for_exit();
+                                let _ = exit_tx.send(SupervisorEvent::AgentExited {
+                                    generation,
+                                    session_id,
+                                    pid,
+                                    exit_code,
+                                    ran_for,
+                                });
+                            })
+                            .ok();
+                    }
+                    Err(err) => {
+                        error!(generation, session_id, %err, "failed to spawn Desktop agent");
+                        append_durable_service_log(
+                            &logs_dir,
+                            "ERROR",
+                            &format!(
+                                "failed to spawn Desktop agent generation={generation} session={session_id}: {err}"
+                            ),
+                        );
+                        let follow_up = supervisor.record_agent_spawn_failed(generation, session_id);
+                        queue.extend(follow_up);
+                    }
+                }
+            }
+            SupervisorCommand::ScheduleRestart {
+                generation,
+                session_id,
+                delay,
+            } => {
+                if let Some(handle) = restart_timer.take() {
+                    handle.abort();
+                }
+                info!(
+                    generation,
+                    session_id,
+                    delay_ms = delay.as_millis() as u64,
+                    "scheduling Desktop agent restart"
+                );
+                let tx = internal_tx.clone();
+                *restart_timer = Some(tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = tx.send(SupervisorEvent::BackoffElapsed { generation });
+                }));
+            }
+        }
+    }
+}
+
+async fn terminate_and_wait_agent(
+    pid: u32,
+    handle: Arc<HandleGuard>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let wait_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+    let outcome = tokio::task::spawn_blocking(move || {
+        // SAFETY: `handle.0` is the original process handle returned by CreateProcessAsUserW,
+        // kept alive by `Arc<HandleGuard>` across TerminateProcess + WaitForSingleObject.
+        unsafe {
+            let term_res = TerminateProcess(handle.0, 0);
+            let wait = WaitForSingleObject(handle.0, wait_ms);
+            (term_res, wait)
+        }
+    })
+    .await
+    .map_err(|err| format!("Desktop agent termination waiter task failed for pid={pid}: {err}"))?;
+
+    match outcome {
+        (_, wait) if wait == WAIT_OBJECT_0 => {
+            info!(pid, "Desktop agent terminated and exited cleanly");
+            Ok(())
+        }
+        (Err(term_err), wait) => Err(format!(
+            "TerminateProcess failed for pid={pid} ({term_err}) and WaitForSingleObject returned 0x{:08x}",
+            wait.0
+        )),
+        (Ok(()), wait) if wait == WAIT_TIMEOUT => Err(format!(
+            "timed out after {wait_ms}ms waiting for terminated Desktop agent pid={pid} to exit"
+        )),
+        (Ok(()), other) => Err(format!(
+            "unexpected WaitForSingleObject result 0x{:08x} for Desktop agent pid={pid}",
+            other.0
+        )),
+    }
+}
+
+async fn run_pipe_accept_loop(
+    mut listener: HardenedPipeListener,
+    service_name: String,
+    leases: LeaseRegistry,
+    active_session_rx: watch::Receiver<Option<u32>>,
+    shutdown: CancellationToken,
+    user_session_cancel: Arc<Mutex<CancellationToken>>,
+) {
+    let role = listener.role();
+    loop {
+        let accepted = tokio::select! {
+            _ = shutdown.cancelled() => break,
+            res = listener.accept_validated(current_active_console_session) => res,
+        };
+        match accepted {
+            Ok((pipe, Ok(client))) => {
+                let svc = service_name.clone();
+                let reg = leases.clone();
+                let session_rx = active_session_rx.clone();
+                let cancel = shutdown.clone();
+                let session_cancel = match role {
+                    PipeRole::UserCompanion => user_session_cancel
+                        .lock()
+                        .expect("user session cancel lock poisoned")
+                        .clone(),
+                    PipeRole::Agent => CancellationToken::new(),
+                };
+                tokio::spawn(async move {
+                    if let Err(err) = serve_ipc_connection(
+                        pipe,
+                        ConnectionServeConfig {
+                            role,
+                            client,
+                            service_name: svc,
+                            leases: reg,
+                            active_session_rx: session_rx,
+                            shutdown: cancel,
+                            session_cancel,
+                            handshake_timeout: HANDSHAKE_TIMEOUT,
+                            write_timeout: WRITE_TIMEOUT,
+                        },
+                        current_active_console_session,
+                    )
+                    .await
+                    {
+                        warn!(
+                            ?role,
+                            pid = client.pid,
+                            session_id = client.session_id,
+                            %err,
+                            "local IPC connection closed with error"
+                        );
+                    }
+                });
+            }
+            Ok((_pipe, Err(err))) => {
+                warn!(?role, %err, "rejected unauthorized local IPC pipe client");
+            }
+            Err(err) => {
+                warn!(?role, %err, "local IPC pipe accept failed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+fn has_interactive_desktop() -> bool {
+    // SAFETY: Probes whether the current Session N process can open the active input desktop
+    // without switching desktops; closes the returned HDESK immediately.
+    match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) } {
+        Ok(desk) => {
+            unsafe {
+                let _ = CloseDesktop(desk);
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn run_session_n_startup_recovery(data_dir: &Path, session_id: u32) -> ControlMessage {
+    if session_id == 0 || !has_interactive_desktop() {
+        warn!(
+            session_id,
+            "interactive desktop unavailable during agent startup recovery; preserving persisted snapshots"
+        );
+        return ControlMessage::StartupRecoveryReport {
+            interactive_available: false,
+            display_modes_restored: 0,
+            display_error: Some("interactive desktop unavailable; snapshot preserved".to_owned()),
+            audio_mute_restored: false,
+            audio_error: None,
+        };
+    }
+
+    let (display_modes_restored, display_error) =
+        match crate::desktop_stream_experiment::recover_display_modes(data_dir) {
+            Ok(count) => {
+                if count > 0 {
+                    info!(count, "recovered persisted host display modes in Session N agent");
+                }
+                (count, None)
+            }
+            Err(err) => {
+                warn!(%err, "Session N display mode startup recovery failed");
+                (0, Some(err.to_string()))
+            }
+        };
+
+    let (audio_mute_restored, audio_error) =
+        match crate::desktop_stream_experiment::recover_host_audio_mute(data_dir) {
+            Ok(restored) => {
+                if restored {
+                    info!("recovered persisted host audio mute in Session N agent");
+                }
+                (restored, None)
+            }
+            Err(err) => {
+                warn!(%err, "Session N host audio mute startup recovery failed");
+                (false, Some(err.to_string()))
+            }
+        };
+
+    ControlMessage::StartupRecoveryReport {
+        interactive_available: true,
+        display_modes_restored,
+        display_error,
+        audio_mute_restored,
+        audio_error,
+    }
+}
+
+/// Runs the Session N `SYSTEM` Desktop agent T1 loop: connects to the Host
+/// service's `SYSTEM`-only pipe, completes the `Hello`/`Welcome` handshake,
+/// executes startup display/audio recovery inside the interactive Session N
+/// context (never Session 0), reports recovery status back to the Host service,
+/// and maintains a cancel-safe heartbeat until shutdown.
+pub fn run_desktop_agent(config: ServiceConfig) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|err| format!("failed to build desktop agent Tokio runtime: {err}"))?;
+    runtime.block_on(desktop_agent_async_main(config))
+}
+
+async fn desktop_agent_async_main(config: ServiceConfig) -> Result<(), String> {
+    let pid = std::process::id();
+    let mut session_id = 0u32;
+    // SAFETY: Queries the current process's Windows session ID.
+    unsafe {
+        ProcessIdToSessionId(pid, &mut session_id)
+            .map_err(|err| format!("ProcessIdToSessionId failed: {err}"))?;
+    }
+
+    let pipe_name = config.agent_pipe_name();
+    let mut pipe = connect_named_pipe_with_retry(&pipe_name, AGENT_CONNECT_TIMEOUT)
+        .await
+        .map_err(|err| format!("failed to connect to agent pipe '{pipe_name}': {err}"))?;
+    let mut reader = FrameReader::new();
+
+    write_control_with_timeout(
+        &mut pipe,
+        &ControlMessage::Hello {
+            role: PipeRole::Agent,
+            pid,
+            session_id,
+            protocol_version: IPC_VERSION,
+        },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .map_err(|err| format!("failed to send agent Hello: {err}"))?;
+
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, reader.read_frame(&mut pipe)).await {
+        Ok(Ok(IpcFrame::Control(ControlMessage::Welcome {
+            service_name,
+            service_pid,
+            active_console_session,
+            ..
+        }))) => {
+            info!(
+                %service_name,
+                service_pid,
+                ?active_console_session,
+                agent_pid = pid,
+                session_id,
+                "Desktop agent connected to Host service"
+            );
+        }
+        Ok(Ok(other)) => {
+            return Err(format!(
+                "unexpected handshake response from Host service: {other:?}"
+            ));
+        }
+        Ok(Err(err)) => {
+            return Err(format!("failed to read Host service Welcome: {err}"));
+        }
+        Err(_) => {
+            return Err("timed out waiting for Host service Welcome".to_owned());
+        }
+    }
+
+    // Execute startup display & audio recovery inside Session N SYSTEM context
+    // (no user login required) and report result back to Host service.
+    let recovery_dir = config.data_dir.clone();
+    let recovery_report = tokio::task::spawn_blocking(move || {
+        run_session_n_startup_recovery(&recovery_dir, session_id)
+    })
+    .await
+    .unwrap_or_else(|err| ControlMessage::StartupRecoveryReport {
+        interactive_available: false,
+        display_modes_restored: 0,
+        display_error: Some(format!("startup recovery task panicked: {err}")),
+        audio_mute_restored: false,
+        audio_error: None,
+    });
+    if let Err(err) = write_control_with_timeout(&mut pipe, &recovery_report, WRITE_TIMEOUT).await {
+        warn!(%err, "failed to deliver StartupRecoveryReport to Host service");
+    }
+
+    let mut heartbeat = tokio::time::interval(AGENT_HEARTBEAT_INTERVAL);
+    heartbeat.tick().await;
+    let mut seq = 1u64;
+
+    loop {
+        tokio::select! {
+            _ = heartbeat.tick() => {
+                if write_control_with_timeout(&mut pipe, &ControlMessage::Ping { seq }, WRITE_TIMEOUT)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                seq = seq.wrapping_add(1);
+            }
+            frame = reader.read_frame(&mut pipe) => {
+                match frame {
+                    Ok(IpcFrame::Control(ControlMessage::Ping { seq: peer_seq })) => {
+                        if write_control_with_timeout(
+                            &mut pipe,
+                            &ControlMessage::Pong { seq: peer_seq },
+                            WRITE_TIMEOUT,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(IpcFrame::Control(ControlMessage::Shutdown { .. })) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}

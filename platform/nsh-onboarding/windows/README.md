@@ -1,8 +1,12 @@
 # MioCube Windows sharing registration
 
-Build the Windows NSH host and `miocube_share_shell.dll` for x64. Embed
-`app.manifest` as the host's PE application manifest so direct launches have the
-same identity as system activation. Put both binaries in one deployment folder.
+Build the Windows NSH host and `miocube_share_shell.dll` for x64. Put both
+binaries in one deployment folder. Because `MioCube-Onboarding.exe` also runs as
+a `LocalSystem` Windows Service (ADR 0028), its PE `app.manifest` intentionally
+omits `<msix>` (Windows 11 AppModel refuses `LocalSystem` SCM launches of PE
+binaries declaring `<msix>` with `ERROR_ACCESS_DENIED`); system ShareTarget and
+modern Explorer context menu activation still receive package identity from
+`AppxManifest.xml`.
 
 For local development on Windows 10 build 19041 or later, with Developer Mode
 already enabled, run as the interactive user:

@@ -1,0 +1,44 @@
+//! Windows three-process host service architecture (ADR 0028).
+//!
+//! Pure-Rust configuration, versioned IPC framing, connection-scoped lease
+//! registry, and deterministic console-session supervision compile and test
+//! across all non-WASM targets. Windows OS adapters (SCM lifecycle, hardened
+//! Named Pipes with SDDL and session verification, Session N `SYSTEM` agent
+//! spawning, and `SendSAS`) live behind `#[cfg(windows)]`.
+
+pub mod config;
+pub mod ipc;
+pub mod leases;
+#[cfg(windows)]
+pub mod scm;
+pub mod supervisor;
+
+pub use config::{
+    DEFAULT_DATA_SUBDIR, DEFAULT_PROGRAM_DATA_FALLBACK, DEFAULT_SERVICE_NAME, ServiceConfig,
+    ServiceMode, sanitize_pipe_component, strip_verbatim_prefix, validate_production_install_path,
+    validate_service_name,
+};
+pub use ipc::{
+    AGENT_PIPE_SDDL, BinaryChannelKind, BinaryFrame, ConnectionServeConfig, ControlMessage,
+    FILE_CREATE_PIPE_INSTANCE_BIT, FRAME_HEADER_BYTES, FRAME_MAGIC, FrameKind, FrameReader,
+    HANDSHAKE_TIMEOUT, IPC_VERSION, IpcError, IpcFrame, MAX_FRAME_BYTES, PipeRole,
+    USER_COMPANION_IU_ACCESS_MASK, USER_COMPANION_PIPE_SDDL, ValidatedPipeClient, WRITE_TIMEOUT,
+    check_pipe_client_session, read_control, read_frame, read_raw_frame, serve_ipc_connection,
+    write_control, write_control_with_timeout, write_frame, write_raw_frame,
+};
+#[cfg(windows)]
+pub use ipc::{
+    HardenedPipeListener, connect_named_pipe_with_retry, create_hardened_named_pipe_server,
+    open_named_pipe_client, validate_pipe_client_session,
+};
+pub use leases::{ConnectionId, ConnectionLeaseGuard, LeaseKind, LeaseRegistry};
+#[cfg(windows)]
+pub use scm::{
+    ServiceStatusReporter, SpawnedAgentProcess, install_service, run_desktop_agent,
+    run_host_service, run_service_dispatcher, send_sas_as_service, spawn_desktop_agent_in_session,
+    uninstall_service,
+};
+pub use supervisor::{
+    BACKOFF_RESET_UPTIME, NO_CONSOLE_SESSION, RESTART_BACKOFF_SCHEDULE, SessionSupervisor,
+    SupervisorCommand, SupervisorEvent, normalize_console_session,
+};
