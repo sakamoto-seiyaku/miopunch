@@ -638,7 +638,7 @@ async fn client_serves_another_recovery_while_a_recipient_processes_history() {
     let mut history = vec![0; u32::from_be_bytes(len) as usize];
     receive_field(&exchange, &mut history).await.unwrap();
     let (_, originals): (Option<Hash>, Vec<(Vec<u8>, Option<Vec<u8>>)>) =
-        p2panda_core::cbor::decode_cbor(history.as_slice()).unwrap();
+        p2panda_core::cbor::decode_cbor_strict(history.as_slice()).unwrap();
     let mut auth = miopunch_native_probe::management_auth::ManagementAuth::new(original.anchor);
     for (header, body) in originals {
         auth.accept_record(&header, body.as_deref()).unwrap();

@@ -213,7 +213,7 @@ impl BrowserNetwork {
                 let bytes = exchange.recv_message(ControlMessageFormat::LengthPrefixed32 { maximum: MAX_BYTES })
                     .await.map_err(|_| error("replica transport failed"))?;
                 if bytes.is_empty() { return Err(rejected()); }
-                let mut manifest: Manifest = p2panda_core::cbor::decode_cbor(bytes.as_slice()).map_err(|_| rejected())?;
+                let mut manifest: Manifest = p2panda_core::cbor::decode_cbor_strict(bytes.as_slice()).map_err(|_| rejected())?;
                 let more = manifest.more;
                 if manifest.ids.len() > MAX_RECORDS { return Err(rejected()); }
                 let auth = self.saved.management_view()?.ok_or_else(rejected)?;

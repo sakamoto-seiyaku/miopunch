@@ -41,7 +41,7 @@ pub(crate) async fn read(
     };
     let name = if key == NAMED_DEVICE {
         let bytes = exchange.recv_message(NAME_FRAME).await?;
-        let name: DeviceName = p2panda_core::cbor::decode_cbor(bytes.as_slice())
+        let name: DeviceName = p2panda_core::cbor::decode_cbor_strict(bytes.as_slice())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         if name.device != applicant || !name.valid() {
             return Err(invalid());

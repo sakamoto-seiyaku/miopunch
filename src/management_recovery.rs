@@ -132,7 +132,7 @@ impl ManagementStore {
                 }
             };
             if let Some(tips) = row.try_get::<Option<&[u8]>, _>("tips")? {
-                proof.offered_tips.push(p2panda_core::cbor::decode_cbor(tips)?);
+                proof.offered_tips.push(p2panda_core::cbor::decode_cbor_strict(tips)?);
             }
         }
         Ok(proofs)

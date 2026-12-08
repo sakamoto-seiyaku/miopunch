@@ -8,7 +8,6 @@ use p2panda_store::logs::LogStore;
 use p2panda_store::operations::OperationStore;
 use p2panda_store::topics::TopicStore;
 use p2panda_store::{SqliteStore, Transaction, tx_unwrap};
-use p2panda_sync::manager::TopicSyncManager;
 use ractor::thread_local::ThreadLocalActorSpawner;
 use rand::rngs::SysRng;
 use rand::{RngExt, SeedableRng};
@@ -247,8 +246,6 @@ pub type TestExtensions = ();
 
 pub type TestLogId = u64;
 
-pub type TestTopicSyncManager = TopicSyncManager<Topic, SqliteStore, TestLogId, TestExtensions>;
-
 /// Client abstraction used in tests.
 ///
 /// Contains a private key, store and topic map, produces sessions for either log or topic sync
@@ -283,7 +280,7 @@ impl TestClient {
 
         tx_unwrap!(&self.store, {
             self.store
-                .insert_operation(&operation.hash, &operation, &log_id)
+                .insert_operation_tx(&operation.hash, &operation, &log_id)
                 .await
                 .unwrap();
         });
@@ -298,19 +295,13 @@ impl TestClient {
         log_id: u64,
     ) -> (Header<()>, Vec<u8>, Body) {
         let (header, header_bytes, body) = tx_unwrap!(&self.store, {
-            let (seq_num, backlink) = <SqliteStore as LogStore<
-                Operation<TestExtensions>,
-                VerifyingKey,
-                u64,
-                SeqNum,
-                p2panda_core::Hash,
-            >>::get_latest_entry_tx(
-                &self.store, &self.signing_key.verifying_key(), &log_id
-            )
-            .await
-            .unwrap()
-            .map(|operation| (operation.header.seq_num + 1, Some(operation.hash)))
-            .unwrap_or((0, None));
+            let (seq_num, backlink) = self
+                .store
+                .get_latest_entry_tx(&self.signing_key.verifying_key(), &log_id)
+                .await
+                .unwrap()
+                .map(|operation| (operation.header.seq_num + 1, Some(operation.hash)))
+                .unwrap_or((0, None));
 
             create_operation(&self.signing_key, body, seq_num, backlink)
         });
@@ -322,7 +313,10 @@ impl TestClient {
         let permit = self.store.begin().await.unwrap();
         for (author, logs) in logs {
             for log_id in logs {
-                self.store.associate(topic, author, log_id).await.unwrap();
+                self.store
+                    .associate_tx(topic, author, log_id)
+                    .await
+                    .unwrap();
             }
         }
         self.store.commit(permit).await.unwrap();

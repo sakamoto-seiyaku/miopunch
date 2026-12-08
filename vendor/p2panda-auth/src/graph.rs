@@ -17,7 +17,7 @@ fn concurrent_bubble<OP>(
     processed: &mut HashSet<OP>,
 ) -> HashSet<OP>
 where
-    OP: OperationId + Ord,
+    OP: OperationId,
 {
     let mut bubble = HashSet::new();
     bubble.insert(target);
@@ -36,7 +36,7 @@ where
 /// Walk the graph and identify all sets of concurrent operations.
 pub fn concurrent_bubbles<OP>(graph: &DiGraphMap<OP, ()>) -> Vec<HashSet<OP>>
 where
-    OP: OperationId + Ord,
+    OP: OperationId,
 {
     // Incomparability components are ordered relative to one another. A cut
     // separates components exactly when every processed tip precedes every
@@ -128,7 +128,7 @@ where
 #[cfg(test)]
 fn concurrent_operations<OP>(graph: &DiGraphMap<OP, ()>, target: OP) -> HashSet<OP>
 where
-    OP: OperationId + Ord,
+    OP: OperationId,
 {
     // Get all successors.
     let mut successors = HashSet::new();
@@ -158,7 +158,7 @@ pub fn split_bubble<OP>(
     target: OP,
 ) -> (HashSet<OP>, HashSet<OP>, Vec<OP>)
 where
-    OP: OperationId + Ord,
+    OP: OperationId,
 {
     // Get all successors.
     let mut concurrent = bubble.clone();
@@ -186,7 +186,7 @@ where
 /// This indicates whether `to` is a successor of `from`.
 pub fn has_path<OP>(graph: &DiGraphMap<OP, ()>, from: OP, to: OP) -> bool
 where
-    OP: OperationId + Ord,
+    OP: OperationId,
 {
     from != to && has_path_connecting(graph, from, to, None)
 }
@@ -196,7 +196,7 @@ where
 /// This indicates whether or not the given operations occurred concurrently.
 pub fn is_concurrent<OP>(graph: &DiGraphMap<OP, ()>, a: OP, b: OP) -> bool
 where
-    OP: OperationId + Ord,
+    OP: OperationId,
 {
     a != b && !has_path(graph, a, b) && !has_path(graph, b, a)
 }

@@ -442,8 +442,8 @@ def cargo_command(arguments, target):
     if arguments and arguments[0] == "cargo":
         arguments.pop(0)
     arguments = select_packages(arguments)
-    if not arguments or arguments[0] not in ("build", "check", "test", "rustc"):
-        raise CacheError("run accepts cargo build, check, test or rustc")
+    if not arguments or arguments[0] not in ("build", "check", "test", "rustc", "fetch"):
+        raise CacheError("run accepts cargo build, check, test, rustc or fetch")
     cargo_end = arguments.index("--") if "--" in arguments else len(arguments)
     for index, argument in enumerate(arguments[:cargo_end]):
         if argument == "--target-dir":
@@ -455,7 +455,8 @@ def cargo_command(arguments, target):
             raise CacheError("use the repository Cargo configuration; --config overrides require a separate documented build workflow")
         elif argument.startswith("--message-format"):
             raise CacheError("cache runner records Cargo JSON itself; omit --message-format")
-    arguments[cargo_end:cargo_end] = ["--message-format=json"]
+    if arguments[0] != "fetch":
+        arguments[cargo_end:cargo_end] = ["--message-format=json"]
     return ["rtk", "proxy", "cargo", *arguments]
 
 
@@ -616,7 +617,7 @@ def main():
                         help="explicitly allow running cargo from a linked git worktree")
     sub = parser.add_subparsers(dest="action", required=True)
 
-    run = sub.add_parser("run", help="run cargo build/check/test/rustc under the shared cache lease")
+    run = sub.add_parser("run", help="run cargo build/check/test/rustc/fetch under the shared cache lease")
     run.add_argument("--output", type=Path, help="optional receipt directory (defaults to rotating .artifacts/receipts/)")
     run.add_argument("--min-free-gib", type=float, default=MIN_FREE / GIB)
     run.add_argument("--max-cache-gib", type=float, help="override MIOPUNCH_MAX_CACHE_GIB (default: 80 GiB)")

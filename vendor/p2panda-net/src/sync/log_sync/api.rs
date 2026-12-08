@@ -4,7 +4,7 @@ use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use p2panda_core::{Extensions, Hash, LogId, Operation, SeqNum, Topic, VerifyingKey};
+use p2panda_core::{AnyOperation, Extensions, Hash, LogId, Operation, SeqNum, Topic, VerifyingKey};
 use p2panda_store::logs::LogStore;
 use p2panda_store::topics::TopicStore;
 use p2panda_sync::protocols::TopicLogSyncEvent;
@@ -40,7 +40,7 @@ use crate::sync::log_sync::Builder;
 #[derive(Clone, Debug)]
 pub struct LogSync<S, L, E>
 where
-    S: LogStore<Operation<E>, VerifyingKey, L, SeqNum, Hash>
+    S: LogStore<AnyOperation, VerifyingKey, L, SeqNum, Hash>
         + TopicStore<Topic, VerifyingKey, L>
         + Clone
         + Send
@@ -63,7 +63,7 @@ where
 
 impl<S, L, E> LogSync<S, L, E>
 where
-    S: LogStore<Operation<E>, VerifyingKey, L, SeqNum, Hash>
+    S: LogStore<AnyOperation, VerifyingKey, L, SeqNum, Hash>
         + TopicStore<Topic, VerifyingKey, L>
         + Clone
         + Send
@@ -85,6 +85,23 @@ where
         Builder::<S, L, E>::new(store, endpoint, gossip)
     }
 
+    /// Create a sync handle for this topic to publish data or subscribe to any incoming data from
+    /// sync sessions.
+    ///
+    /// ## Reusing topics
+    ///
+    /// When creating a handle for an already used topic, the underlying sync manager is re-used,
+    /// including the given configuration: If the manager was initialised with live mode enabled,
+    /// it'll stay, even when the next handle will have it disabled for the same topic.
+    ///
+    /// Note that data for the new handle is only received from this point on, including from
+    /// already running sync sessions. No new sync sessions will be started just because an existing
+    /// topic was joined.
+    ///
+    /// ## Closing behaviour
+    ///
+    /// The topic is closed once the last handle was dropped or closed. Use [`SyncHandle::close`]
+    /// to await the cleanup.
     // TODO: Extensions should be generic over a stream handle, not over this struct.
     pub async fn stream(
         &self,
@@ -121,4 +138,18 @@ pub enum LogSyncError<E> {
     /// Messaging with internal actor via RPC failed.
     #[error(transparent)]
     ActorRpc(#[from] Box<ractor::RactorErr<ToSyncManager<Operation<E>, TopicLogSyncEvent<E>>>>),
+}
+
+#[derive(Debug, Error)]
+#[error("sync session was rejected: {reason}")]
+pub struct LogSyncRejected {
+    reason: String,
+}
+
+impl LogSyncRejected {
+    pub fn new(reason: &str) -> Self {
+        Self {
+            reason: reason.to_string(),
+        }
+    }
 }

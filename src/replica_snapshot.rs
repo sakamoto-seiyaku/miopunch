@@ -3,12 +3,11 @@ use crate::codec::{Codec, CodecError};
 use crate::management_auth::{ManagementExtension, NetworkAnchor};
 use crate::management_record::ManagementRecord;
 use crate::management_record::{MAX_PAGE_BYTES, MAX_PAGE_RECORDS, history_page};
-use futures_util::{Sink, Stream};
+use futures_util::{Sink, Stream, StreamExt};
 use iroh::endpoint::{ControlExchange, ControlMessageFormat};
-use p2panda_core::{Body, Hash, Header, Operation, SeqNum, VerifyingKey};
-use p2panda_store::logs::LogStore;
+use p2panda_core::{AnyOperation, Body, Hash, Header, Operation, SeqNum, VerifyingKey};
+use p2panda_store::logs::{LogEntry, LogStore, LogStream};
 use p2panda_sync::protocols::LogSyncMessage;
-use p2panda_sync::protocols::Logs;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -20,6 +19,7 @@ use tokio_util::{
 #[error("replica snapshot rejected")]
 pub(crate) struct SnapshotError;
 type ManagementOperation = Operation<ManagementExtension>;
+type Logs = p2panda_core::logs::Logs<VerifyingKey, [u8; 16]>;
 type Entry = (ManagementOperation, Vec<u8>);
 type Entries = BTreeMap<(VerifyingKey, [u8; 16]), Vec<Entry>>;
 pub(crate) const MAX_RECORDS: usize = MAX_PAGE_RECORDS;
@@ -27,7 +27,7 @@ pub(crate) const MAX_BYTES: usize = MAX_PAGE_BYTES;
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Manifest {
     pub(crate) anchor: NetworkAnchor,
-    pub(crate) logs: Logs<[u8; 16]>,
+    pub(crate) logs: Logs,
     pub(crate) ids: Vec<Hash>,
     /// Absent for the original one-page wire. A continuation is another
     /// manifest and LogSync, never a successful final receipt acknowledgement.
@@ -90,7 +90,8 @@ pub(crate) enum ExchangeError {
 
 pub(crate) struct IncomingRecords<F> {
     protocol: Option<std::pin::Pin<Box<F>>>,
-    events: tokio::sync::broadcast::Receiver<
+    completion: Option<Result<(), ExchangeError>>,
+    events: tokio::sync::mpsc::Receiver<
         p2panda_sync::protocols::LogSyncEvent<ManagementExtension>,
     >,
     expected: BTreeSet<Hash>,
@@ -121,8 +122,12 @@ impl Manifest {
         {
             return Err(ExchangeError::Rejected);
         }
-        let (sender, events) = tokio::sync::broadcast::channel(MAX_RECORDS + 1);
-        let sync = LogSync::new(known, std::mem::take(&mut self.logs), sender);
+        let (sender, events) = tokio::sync::mpsc::channel(MAX_RECORDS + 1);
+        let sync = LogSync::<[u8; 16], ManagementExtension, _, _>::new(
+            known,
+            std::mem::take(&mut self.logs),
+            sender,
+        );
         let protocol = async move {
             sync.run(sink, stream)
                 .await
@@ -131,6 +136,7 @@ impl Manifest {
         };
         Ok(IncomingRecords {
             protocol: Some(Box::pin(protocol)),
+            completion: None,
             events,
             expected,
             bytes: 0,
@@ -155,16 +161,15 @@ impl Manifest {
 impl<F: Future<Output = Result<(), ExchangeError>>> IncomingRecords<F> {
     pub(crate) async fn next(&mut self) -> Result<Option<ManagementRecord>, ExchangeError> {
         use p2panda_sync::protocols::LogSyncEvent;
-        use tokio::sync::broadcast::error::RecvError;
         loop {
             let event = if let Some(protocol) = &mut self.protocol {
                 tokio::select! {
                     biased;
                     event = self.events.recv() => event,
                     result = protocol => {
-                        result?;
-                        // Dropping the protocol closes its only sender. Drain
-                        // events queued by its final poll before completing.
+                        // The final poll can queue operations and then fail.
+                        // Deliver those records before reporting its result.
+                        self.completion = Some(result);
                         self.protocol = None;
                         continue;
                     }
@@ -173,7 +178,7 @@ impl<F: Future<Output = Result<(), ExchangeError>>> IncomingRecords<F> {
                 self.events.recv().await
             };
             match event {
-                Ok(LogSyncEvent::OperationReceived { operation, .. }) => {
+                Some(LogSyncEvent::OperationReceived { operation, .. }) => {
                     if !self.expected.contains(&operation.hash) {
                         return Err(ExchangeError::Rejected);
                     }
@@ -187,11 +192,13 @@ impl<F: Future<Output = Result<(), ExchangeError>>> IncomingRecords<F> {
                     }
                     return Ok(Some(record));
                 }
-                Ok(_) => {}
-                Err(RecvError::Lagged(_)) => return Err(ExchangeError::Transport),
-                Err(RecvError::Closed) => {
+                Some(_) => {}
+                None => {
                     if let Some(protocol) = self.protocol.take() {
-                        protocol.await?;
+                        self.completion = Some(protocol.await);
+                    }
+                    if let Some(result) = self.completion.take() {
+                        result?;
                     }
                     return Ok(None);
                 }
@@ -253,7 +260,7 @@ impl Iterator for SnapshotPages<'_> {
 /// needs an events channel; the provider accepts no incoming operations.
 async fn provide_page<S, R, SE, RE>(
     snapshot: Snapshot,
-    logs: Logs<[u8; 16]>,
+    logs: Logs,
     sink: &mut S,
     stream: &mut R,
 ) -> Result<(), ExchangeError>
@@ -269,22 +276,31 @@ where
         traits::Protocol,
     };
 
-    let (events, _metrics) =
-        tokio::sync::broadcast::channel::<LogSyncEvent<ManagementExtension>>(1);
-    let sync = LogSync::new(snapshot, logs, events);
+    let (events, mut metrics) =
+        tokio::sync::mpsc::channel::<LogSyncEvent<ManagementExtension>>(1);
+    let sync = LogSync::<[u8; 16], ManagementExtension, _, _>::new(snapshot, logs, events);
     let mut wrong_direction = false;
-    let result = sync
-        .run(
-            sink,
-            &mut stream.map(|message| match message {
-                Ok(LogSyncMessage::Operation(_)) => {
-                    wrong_direction = true;
-                    Err(ExchangeError::Rejected)
+    let result = {
+        let mut input = stream.map(|message| match message {
+            Ok(LogSyncMessage::Operation(_)) => {
+                wrong_direction = true;
+                Err(ExchangeError::Rejected)
+            }
+            other => other.map_err(|_| ExchangeError::Transport),
+        });
+        let protocol = sync.run(sink, &mut input);
+        tokio::pin!(protocol);
+        loop {
+            tokio::select! {
+                result = &mut protocol => break result,
+                event = metrics.recv() => {
+                    if event.is_none() {
+                        break protocol.await;
+                    }
                 }
-                other => other.map_err(|_| ExchangeError::Transport),
-            }),
-        )
-        .await;
+            }
+        }
+    };
     if wrong_direction {
         return Err(ExchangeError::Rejected);
     }
@@ -436,39 +452,39 @@ impl Snapshot {
         after: Option<SeqNum>,
         until: Option<SeqNum>,
     ) -> Option<&[Entry]> {
-        self.0.get(&(*author, *log)).map(|entries| {
-            // Entries in a snapshot log are sorted by sequence number.
-            let start = after.map_or(0, |seq| {
-                entries.partition_point(|(op, _)| op.header.seq_num <= seq)
-            });
-            let tail = &entries[start..];
-            let end = until.map_or(tail.len(), |seq| {
-                tail.partition_point(|(op, _)| op.header.seq_num <= seq)
-            });
-            &tail[..end]
-        })
+        self.0
+            .get(&(*author, *log))
+            .map(|entries| &entries[Self::range_indices(entries, after, until)])
+    }
+
+    fn range_indices(
+        entries: &[Entry],
+        after: Option<SeqNum>,
+        until: Option<SeqNum>,
+    ) -> std::ops::Range<usize> {
+        // Entries in a snapshot log are sorted by sequence number.
+        let start = after.map_or(0, |seq| {
+            entries.partition_point(|(op, _)| op.header.seq_num <= seq)
+        });
+        let end = start + until.map_or(entries.len() - start, |seq| {
+            entries[start..].partition_point(|(op, _)| op.header.seq_num <= seq)
+        });
+        start..end
     }
 }
 
-impl LogStore<ManagementOperation, VerifyingKey, [u8; 16], SeqNum, Hash> for Snapshot {
+impl LogStore<AnyOperation, VerifyingKey, [u8; 16], SeqNum, Hash> for Snapshot {
     type Error = SnapshotError;
-    async fn get_latest_entry(
-        &self,
-        author: &VerifyingKey,
-        log: &[u8; 16],
-    ) -> Result<Option<ManagementOperation>, Self::Error> {
-        Ok(self
-            .0
-            .get(&(*author, *log))
-            .and_then(|entries| entries.last())
-            .map(|(op, _)| op.clone()))
-    }
     async fn get_latest_entry_tx(
         &self,
         author: &VerifyingKey,
         log: &[u8; 16],
-    ) -> Result<Option<ManagementOperation>, Self::Error> {
-        self.get_latest_entry(author, log).await
+    ) -> Result<Option<AnyOperation>, Self::Error> {
+        Ok(self
+            .0
+            .get(&(*author, *log))
+            .and_then(|entries| entries.last())
+            .map(|(op, _)| op.clone().into()))
     }
     async fn get_log_heights(
         &self,
@@ -502,16 +518,29 @@ impl LogStore<ManagementOperation, VerifyingKey, [u8; 16], SeqNum, Hash> for Sna
             )
         }))
     }
-    async fn get_log_entries(
+    fn log_entries(
         &self,
         author: &VerifyingKey,
         log: &[u8; 16],
         after: Option<SeqNum>,
         until: Option<SeqNum>,
-    ) -> Result<Option<Vec<Entry>>, Self::Error> {
-        Ok(self.range(author, log, after, until).map(<[Entry]>::to_vec))
+    ) -> Result<LogStream<AnyOperation, [u8; 16], Self::Error>, Self::Error> {
+        let key = (*author, *log);
+        let entries = Arc::clone(&self.0);
+        let range = entries
+            .get(&key)
+            .map(|log| Self::range_indices(log, after, until))
+            .unwrap_or(0..0);
+        Ok(Box::pin(futures_util::stream::iter(range).map(move |index| {
+            let (operation, bytes) = &entries[&key][index];
+            Ok(LogEntry {
+                entry: operation.clone().into(),
+                log_id: key.1,
+                bytes: bytes.clone(),
+            })
+        })))
     }
-    async fn prune_entries(
+    async fn prune_entries_tx(
         &self,
         _: &VerifyingKey,
         _: &[u8; 16],
@@ -625,8 +654,87 @@ mod direction_tests {
                 .sum();
             assert_eq!(snapshot.get_log_size(&author, &log, after, until).await.unwrap(),
                 Some((expected.len() as u32, bytes as u32)));
+            let mut entries = snapshot.log_entries(&author, &log, after, until).unwrap();
+            for record in expected {
+                let entry = entries.next().await.unwrap().unwrap();
+                assert_eq!(entry.log_id, log);
+                assert_eq!(entry.bytes, record.header());
+                assert_eq!(entry.entry.hash, Hash::digest(record.header()));
+                assert_eq!(entry.entry.body.as_ref().map(Body::as_bytes), record.body());
+            }
+            assert!(entries.next().await.is_none());
         }
         assert_eq!(snapshot.get_log_size(&author, &[9; 16], None, None).await.unwrap(), None);
+        assert!(snapshot.log_entries(&author, &[9; 16], None, None).unwrap().next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn receive_delivers_original_records_before_completing() {
+        use p2panda_auth::{
+            Access, GroupsExtensionArgs,
+            group::{GroupAction, GroupMember},
+        };
+        use p2panda_core::SigningKey;
+
+        let key = SigningKey::from_bytes(&[5; 32]);
+        let author = key.verifying_key();
+        let log = [6; 16];
+        let body = b"complete body".to_vec();
+        let header = Header::builder().body(&body).build(
+            &key,
+            ManagementExtension {
+                version: 1,
+                log_id: log,
+                group: GroupsExtensionArgs {
+                    group_id: author,
+                    action: GroupAction::Add {
+                        member: GroupMember::Individual(author),
+                        access: Access::read(),
+                    },
+                    dependencies: vec![],
+                },
+            },
+        );
+        let id = header.hash();
+        let raw = header.encode();
+        let anchor = NetworkAnchor {
+            root: author,
+            genesis: id,
+        };
+        let record = ManagementRecord::from_parts(raw.clone(), Some(body.clone()));
+        for interrupted in [false, true] {
+            let (_, mut manifest) =
+                Snapshot::from_records(anchor, std::slice::from_ref(&record)).unwrap();
+            let mut output = sink::drain();
+            let end = if interrupted {
+                Err(())
+            } else {
+                Ok(LogSyncMessage::Done)
+            };
+            let mut input = stream::iter([
+                Ok::<_, ()>(LogSyncMessage::Have(BTreeMap::from([(
+                    author,
+                    BTreeMap::from([(log, 0)]),
+                )]))),
+                Ok(LogSyncMessage::PreSync {
+                    total_operations: 1,
+                    total_bytes: (raw.len() + body.len()) as u32,
+                }),
+                Ok(LogSyncMessage::Operation((raw.clone(), Some(body.clone())))),
+                end,
+            ]);
+            let mut incoming = manifest
+                .receive(anchor, Snapshot::default(), &mut output, &mut input)
+                .unwrap();
+            let received = incoming.next().await.unwrap().unwrap();
+            assert_eq!(received.header(), raw);
+            assert_eq!(received.body(), Some(body.as_slice()));
+            if interrupted {
+                assert!(matches!(incoming.next().await, Err(ExchangeError::Transport)));
+            } else {
+                assert!(incoming.next().await.unwrap().is_none());
+            }
+        }
     }
 
     #[tokio::test]

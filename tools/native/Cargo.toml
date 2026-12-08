@@ -22,7 +22,7 @@ iroh-base.workspace = true
 n0-future.workspace = true
 n0-watcher.workspace = true
 p2panda-auth = { workspace = true, features = ["serde"] }
-p2panda-core = "=0.7.1"
+p2panda-core = "=0.8.2"
 rand.workspace = true
 ring.workspace = true
 rustix.workspace = true

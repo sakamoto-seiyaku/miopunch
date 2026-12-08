@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.96"
 name = "p2panda-sync"
-version = "0.7.1"
+version = "0.8.2"
 authors = [
     "adz <x12@adz.garden>",
     "sandreae <contact@samandreae.com>",
@@ -46,15 +46,29 @@ rustdoc-args = [
 
 [features]
 default = []
+ingest = ["dep:p2panda-stream"]
 test_utils = [
     "dep:rand",
     "dep:tracing-subscriber",
+    "p2panda-core/test_utils",
     "p2panda-store/test_utils",
 ]
 
 [lib]
 name = "p2panda_sync"
 path = "src/lib.rs"
+
+[[example]]
+name = "broadcast"
+path = "examples/broadcast.rs"
+
+[[example]]
+name = "sneakernet"
+path = "examples/sneakernet.rs"
+
+[[example]]
+name = "unicast_w_live_mode"
+path = "examples/unicast_w_live_mode.rs"
 
 [dependencies.futures-channel]
 version = "0.3.32"
@@ -66,18 +80,22 @@ features = ["sink"]
 default-features = true
 
 [dependencies.p2panda-core]
-version = "0.7.1"
+version = "0.8.2"
 default-features = true
 
 [dependencies.p2panda-store]
-version = "0.7.1"
+version = "0.8.2"
 default-features = false
 
-# Preserve the upstream transitive store defaults outside the Browser SDK target.
-# Cargo unifies this with the traits-only common dependency on native targets.
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.p2panda-store]
-version = "0.7.1"
+version = "0.8.2"
 default-features = true
+
+[dependencies.p2panda-stream]
+version = "0.8.2"
+features = ["ingest"]
+optional = true
+default-features = false
 
 [dependencies.pin-project-lite]
 version = "0.2.16"
@@ -100,11 +118,6 @@ features = [
 ]
 default-features = true
 
-[dependencies.tokio-stream]
-version = "0.1.18"
-features = ["sync"]
-default-features = false
-
 [dependencies.tracing]
 version = "0.1.44"
 
@@ -113,18 +126,9 @@ version = "0.3.23"
 features = ["env-filter"]
 optional = true
 
-[dev-dependencies.p2panda-core]
-version = "0.7.1"
-features = ["test_utils"]
-default-features = true
-
-[dev-dependencies.p2panda-store]
-version = "0.7.1"
-features = ["test_utils"]
-default-features = true
-
-[dev-dependencies.rand]
-version = "0.10.1"
+[dev-dependencies.p2panda-sync]
+path = "."
+features = ["test_utils", "ingest"]
 
 [dev-dependencies.test-log]
 version = "0.2.21"
@@ -138,10 +142,6 @@ features = [
     "sync",
 ]
 default-features = true
-
-[dev-dependencies.tracing-subscriber]
-version = "0.3.23"
-features = ["env-filter"]
 
 [lints.clippy]
 needless_pass_by_ref_mut = "warn"

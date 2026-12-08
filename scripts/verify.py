@@ -244,8 +244,9 @@ class ProcessPipe:
         self.pending = bytearray()
         self.identifier = 0
 
-    def receive(self, operation):
-        deadline = time.monotonic() + 60
+    def receive(self, operation, *, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + 60
         while (end := self.pending.find(b"\n")) == -1:
             timeout = max(0, deadline - time.monotonic())
             if not select.select([self.process.stdout], [], [], timeout)[0]:
@@ -258,9 +259,9 @@ class ProcessPipe:
         del self.pending[:end + 1]
         return line
 
-    def json_message(self, operation):
+    def json_message(self, operation, *, deadline=None):
         try:
-            message = json.loads(self.receive(operation))
+            message = json.loads(self.receive(operation, deadline=deadline))
         except ValueError:
             raise RuntimeError(f"{self.name} sent invalid JSON during {operation}") from None
         require(isinstance(message, dict), f"{self.name} sent an invalid reply during {operation}")
@@ -271,7 +272,15 @@ class ProcessPipe:
         request = {"id": self.identifier, "op": op, **fields}
         self.process.stdin.write(json.dumps(request).encode() + b"\n")
         self.process.stdin.flush()
-        reply = self.json_message(op)
+        deadline = time.monotonic() + 60
+        while True:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"{self.name} timed out during {op}")
+            reply = self.json_message(op, deadline=deadline)
+            # Native SDK events can arrive between a request and its reply.
+            if reply.get("event") and reply["event"] != "ready" and "id" not in reply:
+                continue
+            break
         require(reply.get("id") == self.identifier, f"{self.name} returned the wrong reply for {op}")
         if reply.get("ok") is False:
             # Playwright prefixes the thrown JS value. Never publish private pipe contents.

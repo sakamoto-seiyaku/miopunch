@@ -79,11 +79,11 @@ pub(crate) async fn receive_history<M: DeserializeOwned, Fut: Future<Output = io
         }
         let metadata = recv_frame(exchange, 256).await?;
         let material =
-            p2panda_core::cbor::decode_cbor(metadata.as_slice()).map_err(|_| invalid())?;
+            p2panda_core::cbor::decode_cbor_strict(metadata.as_slice()).map_err(|_| invalid())?;
         return Ok((material, records, verified.ok_or_else(invalid)?));
     }
     let (material, records): (M, ManagementRecords) =
-        p2panda_core::cbor::decode_cbor(frame.as_slice()).map_err(|_| invalid())?;
+        p2panda_core::cbor::decode_cbor_strict(frame.as_slice()).map_err(|_| invalid())?;
     if records.len() > MAX_PAGE_RECORDS
         || records.first().map(|r| Hash::digest(&r.0)) != Some(binding.anchor.genesis)
     {

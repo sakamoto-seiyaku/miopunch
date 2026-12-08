@@ -1,4 +1,6 @@
 //! Minimal non-UI host for the public NativeClient operations.
+#![recursion_limit = "256"]
+
 use miopunch_native_probe::{
     client_host::{ClientHost, HostLease},
     native_client::{ClientError, ClientInvitation, NativeClient},
