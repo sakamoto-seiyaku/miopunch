@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>MioCube UI 设计方案对比 · A / B / C 交互原型门户</title>
+<style>
+  :root {
+    --bg: #F6F7F9;
+    --card: #FFFFFF;
+    --ink: #111827;
+    --ink-2: #374151;
+    --ink-3: #6B7280;
+    --line: rgba(17, 24, 39, 0.09);
+    --line-strong: rgba(17, 24, 39, 0.16);
+    --a-color: #2563EB;
+    --b-color: #0F172A;
+    --c-color: #3B4CCA;
+    --ok: #0F766E;
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif;
+    --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Consolas, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: var(--font-sans); background: var(--bg); color: var(--ink); line-height: 1.55; -webkit-font-smoothing: antialiased; }
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  a { text-decoration: none; color: inherit; }
+
+  .wrap { max-width: 1220px; margin: 0 auto; padding: 38px 24px 64px; }
+  .hero { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; flex-wrap: wrap; padding-bottom: 24px; border-bottom: 1px solid var(--line); }
+  .brand-kicker { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; color: var(--ink-2); background: #fff; border: 1px solid var(--line); padding: 4px 11px; border-radius: 99px; margin-bottom: 12px; }
+  .hero h1 { font-size: 29px; font-weight: 700; letter-spacing: -0.025em; line-height: 1.2; }
+  .hero p { font-size: 14px; color: var(--ink-3); max-width: 720px; margin-top: 8px; }
+
+  .launch-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; margin-top: 20px; font-size: 12.5px; }
+  .seg { display: inline-flex; background: #F1F3F6; border-radius: 8px; padding: 2px; gap: 2px; }
+  .seg button { border: none; background: transparent; padding: 5px 10px; border-radius: 6px; font-size: 12px; color: var(--ink-3); cursor: pointer; font-family: inherit; }
+  .seg button.active { background: #fff; color: var(--ink); font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,0.06); }
+  .launch-select { border: 1px solid var(--line-strong); border-radius: 7px; padding: 5px 9px; font-size: 12px; background: #fff; font-family: inherit; }
+
+  .schemes-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; margin-top: 22px; }
+  .scheme-card { background: var(--card); border: 1px solid var(--line); border-radius: 17px; overflow: hidden; display: flex; flex-direction: column; box-shadow: 0 2px 8px rgba(17,24,39,0.04); transition: border-color 0.16s; }
+  .scheme-card:hover { border-color: var(--line-strong); }
+
+  .preview-box { height: 158px; padding: 14px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; justify-content: space-between; }
+  .preview-a { background: #F4F7FA; }
+  .preview-b { background: #F1F3F5; }
+  .preview-c { background: #FAF9F6; }
+
+  .mini-frame { flex: 1; background: #fff; border: 1px solid rgba(15,23,42,0.12); border-radius: 9px; overflow: hidden; display: flex; margin-top: 8px; }
+  .mf-side { width: 26%; border-right: 1px solid rgba(15,23,42,0.08); padding: 7px; display: flex; flex-direction: column; gap: 4px; background: #FAFBFC; }
+  .mf-bar { height: 6px; border-radius: 3px; background: #E2E8F0; }
+  .mf-bar.act-a { background: #2563EB; width: 78%; }
+  .mf-bar.act-b { background: #0F172A; width: 84%; }
+  .mf-main { flex: 1; padding: 7px; display: flex; flex-direction: column; gap: 6px; }
+
+  .sc-body { padding: 18px 20px 20px; display: flex; flex-direction: column; flex: 1; gap: 11px; }
+  .sc-tag { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600; padding: 3px 9px; border-radius: 99px; width: fit-content; }
+  .sc-title { font-size: 17.5px; font-weight: 700; letter-spacing: -0.02em; }
+  .sc-en { font-size: 11.5px; color: var(--ink-3); font-family: var(--font-mono); }
+  .sc-desc { font-size: 13px; color: var(--ink-2); }
+  .sc-list { list-style: none; display: grid; gap: 5px; font-size: 12.5px; color: var(--ink-2); }
+  .sc-list li { display: flex; gap: 7px; }
+  .sc-actions { margin-top: auto; padding-top: 10px; display: flex; flex-direction: column; gap: 7px; }
+  .btn-launch { display: flex; align-items: center; justify-content: center; gap: 7px; width: 100%; padding: 9px 14px; border-radius: 10px; font-size: 13px; font-weight: 600; color: #fff; }
+  .quick-links { display: flex; gap: 6px; flex-wrap: wrap; }
+  .quick-links a { font-size: 11.5px; color: var(--ink-2); padding: 4px 8px; border-radius: 6px; background: #F3F4F6; border: 1px solid var(--line); }
+  .quick-links a:hover { background: #E5E7EB; color: var(--ink); }
+
+  .section-title { font-size: 17px; font-weight: 700; margin-top: 34px; margin-bottom: 12px; letter-spacing: -0.015em; }
+  .matrix-wrap { background: #fff; border: 1px solid var(--line); border-radius: 15px; overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; min-width: 780px; }
+  th, td { padding: 11px 14px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+  th { background: #FAFBFD; font-size: 12px; font-weight: 650; color: var(--ink-2); }
+  tr:last-child td { border-bottom: none; }
+
+  .review-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; margin-top: 12px; }
+  .review-box { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; font-size: 13px; color: var(--ink-2); }
+  .review-box h3 { font-size: 14.5px; font-weight: 650; color: var(--ink); margin-bottom: 8px; }
+  .review-box ul { padding-left: 18px; display: grid; gap: 5px; }
+
+  .footer-note { margin-top: 26px; font-size: 12px; color: var(--ink-3); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+  @media (max-width: 960px) { .schemes-grid, .review-grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+
+<div class="wrap">
+  <header class="hero">
+    <div>
+      <div class="brand-kicker"><span>●</span><span>MioCube UI 架构探索 · 第 2 轮精修版 · 离线可交互原型</span></div>
+      <h1>A / B / C 三套架构灵魂对比</h1>
+      <p>
+        同一套 MioCube 产品内核（桌面串流、跨屏键鼠与拖放、按需剪贴板、严谨文件续传、远程终端/内网 Web/端口转发、实时诊断测速、三角色与创世单次确认、以及面向未来的虚拟组网/出口/子网演进），以三种截然不同的空间组织与交互哲学呈现。
+      </p>
+    </div>
+  </header>
+
+  <div class="launch-bar">
+    <strong style="color:var(--ink);">一键预设启动：</strong>
+    <span>演进阶段</span>
+    <div class="seg">
+      <button id="mV1" onclick="setLaunch('mode','v1')">当前能力 (v1)</button>
+      <button id="mEvo" class="active" onclick="setLaunch('mode','evo')">演进态 (+管理员 +VPN组网)</button>
+    </div>
+    <span>默认场景</span>
+    <select id="launchScene" class="launch-select" onchange="setLaunch('scene', this.value)">
+      <option value="daily">日常协同</option>
+      <option value="stream">桌面串流窗口</option>
+      <option value="admin">管理员与创世确认</option>
+      <option value="diag">网络异常与诊断</option>
+      <option value="guest">限时来宾视角</option>
+      <option value="onboard">首次引导</option>
+    </select>
+    <span>视口</span>
+    <div class="seg">
+      <button id="vFull" class="active" onclick="setLaunch('vp','full')">撑满</button>
+      <button id="vWide" onclick="setLaunch('vp','wide')">1440</button>
+      <button id="vNarrow" onclick="setLaunch('vp','narrow')">960</button>
+      <button id="vMobile" onclick="setLaunch('vp','mobile')">390</button>
+    </div>
+  </div>
+
+  <!-- 3 Scheme Cards -->
+  <section class="schemes-grid">
+    <!-- Scheme A -->
+    <article class="scheme-card">
+      <div class="preview-box preview-a">
+        <div style="display:flex;justify-content:space-between;font-size:11px;color:#475569;">
+          <strong>Spatial Continuum</strong><span class="mono">晨雾瓷白 · #2563EB</span>
+        </div>
+        <div class="mini-frame">
+          <div class="mf-side"><div class="mf-bar act-a"></div><div class="mf-bar"></div><div class="mf-bar" style="width:62%;"></div></div>
+          <div class="mf-main">
+            <div style="display:flex;gap:5px;justify-content:center;align-items:center;padding:5px;background:#F4F7FA;border-radius:6px;">
+              <div style="width:36%;height:26px;border-radius:4px;border:1.5px solid #2563EB;background:#fff;"></div>
+              <span style="font-size:9px;color:#2563EB;">⇄</span>
+              <div style="width:36%;height:26px;border-radius:4px;border:1px solid #CBD5E1;background:#fff;"></div>
+            </div>
+            <div style="flex:1;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:5px;"></div>
+          </div>
+        </div>
+      </div>
+      <div class="sc-body">
+        <span class="sc-tag" style="background:rgba(37,99,235,0.1);color:#2563EB;">方案 A · 空间具象均衡派</span>
+        <div>
+          <div class="sc-title">统一桌面中枢</div>
+          <div class="sc-en">Spatial Continuum</div>
+        </div>
+        <p class="sc-desc">仅把具备桌面输入能力的设备摆上顶部物理台面，左右互换直觉感最强；下方顺滑展开选中设备操作台，演进态虚拟组网收入安静胶囊与折叠区。</p>
+        <ul class="sc-list">
+          <li><span>•</span><span><strong>优势：</strong>跨屏键鼠空间直觉最强，普通与专业用户接受度最均衡。</span></li>
+          <li><span>•</span><span><strong>取舍：</strong>设备超过 8 台时建议折叠顶部台面，信息密度低于方案 B。</span></li>
+        </ul>
+        <div class="sc-actions">
+          <a id="goA" href="scheme-a.html" class="btn-launch" style="background:#2563EB;">打开方案 A 交互原型 →</a>
+          <div class="quick-links">
+            <a href="scheme-a.html?mode=v1">v1 纯净态</a>
+            <a href="scheme-a.html?scene=stream">串流双层条</a>
+            <a href="scheme-a.html?scene=admin">创世确认</a>
+            <a href="scheme-a.html?vp=mobile">手机 390</a>
+          </div>
+        </div>
+      </div>
+    </article>
+
+    <!-- Scheme B -->
+    <article class="scheme-card">
+      <div class="preview-box preview-b">
+        <div style="display:flex;justify-content:space-between;font-size:11px;color:#334155;">
+          <strong>Split-Pane Control Deck</strong><span class="mono">瑞士网格 · ⌘K 驱动</span>
+        </div>
+        <div class="mini-frame">
+          <div class="mf-side" style="width:28%;background:#F8F9FA;"><div class="mf-bar act-b"></div><div class="mf-bar"></div><div class="mf-bar"></div><div class="mf-bar" style="margin-top:auto;width:90%;background:#BFDBFE;"></div></div>
+          <div class="mf-main" style="border-right:1px solid #E2E6EA;"><div style="height:10px;background:#F1F5F9;border-radius:2px;"></div><div style="flex:1;border:1px solid #E2E6EA;border-radius:3px;"></div></div>
+          <div style="width:22%;background:#F8F9FA;padding:5px;display:flex;flex-direction:column;gap:4px;"><div class="mf-bar"></div><div class="mf-bar" style="width:70%;"></div></div>
+        </div>
+      </div>
+      <div class="sc-body">
+        <span class="sc-tag" style="background:#EEF2F6;color:#0F172A;">方案 B · 专业效率与扩容标杆</span>
+        <div>
+          <div class="sc-title">冷静主从工作台</div>
+          <div class="sc-en">Split-Pane Control Deck</div>
+        </div>
+        <p class="sc-desc">左栏设备名录（支持筛选）+ 顶栏 ⌘K 全键盘指令面板 + 中间主工作区 + 默认收起、按需滑出的右侧实时诊断抽屉，天然承载多节点与 VPN 组网。</p>
+        <ul class="sc-list">
+          <li><span>•</span><span><strong>优势：</strong>10+ 设备零衰减、VPN/子网/ACL 承载力最强、全键盘闭环极快。</span></li>
+          <li><span>•</span><span><strong>取舍：</strong>工具理性气质更浓，390px 手机端依赖抽屉切换。</span></li>
+        </ul>
+        <div class="sc-actions">
+          <a id="goB" href="scheme-b.html" class="btn-launch" style="background:#0F172A;">打开方案 B 交互原型 →</a>
+          <div class="quick-links">
+            <a href="scheme-b.html?mode=v1">v1 纯净态</a>
+            <a href="scheme-b.html?scene=diag">右侧诊断抽屉</a>
+            <a href="scheme-b.html?scene=admin">ACL 全局矩阵</a>
+            <a href="scheme-b.html?vp=narrow">窄窗 960</a>
+          </div>
+        </div>
+      </div>
+    </article>
+
+    <!-- Scheme C -->
+    <article class="scheme-card">
+      <div class="preview-box preview-c">
+        <div style="display:flex;justify-content:space-between;font-size:11px;color:#4B525C;">
+          <strong>Card Stage & Progressive Depth</strong><span class="mono">象牙柔白 · 线性图标</span>
+        </div>
+        <div class="mini-frame" style="flex-direction:column;padding:7px;gap:5px;background:#FAF9F6;">
+          <div style="height:10px;border-radius:99px;background:#fff;border:1px solid rgba(28,31,35,0.1);"></div>
+          <div style="flex:1;display:grid;grid-template-columns:1fr 1fr;gap:5px;">
+            <div style="background:#fff;border:1px solid rgba(28,31,35,0.1);border-radius:6px;"></div>
+            <div style="background:#1C1F23;border-radius:6px;"></div>
+          </div>
+        </div>
+      </div>
+      <div class="sc-body">
+        <span class="sc-tag" style="background:rgba(59,76,202,0.1);color:#3B4CCA;">方案 C · 家庭日常与移动端首选</span>
+        <div>
+          <div class="sc-title">焦点卡片剧场与渐进纵深</div>
+          <div class="sc-en">Card Stage & Progressive Depth</div>
+        </div>
+        <p class="sc-desc">本机静置为顶部状态条，远端设备以统一线性硬件卡片成对呈现；点进深炭焦点剧场后配备顶部设备横跳条，兼顾平静首屏与专业深潜。</p>
+        <ul class="sc-list">
+          <li><span>•</span><span><strong>优势：</strong>3 秒亲和力最高，从桌面到 390px 手机端布局浑然一体。</span></li>
+          <li><span>•</span><span><strong>取舍：</strong>高频批量运维与跨设备全局矩阵对比仍略逊于方案 B。</span></li>
+        </ul>
+        <div class="sc-actions">
+          <a id="goC" href="scheme-c.html" class="btn-launch" style="background:#3B4CCA;">打开方案 C 交互原型 →</a>
+          <div class="quick-links">
+            <a href="scheme-c.html?mode=v1">v1 纯净态</a>
+            <a href="scheme-c.html?scene=diag">深炭焦点剧场</a>
+            <a href="scheme-c.html?scene=guest">温暖来宾页</a>
+            <a href="scheme-c.html?vp=mobile">手机 390</a>
+          </div>
+        </div>
+      </div>
+    </article>
+  </section>
+
+  <!-- Complete 7 Jobs Aesthetic Dimensions Table (All 7 Rows!) -->
+  <h2 class="section-title">乔布斯式审美七项标尺 · 真实权衡对照</h2>
+  <div class="matrix-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th style="width:15%;">审美标尺</th>
+          <th style="width:28%;">方案 A · 统一桌面中枢</th>
+          <th style="width:28%;">方案 B · 冷静主从工作台</th>
+          <th style="width:29%;">方案 C · 焦点卡片剧场</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>1. 一眼建立判断</strong></td>
+          <td>顶部桌面台面呈现可跨屏桌面设备，其余设备收在下方轻胶囊，兼顾空间关系与在线概览。</td>
+          <td>左侧常驻设备名录直接呈现全部节点与延迟，右侧诊断抽屉默认收起以保持首屏冷静。</td>
+          <td><strong>最柔和：</strong>顶部静谧协同条 + 本机瘦状态栏 + 远端大卡片，3 秒无压迫感找到动作。</td>
+        </tr>
+        <tr>
+          <td><strong>2. 操作符合预期</strong></td>
+          <td>物理屏幕台面仅放真实具备桌面输入能力的设备，点击 ⇄ 即交换左右越界方向。</td>
+          <td>⌘K 指令与左栏名录、中栏标签一一对应，高频操作全部可键盘闭环。</td>
+          <td>每张设备卡直接呈现最核心 1~2 个动词（「查看桌面」「发文件」），结果直观。</td>
+        </tr>
+        <tr>
+          <td><strong>3. 层次承担复杂性</strong></td>
+          <td>高级内网服务、实时诊断、虚拟地址路由均为按需折叠面板，日常不外溢。</td>
+          <td><strong>高复杂承载最佳：</strong>主栏分标签、右栏管诊断、治理页切全局 ACL 矩阵，扩容到 15+ 节点不乱。</td>
+          <td>画廊右上角独立切换「简洁 / 详细」，点击进入深炭焦点剧场承载全量专业能力。</td>
+        </tr>
+        <tr>
+          <td><strong>4. 结果可直接核对</strong></td>
+          <td colspan="3">三套方案统一严守真相：离线改 ACL 提示「已本地保存，待目标上线核验后生效」；暂停文件检查目标在线与半文件存在（已清理则提示需从头发送）；端口转发拆分「本地已监听」与「远端已连通」；串流显式联动暂停该设备越界键鼠；终端真实分离 tmux 至后台保留区。</td>
+        </tr>
+        <tr>
+          <td><strong>5. 探索保持上下文</strong></td>
+          <td>切换聚焦设备或展开折叠诊断区，始终留在「设备空间」上下文内。</td>
+          <td><strong>专业上下文最强：</strong>右侧诊断与 4 项测速抽屉随左栏选中的设备实时联动，且每台设备诊断状态严格隔离。</td>
+          <td>深炭焦点剧场顶部新增「设备快速切换条」，专业用户可横跳对比多台设备而无需退回画廊。</td>
+        </tr>
+        <tr>
+          <td><strong>6. 表达精确</strong></td>
+          <td colspan="3">三套方案均严格区分「不支持 / 未开启 / 已禁止 / 离线 / 在线但当前无连接 / 串流暂停中」，区分「保持对方分辨率 vs 跟随本机窗口」与「编码分辨率上限」，清零日常可见面上的工程黑话与 PRD 自白词。</td>
+        </tr>
+        <tr>
+          <td><strong>7. 品味服务使用</strong></td>
+          <td>晨雾瓷白 + 苹果蓝，去除了多余点阵与磨砂特效，原生感接近 macOS 系统设置，天然兼容 Longbridge NSH。</td>
+          <td>瑞士网格 1px 细线 + 等宽数字，秩序感强，全表格横向安全滚动不裁切，适配专业桌面窗口。</td>
+          <td>象牙柔白 + 温润石墨 + 统一 1.5px 线性硬件 SVG 图标，桌面与 390px 移动端视觉最统一。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- Honest Ordinary vs Pro Perspective & Round 2 Refinements -->
+  <h2 class="section-title">双评审席视角权衡 & 第 2 轮精修要点</h2>
+  <div class="review-grid">
+    <div class="review-box">
+      <h3>普通用户 vs 专业用户：如何选型？</h3>
+      <ul>
+        <li><strong>偏向普通用户与全端统一（手机 + 桌面）</strong>：首选 <strong>方案 C</strong>（平静卡片、低认知门槛、390px 首屏即见设备），次选 <strong>方案 A</strong>（双屏协同直觉强）。</li>
+        <li><strong>偏向专业用户、多设备扩容（10+ 节点）与深度 VPN 运维</strong>：首选 <strong>方案 B</strong>（左栏名录 + ⌘K 全键盘 + 右侧诊断抽屉 + 全局 ACL 矩阵），次选 <strong>方案 A</strong>。</li>
+        <li><strong>兼顾两类人群的融合思路</strong>：若未来做最终合并，可以 <strong>方案 A 或 C 的轻盈视觉与分层克制</strong> 为壳，吸收 <strong>方案 B 的 ⌘K 快速指令与按需诊断抽屉</strong>。</li>
+      </ul>
+    </div>
+    <div class="review-box">
+      <h3>第 2 轮双评审席核心修复清单</h3>
+      <ul>
+        <li><strong>空间与设备真相：</strong>无界面主机移出跨屏物理台面；「东京云节点」成为真实成员设备；入网批准真实加入设备并动态更新计数。</li>
+        <li><strong>双层串流悬浮条：</strong>默认收起仅留轻胶囊；展开第 1 层仅 4 组人话高频控制，专业编码/显示模式/分辨率上限/遥测收进第 2 层。</li>
+        <li><strong>真诊断与真状态机：</strong>按设备隔离 1 秒持续 Ping（可启停）与 4 项独立连续测速（十进制 MB/s & Mb/s + 5 分钟倒计时）；真实 tmux 分离/重附着；实时 60s 剪贴板租约到期；离线及清理半文件后诚实拒绝假续传。</li>
+        <li><strong>治理与 VPN 强联动：</strong>创世确认自动锁定主路径并真实变更角色；补齐创世保管生命周期；关闭虚拟网或禁策略自动撤销出口/子网；补全三方案邀请弹窗与本机串流白名单。</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="footer-note">
+    <span>零外部 CDN · 纯静态单文件 · 直接通过 <span class="mono">file://</span> 打开即可完整交互</span>
+    <span class="mono">docs/prototypes/ui-abc/</span>
+  </div>
+</div>
+
+<script>
+const LAUNCH = { mode: 'evo', scene: 'daily', vp: 'full' };
+function setLaunch(key, val) {
+  LAUNCH[key] = val;
+  if (key === 'mode') {
+    document.getElementById('mV1').classList.toggle('active', val === 'v1');
+    document.getElementById('mEvo').classList.toggle('active', val === 'evo');
+  }
+  if (key === 'vp') {
+    ['vFull','vWide','vNarrow','vMobile'].forEach(id => document.getElementById(id).classList.remove('active'));
+    document.getElementById({ full:'vFull', wide:'vWide', narrow:'vNarrow', mobile:'vMobile' }[val]).classList.add('active');
+  }
+  const q = `?mode=${LAUNCH.mode}&scene=${LAUNCH.scene}&vp=${LAUNCH.vp}`;
+  document.getElementById('goA').href = 'scheme-a.html' + q;
+  document.getElementById('goB').href = 'scheme-b.html' + q;
+  document.getElementById('goC').href = 'scheme-c.html' + q;
+}
+setLaunch('mode', 'evo');
+</script>
+</body>
+</html>

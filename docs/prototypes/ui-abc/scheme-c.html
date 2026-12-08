@@ -1,0 +1,1661 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>MioCube · 方案 C：焦点卡片剧场与渐进纵深 (Card Stage & Progressive Depth)</title>
+<style>
+  :root {
+    --proto-bg: #111317;
+    --proto-border: #262A33;
+    --proto-text: #E5E7EB;
+    --proto-muted: #9CA3AF;
+
+    --ivory: #FAF9F6;
+    --ivory-2: #F3F1EC;
+    --card: #FFFFFF;
+    --graphite: #1C1F23;
+    --graphite-2: #4B525C;
+    --graphite-3: #7A828E;
+    --line: rgba(28, 31, 35, 0.09);
+    --line-strong: rgba(28, 31, 35, 0.16);
+
+    --indigo: #3B4CCA;
+    --indigo-soft: rgba(59, 76, 202, 0.09);
+    --terracotta: #C25934;
+    --terracotta-soft: rgba(194, 89, 52, 0.10);
+    --sage: #247864;
+    --sage-soft: rgba(36, 120, 100, 0.10);
+    --danger: #B93232;
+    --danger-soft: rgba(185, 50, 50, 0.10);
+
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif;
+    --font-mono: "SF Mono", "JetBrains Mono", "Cascadia Mono", ui-monospace, Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; font-family: var(--font-sans); background: #191B1F; color: var(--graphite); -webkit-font-smoothing: antialiased; }
+  button, input, select { font-family: inherit; color: inherit; }
+  button { cursor: pointer; border: none; background: transparent; }
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .num { font-variant-numeric: tabular-nums; }
+
+  /* ================= OUTER PROTOTYPE CONSOLE (40px) ================= */
+  .proto-bar {
+    position: fixed; top: 0; left: 0; right: 0; height: 40px; z-index: 9000;
+    background: var(--proto-bg); border-bottom: 1px solid var(--proto-border);
+    color: var(--proto-text); font-size: 12px;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 12px; gap: 10px; overflow-x: auto; white-space: nowrap;
+  }
+  .proto-group { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .proto-label { color: var(--proto-muted); font-size: 11px; margin-right: 4px; }
+  .proto-link { color: #CBD5E1; text-decoration: none; padding: 4px 8px; border-radius: 6px; font-weight: 500; }
+  .proto-link:hover { background: rgba(255,255,255,0.08); color: #fff; }
+  .proto-link.active { background: rgba(59,130,246,0.22); color: #93C5FD; }
+  .proto-seg { display: inline-flex; background: #1C2029; border: 1px solid #2C313D; border-radius: 7px; padding: 2px; gap: 2px; }
+  .proto-seg button { padding: 3px 8px; border-radius: 5px; font-size: 11.5px; color: #9CA3AF; }
+  .proto-seg button:hover { color: #E5E7EB; }
+  .proto-seg button.active { background: #2D3546; color: #FFFFFF; font-weight: 500; }
+  .proto-seg button.evo-on.active { background: #3B4CCA; color: #FFFFFF; }
+  .proto-select { background: #1C2029; border: 1px solid #2C313D; color: #E5E7EB; border-radius: 7px; padding: 4px 8px; font-size: 11.5px; outline: none; }
+  .proto-div { width: 1px; height: 18px; background: #2A2F3A; margin: 0 4px; flex-shrink: 0; }
+
+  /* ================= VIEWPORT STAGE ================= */
+  .stage-outer {
+    padding-top: 40px; height: 100vh; width: 100%;
+    display: flex; align-items: stretch; justify-content: center;
+    background: #17191D; overflow: auto;
+  }
+  .stage-outer.framed { padding: 56px 20px 24px; align-items: flex-start; }
+  .app-frame {
+    width: 100%; height: calc(100vh - 40px);
+    background: var(--ivory); position: relative; overflow: hidden;
+    display: flex; flex-direction: column; transition: width 0.22s ease;
+  }
+  .stage-outer.framed .app-frame {
+    border-radius: 18px; box-shadow: 0 28px 74px rgba(0,0,0,0.52), 0 0 0 1px rgba(255,255,255,0.12);
+    height: calc(100vh - 80px); min-height: 680px;
+  }
+  .app-frame.vp-wide { width: 1440px; max-width: 100%; }
+  .app-frame.vp-narrow { width: 960px; max-width: 100%; }
+  .app-frame.vp-mobile { width: 390px; max-width: 100%; height: 812px !important; min-height: 760px; border-radius: 34px !important; border: 6px solid #0E1014; }
+
+  /* ================= SCHEME C: CLEAN TOPBAR ================= */
+  .c-header {
+    height: 58px; flex-shrink: 0; background: #FFFFFF;
+    border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 24px; gap: 12px; z-index: 25;
+  }
+  .c-brand { display: flex; align-items: center; gap: 10px; }
+  .c-mark { width: 30px; height: 30px; border-radius: 9px; background: var(--graphite); color: #FAF9F6; display: grid; place-items: center; font-weight: 700; font-size: 13px; }
+  .c-brand-name { font-size: 15.5px; font-weight: 650; letter-spacing: -0.02em; }
+
+  .c-nav-seg { display: inline-flex; background: var(--ivory-2); border: 1px solid var(--line); border-radius: 99px; padding: 3px; gap: 2px; }
+  .c-nav-seg button { padding: 5px 14px; border-radius: 99px; font-size: 12.5px; font-weight: 550; color: var(--graphite-2); }
+  .c-nav-seg button.active { background: #FFFFFF; color: var(--graphite); box-shadow: 0 1px 2px rgba(0,0,0,0.06); }
+
+  .c-net-pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 5px 12px; border-radius: 99px; background: #FFFFFF;
+    border: 1px solid var(--line-strong); font-size: 12px; font-weight: 550;
+  }
+  .c-net-pill:hover { border-color: var(--graphite-2); }
+
+  .c-body { flex: 1; overflow-y: auto; padding: 22px 26px 36px; }
+  .c-container { max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+
+  /* Quiet Collaboration Capsule */
+  .collab-capsule {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    background: #FFFFFF; border: 1px solid var(--line); border-radius: 14px; padding: 11px 16px;
+  }
+  .capsule-item { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--graphite-2); }
+  .capsule-div { width: 1px; height: 18px; background: var(--line); }
+
+  /* Slim Local Host Status Bar */
+  .local-host-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    background: #FFFFFF; border: 1px solid var(--line); border-radius: 14px; padding: 12px 16px;
+  }
+
+  /* Balanced Hardware Card Gallery */
+  .gallery-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
+  .hw-card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 17px;
+    padding: 18px 20px; display: flex; flex-direction: column; gap: 13px;
+    box-shadow: 0 1px 3px rgba(28, 31, 35, 0.04); transition: border-color 0.16s, box-shadow 0.16s;
+  }
+  .hw-card:hover { border-color: rgba(28,31,35,0.22); box-shadow: 0 6px 20px rgba(28,31,35,0.06); }
+  .hw-card.offline { background: #F5F4F0; }
+  .hw-card.streaming { border-color: var(--sage); box-shadow: 0 0 0 3px var(--sage-soft); }
+
+  .hw-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+  .hw-icon {
+    width: 40px; height: 40px; border-radius: 11px; background: var(--ivory-2);
+    border: 1px solid var(--line); display: grid; place-items: center; color: var(--graphite); flex-shrink: 0;
+  }
+  .hw-name { font-size: 15.5px; font-weight: 650; letter-spacing: -0.015em; }
+  .hw-os { font-size: 12px; color: var(--graphite-3); margin-top: 2px; }
+  .hw-status-line { font-size: 13px; color: var(--graphite-2); display: flex; align-items: center; gap: 7px; }
+  .hw-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .hw-pro-strip {
+    border-top: 1px solid var(--line); padding-top: 11px;
+    display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--graphite-2);
+  }
+
+  /* ================= DARK CHARCOAL FOCUS STAGE + QUICK SWITCHER ================= */
+  .focus-theater {
+    background: #1B1E23; color: #F4F4F1; border-radius: 20px; padding: 20px 24px 22px;
+    border: 1px solid rgba(255,255,255,0.08);
+    display: flex; flex-direction: column; gap: 16px;
+  }
+  .focus-switcher {
+    display: flex; align-items: center; gap: 6px; overflow-x: auto; padding-bottom: 12px;
+    border-bottom: 1px solid rgba(255,255,255,0.09);
+  }
+  .fs-chip {
+    padding: 5px 11px; border-radius: 99px; font-size: 12px; color: #A6B0BD;
+    background: rgba(255,255,255,0.05); border: 1px solid transparent; white-space: nowrap;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .fs-chip:hover { color: #FFFFFF; background: rgba(255,255,255,0.1); }
+  .fs-chip.active { background: #FAF9F6; color: #1C1F23; font-weight: 600; }
+
+  .focus-top-bar { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+  .focus-metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  .fm-cell { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.09); border-radius: 12px; padding: 11px 13px; }
+  .fm-k { font-size: 11px; color: #9CA3AF; }
+  .fm-v { font-size: 13.5px; font-weight: 600; margin-top: 3px; color: #F9FAFB; }
+
+  .stage-surface { background: #FFFFFF; border: 1px solid var(--line); border-radius: 16px; padding: 18px 20px; }
+
+  /* Proportional Minimalist Screen Arrangement Diagrams */
+  .screen-diagram-row { display: flex; align-items: center; justify-content: center; gap: 0; overflow-x: auto; padding: 10px 4px; }
+  .sdiag-box {
+    border: 1.5px solid var(--line-strong); border-radius: 10px; background: var(--ivory);
+    padding: 10px 12px; display: flex; flex-direction: column; justify-content: space-between; flex-shrink: 0;
+  }
+  .sdiag-box.desktop-big { width: 168px; height: 96px; }
+  .sdiag-box.laptop-med { width: 144px; height: 86px; }
+  .sdiag-box.streaming { border-color: var(--sage); background: var(--sage-soft); }
+
+  /* Atoms */
+  .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+  .dot.sage { background: var(--sage); }
+  .dot.indigo { background: var(--indigo); }
+  .dot.terra { background: var(--terracotta); }
+  .dot.gray { background: #9CA3AF; }
+
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 550;
+    padding: 3px 9px; border-radius: 99px; background: var(--ivory-2); color: var(--graphite-2); border: 1px solid var(--line);
+  }
+  .pill.sage { background: var(--sage-soft); color: var(--sage); border-color: rgba(36,120,100,0.22); }
+  .pill.indigo { background: var(--indigo-soft); color: var(--indigo); border-color: rgba(59,76,202,0.22); }
+  .pill.terra { background: var(--terracotta-soft); color: var(--terracotta); border-color: rgba(194,89,52,0.24); }
+  .pill.dark { background: rgba(255,255,255,0.1); color: #E5E7EB; border-color: rgba(255,255,255,0.16); }
+
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    padding: 7px 14px; border-radius: 10px; font-size: 13px; font-weight: 550;
+    border: 1px solid var(--line-strong); background: #FFFFFF; color: var(--graphite);
+  }
+  .btn:hover:not(:disabled) { background: var(--ivory-2); }
+  .btn:disabled { opacity: 0.42; cursor: not-allowed; }
+  .btn.primary { background: var(--graphite); color: #FAF9F6; border-color: var(--graphite); }
+  .btn.indigo { background: var(--indigo); color: #FFFFFF; border-color: var(--indigo); }
+  .btn.danger { color: var(--danger); border-color: rgba(185,50,50,0.34); background: #fff; }
+  .btn.danger:hover:not(:disabled) { background: var(--danger-soft); }
+  .btn.dark-ghost { background: rgba(255,255,255,0.08); color: #F4F4F1; border-color: rgba(255,255,255,0.16); }
+  .btn.dark-ghost:hover { background: rgba(255,255,255,0.15); }
+  .btn.sm { padding: 5px 11px; font-size: 12px; border-radius: 8px; }
+  .btn.xs { padding: 3px 8px; font-size: 11.5px; border-radius: 7px; }
+
+  .switch { width: 34px; height: 20px; border-radius: 99px; background: #CBC9C2; position: relative; transition: background 0.16s; flex-shrink: 0; }
+  .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform 0.16s; }
+  .switch.on { background: var(--sage); }
+  .switch.on::after { transform: translateX(14px); }
+
+  .row-line { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 0; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  .row-line:last-child { border-bottom: none; padding-bottom: 0; }
+  .row-line:first-child { padding-top: 0; }
+
+  .notice { padding: 10px 13px; border-radius: 11px; font-size: 12.5px; line-height: 1.5; margin-bottom: 12px; display: flex; gap: 8px; align-items: flex-start; }
+  .notice.terra { background: var(--terracotta-soft); color: #9A3B1B; border: 1px solid rgba(194,89,52,0.24); }
+  .notice.sage { background: var(--sage-soft); color: #185748; border: 1px solid rgba(36,120,100,0.24); }
+
+  .term-box { background: #14171C; color: #E5E7EB; border-radius: 11px; padding: 13px; font-family: var(--font-mono); font-size: 12px; line-height: 1.55; }
+  .bench-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 10px; }
+  .bench-card { border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; background: var(--ivory); }
+  .bench-card.running { border-color: var(--indigo); background: var(--indigo-soft); }
+  .bench-track { height: 6px; border-radius: 99px; background: #E5E3DC; overflow: hidden; margin-top: 5px; }
+  .bench-fill { height: 100%; border-radius: 99px; background: var(--indigo); transition: width 0.3s ease; }
+
+  .c-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
+  .c-tab { padding: 6px 12px; border-radius: 99px; font-size: 12.5px; font-weight: 550; color: var(--graphite-2); background: var(--ivory-2); }
+  .c-tab.active { background: var(--graphite); color: #FAF9F6; }
+
+  .density-seg { display: inline-flex; background: var(--ivory-2); border: 1px solid var(--line); border-radius: 99px; padding: 2px; gap: 2px; }
+  .density-seg button { padding: 4px 11px; border-radius: 99px; font-size: 12px; color: var(--graphite-2); }
+  .density-seg button.active { background: #fff; color: var(--graphite); font-weight: 600; }
+
+  /* ================= STREAMING WINDOW (TWO-TIER) & MODALS ================= */
+  .stream-backdrop { position: absolute; inset: 0; z-index: 500; background: rgba(12, 14, 18, 0.82); display: none; align-items: center; justify-content: center; padding: 18px; }
+  .stream-backdrop.open { display: flex; }
+  .stream-backdrop.fullscreen { padding: 0; background: #090B0E; }
+  .stream-window { width: 100%; max-width: 1120px; height: 100%; max-height: 700px; background: #101216; border-radius: 16px; overflow: hidden; border: 1px solid rgba(255,255,255,0.12); display: flex; flex-direction: column; position: relative; color: #F5F5F2; }
+  .stream-backdrop.fullscreen .stream-window { max-width: none; max-height: none; border-radius: 0; }
+  .stream-titlebar { height: 36px; background: #171A20; border-bottom: 1px solid rgba(255,255,255,0.08); display: flex; align-items: center; justify-content: space-between; padding: 0 14px; font-size: 12px; color: #D1D5DB; }
+  .stream-backdrop.fullscreen .stream-titlebar { display: none; }
+  .stream-canvas { flex: 1; position: relative; overflow: hidden; background: linear-gradient(155deg, #171D29 0%, #0E1117 100%); display: flex; align-items: center; justify-content: center; }
+  .float-entry { position: absolute; top: 14px; left: 14px; z-index: 30; display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px; border-radius: 99px; background: rgba(20, 22, 27, 0.72); border: 1px solid rgba(255,255,255,0.22); color: #FAF9F6; font-size: 12px; font-weight: 550; }
+  .float-entry.hidden { opacity: 0; pointer-events: none; }
+  .float-bar { position: absolute; top: 14px; left: 14px; right: 14px; z-index: 35; background: rgba(22, 24, 30, 0.96); border: 1px solid rgba(255,255,255,0.16); border-radius: 13px; padding: 11px 14px; display: none; flex-direction: column; gap: 10px; }
+  .float-bar.open { display: flex; }
+  .float-adv { display: none; flex-direction: column; gap: 8px; padding-top: 9px; border-top: 1px solid rgba(255,255,255,0.1); }
+  .float-adv.open { display: flex; }
+  .ctrl-chip { padding: 4px 9px; border-radius: 7px; font-size: 11.5px; background: rgba(255,255,255,0.09); color: #E5E7EB; border: 1px solid rgba(255,255,255,0.14); }
+  .ctrl-chip.on { background: rgba(59,76,202,0.48); color: #E0E7FF; border-color: rgba(129,140,248,0.52); }
+  .ctrl-chip.warn { background: rgba(194,89,52,0.38); color: #FED7AA; border-color: rgba(251,146,60,0.45); }
+  .ctrl-select { background: #222630; border: 1px solid rgba(255,255,255,0.16); color: #FAF9F6; border-radius: 7px; padding: 4px 7px; font-size: 11.5px; }
+
+  .modal-backdrop { position: absolute; inset: 0; z-index: 650; background: rgba(20,22,27,0.52); display: none; align-items: center; justify-content: center; padding: 16px; }
+  .modal-backdrop.open { display: flex; }
+  .modal-box { width: 100%; max-width: 520px; max-height: 90%; overflow-y: auto; background: #FFFFFF; border-radius: 18px; padding: 22px; border: 1px solid var(--line); }
+  .path-option { width: 100%; text-align: left; border: 1.5px solid var(--line-strong); border-radius: 12px; padding: 11px 13px; margin-top: 8px; }
+  .path-option.selected { border-color: var(--indigo); background: var(--indigo-soft); }
+
+  .toast-wrap { position: absolute; bottom: 16px; right: 16px; z-index: 850; display: flex; flex-direction: column; gap: 6px; pointer-events: none; }
+  .toast { background: var(--graphite); color: #FAF9F6; padding: 9px 14px; border-radius: 11px; font-size: 12.5px; max-width: 340px; }
+
+  /* ================= RESPONSIVE VIEWPORTS ================= */
+  .app-frame.vp-narrow .c-header { padding: 0 16px; }
+  .app-frame.vp-narrow .c-body { padding: 16px 16px 28px; }
+  .app-frame.vp-narrow .focus-metrics { grid-template-columns: repeat(2, 1fr); }
+
+  .app-frame.vp-mobile .c-header { padding: 0 12px; height: 52px; }
+  .app-frame.vp-mobile .c-brand-name { font-size: 14px; }
+  .app-frame.vp-mobile .c-nav-seg button { padding: 4px 10px; font-size: 11.5px; }
+  .app-frame.vp-mobile .c-body { padding: 12px 12px 24px; }
+  .app-frame.vp-mobile .c-container { gap: 11px; }
+  /* Compact single-line collab capsule on 390px so device cards show immediately above the fold! */
+  .app-frame.vp-mobile .collab-capsule { padding: 7px 11px; border-radius: 11px; flex-wrap: nowrap; overflow-x: auto; gap: 8px; }
+  .app-frame.vp-mobile .capsule-item { white-space: nowrap; font-size: 11.5px; }
+  .app-frame.vp-mobile .local-host-bar { padding: 9px 12px; }
+  .app-frame.vp-mobile .gallery-grid { grid-template-columns: 1fr; gap: 11px; }
+  .app-frame.vp-mobile .hw-card { padding: 14px 15px; gap: 10px; }
+  .app-frame.vp-mobile .focus-theater { padding: 14px; border-radius: 15px; }
+  .app-frame.vp-mobile .focus-metrics { grid-template-columns: 1fr 1fr; }
+  .app-frame.vp-mobile .bench-grid { grid-template-columns: 1fr; }
+</style>
+</head>
+<body>
+
+<header class="proto-bar">
+  <div class="proto-group">
+    <span class="proto-label">MioCube 原型</span>
+    <a class="proto-link" href="index.html">总览</a>
+    <a class="proto-link" href="scheme-a.html">方案 A · 桌面中枢</a>
+    <a class="proto-link" href="scheme-b.html">方案 B · 主从工作台</a>
+    <a class="proto-link active" href="scheme-c.html">方案 C · 卡片剧场</a>
+  </div>
+  <div class="proto-group">
+    <span class="proto-label">演进阶段</span>
+    <div class="proto-seg">
+      <button id="btnModeV1" onclick="setMode('v1')">当前能力 (v1)</button>
+      <button id="btnModeEvo" class="evo-on active" onclick="setMode('evo')">演进态 (+管理员 +VPN组网)</button>
+    </div>
+    <div class="proto-div"></div>
+    <span class="proto-label">场景</span>
+    <select id="sceneSelect" class="proto-select" onchange="setScene(this.value)">
+      <option value="daily">日常协同</option>
+      <option value="stream">桌面串流窗口</option>
+      <option value="admin">管理员与创世确认</option>
+      <option value="diag">网络异常与诊断</option>
+      <option value="guest">限时来宾视角</option>
+      <option value="onboard">首次引导</option>
+    </select>
+  </div>
+  <div class="proto-group">
+    <span class="proto-label">视口</span>
+    <div class="proto-seg">
+      <button id="vpFull" class="active" onclick="setViewport('full')">撑满</button>
+      <button id="vpWide" onclick="setViewport('wide')">宽屏 1440</button>
+      <button id="vpNarrow" onclick="setViewport('narrow')">窄窗 960</button>
+      <button id="vpMobile" onclick="setViewport('mobile')">移动 390</button>
+    </div>
+  </div>
+</header>
+
+<div id="stageOuter" class="stage-outer">
+  <div id="appFrame" class="app-frame">
+    <div id="productRoot" style="display:flex;flex-direction:column;flex:1;min-height:0;"></div>
+
+    <!-- Two-Tier Desktop Streaming Overlay -->
+    <div id="streamBackdrop" class="stream-backdrop">
+      <div class="stream-window">
+        <div class="stream-titlebar">
+          <div style="display:flex;align-items:center;gap:8px;"><span class="dot sage"></span><strong id="streamWinTitle">桌面串流</strong></div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <span style="color:#9CA3AF;">Ctrl+Alt+~ 控制条 · Ctrl+Shift+D 切屏</span>
+            <button class="ctrl-chip" onclick="toggleStreamFullscreen()">全屏 (F11)</button>
+            <button class="ctrl-chip" style="background:rgba(185,50,50,0.4);color:#FECACA;" onclick="closeStream()">断开</button>
+          </div>
+        </div>
+        <div class="stream-canvas">
+          <button id="floatEntryBtn" class="float-entry" onclick="toggleFloatBar(true)">
+            <span class="dot sage"></span><span id="entryNameTag">轻薄本 Pro</span><span class="mono" id="entryFpsTag">60 fps</span><span>▾</span>
+          </button>
+
+          <div id="floatBar" class="float-bar">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px;">
+              <div style="display:flex;align-items:center;gap:9px;flex-wrap:wrap;">
+                <label style="color:#9CA3AF;">显示器 <select class="ctrl-select" id="stDisplay" onchange="updateStreamOpt('displayIdx',Number(this.value))"><option value="0">主屏 2560×1600</option><option value="1">副屏 1920×1080</option></select></label>
+                <button id="stAudioOn" class="ctrl-chip on" onclick="toggleStreamBool('audioOn')">声音：开</button>
+                <select class="ctrl-select" id="stVolume" onchange="updateStreamOpt('volume',this.value)"><option>25%</option><option>50%</option><option>75%</option><option>100%</option></select>
+                <label style="color:#9CA3AF;">画面尺寸 <select class="ctrl-select" id="stHostMode" onchange="updateStreamOpt('hostDisplayMode',this.value)"><option value="keep">保持对方原分辨率</option><option value="match">跟随本机窗口 (退出还原)</option></select></label>
+                <span id="streamAudioDegradeBadge" class="ctrl-chip warn" style="display:none;">声音暂时不可用（画面正常）</span>
+              </div>
+              <div style="display:flex;gap:6px;">
+                <button id="btnAdvToggle" class="ctrl-chip" onclick="toggleStreamAdv()">高级参数与遥测 ▾</button>
+                <button class="ctrl-chip" onclick="toggleStreamFullscreen()">全屏</button>
+                <button class="ctrl-chip" onclick="toggleFloatBar(false)">收起</button>
+                <button class="ctrl-chip" style="background:rgba(185,50,50,0.42);color:#FECACA;" onclick="closeStream()">断开</button>
+              </div>
+            </div>
+            <div id="floatAdv" class="float-adv">
+              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;font-size:11.5px;">
+                <label style="color:#9CA3AF;">编码 <select class="ctrl-select" id="stCodec" onchange="updateStreamOpt('codec',this.value)"><option>HEVC</option><option>H.264</option><option>AV1</option></select></label>
+                <label style="color:#9CA3AF;">编码上限 <select class="ctrl-select" id="stResCap" onchange="updateStreamOpt('encodeCap',this.value)"><option value="原始">原始 (最高 4K)</option><option>1440p</option><option>1080p</option><option>720p</option></select></label>
+                <label style="color:#9CA3AF;">帧率 <select class="ctrl-select" id="stFps" onchange="updateStreamOpt('fps',Number(this.value))"><option value="30">30</option><option value="60">60</option><option value="120">120</option></select></label>
+                <button id="stConstFps" class="ctrl-chip" onclick="toggleStreamBool('constFps')">恒定帧率：关</button>
+                <label style="color:#9CA3AF;">码率上限 <select class="ctrl-select" id="stBitrate" onchange="updateStreamOpt('bitrate',this.value)"><option>自动</option><option>3 Mbps</option><option>5 Mbps</option><option>10 Mbps</option><option>20 Mbps</option><option>30 Mbps</option><option>50 Mbps</option></select></label>
+                <button id="stVsync" class="ctrl-chip on" onclick="toggleStreamBool('vsync')">VSync：开</button>
+                <button id="stImmersive" class="ctrl-chip" onclick="toggleStreamBool('immersive')">接管系统快捷键：关</button>
+                <button class="ctrl-chip" onclick="hideFloatEntry()">隐藏入口 (零遮挡)</button>
+                <button class="ctrl-chip" onclick="toggleAudioDegrade()">模拟音频降级</button>
+              </div>
+              <div id="streamTelemetryBar" class="mono" style="font-size:11px;color:#9CA3AF;display:flex;flex-wrap:wrap;gap:14px;"></div>
+            </div>
+          </div>
+
+          <div style="width:86%;height:80%;border-radius:12px;border:1px solid rgba(255,255,255,0.1);background:linear-gradient(135deg,#202736,#141821);padding:18px;display:flex;flex-direction:column;justify-content:space-between;">
+            <div style="display:flex;justify-content:space-between;font-size:12px;">
+              <strong style="color:#C7D2FE;" id="remoteDispLabel">轻薄本 Pro · 主屏</strong>
+              <span class="mono" style="color:#9CA3AF;font-size:11px;" id="remoteModeBanner">保持对方分辨率 · 编码上限 原始</span>
+            </div>
+            <div style="background:rgba(16,18,22,0.86);border:1px solid rgba(255,255,255,0.1);border-radius:10px;padding:13px 15px;font-size:12.5px;color:#E5E7EB;max-width:560px;line-height:1.6;">
+              <div style="color:#A5B4FC;font-weight:600;margin-bottom:4px;" id="mockHeader">● 正在远程观看桌面</div>
+              <div id="mockVideoSpec"></div>
+              <div id="mockAudioSpec"></div>
+              <div id="mockImmersiveNote" style="color:#FDBA74;margin-top:6px;"></div>
+            </div>
+            <div style="display:flex;justify-content:space-between;font-size:11px;color:#9CA3AF;background:rgba(0,0,0,0.4);padding:6px 11px;border-radius:7px;">
+              <span id="mockTaskbarLeft">Windows 11 · 远端桌面</span>
+              <span>对方扬声器已自动静音</span>
+            </div>
+          </div>
+
+          <div style="position:absolute;bottom:14px;left:14px;right:14px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <div style="background:rgba(20,22,27,0.85);border:1px solid rgba(251,146,60,0.42);color:#FED7AA;padding:5px 11px;border-radius:9px;font-size:11.5px;" id="streamPauseNotice">
+              ⚡ 对该设备的屏边越界键鼠已自动暂停，关闭串流自动恢复
+            </div>
+            <div id="entryHiddenHint" style="display:none;background:rgba(20,22,27,0.85);border:1px solid rgba(255,255,255,0.16);color:#E5E7EB;padding:5px 11px;border-radius:9px;font-size:11.5px;">
+              已隐藏入口 · 按 Ctrl+Alt+~ 唤回 <button class="ctrl-chip" style="margin-left:6px;" onclick="showFloatEntry()">唤回</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="modalBackdrop" class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div id="modalBox" class="modal-box"></div>
+    </div>
+    <div id="toastWrap" class="toast-wrap"></div>
+  </div>
+</div>
+
+<script>
+// Unified 1.5px linear SVG hardware icons (zero emoji!)
+const HW_ICONS = {
+  desktop: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>`,
+  laptop: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="16" height="11" rx="1.8"/><path d="M2 19h20"/></svg>`,
+  server: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="6" rx="1.5"/><rect x="4" y="14" width="16" height="6" rx="1.5"/><circle cx="8" cy="7" r="0.8" fill="currentColor"/><circle cx="8" cy="17" r="0.8" fill="currentColor"/></svg>`,
+  cloud: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18h10a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.2 8.5 3.8 3.8 0 0 0 7 18Z"/></svg>`,
+  phone: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="3" width="10" height="18" rx="2.2"/><path d="M11 17.5h2"/></svg>`,
+  tablet: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M11 17.5h2"/></svg>`
+};
+
+const STATE = {
+  mode: 'evo',
+  scene: 'daily',
+  viewport: 'full',
+  nav: 'devices',     // ONLY 2 clean top-level tabs: 'devices' | 'gov'
+  density: 'calm',    // 'calm' | 'detail' (lives in Device Gallery header; never clears focusId!)
+  focusId: null,
+  focusTab: 'services', // 'services' | 'diag' | 'acl' | 'vpn'
+  showVpnTray: false,
+  showFilesTray: false,
+  showScreensTray: false,
+
+  deskOrder: ['laptop', 'studio'],
+  networkName: '工作室私有网',
+  vpnEnabled: true,
+  exitNodeId: 'none',
+  localAllowExit: false,
+  memberDataRelay: true,
+  subnetRoutes: [
+    { id: 'sr1', nodeId: 'linux', nodeName: '客厅开发机', cidr: '192.168.10.0/24', desc: '家庭 NAS 与路由器网段', approved: true, memberEnabled: true }
+  ],
+
+  localHostStreamEnabled: true,
+  localHostAutoMute: true,
+  hostStreamWhitelist: ['laptop', 'linux', 'office'],
+  localHasCustody: true,
+
+  inputState: 'standby',
+  clipboardEnabled: true,
+  clipboardItem: {
+    sourceName: '轻薄本 Pro', kind: '文件选集', summary: '3 张界面视觉稿 (.png, 18.4 MB)',
+    updatedAt: '刚刚', pulled: false, pasteSpeed: '0 MB/s', leaseSec: 60, expired: false
+  },
+
+  fileTasks: [
+    { id: 'ft_on', name: '产品演示录屏.mp4', size: '186 MB', targetId: 'laptop', dir: '发往 轻薄本 Pro', status: 'paused', progress: 48, reason: '传输已暂停，保留断点', halfFileExists: true },
+    { id: 'ft1', name: 'MioCube-原型验收包.zip', size: '428 MB', targetId: 'office', dir: '发往 办公室备份机', status: 'paused', progress: 64, reason: '对方离线，已保留断点', halfFileExists: true },
+    { id: 'ft2', name: '设计规范-v2.pdf', size: '24.6 MB', targetId: 'linux', dir: '发往 客厅开发机', status: 'transferring', progress: 56, speed: '47.6 MB/s', reason: '直连传输中', halfFileExists: true },
+    { id: 'ft3', name: 'release-notes.md', size: '18 KB', targetId: 'phone', dir: '发往 随身手机', status: 'unconfirmed', progress: 100, reason: '已送出，等待对方保存确认', halfFileExists: true },
+    { id: 'ft4', name: 'render-final.png', size: '11.2 MB', targetId: 'laptop', dir: '来自 轻薄本 Pro', status: 'completed', progress: 100, reason: '对方已完整保存，确认无损坏', halfFileExists: false },
+    { id: 'ft5', name: 'build-symbols.tar.zst', size: '192 MB', targetId: 'linux', dir: '待发往 客厅开发机', status: 'unsent', progress: 0, reason: '待确认发送', halfFileExists: false }
+  ],
+
+  pendingAdmissions: [
+    { id: 'adm1', name: '平板浏览器', platform: 'Safari · 浏览器节点', shortId: 'nd_9f4a…c21e', fullId: 'nd_9f4a8e21b04c7129a6f03d1ec21e', stage: 'waiting' }
+  ],
+  guests: [
+    { id: 'g1', name: '设计师临时访客', targetNode: '工作室台式机', service: '定向文件分享', remainingSec: 2538, active: true }
+  ],
+
+  devices: [
+    {
+      id: 'studio', name: '工作室台式机', iconKey: 'desktop', os: 'Windows 11', isLocal: true, hasDesktop: true, role: '管理员', genesisCustody: true,
+      online: true, connected: true, path: '本机', calmStatus: '本机在线 · 允许桌面被控', rtt: 0, loss: '0.0%', vip: '100.64.0.12', dns: 'studio-pc.mio',
+      shortId: 'nd_10a4…88b1', fullId: 'nd_10a4c9f8e21b7d4039a6f102c88b1',
+      caps: { streamHost: 'enabled', input: 'ready', clipboard: 'enabled', files: 'ready', terminal: 'unsupported', web: 'ready', forward: 'ready' },
+      acl: { stream: true, input: true, clipboard: true, files: true, terminal: false, web: true, forward: true, exit: true, subnet: true },
+      aclPendingSync: false, tmux: [], webUrl: '', forwards: []
+    },
+    {
+      id: 'laptop', name: '轻薄本 Pro', iconKey: 'laptop', os: 'Windows 11', isLocal: false, hasDesktop: true, role: '管理员', genesisCustody: true,
+      online: true, connected: true, path: '直连', calmStatus: '已直连 · 极快 (1.8 ms)', rtt: 1.8, loss: '0.0%', vip: '100.64.0.15', dns: 'laptop-pro.mio',
+      shortId: 'nd_3c7e…4f09', fullId: 'nd_3c7e51a09d824b11f0c4a2e94f09', terminalEnv: '经由 WSL 环境',
+      caps: { streamHost: 'enabled', input: 'ready', clipboard: 'enabled', files: 'ready', terminal: 'ready', web: 'ready', forward: 'ready' },
+      acl: { stream: true, input: true, clipboard: true, files: true, terminal: true, web: true, forward: true, exit: false, subnet: true },
+      aclPendingSync: false,
+      tmux: [{ name: 'ui-dev', cmd: 'pnpm dev (运行 2h14m)', attached: true }],
+      webUrl: 'http://127.0.0.1:5173',
+      forwards: [{ proto: 'TCP', local: '127.0.0.1:8088', remote: '127.0.0.1:5173', reachable: true }]
+    },
+    {
+      id: 'linux', name: '客厅开发机', iconKey: 'server', os: 'Ubuntu 24.04 · 无界面主机', isLocal: false, hasDesktop: false, role: '普通成员', genesisCustody: false,
+      online: true, connected: true, path: '直连', calmStatus: '已直连 · 终端与内网服务就绪', rtt: 3.2, loss: '0.0%', vip: '100.64.0.21', dns: 'living-dev.mio',
+      shortId: 'nd_7b21…d902', fullId: 'nd_7b2180fe33a91c64b0e2517ad902', isExitCapable: true,
+      caps: { streamHost: 'unsupported', input: 'unsupported', clipboard: 'disabled', files: 'ready', terminal: 'ready', web: 'ready', forward: 'ready' },
+      acl: { stream: false, input: false, clipboard: false, files: true, terminal: true, web: true, forward: true, exit: true, subnet: true },
+      aclPendingSync: false,
+      tmux: [{ name: 'build-core', cmd: 'cargo watch -x check', attached: true }, { name: 'nas-sync', cmd: 'rsync --progress /data', attached: false }],
+      webUrl: 'http://192.168.10.2:5000',
+      forwards: [{ proto: 'TCP', local: '127.0.0.1:5432', remote: '127.0.0.1:5432', reachable: true }, { proto: 'UDP', local: '127.0.0.1:51820', remote: '192.168.10.1:51820', reachable: true }]
+    },
+    {
+      id: 'tokyo', name: '东京云节点', iconKey: 'cloud', os: 'Debian 12 · 公网节点', isLocal: false, hasDesktop: false, role: '普通成员', genesisCustody: false,
+      online: true, connected: false, path: '在线（当前无活跃连接）', calmStatus: '在线待连 · 可作出口节点 (44 ms)', rtt: 44.2, loss: '0.0%', vip: '100.64.0.99', dns: 'tokyo-edge.mio',
+      shortId: 'nd_55e1…7c10', fullId: 'nd_55e19a7c002f8b41d3c902a17c10', isExitCapable: true,
+      caps: { streamHost: 'unsupported', input: 'unsupported', clipboard: 'disabled', files: 'ready', terminal: 'ready', web: 'ready', forward: 'ready' },
+      acl: { stream: false, input: false, clipboard: false, files: true, terminal: true, web: true, forward: true, exit: true, subnet: false },
+      aclPendingSync: false,
+      tmux: [{ name: 'edge-proxy', cmd: 'journalctl -f (后台)', attached: false }],
+      webUrl: 'http://127.0.0.1:9090', forwards: []
+    },
+    {
+      id: 'phone', name: '随身手机', iconKey: 'phone', os: 'Android 15', isLocal: false, hasDesktop: false, role: '普通成员', genesisCustody: false,
+      online: true, connected: true, path: '中继 (经客厅开发机)', calmStatus: '中继在线 · 可传文件与剪贴板', rtt: 28.4, loss: '0.2%', vip: '100.64.0.34', dns: 'phone-pixel.mio',
+      shortId: 'nd_a15f…77e3', fullId: 'nd_a15f44c291e08a3b61d8f40c77e3',
+      caps: { streamHost: 'unsupported', input: 'unsupported', clipboard: 'enabled', files: 'ready', terminal: 'unsupported', web: 'disabled', forward: 'unsupported' },
+      acl: { stream: false, input: false, clipboard: true, files: true, terminal: false, web: false, forward: false, exit: false, subnet: true },
+      aclPendingSync: false, tmux: [], webUrl: '', forwards: []
+    },
+    {
+      id: 'office', name: '办公室备份机', iconKey: 'desktop', os: 'Windows 11', isLocal: false, hasDesktop: true, role: '普通成员', genesisCustody: false,
+      online: false, connected: false, path: '离线 (2 小时前)', calmStatus: '离线 · 上次在线 2 小时前', rtt: null, loss: '—', vip: '100.64.0.48', dns: 'office-bak.mio',
+      shortId: 'nd_e80c…11a4', fullId: 'nd_e80c12a773f94b20c6e18d4011a4',
+      caps: { streamHost: 'enabled', input: 'offline', clipboard: 'offline', files: 'offline', terminal: 'offline', web: 'offline', forward: 'offline' },
+      acl: { stream: true, input: true, clipboard: true, files: true, terminal: false, web: false, forward: true, exit: false, subnet: false },
+      aclPendingSync: false, tmux: [], webUrl: 'http://127.0.0.1:9000',
+      forwards: [{ proto: 'TCP', local: '127.0.0.1:13389', remote: '127.0.0.1:3389', reachable: false }]
+    }
+  ],
+
+  diagByPeer: {
+    laptop: { sessions: 1, paths: 3, showPaths: false, pingRunning: false, pingSeq: 0, pingLog: '点击「开始 Ping」每秒探测一次', activeBench: null, benchSecLeft: 300, benchStats: { ch1: { mbs: 51.5, mbps: 412 }, ch4: { mbs: 85.5, mbps: 684 }, tcp1: { mbs: 58.1, mbps: 465 }, tcp4: { mbs: 92.8, mbps: 742 } }, candidates: ['物理局域网直连 · 1.8 ms (优选)', '公网直连候选 · 9.4 ms', '经客厅开发机中继 · 5.2 ms'] },
+    linux: { sessions: 1, paths: 2, showPaths: false, pingRunning: false, pingSeq: 0, pingLog: '点击「开始 Ping」每秒探测一次', activeBench: null, benchSecLeft: 300, benchStats: { ch1: { mbs: 48.2, mbps: 386 }, ch4: { mbs: 81.0, mbps: 648 }, tcp1: { mbs: 55.0, mbps: 440 }, tcp4: { mbs: 88.5, mbps: 708 } }, candidates: ['物理局域网直连 · 3.2 ms (优选)', '公网直连候选 · 12.1 ms'] },
+    tokyo: { sessions: 0, paths: 1, showPaths: false, pingRunning: false, pingSeq: 0, pingLog: '在线但无活跃会话；开始 Ping 将新建会话', activeBench: null, benchSecLeft: 300, benchStats: { ch1: { mbs: 11.4, mbps: 91 }, ch4: { mbs: 22.8, mbps: 182 }, tcp1: { mbs: 12.9, mbps: 103 }, tcp4: { mbs: 26.2, mbps: 210 } }, candidates: ['公网直连 · 44.2 ms (待建连)'] },
+    phone: { sessions: 1, paths: 2, showPaths: false, pingRunning: false, pingSeq: 0, pingLog: '点击「开始 Ping」每秒探测一次', activeBench: null, benchSecLeft: 300, benchStats: { ch1: { mbs: 7.8, mbps: 62 }, ch4: { mbs: 14.8, mbps: 118 }, tcp1: { mbs: 9.2, mbps: 74 }, tcp4: { mbs: 17.0, mbps: 136 } }, candidates: ['经客厅开发机中继 · 28.4 ms (优选)', '蜂窝公网穿透 · 探测中'] },
+    office: { sessions: 0, paths: 0, showPaths: false, pingRunning: false, pingSeq: 0, pingLog: '设备离线，暂无连接路径', activeBench: null, benchSecLeft: 300, benchStats: { ch1: { mbs: 0, mbps: 0 }, ch4: { mbs: 0, mbps: 0 }, tcp1: { mbs: 0, mbps: 0 }, tcp4: { mbs: 0, mbps: 0 } }, candidates: [] }
+  },
+
+  activeTmuxName: null,
+  webInputUrl: '',
+  showFullIdMap: {},
+
+  stream: {
+    open: false, targetId: 'laptop', barOpen: false, advOpen: false, entryHidden: false, fullscreen: false,
+    codec: 'HEVC', hostDisplayMode: 'keep', encodeCap: '原始', fps: 60, constFps: false,
+    bitrate: '10 Mbps', vsync: true, displayIdx: 0, audioOn: true, volume: '100%', immersive: false, audioDegraded: false
+  },
+
+  onboardStep: 'choose',
+  onboardNetName: '工作室私有网',
+  recoverySaved: false,
+  joinStage: 0,
+  guestFileStatus: 'ready',
+  guestShowHash: false
+};
+
+function getDev(id) { return STATE.devices.find(d => d.id === id) || STATE.devices[0]; }
+function getDiag(id) {
+  if (!STATE.diagByPeer[id]) {
+    STATE.diagByPeer[id] = { sessions: 1, paths: 1, showPaths: false, pingRunning: false, pingSeq: 0, pingLog: '待机', activeBench: null, benchSecLeft: 300, benchStats: { ch1: { mbs: 28, mbps: 224 }, ch4: { mbs: 49, mbps: 392 }, tcp1: { mbs: 32, mbps: 256 }, tcp4: { mbs: 55, mbps: 440 } }, candidates: ['直连 · 正常'] };
+  }
+  return STATE.diagByPeer[id];
+}
+function onlineCounts() { return { online: STATE.devices.filter(d => d.online).length, total: STATE.devices.length }; }
+function eligibleExitDevices() { return STATE.devices.filter(d => !d.isLocal && d.isExitCapable && d.online && d.acl.exit); }
+function fmtCountdown(sec) { return `${String(Math.floor(sec/60)).padStart(2,'0')}:${String(sec%60).padStart(2,'0')}`; }
+function toast(msg) {
+  const w = document.getElementById('toastWrap');
+  const el = document.createElement('div'); el.className = 'toast'; el.textContent = msg; w.appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity 0.25s'; setTimeout(() => el.remove(), 260); }, 2700);
+}
+function copyText(t, lbl) {
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).catch(()=>{});
+  toast(`已复制${lbl||''}：${t}`);
+}
+
+// ================= OUTER CONTROLS =================
+function setMode(m) {
+  STATE.mode = m;
+  document.getElementById('btnModeV1').classList.toggle('active', m === 'v1');
+  document.getElementById('btnModeEvo').classList.toggle('active', m === 'evo');
+  if (m === 'v1') { STATE.exitNodeId = 'none'; STATE.showVpnTray = false; if (STATE.focusTab === 'vpn') STATE.focusTab = 'services'; }
+  render();
+  toast(m === 'evo' ? '已切换至演进态（管理员治理 + 虚拟组网）' : '已切换回 v1 当前能力');
+}
+function setScene(sc) {
+  STATE.scene = sc;
+  document.getElementById('sceneSelect').value = sc;
+  STATE.stream.open = false; syncStreamDom(); closeModal();
+  if (sc === 'daily') { STATE.nav = 'devices'; STATE.density = 'calm'; STATE.focusId = null; STATE.showFilesTray = false; STATE.showVpnTray = false; STATE.showScreensTray = false; }
+  else if (sc === 'stream') { STATE.nav = 'devices'; openStream('laptop'); }
+  else if (sc === 'admin') { STATE.nav = 'gov'; STATE.focusId = null; }
+  else if (sc === 'diag') { STATE.nav = 'devices'; enterFocus('phone', 'diag'); }
+  else if (sc === 'onboard') { STATE.onboardStep = 'choose'; STATE.joinStage = 0; }
+  render();
+}
+function setViewport(vp) {
+  STATE.viewport = vp;
+  ['vpFull','vpWide','vpNarrow','vpMobile'].forEach(id => document.getElementById(id).classList.remove('active'));
+  document.getElementById({ full:'vpFull', wide:'vpWide', narrow:'vpNarrow', mobile:'vpMobile' }[vp]).classList.add('active');
+  const outer = document.getElementById('stageOuter'), frame = document.getElementById('appFrame');
+  frame.classList.remove('vp-wide','vp-narrow','vp-mobile');
+  if (vp === 'full') outer.classList.remove('framed');
+  else { outer.classList.add('framed'); frame.classList.add('vp-' + vp); }
+}
+
+// ================= ACTIONS =================
+function enterFocus(id, tab) {
+  STATE.nav = 'devices'; STATE.focusId = id;
+  const d = getDev(id);
+  STATE.webInputUrl = d.webUrl || '';
+  const att = (d.tmux || []).find(t => t.attached);
+  STATE.activeTmuxName = att ? att.name : null;
+  if (tab) STATE.focusTab = tab;
+  else if (STATE.focusTab === 'vpn' && STATE.mode === 'v1') STATE.focusTab = 'services';
+  render();
+}
+function exitFocus() { STATE.focusId = null; render(); }
+function swapDesk(i) { const a = STATE.deskOrder; [a[i], a[i+1]] = [a[i+1], a[i]]; render(); toast(`已调整屏幕排列：${a.map(id=>getDev(id).name).join(' ⇄ ')}`); }
+function forceReleaseInput() { STATE.inputState = 'standby'; render(); toast('已归还键鼠控制权 (Ctrl+Alt+Esc)'); }
+
+function toggleOfficeOnline() {
+  const d = getDev('office'); d.online = !d.online; d.connected = d.online;
+  if (d.online) {
+    d.path = '直连'; d.calmStatus = '已直连 · 6.4 ms'; d.rtt = 6.4; d.loss = '0.0%';
+    d.caps = { streamHost: 'enabled', input: 'ready', clipboard: 'enabled', files: 'ready', terminal: 'ready', web: 'ready', forward: 'ready' };
+    if (d.forwards[0]) d.forwards[0].reachable = true;
+    if (d.aclPendingSync) { d.aclPendingSync = false; toast('办公室备份机已上线，此前本地保存的策略变更已核验生效'); }
+    else toast('办公室备份机已上线');
+    if (!STATE.deskOrder.includes('office')) STATE.deskOrder.push('office');
+    STATE.diagByPeer.office.sessions = 1; STATE.diagByPeer.office.paths = 1; STATE.diagByPeer.office.candidates = ['直连 · 6.4 ms (优选)'];
+  } else {
+    d.path = '离线 (刚刚)'; d.calmStatus = '离线 · 刚刚断开'; d.rtt = null; d.loss = '—';
+    d.caps = { streamHost: 'enabled', input: 'offline', clipboard: 'offline', files: 'offline', terminal: 'offline', web: 'offline', forward: 'offline' };
+    if (d.forwards[0]) d.forwards[0].reachable = false;
+    STATE.deskOrder = STATE.deskOrder.filter(x => x !== 'office');
+    STATE.diagByPeer.office.sessions = 0; STATE.diagByPeer.office.paths = 0; STATE.diagByPeer.office.candidates = [];
+    toast('办公室备份机已离线');
+  }
+  render();
+}
+
+function toggleVpn() {
+  STATE.vpnEnabled = !STATE.vpnEnabled;
+  if (!STATE.vpnEnabled && STATE.exitNodeId !== 'none') STATE.exitNodeId = 'none';
+  render(); toast(STATE.vpnEnabled ? '私有虚拟网已开启 (100.64.0.12)' : '私有虚拟网已关闭');
+}
+function setExitNode(v) {
+  if (!STATE.vpnEnabled) { toast('请先开启私有虚拟网'); return; }
+  if (v !== 'none' && !getDev(v).acl.exit) { toast('策略已禁止该节点作为出口'); return; }
+  STATE.exitNodeId = v; render();
+  toast(v === 'none' ? '已恢复本地直出' : `出口节点已切换至「${getDev(v).name}」`);
+}
+function toggleSubnetApprove(id) { const r = STATE.subnetRoutes.find(x=>x.id===id); if (!r) return; r.approved=!r.approved; if (!r.approved) r.memberEnabled=false; render(); }
+function toggleSubnetMember(id) {
+  if (!STATE.vpnEnabled) { toast('请先开启私有虚拟网'); return; }
+  const r = STATE.subnetRoutes.find(x=>x.id===id); if (!r || !r.approved) return;
+  if (!getDev(r.nodeId).acl.subnet) { toast('提供端策略已禁止访问该子网'); return; }
+  r.memberEnabled = !r.memberEnabled; render();
+}
+function toggleHostWhitelist(id) {
+  if (STATE.hostStreamWhitelist.includes(id)) STATE.hostStreamWhitelist = STATE.hostStreamWhitelist.filter(x => x !== id);
+  else STATE.hostStreamWhitelist.push(id);
+  render();
+}
+function toggleAcl(devId, key) {
+  const d = getDev(devId); d.acl[key] = !d.acl[key];
+  if (key === 'exit' && !d.acl.exit && STATE.exitNodeId === d.id) { STATE.exitNodeId = 'none'; toast(`已禁止「${d.name}」出口权限，当前出口已自动撤销`); }
+  if (key === 'subnet' && !d.acl.subnet) { STATE.subnetRoutes.forEach(r => { if (r.nodeId === d.id && r.memberEnabled) { r.memberEnabled = false; toast(`已停用 ${r.cidr} 访问`); } }); }
+  if (!d.online) { d.aclPendingSync = true; toast(`已本地保存对「${d.name}」的策略变更，待目标上线核验后生效`); }
+  else { d.aclPendingSync = false; toast(`已同步更新「${d.name}」的访问策略`); }
+  render();
+}
+
+function pullClipboard() {
+  if (!STATE.clipboardEnabled) { toast('本机已关闭剪贴板接力'); return; }
+  STATE.clipboardItem.pulled = true; STATE.clipboardItem.expired = false; STATE.clipboardItem.pasteSpeed = '62.1 MB/s'; STATE.clipboardItem.leaseSec = 60;
+  render(); toast('已按需拉取最新剪贴板条目（60 秒恢复窗口生效）');
+}
+function resumeTask(id) {
+  const t = STATE.fileTasks.find(x=>x.id===id); if (!t) return;
+  const target = getDev(t.targetId);
+  if (!target.online) { toast(`「${target.name}」当前离线，暂无法续传`); return; }
+  if (!t.halfFileExists) {
+    document.getElementById('modalBox').innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;"><strong style="font-size:15.5px;">无法从原断点续传</strong><button class="btn xs" onclick="closeModal()">关闭</button></div>
+      <p style="font-size:13px;color:var(--graphite-2);margin-top:10px;line-height:1.55;">接收端已清理「<strong>${t.name}</strong>」的未完成半文件，无法续写。是否从头重新发送？</p>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
+        <button class="btn" onclick="closeModal()">取消</button>
+        <button class="btn indigo" onclick="restartTask('${t.id}')">从头发送</button>
+      </div>
+    `;
+    document.getElementById('modalBackdrop').classList.add('open');
+    return;
+  }
+  t.status = 'transferring'; t.speed = '43.2 MB/s'; t.reason = '已从断点继续传输'; render();
+  setTimeout(() => { if (t.status==='transferring') { t.progress=100; t.status='completed'; t.reason='对方已完整保存，确认无损坏'; render(); toast(`「${t.name}」已完成保存`); } }, 1600);
+}
+function restartTask(id) {
+  const t = STATE.fileTasks.find(x=>x.id===id); if (!t) return;
+  closeModal(); t.progress = 15; t.halfFileExists = true; t.status = 'transferring'; t.speed = '46 MB/s'; t.reason = '正在从头发送'; render();
+  setTimeout(() => { if (t.status==='transferring') { t.progress=100; t.status='completed'; t.reason='对方已完整保存，确认无损坏'; render(); } }, 1700);
+}
+function abandonTask(id) { STATE.fileTasks = STATE.fileTasks.filter(x=>x.id!==id); render(); toast('已放弃暂停任务'); }
+function cleanHalfFile(id) { const t = STATE.fileTasks.find(x=>x.id===id); if (t) { t.halfFileExists=false; t.reason='接收端已清理半文件（如需续传需从头发送）'; render(); toast('已清理半文件'); } }
+function sendUnsent(id) { const t = STATE.fileTasks.find(x=>x.id===id); if (t) { t.status='transferring'; t.progress=35; t.speed='52 MB/s'; t.reason='直连传输中'; render(); } }
+function quickSendFile(devId) {
+  const d = getDev(devId); if (!d.online) { toast(`${d.name} 当前离线`); return; }
+  STATE.fileTasks.unshift({ id:'ft_'+Date.now(), name:`设计交付-${new Date().getMinutes()}.zip`, size:'28.4 MB', targetId:devId, dir:`发往 ${d.name}`, status:'transferring', progress:40, speed:'54 MB/s', reason:'直连传输中', halfFileExists:true });
+  STATE.showFilesTray = true; render(); toast(`已向「${d.name}」发送文件`);
+}
+
+function attachTmux(devId, name) { const t = (getDev(devId).tmux||[]).find(x=>x.name===name); if (t) { t.attached=true; STATE.activeTmuxName=name; render(); toast(`已重新附着「${name}」`); } }
+function detachTmux(devId, name) {
+  const d = getDev(devId), t = (d.tmux||[]).find(x=>x.name===name); if (!t) return;
+  t.attached = false; const next = d.tmux.find(x=>x.attached); STATE.activeTmuxName = next ? next.name : null;
+  render(); toast(`已关闭标签「${name}」（远端 tmux 进程继续保留）`);
+}
+function killTmux(devId, name) {
+  const d = getDev(devId); d.tmux = (d.tmux||[]).filter(x=>x.name!==name);
+  const next = d.tmux.find(x=>x.attached); STATE.activeTmuxName = next ? next.name : null;
+  render(); toast(`已结束会话「${name}」（远端进程已终止）`);
+}
+function createTmux(devId) { const d = getDev(devId), name = 'shell-' + ((d.tmux||[]).length+1); d.tmux.push({ name, cmd:'bash', attached:true }); STATE.activeTmuxName = name; render(); }
+
+function approveAdmission(id) {
+  const a = STATE.pendingAdmissions.find(x=>x.id===id); if (!a) return;
+  a.stage = 'completing'; render();
+  setTimeout(() => {
+    a.stage = 'joined';
+    if (!STATE.devices.some(d => d.id === 'ipad_web')) {
+      STATE.devices.push({
+        id: 'ipad_web', name: a.name, iconKey: 'tablet', os: a.platform, isLocal: false, hasDesktop: false, role: '普通成员', genesisCustody: false,
+        online: true, connected: true, path: '中继 (浏览器节点)', calmStatus: '浏览器节点在线 · 可收发文件', rtt: 19.6, loss: '0.0%', vip: '100.64.0.52', dns: 'ipad-safari.mio',
+        shortId: a.shortId, fullId: a.fullId,
+        caps: { streamHost: 'unsupported', input: 'unsupported', clipboard: 'enabled', files: 'ready', terminal: 'unsupported', web: 'disabled', forward: 'unsupported' },
+        acl: { stream: false, input: false, clipboard: true, files: true, terminal: false, web: false, forward: false, exit: false, subnet: true },
+        aclPendingSync: false, tmux: [], webUrl: '', forwards: []
+      });
+    }
+    render(); toast(`「${a.name}」已加入设备画廊`);
+  }, 1200);
+}
+function rejectAdmission(id) { STATE.pendingAdmissions = STATE.pendingAdmissions.filter(x=>x.id!==id); render(); toast('已拒绝申请'); }
+function terminateGuest(id) { const g = STATE.guests.find(x=>x.id===id); if (g) { g.active=false; render(); toast('已终止来宾访问'); } }
+function removeOrdinaryMember(id) {
+  const d = getDev(id); if (!d || d.role === '管理员') return;
+  STATE.devices = STATE.devices.filter(x => x.id !== id);
+  STATE.deskOrder = STATE.deskOrder.filter(x => x !== id);
+  if (STATE.exitNodeId === id) STATE.exitNodeId = 'none';
+  if (STATE.focusId === id) STATE.focusId = null;
+  render(); toast(`已移除普通成员「${d.name}」`);
+}
+
+function togglePeerPing(devId) {
+  const d = getDev(devId); if (!d.online) { toast('设备离线'); return; }
+  const diag = getDiag(devId); diag.pingRunning = !diag.pingRunning;
+  if (diag.pingRunning) {
+    const reuse = d.connected ? '复用会话' : '新建会话';
+    if (!d.connected) { d.connected = true; d.path = '直连'; diag.sessions = 1; }
+    diag.pingSeq = 1; diag.pingLog = `#1 ${reuse} · 总 ${(d.rtt+0.3).toFixed(1)}ms / 响应 ${d.rtt}ms · 成功`;
+  }
+  render();
+}
+function togglePeerBench(devId, kind) {
+  const d = getDev(devId); if (!d.online) { toast('设备离线'); return; }
+  const diag = getDiag(devId);
+  if (diag.activeBench === kind) { diag.activeBench = null; toast('已停止测速'); }
+  else {
+    if (!d.connected) { d.connected = true; d.path = '直连'; diag.sessions = 1; }
+    diag.activeBench = kind; diag.benchSecLeft = 300; toast('已启动连续测速（最长 5 分钟）');
+  }
+  render();
+}
+
+// ================= STREAMING =================
+function openStream(devId) {
+  const d = getDev(devId);
+  if (!d.online || d.caps.streamHost !== 'enabled') { toast(`${d.name} 当前不可观看桌面`); return; }
+  STATE.stream.open = true; STATE.stream.targetId = devId; STATE.stream.barOpen = false; STATE.stream.advOpen = false; STATE.stream.entryHidden = false;
+  syncStreamDom(); render(); toast(`已连接「${d.name}」桌面，对其屏边越界键鼠已自动暂停`);
+}
+function closeStream() { STATE.stream.open = false; STATE.stream.fullscreen = false; syncStreamDom(); render(); toast('已断开桌面串流，屏边越界键鼠与对方设置已恢复'); }
+function toggleFloatBar(f) { STATE.stream.barOpen = typeof f==='boolean' ? f : !STATE.stream.barOpen; if (STATE.stream.barOpen) STATE.stream.entryHidden = false; syncStreamDom(); }
+function toggleStreamAdv() { STATE.stream.advOpen = !STATE.stream.advOpen; syncStreamDom(); }
+function hideFloatEntry() { STATE.stream.barOpen = false; STATE.stream.entryHidden = true; syncStreamDom(); toast('已隐藏悬浮按钮，按 Ctrl+Alt+~ 唤回'); }
+function showFloatEntry() { STATE.stream.entryHidden = false; syncStreamDom(); }
+function toggleStreamFullscreen() { STATE.stream.fullscreen = !STATE.stream.fullscreen; syncStreamDom(); }
+function updateStreamOpt(k, v) { STATE.stream[k] = v; syncStreamDom(); }
+function toggleStreamBool(k) { STATE.stream[k] = !STATE.stream[k]; syncStreamDom(); }
+function toggleAudioDegrade() { STATE.stream.audioDegraded = !STATE.stream.audioDegraded; syncStreamDom(); }
+function syncStreamDom() {
+  const s = STATE.stream, bd = document.getElementById('streamBackdrop');
+  bd.classList.toggle('open', s.open); bd.classList.toggle('fullscreen', s.fullscreen);
+  if (!s.open) return;
+  const d = getDev(s.targetId);
+  document.getElementById('streamWinTitle').textContent = `桌面串流 · ${d.name}`;
+  document.getElementById('entryNameTag').textContent = d.name;
+  document.getElementById('entryFpsTag').textContent = `${s.fps} fps`;
+  document.getElementById('floatBar').classList.toggle('open', s.barOpen);
+  document.getElementById('floatAdv').classList.toggle('open', s.advOpen);
+  document.getElementById('btnAdvToggle').textContent = s.advOpen ? '收起高级参数 ▴' : '高级参数与遥测 ▾';
+  document.getElementById('floatEntryBtn').classList.toggle('hidden', s.entryHidden || s.barOpen);
+  document.getElementById('entryHiddenHint').style.display = s.entryHidden ? 'inline-block' : 'none';
+  document.getElementById('streamPauseNotice').textContent = `⚡ 已自动暂停对「${d.name}」的屏边越界键鼠，关闭串流自动恢复`;
+  document.getElementById('stCodec').value = s.codec;
+  document.getElementById('stHostMode').value = s.hostDisplayMode;
+  document.getElementById('stResCap').value = s.encodeCap;
+  document.getElementById('stFps').value = String(s.fps);
+  document.getElementById('stBitrate').value = s.bitrate;
+  document.getElementById('stDisplay').value = String(s.displayIdx);
+  document.getElementById('stVolume').value = s.volume;
+  const cf = document.getElementById('stConstFps'); cf.textContent = `恒定帧率：${s.constFps?'开':'关'}`; cf.classList.toggle('on', s.constFps);
+  const vs = document.getElementById('stVsync'); vs.textContent = `VSync：${s.vsync?'开':'关'}`; vs.classList.toggle('on', s.vsync);
+  const au = document.getElementById('stAudioOn'); au.textContent = `声音：${s.audioOn?'开':'关'}`; au.classList.toggle('on', s.audioOn);
+  const im = document.getElementById('stImmersive'); im.textContent = `接管系统快捷键：${s.immersive?'开':'关'}`; im.classList.toggle('warn', s.immersive);
+  document.getElementById('streamAudioDegradeBadge').style.display = s.audioDegraded ? 'inline-block' : 'none';
+  document.getElementById('remoteDispLabel').textContent = `${d.name} · ${s.displayIdx===0?'主屏 (2560×1600)':'副屏 (1920×1080)'}`;
+  document.getElementById('remoteModeBanner').textContent = `${s.hostDisplayMode==='match'?'跟随本机分辨率':'保持对方分辨率'} · 编码上限 ${s.encodeCap}`;
+  document.getElementById('mockHeader').textContent = `● 正在远程观看「${d.name}」桌面`;
+  document.getElementById('mockTaskbarLeft').textContent = `${d.os} · ${d.name}`;
+  document.getElementById('mockVideoSpec').textContent = `画面：${s.codec} · ${s.fps} FPS${s.constFps?' (恒定)':''} · 码率上限 ${s.bitrate}`;
+  document.getElementById('mockAudioSpec').textContent = s.audioDegraded ? '声音：暂时不可用（画面与键鼠正常）' : (s.audioOn ? `声音：立体声 · 音量 ${s.volume}` : '声音：本机静音省流');
+  document.getElementById('mockImmersiveNote').textContent = s.immersive ? '系统快捷键将发往对方，按 Ctrl+Alt+~ 始终返回本地。' : '普通窗口模式：本地光标自由移入移出。';
+  document.getElementById('streamTelemetryBar').innerHTML = `<span>呈现 ${(s.fps-0.1).toFixed(1)} fps</span><span>码率 ${s.bitrate==='自动'?'10.6 Mbps':s.bitrate}</span><span>解码/呈像 1.8 / 0.4 ms</span><span>音频缓冲 ${s.audioDegraded?'降级':s.audioOn?'40 ms':'静音'}</span><span>路径 ${d.path} · ${d.rtt} ms</span>`;
+}
+
+// ================= MODALS: GENESIS / CUSTODY / INVITE / LOGS =================
+let gPath = 'local';
+function openGenesisModal(code, label, targetId, param) {
+  gPath = STATE.localHasCustody ? 'local' : 'remote';
+  renderGenesisModal(code, label, getDev(targetId), param, false);
+  document.getElementById('modalBackdrop').classList.add('open');
+}
+function renderGenesisModal(code, label, target, param, showFallback) {
+  document.getElementById('modalBox').innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;"><strong style="font-size:16px;">单次创世操作确认</strong><button class="btn xs" onclick="closeModal()">关闭</button></div>
+    <p style="font-size:12.5px;color:var(--graphite-3);margin-top:5px;">仅授权本次操作，不打开通用提权窗口。</p>
+    <div style="margin-top:12px;padding:12px;background:var(--ivory);border:1px solid var(--line);border-radius:12px;font-size:12.5px;display:grid;gap:5px;">
+      <div>所属网络：<strong>${STATE.networkName}</strong></div>
+      <div>执行动作：<strong style="color:var(--danger);">${label}</strong></div>
+      <div>目标设备：<strong>${target.name}</strong> <span class="mono" style="color:var(--graphite-3);">(${target.shortId})</span></div>
+      <div>影响说明：${param}</div>
+    </div>
+    <div style="margin-top:12px;padding:12px;border:1.5px solid var(--indigo);background:var(--indigo-soft);border-radius:12px;">
+      <strong style="font-size:13px;">${gPath==='card'?'使用离线恢复卡临时单次签名':gPath==='remote'?'向在线保管设备（轻薄本 Pro）发送单次确认请求':'使用本机创世凭证签署此项操作'}</strong>
+      <div style="font-size:12px;color:var(--graphite-2);margin-top:3px;">${gPath==='card'?'签完即清，不留存本机。':gPath==='remote'?'发往「轻薄本 Pro」核对签回，绝不复制私钥到本机。':'使用本机保管的创世凭证完成本次签署。'}</div>
+    </div>
+    <button class="btn xs" style="margin-top:9px;border:none;padding-left:0;color:var(--graphite-3);" onclick="renderGenesisModal('${code}','${label}',getDev('${target.id}'),'${param}',${!showFallback})">无法按默认路径确认？${showFallback?'收起 ▴':'切换兜底方式 ▾'}</button>
+    ${showFallback ? `
+      <div style="display:grid;gap:6px;margin-top:4px;">
+        ${STATE.localHasCustody ? `<button class="path-option ${gPath==='local'?'selected':''}" onclick="gPath='local';renderGenesisModal('${code}','${label}',getDev('${target.id}'),'${param}',true)">本机创世凭证签署</button>` : ''}
+        <button class="path-option ${gPath==='remote'?'selected':''}" onclick="gPath='remote';renderGenesisModal('${code}','${label}',getDev('${target.id}'),'${param}',true)">改由其他保管设备（轻薄本 Pro）单次确认</button>
+        <button class="path-option ${gPath==='card'?'selected':''}" onclick="gPath='card';renderGenesisModal('${code}','${label}',getDev('${target.id}'),'${param}',true)">使用离线恢复卡兜底签名</button>
+      </div>
+    ` : ''}
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
+      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn primary" onclick="execGenesis('${code}','${target.id}')">${gPath==='remote'?'发送确认请求并等待签回':'签署并执行'}</button>
+    </div>
+  `;
+}
+function execGenesis(code, targetId) {
+  const target = getDev(targetId);
+  const done = () => {
+    if (code === 'promote') { target.role = '管理员'; toast(`已任命「${target.name}」为管理员`); }
+    else if (code === 'demote') { target.role = '普通成员'; toast(`已撤销「${target.name}」的管理员角色`); }
+    else if (code === 'removeAdmin') {
+      STATE.devices = STATE.devices.filter(x => x.id !== targetId);
+      STATE.deskOrder = STATE.deskOrder.filter(x => x !== targetId);
+      if (STATE.focusId === targetId) STATE.focusId = null;
+      toast(`已移除管理员节点「${target.name}」`);
+    } else if (code === 'selfLeave') { target.role = '普通成员'; toast('已撤销本机管理员角色'); }
+    closeModal(); render();
+  };
+  if (gPath === 'remote') { toast('已向「轻薄本 Pro」发送确认请求…'); setTimeout(done, 850); }
+  else done();
+}
+
+function openCustodyModal(kind) {
+  if (kind === 'add') {
+    const cands = STATE.devices.filter(d => !d.genesisCustody && d.online);
+    document.getElementById('modalBox').innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;"><strong style="font-size:15.5px;">新增创世凭证保管设备</strong><button class="btn xs" onclick="closeModal()">关闭</button></div>
+      <p style="font-size:12.5px;color:var(--graphite-2);margin-top:8px;">需在原保管端及接收设备双端确认，待接收设备保存完成后生效。</p>
+      <select id="custodyTarget" style="width:100%;margin-top:11px;padding:8px 10px;border:1px solid var(--line-strong);border-radius:10px;font-size:13px;">
+        ${cands.map(c => `<option value="${c.id}">${c.name} (${c.os})</option>`).join('')}
+      </select>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
+        <button class="btn" onclick="closeModal()">取消</button>
+        <button class="btn primary" onclick="const d=getDev(document.getElementById('custodyTarget').value);d.genesisCustody=true;closeModal();render();toast('双端确认完成，'+d.name+' 已保管创世凭证')">发起双端确认</button>
+      </div>
+    `;
+  } else {
+    const others = STATE.devices.filter(d => !d.isLocal && d.genesisCustody);
+    document.getElementById('modalBox').innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;"><strong style="font-size:15.5px;">停止本机保管创世凭证</strong><button class="btn xs" onclick="closeModal()">关闭</button></div>
+      <div class="notice terra" style="margin-top:12px;"><span>⚠</span><span>核对结果：另有 ${others.length} 台设备保管副本（${others.map(d=>d.name).join('、')||'无'}）。仅删除本机根材料，不影响其他设备。</span></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
+        <button class="btn" onclick="closeModal()">取消</button>
+        <button class="btn danger" onclick="STATE.localHasCustody=false;getDev('studio').genesisCustody=false;closeModal();render();toast('已停止本机保管')">确认移除本机副本</button>
+      </div>
+    `;
+  }
+  document.getElementById('modalBackdrop').classList.add('open');
+}
+
+function openInviteModal() {
+  document.getElementById('modalBox').innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;"><strong style="font-size:16px;">邀请新设备 / 生成限时来宾链接</strong><button class="btn xs" onclick="closeModal()">关闭</button></div>
+    <div style="margin-top:14px;display:grid;gap:12px;">
+      <div style="padding:12px;border-radius:12px;background:var(--ivory);border:1px solid var(--line);">
+        <strong style="font-size:13px;">预授权成员邀请码</strong>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;background:#fff;border:1px solid var(--line-strong);border-radius:9px;padding:7px 10px;">
+          <span class="mono" style="font-size:12.5px;">MIO-PRE-7A3F-992K-4C1B</span>
+          <button class="btn xs indigo" onclick="copyText('MIO-PRE-7A3F-992K-4C1B','预授权邀请码')">复制</button>
+        </div>
+      </div>
+      <div style="padding:12px;border-radius:12px;background:var(--ivory);border:1px solid var(--line);">
+        <strong style="font-size:13px;">限时来宾链接（限定节点、服务与有效期）</strong>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:9px;">
+          <select id="invNode" onchange="updCLink()" style="padding:6px 8px;border:1px solid var(--line-strong);border-radius:8px;background:#fff;font-size:12px;"><option value="studio">工作室台式机</option><option value="linux">客厅开发机</option></select>
+          <select id="invSvc" onchange="updCLink()" style="padding:6px 8px;border:1px solid var(--line-strong);border-radius:8px;background:#fff;font-size:12px;"><option value="files">定向文件分享</option><option value="web">内网 Web</option></select>
+          <select id="invExp" onchange="updCLink()" style="padding:6px 8px;border:1px solid var(--line-strong);border-radius:8px;background:#fff;font-size:12px;"><option value="">请选择有效期（必选）</option><option value="30m">30 分钟</option><option value="1h">1 小时</option><option value="24h">24 小时</option></select>
+          <input id="invHost" value="https://my-host.example" oninput="updCLink()" class="mono" style="padding:6px 8px;border:1px solid var(--line-strong);border-radius:8px;background:#fff;font-size:11.5px;" />
+        </div>
+        <div id="invOut" style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:9px;background:#fff;border:1px solid var(--line-strong);border-radius:9px;padding:7px 10px;">
+          <span class="mono" style="font-size:11.5px;color:var(--graphite-3);">请先选择有效期以生成链接</span>
+          <button class="btn xs" disabled>复制</button>
+        </div>
+      </div>
+    </div>
+  `;
+  document.getElementById('modalBackdrop').classList.add('open');
+}
+function updCLink() {
+  const exp = document.getElementById('invExp').value, node = document.getElementById('invNode').value, svc = document.getElementById('invSvc').value;
+  const host = (document.getElementById('invHost').value || 'https://my-host.example').replace(/\/+$/,'');
+  const out = document.getElementById('invOut');
+  if (!exp) { out.innerHTML = `<span class="mono" style="font-size:11.5px;color:var(--graphite-3);">请先选择有效期以生成链接</span><button class="btn xs" disabled>复制</button>`; return; }
+  const url = `${host}/#guest=g92k1&node=${node}&svc=${svc}&ttl=${exp}`;
+  out.innerHTML = `<span class="mono" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${url}</span><button class="btn xs indigo" onclick="copyText('${url}','来宾链接')">复制</button>`;
+}
+function openLogsModal() {
+  document.getElementById('modalBox').innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;"><strong style="font-size:15.5px;">本地脱敏诊断日志</strong><button class="btn xs" onclick="closeModal()">关闭</button></div>
+    <div class="notice sage" style="margin-top:12px;"><span>🛡</span><span>已自动脱敏：不输出私钥、创世凭证、准入秘密及本机绝对路径。</span></div>
+    <div class="term-box" style="max-height:220px;overflow:auto;">
+      <div>[19:43:08] INFO session peer=nd_3c7e…4f09 path=direct rtt=1.8ms</div>
+      <div>[19:43:19] WARN transfer id=ft1 peer=nd_e80c…11a4 state=paused progress=64%</div>
+      <div>[19:43:34] INFO acl target=nd_e80c…11a4 saved_locally=true pending_online=true</div>
+      ${STATE.mode==='evo'?'<div>[19:43:48] INFO tun vip=100.64.0.12 dns=studio-pc.mio</div>':''}
+    </div>
+  `;
+  document.getElementById('modalBackdrop').classList.add('open');
+}
+function closeModal() { document.getElementById('modalBackdrop').classList.remove('open'); }
+
+// ================= RENDERERS =================
+function render() {
+  const root = document.getElementById('productRoot');
+  const evo = STATE.mode === 'evo';
+  const { online, total } = onlineCounts();
+
+  if (STATE.scene === 'guest') {
+    const g = STATE.guests[0];
+    root.innerHTML = `
+      <div style="flex:1;display:flex;align-items:center;justify-content:center;padding:24px 16px;overflow:auto;">
+        <div class="stage-surface" style="width:100%;max-width:490px;padding:24px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="pill indigo">临时分享</span>
+            <span class="pill terra mono">剩余 ${fmtCountdown(g.remainingSec)}</span>
+          </div>
+          <h2 style="font-size:19px;font-weight:650;margin-top:14px;">来自「工作室台式机」的临时文件分享</h2>
+          <p style="font-size:13px;color:var(--graphite-3);margin-top:6px;line-height:1.55;">你可直接保存以下文件；关闭页面不影响有效期内重新打开，到期后链接自动失效。</p>
+          <div style="margin-top:16px;padding:14px;border-radius:13px;background:var(--ivory);border:1px solid var(--line);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong>MioCube-品牌视觉物料-2026.zip</strong>
+              <span class="pill ${STATE.guestFileStatus==='saved'?'sage':'indigo'}">${STATE.guestFileStatus==='saved'?'已完整保存':STATE.guestFileStatus==='downloading'?'保存中 72%':'等待接收'}</span>
+            </div>
+            <div class="mono" style="font-size:12px;color:var(--graphite-3);margin-top:4px;">156.8 MB · 端到端加密</div>
+            ${STATE.guestFileStatus==='saved' ? `<div style="font-size:12.5px;color:var(--sage);margin-top:8px;">✓ 文件已完整保存，确认无损坏。<button style="color:var(--indigo);font-size:12px;margin-left:6px;" onclick="STATE.guestShowHash=!STATE.guestShowHash;render()">${STATE.guestShowHash?'收起摘要':'查看校验摘要'}</button>${STATE.guestShowHash?'<div class="mono" style="font-size:11px;color:var(--graphite-3);margin-top:3px;">完整性摘要：9f8e4a…c210b7</div>':''}</div>` : ''}
+            <div style="margin-top:12px;">
+              ${STATE.guestFileStatus==='ready' ? `<button class="btn primary" onclick="STATE.guestFileStatus='downloading';render();setTimeout(()=>{STATE.guestFileStatus='saved';render();toast('文件已完整保存，确认无损坏');},1100)">接收并保存到本地</button>` : `<button class="btn" onclick="toast('已打开保存文件夹')">查看文件</button>`}
+            </div>
+          </div>
+          <div style="display:flex;justify-content:flex-end;margin-top:18px;"><button class="btn sm danger" onclick="setScene('daily');toast('已退出本次临时分享')">主动退出访问</button></div>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  if (STATE.scene === 'onboard') {
+    const stages = ['','正在联系对方…','等待管理员批准…','正在完成加入…','已加入网络 ✓'];
+    root.innerHTML = `
+      <div style="flex:1;display:flex;align-items:center;justify-content:center;padding:24px 16px;overflow:auto;">
+        <div class="stage-surface" style="width:100%;max-width:490px;padding:24px;">
+          <div style="display:flex;align-items:center;gap:11px;">
+            <div class="c-mark">M</div>
+            <div><div style="font-size:17px;font-weight:650;">欢迎使用 MioCube</div><div style="font-size:12.5px;color:var(--graphite-3);">让你的几台自有设备像一台机器一样默契</div></div>
+          </div>
+          ${STATE.onboardStep==='choose' ? `
+            <div style="margin-top:18px;display:grid;gap:10px;">
+              <button class="path-option" onclick="STATE.onboardStep='create';render()"><strong style="font-size:14px;">创建我的私有网络</strong><div style="font-size:12px;color:var(--graphite-3);margin-top:3px;">起个名字，保存安全恢复卡即可开始使用。</div></button>
+              <button class="path-option" onclick="STATE.onboardStep='join';STATE.joinStage=0;render()"><strong style="font-size:14px;">加入已有私有网络</strong><div style="font-size:12px;color:var(--graphite-3);margin-top:3px;">输入邀请码，实时查看入网进度。</div></button>
+            </div>
+          ` : STATE.onboardStep==='create' ? `
+            <div style="margin-top:16px;display:grid;gap:12px;">
+              <div><label style="font-size:12px;font-weight:600;">第 1 步 · 网络名称</label><input value="${STATE.onboardNetName}" oninput="STATE.onboardNetName=this.value" style="width:100%;margin-top:6px;padding:8px 10px;border:1px solid var(--line-strong);border-radius:10px;font-size:13.5px;" /></div>
+              <div>
+                <label style="font-size:12px;font-weight:600;">第 2 步 · 保存安全恢复卡</label>
+                <div style="margin-top:6px;padding:12px;border-radius:11px;background:var(--ivory);border:1px dashed var(--line-strong);font-size:12.5px;">
+                  <div>用于所有管理设备丢失时取回网络管理权。</div>
+                  <div style="display:flex;gap:8px;margin-top:9px;">
+                    <button class="btn sm indigo" onclick="STATE.recoverySaved=true;render();toast('已导出恢复卡文件')">保存恢复卡</button>
+                    <button class="btn sm" onclick="STATE.recoverySaved=true;copyText('MIO-RECOVERY-7A3F-9B21','恢复卡');render()">复制恢复码</button>
+                  </div>
+                  <details style="margin-top:8px;font-size:11.5px;color:var(--graphite-3);"><summary style="cursor:pointer;">查看技术指纹</summary><div class="mono" style="margin-top:3px;">7a3f-9b21-e4c0-91c0 · 4d92…18fa</div></details>
+                </div>
+              </div>
+              <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;"><input type="checkbox" ${STATE.recoverySaved?'checked':''} onchange="STATE.recoverySaved=this.checked;render()" /><span>我已妥善保存安全恢复卡</span></label>
+              <div style="display:flex;justify-content:space-between;"><button class="btn sm" onclick="STATE.onboardStep='choose';render()">返回</button><button class="btn primary" ${!STATE.recoverySaved?'disabled':''} onclick="STATE.networkName=STATE.onboardNetName||'工作室私有网';setScene('daily')">进入设备画廊</button></div>
+            </div>
+          ` : `
+            <div style="margin-top:16px;">
+              <input value="MIO-INV-7A3F-WORKSHOP" class="mono" style="width:100%;padding:9px 11px;border:1px solid var(--line-strong);border-radius:10px;font-size:13px;" />
+              <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:11px;">${[1,2,3,4].map(s=>`<span class="pill ${STATE.joinStage>=s?(s===4?'sage':'indigo'):''}">${stages[s]}</span>`).join('')}</div>
+              <div style="display:flex;justify-content:space-between;margin-top:16px;"><button class="btn sm" onclick="STATE.onboardStep='choose';render()">返回</button>${STATE.joinStage<4?`<button class="btn primary" onclick="STATE.joinStage=1;render();setTimeout(()=>{STATE.joinStage=2;render();},600);setTimeout(()=>{STATE.joinStage=3;render();},1200);setTimeout(()=>{STATE.joinStage=4;render();toast('已加入私有网络');},1800)">申请加入</button>`:`<button class="btn primary" onclick="setScene('daily')">进入画廊</button>`}</div>
+            </div>
+          `}
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  const pendingCount = STATE.pendingAdmissions.filter(a => a.stage !== 'joined').length;
+
+  root.innerHTML = `
+    <header class="c-header">
+      <div class="c-brand">
+        <div class="c-mark">M</div>
+        <div class="c-brand-name">MioCube</div>
+      </div>
+
+      <div class="c-nav-seg">
+        <button class="${STATE.nav==='devices'?'active':''}" onclick="STATE.nav='devices';render()">我的设备</button>
+        <button class="${STATE.nav==='gov'?'active':''}" onclick="STATE.nav='gov';STATE.focusId=null;render()">网络与治理${pendingCount?` (${pendingCount})`:''}</button>
+      </div>
+
+      <div>
+        ${evo ? `
+          <button class="c-net-pill" onclick="STATE.showVpnTray=!STATE.showVpnTray;render()">
+            <span class="dot ${STATE.vpnEnabled?'sage':'gray'}"></span>
+            <span>${!STATE.vpnEnabled ? '私有网已关' : STATE.exitNodeId!=='none' ? '出口生效中' : '私有网已连'}</span>
+            <span style="color:var(--graphite-3);">▾</span>
+          </button>
+        ` : `<span class="c-net-pill"><span class="dot sage"></span><span class="num">${online}/${total} 在线</span></span>`}
+      </div>
+    </header>
+
+    <main class="c-body">
+      <div class="c-container">
+        ${evo && STATE.showVpnTray ? renderVpnTray() : ''}
+        ${STATE.nav === 'gov' ? renderGovStage() : STATE.focusId ? renderFocusTheater() : renderGalleryStage()}
+      </div>
+    </main>
+  `;
+}
+
+function renderVpnTray() {
+  const exits = eligibleExitDevices();
+  return `
+    <section class="stage-surface">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+        <div>
+          <strong style="font-size:14.5px;">私有虚拟网与出口节点</strong>
+          <div class="mono" style="font-size:12px;color:var(--graphite-3);margin-top:2px;">
+            ${STATE.vpnEnabled ? '100.64.0.12 · studio-pc.mio' : '虚拟网已关闭'}
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          ${STATE.vpnEnabled ? `<button class="btn xs" onclick="copyText('100.64.0.12','虚拟 IP')">复制 IP</button>` : ''}
+          <button class="switch ${STATE.vpnEnabled?'on':''}" onclick="toggleVpn()"></button>
+          <button class="btn xs" onclick="STATE.showVpnTray=false;render()">收起</button>
+        </div>
+      </div>
+      <div class="row-line">
+        <div><strong style="font-size:13px;">全局出口节点 (Exit Node)</strong><div style="font-size:12px;color:var(--graphite-3);">${STATE.vpnEnabled?'选择经由某台在线成员访问外网':'请先开启私有虚拟网'}</div></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <select ${!STATE.vpnEnabled?'disabled':''} onchange="setExitNode(this.value)" style="padding:5px 9px;border:1px solid var(--line-strong);border-radius:8px;font-size:12px;background:#fff;">
+            <option value="none" ${STATE.exitNodeId==='none'?'selected':''}>不使用（本地直出）</option>
+            ${exits.map(d => `<option value="${d.id}" ${STATE.exitNodeId===d.id?'selected':''}>${d.name} (${d.rtt} ms)</option>`).join('')}
+          </select>
+          <button class="btn sm" ${!STATE.vpnEnabled?'disabled':''} onclick="STATE.localAllowExit=!STATE.localAllowExit;render()">本机作出口：${STATE.localAllowExit?'开':'关'}</button>
+        </div>
+      </div>
+      ${STATE.subnetRoutes.map(r => {
+        const prov = getDev(r.nodeId);
+        return `
+          <div class="row-line">
+            <div><strong style="font-size:13px;">子网路由 <span class="mono">${r.cidr}</span> · ${r.desc}</strong><div style="font-size:12px;color:var(--graphite-3);">由 ${r.nodeName} 宣告</div></div>
+            <div style="display:flex;gap:6px;">
+              <button class="btn xs ${r.approved?'':'indigo'}" onclick="toggleSubnetApprove('${r.id}')">${r.approved?'管理员：停用':'管理员：批准'}</button>
+              <button class="btn xs ${r.memberEnabled?'indigo':''}" ${(!STATE.vpnEnabled||!r.approved||!prov.acl.subnet)?'disabled':''} onclick="toggleSubnetMember('${r.id}')">${r.memberEnabled?'本机已启用':'启用访问'}</button>
+            </div>
+          </div>
+        `;
+      }).join('')}
+    </section>
+  `;
+}
+
+// ---------- GALLERY STAGE (Balanced Layout + Compact Mobile Capsule) ----------
+function renderGalleryStage() {
+  const detail = STATE.density === 'detail';
+  const evo = STATE.mode === 'evo';
+  const pausedCount = STATE.fileTasks.filter(f => f.status === 'paused').length;
+  const localDev = getDev('studio');
+  const remoteDevices = STATE.devices.filter(d => !d.isLocal);
+  const { online, total } = onlineCounts();
+
+  return `
+    <!-- Quiet Collaboration Capsule -->
+    <section class="collab-capsule">
+      <div class="capsule-item">
+        <span class="dot ${STATE.stream.open?'terra':'sage'}"></span>
+        <span>键鼠：${STATE.stream.open ? `已暂停对${getDev(STATE.stream.targetId).name}越界` : '待命'}</span>
+        <button class="btn xs" onclick="STATE.showScreensTray=!STATE.showScreensTray;render()">排列</button>
+      </div>
+      <div class="capsule-div"></div>
+      <div class="capsule-item">
+        <span class="dot ${STATE.clipboardEnabled?'indigo':'gray'}"></span>
+        <span>剪贴板：${STATE.clipboardItem.sourceName} · ${STATE.clipboardItem.expired?'已到期':STATE.clipboardItem.pulled?STATE.clipboardItem.leaseSec+'s':STATE.clipboardItem.kind}</span>
+        <button class="btn xs" onclick="pullClipboard()">拉取</button>
+      </div>
+      <div class="capsule-div"></div>
+      <div class="capsule-item">
+        <span>传输：${pausedCount ? `${pausedCount} 项暂停` : '空闲'}</span>
+        <button class="btn xs ${pausedCount?'danger':''}" onclick="STATE.showFilesTray=!STATE.showFilesTray;render()">队列</button>
+      </div>
+    </section>
+
+    ${STATE.showScreensTray ? renderScreensTray() : ''}
+    ${STATE.showFilesTray ? renderFilesTray() : ''}
+
+    <!-- Gallery Header with Independent Calm / Detail Density Switcher -->
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+      <div>
+        <h1 style="font-size:19px;font-weight:650;letter-spacing:-0.02em;">${STATE.networkName} · ${online}/${total} 台在线</h1>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <div class="density-seg">
+          <button class="${STATE.density==='calm'?'active':''}" onclick="STATE.density='calm';render()">简洁</button>
+          <button class="${STATE.density==='detail'?'active':''}" onclick="STATE.density='detail';render()">详细</button>
+        </div>
+        <button class="btn sm" onclick="openInviteModal()">+ 邀请 / 来宾</button>
+      </div>
+    </div>
+
+    <!-- Slim Serene Local Host Status Bar -->
+    <section class="local-host-bar">
+      <div style="display:flex;align-items:center;gap:11px;">
+        <div class="hw-icon" style="width:34px;height:34px;border-radius:9px;">${HW_ICONS[localDev.iconKey]}</div>
+        <div>
+          <div style="font-size:14px;font-weight:650;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+            <span>${localDev.name}</span>
+            <span class="pill">本机 · ${localDev.role}</span>
+            ${detail && evo && STATE.vpnEnabled ? `<span class="mono" style="font-size:11.5px;color:var(--indigo);">${localDev.vip}</span>` : ''}
+          </div>
+          <div style="font-size:12px;color:var(--graphite-3);margin-top:1px;">
+            本机桌面被控：${STATE.localHostStreamEnabled ? `已开启 (${STATE.hostStreamWhitelist.length} 位白名单成员)` : '已关闭（白名单保留）'}
+          </div>
+        </div>
+      </div>
+      <div style="display:flex;gap:7px;flex-wrap:wrap;">
+        <button class="btn sm" onclick="STATE.localHostStreamEnabled=!STATE.localHostStreamEnabled;render();toast(STATE.localHostStreamEnabled?'本机桌面被控已开启':'已关闭被控（白名单保留）')">被控：${STATE.localHostStreamEnabled?'开':'关'}</button>
+        <button class="btn sm" onclick="enterFocus('studio','acl')">本机设置 →</button>
+      </div>
+    </section>
+
+    <!-- Balanced Remote Device Cards -->
+    <section class="gallery-grid">
+      ${remoteDevices.map(d => {
+        const isStreaming = STATE.stream.open && STATE.stream.targetId === d.id;
+        return `
+          <article class="hw-card ${!d.online?'offline':''} ${isStreaming?'streaming':''}">
+            <div class="hw-top">
+              <div style="display:flex;align-items:center;gap:12px;">
+                <div class="hw-icon">${HW_ICONS[d.iconKey] || HW_ICONS.desktop}</div>
+                <div>
+                  <div class="hw-name">${d.name}</div>
+                  <div class="hw-os">${d.os}</div>
+                </div>
+              </div>
+              <span class="pill ${!d.online?'':isStreaming?'sage':''}">${isStreaming?'串流中':d.role}</span>
+            </div>
+
+            <div class="hw-status-line">
+              <span class="dot ${!d.online?'gray':!d.connected?'indigo':d.path.includes('中继')?'terra':'sage'}"></span>
+              <span>${isStreaming ? '正在观看桌面（屏边越界键鼠已暂停）' : d.calmStatus}</span>
+            </div>
+
+            ${d.aclPendingSync ? `<div style="font-size:11.5px;color:var(--terracotta);">⏳ 访问策略已本地保存，待上线核验后生效</div>` : ''}
+
+            ${detail ? `
+              <div class="hw-pro-strip">
+                <div style="display:flex;justify-content:space-between;"><span>路径 / 延迟</span><span class="mono">${d.path} · ${d.rtt===null?'离线':d.rtt+' ms'}</span></div>
+                ${evo ? `<div style="display:flex;justify-content:space-between;"><span>虚拟地址</span><button class="mono" style="color:var(--indigo);font-size:12px;" onclick="copyText('${d.vip}','虚拟 IP')">${d.vip} · ${d.dns}</button></div>` : ''}
+                ${d.isExitCapable && evo ? `<div style="display:flex;justify-content:space-between;align-items:center;"><span>全局出口</span><button class="btn xs ${STATE.exitNodeId===d.id?'indigo':''}" ${(!STATE.vpnEnabled||!d.acl.exit)?'disabled':''} onclick="setExitNode(STATE.exitNodeId==='${d.id}'?'none':'${d.id}')">${STATE.exitNodeId===d.id?'使用中 (停用)':'设为出口'}</button></div>` : ''}
+              </div>
+            ` : ''}
+
+            <div class="hw-actions">
+              ${d.caps.streamHost === 'enabled' ? `<button class="btn primary sm" ${!d.online?'disabled':''} onclick="openStream('${d.id}')">查看桌面</button>` : ''}
+              ${d.caps.terminal === 'ready' && d.caps.streamHost !== 'enabled' ? `<button class="btn primary sm" ${!d.online?'disabled':''} onclick="enterFocus('${d.id}','services')">远程终端</button>` : ''}
+              <button class="btn sm" ${!d.online?'disabled':''} onclick="quickSendFile('${d.id}')">发文件</button>
+              <button class="btn sm" style="margin-left:auto;" onclick="enterFocus('${d.id}')">详情与服务 →</button>
+            </div>
+          </article>
+        `;
+      }).join('')}
+    </section>
+  `;
+}
+
+function renderScreensTray() {
+  return `
+    <section class="stage-surface">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px;">
+        <div><strong style="font-size:14px;">桌面屏幕物理排列（仅含具备跨屏输入的设备）</strong></div>
+        <div style="display:flex;gap:6px;">
+          <button class="btn xs danger" onclick="forceReleaseInput()">归还键鼠 (Ctrl+Alt+Esc)</button>
+          <button class="btn xs" onclick="STATE.showScreensTray=false;render()">收起</button>
+        </div>
+      </div>
+      <div class="screen-diagram-row">
+        ${STATE.deskOrder.map((id, idx) => {
+          const d = getDev(id);
+          const streaming = STATE.stream.open && STATE.stream.targetId === id;
+          return `
+            <div class="sdiag-box ${d.id==='studio'?'desktop-big':'laptop-med'} ${streaming?'streaming':''}">
+              <div style="font-size:12.5px;font-weight:650;">${d.name}</div>
+              <div style="font-size:11px;color:var(--graphite-3);">${streaming?'串流暂停越界':d.isLocal?'本机 · 4K':'越界待命'}</div>
+            </div>
+            ${idx < STATE.deskOrder.length - 1 ? `<button class="btn xs" style="margin:0 10px;" onclick="swapDesk(${idx})">⇄</button>` : ''}
+          `;
+        }).join('')}
+      </div>
+    </section>
+  `;
+}
+
+function renderFilesTray() {
+  const stMap = { completed:['已完成','sage'], transferring:['传输中','indigo'], paused:['已暂停','terra'], unconfirmed:['发送结果未确认','terra'], unsent:['未发送',''] };
+  return `
+    <section class="stage-surface">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
+        <div><strong style="font-size:14px;">文件传输队列</strong></div>
+        <div style="display:flex;gap:6px;">
+          <button class="btn xs" onclick="toggleOfficeOnline()">${getDev('office').online?'模拟备份机离线':'模拟备份机上线'}</button>
+          <button class="btn xs" onclick="STATE.showFilesTray=false;render()">收起</button>
+        </div>
+      </div>
+      ${STATE.fileTasks.map(t => {
+        const [tx, cls] = stMap[t.status];
+        return `
+          <div class="row-line">
+            <div>
+              <strong style="font-size:13px;">${t.name}</strong> <span class="mono" style="font-size:11.5px;color:var(--graphite-3);">${t.size}</span>
+              <span class="pill ${cls}" style="margin-left:5px;">${tx}${t.status==='transferring'?' '+t.progress+'%':''}</span>
+              <div style="font-size:12px;color:var(--graphite-3);margin-top:2px;">${t.dir} · ${t.reason}</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${t.status==='paused' ? `
+                <button class="btn xs indigo" onclick="resumeTask('${t.id}')">继续</button>
+                <button class="btn xs danger" onclick="abandonTask('${t.id}')">放弃</button>
+                ${t.halfFileExists ? `<button class="btn xs" onclick="cleanHalfFile('${t.id}')">接收端：清理半文件</button>` : `<span class="pill">半文件已清</span>`}
+              ` : t.status==='unsent' ? `<button class="btn xs indigo" onclick="sendUnsent('${t.id}')">发送</button>` : ''}
+            </div>
+          </div>
+        `;
+      }).join('')}
+    </section>
+  `;
+}
+
+// ---------- DARK CHARCOAL FOCUS THEATER WITH QUICK DEVICE SWITCHER ----------
+function renderFocusTheater() {
+  const d = getDev(STATE.focusId);
+  const diag = getDiag(d.id);
+  const evo = STATE.mode === 'evo';
+
+  return `
+    <section class="focus-theater">
+      <!-- Quick Device Switcher Strip for Pro Users -->
+      <div class="focus-switcher">
+        <button class="btn dark-ghost xs" onclick="exitFocus()">← 画廊</button>
+        ${STATE.devices.map(dev => `
+          <button class="fs-chip ${dev.id===d.id?'active':''}" onclick="enterFocus('${dev.id}')">
+            <span class="dot ${!dev.online?'gray':dev.path.includes('中继')?'terra':'sage'}"></span>
+            <span>${dev.name}</span>
+          </button>
+        `).join('')}
+      </div>
+
+      <div class="focus-top-bar">
+        <div style="display:flex;align-items:center;gap:14px;">
+          <div class="hw-icon" style="background:rgba(255,255,255,0.08);border-color:rgba(255,255,255,0.14);color:#FAF9F6;">${HW_ICONS[d.iconKey] || HW_ICONS.desktop}</div>
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <h1 style="font-size:20px;font-weight:650;">${d.name}</h1>
+              <span class="pill dark">${d.role}</span>
+              ${d.genesisCustody ? `<span class="pill dark">保管创世凭证</span>` : ''}
+            </div>
+            <div class="mono" style="font-size:12px;color:#9CA3AF;margin-top:3px;">
+              ${d.os} ·
+              <button style="color:#A5B4FC;font-family:var(--font-mono);font-size:12px;" onclick="STATE.showFullIdMap['${d.id}']=!STATE.showFullIdMap['${d.id}'];render()" title="点击查看完整节点 ID">${STATE.showFullIdMap[d.id]?d.fullId:d.shortId}</button>
+              ${evo && STATE.vpnEnabled ? `· ${d.vip} · ${d.dns}` : ''}
+            </div>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          ${d.id==='office' ? `<button class="btn dark-ghost sm" onclick="toggleOfficeOnline()">${d.online?'模拟离线':'模拟上线'}</button>` : ''}
+          ${!d.isLocal ? `
+            <button class="btn indigo sm" ${(!d.online||d.caps.streamHost!=='enabled')?'disabled':''} onclick="openStream('${d.id}')">查看桌面</button>
+            <button class="btn dark-ghost sm" ${!d.online?'disabled':''} onclick="quickSendFile('${d.id}')">发文件</button>
+          ` : `
+            <button class="btn indigo sm" onclick="STATE.localHostStreamEnabled=!STATE.localHostStreamEnabled;render();toast('已切换本机桌面串流开关（白名单保留）')">本机被控：${STATE.localHostStreamEnabled?'开':'关'}</button>
+            <button class="btn dark-ghost sm" onclick="STATE.localHostAutoMute=!STATE.localHostAutoMute;render()">自动静音：${STATE.localHostAutoMute?'开':'关'}</button>
+          `}
+        </div>
+      </div>
+
+      <div class="focus-metrics">
+        <div class="fm-cell"><div class="fm-k">连接路径</div><div class="fm-v">${d.path}</div></div>
+        <div class="fm-cell"><div class="fm-k">RTT / 丢包</div><div class="fm-v mono">${d.rtt===null?'离线':d.rtt+' ms · '+d.loss}</div></div>
+        <div class="fm-cell"><div class="fm-k">会话 / 数据路径</div><div class="fm-v mono">${d.isLocal?'本机宿主':`${diag.sessions} 会话 · ${diag.paths} 路径`}</div></div>
+        <div class="fm-cell"><div class="fm-k">跨屏键鼠</div><div class="fm-v">${STATE.stream.open&&STATE.stream.targetId===d.id?'串流暂停中':d.hasDesktop&&d.online?'待命':'不可用'}</div></div>
+      </div>
+    </section>
+
+    <section class="stage-surface">
+      <div class="c-tabs">
+        ${!d.isLocal ? `<button class="c-tab ${STATE.focusTab==='services'?'active':''}" onclick="STATE.focusTab='services';render()">终端 / 内网 Web / 转发</button>` : ''}
+        ${!d.isLocal ? `<button class="c-tab ${STATE.focusTab==='diag'?'active':''}" onclick="STATE.focusTab='diag';render()">实时诊断与 4 项测速</button>` : ''}
+        <button class="c-tab ${STATE.focusTab==='acl'?'active':''}" onclick="STATE.focusTab='acl';render()">访问策略与设置</button>
+        ${evo ? `<button class="c-tab ${STATE.focusTab==='vpn'?'active':''}" onclick="STATE.focusTab='vpn';render()">虚拟地址与路由</button>` : ''}
+      </div>
+
+      ${d.aclPendingSync ? `<div class="notice terra"><span>⏳</span><span>对该设备的访问策略变更已在本地保存，待目标上线核验后生效。</span></div>` : ''}
+      ${STATE.focusTab === 'services' && !d.isLocal ? renderFocusServices(d) : STATE.focusTab === 'diag' && !d.isLocal ? renderFocusDiag(d, diag) : STATE.focusTab === 'vpn' && evo ? renderFocusVpn(d) : renderFocusAcl(d)}
+    </section>
+  `;
+}
+
+function renderFocusServices(d) {
+  const attached = (d.tmux || []).filter(t => t.attached);
+  const detached = (d.tmux || []).filter(t => !t.attached);
+  const cur = attached.find(t => t.name === STATE.activeTmuxName) || attached[0];
+  return `
+    <div style="display:grid;gap:16px;">
+      <div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
+          <strong style="font-size:13.5px;">远程终端 ${d.terminalEnv ? `<span class="pill indigo" style="margin-left:5px;">${d.terminalEnv}</span>` : ''}</strong>
+          ${cur && d.online ? `<div style="display:flex;gap:6px;"><button class="btn xs" onclick="detachTmux('${d.id}','${cur.name}')">关闭标签 (仅分离)</button><button class="btn xs danger" onclick="killTmux('${d.id}','${cur.name}')">结束会话 (终止进程)</button></div>` : ''}
+        </div>
+        ${!d.online ? `<div class="notice terra" style="margin:0;"><span>!</span><span>${d.name} 当前离线。</span></div>`
+        : d.caps.terminal === 'unsupported' ? `<div style="font-size:12.5px;color:var(--graphite-3);">该平台不支持远程终端。</div>`
+        : `
+          ${cur ? `
+            <div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap;">
+              ${attached.map(t => `<button class="btn xs ${t.name===cur.name?'primary':''}" onclick="STATE.activeTmuxName='${t.name}';render()">tmux: ${t.name}</button>`).join('')}
+              <button class="btn xs" onclick="createTmux('${d.id}')">+ 新建</button>
+            </div>
+            <div class="term-box">
+              <div style="color:#A5B4FC;">${d.name}:~/workspace$ ${cur.cmd}</div>
+              <div style="color:#9CA3AF;margin-top:4px;">关闭标签仅分离窗口，远端 tmux 进程继续运行。</div>
+            </div>
+          ` : `<div style="font-size:12.5px;color:var(--graphite-3);margin-bottom:8px;">当前无已打开终端标签。<button class="btn xs" style="margin-left:6px;" onclick="createTmux('${d.id}')">新建终端</button></div>`}
+          ${detached.length ? `
+            <div style="margin-top:9px;padding:10px 12px;background:var(--ivory);border:1px solid var(--line);border-radius:10px;">
+              <div style="font-size:11.5px;color:var(--graphite-3);margin-bottom:6px;">后台保留的工作区（已分离）：</div>
+              ${detached.map(t => `<div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;padding:3px 0;"><span class="mono">tmux: ${t.name} · ${t.cmd}</span><div style="display:flex;gap:6px;"><button class="btn xs indigo" onclick="attachTmux('${d.id}','${t.name}')">重新附着</button><button class="btn xs danger" onclick="killTmux('${d.id}','${t.name}')">结束</button></div></div>`).join('')}
+            </div>
+          ` : ''}
+        `}
+      </div>
+
+      <div style="border-top:1px solid var(--line);padding-top:14px;">
+        <strong style="font-size:13.5px;">内网 Web 访问</strong>
+        ${d.caps.web === 'disabled' ? `<div style="font-size:12.5px;color:var(--graphite-3);margin-top:6px;">该设备未开启内网 Web 服务。</div>` : `
+          <div style="display:flex;gap:8px;margin-top:8px;">
+            <input value="${STATE.webInputUrl || d.webUrl || 'http://127.0.0.1:8080'}" oninput="STATE.webInputUrl=this.value" class="mono" style="flex:1;padding:7px 10px;border:1px solid var(--line-strong);border-radius:9px;font-size:12.5px;" />
+            <button class="btn sm indigo" ${!d.online?'disabled':''} onclick="toast('已隔离打开：'+(STATE.webInputUrl||'${d.webUrl}'))">访问</button>
+          </div>
+        `}
+      </div>
+
+      <div style="border-top:1px solid var(--line);padding-top:14px;">
+        <strong style="font-size:13.5px;">端口转发 (TCP / UDP)</strong>
+        <div style="margin-top:8px;display:grid;gap:7px;">
+          ${(d.forwards||[]).length ? d.forwards.map(f => `
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 11px;border-radius:10px;background:var(--ivory);border:1px solid var(--line);">
+              <span class="mono" style="font-size:12px;font-weight:600;">${f.proto} ${f.local} → ${f.remote}</span>
+              <div style="display:flex;gap:6px;"><span class="pill sage">本地已监听</span><span class="pill ${f.reachable?'sage':'terra'}">${f.reachable?'远端已连通':'远端未连通 (离线)'}</span></div>
+            </div>
+          `).join('') : `<div style="font-size:12.5px;color:var(--graphite-3);">暂未配置端口转发规则。</div>`}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderFocusDiag(d, diag) {
+  return `
+    <div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span class="mono" style="font-size:12px;color:var(--graphite-2);">${diag.pingLog}</span>
+        <div style="display:flex;gap:6px;">
+          <button class="btn sm ${diag.pingRunning?'danger':'indigo'}" ${!d.online?'disabled':''} onclick="togglePeerPing('${d.id}')">${diag.pingRunning?'停止 Ping':'开始 Ping (每秒)'}</button>
+          <button class="btn sm" onclick="diag.showPaths=!diag.showPaths;render()">候选路径 (${diag.candidates.length})</button>
+        </div>
+      </div>
+      ${diag.showPaths ? `<div style="margin-top:9px;padding:9px 11px;border-radius:10px;background:var(--ivory);font-size:12px;" class="mono">${diag.candidates.map(c=>`<div>• ${c}</div>`).join('')||'暂无候选路径'}</div>` : ''}
+      <div style="margin-top:12px;font-size:12px;color:var(--graphite-3);display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;">
+        <span>4 项独立连续测速（十进制 MB/s 与 Mb/s）</span>
+        ${diag.activeBench ? `<span class="mono" style="color:var(--indigo);font-weight:600;">测速中 · ${d.path} · RTT ${d.rtt}ms · 剩余 ${fmtCountdown(diag.benchSecLeft)}</span>` : ''}
+      </div>
+      <div class="bench-grid">
+        ${[['ch1','通道 1流'],['ch4','通道 4流'],['tcp1','裸TCP 1流'],['tcp4','裸TCP 4流']].map(([k, lbl]) => {
+          const running = diag.activeBench === k;
+          const st = diag.benchStats[k] || { mbs:0, mbps:0 };
+          return `
+            <div class="bench-card ${running?'running':''}">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <strong style="font-size:12.5px;">${lbl}</strong>
+                <button class="btn xs ${running?'danger':''}" ${!d.online?'disabled':''} onclick="togglePeerBench('${d.id}','${k}')">${running?'停止':'开始'}</button>
+              </div>
+              <div class="mono" style="font-size:12px;color:var(--graphite-2);margin-top:3px;">${st.mbs.toFixed(1)} MB/s · ${Math.round(st.mbps)} Mb/s</div>
+              <div class="bench-track"><div class="bench-fill" style="width:${Math.min(100,Math.round((st.mbps/820)*100))}%;"></div></div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+      <div style="margin-top:14px;display:flex;justify-content:flex-end;">
+        <button class="btn sm" onclick="openLogsModal()">打开脱敏本地日志…</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderFocusAcl(d) {
+  const evo = STATE.mode === 'evo';
+  const rows = [
+    ['stream', '桌面串流', d.caps.streamHost === 'unsupported'],
+    ['input', '跨屏键鼠与拖放', d.caps.input === 'unsupported'],
+    ['clipboard', '剪贴板接力', false],
+    ['files', '文件传输', false],
+    ['terminal', '远程终端', d.caps.terminal === 'unsupported'],
+    ['web', '内网 Web', false],
+    ['forward', '端口转发', false],
+    ...(evo ? [['exit', '作为全局出口节点', !d.isExitCapable], ['subnet', '子网路由 192.168.10.0/24', d.id !== 'linux']] : [])
+  ];
+  return `
+    ${d.isLocal ? `
+      <div style="margin-bottom:14px;padding:12px 14px;border-radius:12px;background:var(--ivory);border:1px solid var(--line);${!STATE.localHostStreamEnabled?'opacity:0.6;':''}">
+        <div style="font-size:13px;font-weight:600;margin-bottom:7px;">本机桌面串流成员白名单（${STATE.localHostStreamEnabled?'生效中':'总开关已关，白名单完整保留'}）</div>
+        <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;">
+          ${STATE.devices.filter(x => !x.isLocal).map(x => `
+            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+              <input type="checkbox" ${STATE.hostStreamWhitelist.includes(x.id)?'checked':''} onchange="toggleHostWhitelist('${x.id}')" />
+              <span>${x.name}</span>
+            </label>
+          `).join('')}
+        </div>
+      </div>
+    ` : ''}
+    <div style="font-size:12px;color:var(--graphite-3);margin-bottom:8px;">
+      方向语义：<strong>提供端（${d.name}） → 受控成员访问策略</strong>（${d.online ? '修改后实时核验生效' : '设备离线，修改将在本地保存，待目标上线生效'}）
+    </div>
+    ${rows.map(([k, lbl, na]) => `
+      <div class="row-line">
+        <span>${lbl}</span>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span class="pill ${na?'':d.acl[k]?'sage':''}">${na?'不支持':d.acl[k]?'允许':'禁止'}</span>
+          <button class="btn xs" ${na?'disabled':''} onclick="toggleAcl('${d.id}','${k}')">${d.acl[k]?'改为禁止':'改为允许'}</button>
+        </div>
+      </div>
+    `).join('')}
+  `;
+}
+
+function renderFocusVpn(d) {
+  return `
+    ${!STATE.vpnEnabled ? `<div class="notice terra"><span>!</span><span>请先开启私有虚拟网以使用虚拟地址、出口节点与子网路由。</span></div>` : ''}
+    <div class="row-line"><span>虚拟 IP</span><button class="mono" style="color:var(--indigo);font-size:12.5px;" onclick="copyText('${d.vip}','虚拟 IP')">${d.vip} (复制)</button></div>
+    <div class="row-line"><span>MagicDNS 域名</span><button class="mono" style="color:var(--indigo);font-size:12.5px;" onclick="copyText('${d.dns}','MagicDNS')">${d.dns} (复制)</button></div>
+    ${d.isExitCapable ? `
+      <div class="row-line">
+        <span>作为全局出口节点</span>
+        <button class="btn sm ${STATE.exitNodeId===d.id?'indigo':''}" ${(!STATE.vpnEnabled||!d.acl.exit)?'disabled':''} onclick="setExitNode(STATE.exitNodeId==='${d.id}'?'none':'${d.id}')">${!STATE.vpnEnabled?'需先开启虚拟网':!d.acl.exit?'策略已禁止':STATE.exitNodeId===d.id?'当前出口 (停用)':'设为出口节点'}</button>
+      </div>
+    ` : ''}
+    ${d.id === 'linux' ? `
+      <div class="row-line">
+        <div><strong>子网路由 <span class="mono">192.168.10.0/24</span></strong><div style="font-size:12px;color:var(--graphite-3);">家庭 NAS 与路由器网段</div></div>
+        <div style="display:flex;gap:6px;">
+          <button class="btn xs ${STATE.subnetRoutes[0].approved?'':'indigo'}" onclick="toggleSubnetApprove('sr1')">${STATE.subnetRoutes[0].approved?'管理员：停用':'管理员：批准'}</button>
+          <button class="btn xs ${STATE.subnetRoutes[0].memberEnabled?'indigo':''}" ${(!STATE.vpnEnabled||!STATE.subnetRoutes[0].approved||!d.acl.subnet)?'disabled':''} onclick="toggleSubnetMember('sr1')">${STATE.subnetRoutes[0].memberEnabled?'本机已启用':'启用访问'}</button>
+        </div>
+      </div>
+    ` : ''}
+  `;
+}
+
+// ---------- GOVERNANCE STAGE ----------
+function renderGovStage() {
+  const stageText = { waiting:'等待批准', completing:'正在完成加入', joined:'已加入' };
+  const custodians = STATE.devices.filter(d => d.genesisCustody);
+
+  return `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+      <div>
+        <h1 style="font-size:19px;font-weight:650;">网络与治理</h1>
+        <div style="font-size:12.5px;color:var(--graphite-3);margin-top:2px;">成员角色分为来宾、普通成员与管理员；创世凭证保管独立于角色。</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn sm" onclick="openLogsModal()">脱敏日志</button>
+        <button class="btn primary sm" onclick="openInviteModal()">+ 邀请设备 / 限时来宾</button>
+      </div>
+    </div>
+
+    <div class="stage-surface">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+        <strong style="font-size:14.5px;">创世凭证保管（${custodians.length} 台设备）</strong>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn xs" onclick="STATE.localHasCustody=!STATE.localHasCustody;getDev('studio').genesisCustody=STATE.localHasCustody;render();toast(STATE.localHasCustody?'已恢复本机持证':'已模拟本机无证（高危操作将自动请求远端保管确认）')">${STATE.localHasCustody?'模拟本机无证':'恢复本机持证'}</button>
+          <button class="btn xs" onclick="openCustodyModal('add')">新增保管设备</button>
+          ${STATE.localHasCustody ? `<button class="btn xs danger" onclick="openCustodyModal('stop')">停止本机保管</button>` : ''}
+        </div>
+      </div>
+      <div style="font-size:12.5px;color:var(--graphite-2);">当前保管设备：<strong>${custodians.map(d=>d.name).join('、') || '暂无（需使用离线恢复卡）'}</strong></div>
+    </div>
+
+    <div class="stage-surface">
+      <strong style="font-size:14.5px;display:block;margin-bottom:10px;">待审批入网申请</strong>
+      ${STATE.pendingAdmissions.length ? STATE.pendingAdmissions.map(a => `
+        <div class="row-line">
+          <div>
+            <strong>${a.name}</strong> <span class="pill ${a.stage==='joined'?'sage':a.stage==='completing'?'indigo':'terra'}">${stageText[a.stage]}</span>
+            <div class="mono" style="font-size:11.5px;color:var(--graphite-3);margin-top:3px;">${a.platform} · <button style="color:var(--indigo);font-family:var(--font-mono);font-size:11.5px;" onclick="copyText('${a.fullId}','完整节点 ID')">${a.fullId}</button></div>
+          </div>
+          ${a.stage==='waiting' ? `<div style="display:flex;gap:6px;"><button class="btn sm indigo" onclick="approveAdmission('${a.id}')">批准加入</button><button class="btn sm danger" onclick="rejectAdmission('${a.id}')">拒绝</button></div>` : ''}
+        </div>
+      `).join('') : `<div style="font-size:12.5px;color:var(--graphite-3);">暂无待审批申请。</div>`}
+    </div>
+
+    <div class="stage-surface">
+      <strong style="font-size:14.5px;display:block;margin-bottom:10px;">成员与角色管理</strong>
+      ${STATE.devices.map(d => `
+        <div class="row-line">
+          <div>
+            <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+              <strong>${d.name}</strong>
+              <span class="pill">${d.role}</span>
+              ${d.genesisCustody ? `<span class="pill indigo">持证</span>` : ''}
+              ${d.aclPendingSync ? `<span class="pill terra">策略待上线生效</span>` : ''}
+            </div>
+            <div class="mono" style="font-size:11.5px;color:var(--graphite-3);margin-top:2px;">${d.os} · ${d.shortId}</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn xs" onclick="enterFocus('${d.id}','acl')">访问策略 (ACL)</button>
+            ${d.isLocal ? `<button class="btn xs danger" onclick="openGenesisModal('selfLeave','管理员自行退出','${d.id}','撤销本机管理员资格')">自行退出…</button>`
+            : d.role==='管理员' ? `<button class="btn xs" onclick="openGenesisModal('demote','撤销管理员','${d.id}','降为普通成员')">降为成员…</button><button class="btn xs danger" onclick="openGenesisModal('removeAdmin','移除管理员节点','${d.id}','移除节点并撤销全部权限')">移除…</button>`
+            : `<button class="btn xs" onclick="openGenesisModal('promote','任命为管理员','${d.id}','授予日常管理权')">任命管理员…</button><button class="btn xs danger" onclick="removeOrdinaryMember('${d.id}')">移除</button>`}
+          </div>
+        </div>
+      `).join('')}
+    </div>
+
+    <div class="stage-surface">
+      <div class="row-line">
+        <div>
+          <strong>限时来宾会话</strong>
+          ${STATE.guests.map(g => `<div style="font-size:12px;color:var(--graphite-3);margin-top:3px;">${g.name} · 仅限 ${g.targetNode} (${g.service}) · ${g.active?'剩余 '+fmtCountdown(g.remainingSec):'已终止'}</div>`).join('')}
+        </div>
+        ${STATE.guests[0].active ? `<button class="btn xs danger" onclick="terminateGuest('g1')">强制终止</button>` : ''}
+      </div>
+      <div class="row-line">
+        <div><strong>成员数据中继转发</strong><div style="font-size:12px;color:var(--graphite-3);">为受限网络成员中转加密数据</div></div>
+        <button class="switch ${STATE.memberDataRelay?'on':''}" onclick="STATE.memberDataRelay=!STATE.memberDataRelay;render()"></button>
+      </div>
+    </div>
+  `;
+}
+
+// ================= TIMERS & HOTKEYS =================
+setInterval(() => {
+  let dirty = false;
+  STATE.guests.forEach(g => { if (g.active && g.remainingSec > 0) { g.remainingSec--; dirty = true; } });
+  if (STATE.clipboardItem.pulled && !STATE.clipboardItem.expired) {
+    if (STATE.clipboardItem.leaseSec > 0) {
+      STATE.clipboardItem.leaseSec--;
+      if (STATE.clipboardItem.leaseSec === 0) STATE.clipboardItem.expired = true;
+      dirty = true;
+    }
+  }
+  Object.keys(STATE.diagByPeer).forEach(devId => {
+    const diag = STATE.diagByPeer[devId], d = getDev(devId);
+    if (!d || !d.online) { diag.pingRunning = false; diag.activeBench = null; return; }
+    if (diag.pingRunning) {
+      diag.pingSeq++;
+      const r = Math.max(0.8, Number((d.rtt + (Math.random()*0.6 - 0.3)).toFixed(1)));
+      d.rtt = r; diag.pingLog = `#${diag.pingSeq} 复用会话 · 总 ${(r+0.3).toFixed(1)}ms / 响应 ${r}ms · 成功`;
+      if (STATE.focusId === devId && STATE.focusTab === 'diag') dirty = true;
+    }
+    if (diag.activeBench) {
+      const k = diag.activeBench;
+      const base = d.path.includes('中继') ? (k.includes('4')?130:68) : (d.id==='tokyo'?(k.includes('4')?195:98):(k.includes('4')?725:448));
+      const mbps = Math.max(10, base + Math.round(Math.random()*28 - 14));
+      diag.benchStats[k] = { mbs: Number((mbps/8).toFixed(1)), mbps };
+      diag.benchSecLeft = Math.max(0, diag.benchSecLeft - 1);
+      if (diag.benchSecLeft === 0) diag.activeBench = null;
+      if (STATE.focusId === devId && STATE.focusTab === 'diag') dirty = true;
+    }
+  });
+  if (dirty || STATE.scene === 'guest') render();
+}, 1000);
+
+window.addEventListener('keydown', (e) => {
+  if (e.ctrlKey && e.altKey && e.key === 'Escape') { e.preventDefault(); forceReleaseInput(); return; }
+  if (e.key === 'Escape' && document.getElementById('modalBackdrop').classList.contains('open')) { closeModal(); return; }
+  if (STATE.stream.open && e.ctrlKey && e.altKey && (e.code === 'Backquote' || e.key === '`' || e.key === '~')) {
+    e.preventDefault(); if (STATE.stream.immersive) STATE.stream.immersive = false; toggleFloatBar();
+  }
+  if (STATE.stream.open && e.ctrlKey && e.shiftKey && e.code === 'KeyD') { e.preventDefault(); updateStreamOpt('displayIdx', STATE.stream.displayIdx===0?1:0); }
+  if (STATE.stream.open && e.key === 'F11') { e.preventDefault(); toggleStreamFullscreen(); }
+});
+
+(function initFromQuery() {
+  const q = new URLSearchParams(location.search);
+  if (q.get('mode') === 'v1' || q.get('mode') === 'evo') setMode(q.get('mode'));
+  if (q.get('vp')) setViewport(q.get('vp'));
+  if (q.get('scene')) setScene(q.get('scene'));
+  else render();
+})();
+</script>
+</body>
+</html>

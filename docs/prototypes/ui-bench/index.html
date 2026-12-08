@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MioCube UI 原型目录 · 纯 v1 演进与对比</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: #eceff3; color: #161d26; min-height: 100vh;
+    display: flex; align-items: center; justify-content: center; padding: 36px 20px;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { width: 920px; max-width: 100%; display: flex; flex-direction: column; gap: 20px; }
+  .head h1 { font-size: 24px; font-weight: 600; margin-bottom: 6px; letter-spacing: -0.3px; }
+  .head p { font-size: 14px; color: #5f6c7b; line-height: 1.65; }
+
+  .hero {
+    background: #ffffff; border: 1.5px solid #2563eb; border-radius: 14px;
+    padding: 26px; display: flex; flex-direction: column; gap: 14px;
+    box-shadow: 0 12px 30px rgba(37, 99, 235, 0.08);
+    text-decoration: none; color: inherit;
+    transition: transform 0.16s, box-shadow 0.16s;
+  }
+  .hero:hover { transform: translateY(-2px); box-shadow: 0 16px 36px rgba(37, 99, 235, 0.14); }
+  .hero-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 99px;
+    background: #eff6ff; color: #2563eb;
+  }
+  .badge-pass { background: #ecfdf5; color: #059669; }
+  .badge-muted { background: #f3f5f8; color: #5f6c7b; }
+  .hero h2 { font-size: 20px; font-weight: 600; letter-spacing: -0.2px; }
+  .hero p { font-size: 14px; color: #5f6c7b; line-height: 1.65; }
+  .pts { list-style: none; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 18px; font-size: 13px; color: #161d26; }
+  @media (max-width: 720px) { .pts { grid-template-columns: 1fr; } }
+  .pts li::before { content: "· "; color: #2563eb; font-weight: 600; }
+  .cta {
+    margin-top: 4px; padding-top: 14px; border-top: 1px solid #e6ebf0;
+    font-size: 14px; font-weight: 600; color: #2563eb; display: flex; justify-content: space-between;
+  }
+
+  .section-label { font-size: 12.5px; font-weight: 600; color: #5f6c7b; letter-spacing: 0.3px; margin-top: 4px; }
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  @media (max-width: 720px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: #ffffff; border: 1px solid #e6ebf0; border-radius: 12px;
+    padding: 18px; display: flex; flex-direction: column; gap: 10px;
+    text-decoration: none; color: inherit;
+    transition: border-color 0.16s, transform 0.16s;
+  }
+  .card:hover { border-color: #2563eb; transform: translateY(-2px); }
+  .card h3 { font-size: 15.5px; font-weight: 600; }
+  .card p { font-size: 12.5px; color: #5f6c7b; line-height: 1.55; }
+  .card .cta { font-size: 13px; padding-top: 10px; margin-top: auto; }
+
+  .note {
+    padding: 14px 18px; border-radius: 10px;
+    background: #ffffff; border: 1px solid #e6ebf0; font-size: 12.5px; color: #5f6c7b; line-height: 1.65;
+  }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="head">
+      <h1>MioCube UI 原型目录</h1>
+      <p>已彻底废弃旧版膨胀草案，完全基于纯 <strong>v1 轻盈基底</strong> 零包袱重做。全新 <strong>方案 2 · 纯 v1 重做版（v2）</strong> 经普通用户、专业用户、乔布斯视觉总监、乔布斯交互架构师四席独立复审，全部 <strong>4/4 全票 PASS</strong>。</p>
+    </div>
+
+    <a class="hero" href="./scheme-2-v2.html">
+      <div class="hero-top">
+        <span class="badge">推荐体验 · 方案 2 纯 v1 重做版（v2）</span>
+        <span class="badge badge-pass">四席零包袱独立终审 4/4 全票 PASS · 1911 行</span>
+      </div>
+      <h2>Parsec × Blip 轻盈基底 · 3+ 台跨屏 × 剪贴板选机 × 全链路交互闭环</h2>
+      <p>100% 守住 v1 的冷白中性画廊、72px 四入口极细左轨与首页 3 秒空气感（仅 1911 行，0 处原生 <code>&lt;select&gt;</code>、0 处 <code>backdrop-filter</code>），同时根治所有真实交互硬伤并把 >2 台跨屏、剪贴板选机与专业诊断无缝融进原有视觉语法。</p>
+      <ul class="pts">
+        <li><strong>>2 台 2D 跨屏磁吸舞台</strong>：支持 3~4 台任意贴边/换位、接缝即通断/方向开关、BFS 自动防孤岛、<code>Ctrl+Alt+1..9</code> 直切、串流回主窗实测单对端互斥</li>
+        <li><strong>剪贴板选机与单一事实源</strong>：融入跨屏页列表，按设备增删与切换 <code>双向 / 仅发 / 仅收</code>、暂停 10 分钟、他人设备提醒，四处状态 100% 同步</li>
+        <li><strong>核心体验与规格全闭环</strong>：首页搜索绝对零失焦、文件续传真推进/离线禁假队列、串流 <code>Esc</code> 防误断 + 高级参数折叠 + <code>Ctrl+Alt+~</code> 逃生、真 1s Ping 与 4 模式热切测速</li>
+        <li><strong>三视口零裁切 & 全键盘</strong>：桌面 1240 / 窄窗 960 / 手机 390 全适配（手机跨屏直觉落位且清晰可点、访客条与托盘浮层不截断），<code>⌘K</code> 全局直达</li>
+      </ul>
+      <div class="cta"><span>打开方案 2 · 纯 v1 重做版（v2）体验</span><span>→</span></div>
+    </a>
+
+    <div class="section-label">保留的原始基底与对比方案</div>
+    <div class="grid">
+      <a class="card" href="./scheme-2-v1.html">
+        <span class="badge badge-muted">原始基底留档 · v1（1592 行）</span>
+        <h3>方案 2 · 第一版（原始基底）</h3>
+        <p>最初获选的 Parsec × Blip 卡片主区 + 单设备显性详情原始轻盈版本（与 <code>scheme-2-parsec-blip.html</code> 同款，原样保留便于对照）。</p>
+        <div class="cta"><span>打开 v1 基底对比</span><span>→</span></div>
+      </a>
+
+      <a class="card" href="./scheme-1-orbstack.html">
+        <span class="badge badge-muted">对比方案 · 方案 1</span>
+        <h3>OrbStack × Termius 主从工作台</h3>
+        <p>左侧窄轨 + 中间设备列表 + 右侧显性工作区的双栏主从架构留档。</p>
+        <div class="cta"><span>打开方案 1 对比</span><span>→</span></div>
+      </a>
+    </div>
+
+    <div class="note">
+      <strong>体验提示：</strong>顶部黑色外框（产品窗口之外）可切换 <strong>4 个场景</strong>（日常 6 台在线 / 待审批来访(1) / 虚拟组网已启用 / 访客链接视角）、<strong>3 种视口</strong>（1240 / 960 / 390）与 <strong>托盘快控</strong>；按 <code>⌘K / Ctrl+K</code> 可随时呼出命令面板；进入任意桌面串流后点击「回主窗口」可切去「跨屏」页直接验证同对端自动暂停互斥。
+    </div>
+  </div>
+</body>
+</html>

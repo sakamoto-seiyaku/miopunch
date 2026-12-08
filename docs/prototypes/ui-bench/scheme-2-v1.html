@@ -1,0 +1,1592 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MioCube · 方案 2（Parsec × Blip 卡片主区 + 单设备详情）</title>
+<style>
+  :root {
+    --bg-outer: #eceff3;
+    --bg-rail: #f3f5f8;
+    --bg-canvas: #fafbfc;
+    --bg-card: #ffffff;
+    --bg-subtle: #f4f6f8;
+    --bg-hover: #eef2f6;
+    --border: #e4e8ee;
+    --border-strong: #d1d8e0;
+    --text-1: #161d26;
+    --text-2: #52606d;
+    --text-3: #83919e;
+    --accent: #2563eb;
+    --accent-hover: #1d4ed8;
+    --accent-soft: #eff5ff;
+    --green: #16a34a;
+    --green-soft: #ecfdf3;
+    --amber: #d97706;
+    --amber-soft: #fffbeb;
+    --red: #dc2626;
+    --red-soft: #fef2f2;
+    --radius-sm: 6px;
+    --radius-md: 10px;
+    --radius-lg: 14px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; font-family: var(--font-sans); color: var(--text-1); background: var(--bg-outer); font-size: 13.5px; line-height: 1.5; -webkit-font-smoothing: antialiased; }
+  button, input, select { font-family: inherit; font-size: inherit; color: inherit; }
+  button { cursor: pointer; border: none; background: transparent; }
+
+  /* ===== Outer Prototype Control Bar ===== */
+  .proto-bar {
+    height: 44px;
+    background: #1b222c;
+    color: #cbd5e1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    gap: 12px;
+    font-size: 12px;
+    user-select: none;
+  }
+  .proto-left, .proto-center, .proto-right { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
+  .proto-brand { font-weight: 600; color: #f8fafc; letter-spacing: 0.2px; white-space: nowrap; }
+  .proto-link {
+    color: #93c5fd; text-decoration: none; padding: 4px 8px; border-radius: 5px;
+    background: rgba(147, 197, 253, 0.12); white-space: nowrap;
+  }
+  .proto-link:hover { background: rgba(147, 197, 253, 0.22); }
+  .proto-seg { display: flex; background: #26303d; border-radius: 6px; padding: 2px; gap: 2px; }
+  .proto-btn {
+    color: #94a3b8; padding: 4px 9px; border-radius: 4px; font-size: 11.5px; white-space: nowrap;
+    transition: background 0.15s, color 0.15s;
+  }
+  .proto-btn:hover { color: #e2e8f0; }
+  .proto-btn.active { background: #3b82f6; color: #ffffff; font-weight: 500; }
+  .proto-tray-btn {
+    padding: 4px 10px; border-radius: 5px; border: 1px solid #475569; color: #e2e8f0; font-size: 11.5px; white-space: nowrap;
+  }
+  .proto-tray-btn.active { background: #0f766e; border-color: #14b8a6; color: #fff; }
+
+  /* ===== Stage & Window Frame ===== */
+  .stage {
+    height: calc(100vh - 44px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 18px;
+    position: relative;
+    overflow: hidden;
+  }
+  .app-shell {
+    width: 1240px;
+    max-width: 100%;
+    height: 100%;
+    max-height: 780px;
+    background: var(--bg-canvas);
+    border-radius: 12px;
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 18px 48px rgba(15, 23, 42, 0.10), 0 2px 8px rgba(15, 23, 42, 0.04);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    position: relative;
+    transition: width 0.2s ease, max-height 0.2s ease, border-radius 0.2s ease;
+  }
+  .app-shell.vp-narrow { width: 960px; }
+  .app-shell.vp-mobile { width: 390px; max-height: 760px; border-radius: 26px; border: 6px solid #1e293b; }
+
+  .win-bar {
+    height: 36px;
+    background: var(--bg-rail);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 14px;
+    flex-shrink: 0;
+    user-select: none;
+  }
+  .win-dots { display: flex; gap: 7px; align-items: center; }
+  .win-dot { width: 10px; height: 10px; border-radius: 50%; background: #d5dce4; }
+  .win-dot.c-close { background: #f87171; }
+  .win-dot.c-min { background: #fbbf24; }
+  .win-dot.c-max { background: #4ade80; }
+  .win-title { font-size: 12px; font-weight: 600; color: var(--text-2); }
+  .win-status { font-size: 11.5px; color: var(--text-2); display: flex; align-items: center; gap: 6px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+  .dot.green { background: var(--green); }
+  .dot.amber { background: var(--amber); }
+  .dot.gray { background: #cbd5e1; }
+  .dot.blue { background: var(--accent); }
+
+  .guest-bar {
+    background: #eff6ff; border-bottom: 1px solid #bfdbfe;
+    padding: 8px 20px; display: flex; align-items: center; justify-content: space-between;
+    font-size: 12.5px; color: #1e40af;
+  }
+
+  .app-body { flex: 1; display: flex; min-height: 0; position: relative; }
+
+  /* ===== Left Ultra-Slim Nav Rail ===== */
+  .nav-rail {
+    width: 72px;
+    background: var(--bg-rail);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 12px 6px;
+    gap: 6px;
+    flex-shrink: 0;
+    user-select: none;
+  }
+  .nav-item {
+    width: 58px;
+    padding: 8px 4px 7px;
+    border-radius: 9px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    color: var(--text-2);
+    font-size: 11px;
+    font-weight: 500;
+    position: relative;
+    transition: background 0.14s, color 0.14s;
+  }
+  .nav-item:hover { background: var(--bg-hover); color: var(--text-1); }
+  .nav-item.active { background: #ffffff; color: var(--accent); box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08); }
+  .nav-item svg { width: 20px; height: 20px; stroke-width: 1.75; }
+  .nav-badge {
+    position: absolute; top: 4px; right: 7px;
+    min-width: 16px; height: 16px; padding: 0 4px;
+    border-radius: 99px; background: var(--red); color: #fff;
+    font-size: 10px; font-weight: 600; display: flex; align-items: center; justify-content: center;
+  }
+  .nav-spacer { flex: 1; }
+  .nav-net-pill {
+    width: 56px; padding: 6px 4px; border-radius: 8px; font-size: 10px; color: var(--text-3);
+    text-align: center;
+  }
+  .nav-net-pill:hover { background: var(--bg-hover); color: var(--text-1); }
+
+  /* ===== Main Stage ===== */
+  .main-pane {
+    flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; background: var(--bg-canvas);
+  }
+  .main-pane.white-bg { background: #ffffff; }
+
+  /* Home Top Bar (Parsec + Blip style) */
+  .home-header {
+    padding: 20px 28px 16px;
+    background: #ffffff;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+  .home-title { font-size: 18px; font-weight: 650; color: var(--text-1); }
+  .home-sub { font-size: 12.5px; color: var(--text-2); margin-top: 2px; }
+  .home-tools { display: flex; align-items: center; gap: 10px; }
+  .search-input {
+    width: 210px; height: 34px; padding: 0 10px 0 32px;
+    border-radius: 8px; border: 1px solid var(--border-strong); background: #fff;
+    font-size: 13px; outline: none;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2383919e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='11' cy='11' r='8'/%3E%3Cpath d='m21 21-4.3-4.3'/%3E%3C/svg%3E");
+    background-repeat: no-repeat; background-position: 10px center;
+  }
+  .search-input:focus { border-color: var(--accent); }
+
+  .pane-scroll { flex: 1; overflow-y: auto; padding: 22px 28px 28px; }
+
+  /* ===== Parsec × Blip Clean Device Cards Grid ===== */
+  .section { margin-bottom: 24px; }
+  .section:last-child { margin-bottom: 0; }
+  .section-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+  .section-title { font-size: 13px; font-weight: 650; color: var(--text-1); }
+  .section-note { font-size: 12px; color: var(--text-3); }
+
+  .card-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .app-shell.vp-narrow .card-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .app-shell.vp-mobile .card-grid { grid-template-columns: 1fr; }
+
+  .dev-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    position: relative;
+    transition: border-color 0.15s, box-shadow 0.15s, background 0.15s;
+    cursor: pointer;
+  }
+  .dev-card:hover {
+    border-color: #c5d1e0;
+    box-shadow: 0 6px 20px rgba(15, 23, 42, 0.05);
+  }
+  .dev-card.drag-over {
+    border: 1.5px dashed var(--accent);
+    background: var(--accent-soft);
+  }
+  .dev-card.drag-over::after {
+    content: "松手立即发送文件到此设备";
+    position: absolute; inset: 0; border-radius: 11px;
+    background: rgba(239, 245, 255, 0.94);
+    color: var(--accent); font-weight: 650; font-size: 13.5px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .card-top { display: flex; align-items: flex-start; gap: 12px; }
+  .card-icon {
+    width: 40px; height: 40px; border-radius: 10px;
+    background: var(--bg-subtle); border: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: center;
+    color: var(--text-1); flex-shrink: 0; position: relative;
+  }
+  .card-icon svg { width: 20px; height: 20px; }
+  .card-icon .status-dot {
+    position: absolute; bottom: -2px; right: -2px;
+    width: 10px; height: 10px; border-radius: 50%; border: 2px solid #fff;
+  }
+  .card-info { min-width: 0; flex: 1; }
+  .card-name {
+    font-size: 14.5px; font-weight: 650; color: var(--text-1);
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  }
+  .card-sub { font-size: 12px; color: var(--text-2); margin-top: 2px; display: flex; align-items: center; gap: 6px; }
+  .card-foot {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding-top: 12px; border-top: 1px solid #f0f2f5;
+  }
+  .card-actions { display: flex; align-items: center; gap: 6px; }
+  .card-detail-link { font-size: 12px; color: var(--text-3); font-weight: 500; padding: 4px 6px; border-radius: 6px; }
+  .card-detail-link:hover { color: var(--accent); background: var(--accent-soft); }
+
+  /* Blip-style inline transfer strip inside card (only when transferring!) */
+  .card-transfer {
+    background: var(--bg-subtle); border-radius: 8px; padding: 9px 11px;
+    font-size: 12px;
+  }
+  .card-transfer-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; }
+  .card-transfer-name { font-weight: 600; color: var(--text-1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Buttons & Tags */
+  .btn {
+    height: 34px; padding: 0 14px; border-radius: 8px;
+    font-size: 13px; font-weight: 500;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    transition: background 0.14s, border-color 0.14s, color 0.14s;
+    white-space: nowrap;
+  }
+  .btn svg { width: 15px; height: 15px; }
+  .btn-primary { background: var(--accent); color: #fff; }
+  .btn-primary:hover { background: var(--accent-hover); }
+  .btn-secondary { background: #fff; color: var(--text-1); border: 1px solid var(--border-strong); }
+  .btn-secondary:hover { background: var(--bg-subtle); }
+  .btn-danger { background: var(--red-soft); color: var(--red); border: 1px solid #fecaca; }
+  .btn-danger:hover { background: #fee2e2; }
+  .btn-sm { height: 29px; padding: 0 11px; font-size: 12.5px; border-radius: 7px; }
+  .btn:disabled { opacity: 0.48; cursor: not-allowed; }
+
+  .tag-soft {
+    font-size: 11px; font-weight: 500; padding: 1px 7px; border-radius: 99px;
+    background: var(--bg-subtle); color: var(--text-2); border: 1px solid var(--border);
+  }
+  .tag-soft.blue { background: var(--accent-soft); color: var(--accent); border-color: #cfe0fc; }
+  .tag-soft.green { background: var(--green-soft); color: var(--green); border-color: #bbf7d0; }
+  .tag-soft.amber { background: var(--amber-soft); color: var(--amber); border-color: #fde68a; }
+
+  /* Offline Quiet Rows */
+  .row-list { border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden; background: #fff; }
+  .row-item {
+    padding: 12px 16px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  }
+  .row-item:last-child { border-bottom: none; }
+  .row-item.clickable:hover { background: var(--bg-canvas); cursor: pointer; }
+  .row-left { min-width: 0; flex: 1; }
+  .row-title { font-size: 13.5px; font-weight: 550; color: var(--text-1); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .row-desc { font-size: 12px; color: var(--text-2); margin-top: 2px; }
+  .row-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+
+  /* Single-Device Detail Header */
+  .detail-header {
+    padding: 16px 28px 0;
+    background: #ffffff;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .back-link {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 12.5px; font-weight: 500; color: var(--accent);
+    margin-bottom: 12px; padding: 3px 6px 3px 0; border-radius: 5px;
+  }
+  .back-link:hover { text-decoration: underline; }
+  .detail-top {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 16px; margin-bottom: 16px; flex-wrap: wrap;
+  }
+  .tabs { display: flex; gap: 22px; overflow-x: auto; }
+  .tab-btn {
+    padding: 9px 2px 11px; font-size: 13px; font-weight: 500; color: var(--text-2);
+    border-bottom: 2px solid transparent; display: inline-flex; align-items: center; gap: 6px;
+    white-space: nowrap;
+  }
+  .tab-btn:hover { color: var(--text-1); }
+  .tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+  .tab-count { font-size: 11px; padding: 0 6px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+  /* Shared UI Elements */
+  .kv-grid {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+    border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-canvas); overflow: hidden;
+  }
+  .kv-cell { padding: 13px 16px; border-right: 1px solid var(--border); }
+  .kv-cell:last-child { border-right: none; }
+  .kv-label { font-size: 11.5px; color: var(--text-3); margin-bottom: 4px; }
+  .kv-val { font-size: 13.5px; font-weight: 600; color: var(--text-1); display: flex; align-items: center; gap: 6px; }
+
+  .drop-zone {
+    border: 1.5px dashed var(--border-strong); border-radius: var(--radius-md);
+    background: var(--bg-canvas); padding: 20px;
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  }
+  .drop-zone:hover, .drop-zone.drag-over { border-color: var(--accent); background: var(--accent-soft); }
+
+  .prog-track { height: 5px; background: #e5ebf3; border-radius: 99px; overflow: hidden; margin-top: 6px; }
+  .prog-fill { height: 100%; background: var(--accent); border-radius: 99px; transition: width 0.25s; }
+  .prog-fill.amber { background: var(--amber); }
+  .prog-fill.green { background: var(--green); }
+
+  .switch {
+    width: 36px; height: 20px; border-radius: 99px; background: #cbd5e1;
+    position: relative; transition: background 0.16s; flex-shrink: 0;
+  }
+  .switch::after {
+    content: ""; position: absolute; top: 2px; left: 2px;
+    width: 16px; height: 16px; border-radius: 50%; background: #fff;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.16); transition: transform 0.16s;
+  }
+  .switch.on { background: var(--accent); }
+  .switch.on::after { transform: translateX(16px); }
+
+  .term-box {
+    background: #141920; color: #dbe6f3; border-radius: var(--radius-md);
+    font-family: var(--font-mono); font-size: 12px; overflow: hidden; border: 1px solid #263140;
+  }
+  .term-head {
+    background: #1c2430; padding: 8px 14px; display: flex; align-items: center; justify-content: space-between;
+    border-bottom: 1px solid #263140; font-family: var(--font-sans); font-size: 12px; color: #94a3b8;
+  }
+  .term-body { padding: 14px 16px; line-height: 1.65; min-height: 160px; white-space: pre-wrap; }
+  .term-prompt { color: #60a5fa; }
+  .term-ok { color: #4ade80; }
+
+  .desk-stage {
+    border: 1px solid var(--border); border-radius: var(--radius-lg);
+    background: radial-gradient(#dde3eb 1px, transparent 1px) 0 0 / 18px 18px, #f8fafc;
+    padding: 36px 24px; display: flex; align-items: center; justify-content: center;
+    gap: 10px; min-height: 220px;
+  }
+  .screen-tile {
+    width: 210px; height: 132px; border-radius: 10px; background: #ffffff;
+    border: 2px solid var(--border-strong); box-shadow: 0 6px 18px rgba(15, 23, 42, 0.06);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+    cursor: grab; user-select: none;
+  }
+  .screen-tile.is-local { border-color: var(--accent); background: #f7faff; }
+  .screen-tile.drag-target { border-style: dashed; border-color: var(--accent); }
+  .screen-seam { display: flex; flex-direction: column; align-items: center; gap: 4px; color: var(--accent); font-size: 11px; font-weight: 500; padding: 0 4px; }
+  .seam-line { width: 2px; height: 64px; background: linear-gradient(to bottom, transparent, var(--accent), transparent); }
+
+  .notice {
+    padding: 11px 14px; border-radius: var(--radius-md);
+    border: 1px solid #cfe0fc; background: var(--accent-soft); color: #1e3a8a;
+    font-size: 12.5px; margin-bottom: 16px;
+  }
+
+  /* ===== Stream Overlay ===== */
+  .stream-overlay { position: absolute; inset: 0; z-index: 40; background: #0f172a; display: none; flex-direction: column; }
+  .stream-overlay.open { display: flex; }
+  .stream-canvas {
+    flex: 1; position: relative; overflow: hidden;
+    background: linear-gradient(135deg, #1e293b 0%, #0f172a 55%, #172554 100%);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .mock-remote-win {
+    width: 78%; height: 74%; border-radius: 10px; background: #ffffff;
+    box-shadow: 0 24px 64px rgba(0,0,0,0.45); overflow: hidden; display: flex; flex-direction: column;
+  }
+  .mock-remote-bar { height: 30px; background: #f1f5f9; border-bottom: 1px solid #e2e8f0; display: flex; align-items: center; padding: 0 12px; gap: 6px; font-size: 11.5px; color: #475569; }
+  .mock-remote-body { flex: 1; padding: 20px; background: #fafbfc; color: #334155; font-family: var(--font-mono); font-size: 12px; line-height: 1.7; }
+  .stream-capsule-wrap { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 10; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  .stream-capsule {
+    background: rgba(15, 23, 42, 0.92); color: #f8fafc; border: 1px solid rgba(148, 163, 184, 0.28);
+    border-radius: 99px; padding: 6px 12px; display: flex; align-items: center; gap: 10px; font-size: 12px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.35);
+  }
+  .stream-capsule button { color: #e2e8f0; padding: 3px 8px; border-radius: 99px; font-size: 12px; }
+  .stream-capsule button:hover { background: rgba(255,255,255,0.12); }
+  .stream-capsule .btn-end { background: #dc2626; color: #fff; font-weight: 500; }
+  .stream-panel {
+    background: rgba(15, 23, 42, 0.96); color: #e2e8f0; border: 1px solid rgba(148, 163, 184, 0.25);
+    border-radius: 12px; padding: 14px 16px; width: 460px; max-width: 92vw;
+    box-shadow: 0 16px 40px rgba(0,0,0,0.45); display: none; font-size: 12px;
+  }
+  .stream-panel.open { display: block; }
+  .sp-row { display: flex; align-items: center; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid rgba(148,163,184,0.14); gap: 12px; }
+  .sp-row:last-child { border-bottom: none; }
+  .sp-pills { display: flex; gap: 4px; flex-wrap: wrap; }
+  .sp-pill { padding: 3px 8px; border-radius: 5px; background: rgba(255,255,255,0.08); color: #cbd5e1; font-size: 11.5px; }
+  .sp-pill.active { background: #2563eb; color: #fff; }
+
+  /* Tray & Modal & Toast */
+  .tray-popover {
+    position: absolute; top: 14px; right: 20px; width: 304px; z-index: 50;
+    background: #ffffff; border: 1px solid var(--border-strong);
+    border-radius: 12px; box-shadow: 0 20px 48px rgba(15, 23, 42, 0.18);
+    display: none; flex-direction: column; overflow: hidden;
+  }
+  .tray-popover.open { display: flex; }
+  .tray-head { padding: 12px 14px; background: var(--bg-rail); border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; }
+  .tray-list { padding: 6px; }
+  .tray-item { padding: 8px 10px; border-radius: 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .tray-item:hover { background: var(--bg-hover); }
+  .tray-foot { padding: 8px 10px; border-top: 1px solid var(--border); background: var(--bg-canvas); display: flex; flex-direction: column; gap: 4px; }
+  .tray-foot button { text-align: left; padding: 6px 8px; border-radius: 6px; font-size: 12px; color: var(--text-2); }
+  .tray-foot button:hover { background: var(--bg-hover); color: var(--text-1); }
+  .tray-foot button.danger { color: var(--red); }
+
+  .modal-mask { position: absolute; inset: 0; z-index: 60; background: rgba(15, 23, 42, 0.36); display: none; align-items: center; justify-content: center; padding: 16px; }
+  .modal-mask.open { display: flex; }
+  .modal-box { width: 440px; max-width: 100%; background: #fff; border-radius: 12px; border: 1px solid var(--border-strong); box-shadow: 0 24px 60px rgba(15,23,42,0.22); overflow: hidden; }
+  .modal-head { padding: 16px 20px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; font-weight: 650; font-size: 14.5px; }
+  .modal-body { padding: 18px 20px; }
+  .modal-foot { padding: 12px 20px; background: var(--bg-canvas); border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: 8px; }
+  .field { margin-bottom: 14px; }
+  .field label { display: block; font-size: 12px; font-weight: 600; color: var(--text-2); margin-bottom: 5px; }
+  .field input, .field select { width: 100%; height: 34px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--border-strong); background: #fff; outline: none; }
+
+  .toast {
+    position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%);
+    background: #161d26; color: #f8fafc; padding: 9px 16px; border-radius: 9px;
+    font-size: 12.5px; z-index: 80; opacity: 0; pointer-events: none; transition: opacity 0.18s;
+  }
+  .toast.show { opacity: 1; }
+
+  /* Mobile 390px */
+  .app-shell.vp-mobile .win-dots { display: none; }
+  .app-shell.vp-mobile .app-body { flex-direction: column; }
+  .app-shell.vp-mobile .nav-rail {
+    order: 3; width: 100%; height: 56px; flex-direction: row; justify-content: space-around;
+    border-right: none; border-top: 1px solid var(--border); padding: 4px 8px;
+  }
+  .app-shell.vp-mobile .nav-spacer, .app-shell.vp-mobile .nav-net-pill { display: none; }
+  .app-shell.vp-mobile .nav-item { width: auto; flex: 1; padding: 5px 4px; font-size: 10.5px; }
+  .app-shell.vp-mobile .home-header, .app-shell.vp-mobile .detail-header { padding: 14px 16px 12px; }
+  .app-shell.vp-mobile .pane-scroll { padding: 14px 16px 20px; }
+  .app-shell.vp-mobile .search-input { width: 150px; }
+  .app-shell.vp-mobile .kv-grid { grid-template-columns: 1fr; }
+  .app-shell.vp-mobile .kv-cell { border-right: none; border-bottom: 1px solid var(--border); }
+  .app-shell.vp-mobile .kv-cell:last-child { border-bottom: none; }
+  .app-shell.vp-mobile .drop-zone { flex-direction: column; align-items: flex-start; }
+</style>
+</head>
+<body>
+
+<div class="proto-bar">
+  <div class="proto-left">
+    <span class="proto-brand">方案 2 · Parsec × Blip 卡片主区 + 单设备详情</span>
+    <a class="proto-link" href="./scheme-1-orbstack.html">← 对比方案 1</a>
+    <a class="proto-link" href="./index.html">总览</a>
+  </div>
+  <div class="proto-center">
+    <div class="proto-seg" id="scenarioSeg">
+      <button class="proto-btn active" data-scenario="normal">日常常态</button>
+      <button class="proto-btn" data-scenario="transfer">文件传输中</button>
+      <button class="proto-btn" data-scenario="approval">有待审批 (1)</button>
+      <button class="proto-btn" data-scenario="vpn">虚拟组网演进</button>
+      <button class="proto-btn" data-scenario="guest">访客视角</button>
+    </div>
+  </div>
+  <div class="proto-right">
+    <div class="proto-seg" id="vpSeg">
+      <button class="proto-btn active" data-vp="desktop">桌面 1240</button>
+      <button class="proto-btn" data-vp="narrow">窄窗 960</button>
+      <button class="proto-btn" data-vp="mobile">手机 390</button>
+    </div>
+    <button class="proto-tray-btn" id="trayToggleBtn">托盘快控</button>
+  </div>
+</div>
+
+<div class="stage">
+  <div class="app-shell" id="appShell">
+    <div class="win-bar">
+      <div class="win-dots">
+        <span class="win-dot c-close" title="关闭窗口（保持后台在线）"></span>
+        <span class="win-dot c-min"></span>
+        <span class="win-dot c-max"></span>
+      </div>
+      <div class="win-title" id="winTitle">MioCube · 工作室私有网</div>
+      <div class="win-status"><span class="dot green"></span><span>节点在线</span></div>
+    </div>
+
+    <div class="guest-bar" id="guestBar" style="display:none">
+      <div><strong>访客临时访问</strong> · 仅限访问「轻薄本 Pro」· 剩余 <strong>1 小时 42 分</strong></div>
+      <button class="btn btn-sm btn-secondary" id="guestExitBtn">退出访问</button>
+    </div>
+
+    <div class="app-body">
+      <nav class="nav-rail" id="navRail"></nav>
+      <main class="main-pane" id="mainPane"></main>
+    </div>
+
+    <div class="stream-overlay" id="streamOverlay">
+      <div class="stream-canvas">
+        <div class="stream-capsule-wrap">
+          <div class="stream-capsule">
+            <span class="dot green"></span>
+            <span id="streamPeerName">轻薄本 Pro</span>
+            <span style="color:#94a3b8">·</span>
+            <span id="streamMetric" style="color:#cbd5e1;font-variant-numeric:tabular-nums">60 FPS · 1.8 ms · 局域网</span>
+            <button id="streamSettingsBtn">画质与显示 ▾</button>
+            <button id="streamHideTipBtn">极简</button>
+            <button class="btn-end" id="streamCloseBtn">断开</button>
+          </div>
+          <div class="stream-panel" id="streamPanel">
+            <div class="sp-row">
+              <span>远端屏幕模式</span>
+              <div class="sp-pills" data-sp="displayMode">
+                <button class="sp-pill active" data-val="keep">保持远端分辨率</button>
+                <button class="sp-pill" data-val="follow">跟随本机（退出自动恢复）</button>
+              </div>
+            </div>
+            <div class="sp-row">
+              <span>编码上限</span>
+              <div class="sp-pills" data-sp="resCap">
+                <button class="sp-pill active" data-val="原始">原始</button>
+                <button class="sp-pill" data-val="1440p">1440p</button>
+                <button class="sp-pill" data-val="1080p">1080p</button>
+                <button class="sp-pill" data-val="720p">720p</button>
+              </div>
+            </div>
+            <div class="sp-row">
+              <span>帧率 / 编码</span>
+              <div class="sp-pills" data-sp="fps">
+                <button class="sp-pill" data-val="30">30</button>
+                <button class="sp-pill active" data-val="60">60</button>
+                <button class="sp-pill" data-val="120">120</button>
+                <span style="width:6px"></span>
+                <button class="sp-pill active" data-val="HEVC">HEVC</button>
+                <button class="sp-pill" data-val="AV1">AV1</button>
+              </div>
+            </div>
+            <div style="margin-top:8px;font-size:11.5px;color:#94a3b8">
+              串流期间已自动暂停对本机的跨屏键鼠；快捷键 Ctrl+Alt+~ 始终本机释放。
+            </div>
+          </div>
+        </div>
+        <div class="mock-remote-win">
+          <div class="mock-remote-bar">
+            <span class="win-dot c-close"></span><span class="win-dot c-min"></span><span class="win-dot c-max"></span>
+            <span style="margin-left:8px" id="streamWinLabel">轻薄本 Pro · Windows 11 桌面</span>
+          </div>
+          <div class="mock-remote-body">
+            <div><strong style="color:#0f172a">MioCube 桌面串流 · 零侵入全画幅</strong></div>
+            <div style="margin-top:10px;color:#475569">
+              • 点击卡片「观看桌面」即刻进入，无二次弹窗拷问。<br>
+              • 主界面退场，顶部仅保留可收起的控制胶囊。<br>
+              • 支持 Ctrl+Shift+D 切屏 · F11 全屏 · Ctrl+Alt+~ 始终本机释放。
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-mask" id="modalMask"><div class="modal-box" id="modalBox"></div></div>
+    <div class="toast" id="toast"></div>
+  </div>
+
+  <div class="tray-popover" id="trayPopover"></div>
+</div>
+
+<script>
+(function() {
+  const ICONS = {
+    devices: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></svg>`,
+    cross: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="8" height="12" rx="1.5"/><rect x="14" y="5" width="8" height="12" rx="1.5"/><path d="M10 11h4"/><path d="m12.5 9.5 1.5 1.5-1.5 1.5"/></svg>`,
+    network: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>`,
+    settings: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
+    laptop: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/></svg>`,
+    desktop: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></svg>`,
+    server: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="7" rx="1.5"/><rect x="2" y="14" width="20" height="7" rx="1.5"/><path d="M6 6.5h.01M6 17.5h.01"/></svg>`,
+    phone: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M12 18h.01"/></svg>`,
+    cloud: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>`,
+    plus: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>`,
+    play: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>`,
+    upload: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`,
+    terminal: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>`
+  };
+
+  const state = {
+    scenario: 'normal',
+    viewport: 'desktop',
+    nav: 'devices',
+    detailId: null, // null = Parsec×Blip Card Grid Home! non-null = Single Device Detail!
+    deviceTab: 'overview',
+    networkSubTab: 'members',
+    search: '',
+    trayOpen: false,
+    autoAccept: true,
+    crossBarrier: true,
+    clipboardSync: true,
+    autostart: true,
+    closeToTray: true,
+    relayMemberData: true,
+    deskOrder: ['laptop', 'local'],
+    exitNodeId: null,
+    subnetApproved: true,
+    pingResult: {},
+    speedTest: { running: false, mode: '通道 4流', mbps: 0 },
+    devices: [
+      {
+        id: 'laptop', name: '轻薄本 Pro', kind: 'laptop', os: 'Windows 11', local: false,
+        online: true, path: '局域网直连', rtt: '1.8 ms',
+        caps: { stream: true, files: true, terminal: true, web: true, cross: true },
+        hostStreamEnabled: true,
+        sessions: [{ name: 'ui-dev (WSL)', active: true, cmd: 'npm run dev — listening on :5173' }],
+        webLinks: [{ title: '前端预览', url: 'http://127.0.0.1:5173' }],
+        forwards: [{ local: '127.0.0.1:5173', remote: 'localhost:5173', listening: true, remoteReachable: '已验证可达' }],
+        acl: { stream: true, files: true, clipboard: true, terminal: true, forwarding: true },
+        aclSynced: true,
+        recentFiles: [{ name: '首页视觉稿-v3.fig', size: '18.4 MB', dir: '已收到 · ~/Downloads/MioCube', time: '今天 14:20' }]
+      },
+      {
+        id: 'devbox', name: '客厅开发机', kind: 'server', os: 'Ubuntu 24.04（无显示器）', local: false,
+        online: true, path: '直连', rtt: '3.2 ms',
+        caps: { stream: false, files: true, terminal: true, web: true, cross: false },
+        subnet: '192.168.10.0/24',
+        sessions: [
+          { name: 'build-core', active: true, cmd: 'cargo check --workspace  [Finished in 2.4s]' },
+          { name: 'nas-sync', active: false, cmd: 'rsync -av /data/media  [idle]' }
+        ],
+        webLinks: [
+          { title: 'Jellyfin 影音库', url: 'http://127.0.0.1:8096' },
+          { title: '本地 Grafana', url: 'http://127.0.0.1:3000' }
+        ],
+        forwards: [{ local: '127.0.0.1:5432', remote: 'localhost:5432', listening: true, remoteReachable: '已验证可达' }],
+        acl: { stream: false, files: true, clipboard: true, terminal: true, forwarding: true },
+        aclSynced: true,
+        recentFiles: [{ name: 'release-build.tar.gz', size: '142 MB', dir: '已发送至 /home/dev/Downloads', time: '昨天 22:10' }]
+      },
+      {
+        id: 'phone', name: '随身手机', kind: 'phone', os: 'Android 15', local: false,
+        online: true, path: '一跳中继', rtt: '28.4 ms',
+        caps: { stream: false, files: true, terminal: false, web: false, cross: false },
+        sessions: [], webLinks: [], forwards: [],
+        acl: { stream: false, files: true, clipboard: true, terminal: false, forwarding: false },
+        aclSynced: true,
+        recentFiles: [{ name: '活动现场照片 (6 张)', size: '24.6 MB', dir: '已收到 · ~/Downloads/MioCube', time: '今天 11:05' }]
+      },
+      {
+        id: 'tokyo', name: '东京云节点', kind: 'cloud', os: 'Debian 12（云服务器）', local: false,
+        online: true, path: '直连', rtt: '44.2 ms',
+        caps: { stream: false, files: true, terminal: true, web: true, cross: false },
+        canExitNode: true,
+        sessions: [{ name: 'ops', active: true, cmd: 'uptime: 42 days, load 0.12' }],
+        webLinks: [{ title: '内部监控', url: 'http://127.0.0.1:9090' }],
+        forwards: [],
+        acl: { stream: false, files: true, clipboard: false, terminal: true, forwarding: true },
+        aclSynced: true, recentFiles: []
+      },
+      {
+        id: 'local', name: '工作室台式机', kind: 'desktop', os: 'Windows 11', local: true,
+        online: true, path: '本机', rtt: '—',
+        caps: { stream: true, files: true, terminal: true, web: false, cross: true },
+        hostStreamEnabled: true,
+        sessions: [], webLinks: [], forwards: [],
+        acl: { stream: true, files: true, clipboard: true, terminal: true, forwarding: true },
+        aclSynced: true, recentFiles: []
+      },
+      {
+        id: 'backup', name: '办公室备份机', kind: 'desktop', os: 'Ubuntu Desktop', local: false,
+        online: false, path: '离线', rtt: '—',
+        caps: { stream: true, files: true, terminal: true, web: false, cross: false },
+        sessions: [], webLinks: [], forwards: [],
+        acl: { stream: true, files: true, clipboard: true, terminal: true, forwarding: false },
+        aclSynced: true, recentFiles: []
+      }
+    ],
+    transfers: [],
+    pendingApprovals: [],
+    members: [
+      { id: 'm1', name: '我（本机账号）', role: '管理员', genesis: true, devices: 4 },
+      { id: 'm2', name: '林晨（设计协作）', role: '普通成员', genesis: false, devices: 2 }
+    ],
+    guestLinks: [
+      { id: 'g1', label: '客户演示临时看屏', target: '轻薄本 Pro', remain: '剩余 1 小时 42 分', bound: '已绑定 1 台访客设备' }
+    ]
+  };
+
+  let transferTimer = null;
+  let speedTimer = null;
+  let activeTermIndex = 0;
+
+  function showToast(msg) {
+    const el = document.getElementById('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.remove('show'), 2400);
+  }
+
+  function getDevice(id) { return state.devices.find(d => d.id === id) || state.devices[0]; }
+
+  function applyScenario(sc) {
+    state.scenario = sc;
+    clearInterval(transferTimer);
+    state.transfers = [];
+    state.pendingApprovals = [];
+    state.exitNodeId = null;
+    if (sc === 'transfer') {
+      state.transfers = [
+        { id: 't1', peerId: 'laptop', name: '产品演示录屏.mp4', size: '640 MB', pct: 48, speed: '52.4 MB/s', status: 'running', halfCleaned: false },
+        { id: 't2', peerId: 'devbox', name: '设计规范-v2.pdf', size: '38.2 MB', pct: 72, speed: '已暂停', status: 'paused', halfCleaned: false }
+      ];
+      state.nav = 'devices';
+      state.detailId = null; // show Blip-style inline progress right on the device cards!
+      transferTimer = setInterval(() => {
+        const t = state.transfers.find(x => x.status === 'running');
+        if (!t) return;
+        t.pct = Math.min(100, t.pct + 4);
+        if (t.pct >= 100) { t.status = 'done'; t.speed = '已校验保存'; showToast(`「${t.name}」发送完成`); }
+        render();
+      }, 900);
+    } else if (sc === 'approval') {
+      state.pendingApprovals = [
+        { id: 'p1', name: 'iPad 工作台', client: 'Safari 浏览器节点', code: 'MC-8492-K7', stage: '等待管理员批准' }
+      ];
+      state.nav = 'network';
+      state.networkSubTab = 'members';
+    } else if (sc === 'vpn') {
+      state.exitNodeId = 'tokyo';
+      state.nav = 'devices';
+      state.detailId = null;
+    } else if (sc === 'guest') {
+      state.nav = 'devices';
+      state.detailId = 'laptop';
+      state.deviceTab = 'overview';
+    } else {
+      state.nav = 'devices';
+      state.detailId = null;
+    }
+    render();
+  }
+
+  function startFileSend(peerId, name, size) {
+    const d = getDevice(peerId);
+    if (d.local) { showToast('不能向本机发送文件'); return; }
+    state.transfers.unshift({
+      id: 't' + Date.now(), peerId, name, size,
+      pct: d.online ? 16 : 0,
+      speed: d.online ? '48.1 MB/s' : '等待对方上线',
+      status: d.online ? 'running' : 'paused',
+      halfCleaned: false
+    });
+    clearInterval(transferTimer);
+    if (d.online) {
+      showToast(`正在向「${d.name}」发送 ${name}`);
+      transferTimer = setInterval(() => {
+        const t = state.transfers.find(x => x.status === 'running');
+        if (!t) { clearInterval(transferTimer); return; }
+        t.pct = Math.min(100, t.pct + 14);
+        if (t.pct >= 100) {
+          t.status = 'done'; t.speed = '已校验保存';
+          getDevice(t.peerId).recentFiles.unshift({ name: t.name, size: t.size, dir: '已发送并校验 · ~/Downloads/MioCube', time: '刚刚' });
+          showToast(`「${t.name}」已发送完成`);
+        }
+        render();
+      }, 650);
+    }
+    render();
+  }
+
+  function renderNav() {
+    const rail = document.getElementById('navRail');
+    const guestBar = document.getElementById('guestBar');
+    const winTitle = document.getElementById('winTitle');
+
+    if (state.scenario === 'guest') {
+      rail.style.display = 'none';
+      guestBar.style.display = 'flex';
+      winTitle.textContent = 'MioCube · 访客受限会话';
+      return;
+    }
+    rail.style.display = 'flex';
+    guestBar.style.display = 'none';
+    winTitle.textContent = state.exitNodeId ? 'MioCube · 工作室私有网（出口：东京云节点）' : 'MioCube · 工作室私有网';
+
+    const items = [
+      { id: 'devices', label: '设备', icon: ICONS.devices },
+      { id: 'cross', label: '跨屏', icon: ICONS.cross },
+      { id: 'network', label: '网络', icon: ICONS.network, badge: state.pendingApprovals.length },
+      { id: 'settings', label: '设置', icon: ICONS.settings }
+    ];
+    rail.innerHTML = items.map(it => `
+      <button class="nav-item ${state.nav === it.id ? 'active' : ''}" data-nav="${it.id}">
+        ${it.icon}<span>${it.label}</span>
+        ${it.badge ? `<span class="nav-badge">${it.badge}</span>` : ''}
+      </button>
+    `).join('') + `
+      <div class="nav-spacer"></div>
+      <button class="nav-net-pill" id="quickNetPill" title="网络与出口状态">
+        <span class="dot ${state.exitNodeId ? 'blue' : 'green'}"></span>
+        <div>${state.exitNodeId ? '出口中' : '在线'}</div>
+      </button>
+    `;
+    rail.querySelectorAll('[data-nav]').forEach(b => b.onclick = () => {
+      state.nav = b.dataset.nav;
+      if (state.nav === 'devices') state.detailId = null;
+      render();
+    });
+    const qnp = document.getElementById('quickNetPill');
+    if (qnp) qnp.onclick = () => { state.nav = 'network'; state.networkSubTab = 'vpn'; render(); };
+  }
+
+  /* ===== Parsec × Blip Card Grid Home ===== */
+  function renderDeviceGridHome() {
+    const pane = document.getElementById('mainPane');
+    pane.classList.remove('white-bg');
+    const q = state.search.trim().toLowerCase();
+    const list = state.devices.filter(d => !q || d.name.toLowerCase().includes(q) || d.os.toLowerCase().includes(q));
+    const online = list.filter(d => d.online);
+    const offline = list.filter(d => !d.online);
+
+    const cardHtml = d => {
+      const tr = state.transfers.find(t => t.peerId === d.id && t.status !== 'done');
+      let primaryBtns = '';
+      if (d.local) {
+        primaryBtns = `
+          <div style="display:flex;align-items:center;gap:7px">
+            <span style="font-size:12px;color:var(--text-2)">允许被控</span>
+            <button class="switch ${d.hostStreamEnabled ? 'on' : ''}" data-localcardsw="1"></button>
+          </div>`;
+      } else {
+        if (d.caps.stream) primaryBtns += `<button class="btn btn-sm btn-primary" data-cstream="${d.id}">${ICONS.play} 看桌面</button>`;
+        else if (d.caps.terminal) primaryBtns += `<button class="btn btn-sm btn-primary" data-cterm="${d.id}">${ICONS.terminal} 终端</button>`;
+        primaryBtns += `<button class="btn btn-sm ${(!d.caps.stream && !d.caps.terminal) ? 'btn-primary' : 'btn-secondary'}" data-csend="${d.id}">${ICONS.upload} 发文件</button>`;
+      }
+
+      return `
+        <div class="dev-card" data-opencard="${d.id}">
+          <div class="card-top">
+            <div class="card-icon">
+              ${ICONS[d.kind]}
+              <span class="status-dot dot green"></span>
+            </div>
+            <div class="card-info">
+              <div class="card-name">
+                <span>${d.name}</span>
+                ${d.local ? `<span class="tag-soft blue">本机</span>` : ''}
+                ${state.exitNodeId === d.id ? `<span class="tag-soft blue">出口节点</span>` : ''}
+              </div>
+              <div class="card-sub">
+                <span>${d.local ? d.os : `${d.path}${d.rtt !== '—' ? ' · ' + d.rtt : ''}`}</span>
+              </div>
+            </div>
+          </div>
+
+          ${tr ? `
+            <div class="card-transfer" data-stop="1">
+              <div class="card-transfer-top">
+                <span class="card-transfer-name">${tr.name}</span>
+                <span style="color:var(--text-2);flex-shrink:0">${tr.status === 'running' ? `${tr.pct}% · ${tr.speed}` : `${tr.pct}% · 已暂停`}</span>
+              </div>
+              <div class="prog-track"><div class="prog-fill ${tr.status === 'paused' ? 'amber' : ''}" style="width:${tr.pct}%"></div></div>
+            </div>` : ''}
+
+          <div class="card-foot">
+            <div class="card-actions">${primaryBtns}</div>
+            <button class="card-detail-link" data-opendetail="${d.id}">详情 ›</button>
+          </div>
+        </div>
+      `;
+    };
+
+    pane.innerHTML = `
+      <div class="home-header">
+        <div>
+          <div class="home-title">我的设备</div>
+          <div class="home-sub">将文件拖到任意设备卡片即可发送 · 点「详情」打开终端、内网服务与权限</div>
+        </div>
+        <div class="home-tools">
+          <input class="search-input" id="homeSearch" placeholder="搜索设备…" value="${state.search}">
+          <button class="btn btn-primary" id="homeAddBtn">${ICONS.plus} 添加 / 分享</button>
+        </div>
+      </div>
+
+      <div class="pane-scroll">
+        <div class="section">
+          <div class="section-head">
+            <span class="section-title">在线设备 · ${online.length}</span>
+            <span class="section-note">${state.autoAccept ? '自有设备免确认接收已开启' : '接收需手动确认'}</span>
+          </div>
+          <div class="card-grid">${online.map(cardHtml).join('')}</div>
+        </div>
+
+        ${offline.length ? `
+        <div class="section">
+          <div class="section-head"><span class="section-title">离线设备 · ${offline.length}</span></div>
+          <div class="row-list">
+            ${offline.map(d => `
+              <div class="row-item clickable" data-opendetail="${d.id}">
+                <div class="row-left">
+                  <div class="row-title" style="color:var(--text-2)"><span class="dot gray"></span>${d.name}</div>
+                  <div class="row-desc">${d.os} · 离线</div>
+                </div>
+                <div class="row-right"><span style="font-size:12px;color:var(--text-3)">详情 ›</span></div>
+              </div>
+            `).join('')}
+          </div>
+        </div>` : ''}
+      </div>
+    `;
+
+    document.getElementById('homeSearch').oninput = e => { state.search = e.target.value; renderDeviceGridHome(); };
+    document.getElementById('homeAddBtn').onclick = () => openAddModal();
+
+    pane.querySelectorAll('[data-localcardsw]').forEach(sw => sw.onclick = e => {
+      e.stopPropagation();
+      const loc = getDevice('local');
+      loc.hostStreamEnabled = !loc.hostStreamEnabled;
+      showToast(loc.hostStreamEnabled ? '已允许受信任设备观看本机桌面' : '已关闭本机桌面被控（白名单保留）');
+      render();
+    });
+    pane.querySelectorAll('[data-cstream]').forEach(b => b.onclick = e => { e.stopPropagation(); openStream(getDevice(b.dataset.cstream)); });
+    pane.querySelectorAll('[data-cterm]').forEach(b => b.onclick = e => { e.stopPropagation(); state.detailId = b.dataset.cterm; state.deviceTab = 'terminal'; render(); });
+    pane.querySelectorAll('[data-csend]').forEach(b => b.onclick = e => { e.stopPropagation(); openSendFileModal(getDevice(b.dataset.csend)); });
+    pane.querySelectorAll('[data-opendetail]').forEach(b => b.onclick = e => {
+      e.stopPropagation();
+      state.detailId = b.dataset.opendetail;
+      state.deviceTab = 'overview';
+      render();
+    });
+    pane.querySelectorAll('.dev-card').forEach(card => {
+      card.onclick = e => {
+        if (e.target.closest('button') || e.target.closest('[data-stop]')) return;
+        state.detailId = card.dataset.opencard;
+        state.deviceTab = 'overview';
+        render();
+      };
+      card.ondragover = e => { e.preventDefault(); if (card.dataset.opencard !== 'local') card.classList.add('drag-over'); };
+      card.ondragleave = () => card.classList.remove('drag-over');
+      card.ondrop = e => {
+        e.preventDefault(); card.classList.remove('drag-over');
+        const fname = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0] ? e.dataTransfer.files[0].name : '拖入的文件包.zip';
+        startFileSend(card.dataset.opencard, fname, '26.4 MB');
+      };
+    });
+  }
+
+  /* ===== Single-Device Detail Page (Explicit Tabs, Zero Over-Hiding) ===== */
+  function getTabsForDevice(d) {
+    if (state.scenario === 'guest') return [{ id: 'overview', label: '概览' }, { id: 'files', label: '文件' }];
+    const tabs = [{ id: 'overview', label: '概览' }];
+    if (!d.local) tabs.push({ id: 'files', label: '文件', count: state.transfers.filter(t => t.peerId === d.id && t.status !== 'done').length });
+    if (d.caps.terminal && !d.local) tabs.push({ id: 'terminal', label: '终端' });
+    if (d.caps.web && !d.local) tabs.push({ id: 'web', label: '内网与转发' });
+    tabs.push({ id: 'network', label: '连接与权限' });
+    return tabs;
+  }
+
+  function renderDeviceDetail() {
+    const pane = document.getElementById('mainPane');
+    pane.classList.add('white-bg');
+    const d = getDevice(state.detailId);
+    const tabs = getTabsForDevice(d);
+    if (!tabs.some(t => t.id === state.deviceTab)) state.deviceTab = 'overview';
+
+    let actionsHtml = '';
+    if (d.local) {
+      actionsHtml = `<span style="font-size:12.5px;color:var(--text-2)">允许被控桌面</span><button class="switch ${d.hostStreamEnabled ? 'on' : ''}" id="detLocalSw"></button>`;
+    } else if (!d.online) {
+      actionsHtml = `<button class="btn btn-secondary" disabled>设备离线</button>`;
+    } else {
+      if (d.caps.stream) actionsHtml += `<button class="btn btn-primary" id="detStream">${ICONS.play} 观看桌面</button>`;
+      else if (d.caps.terminal) actionsHtml += `<button class="btn btn-primary" id="detTerm">${ICONS.terminal} 打开终端</button>`;
+      actionsHtml += `<button class="btn ${(!d.caps.stream && !d.caps.terminal) ? 'btn-primary' : 'btn-secondary'}" id="detSend">${ICONS.upload} 发送文件</button>`;
+    }
+
+    pane.innerHTML = `
+      <div class="detail-header">
+        ${state.scenario !== 'guest' ? `<button class="back-link" id="backHomeBtn">← 返回全部设备</button>` : ''}
+        <div class="detail-top">
+          <div style="display:flex;align-items:center;gap:12px">
+            <div class="card-icon" style="width:42px;height:42px">${ICONS[d.kind]}</div>
+            <div>
+              <div style="font-size:18px;font-weight:650;display:flex;align-items:center;gap:8px">
+                <span>${d.name}</span>
+                ${d.local ? `<span class="tag-soft blue">本机</span>` : ''}
+                ${state.exitNodeId === d.id ? `<span class="tag-soft blue">当前出口节点</span>` : ''}
+              </div>
+              <div style="font-size:12.5px;color:var(--text-2);margin-top:2px;display:flex;align-items:center;gap:7px">
+                <span>${d.os}</span><span>·</span><span class="dot ${d.online ? 'green' : 'gray'}"></span>
+                <span>${d.online ? (d.local ? '本机运行中' : `${d.path}${d.rtt !== '—' ? ' · ' + d.rtt : ''}`) : '离线'}</span>
+              </div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px">${actionsHtml}</div>
+        </div>
+        <div class="tabs">
+          ${tabs.map(t => `<button class="tab-btn ${state.deviceTab === t.id ? 'active' : ''}" data-dtab="${t.id}"><span>${t.label}</span>${t.count ? `<span class="tab-count">${t.count}</span>` : ''}</button>`).join('')}
+        </div>
+      </div>
+      <div class="pane-scroll" id="detailBody"></div>
+    `;
+
+    const bh = document.getElementById('backHomeBtn');
+    if (bh) bh.onclick = () => { state.detailId = null; render(); };
+    const dl = document.getElementById('detLocalSw');
+    if (dl) dl.onclick = () => { d.hostStreamEnabled = !d.hostStreamEnabled; render(); };
+    const ds = document.getElementById('detStream');
+    if (ds) ds.onclick = () => openStream(d);
+    const dt = document.getElementById('detTerm');
+    if (dt) dt.onclick = () => { state.deviceTab = 'terminal'; render(); };
+    const df = document.getElementById('detSend');
+    if (df) df.onclick = () => openSendFileModal(d);
+    pane.querySelectorAll('[data-dtab]').forEach(b => b.onclick = () => { state.deviceTab = b.dataset.dtab; render(); });
+
+    const body = document.getElementById('detailBody');
+    if (state.deviceTab === 'overview') renderDetailOverview(body, d);
+    else if (state.deviceTab === 'files') renderDetailFiles(body, d);
+    else if (state.deviceTab === 'terminal') renderDetailTerminal(body, d);
+    else if (state.deviceTab === 'web') renderDetailWeb(body, d);
+    else renderDetailNetwork(body, d);
+  }
+
+  function renderDetailOverview(el, d) {
+    el.innerHTML = `
+      <div class="section">
+        <div class="kv-grid">
+          <div class="kv-cell"><div class="kv-label">数据路径</div><div class="kv-val"><span class="dot ${d.online ? 'green' : 'gray'}"></span>${d.online ? (d.local ? '本机' : d.path) : '离线'}</div></div>
+          <div class="kv-cell"><div class="kv-label">跨屏与剪贴板</div><div class="kv-val">${d.caps.cross ? '跨屏键鼠已就绪 · 剪贴板同步' : '按需剪贴板同步'}</div></div>
+          <div class="kv-cell"><div class="kv-label">访问权限</div><div class="kv-val">${state.scenario === 'guest' ? '临时访客（看屏/文件）' : (d.aclSynced ? '已与对端同步生效' : '本地已保存，待同步')}</div></div>
+        </div>
+      </div>
+      ${!d.local ? `
+      <div class="section">
+        <div class="drop-zone" id="detDrop">
+          <div>
+            <div style="font-weight:600">拖放文件或文件夹到这里发送给「${d.name}」</div>
+            <div style="font-size:12px;color:var(--text-2);margin-top:2px">自有设备免确认接收 · 保留原目录结构 · 断网可续传</div>
+          </div>
+          <button class="btn btn-secondary" id="detDropPick">选择文件</button>
+        </div>
+      </div>` : ''}
+      <div class="section">
+        <div class="section-head"><span class="section-title">全部可用能力</span><span class="section-note">全部显性可见，点一下直达</span></div>
+        <div class="row-list">
+          ${d.caps.stream && !d.local ? `<div class="row-item clickable" data-j="stream"><div class="row-left"><div class="row-title">远程桌面串流 <span class="tag-soft green">就绪</span></div><div class="row-desc">低延迟完整桌面，串流时自动暂停对本机跨屏键鼠</div></div><div class="row-right"><span style="color:var(--accent)">进入 ›</span></div></div>` : ''}
+          ${!d.local ? `<div class="row-item clickable" data-j="files"><div class="row-left"><div class="row-title">文件传输与历史</div><div class="row-desc">${d.recentFiles.length ? `最近：${d.recentFiles[0].name}` : '大文件断点续传与收件校验'}</div></div><div class="row-right"><span style="color:var(--text-3)">打开 ›</span></div></div>` : ''}
+          ${d.caps.terminal && !d.local && state.scenario !== 'guest' ? `<div class="row-item clickable" data-j="terminal"><div class="row-left"><div class="row-title">远程终端（tmux） <span class="tag-soft">${d.sessions.length} 个会话</span></div><div class="row-desc">分离标签不杀后台进程</div></div><div class="row-right"><span style="color:var(--text-3)">打开 ›</span></div></div>` : ''}
+          ${d.caps.web && !d.local && state.scenario !== 'guest' ? `<div class="row-item clickable" data-j="web"><div class="row-left"><div class="row-title">内网网页与端口转发</div><div class="row-desc">${d.webLinks.length} 个内网入口 · ${d.forwards.length} 条端口转发</div></div><div class="row-right"><span style="color:var(--text-3)">打开 ›</span></div></div>` : ''}
+          ${state.scenario !== 'guest' ? `<div class="row-item clickable" data-j="network"><div class="row-left"><div class="row-title">连接诊断、测速与单一权限</div><div class="row-desc">手工 Ping、四模式持续测速、出口节点与 ACL 开关</div></div><div class="row-right"><span style="color:var(--text-3)">查看 ›</span></div></div>` : ''}
+        </div>
+      </div>
+    `;
+    const dd = document.getElementById('detDrop');
+    if (dd) {
+      dd.ondragover = e => { e.preventDefault(); dd.classList.add('drag-over'); };
+      dd.ondragleave = () => dd.classList.remove('drag-over');
+      dd.ondrop = e => { e.preventDefault(); dd.classList.remove('drag-over'); startFileSend(d.id, '拖放素材.zip', '36.2 MB'); state.deviceTab = 'files'; };
+      document.getElementById('detDropPick').onclick = () => openSendFileModal(d);
+    }
+    el.querySelectorAll('[data-j]').forEach(r => r.onclick = () => {
+      if (r.dataset.j === 'stream') openStream(d);
+      else { state.deviceTab = r.dataset.j; render(); }
+    });
+  }
+
+  function renderDetailFiles(el, d) {
+    const peerTransfers = state.transfers.filter(t => t.peerId === d.id);
+    el.innerHTML = `
+      <div class="section">
+        <div class="drop-zone" id="fDrop">
+          <div><div style="font-weight:600">拖拽文件或文件夹发送给「${d.name}」</div><div style="font-size:12px;color:var(--text-2);margin-top:2px">默认保存至 ~/Downloads/MioCube，重名自动顺延</div></div>
+          <button class="btn btn-primary" id="fPick">${ICONS.upload} 选择文件</button>
+        </div>
+      </div>
+      ${peerTransfers.length ? `
+      <div class="section">
+        <div class="section-head"><span class="section-title">进行中与暂停</span></div>
+        <div class="row-list">
+          ${peerTransfers.map(t => `
+            <div class="row-item">
+              <div class="row-left">
+                <div class="row-title">${t.name} <span class="tag-soft ${t.status === 'done' ? 'green' : t.status === 'paused' ? 'amber' : 'blue'}">${t.status === 'running' ? `传输中 ${t.pct}%` : t.status === 'paused' ? (t.halfCleaned ? '已清理半成品（需重传）' : `已暂停 ${t.pct}%`) : '已校验保存'}</span></div>
+                <div class="row-desc">${t.size} · ${t.speed}</div>
+                <div class="prog-track"><div class="prog-fill ${t.status === 'done' ? 'green' : t.status === 'paused' ? 'amber' : ''}" style="width:${t.pct}%"></div></div>
+              </div>
+              <div class="row-right">
+                ${t.status === 'running' ? `<button class="btn btn-sm btn-secondary" data-tp="${t.id}">暂停</button>` : ''}
+                ${t.status === 'paused' ? `<button class="btn btn-sm btn-primary" data-tr="${t.id}">${t.halfCleaned ? '从头重传' : '继续'}</button>` : ''}
+                ${t.status === 'paused' && !t.halfCleaned ? `<button class="btn btn-sm btn-secondary" data-tc="${t.id}">清理半成品</button>` : ''}
+                ${t.status !== 'done' ? `<button class="btn btn-sm btn-danger" data-tx="${t.id}">放弃</button>` : `<button class="btn btn-sm btn-secondary" data-to="${t.id}">打开目录</button>`}
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      </div>` : ''}
+      <div class="section">
+        <div class="section-head"><span class="section-title">最近往来</span></div>
+        ${d.recentFiles.length ? `<div class="row-list">${d.recentFiles.map(f => `<div class="row-item"><div class="row-left"><div class="row-title">${f.name} <span class="tag-soft green">已校验</span></div><div class="row-desc">${f.size} · ${f.dir} · ${f.time}</div></div><div class="row-right"><button class="btn btn-sm btn-secondary" data-to="1">打开目录</button></div></div>`).join('')}</div>` : `<div style="font-size:12.5px;color:var(--text-3)">暂无最近往来文件。</div>`}
+      </div>
+    `;
+    const fd = document.getElementById('fDrop');
+    fd.ondragover = e => { e.preventDefault(); fd.classList.add('drag-over'); };
+    fd.ondragleave = () => fd.classList.remove('drag-over');
+    fd.ondrop = e => { e.preventDefault(); fd.classList.remove('drag-over'); startFileSend(d.id, '交互稿终版.pdf', '24.0 MB'); };
+    document.getElementById('fPick').onclick = () => openSendFileModal(d);
+    el.querySelectorAll('[data-tp]').forEach(b => b.onclick = () => { const t = state.transfers.find(x => x.id === b.dataset.tp); if (t) { t.status = 'paused'; t.speed = '已手动暂停'; render(); } });
+    el.querySelectorAll('[data-tr]').forEach(b => b.onclick = () => {
+      const t = state.transfers.find(x => x.id === b.dataset.tr);
+      if (t) { if (t.halfCleaned) { t.pct = 0; t.halfCleaned = false; } t.status = 'running'; t.speed = '50.1 MB/s'; render(); }
+    });
+    el.querySelectorAll('[data-tc]').forEach(b => b.onclick = () => { const t = state.transfers.find(x => x.id === b.dataset.tc); if (t) { t.halfCleaned = true; t.pct = 0; t.speed = '半成品已清理，继续将从头重传'; render(); } });
+    el.querySelectorAll('[data-tx]').forEach(b => b.onclick = () => { state.transfers = state.transfers.filter(x => x.id !== b.dataset.tx); render(); });
+    el.querySelectorAll('[data-to]').forEach(b => b.onclick = () => showToast('已定位至 ~/Downloads/MioCube'));
+  }
+
+  function renderDetailTerminal(el, d) {
+    if (activeTermIndex >= d.sessions.length) activeTermIndex = 0;
+    const cur = d.sessions[activeTermIndex];
+    el.innerHTML = `
+      <div class="section">
+        <div class="section-head"><span class="section-title">tmux 会话</span><button class="btn btn-sm btn-secondary" id="newTerm2">+ 新建会话</button></div>
+        <div class="row-list">
+          ${d.sessions.map((s, idx) => `
+            <div class="row-item clickable" data-ti="${idx}" style="${idx === activeTermIndex ? 'background:var(--accent-soft)' : ''}">
+              <div class="row-left"><div class="row-title"><span class="dot ${s.active ? 'green' : 'gray'}"></span>${s.name}</div><div class="row-desc">${s.cmd}</div></div>
+              <div class="row-right"><button class="btn btn-sm btn-secondary" data-td="${idx}">分离</button><button class="btn btn-sm btn-danger" data-tk="${idx}">终止</button></div>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+      ${cur ? `<div class="term-box"><div class="term-head"><span>${d.name} · ${cur.name}</span><span>关闭页面仅分离，后台继续运行</span></div><div class="term-body"><span class="term-prompt">js@${d.id}:~$</span> ${cur.cmd}\n<span class="term-ok">✓ attached via MioCube</span>\n<span class="term-prompt">js@${d.id}:~$</span> _</div></div>` : ''}
+    `;
+    document.getElementById('newTerm2').onclick = () => { d.sessions.push({ name: `shell-${d.sessions.length + 1}`, active: true, cmd: 'bash — ready' }); activeTermIndex = d.sessions.length - 1; render(); };
+    el.querySelectorAll('[data-ti]').forEach(r => r.onclick = e => { if (!e.target.closest('button')) { activeTermIndex = Number(r.dataset.ti); render(); } });
+    el.querySelectorAll('[data-td]').forEach(b => b.onclick = () => showToast('已分离会话，远端任务继续在后台运行'));
+    el.querySelectorAll('[data-tk]').forEach(b => b.onclick = () => { d.sessions.splice(Number(b.dataset.tk), 1); showToast('已明确终止远程会话'); render(); });
+  }
+
+  function renderDetailWeb(el, d) {
+    el.innerHTML = `
+      <div class="section">
+        <div class="section-head"><span class="section-title">内网网页</span><button class="btn btn-sm btn-secondary" id="openUrl2">直接输入 URL</button></div>
+        <div class="row-list">
+          ${d.webLinks.map(w => `<div class="row-item"><div class="row-left"><div class="row-title">${w.title}</div><div class="row-desc" style="font-family:var(--font-mono)">${w.url}</div></div><div class="row-right"><button class="btn btn-sm btn-secondary" data-ow="${w.url}">打开</button></div></div>`).join('')}
+        </div>
+      </div>
+      <div class="section">
+        <div class="section-head"><span class="section-title">端口转发</span><button class="btn btn-sm btn-secondary" id="addFwd2">+ 添加转发</button></div>
+        ${d.forwards.length ? `<div class="row-list">${d.forwards.map((f, i) => `<div class="row-item"><div class="row-left"><div class="row-title" style="font-family:var(--font-mono)">${f.local} → ${f.remote}</div><div class="row-desc">本地监听：${f.listening ? '监听中' : '已停用'} · 对端目标：${f.remoteReachable}</div></div><div class="row-right"><button class="btn btn-sm btn-secondary" data-pr="${i}">探测</button><button class="switch ${f.listening ? 'on' : ''}" data-fs="${i}"></button></div></div>`).join('')}</div>` : `<div style="font-size:12.5px;color:var(--text-3)">尚未添加端口转发。</div>`}
+      </div>
+    `;
+    document.getElementById('openUrl2').onclick = () => showToast('支持直接打开任意内网 URL，不限制服务品牌');
+    document.getElementById('addFwd2').onclick = () => { d.forwards.push({ local: '127.0.0.1:8080', remote: 'localhost:8080', listening: true, remoteReachable: '未探测（本地监听 ≠ 对端可达）' }); render(); };
+    el.querySelectorAll('[data-ow]').forEach(b => b.onclick = () => showToast(`已在隔离窗口打开 ${b.dataset.ow}`));
+    el.querySelectorAll('[data-pr]').forEach(b => b.onclick = () => { d.forwards[Number(b.dataset.pr)].remoteReachable = '刚刚探测可达 · 2.1 ms'; render(); });
+    el.querySelectorAll('[data-fs]').forEach(b => b.onclick = () => { const f = d.forwards[Number(b.dataset.fs)]; f.listening = !f.listening; render(); });
+  }
+
+  function renderDetailNetwork(el, d) {
+    const ping = state.pingResult[d.id];
+    const aclItems = [
+      { k: 'stream', label: '桌面串流', desc: '允许观看和控制桌面' },
+      { k: 'files', label: '文件传输', desc: '允许收发文件与虚拟文件粘贴' },
+      { k: 'clipboard', label: '通用剪贴板', desc: '按需拉取文本/图片（文件粘贴需同时开启文件传输）' },
+      { k: 'terminal', label: '远程终端', desc: '允许连接 Linux / WSL tmux 会话' },
+      { k: 'forwarding', label: '端口转发与内网网页', desc: '允许转发端口与访问内网服务' }
+    ];
+    el.innerHTML = `
+      <div class="section">
+        <div class="section-head"><span class="section-title">链路诊断与测速</span></div>
+        <div class="row-list">
+          <div class="row-item">
+            <div class="row-left"><div class="row-title">当前数据路径：${d.online ? d.path : '离线'}</div><div class="row-desc">${ping ? `最近 Ping：平均 ${ping.avg} · 丢包 ${ping.loss}` : `往返延迟 ${d.rtt}`}</div></div>
+            <div class="row-right"><button class="btn btn-sm btn-secondary" id="pingBtn2" ${!d.online || d.local ? 'disabled' : ''}>Ping 1秒</button></div>
+          </div>
+          ${!d.local ? `
+          <div class="row-item">
+            <div class="row-left"><div class="row-title">持续测速（${state.speedTest.mode}）</div><div class="row-desc">${state.speedTest.running ? `实时吞吐：${state.speedTest.mbps.toFixed(1)} Mbps` : '通道 1流/4流 · 裸TCP 1流/4流'}</div></div>
+            <div class="row-right">
+              <select id="sm2" style="height:28px;border:1px solid var(--border-strong);border-radius:6px;padding:0 8px;font-size:12px">
+                ${['通道 1流', '通道 4流', '裸TCP 1流', '裸TCP 4流'].map(m => `<option ${state.speedTest.mode === m ? 'selected' : ''}>${m}</option>`).join('')}
+              </select>
+              <button class="btn btn-sm ${state.speedTest.running ? 'btn-danger' : 'btn-secondary'}" id="sb2" ${!d.online ? 'disabled' : ''}>${state.speedTest.running ? '停止' : '开始测速'}</button>
+            </div>
+          </div>` : ''}
+        </div>
+      </div>
+      ${(d.canExitNode || d.subnet) ? `
+      <div class="section">
+        <div class="section-head"><span class="section-title">虚拟组网能力</span></div>
+        <div class="row-list">
+          ${d.canExitNode ? `<div class="row-item"><div class="row-left"><div class="row-title">作为出口节点（Exit Node）</div><div class="row-desc">将本机出网流量经由此节点转发</div></div><div class="row-right"><button class="switch ${state.exitNodeId === d.id ? 'on' : ''}" id="ex2"></button></div></div>` : ''}
+          ${d.subnet ? `<div class="row-item"><div class="row-left"><div class="row-title">局域网子网路由 · <span style="font-family:var(--font-mono)">${d.subnet}</span></div><div class="row-desc">${state.subnetApproved ? '已批准广播' : '待管理员批准'}</div></div><div class="row-right"><button class="switch ${state.subnetApproved ? 'on' : ''}" id="sub2"></button></div></div>` : ''}
+        </div>
+      </div>` : ''}
+      <div class="section">
+        <div class="section-head"><span class="section-title">单一服务权限（ACL）</span><span class="section-note">${d.aclSynced ? '对端已生效' : '已本地保存，待对方上线同步'}</span></div>
+        <div class="row-list">
+          ${aclItems.map(it => `<div class="row-item"><div class="row-left"><div class="row-title">${it.label}</div><div class="row-desc">${it.desc}</div></div><div class="row-right"><button class="switch ${d.acl[it.k] ? 'on' : ''}" data-acl2="${it.k}"></button></div></div>`).join('')}
+        </div>
+      </div>
+    `;
+    const pb = document.getElementById('pingBtn2');
+    if (pb) pb.onclick = () => { state.pingResult[d.id] = { avg: d.rtt, loss: '0%' }; showToast(`Ping ${d.name}：${d.rtt}，0% 丢包`); render(); };
+    const sm = document.getElementById('sm2');
+    if (sm) sm.onchange = e => { state.speedTest.mode = e.target.value; };
+    const sb = document.getElementById('sb2');
+    if (sb) sb.onclick = () => {
+      if (state.speedTest.running) { clearInterval(speedTimer); state.speedTest.running = false; render(); }
+      else {
+        state.speedTest.running = true; state.speedTest.mbps = 795.4;
+        clearInterval(speedTimer);
+        speedTimer = setInterval(() => { state.speedTest.mbps += (Math.random() - 0.48) * 16; render(); }, 700);
+        render();
+      }
+    };
+    const ex = document.getElementById('ex2');
+    if (ex) ex.onclick = () => { state.exitNodeId = state.exitNodeId === d.id ? null : d.id; render(); };
+    const sub = document.getElementById('sub2');
+    if (sub) sub.onclick = () => { state.subnetApproved = !state.subnetApproved; render(); };
+    el.querySelectorAll('[data-acl2]').forEach(sw => sw.onclick = () => {
+      d.acl[sw.dataset.acl2] = !d.acl[sw.dataset.acl2];
+      d.aclSynced = d.online;
+      showToast(d.online ? '权限已同步生效' : '已本地保存，对方上线后同步');
+      render();
+    });
+  }
+
+  /* ===== View 2: Cross-Screen ===== */
+  function renderCrossView() {
+    const pane = document.getElementById('mainPane');
+    pane.classList.add('white-bg');
+    const leftDev = getDevice(state.deskOrder[0]);
+    const rightDev = getDevice(state.deskOrder[1]);
+    pane.innerHTML = `
+      <div class="home-header">
+        <div><div class="home-title">跨屏键鼠与通用剪贴板</div><div class="home-sub">拖动下方显示器调整左右位置；平时在后台无感生效</div></div>
+        <div class="home-tools"><button class="btn btn-secondary" id="swap2">互换左右</button><button class="btn btn-secondary" id="reset2">重置连接</button></div>
+      </div>
+      <div class="pane-scroll">
+        <div class="section">
+          <div class="desk-stage">
+            <div class="screen-tile ${leftDev.local ? 'is-local' : ''}" draggable="true" data-tile="0">
+              ${ICONS[leftDev.kind]}<div style="font-weight:650">${leftDev.name}</div><div style="font-size:11.5px;color:var(--text-3)">${leftDev.local ? '本机' : '边缘已接通'}</div>
+            </div>
+            <div class="screen-seam"><div class="seam-line"></div><span>推边穿越</span></div>
+            <div class="screen-tile ${rightDev.local ? 'is-local' : ''}" draggable="true" data-tile="1">
+              ${ICONS[rightDev.kind]}<div style="font-weight:650">${rightDev.name}</div><div style="font-size:11.5px;color:var(--text-3)">${rightDev.local ? '本机' : '边缘已接通'}</div>
+            </div>
+          </div>
+        </div>
+        <div class="section">
+          <div class="row-list">
+            <div class="row-item"><div class="row-left"><div class="row-title">推边微阻尼防误触</div><div class="row-desc">边缘停顿约 120ms 再越界，防止点滚动条误飞屏</div></div><div class="row-right"><button class="switch ${state.crossBarrier ? 'on' : ''}" id="bar2"></button></div></div>
+            <div class="row-item"><div class="row-left"><div class="row-title">紧急释放键鼠：<span style="font-family:var(--font-mono)">Ctrl + Alt + Esc</span></div><div class="row-desc">随时强制收回本机焦点（仅 Windows / Linux 桌面支持）</div></div><div class="row-right"><span class="tag-soft">桌面端</span></div></div>
+            <div class="row-item"><div class="row-left"><div class="row-title">通用剪贴板自动同步</div><div class="row-desc">按需拉取，不预传大文件；虚拟文件粘贴需同时允许文件传输</div></div><div class="row-right"><button class="switch ${state.clipboardSync ? 'on' : ''}" id="clip2"></button></div></div>
+          </div>
+        </div>
+      </div>
+    `;
+    document.getElementById('swap2').onclick = () => { state.deskOrder.reverse(); showToast('已互换屏幕位置'); render(); };
+    document.getElementById('reset2').onclick = () => showToast('已重置跨屏通道');
+    document.getElementById('bar2').onclick = () => { state.crossBarrier = !state.crossBarrier; render(); };
+    document.getElementById('clip2').onclick = () => { state.clipboardSync = !state.clipboardSync; render(); };
+    let di = null;
+    pane.querySelectorAll('.screen-tile').forEach(t => {
+      t.ondragstart = () => { di = Number(t.dataset.tile); };
+      t.ondragover = e => { e.preventDefault(); t.classList.add('drag-target'); };
+      t.ondragleave = () => t.classList.remove('drag-target');
+      t.ondrop = e => { e.preventDefault(); t.classList.remove('drag-target'); if (di !== null && di !== Number(t.dataset.tile)) { state.deskOrder.reverse(); showToast('已更新屏幕摆放顺序'); render(); } };
+    });
+  }
+
+  /* ===== View 3: Network & Access ===== */
+  function renderNetworkView() {
+    const pane = document.getElementById('mainPane');
+    pane.classList.add('white-bg');
+    const subTabs = [
+      { id: 'members', label: '成员与审批', count: state.pendingApprovals.length },
+      { id: 'guests', label: '临时访客分享' },
+      { id: 'vpn', label: '虚拟组网与路由' },
+      { id: 'security', label: '安全与恢复' }
+    ];
+    pane.innerHTML = `
+      <div class="detail-header" style="padding-top:18px">
+        <div class="detail-top">
+          <div><div class="home-title">网络与权限</div><div class="home-sub">入网审批、成员角色、限时访客、出口节点与创世确认</div></div>
+          <button class="btn btn-primary" id="ni2">${ICONS.plus} 邀请设备 / 访客</button>
+        </div>
+        <div class="tabs">${subTabs.map(t => `<button class="tab-btn ${state.networkSubTab === t.id ? 'active' : ''}" data-nt="${t.id}"><span>${t.label}</span>${t.count ? `<span class="tab-count">${t.count}</span>` : ''}</button>`).join('')}</div>
+      </div>
+      <div class="pane-scroll" id="netBody2"></div>
+    `;
+    document.getElementById('ni2').onclick = () => openAddModal();
+    pane.querySelectorAll('[data-nt]').forEach(b => b.onclick = () => { state.networkSubTab = b.dataset.nt; render(); });
+    const el = document.getElementById('netBody2');
+    if (state.networkSubTab === 'members') {
+      el.innerHTML = `
+        ${state.pendingApprovals.length ? `
+        <div class="section">
+          <div class="section-head"><span class="section-title">待审批入网请求</span></div>
+          <div class="row-list">${state.pendingApprovals.map(p => `<div class="row-item" style="background:var(--accent-soft)"><div class="row-left"><div class="row-title">${p.name} <span class="tag-soft blue">${p.stage}</span></div><div class="row-desc">${p.client} · 核对编号 <strong style="font-family:var(--font-mono)">${p.code}</strong></div></div><div class="row-right"><button class="btn btn-sm btn-primary" data-ap="${p.id}">批准加入</button><button class="btn btn-sm btn-secondary" data-rj="${p.id}">拒绝</button></div></div>`).join('')}</div>
+        </div>` : ''}
+        <div class="section">
+          <div class="section-head"><span class="section-title">成员列表</span><span class="section-note">管理员 / 普通成员 / 来宾</span></div>
+          <div class="row-list">${state.members.map(m => `<div class="row-item"><div class="row-left"><div class="row-title">${m.name} <span class="tag-soft ${m.role === '管理员' ? 'blue' : ''}">${m.role}</span>${m.genesis ? `<span class="tag-soft green">持有创世确认能力</span>` : ''}</div><div class="row-desc">名下 ${m.devices} 台设备</div></div><div class="row-right">${!m.genesis ? `<button class="btn btn-sm btn-secondary" data-pm="${m.id}">${m.role === '管理员' ? '降为普通成员' : '任命为管理员'}</button>` : ''}</div></div>`).join('')}</div>
+        </div>
+      `;
+      el.querySelectorAll('[data-ap]').forEach(b => b.onclick = () => {
+        const item = state.pendingApprovals.shift();
+        state.devices.splice(2, 0, { id: 'ipad', name: item.name, kind: 'phone', os: item.client, local: false, online: true, path: '直连', rtt: '4.1 ms', caps: { stream: false, files: true, terminal: false, web: false, cross: false }, sessions: [], webLinks: [], forwards: [], acl: { stream: false, files: true, clipboard: true, terminal: false, forwarding: false }, aclSynced: true, recentFiles: [] });
+        showToast(`已批准「${item.name}」加入私有网`);
+        render();
+      });
+      el.querySelectorAll('[data-rj]').forEach(b => b.onclick = () => { state.pendingApprovals = []; showToast('已拒绝申请'); render(); });
+      el.querySelectorAll('[data-pm]').forEach(b => b.onclick = () => openGenesisModal(state.members.find(x => x.id === b.dataset.pm)));
+    } else if (state.networkSubTab === 'guests') {
+      el.innerHTML = `
+        <div class="section">
+          <div class="section-head"><span class="section-title">进行中的限时访客链接</span><button class="btn btn-sm btn-primary" id="cg2">+ 生成限时链接</button></div>
+          ${state.guestLinks.length ? `<div class="row-list">${state.guestLinks.map(g => `<div class="row-item"><div class="row-left"><div class="row-title">${g.label} <span class="tag-soft amber">${g.remain}</span></div><div class="row-desc">目标：${g.target} · ${g.bound}</div></div><div class="row-right"><button class="btn btn-sm btn-danger" data-rv="${g.id}">立即撤销</button></div></div>`).join('')}</div>` : `<div style="color:var(--text-3);font-size:12.5px">暂无生效中的访客链接。</div>`}
+        </div>
+      `;
+      document.getElementById('cg2').onclick = () => openAddModal('guest');
+      el.querySelectorAll('[data-rv]').forEach(b => b.onclick = () => { state.guestLinks = state.guestLinks.filter(x => x.id !== b.dataset.rv); showToast('已撤销访客链接'); render(); });
+    } else if (state.networkSubTab === 'vpn') {
+      el.innerHTML = `
+        <div class="notice"><strong>平滑演进的私有虚拟组网</strong>：出口节点与子网路由收口于此，不打扰日常找设备，又能一键启停。</div>
+        <div class="row-list">
+          <div class="row-item"><div class="row-left"><div class="row-title">出口节点（Exit Node）</div><div class="row-desc">${state.exitNodeId ? '当前经由「东京云节点」出网' : '当前直接本地出网'}</div></div><div class="row-right"><select id="exSel2" style="height:32px;border:1px solid var(--border-strong);border-radius:7px;padding:0 10px"><option value="">不使用出口节点</option><option value="tokyo" ${state.exitNodeId === 'tokyo' ? 'selected' : ''}>东京云节点（44.2 ms）</option></select></div></div>
+          <div class="row-item"><div class="row-left"><div class="row-title">局域网子网路由 · <span style="font-family:var(--font-mono)">192.168.10.0/24</span>（客厅开发机）</div><div class="row-desc">${state.subnetApproved ? '已批准广播至私有网' : '待批准'}</div></div><div class="row-right"><button class="switch ${state.subnetApproved ? 'on' : ''}" id="vs2"></button></div></div>
+          <div class="row-item"><div class="row-left"><div class="row-title">成员数据中继</div><div class="row-desc">直连受限时自动一跳加密中继</div></div><div class="row-right"><button class="switch ${state.relayMemberData ? 'on' : ''}" id="rm2"></button></div></div>
+        </div>
+      `;
+      document.getElementById('exSel2').onchange = e => { state.exitNodeId = e.target.value || null; render(); };
+      document.getElementById('vs2').onclick = () => { state.subnetApproved = !state.subnetApproved; render(); };
+      document.getElementById('rm2').onclick = () => { state.relayMemberData = !state.relayMemberData; render(); };
+    } else {
+      el.innerHTML = `
+        <div class="row-list">
+          <div class="row-item"><div class="row-left"><div class="row-title">本机持有创世确认能力</div><div class="row-desc">仅在管理员任命/撤销或换机迁移时单次触发，不开放通用提权窗口</div></div><div class="row-right"><span class="tag-soft green">就绪</span></div></div>
+          <div class="row-item"><div class="row-left"><div class="row-title">离线恢复卡</div><div class="row-desc">所有在线创世设备不可用时的离线兜底恢复凭证</div></div><div class="row-right"><button class="btn btn-sm btn-secondary" id="exp2">导出恢复卡</button></div></div>
+        </div>
+      `;
+      document.getElementById('exp2').onclick = () => showToast('已生成离线恢复卡');
+    }
+  }
+
+  /* ===== View 4: Settings ===== */
+  function renderSettingsView() {
+    const pane = document.getElementById('mainPane');
+    pane.classList.add('white-bg');
+    pane.innerHTML = `
+      <div class="home-header"><div><div class="home-title">设置</div><div class="home-sub">后台运行、文件自动接收与本地日志</div></div></div>
+      <div class="pane-scroll">
+        <div class="section">
+          <div class="section-head"><span class="section-title">运行与托盘</span></div>
+          <div class="row-list">
+            <div class="row-item"><div class="row-left"><div class="row-title">登录系统静默自启</div><div class="row-desc">启动后常驻托盘，不主动弹窗</div></div><div class="row-right"><button class="switch ${state.autostart ? 'on' : ''}" id="sa2"></button></div></div>
+            <div class="row-item"><div class="row-left"><div class="row-title">关闭窗口时保持后台在线</div><div class="row-desc">仅点击「退出 MioCube」才会停止节点</div></div><div class="row-right"><button class="switch ${state.closeToTray ? 'on' : ''}" id="st2"></button></div></div>
+            <div class="row-item"><div class="row-left"><div class="row-title">停止节点并退出</div><div class="row-desc">断开所有跨屏、文件与私有网连接</div></div><div class="row-right"><button class="btn btn-sm btn-danger" id="sq2">退出 MioCube</button></div></div>
+          </div>
+        </div>
+        <div class="section">
+          <div class="section-head"><span class="section-title">文件与日志</span></div>
+          <div class="row-list">
+            <div class="row-item"><div class="row-left"><div class="row-title">自有设备自动接收（免确认）</div><div class="row-desc">默认保存至 ~/Downloads/MioCube</div></div><div class="row-right"><button class="switch ${state.autoAccept ? 'on' : ''}" id="sf2"></button></div></div>
+            <div class="row-item"><div class="row-left"><div class="row-title">本地运行日志</div><div class="row-desc">打开脱敏日志目录便于排障</div></div><div class="row-right"><button class="btn btn-sm btn-secondary" id="sl2">打开日志</button></div></div>
+          </div>
+        </div>
+      </div>
+    `;
+    document.getElementById('sa2').onclick = () => { state.autostart = !state.autostart; render(); };
+    document.getElementById('st2').onclick = () => { state.closeToTray = !state.closeToTray; render(); };
+    document.getElementById('sf2').onclick = () => { state.autoAccept = !state.autoAccept; render(); };
+    document.getElementById('sq2').onclick = () => showToast('演示提示：明确退出将停止 MioCube 节点');
+    document.getElementById('sl2').onclick = () => showToast('已打开本地日志目录');
+  }
+
+  /* ===== Tray, Stream, Modals ===== */
+  function renderTray() {
+    const el = document.getElementById('trayPopover');
+    el.classList.toggle('open', state.trayOpen);
+    if (!state.trayOpen) return;
+    const remotes = state.devices.filter(d => !d.local && d.online);
+    el.innerHTML = `
+      <div class="tray-head">
+        <div style="display:flex;align-items:center;gap:7px;font-weight:650;font-size:13px"><span class="dot green"></span><span>MioCube · 后台运行中</span></div>
+        <button style="font-size:12px;color:var(--text-3)" id="tcx2">✕</button>
+      </div>
+      <div class="tray-list">
+        ${remotes.map(d => `<div class="tray-item"><div><div style="font-size:12.5px;font-weight:600">${d.name}</div><div style="font-size:11px;color:var(--text-3)">${d.path} · ${d.rtt}</div></div><div style="display:flex;gap:4px">${d.caps.stream ? `<button class="btn btn-sm btn-primary" data-ts2="${d.id}">看桌面</button>` : ''}<button class="btn btn-sm btn-secondary" data-tf2="${d.id}">发文件</button></div></div>`).join('')}
+      </div>
+      <div class="tray-foot">
+        <button id="tom2">打开 MioCube 主窗口</button>
+        <button id="tjc2">调整跨屏摆放位置</button>
+        <button class="danger" id="tq2">退出 MioCube（停止节点）</button>
+      </div>
+    `;
+    document.getElementById('tcx2').onclick = () => { state.trayOpen = false; syncProto(); renderTray(); };
+    document.getElementById('tom2').onclick = () => { state.trayOpen = false; syncProto(); renderTray(); };
+    document.getElementById('tjc2').onclick = () => { state.trayOpen = false; state.nav = 'cross'; syncProto(); render(); };
+    document.getElementById('tq2').onclick = () => { state.trayOpen = false; syncProto(); renderTray(); showToast('明确退出将停止节点'); };
+    el.querySelectorAll('[data-ts2]').forEach(b => b.onclick = () => { state.trayOpen = false; syncProto(); renderTray(); openStream(getDevice(b.dataset.ts2)); });
+    el.querySelectorAll('[data-tf2]').forEach(b => b.onclick = () => { state.trayOpen = false; syncProto(); renderTray(); openSendFileModal(getDevice(b.dataset.tf2)); });
+  }
+
+  function openStream(d) {
+    document.getElementById('streamPeerName').textContent = d.name;
+    document.getElementById('streamWinLabel').textContent = `${d.name} · ${d.os} 桌面`;
+    document.getElementById('streamMetric').textContent = `60 FPS · ${d.rtt} · ${d.path}`;
+    document.getElementById('streamOverlay').classList.add('open');
+  }
+
+  function openModal(html) { document.getElementById('modalBox').innerHTML = html; document.getElementById('modalMask').classList.add('open'); }
+  function closeModal() { document.getElementById('modalMask').classList.remove('open'); }
+
+  function openSendFileModal(d) {
+    openModal(`
+      <div class="modal-head"><span>发送文件给「${d.name}」</span><button id="mClose">✕</button></div>
+      <div class="modal-body">
+        <div class="field"><label>选择本地文件（模拟系统选择器）</label>
+          <select id="pickFileSel">
+            <option value="发布会Keynote.key|68.4 MB">发布会Keynote.key（68.4 MB）</option>
+            <option value="项目交接文件夹/|124 MB">项目交接文件夹/（文件夹 · 124 MB）</option>
+            <option value="产品演示录屏.mp4|420 MB">产品演示录屏.mp4（420 MB）</option>
+          </select>
+        </div>
+        <div style="font-size:12px;color:var(--text-2)">传输进度将直接内联显示在设备卡片上，无需切走当前页面。</div>
+      </div>
+      <div class="modal-foot"><button class="btn btn-secondary" id="mCancel">取消</button><button class="btn btn-primary" id="mConfirm">立即发送</button></div>
+    `);
+    document.getElementById('mClose').onclick = closeModal;
+    document.getElementById('mCancel').onclick = closeModal;
+    document.getElementById('mConfirm').onclick = () => {
+      const [name, size] = document.getElementById('pickFileSel').value.split('|');
+      closeModal();
+      startFileSend(d.id, name, size);
+    };
+  }
+
+  function openAddModal(defaultMode) {
+    let mode = defaultMode || 'own';
+    function draw() {
+      openModal(`
+        <div class="modal-head"><span>添加设备或临时分享</span><button id="mClose">✕</button></div>
+        <div class="modal-body">
+          <div style="display:flex;gap:8px;margin-bottom:16px">
+            <button class="btn btn-sm ${mode === 'own' ? 'btn-primary' : 'btn-secondary'}" style="flex:1" id="mOwn">添加我的新设备</button>
+            <button class="btn btn-sm ${mode === 'guest' ? 'btn-primary' : 'btn-secondary'}" style="flex:1" id="mGuest">临时分享给访客</button>
+          </div>
+          ${mode === 'own' ? `
+            <div style="padding:14px;border:1px solid var(--border);border-radius:9px;background:var(--bg-canvas);text-align:center">
+              <div style="font-size:12px;color:var(--text-2);margin-bottom:6px">在新设备的 MioCube 输入一次性配对码</div>
+              <div style="font-family:var(--font-mono);font-size:22px;font-weight:700;letter-spacing:2px">MIO-4829-QK</div>
+            </div>
+          ` : `
+            <div class="field"><label>目标设备</label><select id="gTarget"><option>轻薄本 Pro</option><option>客厅开发机</option></select></div>
+            <div class="field"><label>有效时长（需明确选择，无默认 1 小时）</label><select id="gExpire"><option value="">请选择有效时长…</option><option value="30 分钟">30 分钟</option><option value="2 小时">2 小时</option><option value="至今日 23:59">至今日 23:59</option></select></div>
+          `}
+        </div>
+        <div class="modal-foot">
+          <button class="btn btn-secondary" id="mCancel">关闭</button>
+          ${mode === 'own' ? `<button class="btn btn-primary" id="mCopy">复制配对码</button>` : `<button class="btn btn-primary" id="mGen">生成限时链接</button>`}
+        </div>
+      `);
+      document.getElementById('mClose').onclick = closeModal;
+      document.getElementById('mCancel').onclick = closeModal;
+      document.getElementById('mOwn').onclick = () => { mode = 'own'; draw(); };
+      document.getElementById('mGuest').onclick = () => { mode = 'guest'; draw(); };
+      const cp = document.getElementById('mCopy');
+      if (cp) cp.onclick = () => { closeModal(); showToast('已复制配对码 MIO-4829-QK'); };
+      const gn = document.getElementById('mGen');
+      if (gn) gn.onclick = () => {
+        const exp = document.getElementById('gExpire').value;
+        if (!exp) { showToast('请明确选择有效时长'); return; }
+        const target = document.getElementById('gTarget').value;
+        state.guestLinks.unshift({ id: 'g' + Date.now(), label: `临时分享（${target}）`, target, remain: `剩余 ${exp}`, bound: '待绑定单设备' });
+        closeModal(); state.nav = 'network'; state.networkSubTab = 'guests'; showToast('已生成限时访客链接'); render();
+      };
+    }
+    draw();
+  }
+
+  function openGenesisModal(member) {
+    const nextRole = member.role === '管理员' ? '普通成员' : '管理员';
+    openModal(`
+      <div class="modal-head"><span>单次创世安全确认</span><button id="mClose">✕</button></div>
+      <div class="modal-body">
+        <div style="margin-bottom:10px">即将把 <strong>${member.name}</strong> 调整为 <strong>${nextRole}</strong>。</div>
+        <div style="padding:12px;border-radius:8px;background:var(--bg-canvas);border:1px solid var(--border);font-size:12px;color:var(--text-2)">自动使用本机创世凭证完成本次单次确认，不暴露私钥、不开启通用提权窗口。</div>
+      </div>
+      <div class="modal-foot"><button class="btn btn-secondary" id="mCancel">取消</button><button class="btn btn-primary" id="mOk">确认执行</button></div>
+    `);
+    document.getElementById('mClose').onclick = closeModal;
+    document.getElementById('mCancel').onclick = closeModal;
+    document.getElementById('mOk').onclick = () => { member.role = nextRole; closeModal(); showToast(`已完成创世确认：${member.name} 现为${nextRole}`); render(); };
+  }
+
+  function syncProto() {
+    document.querySelectorAll('#scenarioSeg .proto-btn').forEach(b => b.classList.toggle('active', b.dataset.scenario === state.scenario));
+    document.querySelectorAll('#vpSeg .proto-btn').forEach(b => b.classList.toggle('active', b.dataset.vp === state.viewport));
+    document.getElementById('trayToggleBtn').classList.toggle('active', state.trayOpen);
+  }
+
+  function render() {
+    const shell = document.getElementById('appShell');
+    shell.classList.toggle('vp-narrow', state.viewport === 'narrow');
+    shell.classList.toggle('vp-mobile', state.viewport === 'mobile');
+    syncProto();
+    renderNav();
+    if (state.scenario === 'guest') { state.detailId = 'laptop'; renderDeviceDetail(); }
+    else if (state.nav === 'devices') {
+      if (state.detailId) renderDeviceDetail();
+      else renderDeviceGridHome();
+    } else if (state.nav === 'cross') renderCrossView();
+    else if (state.nav === 'network') renderNetworkView();
+    else renderSettingsView();
+    renderTray();
+  }
+
+  document.querySelectorAll('#scenarioSeg .proto-btn').forEach(b => b.onclick = () => applyScenario(b.dataset.scenario));
+  document.querySelectorAll('#vpSeg .proto-btn').forEach(b => b.onclick = () => { state.viewport = b.dataset.vp; render(); });
+  document.getElementById('trayToggleBtn').onclick = () => { state.trayOpen = !state.trayOpen; render(); };
+  document.getElementById('guestExitBtn').onclick = () => applyScenario('normal');
+  document.getElementById('streamCloseBtn').onclick = () => { document.getElementById('streamOverlay').classList.remove('open'); document.getElementById('streamPanel').classList.remove('open'); showToast('已断开远程桌面，跨屏键鼠已自动恢复'); };
+  document.getElementById('streamSettingsBtn').onclick = () => document.getElementById('streamPanel').classList.toggle('open');
+  document.getElementById('streamHideTipBtn').onclick = () => { const m = document.getElementById('streamMetric'); m.style.display = m.style.display === 'none' ? '' : 'none'; };
+  document.querySelectorAll('.sp-pills[data-sp]').forEach(g => g.querySelectorAll('.sp-pill').forEach(p => p.onclick = () => { g.querySelectorAll('.sp-pill').forEach(x => x.classList.remove('active')); p.classList.add('active'); }));
+  document.getElementById('modalMask').onclick = e => { if (e.target.id === 'modalMask') closeModal(); };
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeModal(); document.getElementById('streamOverlay').classList.remove('open'); state.trayOpen = false; renderTray(); syncProto(); } });
+
+  render();
+})();
+</script>
+</body>
+</html>
