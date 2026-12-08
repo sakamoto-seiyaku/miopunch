@@ -595,7 +595,17 @@ def gate_steps(with_windows=False, root=ROOT):
 
 
 def run_gate(target, with_windows=False):
+    import verify
+
+    started = time.monotonic()
+    manifest_ok, _ = verify.check_manifests()
+    if not manifest_ok:
+        print(json.dumps({"check": "gate", "exit": 1, "passedSteps": 0,
+                          "totalSteps": 0, "seconds": round(time.monotonic() - started, 3)}))
+        return 1
     steps = gate_steps(with_windows=with_windows, root=ROOT)
+    passed = 0
+    code = 0
     for idx, (name, cargo_args) in enumerate(steps):
         code = run_cargo(
             cargo_args,
@@ -605,8 +615,11 @@ def run_gate(target, with_windows=False):
             measure_after=(idx == len(steps) - 1),
         )
         if code != 0:
-            return code
-    return 0
+            break
+        passed += 1
+    print(json.dumps({"check": "gate", "exit": code, "passedSteps": passed,
+                      "totalSteps": len(steps), "seconds": round(time.monotonic() - started, 3)}))
+    return code
 
 
 def main():

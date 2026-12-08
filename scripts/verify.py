@@ -28,6 +28,7 @@ from cargo_cache import (
 ROOT_MANIFEST = "Cargo.toml"
 NSH_MANIFEST = "platform/nsh-onboarding/Cargo.toml"
 NATIVE_MANIFEST = "tools/native/Cargo.toml"
+DEFAULT_RUST_TEST_STACK = "16777216"
 HARNESS = ROOT / "browser-probe/harness"
 L3_DRIVERS = {
     "browser": HARNESS / "client-onboarding.mjs",
@@ -103,6 +104,12 @@ def command(argv):
     return subprocess.run(argv, cwd=ROOT, stdout=sys.stderr).returncode
 
 
+def set_test_stack_defaults(environment):
+    # libtest threads use Rust's RUST_MIN_STACK; retain the requested override too.
+    environment.setdefault("RUST_TEST_STACK", DEFAULT_RUST_TEST_STACK)
+    environment.setdefault("RUST_MIN_STACK", environment["RUST_TEST_STACK"])
+
+
 def cargo_run(args, action, selection, *, label, output=None, test_args=()):
     arguments = [action, "--locked", "--offline", *selection]
     if args.jobs is not None:
@@ -110,6 +117,8 @@ def cargo_run(args, action, selection, *, label, output=None, test_args=()):
     if test_args:
         arguments.extend(["--", *test_args])
     max_cache = None if args.max_cache_gib is None else int(args.max_cache_gib * GIB)
+    # run_cargo takes its subprocess environment from the current process.
+    set_test_stack_defaults(os.environ)
     # Keep compiler/test logs and executable retention on the shared runner.
     return run_cargo(arguments, (ROOT / "target").resolve(), output=output, max_cache=max_cache, label=label)
 
@@ -121,21 +130,28 @@ def cargo_test(args, selection, label, *, threads=4, test_filter=None):
 
 
 def l1(args):
+    started = time.monotonic()
     passed, root = check_manifests()
     if not passed:
         return 1
     ensure_worktree_allowed(allow_worktree=args.allow_worktree_build)
-    selection = ["--lib", "-p", root["package"]["name"]]
-    for package in ("miocube-types", "miocube-core"):
-        if (ROOT / "crates" / package / "Cargo.toml").is_file():
-            selection.extend(["-p", package])
+    selection = ["--lib"]
+    for package in (root["package"]["name"], "miocube-types", "miocube-core",
+                    "miocube-mdns", "miocube-share-ipc", "iroh", "iroh-relay",
+                    "netwatch", "noq", "noq-proto", "portmapper", "swarm-discovery",
+                    "p2panda-auth", "p2panda-net", "p2panda-sync"):
+        selection.extend(["-p", package])
     rust = cargo_test(args, selection, "verify-l1", threads=8)
     nsh = cargo_test(args, ["--manifest-path", NSH_MANIFEST, "--lib"], "verify-l1-nsh", threads=8)
     tests = sorted(HARNESS.glob("*.test.mjs"))
     if not tests:
         raise RuntimeError(f"No Node unit tests found in {HARNESS}")
     node = command(["node", "--test", *map(str, tests)])
-    return rust or nsh or node
+    code = rust or nsh or node
+    print(json.dumps({"layer": "l1", "exit": code,
+                      "passedSteps": sum(result == 0 for result in (rust, nsh, node)),
+                      "totalSteps": 3, "seconds": round(time.monotonic() - started, 3)}))
+    return code
 
 
 def browser_package(args, mode, output=None):
@@ -184,10 +200,12 @@ def run_shard(name, binary, tests, logs):
     stdout, stderr = Path(f"{logs}.stdout.log"), Path(f"{logs}.stderr.log")
     # Exact names keep root tests and modules with similar names disjoint.
     argv = [binary, "--exact", "--test-threads=2", *tests]
+    environment = os.environ.copy()
+    set_test_stack_defaults(environment)
 
     def run():
         with stdout.open("w") as out, stderr.open("w") as err:
-            return subprocess.run(argv, cwd=ROOT, stdout=out, stderr=err).returncode
+            return subprocess.run(argv, cwd=ROOT, env=environment, stdout=out, stderr=err).returncode
 
     step = timed(name, run)
     lines = stdout.read_text(errors="replace").splitlines() if stdout.is_file() else []
@@ -216,7 +234,9 @@ def l2(args):
                                           "test", selection[1::2]))
         return 0
 
-    for label, selection, features in (("regular", regular, ()), ("rtc", rtc, ("--features", "rtc-probe"))):
+    # Integration fixtures enable scoped fault hooks via dev-dependencies; RTC adds its own feature.
+    for label, selection, features in (("regular", regular, ()),
+                                       ("rtc", rtc, ("--features", "rtc-probe"))):
         if selection:
             steps.append(timed(f"build-{label}", lambda: build(label, selection, features)))
 
@@ -228,8 +248,9 @@ def l2(args):
             print(f"{suite}: {error}", file=sys.stderr)
             steps.append({"name": f"list-{suite}", "passed": False, "exit": 1, "error": str(error)})
 
-    # Each libtest process can run two tests, on top of fixture I/O tasks.
-    workers = min(8, args.jobs or max(1, (os.cpu_count() or 1) // 2))
+    # Each libtest process runs two multi-node tests with Tokio/QUIC/SQLite I/O tasks;
+    # keep ~3 vCPUs per active multi-node test so 150-250ms protocol timers do not starve.
+    workers = args.jobs if args.jobs is not None else min(4, max(1, (os.cpu_count() or 1) // 6))
     sweep_started = time.monotonic()
     print(f"L2: {len(shards)} shards, up to {workers} processes, 2 test threads each", flush=True)
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -469,7 +490,7 @@ def container_smoke(args, name, driver, output):
     if not docker:
         raise RuntimeError("Docker is required to run the NAT and bootstrap smoke labs")
     if name == "nat":
-        worker_var, suite = "MIOPUNCH_NAT_TEST_BIN", "services_it"
+        worker_var, suite = "MIOPUNCH_NAT_TEST_BIN", "management_it"
         lab_args = ["/worker", "/evidence/nat", "--case", "fixed-auto"]
         mounts = []
     else:
@@ -478,9 +499,9 @@ def container_smoke(args, name, driver, output):
         if relay_override:
             iroh_relay = executable(relay_override, "MIOPUNCH_IROH_RELAY_BIN must point to a QAD-capable iroh-relay")
         else:
-            # The root dependency graph already enables iroh-relay's server feature.
+            # The iroh-relay binary target requires its server feature.
             iroh_relay = build_executables(args, output / "qad-build", "build",
-                                           ["-p", "iroh-relay", "--bin", "iroh-relay"],
+                                           ["-p", "iroh-relay", "--features", "server", "--bin", "iroh-relay"],
                                            "bin", ("iroh-relay",))["iroh-relay"]
         mounts = ["--mount", f"type=bind,src={iroh_relay},target=/iroh-relay,readonly"]
         lab_args = ["/worker", "/iroh-relay", "/evidence/bootstrap", "positive"]
@@ -500,7 +521,11 @@ def container_smoke(args, name, driver, output):
     ])
     # The privileged lab runs as root; return its evidence to the receipt owner for rotation.
     runner = """owner=$1; shift; trap 'chown -R -- "$owner" /evidence' EXIT; python3 "$@" """
+    environment = os.environ.copy()
+    set_test_stack_defaults(environment)
     return command([docker, "run", "--rm", "--pull=never", "--privileged", "--network", "none",
+                    "--env", f"RUST_TEST_STACK={environment['RUST_TEST_STACK']}",
+                    "--env", f"RUST_MIN_STACK={environment['RUST_MIN_STACK']}",
                     *mounts, "--workdir", "/repo", image, "bash", "-c", runner,
                     "verify-lab", f"{os.getuid()}:{os.getgid()}",
                     f"/repo/{driver.relative_to(ROOT).as_posix()}", *lab_args])
@@ -518,20 +543,27 @@ def timed(name, run):
 
 
 def l3(args):
+    started = time.monotonic()
     output = allocate_receipt_directory(label="verify-l3")
     output.mkdir()
 
     def run_driver(name, driver):
         require(driver.is_file(), f"missing L3 {name} driver: {driver}")
+        driver_output = output / name
+        driver_output.mkdir(exist_ok=True)
         if name == "browser":
-            return browser_e2e(args, driver, output)
-        return container_smoke(args, name, driver, output)
+            return browser_e2e(args, driver, driver_output)
+        return container_smoke(args, name, driver, driver_output)
 
-    steps = [timed(name, lambda: run_driver(name, driver)) for name, driver in L3_DRIVERS.items()
-             if args.only in (None, name)]
+    selected = [(name, driver) for name, driver in L3_DRIVERS.items() if args.only in (None, name)]
+    with ThreadPoolExecutor(max_workers=max(1, len(selected))) as pool:
+        futures = [(name, pool.submit(timed, name, lambda n=name, d=driver: run_driver(n, d)))
+                   for name, driver in selected]
+        steps = [future.result() for _, future in futures]
     code = next((step["exit"] for step in steps if not step["passed"]), 0)
     receipt = output / "receipt.json"
-    report = {"layer": "l3", "exit": code, "steps": steps, "receipt": str(receipt)}
+    report = {"layer": "l3", "exit": code, "seconds": round(time.monotonic() - started, 3),
+              "steps": steps, "receipt": str(receipt)}
     receipt.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report))
     return code

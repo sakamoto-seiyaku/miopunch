@@ -146,6 +146,10 @@ async fn route_stagger_uses_remaining_time_and_releases_losing_relay_slots() {
             Duration::from_secs(4),
             vec![silent_second.clone(), healthy.clone(), silent_tail.clone()],
         ),
+        (
+            Duration::from_secs(4),
+            vec![silent_second.clone(), silent_tail.clone(), healthy.clone()],
+        ),
     ] {
         let client = member.bind_member_fusion_endpoint(SETUP).await.unwrap();
         let timeline = Arc::new(Mutex::new(Vec::new()));
@@ -223,18 +227,29 @@ async fn route_stagger_uses_remaining_time_and_releases_losing_relay_slots() {
                         assert_eq!(*url, healthy);
                     }
                     Event::Cancelled => pending -= 1,
-                    Event::Finished(Err(error)) => panic!("unexpected failure from {url}: {error}"),
+                    Event::Finished(Err(error)) => {
+                        pending -= 1;
+                        assert_ne!(*url, healthy);
+                        assert_eq!(*error, ErrorKind::TimedOut);
+                    }
                 }
             }
             assert_eq!(
                 pending, 0,
                 "all relay attempts resolved or cancelled: {timeline:?}"
             );
+            // A winner cancels the race before later candidates start. With
+            // the healthy route last, the same assertion checks every route.
+            let mut expected_routes = vec![&silent_first];
+            for candidate in &candidates {
+                expected_routes.push(candidate);
+                if candidate == &healthy {
+                    break;
+                }
+            }
             assert_eq!(
                 starts.iter().map(|(route, _)| *route).collect::<Vec<_>>(),
-                std::iter::once(&silent_first)
-                    .chain(candidates.iter())
-                    .collect::<Vec<_>>(),
+                expected_routes,
             );
             let actual = starts[1].1.duration_since(starts[0].1);
             let expected = (deadline.saturating_duration_since(starts[0].1) / 4)

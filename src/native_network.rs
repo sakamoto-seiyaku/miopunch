@@ -776,7 +776,7 @@ impl NativeNetwork {
             RestrictedEndpoint,
             Option<crate::tcp_transport::TcpTransport>,
             Vec<Arc<crate::mqtt_transport::MqttTransport>>,
-            Option<crate::contact_listener::ContactListenerControl>,
+            Vec<crate::contact_listener::ContactListenerControl>,
             Option<crate::native_path_adapter::NativePathAdapter>,
             Option<iroh::endpoint::MemberFusionEndpoint>,
         ),
@@ -828,7 +828,7 @@ impl NativeNetwork {
             builder = builder.add_custom_transport(Arc::new(transport.clone()));
         }
         let mut mqtt = Vec::new();
-        let mut contact_listener = None;
+        let mut contact_listeners = Vec::new();
         let mut irc = Vec::new();
         if configured_startup {
             let selected = if let Some(transport) = contact_override {
@@ -859,29 +859,31 @@ impl NativeNetwork {
                     )
                     .into());
                 }
-                Some(transport)
+                vec![transport]
             } else if let Some(facility) = resources.allowed_mqtt_facilities().first() {
-                Some(Arc::new(
+                vec![Arc::new(
                     crate::mqtt_transport::MqttTransport::from_facility(
                         facility,
                         &[],
                         Arc::new(crate::mqtt_transport::Traffic::default()),
                         None,
                     )?,
-                ))
-            } else if let Some(resource) = resources.raw_mqtt_resources().first() {
-                Some(Arc::new(
-                    crate::mqtt_transport::MqttTransport::from_resource(
-                        resource.clone(),
-                        Arc::new(crate::mqtt_transport::Traffic::default()),
-                    )?,
-                ))
+                )]
             } else {
-                None
+                let mut raw = Vec::new();
+                for resource in resources.raw_mqtt_resources().into_iter().take(4) {
+                    raw.push(Arc::new(
+                        crate::mqtt_transport::MqttTransport::from_resource(
+                            resource,
+                            Arc::new(crate::mqtt_transport::Traffic::default()),
+                        )?,
+                    ));
+                }
+                raw
             };
-            if let Some(transport) = selected {
+            for transport in selected {
                 let listener = crate::contact_listener::ContactListener::new(transport.clone());
-                contact_listener = Some(listener.control());
+                contact_listeners.push(listener.control());
                 builder = builder.add_custom_transport(Arc::new(listener));
                 mqtt.push(transport);
             }
@@ -1012,7 +1014,7 @@ impl NativeNetwork {
                 eprintln!("IRC_RESOURCE_UNAVAILABLE error={error}");
             }
         }
-        Ok((endpoint, tcp, mqtt, contact_listener, native, fusion))
+        Ok((endpoint, tcp, mqtt, contact_listeners, native, fusion))
     }
 
     pub fn resource_configuration(&self) -> Result<crate::resources::ResourceConfig, NodeError> {
@@ -1213,7 +1215,7 @@ impl NativeNetwork {
         let rtc_installed = false;
         let member_relay = (protocols == MemberProtocols::Shared)
             .then(|| crate::member_relay_provider::MemberRelayProvider::new(self.gate.clone(), &config));
-        let (endpoint, tcp, mqtt, contact_listener, native, fusion) = self
+        let (endpoint, tcp, mqtt, contact_listeners, native, fusion) = self
             .bind_endpoint_with_resources(
                 builder
                     .alpns(network_protocols(rtc_installed))
@@ -1242,7 +1244,7 @@ impl NativeNetwork {
             .with_native(native)
             .with_tcp(tcp)
             .with_mqtt(mqtt)
-            .with_contact_listener(contact_listener);
+            .with_contact_listeners(contact_listeners);
         #[cfg(feature = "rtc-probe")]
         let resources = resources.with_rtc(rtc);
         let mut resources = resources;

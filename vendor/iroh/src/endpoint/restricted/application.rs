@@ -290,6 +290,20 @@ impl ControlExchange {
             result=send.stopped()=>result.map(|_|()).map_err(io::Error::other),
         }
     }
+
+    /// Wait for the peer to finish its sending direction after all expected messages.
+    pub async fn recv_finished(&self) -> io::Result<()> {
+        if self.retired.is_cancelled() {
+            return Err(retired());
+        }
+        let Some(mut recv) = self.recv.lock().await.take() else {
+            return Ok(());
+        };
+        tokio::select! {biased;
+            _=self.retired.cancelled()=>Err(retired()),
+            result=recv.read_to_end(0)=>result.map(|_|()).map_err(io::Error::other),
+        }
+    }
 }
 
 impl Drop for ControlExchange {

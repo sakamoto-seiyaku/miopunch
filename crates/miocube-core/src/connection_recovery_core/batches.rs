@@ -132,7 +132,7 @@ pub async fn exchange<E: RecoveryEndpoint + ?Sized, C: AuthenticatedControl + ?S
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     path.retain_candidate()?;
-    let _ = exchange.finish_send_confirmed().await;
+    let _ = futures_util::join!(exchange.finish_send_confirmed(), exchange.recv_finished());
     Ok(ConnectionPathRecovery {
         stable_id: original.stable_id(),
         path: path.address,

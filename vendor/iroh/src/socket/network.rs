@@ -210,17 +210,12 @@ pub(super) fn path_is_affected(
     path: noq_proto::FourTuple,
     unchanged: Option<&HashSet<IpAddr>>,
 ) -> bool {
-    let Some(unchanged) = unchanged else {
-        return true;
-    };
     match mapped.to_transport_addr(path.remote()) {
-        Some(super::transports::Addr::Ip(_)) => {
-            path.local_ip().is_none_or(|ip| !unchanged.contains(&ip))
-        }
-        Some(super::transports::Addr::Custom(address)) => {
-            !mapped.custom_network_path_is_current(&address, unchanged)
-        }
         Some(super::transports::Addr::Relay(..)) => false,
+        Some(super::transports::Addr::Ip(_)) => unchanged
+            .is_none_or(|unchanged| path.local_ip().is_none_or(|ip| !unchanged.contains(&ip))),
+        Some(super::transports::Addr::Custom(address)) => unchanged
+            .is_none_or(|unchanged| !mapped.custom_network_path_is_current(&address, unchanged)),
         _ => true,
     }
 }

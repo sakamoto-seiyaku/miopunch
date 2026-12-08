@@ -248,11 +248,9 @@ pub mod gossip;
 #[cfg(feature = "iroh_endpoint")]
 pub mod iroh_endpoint;
 #[cfg(feature = "iroh_mdns")]
-pub mod iroh_mdns;
-// Reuse MioCube's internalized lookup while retaining p2panda's mDNS API.
-#[cfg(all(feature = "iroh_mdns", not(target_arch = "wasm32")))]
-#[path = "../../../src/mdns_lookup.rs"]
-mod mdns_lookup;
+pub mod mdns;
+#[cfg(feature = "iroh_mdns")]
+pub use mdns as iroh_mdns;
 #[cfg(feature = "supervisor")]
 pub mod supervisor;
 #[cfg(feature = "sync")]

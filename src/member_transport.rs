@@ -27,7 +27,9 @@ use tokio::sync::watch;
 use tokio_util::sync::{CancellationToken, PollSender};
 
 #[cfg(feature = "member-signaling-test-hooks")]
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(any(feature = "miopunch-test-hooks", feature = "member-signaling-test-hooks"))]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use miocube_core::transport_ids::MEMBER_SIGNALING_TRANSPORT_ID as TRANSPORT_ID; // "miomem"
 /// Independently qualified ordinary-member data carrier; never a signaling ID.
@@ -225,6 +227,8 @@ pub struct MemberForwarder {
     used_data_routes: Arc<Mutex<HashSet<Route>>>,
     gate: AdmissionGate,
     links: ForwardLinks,
+    #[cfg(any(feature = "miopunch-test-hooks", feature = "member-signaling-test-hooks"))]
+    forward_delay_ms: Arc<AtomicU64>,
     #[cfg(feature = "member-signaling-test-hooks")]
     faults: Arc<ForwardFaults>,
 }
@@ -232,7 +236,6 @@ pub struct MemberForwarder {
 #[derive(Debug, Default)]
 struct ForwardFaults {
     duplicate: AtomicBool,
-    forward_delay_ms: AtomicU64,
     target: Mutex<Option<ForwardWitness>>,
     egress_turn: Mutex<Option<EgressTurn>>,
     observed: Mutex<Vec<Vec<u8>>>,
@@ -304,6 +307,8 @@ impl MemberForwarder {
             used_data_routes: Arc::new(Mutex::new(HashSet::new())),
             gate,
             links: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(any(feature = "miopunch-test-hooks", feature = "member-signaling-test-hooks"))]
+            forward_delay_ms: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "member-signaling-test-hooks")]
             faults: Arc::new(ForwardFaults::default()),
         }
@@ -449,6 +454,8 @@ impl MemberForwarder {
         let gate = self.gate.clone();
         let connection = connection.clone();
         let links = self.links.clone();
+        #[cfg(any(feature = "miopunch-test-hooks", feature = "member-signaling-test-hooks"))]
+        let forward_delay_ms = self.forward_delay_ms.clone();
         #[cfg(feature = "member-signaling-test-hooks")]
         let faults = self.faults.clone();
         let stop = CancellationToken::new();
@@ -467,9 +474,9 @@ impl MemberForwarder {
             loop {
                 batch.next().await;
                 let packet = read_packet(&mut recv).await?;
-                #[cfg(feature = "member-signaling-test-hooks")]
+                #[cfg(any(feature = "miopunch-test-hooks", feature = "member-signaling-test-hooks"))]
                 {
-                    let delay_ms = faults.forward_delay_ms.load(Ordering::Relaxed);
+                    let delay_ms = forward_delay_ms.load(Ordering::Relaxed);
                     if delay_ms != 0 {
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     }
@@ -1066,12 +1073,9 @@ impl MemberDataRelay {
 
     /// Delay each actual forwarding operation before its current permission check.
     /// Existing operation cancellation also cancels this test-only delay.
-    #[cfg(feature = "member-signaling-test-hooks")]
+    #[cfg(any(feature = "miopunch-test-hooks", feature = "member-signaling-test-hooks"))]
     pub fn test_forward_delay_ms(&self, delay_ms: u64) {
-        self.0
-            .faults
-            .forward_delay_ms
-            .store(delay_ms, Ordering::Relaxed);
+        self.0.forward_delay_ms.store(delay_ms, Ordering::Relaxed);
     }
 
     #[cfg(feature = "member-signaling-test-hooks")]

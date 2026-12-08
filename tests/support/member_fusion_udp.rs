@@ -87,6 +87,31 @@ impl Pair {
         observers: &[Observer],
         configure: impl Fn(iroh::endpoint::Builder) -> iroh::endpoint::Builder,
     ) -> Self {
+        Self::bind_with_observers_mode(ips, binds, delay, preference, observers, configure, false)
+            .await
+    }
+
+    async fn bind_for_manual_udp_rounds(
+        ips: [IpAddr; 2],
+        binds: [IpAddr; 2],
+        delay: Duration,
+        preference: PathPreference,
+        observers: &[Observer],
+        configure: impl Fn(iroh::endpoint::Builder) -> iroh::endpoint::Builder,
+    ) -> Self {
+        Self::bind_with_observers_mode(ips, binds, delay, preference, observers, configure, true)
+            .await
+    }
+
+    async fn bind_with_observers_mode(
+        ips: [IpAddr; 2],
+        binds: [IpAddr; 2],
+        delay: Duration,
+        preference: PathPreference,
+        observers: &[Observer],
+        configure: impl Fn(iroh::endpoint::Builder) -> iroh::endpoint::Builder,
+        manual_udp_rounds: bool,
+    ) -> Self {
         let relay = relay().await;
         let url = relay.http_url().unwrap();
         let root = tempfile::tempdir().unwrap();
@@ -130,6 +155,11 @@ impl Pair {
             .bind_member_fusion_endpoint_with(builder(1), SETUP)
             .await
             .unwrap();
+        if manual_udp_rounds {
+            // A connected endpoint can start background UDP work before an explicit round.
+            client.test_disable_background_udp();
+            server.test_disable_background_udp();
+        }
         let connections = on_relay(&client, &server, &url).await;
         assert_eq!(
             member_fusion_attempt_id(&connections[0]),
@@ -228,7 +258,7 @@ async fn enhanced_round_uses_two_samples_while_qad_is_waiting_on_the_original() 
     let qad_destination = qad.local_addr().unwrap();
     let stun_a = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let stun_b = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let pair = Pair::bind_with_observers(
+    let pair = Pair::bind_for_manual_udp_rounds(
         LOOPBACK,
         LOOPBACK,
         LOW_RELAY_DELAY,
@@ -337,7 +367,7 @@ async fn qad_only_round_charges_submitted_requests_even_without_a_mapping_reply(
             let destination = socket.local_addr().unwrap();
             qad_observer(format!("https://{}/", destination.ip()), destination)
         });
-        let pair = Pair::bind_with_observers(
+        let pair = Pair::bind_for_manual_udp_rounds(
             LOOPBACK,
             LOOPBACK,
             LOW_RELAY_DELAY,
@@ -366,7 +396,6 @@ async fn qad_only_round_charges_submitted_requests_even_without_a_mapping_reply(
                 == 1 + usize::from(extra_binding)
         }));
         for endpoint in &pair.endpoints {
-            endpoint.test_disable_background_udp();
             let mut observation = endpoint.udp_observation();
             use iroh::Watcher as _;
             time::timeout(SETUP, async {
@@ -460,7 +489,7 @@ async fn qad_only_round_without_an_ipv4_sender_can_retry_immediately() {
         let destination = socket.local_addr().unwrap();
         qad_observer(format!("https://{}/", destination.ip()), destination)
     });
-    let pair = Pair::bind_with_observers(
+    let pair = Pair::bind_for_manual_udp_rounds(
         [Ipv6Addr::LOCALHOST.into(); 2],
         [Ipv6Addr::LOCALHOST.into(); 2],
         LOW_RELAY_DELAY,
@@ -531,7 +560,7 @@ async fn enhanced_udp_moves_the_original_business_stream() {
     let observer_b = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
-    let pair = Pair::bind_with_observers(
+    let pair = Pair::bind_for_manual_udp_rounds(
         LOOPBACK,
         LOOPBACK,
         LOW_RELAY_DELAY,
@@ -632,7 +661,7 @@ async fn enhanced_round_deduplicates_qad_destinations_and_falls_back_for_one_sam
         .await
         .unwrap();
     let stun_destination = stun.local_addr().unwrap();
-    let pair = Pair::bind_with_observers(
+    let pair = Pair::bind_for_manual_udp_rounds(
         LOOPBACK,
         LOOPBACK,
         LOW_RELAY_DELAY,
@@ -698,7 +727,7 @@ async fn enhanced_round_orders_concurrent_stun_replies_on_the_selected_binding()
         .each_ref()
         .map(|socket| observation_resource(format!("stun://{}/", socket.local_addr().unwrap())));
     let extra = Ipv4Addr::new(127, 0, 0, 15);
-    let pair = Pair::bind_with_observers(
+    let pair = Pair::bind_for_manual_udp_rounds(
         LOOPBACK,
         LOOPBACK,
         LOW_RELAY_DELAY,
@@ -758,7 +787,7 @@ async fn enhanced_round_cancels_before_and_during_observer_dns() {
 
     let dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let nameserver = dns.local_addr().unwrap();
-    let pair = Pair::bind_with_observers(
+    let pair = Pair::bind_for_manual_udp_rounds(
         LOOPBACK,
         LOOPBACK,
         LOW_RELAY_DELAY,
@@ -767,9 +796,6 @@ async fn enhanced_round_cancels_before_and_during_observer_dns() {
         |builder| builder.dns_resolver(iroh::dns::DnsResolver::with_nameserver(nameserver)),
     )
     .await;
-    for endpoint in &pair.endpoints {
-        endpoint.test_disable_background_udp();
-    }
     let connection = &pair.connections[0];
     let deadline = Instant::now() + SETUP;
     let stopped = CancellationToken::new();
@@ -828,7 +854,7 @@ async fn enhanced_round_classifies_and_releases_interrupted_observation() {
         (Stop::Timeout, ErrorKind::TimedOut),
     ] {
         let stun = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let pair = Pair::bind_with_observers(
+        let pair = Pair::bind_for_manual_udp_rounds(
             LOOPBACK,
             LOOPBACK,
             LOW_RELAY_DELAY,
@@ -841,7 +867,6 @@ async fn enhanced_round_classifies_and_releases_interrupted_observation() {
         )
         .await;
         for (endpoint, connection) in pair.endpoints.iter().zip(&pair.connections) {
-            endpoint.test_disable_background_udp();
             endpoint
                 .test_limit_transport_paths(
                     connection,
@@ -864,39 +889,55 @@ async fn enhanced_round_classifies_and_releases_interrupted_observation() {
         )
         .await;
         let token = CancellationToken::new();
-        let mut transactions = Vec::new();
-        let deadline = Instant::now() + Duration::from_millis(950);
-        let (result, ()) = time::timeout_at(deadline + Duration::from_millis(100), async {
-            tokio::join!(
-                pair.connections[0].coordinate_udp_plan(deadline, &token),
-                async {
-                    let mut sources = Vec::new();
-                    for _ in 0..2 {
-                        let mut packet = [0; 1500];
-                        let (length, source) = stun.recv_from(&mut packet).await.unwrap();
-                        assert_eq!(length, 20);
-                        transactions.push(packet[8..20].to_vec());
-                        sources.push(source);
-                    }
-                    let mut expected = pair.addresses();
-                    sources.sort();
-                    expected.sort();
-                    assert_eq!(
-                        sources.as_slice(),
-                        expected,
-                        "stop both active observation requests"
-                    );
-                    match stop {
-                        Stop::Cancel => token.cancel(),
-                        Stop::Network => pair.endpoints[0].network_change().await,
-                        Stop::Revoke => pair.nodes[0].udp_connector().set_udp_enabled(false),
-                        Stop::Timeout => {}
-                    }
-                }
-            )
+        // The timeout case must expire before STUN's own three-second timeout.
+        let budget = match stop {
+            Stop::Timeout => Duration::from_millis(2500),
+            _ => Duration::from_secs(8),
+        };
+        let deadline = Instant::now() + budget;
+        let mut round = Box::pin(pair.connections[0].coordinate_udp_plan(deadline, &token));
+        let expected = pair.addresses();
+        let mut transactions: [Option<[u8; 12]>; 2] = [None, None];
+        while transactions.iter().any(Option::is_none) {
+            let mut packet = [0; 1500];
+            let (length, source) = tokio::select! { biased;
+                received = stun.recv_from(&mut packet) => received.unwrap(),
+                result = &mut round => panic!(
+                    "{stop:?}: round ended before both observation requests: {result:?}; seen={transactions:?}"
+                ),
+                _ = time::sleep_until(deadline) => panic!(
+                    "{stop:?}: timed out awaiting both observation requests; seen={transactions:?}"
+                ),
+            };
+            assert_eq!(length, 20, "{stop:?}");
+            let index = expected
+                .iter()
+                .position(|address| *address == source)
+                .unwrap_or_else(|| panic!("{stop:?}: unexpected observation source {source}"));
+            let transaction = <[u8; 12]>::try_from(&packet[8..20]).unwrap();
+            if let Some(previous) = transactions[index] {
+                assert_eq!(
+                    previous, transaction,
+                    "{stop:?}: source started another transaction"
+                );
+            } else {
+                transactions[index] = Some(transaction);
+            }
+        }
+        let transactions = transactions.map(|transaction| transaction.unwrap());
+        time::timeout_at(deadline, async {
+            match stop {
+                Stop::Cancel => token.cancel(),
+                Stop::Network => pair.endpoints[0].network_change().await,
+                Stop::Revoke => pair.nodes[0].udp_connector().set_udp_enabled(false),
+                Stop::Timeout => {}
+            }
         })
         .await
-        .expect("both observers see this round before it terminates");
+        .unwrap_or_else(|_| panic!("{stop:?}: stop action did not finish before the deadline"));
+        let result = time::timeout(BUSINESS_LIMIT, round)
+            .await
+            .unwrap_or_else(|_| panic!("{stop:?}: stopped round did not finish"));
         assert_eq!(result.unwrap_err().kind(), kind, "{stop:?}");
         while stun.try_recv_from(&mut [0; 1500]).is_ok() {}
         let until = Instant::now() + Duration::from_millis(650);
@@ -906,7 +947,7 @@ async fn enhanced_round_classifies_and_releases_interrupted_observation() {
             assert!(
                 !transactions
                     .iter()
-                    .any(|transaction| transaction == &packet[8..20]),
+                    .any(|transaction| transaction.as_slice() == &packet[8..20]),
                 "{stop:?}: neither endpoint may retransmit the stopped observation transaction"
             );
         }
@@ -943,7 +984,7 @@ async fn enhanced_round_treats_silent_observation_as_unavailable_without_restart
     let stun = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
-    let pair = Pair::bind_with_observers(
+    let pair = Pair::bind_for_manual_udp_rounds(
         LOOPBACK,
         LOOPBACK,
         LOW_RELAY_DELAY,

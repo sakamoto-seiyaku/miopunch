@@ -27,7 +27,7 @@ n0-watcher.workspace = true
 noq-udp = "=1.6.0"
 p2panda-auth = { workspace = true, features = ["serde"] }
 p2panda-core.workspace = true
-p2panda-net = { path = "../../vendor/p2panda-net", default-features = false }
+p2panda-net = { version = "=0.8.2", default-features = false }
 p2panda-store.workspace = true
 p2panda-sync.workspace = true
 rand.workspace = true

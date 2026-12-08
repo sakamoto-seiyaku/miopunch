@@ -532,6 +532,31 @@ async fn current_announcements_survive_a_full_expired_verified_cache() {
         resources
             .remember_member_contact(&connection, announcement)
             .unwrap();
+        if reannounced {
+            let saved: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(client_path.join("member.contacts.json")).unwrap(),
+            )
+            .unwrap();
+            let peer_id = serde_json::to_value(&next_address.id).unwrap();
+            let next_route_json = serde_json::to_value(&next_route).unwrap();
+            let saved_route = saved
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|peer| peer["id"] == peer_id)
+                .and_then(|peer| peer["routes"].as_array())
+                .and_then(|routes| {
+                    routes
+                        .iter()
+                        .find(|route| route["address"] == next_route_json)
+                })
+                .expect("reannounced expired route must remain in the saved cache");
+            assert_eq!(
+                saved_route["verified"], false,
+                "an announcement must not renew old path verification"
+            );
+            assert!(saved_route["observed_at"].as_u64().unwrap() > 0);
+        }
         connection.close(0u32.into(), b"fixture switching endpoint");
         remote.close(0u32.into(), b"fixture switching endpoint");
         resources.endpoint().close().await;

@@ -316,6 +316,7 @@ pub(crate) struct RelaySender {
 
 #[derive(Debug)]
 enum SendRoute {
+    Reserving(PollSender<RelayActorMessage>),
     Resolving(oneshot::Receiver<Option<RelaySendRoute>>),
     Ready {
         sender: PollSender<RelaySendItem>,
@@ -364,23 +365,39 @@ impl RelaySender {
         true
     }
 
-    /// Release capacity reserved for a datagram the caller has dropped, while
-    /// retaining any in-flight route lookup for a later send.
-    pub(super) fn cancel_dropped_send(
+    /// Wait for this exact relay to report a connection failure.
+    #[cfg(not(wasm_browser))]
+    pub(super) async fn wait_unavailable(&self, url: RelayUrl, endpoint: EndpointId) {
+        let Some(actor) = self.actor.get_ref() else { return };
+        let (reply, response) = oneshot::channel();
+        if actor.send(RelayActorMessage::ResolveSendRoute {
+            url,
+            remote_endpoint: endpoint,
+            exact: None,
+            reply,
+        }).await.is_err() {
+            return;
+        }
+        let Ok(Some(route)) = response.await else { return };
+        let mut unavailable = route.unavailable;
+        if *unavailable.borrow_and_update() {
+            return;
+        }
+        while unavailable.changed().await.is_ok() {
+            if *unavailable.borrow_and_update() {
+                return;
+            }
+        }
+    }
+
+    /// Cancel only this route's lookup or queue reservation.
+    pub(super) fn cancel_pending_send(
         &mut self,
         url: &RelayUrl,
         endpoint: EndpointId,
         exact: bool,
     ) {
-        match self.routes.get_mut(&(url.clone(), endpoint, exact)) {
-            Some(SendRoute::Ready { sender, .. }) => {
-                sender.abort_send();
-            }
-            Some(SendRoute::Resolving(_)) => {}
-            None => {
-                self.actor.abort_send();
-            }
-        }
+        self.routes.remove(&(url.clone(), endpoint, exact));
     }
 
     pub(super) fn poll_send(
@@ -402,19 +419,24 @@ impl RelaySender {
         loop {
             match self.routes.entry(key.clone()) {
                 Entry::Vacant(entry) => {
-                    ready!(self.actor.poll_reserve(cx)).map_err(|_| closed_send_queue())?;
-                    let (reply, route) = oneshot::channel();
-                    self.actor
-                        .send_item(RelayActorMessage::ResolveSendRoute {
-                            url: dest_url.clone(),
-                            remote_endpoint: dest_endpoint,
-                            exact: exact.clone(),
-                            reply,
-                        })
-                        .map_err(|_| closed_send_queue())?;
-                    entry.insert(SendRoute::Resolving(route));
+                    // A distinct actor reservation per route lets the caller
+                    // cancel one blocked path without withdrawing another.
+                    entry.insert(SendRoute::Reserving(self.actor.clone()));
                 }
                 Entry::Occupied(mut entry) => match entry.get_mut() {
+                    SendRoute::Reserving(sender) => {
+                        ready!(sender.poll_reserve(cx)).map_err(|_| closed_send_queue())?;
+                        let (reply, route) = oneshot::channel();
+                        sender
+                            .send_item(RelayActorMessage::ResolveSendRoute {
+                                url: dest_url.clone(),
+                                remote_endpoint: dest_endpoint,
+                                exact: exact.clone(),
+                                reply,
+                            })
+                            .map_err(|_| closed_send_queue())?;
+                        entry.insert(SendRoute::Resolving(route));
+                    }
                     SendRoute::Resolving(reply) => {
                         let route =
                             ready!(Pin::new(reply).poll(cx)).map_err(|_| closed_send_queue())?;
@@ -768,6 +790,63 @@ mod tests {
             }
         };
         (make_sender(), make_sender(), receiver, actor_rx)
+    }
+
+    #[tokio::test]
+    async fn relay_pending_cancelled_actor_reservation_keeps_the_other_route() {
+        let a: RelayUrl = "https://relay-a.example.invalid".parse().unwrap();
+        let b: RelayUrl = "https://relay-b.example.invalid".parse().unwrap();
+        let dest = SecretKey::from_bytes(&[1u8; 32]).public();
+        let (actor, mut actor_rx) = mpsc::channel(1);
+        actor
+            .try_send(RelayActorMessage::CheckConnectionAfterNetworkChange)
+            .unwrap();
+        let (queue, mut receiver) = mpsc::channel(1);
+        let (_unavailable_tx, unavailable) = tokio::sync::watch::channel(false);
+        let mut sender = RelaySender {
+            actor: PollSender::new(actor),
+            routes: BTreeMap::new(),
+            resource_policy: Default::default(),
+        };
+        let transmit = Transmit::new(b"route-b", None);
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            sender
+                .poll_send(&mut cx, a.clone(), dest, &transmit, None)
+                .is_pending()
+        );
+        assert!(
+            sender
+                .poll_send(&mut cx, b.clone(), dest, &transmit, None)
+                .is_pending()
+        );
+        sender.cancel_pending_send(&a, dest, false);
+
+        let (sent, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(
+                std::future::poll_fn(|cx| sender.poll_send(cx, b.clone(), dest, &transmit, None)),
+                async {
+                    actor_rx.recv().await.unwrap();
+                    let RelayActorMessage::ResolveSendRoute { url, reply, .. } =
+                        actor_rx.recv().await.unwrap()
+                    else {
+                        panic!("expected a route lookup");
+                    };
+                    assert_eq!(url, b);
+                    reply
+                        .send(Some(RelaySendRoute { url, queue, unavailable }))
+                        .unwrap();
+                },
+            )
+        })
+        .await
+        .expect("cancelling route A blocked route B");
+        sent.unwrap();
+        assert_eq!(
+            receiver.recv().await.unwrap().datagrams.contents.as_ref(),
+            b"route-b"
+        );
     }
 
     #[tokio::test]

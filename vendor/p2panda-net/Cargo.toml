@@ -40,11 +40,7 @@ iroh_endpoint = [
 ]
 iroh_mdns = [
   "iroh_endpoint",
-  "dep:data-encoding",
-  "dep:n0-future",
-  "dep:n0-watcher",
-  "dep:netwatch",
-  "dep:swarm-discovery",
+  "dep:miocube-mdns",
 ]
 discovery = [
   "address_book",
@@ -96,11 +92,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-data-encoding = { version = "2.11.1", optional = true }
-n0-future = { workspace = true, optional = true }
-n0-watcher = { workspace = true, optional = true }
-netwatch = { version = "=0.20.3", optional = true }
-swarm-discovery = { version = "=0.6.6", optional = true }
+miocube-mdns = { path = "../../crates/miocube-mdns", optional = true }
 
 [dev-dependencies]
 clap = { version = "4.5.54", features = ["derive"] }

@@ -31,9 +31,9 @@ used by Iroh 1.6.0's `tests/patchbay/stream-affinity.rs` and
 
 This snapshot requires MioCube's matching `noq-proto` 1.6.0 fork for the
 socket-aware transmit, path/NAT, stream-control, and packet-witness hooks,
-and `noq-udp` 1.6.0 for the shared runtime types. The standalone manifest
-patches `noq-proto` to the sibling fork. This directory has no `Cargo.lock`;
-dependency resolution for MioCube belongs to the root workspace.
+and `noq-udp` 1.6.0 for the shared runtime types. The root workspace patches
+`noq-proto` to the sibling fork and owns dependency resolution; this directory
+has no `Cargo.lock`.
 
 Run the paired build and regressions after both forks, the root pins, and the
 root lockfile are aligned. Include Iroh stream affinity, pending-send

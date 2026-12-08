@@ -1,4 +1,5 @@
 //! Two actual SDK contact-selection cases; loopback, never physical/public qualification.
+use super::large_stack::run_with_large_stack;
 use miopunch_native_probe::control_protocol::AuthenticatedControl;
 use miopunch_native_probe::{
     admission_gate::{AdmissionGate, ProtocolScope},
@@ -746,32 +747,44 @@ async fn run_case(member_unavailable: bool, data_hint: DataHint) {
     }
 }
 
-#[tokio::test]
-async fn available_member_contact_precedes_ready_configured_mqtt() {
-    run_case(false, DataHint::None).await;
+#[test]
+fn available_member_contact_precedes_ready_configured_mqtt() {
+    run_with_large_stack("contact-priority-available", || {
+        run_case(false, DataHint::None)
+    });
 }
-#[tokio::test]
-async fn unavailable_member_contact_falls_back_with_original_deadline() {
-    run_case(true, DataHint::None).await;
-}
-
-#[tokio::test]
-async fn stale_ip_hint_still_uses_healthy_member_before_configured_mqtt() {
-    run_case(false, DataHint::StaleIp).await;
-}
-#[tokio::test]
-async fn announced_ip_without_live_provenance_uses_member_before_configured_mqtt() {
-    run_case(false, DataHint::LiveIp).await;
+#[test]
+fn unavailable_member_contact_falls_back_with_original_deadline() {
+    run_with_large_stack("contact-priority-unavailable", || {
+        run_case(true, DataHint::None)
+    });
 }
 
-#[tokio::test]
-async fn active_udp_ip_data_precedes_member_and_configured_mqtt_contact() {
-    run_case(false, DataHint::ActiveIp).await;
+#[test]
+fn stale_ip_hint_still_uses_healthy_member_before_configured_mqtt() {
+    run_with_large_stack("contact-priority-stale-ip", || {
+        run_case(false, DataHint::StaleIp)
+    });
+}
+#[test]
+fn announced_ip_without_live_provenance_uses_member_before_configured_mqtt() {
+    run_with_large_stack("contact-priority-announced-ip", || {
+        run_case(false, DataHint::LiveIp)
+    });
 }
 
-#[tokio::test]
-async fn live_ip_bootstrap_ignores_actual_cached_mqtt_control_route() {
-    run_case(false, DataHint::WarmCacheLiveIp).await;
+#[test]
+fn active_udp_ip_data_precedes_member_and_configured_mqtt_contact() {
+    run_with_large_stack("contact-priority-active-ip", || {
+        run_case(false, DataHint::ActiveIp)
+    });
+}
+
+#[test]
+fn live_ip_bootstrap_ignores_actual_cached_mqtt_control_route() {
+    run_with_large_stack("contact-priority-warm-cache", || {
+        run_case(false, DataHint::WarmCacheLiveIp)
+    });
 }
 
 #[tokio::test]

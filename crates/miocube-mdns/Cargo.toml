@@ -1,0 +1,22 @@
+[package]
+name = "miocube-mdns"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+
+[dependencies]
+data-encoding = "2.11.1"
+futures-util = { workspace = true, features = ["std", "async-await"] }
+iroh.workspace = true
+iroh-base.workspace = true
+n0-future.workspace = true
+n0-watcher.workspace = true
+netwatch = "=0.20.3"
+swarm-discovery = "=0.6.6"
+tokio = { workspace = true, features = ["rt", "sync", "macros"] }
+tokio-stream = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+
+[lints]
+workspace = true

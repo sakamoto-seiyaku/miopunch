@@ -2,7 +2,7 @@ use std::{error::Error, net::SocketAddr, str::FromStr};
 
 use iroh::{Endpoint, RelayMode, endpoint::presets};
 use iroh_base::RelayUrl;
-use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+use iroh_relay::server::{RelayConfig, RelayUrls, Server, ServerConfig};
 
 const ALPN: &[u8] = b"miopunch/browser-probe/1";
 
@@ -32,8 +32,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         [_, action, port] if action == "relay" => {
             let addr = SocketAddr::from_str(&format!("127.0.0.1:{port}"))?;
+            let listener = std::net::TcpListener::bind(addr)?;
+            let url = format!("http://{}/", listener.local_addr()?).parse()?;
+            let mut relay = RelayConfig::from_http_listener(listener)?;
+            relay.relay_urls = Some(RelayUrls::new([url])?);
             let mut config = ServerConfig::default();
-            config.relay = Some(RelayConfig::new(addr));
+            config.relay = Some(relay);
             let server = Server::spawn(config).await?;
             println!("RELAY {}", server.http_addr().ok_or("no relay address")?);
             tokio::signal::ctrl_c().await?;
@@ -86,11 +90,14 @@ async fn serve_tls(
     .with_safe_default_protocol_versions()?
     .with_no_client_auth()
     .with_single_cert(vec![certificate], key)?;
+    let listener = std::net::TcpListener::bind(addr)?;
+    let url = format!("https://{host}:{}/", listener.local_addr()?.port()).parse()?;
     let mut relay = RelayConfig::new(SocketAddr::new(addr.ip(), 0));
-    relay.tls = Some(iroh_relay::server::TlsConfig::new(
-        addr,
+    relay.relay_urls = Some(RelayUrls::new([url])?);
+    relay.tls = Some(iroh_relay::server::TlsConfig::from_https_listener(
+        listener,
         iroh_relay::server::CertConfig::Manual { server_config: tls },
-    ));
+    )?);
     let mut config = ServerConfig::default();
     config.relay = Some(relay);
     let server = Server::spawn(config).await?;

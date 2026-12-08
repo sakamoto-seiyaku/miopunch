@@ -1077,7 +1077,23 @@ impl ConnectionCoordinator {
         attempt: &AttemptContext,
         wire_alpn: &[u8],
         control_only: bool,
+        log: AttemptLog,
+    ) -> Result<QualifiedRoute, ContactDialFailure> {
+        self.dial_with_caller_deadline(
+            target, purpose, attempt, wire_alpn, control_only, log, attempt.deadline,
+        )
+        .await
+    }
+
+    async fn dial_with_caller_deadline(
+        &self,
+        target: iroh::EndpointAddr,
+        purpose: SessionPurpose,
+        attempt: &AttemptContext,
+        wire_alpn: &[u8],
+        control_only: bool,
         mut log: AttemptLog,
+        caller_deadline: n0_future::time::Instant,
     ) -> Result<QualifiedRoute, ContactDialFailure> {
         if SessionPurpose::from_alpn(wire_alpn) != Some(purpose) {
             return Err(ContactDialFailure::Terminal(
@@ -1117,7 +1133,9 @@ impl ConnectionCoordinator {
         }));
         use iroh::endpoint::{ConnectWithOptsError, ConnectingError};
         let mut options = iroh::endpoint::ConnectOptions::new()
-            .with_caller_deadline(attempt.deadline)
+            // Route scheduling can use a shorter share, while the connection
+            // retains the caller's original absolute deadline.
+            .with_caller_deadline(caller_deadline)
             .with_attempt_cancellation(attempt.cancellation.clone())
             .with_diagnostic_dial(log.local_id, phase.id());
         if wire_alpn == crate::clipboard::CLIPBOARD_ALPNS[0] {
@@ -1243,6 +1261,7 @@ impl ConnectionCoordinator {
         wire_alpn: &[u8],
         control_only: bool,
         log: AttemptLog,
+        caller_deadline: n0_future::time::Instant,
     ) -> Result<QualifiedRoute, ContactDialFailure> {
         let mut last_unavailable = None;
         for (index, route) in routes.iter().enumerate() {
@@ -1258,8 +1277,9 @@ impl ConnectionCoordinator {
             let route_attempt = attempt.child_with_deadline(now + share);
             let cancellation = route_attempt.cancellation.drop_guard_ref();
             let data = iroh::EndpointAddr::new(id).with_addrs([(*route).clone()]);
-            let mut work =
-                Box::pin(self.dial(data, purpose, &route_attempt, wire_alpn, control_only, log));
+            let mut work = Box::pin(self.dial_with_caller_deadline(
+                data, purpose, &route_attempt, wire_alpn, control_only, log, caller_deadline,
+            ));
             match n0_future::time::timeout(share, &mut work).await {
                 Ok(Ok(connection)) => {
                     cancellation.disarm();
@@ -1296,11 +1316,14 @@ impl ConnectionCoordinator {
         wire_alpn: &[u8],
         attempt: &AttemptContext,
         log: AttemptLog,
+        caller_deadline: n0_future::time::Instant,
     ) -> Result<QualifiedRoute, ContactDialFailure> {
         let control_only = purpose == SessionPurpose::ActiveImprovement;
         if routes.len() < 2 {
             return self
-                .dial_ordered_routes(id, &routes, purpose, attempt, wire_alpn, control_only, log)
+                .dial_ordered_routes(
+                    id, &routes, purpose, attempt, wire_alpn, control_only, log, caller_deadline,
+                )
                 .await;
         }
         // Stagger two lanes. Each lane reserves time for its later candidates,
@@ -1328,6 +1351,7 @@ impl ConnectionCoordinator {
             wire_alpn,
             control_only,
             log,
+            caller_deadline,
         ));
         let backup = Box::pin(async {
             n0_future::time::sleep(delay).await;
@@ -1339,6 +1363,7 @@ impl ConnectionCoordinator {
                 wire_alpn,
                 control_only,
                 log,
+                caller_deadline,
             )
             .await
         });
@@ -1455,6 +1480,7 @@ impl ConnectionCoordinator {
                 .ok_or(ContactDialFailure::Terminal(ConnectError::ProtocolUnsupported))?;
         // The caller clock classifies cancellation/deadline as terminal while
         // the route result retains the existing reachability classification.
+        let caller_deadline = attempt.deadline;
         let qualified = attempt.run(async {
             let routes = async {
                 #[allow(unused_mut)]
@@ -1548,6 +1574,7 @@ impl ConnectionCoordinator {
                             wire_alpn,
                             control_only,
                             log,
+                            caller_deadline,
                         )
                         .await
                     };
@@ -1623,6 +1650,7 @@ impl ConnectionCoordinator {
                                 wire_alpn,
                                 route_attempt,
                                 log,
+                                caller_deadline,
                             )
                             .await;
                     }
@@ -1644,6 +1672,7 @@ impl ConnectionCoordinator {
                                     wire_alpn,
                                     route_attempt,
                                     log,
+                                    caller_deadline,
                                 )
                                 .await;
                             match &result {
@@ -1728,13 +1757,14 @@ impl ConnectionCoordinator {
                                     &stage_attempt,
                                     later_routes,
                                     |route_attempt| async move {
-                                        self.dial(
+                                        self.dial_with_caller_deadline(
                                             member,
                                             purpose,
                                             &route_attempt,
                                             wire_alpn,
                                             control_only,
                                             log,
+                                            caller_deadline,
                                         )
                                         .await
                                     },
@@ -1767,13 +1797,14 @@ impl ConnectionCoordinator {
                         &attempt,
                         later_after_public,
                         |stage_attempt| async move {
-                            self.dial(
+                            self.dial_with_caller_deadline(
                                 public_contact,
                                 purpose,
                                 &stage_attempt,
                                 wire_alpn,
                                 control_only,
                                 log,
+                                caller_deadline,
                             )
                             .await
                         },
@@ -1796,6 +1827,7 @@ impl ConnectionCoordinator {
                                 wire_alpn,
                                 control_only,
                                 log,
+                                caller_deadline,
                             )
                             .await
                         })
@@ -2279,6 +2311,31 @@ pub async fn prepare_control_session<
 ) -> io::Result<PreparedAdmission> {
     let purpose = SessionPurpose::from_alpn(connection.alpn())
         .ok_or_else(|| ControlFailure::ProtocolUnsupported.into_io())?;
+    prepare_control_session_for_purpose(endpoint, connection, adapter, purpose).await
+}
+
+/// Prepare a registered member protocol whose initial route is signaling-only.
+#[doc(hidden)]
+pub async fn prepare_registered_member_session<
+    C: AuthenticatedControl + ?Sized,
+    A: MemberPathAdapter<C>,
+>(
+    endpoint: Option<&Endpoint>,
+    connection: &C,
+    adapter: &A,
+) -> io::Result<PreparedAdmission> {
+    prepare_control_session_for_purpose(endpoint, connection, adapter, SessionPurpose::MemberBusiness).await
+}
+
+async fn prepare_control_session_for_purpose<
+    C: AuthenticatedControl + ?Sized,
+    A: MemberPathAdapter<C>,
+>(
+    endpoint: Option<&Endpoint>,
+    connection: &C,
+    adapter: &A,
+    purpose: SessionPurpose,
+) -> io::Result<PreparedAdmission> {
     if purpose != SessionPurpose::MemberBusiness && connection.caller_deadline().is_none() {
         return Err(ControlFailure::InvalidControl.into_io());
     }

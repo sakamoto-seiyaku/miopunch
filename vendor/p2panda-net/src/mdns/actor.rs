@@ -13,7 +13,7 @@ use crate::addrs::{AuthenticatedTransportInfo, NodeInfo, NodeTransportInfo, Tran
 use crate::iroh_endpoint::Endpoint;
 use crate::iroh_endpoint::user_data::UserDataTransportInfo;
 use crate::iroh_mdns::MdnsDiscoveryMode;
-use crate::mdns_lookup::{DiscoveryEvent, MdnsAddressLookup};
+use miocube_mdns::{DiscoveryEvent, MdnsAddressLookup};
 use crate::utils::{from_verifying_key, to_verifying_key};
 use crate::{NetworkId, NodeId};
 

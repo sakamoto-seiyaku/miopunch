@@ -15,20 +15,10 @@ base. The MioCube fork retains:
 - Public bounded discovery backoff configuration and the test-only listener
   port range `20000..30000`.
 
-## Temporary iroh compatibility and forward delta
+## Transport compatibility
 
-Upstream 0.8.2 requests `iroh`/`iroh-base` 1.5, `iroh-gossip` 0.103 and
-`iroh-mdns-address-lookup` 0.6.1. This worktree retains the forked iroh 1.2,
-so the manifest instead uses iroh/iroh-base 1.2, gossip 0.101 and mDNS 0.5.
-For a later upgrade to an iroh 1.6 fork, the compatibility delta is:
-
-1. Raise those four dependency versions to the selected 1.6-compatible set
-   (iroh/iroh-base 1.6, gossip 0.103, mDNS 0.6.1).
-2. Restore the upstream 0.103 gossip type imports in
-   `src/gossip/actors/{joiner,receiver,sender,session,manager}.rs`.
-3. Restore the upstream 0.103 `MembershipConfig` and `BroadcastConfig` aliases
-   in `src/gossip/config.rs`.
-
-The restricted endpoint/builder types and context-aware endpoint hook are
-MioCube iroh fork APIs, not upstream iroh APIs. They must first be ported to the
-chosen 1.6 fork; dependency and import changes alone cannot replace them.
+The fork uses iroh/iroh-base 1.6.0 and retains gossip 0.101 compatibility.
+The `iroh_mdns` API is implemented by `src/mdns/` and shares MioCube's
+`miocube-mdns` lookup with the native application. The mDNS service name is
+scoped by the p2panda network ID. The endpoint and context-aware hook APIs
+remain MioCube iroh fork extensions.

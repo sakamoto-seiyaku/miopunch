@@ -23,6 +23,24 @@ upstream 1.6.0 dependency versions, with the MioCube test-hook feature retained.
 The root, browser probe, native tools, onboarding platform, and p2panda manifests
 use the aligned 1.6.0 iroh and noq dependencies. Both workspace lockfiles include
 the patched noq 1.6.0, netwatch 0.20.3, and portmapper 0.20.3 forks. The upstream
-1.6.0 example and patchbay test additions are included. Standalone tests use the
-sibling dependency patches in `vendor/iroh/Cargo.toml`; their temporary
-`vendor/iroh/Cargo.lock` must be removed after the test.
+1.6.0 example and patchbay test additions are included. The iroh library tests
+run as a root workspace member using the root patches and lockfile.
+The dynamic-relay online test allows five seconds for its real network report,
+matching the neighboring relay test on hosts with many interfaces.
+Relay sends retain the initial QUIC datagram while a route is resolved or a
+bounded relay queue is full. Noq buffers at most one transmit per blocked path;
+route-specific reservations are released on cancellation without blocking other
+paths or retaining capacity on an abandoned bootstrap route.
+
+Restricted admission reports a missing or retired qualification path as the existing `noq::ClosedPath` error. A caller can retry another permitted live path while still requiring a fresh acknowledgment.
+
+An owned tentative path survives ordinary secondary-path pruning until its
+validator releases or commits it; explicit permission revocation still closes
+it. A deferred TCP traversal retries promptly without consuming the cooldown
+for an actual observation, including when a peer changes network generation.
+A suspect data path no longer cancels ordinary TCP traversal while original
+control can still progress. Separate-contact TCP repair preempts ordinary
+traversal and waits for its physical work to release before taking over.
+A confirmed relay connection failure releases its candidate slot promptly,
+while retries stay inside the original validation window with bounded backoff.
+Other permitted candidates can advance without losing transient relay recovery.

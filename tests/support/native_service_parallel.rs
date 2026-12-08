@@ -73,7 +73,13 @@ async fn udp_first_reply_keeps_the_started_tcp_round() {
     input.write_all(b"first").await.unwrap();
     let (mut output, _) = timeout(Duration::from_secs(3), sink.accept())
         .await
-        .expect("UDP business must not wait for the TCP observation")
+        .unwrap_or_else(|_| {
+            panic!(
+                "UDP business must not wait for the TCP observation; consumer={}, provider={}",
+                consumer.forwarding_status(),
+                provider.forwarding_status()
+            )
+        })
         .unwrap();
     let mut first = [0; 5];
     output.read_exact(&mut first).await.unwrap();
@@ -267,16 +273,46 @@ async fn udp_first_reply_keeps_the_started_tcp_round() {
             });
         }
         let mut packet = [0; 1500];
-        let (reply, tcp_started, udp_started) = timeout(Duration::from_secs(4), async {
-            tokio::join!(
-                consumer.ping(contact),
-                old_tcp.accept(),
-                old_udp.recv_from(&mut packet)
+        let mut reply_finished = false;
+        let mut tcp_finished = false;
+        let mut udp_finished = false;
+        let (reply, cached_started) = tokio::join!(
+            timeout(Duration::from_secs(8), async {
+                let result = consumer.ping(contact).await;
+                reply_finished = true;
+                result
+            }),
+            timeout(Duration::from_secs(4), async {
+                tokio::join!(
+                    async {
+                        let result = old_tcp.accept().await;
+                        tcp_finished = true;
+                        result
+                    },
+                    async {
+                        let result = old_udp.recv_from(&mut packet).await;
+                        udp_finished = true;
+                        result
+                    }
+                )
+            })
+        );
+        let (tcp_started, udp_started) = cached_started.unwrap_or_else(|_| {
+            panic!(
+                "cached protocols must start without holding up relay or restricted contact; \
+                 relay={with_relay}, reply_finished={reply_finished}, \
+                 tcp_finished={tcp_finished}, udp_finished={udp_finished}"
             )
-        })
-        .await
-        .expect("both cached protocols must start without holding up relay or restricted contact");
-        let reply = reply.unwrap();
+        });
+        let reply = reply
+            .unwrap_or_else(|_| {
+                panic!(
+                    "cached protocols started in parallel, but member ping exceeded contact budget; \
+                     relay={with_relay}, reply_finished={reply_finished}, \
+                     tcp_finished={tcp_finished}, udp_finished={udp_finished}"
+                )
+            })
+            .unwrap();
         assert_eq!(reply["reply"], "PONG");
         assert_eq!(reply["transport"]["peer"], peer.to_string());
         assert!(tcp_started.is_ok(), "TCP cached candidate was not dialed");

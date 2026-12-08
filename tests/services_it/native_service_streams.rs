@@ -659,6 +659,22 @@ impl NativeStreamCut {
         }
     }
 
+    #[cfg(not(all(target_os = "linux", feature = "nat-lab-test-hooks")))]
+    async fn hold_only_original_path(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let original = serde_json::from_value(self.before[0]["initial_data_path"].clone()).unwrap();
+        self.pair
+            .consumer
+            .test_hold_member_transport_paths(
+                self.pair.provider.address().id,
+                vec![original],
+                released.clone(),
+            )
+            .await
+            .unwrap();
+        released
+    }
+
     async fn learn_contact(&self, side: usize) {
         let peers = [&self.pair.consumer, &self.pair.provider];
         let reply = peers[side].ping(self.contact[side].clone()).await.unwrap();
@@ -708,6 +724,37 @@ fn selected_path(transport: &serde_json::Value) -> Option<&serde_json::Value> {
 }
 
 #[tokio::test]
+async fn unsplit_forwarding_requeues_frames_when_an_old_path_stalls_after_switch() {
+    let mut cut = NativeStreamCut::new().await;
+    cut.learn_contact(0).await;
+    cut.proxy.cancel();
+    sequence_reply(&mut cut.sender, &mut cut.receiver, 2).await;
+    let repaired = timeout(IO, async {
+        loop {
+            let status = cut.status();
+            if status.iter().zip(&cut.before).all(|(now, before)| {
+                replacement_on_selected_binding(now, before).is_some()
+            }) {
+                break status;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both ends select and confirm a replacement binding");
+    for (now, before) in repaired.iter().zip(&cut.before) {
+        assert_eq!(now["connection"], before["connection"]);
+        assert_eq!(now["stream"], before["stream"]);
+    }
+    assert_ne!(
+        selected_path(&repaired[0]).unwrap()["remote"],
+        cut.before[0]["paths"][0]["remote"]
+    );
+    sequence_reply(&mut cut.sender, &mut cut.receiver, 3).await;
+    cut.close().await;
+}
+
+#[tokio::test]
 async fn restricted_contact_repairs_the_live_native_forwarding_stream() {
     #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
     if native_cut_namespace("restricted_contact_repairs_the_live_native_forwarding_stream") {
@@ -717,6 +764,8 @@ async fn restricted_contact_repairs_the_live_native_forwarding_stream() {
     let mqtt_before = cut.broker.datagram_publishes();
     let dials_before = cut.independent_dials(0);
     let reverse_dials_before = cut.independent_dials(1);
+    #[cfg(not(all(target_os = "linux", feature = "nat-lab-test-hooks")))]
+    let release_direct = cut.hold_only_original_path().await;
     cut.learn_contact(0).await;
     #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
     let direct = cut.block_direct_tcp();
@@ -740,7 +789,18 @@ async fn restricted_contact_repairs_the_live_native_forwarding_stream() {
         );
     }
     #[cfg(not(all(target_os = "linux", feature = "nat-lab-test-hooks")))]
-    sequence_reply(&mut cut.sender, &mut cut.receiver, 2).await;
+    {
+        let iroh::TransportAddr::Custom(route) = cut.contact[0].addrs.first().unwrap() else {
+            unreachable!("fixture uses an MQTT contact");
+        };
+        tokio::join!(
+            sequence_reply(&mut cut.sender, &mut cut.receiver, 2),
+            async {
+                wait_until(|| cut.broker.initial_dials_to(route) > dials_before).await;
+                release_direct.store(true, std::sync::atomic::Ordering::Release);
+            },
+        );
+    }
     let first_reply = started.elapsed();
     assert!(cut.broker.datagram_publishes() > mqtt_before);
     assert_eq!(cut.independent_dials(0), dials_before + 1);
@@ -915,6 +975,8 @@ async fn membership_revocation_closes_the_original_even_when_path_repair_has_sta
         return;
     }
     let mut cut = NativeStreamCut::new().await;
+    #[cfg(not(all(target_os = "linux", feature = "nat-lab-test-hooks")))]
+    let release_direct = cut.hold_only_original_path().await;
     cut.learn_contact(0).await;
     cut.broker.mute_datagrams();
     let initial = cut.broker.datagram_publishes();
@@ -946,6 +1008,8 @@ async fn membership_revocation_closes_the_original_even_when_path_repair_has_sta
             .unwrap()["effective_locally"],
         true
     );
+    #[cfg(not(all(target_os = "linux", feature = "nat-lab-test-hooks")))]
+    release_direct.store(true, std::sync::atomic::Ordering::Release);
     cut.broker.unmute_datagrams();
     let mut bytes = [0; 8];
     assert_eq!(
@@ -1085,13 +1149,16 @@ async fn verify_first_forward_reply(
                         transport["initial_data_path"]["Ip"].is_string(),
                         "{side}: {status}"
                     );
+                    // The initial qualified path may already have handed off to a
+                    // different verified UDP path by the time the stream arrives.
                     assert!(
                         transport["paths"]
                             .as_array()
                             .unwrap()
                             .iter()
                             .any(|path| path["selected"] == true
-                                && path["remote"] == transport["initial_data_path"]),
+                                && path["remote"]["Ip"].is_string()
+                                && path["last_ack_age_ms"].is_number()),
                         "{side}: {status}"
                     );
                     eprintln!("MIO148 {side} {transport}");

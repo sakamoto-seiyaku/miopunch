@@ -573,10 +573,12 @@ impl EndpointAdmission for MissingDataPath {
         if connection.recv_control().await? != b"authorized-control" {
             return Err(io::Error::other("incorrect control proof"));
         }
-        connection
+        let error = connection
             .qualify_data_path(iroh::endpoint::PathId::MAX, Vec::new())
             .await
-            .map(AdmissionOutcome::Accept)
+            .expect_err("a missing path cannot be qualified");
+        assert!(error.get_ref().is_some_and(|error| error.is::<noq_proto::ClosedPath>()));
+        Err(error)
     }
     fn is_current(&self, _connection: &ControlConnection) -> bool {
         true

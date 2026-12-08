@@ -2,6 +2,7 @@
 //! sources and saves; a successful receipt is emitted only after `save` returns.
 
 pub use miocube_types::files::{FileError, FileReceipt};
+use miocube_types::host_ipc::{FileStateDto, FileTaskStatusDto};
 
 use std::{
     collections::VecDeque,
@@ -1682,6 +1683,90 @@ impl FileTaskStatus {
             self.local_path.as_deref()
         } else {
             None
+        }
+    }
+}
+
+impl From<FileState> for FileStateDto {
+    fn from(state: FileState) -> Self {
+        match state {
+            FileState::AwaitingApproval => Self::AwaitingApproval,
+            FileState::Preparing => Self::Preparing,
+            FileState::Transferring => Self::Transferring,
+            FileState::Interrupted => Self::Interrupted,
+            FileState::Paused => Self::Paused,
+            FileState::Saving => Self::Saving,
+            FileState::CheckingResult => Self::CheckingResult,
+            FileState::Cancelling => Self::Cancelling,
+            FileState::Complete => Self::Complete,
+            FileState::NotSent => Self::NotSent,
+            FileState::ResultUnconfirmed => Self::ResultUnconfirmed,
+            FileState::Failed => Self::Failed,
+            FileState::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+impl From<FileStateDto> for FileState {
+    fn from(dto: FileStateDto) -> Self {
+        match dto {
+            FileStateDto::AwaitingApproval => Self::AwaitingApproval,
+            FileStateDto::Preparing => Self::Preparing,
+            FileStateDto::Transferring => Self::Transferring,
+            FileStateDto::Interrupted => Self::Interrupted,
+            FileStateDto::Paused => Self::Paused,
+            FileStateDto::Saving => Self::Saving,
+            FileStateDto::CheckingResult => Self::CheckingResult,
+            FileStateDto::Cancelling => Self::Cancelling,
+            FileStateDto::Complete => Self::Complete,
+            FileStateDto::NotSent => Self::NotSent,
+            FileStateDto::ResultUnconfirmed => Self::ResultUnconfirmed,
+            FileStateDto::Failed => Self::Failed,
+            FileStateDto::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+impl From<&FileTaskStatus> for FileTaskStatusDto {
+    fn from(task: &FileTaskStatus) -> Self {
+        Self {
+            id: task.id.clone(),
+            direction: task.direction.clone(),
+            peer: task.peer.clone(),
+            name: task.name.clone(),
+            directory: task.directory,
+            size: task.size,
+            bytes: task.bytes,
+            state: task.state.into(),
+            attempts: task.attempts,
+            resumed_bytes: task.resumed_bytes,
+            receipt: task.receipt.clone(),
+            local_path: task.local_path.clone(),
+            error: task.error,
+            can_check_saved: task.can_check_saved,
+            transport: task.transport.clone(),
+        }
+    }
+}
+
+impl From<FileTaskStatusDto> for FileTaskStatus {
+    fn from(dto: FileTaskStatusDto) -> Self {
+        Self {
+            id: dto.id,
+            direction: dto.direction,
+            peer: dto.peer,
+            name: dto.name,
+            directory: dto.directory,
+            size: dto.size,
+            bytes: dto.bytes,
+            state: dto.state.into(),
+            attempts: dto.attempts,
+            resumed_bytes: dto.resumed_bytes,
+            receipt: dto.receipt,
+            local_path: dto.local_path,
+            error: dto.error,
+            can_check_saved: dto.can_check_saved,
+            transport: dto.transport,
         }
     }
 }

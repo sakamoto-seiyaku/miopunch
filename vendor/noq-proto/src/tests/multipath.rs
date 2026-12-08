@@ -4051,6 +4051,48 @@ fn assert_backup_ping_ack_on_backup(pair: &mut ConnPair, backup: PathId, incomin
 }
 
 #[test]
+fn unqualified_backup_allows_fresh_probes_without_application_data() -> TestResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let _guard = subscribe();
+    let (mut pair, backup) = backup_ack_pair();
+    let allowed = Arc::new(AtomicBool::new(false));
+    for side in [Client, Server] {
+        let binding = pair.network_path(side, backup)?;
+        let allowed = allowed.clone();
+        pair.conn_mut(side)
+            .restrict_application_data_paths(move |path| path != binding || allowed.load(Ordering::SeqCst));
+    }
+    let client_before = pair.path_stats(Client, backup).unwrap();
+    let server_before = pair.path_stats(Server, backup).unwrap();
+    let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+    pair.send_stream(Client, stream)
+        .set_affinity(StreamAffinity::Sticky(backup))?;
+    pair.send_stream(Client, stream).write(b"pending business")?;
+    pair.send_stream(Client, stream).finish()?;
+    let client_probe = pair.conn_mut(Client).start_path_probe(backup)?;
+    let server_probe = pair.conn_mut(Server).start_path_probe(backup)?;
+    pair.drive();
+    assert!(pair.conn(Client).path_probe_acknowledged(backup, client_probe)?);
+    assert!(pair.conn(Server).path_probe_acknowledged(backup, server_probe)?);
+    for (side, before) in [(Client, client_before), (Server, server_before)] {
+        let after = pair.path_stats(side, backup).unwrap();
+        assert!(after.frame_rx.path_acks > before.frame_rx.path_acks);
+        assert_eq!(after.frame_tx.stream, before.frame_tx.stream);
+        assert_eq!(after.frame_tx.datagram, before.frame_tx.datagram);
+    }
+    assert_eq!(pair.streams(Server).accept(Dir::Uni), None);
+    allowed.store(true, Ordering::SeqCst);
+    pair.drive();
+    assert_eq!(pair.streams(Server).accept(Dir::Uni), Some(stream));
+    let mut received = pair.recv_stream(Server, stream);
+    let mut chunks = received.read(true)?;
+    assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == b"pending business"[..]);
+    let _ = chunks.finalize();
+    Ok(())
+}
+
+#[test]
 fn backup_returns_fresh_probe_acks_with_blackholed_available_primary_without_data() -> TestResult {
     let _guard = subscribe();
     let (mut pair, backup) = backup_ack_pair();

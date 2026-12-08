@@ -1185,18 +1185,32 @@ impl Sender {
 
 impl noq::UdpSender for Sender {
     fn cancel_pending(self: Pin<&mut Self>, path: noq::FourTuple) {
-        let MultipathMappedAddr::Custom(mapped) = MultipathMappedAddr::from(path.remote()) else {
-            return;
-        };
-        let Some(remote) = self.sock.mapped_addrs.custom_addrs.lookup(&mapped) else {
-            return;
-        };
-        let local = path
-            .local_ip()
-            .and_then(|ip| CustomMappedAddr::try_from(ip).ok())
-            .and_then(|mapped| self.sock.mapped_addrs.custom_addrs.lookup(&mapped));
-        self.sender
-            .cancel_pending(&FourTuple::Custom { remote, local });
+        match MultipathMappedAddr::from(path.remote()) {
+            MultipathMappedAddr::Custom(mapped) => {
+                let Some(remote) = self.sock.mapped_addrs.custom_addrs.lookup(&mapped) else {
+                    return;
+                };
+                let local = path
+                    .local_ip()
+                    .and_then(|ip| CustomMappedAddr::try_from(ip).ok())
+                    .and_then(|mapped| self.sock.mapped_addrs.custom_addrs.lookup(&mapped));
+                self.project()
+                    .sender
+                    .get_mut()
+                    .cancel_pending(&FourTuple::Custom { remote, local });
+            }
+            MultipathMappedAddr::Relay(mapped) => {
+                let Some((url, endpoint_id)) = self.sock.mapped_addrs.relay_addrs.lookup(&mapped)
+                else {
+                    return;
+                };
+                self.project()
+                    .sender
+                    .get_mut()
+                    .cancel_pending(&FourTuple::Relay { url, endpoint_id });
+            }
+            _ => {}
+        }
     }
 
     fn supports_local_socket(&self, socket: noq::LocalSocketId) -> bool {
@@ -1452,7 +1466,7 @@ mod tests {
 
     #[cfg(all(not(wasm_browser), with_crypto_provider))]
     #[tokio::test]
-    async fn dropped_relay_transmit_releases_send_queue_slot() {
+    async fn relay_pending_preserves_first_transmit_and_cancelled_queue_slot() {
         use futures_util::StreamExt;
         use noq::UdpSender as _;
 
@@ -1482,10 +1496,6 @@ mod tests {
             })
         });
         let relay_url: RelayUrl = "https://relay.example.invalid".parse().unwrap();
-        let path = FourTuple::Relay {
-            url: relay_url.clone(),
-            endpoint_id: endpoint.id(),
-        };
         let transmit = noq_udp::Transmit {
             destination: sock
                 .mapped_addrs
@@ -1498,40 +1508,46 @@ mod tests {
             src_ip: None,
         };
 
-        let packet = Transmit::new(transmit.contents, None);
-        // Resolve both routes through the lower-level sender: the outer sender
-        // deliberately drops a datagram while its route is being resolved.
+        // The first datagram must survive route lookup without waiting for a
+        // QUIC loss timeout. Noq retains and retries it on the registered wake.
         for sender in [&mut active, &mut idle] {
+            let waker = futures_util::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(sender.as_mut().poll_send(&transmit, &mut cx).is_pending());
             tokio::time::timeout(
-                Duration::from_secs(5),
-                std::future::poll_fn(|cx| {
-                    Pin::new(&mut sender.as_mut().get_mut().sender).poll_send(cx, &path, &packet)
-                }),
+                Duration::from_secs(1),
+                std::future::poll_fn(|cx| sender.as_mut().poll_send(&transmit, cx)),
             )
             .await
-            .expect("route did not resolve")
+            .expect("first relay datagram was not submitted")
             .unwrap();
-            tokio::time::timeout(Duration::from_secs(5), relay_receiver.next())
+            tokio::time::timeout(Duration::from_secs(1), relay_receiver.next())
                 .await
-                .expect("route warm-up datagram was not queued")
+                .expect("first relay datagram was not queued")
                 .unwrap();
         }
-        // The idle sender drops its packet when the shared queue is full. It
-        // must not keep the next slot even while that sender remains alive.
+        // A cancelled pending sender must not keep the next shared queue slot
+        // even while its connection and sender remain alive.
         std::future::poll_fn(|cx| active.as_mut().poll_send(&transmit, cx))
             .await
             .unwrap();
-        std::future::poll_fn(|cx| idle.as_mut().poll_send(&transmit, cx))
-            .await
-            .unwrap();
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(idle.as_mut().poll_send(&transmit, &mut cx).is_pending());
         relay_receiver.next().await.unwrap();
         tokio::task::yield_now().await;
-        std::future::poll_fn(|cx| active.as_mut().poll_send(&transmit, cx))
+        idle.as_mut()
+            .cancel_pending(noq::FourTuple::from_remote(transmit.destination));
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            std::future::poll_fn(|cx| active.as_mut().poll_send(&transmit, cx)),
+        )
+        .await
+        .expect("the cancelled sender kept the only send queue slot")
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), relay_receiver.next())
             .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), relay_receiver.next())
-            .await
-            .expect("the idle sender kept the only send queue slot")
+            .expect("active sender did not queue its datagram")
             .unwrap();
         endpoint.close().await;
     }

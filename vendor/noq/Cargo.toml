@@ -356,7 +356,3 @@ unreachable_pub = "warn"
 level = "warn"
 priority = 0
 check-cfg = ["cfg(fuzzing)"]
-
-# Standalone builds must use the companion fork, as the root workspace does.
-[patch.crates-io]
-noq-proto = { path = "../noq-proto" }

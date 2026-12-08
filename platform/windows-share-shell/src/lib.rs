@@ -29,9 +29,7 @@ use windows::Win32::{
 };
 pub use windows::core::*;
 
-#[path = "../../nsh-onboarding/src/windows_share_ipc.rs"]
-#[allow(dead_code)]
-mod ipc;
+use miocube_share_ipc as ipc;
 
 const CLSID: GUID = GUID::from_u128(0xd2c58f67_6b8f_4a36_b346_8d05b9152d70);
 static OBJECTS: AtomicI32 = AtomicI32::new(0);

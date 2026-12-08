@@ -4303,7 +4303,8 @@ mod tests {
         let (relay_map, relay_url, _relay_server_guard) = run_relay_server().await?;
         ep.insert_relay(relay_url.clone(), relay_map.get(&relay_url).unwrap())
             .await;
-        let res = tokio::time::timeout(Duration::from_millis(1000), ep.online()).await;
+        // A network report can take longer on hosts with many interfaces.
+        let res = tokio::time::timeout(Duration::from_secs(5), ep.online()).await;
         assert!(res.is_ok());
 
         // online should still return after endpoint close, if the endpoint was last online

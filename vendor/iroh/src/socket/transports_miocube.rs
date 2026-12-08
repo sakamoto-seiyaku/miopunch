@@ -32,11 +32,41 @@ impl Transports {
 }
 
 impl TransportsSender {
-    pub(crate) fn cancel_pending(&self, network_path: &FourTuple) {
-        if let FourTuple::Custom { remote, local } = network_path {
-            for (sender, _) in &self.custom {
-                sender.cancel_pending(remote, local.as_ref());
+    /// A relay is unavailable only after every matching transport reports failure.
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn wait_relay_unavailable(
+        &self,
+        url: RelayUrl,
+        endpoint: EndpointId,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let matching: Vec<_> = self.relay.iter()
+            .filter(|sender| sender.is_valid_send_addr(&url, &endpoint))
+            .cloned()
+            .collect();
+        async move {
+            if matching.is_empty() {
+                std::future::pending::<()>().await;
             }
+            futures_util::future::join_all(matching.iter().map(|sender| {
+                sender.wait_unavailable(url.clone(), endpoint)
+            })).await;
+        }
+    }
+
+    pub(crate) fn cancel_pending(&mut self, network_path: &FourTuple) {
+        match network_path {
+            FourTuple::Custom { remote, local } => {
+                for (sender, _) in &self.custom {
+                    sender.cancel_pending(remote, local.as_ref());
+                }
+            }
+            FourTuple::Relay { url, endpoint_id } => {
+                for sender in &mut self.relay {
+                    sender.cancel_pending_send(url, *endpoint_id, false);
+                    sender.cancel_pending_send(url, *endpoint_id, true);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -270,15 +300,20 @@ impl TransportsSender {
         exact: Option<Arc<RelayBootstrap>>,
     ) -> Poll<io::Result<()>> {
         let mut has_sender = false;
-        for sender in self
-            .relay
-            .iter_mut()
-            .filter(|s| s.is_valid_send_addr(url, &endpoint_id))
-        {
+        for index in 0..self.relay.len() {
+            let sender = &mut self.relay[index];
+            if !sender.is_valid_send_addr(url, &endpoint_id) {
+                continue;
+            }
             has_sender = true;
             if let Poll::Ready(result) =
                 sender.poll_send(cx, url.clone(), endpoint_id, transmit, exact.clone())
             {
+                for (other_index, other) in self.relay.iter_mut().enumerate() {
+                    if other_index != index {
+                        other.cancel_pending_send(url, endpoint_id, exact.is_some());
+                    }
+                }
                 return Poll::Ready(result);
             }
         }
@@ -289,16 +324,6 @@ impl TransportsSender {
         }
     }
 
-    fn cancel_dropped_relay_send(
-        mut self: Pin<&mut Self>,
-        url: &RelayUrl,
-        endpoint_id: EndpointId,
-        exact: bool,
-    ) {
-        for sender in &mut self.relay {
-            sender.cancel_dropped_send(url, endpoint_id, exact);
-        }
-    }
 }
 
 impl Transport {
@@ -559,7 +584,6 @@ impl Sender {
             .map(|route| route.route.clone());
         #[cfg(wasm_browser)]
         let exact = None;
-        let exact_route = exact.is_some();
         let mut this = self.project();
 
         let sent = if exact.is_some()
@@ -602,17 +626,8 @@ impl Sender {
                 debug!(dst=%network_path, "dropped transmit: {err:#}");
                 Poll::Ready(Ok(()))
             }
-            Poll::Pending if matches!(network_path, FourTuple::Relay { .. }) => {
-                // A full dispatch queue must not block sends to other paths.
-                // QUIC will retransmit the dropped relay datagram.
-                if let FourTuple::Relay { url, endpoint_id } = &network_path {
-                    this.sender
-                        .as_mut()
-                        .cancel_dropped_relay_send(url, *endpoint_id, exact_route);
-                }
-                trace!(dst = %network_path, "relay dispatch pending, dropped transmit");
-                Poll::Ready(Ok(()))
-            }
+            // Noq keeps the original packet per blocked path and can still
+            // drive unrelated paths while this relay becomes writable.
             Poll::Pending => Poll::Pending,
         }
     }
@@ -661,6 +676,7 @@ impl<'a> Transmit<'a> {
     }
 }
 
+#[cfg_attr(not(feature = "unstable-custom-transports"), allow(unreachable_pub))]
 impl FourTuple {
     /// Returns `true` if this is a custom transport path.
     pub fn is_custom(&self) -> bool {

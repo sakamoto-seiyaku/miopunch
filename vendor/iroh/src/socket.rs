@@ -1002,6 +1002,12 @@ impl EndpointInner {
         let (actor_sender, actor_receiver) = mpsc::channel(256);
 
         #[cfg(not(wasm_browser))]
+        let has_ipv4_transport = transports
+            .ip_bind_addrs()
+            .into_iter()
+            .any(|addr| addr.is_ipv4());
+
+        #[cfg(not(wasm_browser))]
         let has_ipv6_transport = transports
             .ip_bind_addrs()
             .into_iter()
@@ -1128,7 +1134,7 @@ impl EndpointInner {
             // because all outgoing packets to IP destinations would be dropped.
             let qad_config = has_ip_transports.then(|| QuicConfig {
                 client: qad_client.clone(),
-                ipv4: true,
+                ipv4: has_ipv4_transport,
                 ipv6: has_ipv6_transport,
             });
             net_report::Options::new(tls_config.clone())
@@ -1782,7 +1788,7 @@ impl Actor {
         let state = self.local_interfaces_watcher.get();
 
         if self.sock.relay_map.is_empty() {
-            // Reports don't run if rleays aren't available, so inject a default one.
+            // Notify transports immediately when no data relay is available.
             self.transports_network_change
                 .on_network_change(&net_report::Report::default());
         }
@@ -1796,7 +1802,11 @@ impl Actor {
                 // without waiting for net_report. Also reset the periodic timer.
                 self.update_direct_addresses(None);
                 self.periodic_re_stun_timer = new_re_stun_timer(true);
-                return; // Skip schedule_run since we handled it directly
+                // Observation servers are independent of data relays. Keep
+                // probing them even when no relay is permitted for data.
+                if self.direct_addr_update_state.observation_servers.is_empty() {
+                    return;
+                }
             }
         }
 

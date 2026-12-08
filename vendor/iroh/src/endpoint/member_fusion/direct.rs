@@ -29,18 +29,62 @@ const MAX_DIRECT_ADDRESS: usize = 32;
 const MAX_OFFER_ADDRESS: usize = 64;
 const EXCHANGE_LIMIT: Duration = Duration::from_secs(6);
 const VALIDATION_LIMIT: Duration = Duration::from_secs(6);
+/// Deferral has not started an observation and should not consume its cooldown.
+const TRAVERSAL_DEFERRED_RETRY_INTERVAL: Duration = Duration::from_millis(333);
 const TRAVERSAL_STATUS: ControlMessageFormat = ControlMessageFormat::Fixed { length: 1 };
 enum PeerOffer {
     Candidate(TransportAddr),
     Traversal,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CandidateResult {
+    Verified,
+    Failed,
+    RelayUnavailable(time::Instant),
+}
+
+struct RelayRetry {
+    deadline: time::Instant,
+    retry_at: time::Instant,
+    failures: u32,
+}
+
 enum CandidateCompletion {
     Address {
         address: TransportAddr,
-        verified: bool,
+        result: CandidateResult,
     },
     Traversal(io::Result<()>),
+}
+
+// A separate-contact TCP repair must take over the physical observation from
+// ordinary traversal. A suspect data path alone is not such a takeover: the
+// original control stream may still be making progress.
+#[derive(Debug, Default)]
+struct TraversalPriority {
+    repairs: watch::Sender<usize>,
+    traversals: tokio::sync::RwLock<()>,
+}
+
+struct RepairGuard<'a>(&'a watch::Sender<usize>);
+
+impl Drop for RepairGuard<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
+
+impl TraversalPriority {
+    fn begin_repair(&self) -> RepairGuard<'_> {
+        self.repairs.send_modify(|count| *count += 1);
+        RepairGuard(&self.repairs)
+    }
+
+    async fn wait_for_repair(&self) {
+        let mut repairs = self.repairs.subscribe();
+        let _ = repairs.wait_for(|count| *count != 0).await;
+    }
 }
 
 #[derive(Debug)]
@@ -56,9 +100,11 @@ pub(in crate::endpoint) struct PathCandidates {
     activity: Arc<super::Activity>,
     last_traversal: Mutex<[Option<(ObservationValidity, time::Instant)>; 2]>,
     healthy_direct: watch::Receiver<bool>,
-    data_failed: Option<watch::Receiver<bool>>,
+    traversal_priority: TraversalPriority,
     #[cfg(feature = "miopunch-test-hooks")]
     pub(super) delay_ready: Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>,
+    #[cfg(feature = "miopunch-test-hooks")]
+    pub(super) relay_failures: std::sync::atomic::AtomicUsize,
 }
 
 impl PathCandidates {
@@ -275,6 +321,7 @@ impl PathCandidates {
         let generation = self.endpoint.inner.family_network_generation(ipv6);
         let yield_standby = self.activity.wait_for_foreground_elsewhere();
         let work = async {
+            let _traversal = self.traversal_priority.traversals.read().await;
             // Physical serialization and pacing happen before the member position.
             // Outgoing work waits for the existing node owner before opening
             // a stream. An incoming attempt never waits while its peer holds
@@ -346,15 +393,8 @@ impl PathCandidates {
             })
             .await?
         };
-        let unavailable = async {
-            if let Some(mut failed) = self.data_failed.clone() {
-                let _ = failed.wait_for(|failed| *failed).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
         tokio::select! { biased;
-            _ = unavailable => Err(io::ErrorKind::NotConnected.into()),
+            _ = self.traversal_priority.wait_for_repair() => Err(io::ErrorKind::WouldBlock.into()),
             _ = yield_standby => Err(io::ErrorKind::WouldBlock.into()),
             result = work => result,
         }
@@ -370,6 +410,9 @@ impl PathCandidates {
         let (budget, _) = self.traversal.ok_or(io::ErrorKind::Unsupported)?;
         let deadline = deadline.min(time::Instant::now() + budget);
         let work = async {
+            let _repair = self.traversal_priority.begin_repair();
+            // Wait until the cancelled ordinary round has released its socket.
+            let _exclusive = self.traversal_priority.traversals.write().await;
             let physical = self
                 .physical_tcp(
                     connection,
@@ -540,7 +583,7 @@ pub(in crate::endpoint) fn watch_path_candidates(
     member_relay: Option<u64>,
     native_relay: bool,
     healthy_direct: watch::Receiver<bool>,
-    data_failed: Option<watch::Receiver<bool>>,
+    _data_failed: Option<watch::Receiver<bool>>,
 ) -> Option<Arc<PathCandidates>> {
     if direct.is_none() && member_relay.is_none() {
         return None;
@@ -570,9 +613,11 @@ pub(in crate::endpoint) fn watch_path_candidates(
         activity: activity.clone(),
         last_traversal: Default::default(),
         healthy_direct,
-        data_failed,
+        traversal_priority: TraversalPriority::default(),
         #[cfg(feature = "miopunch-test-hooks")]
         delay_ready: Mutex::default(),
+        #[cfg(feature = "miopunch-test-hooks")]
+        relay_failures: std::sync::atomic::AtomicUsize::default(),
     });
     tokio::spawn(watch(
         connection,
@@ -692,13 +737,14 @@ async fn watch(
         let mut in_flight_addrs = BTreeSet::new();
         let mut redial_queue = VecDeque::new();
         let mut redial_backoff: HashMap<TransportAddr, (u32, time::Instant)> = HashMap::new();
+        let mut relay_retries: HashMap<TransportAddr, RelayRetry> = HashMap::new();
         let mut in_flight: FuturesUnordered<BoxFuture<'_, CandidateCompletion>> =
             FuturesUnordered::new();
         let mut healthy_direct = candidates.healthy_direct.clone();
         let mut business_activity = candidates.activity.business_activity();
         let mut concurrent_business = candidates.activity.concurrent_business();
         let mut traversal_running = false;
-        let mut traversal_interval = None;
+        let mut traversal_interval: Option<Duration> = None;
         let mut next_traversal = None;
         let mut traversal_failures = 0;
         let mut previously_active = false;
@@ -720,6 +766,7 @@ async fn watch(
                 verified_direct_hints.clear();
                 redial_queue.clear();
                 redial_backoff.clear();
+                relay_retries.clear();
                 traversal_failures = 0;
                 next_traversal = traversal_interval.map(|_| now);
             }
@@ -767,14 +814,44 @@ async fn watch(
                 &mut redial_backoff,
                 &mut attempted,
             );
+            // A refused relay releases its validation slot immediately. Keep
+            // retrying it inside the original six-second validation window so
+            // transient recovery still works while later candidates advance.
+            relay_retries.retain(|address, retry| {
+                (retry.deadline > now || in_flight_addrs.contains(address))
+                    && candidates.permits(address)
+            });
+            if candidates.dialer && has_slot && active
+                && let Some((address, deadline)) = relay_retries.iter()
+                    .filter(|(address, retry)| retry.retry_at <= now && !in_flight_addrs.contains(*address))
+                    .map(|(address, retry)| (address.clone(), retry.deadline))
+                    .next()
+            {
+                attempted.remove(&address);
+                if attempted.insert(address.clone()) {
+                    in_flight_addrs.insert(address.clone());
+                    let original = &connection;
+                    let paths = &candidates;
+                    in_flight.push(
+                        async move {
+                            let result = process_candidate(
+                                original, paths, address.clone(), Some(deadline),
+                            ).await;
+                            CandidateCompletion::Address { address, result }
+                        }.boxed(),
+                    );
+                    continue;
+                }
+            }
             if has_slot && let Some(address) = redial_queue.pop_front() {
                 if candidates.permits(&address) && attempted.insert(address.clone()) {
                     in_flight_addrs.insert(address.clone());
                     in_flight.push(
                         async {
-                            let verified =
-                                process_candidate(&connection, &candidates, address.clone()).await;
-                            CandidateCompletion::Address { address, verified }
+                            let result = process_candidate(
+                                &connection, &candidates, address.clone(), None,
+                            ).await;
+                            CandidateCompletion::Address { address, result }
                         }
                         .boxed(),
                     );
@@ -812,6 +889,14 @@ async fn watch(
                     continue;
                 }
             }
+            if candidates.dialer && has_slot && active
+                && let Some(relay_due) = relay_retries.iter()
+                    .filter(|(address, _)| !in_flight_addrs.contains(*address))
+                    .map(|(_, retry)| retry.retry_at)
+                    .min()
+            {
+                wake_at = Some(wake_at.map_or(relay_due, |existing| existing.min(relay_due)));
+            }
             if let Some(redial_due) = next_redial_wake {
                 wake_at = Some(match wake_at {
                     Some(existing) => existing.min(redial_due),
@@ -828,12 +913,29 @@ async fn watch(
                 Some(_) = paths.next(), if can_traverse || candidates.dialer => continue,
                 Some(result) = in_flight.next() => {
                     match result {
-                        CandidateCompletion::Address { address, verified } => {
+                        CandidateCompletion::Address { address, result } => {
                             in_flight_addrs.remove(&address);
+                            if let CandidateResult::RelayUnavailable(deadline) = result {
+                                #[cfg(feature = "miopunch-test-hooks")]
+                                candidates.relay_failures.fetch_add(1, std::sync::atomic::Ordering::Release);
+                                let completed_at = time::Instant::now();
+                                let retry = relay_retries.entry(address.clone()).or_insert(RelayRetry {
+                                    deadline,
+                                    retry_at: completed_at,
+                                    failures: 0,
+                                });
+                                retry.failures = (retry.failures + 1).min(5);
+                                retry.retry_at = completed_at + Duration::from_millis(250) * (1 << (retry.failures - 1));
+                                if retry.retry_at >= retry.deadline || !candidates.permits(&address) {
+                                    relay_retries.remove(&address);
+                                }
+                            } else {
+                                relay_retries.remove(&address);
+                            }
                             if candidates.dialer
                                 && matches!(&address, TransportAddr::Custom(custom) if candidates.direct == Some(custom.id()))
                             {
-                                if verified {
+                                if result == CandidateResult::Verified {
                                     record_verified_direct_hint(
                                         &mut verified_direct_hints,
                                         &mut redial_backoff,
@@ -859,11 +961,13 @@ async fn watch(
                                     previously_qualified = candidates.has_qualified_direct();
                                 }
                                 Err(error) => {
-                                    let mut delay = traversal_interval.expect("running TCP traversal interval");
-                                    if error.kind() != io::ErrorKind::WouldBlock {
+                                    let interval = traversal_interval.expect("running TCP traversal interval");
+                                    let delay = if error.kind() == io::ErrorKind::WouldBlock {
+                                        interval.min(TRAVERSAL_DEFERRED_RETRY_INTERVAL)
+                                    } else {
                                         traversal_failures = (traversal_failures + 1).min(5);
-                                        delay *= 1 << traversal_failures;
-                                    }
+                                        interval * (1 << traversal_failures)
+                                    };
                                     next_traversal = Some(time::Instant::now() + delay);
                                 }
                             }
@@ -891,9 +995,10 @@ async fn watch(
                 in_flight_addrs.insert(address.clone());
                 in_flight.push(
                     async {
-                        let verified =
-                            process_candidate(&connection, &candidates, address.clone()).await;
-                        CandidateCompletion::Address { address, verified }
+                        let result = process_candidate(
+                            &connection, &candidates, address.clone(), None,
+                        ).await;
+                        CandidateCompletion::Address { address, result }
                     }
                     .boxed(),
                 );
@@ -910,7 +1015,8 @@ async fn process_candidate(
     connection: &Connection,
     candidates: &PathCandidates,
     address: TransportAddr,
-) -> bool {
+    retry_deadline: Option<time::Instant>,
+) -> CandidateResult {
     if candidates.dialer {
         let fusion = candidates
             .endpoint
@@ -926,10 +1032,10 @@ async fn process_candidate(
             let mut retrying = false;
             loop {
                 if retrying && activity.wait_for(|active| *active).await.is_err() {
-                    return false;
+                    return CandidateResult::Failed;
                 }
                 if !candidates.permits(&address) {
-                    return false;
+                    return CandidateResult::Failed;
                 }
                 let active = *activity.borrow_and_update();
                 let result = tokio::select! { biased;
@@ -939,14 +1045,30 @@ async fn process_candidate(
                     }
                     result = async {
                         let _position = fusion.building.acquire(connection.remote_id()).await;
-                        time::timeout(
-                            VALIDATION_LIMIT,
-                            validate(candidates, connection, address.clone()),
-                        ).await
+                        let deadline = retry_deadline.unwrap_or_else(|| time::Instant::now() + VALIDATION_LIMIT);
+                        let relay_unavailable = async {
+                            if let TransportAddr::Relay(url) = &address {
+                                candidates.endpoint.inner.wait_relay_unavailable(
+                                    url.clone(), connection.remote_id(),
+                                ).await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        };
+                        tokio::select! { biased;
+                            result = time::timeout_at(deadline, validate(candidates, connection, address.clone())) => {
+                                match result {
+                                    Ok(Err(error)) if error.kind() == io::ErrorKind::WouldBlock => None,
+                                    Ok(Ok(true)) => Some(CandidateResult::Verified),
+                                    _ => Some(CandidateResult::Failed),
+                                }
+                            }
+                            _ = relay_unavailable => Some(CandidateResult::RelayUnavailable(deadline)),
+                        }
                     } => result,
                 };
-                if !matches!(result, Ok(Err(ref error)) if error.kind() == io::ErrorKind::WouldBlock) {
-                    return matches!(result, Ok(Ok(true)));
+                if let Some(result) = result {
+                    return result;
                 }
                 // Identifier pressure has not consumed this candidate. Release
                 // its node position before pacing another try on this same M.
@@ -956,9 +1078,10 @@ async fn process_candidate(
             }
         };
         tokio::select! { biased;
-            _ = fusion.shutdown.cancelled() => false,
-            _ = candidates.endpoint.inner.wait_network_generation_change(&generation) => false,
-            verified = validate_known => verified,
+            _ = fusion.shutdown.cancelled() => CandidateResult::Failed,
+            _ = candidates.endpoint.inner.wait_network_generation_change(&generation) => CandidateResult::Failed,
+            result = validate_known => result,
+            _ = async { time::sleep_until(retry_deadline.expect("relay retry deadline")).await }, if retry_deadline.is_some() => CandidateResult::Failed,
         }
         // `watch` owns original-connection close cancellation, including a
         // candidate still waiting for a building position or identifier retry.
@@ -972,9 +1095,9 @@ async fn process_candidate(
             send_offer(connection, vec![local], MAX_OFFER_ADDRESS, false),
         )
         .await;
-        false
+        CandidateResult::Failed
     } else {
-        false
+        CandidateResult::Failed
     }
 }
 
@@ -1162,6 +1285,61 @@ fn schedule_verified_direct_redials(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn separate_repair_preempts_traversal_before_taking_its_socket() {
+        let priority = Arc::new(TraversalPriority::default());
+        let running = priority.clone();
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let traversal = tokio::spawn(async move {
+            let _reservation = running.traversals.read().await;
+            ready.send(()).unwrap();
+            running.wait_for_repair().await;
+        });
+        started.await.unwrap();
+
+        let repair = priority.begin_repair();
+        let exclusive = time::timeout(Duration::from_secs(1), priority.traversals.write())
+            .await
+            .expect("repair must wait for the ordinary traversal to release its reservation");
+        traversal.await.unwrap();
+        assert!(priority.traversals.try_read().is_err());
+        drop(exclusive);
+        drop(repair);
+        assert!(priority.traversals.try_read().is_ok());
+        assert_eq!(*priority.repairs.borrow(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiting_repair_releases_traversal_priority() {
+        let priority = TraversalPriority::default();
+        let _traversal = priority.traversals.read().await;
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let mut repair = Box::pin(async {
+            let _repair = priority.begin_repair();
+            ready.send(()).unwrap();
+            let _exclusive = priority.traversals.write().await;
+        });
+        tokio::select! {
+            _ = &mut repair => panic!("repair acquired the active traversal reservation"),
+            result = started => result.unwrap(),
+        }
+        assert_eq!(*priority.repairs.borrow(), 1);
+        drop(repair);
+        assert_eq!(*priority.repairs.borrow(), 0);
+        assert!(priority.traversals.try_read().is_ok());
+    }
+
+    #[test]
+    fn overlapping_repairs_keep_traversal_deferred_until_both_finish() {
+        let priority = TraversalPriority::default();
+        let first = priority.begin_repair();
+        let second = priority.begin_repair();
+        drop(first);
+        assert_eq!(*priority.repairs.borrow(), 1);
+        drop(second);
+        assert_eq!(*priority.repairs.borrow(), 0);
+    }
 
     #[test]
     fn concurrent_business_retries_verified_direct_hint_after_transient_backoff() {

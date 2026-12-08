@@ -1638,15 +1638,13 @@ impl ControlHandle {
             .iter()
             .find(|path| path.id() == path_id)
             .map(|path| path.remote_addr().clone())
-            .ok_or_else(|| io::Error::other("data path is not established on this connection"))?;
+            .ok_or_else(|| io::Error::other(noq::ClosedPath::default()))?;
         loop {
             let paths = self.connection.paths();
             let path = paths
                 .iter()
                 .find(|path| path.id() == path_id)
-                .ok_or_else(|| {
-                    io::Error::other("data path is not established on this connection")
-                })?;
+                .ok_or_else(|| io::Error::other(noq::ClosedPath::default()))?;
             if path.remote_addr() != &remote {
                 return Err(io::Error::other(
                     "data path address changed during confirmation",
@@ -1775,7 +1773,10 @@ impl WeakControlConnection {
 
 /// Owns one tentative path on its exact original connection.
 #[derive(Debug)]
-pub struct DataCandidatePath(pub(crate) Option<noq::Path>);
+pub struct DataCandidatePath {
+    pub(crate) path: Option<noq::Path>,
+    pub(crate) _lease: std::sync::Arc<()>,
+}
 
 /// The owner returned by the UDP candidate entry point.
 pub type UdpCandidatePath = DataCandidatePath;
@@ -1783,18 +1784,18 @@ pub type UdpCandidatePath = DataCandidatePath;
 impl DataCandidatePath {
     /// The allocated path ID, including while it is still being validated.
     pub fn id(&self) -> PathId {
-        self.0.as_ref().expect("live candidate path").id()
+        self.path.as_ref().expect("live candidate path").id()
     }
 
     /// Keep the path on the original connection after commitment.
     pub fn retain(mut self) {
-        self.0.take();
+        self.path.take();
     }
 }
 
 impl Drop for DataCandidatePath {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
+        if let Some(path) = self.path.take() {
             let _ = path.close();
         }
     }
@@ -1819,13 +1820,15 @@ impl DataPathPermit {
     }
 
     pub(super) async fn check(&self, control: &ControlHandle) -> io::Result<()> {
+        let path_matches = control
+            .connection
+            .paths()
+            .get(self.path_id)
+            .ok_or_else(|| io::Error::other(noq::ClosedPath::default()))?
+            .remote_addr() == &self.remote;
         if self.connection_id != control.stable_id()
             || control.connection.close_reason().is_some()
-            || !control
-                .connection
-                .paths()
-                .iter()
-                .any(|path| path.id() == self.path_id && path.remote_addr() == &self.remote)
+            || !path_matches
             || !control
                 .endpoint
                 .inner

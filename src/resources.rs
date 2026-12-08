@@ -848,7 +848,7 @@ pub struct ResourceEndpoint {
     tcp: Option<crate::tcp_transport::TcpTransport>,
     native: Option<crate::native_path_adapter::NativePathAdapter>,
     mqtt: Vec<std::sync::Arc<crate::mqtt_transport::MqttTransport>>,
-    contact_listener: Option<crate::contact_listener::ContactListenerControl>,
+    contact_listeners: Vec<crate::contact_listener::ContactListenerControl>,
     #[cfg(feature = "rtc-probe")]
     rtc: Option<crate::rtc_transport::RtcTransport>,
 }
@@ -1015,7 +1015,7 @@ impl ResourceEndpoint {
             tcp: None,
             native: None,
             mqtt: Vec::new(),
-            contact_listener: None,
+            contact_listeners: Vec::new(),
             #[cfg(feature = "rtc-probe")]
             rtc: None,
         }
@@ -1099,7 +1099,7 @@ impl ResourceEndpoint {
     fn signaling_contact_ids(&self) -> Vec<u64> {
         let mut ids = Vec::new();
         if !self.config.disabled_uses.contains(&ResourceUse::Signaling) {
-            if self.contact_listener.as_ref().is_some_and(|listener| {
+            if self.contact_listeners.iter().any(|listener| {
                 listener.status().phase != crate::contact_listener::ContactListenerPhase::Stopped
             }) {
                 ids.push(crate::mqtt_datagram::TRANSPORT_ID);
@@ -1111,6 +1111,14 @@ impl ResourceEndpoint {
                 .any(|address| address.id() == crate::member_transport::TRANSPORT_ID)
             {
                 ids.push(crate::member_transport::TRANSPORT_ID);
+            }
+            if self
+                .endpoint
+                .custom_addrs()
+                .iter()
+                .any(|address| address.id() == crate::irc_datagram::TRANSPORT_ID)
+            {
+                ids.push(crate::irc_datagram::TRANSPORT_ID);
             }
         }
         ids
@@ -1208,18 +1216,23 @@ impl ResourceEndpoint {
         self
     }
 
-    pub(crate) fn with_contact_listener(
+    pub(crate) fn with_contact_listeners(
         mut self,
-        listener: Option<crate::contact_listener::ContactListenerControl>,
+        listeners: Vec<crate::contact_listener::ContactListenerControl>,
     ) -> Self {
-        self.contact_listener = listener;
+        self.contact_listeners = listeners;
         self
     }
 
     pub(crate) fn contact_listener(
         &self,
     ) -> Option<&crate::contact_listener::ContactListenerControl> {
-        self.contact_listener.as_ref()
+        self.contact_listeners
+            .iter()
+            .find(|listener| {
+                listener.status().phase == crate::contact_listener::ContactListenerPhase::Ready
+            })
+            .or_else(|| self.contact_listeners.first())
     }
 
     /// The actual selected carrier is authoritative; callers cannot disable an
@@ -1229,7 +1242,7 @@ impl ResourceEndpoint {
         mut config: ResourceConfig,
     ) -> std::io::Result<ResourceConfig> {
         use iroh::endpoint::transports::CustomTransport;
-        let listener = self.contact_listener.as_ref().ok_or_else(|| {
+        let listener = self.contact_listener().ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "no owned MQTT signaling listener",
@@ -2085,7 +2098,7 @@ impl ResourceEndpoint {
             .into_iter()
             .filter(|url| self.config.allows(url.as_str(), ResourceUse::Lookup))
             .filter(|url| {
-                !self.contact_listener.as_ref().is_some_and(|listener| {
+                !self.contact_listeners.iter().any(|listener| {
                     listener.status().phase
                         == crate::contact_listener::ContactListenerPhase::Stopped
                         && same_contact_origin(url.as_str(), listener.resource_url().as_str())
@@ -2188,7 +2201,7 @@ impl ResourceEndpoint {
     }
 
     pub(crate) async fn stop_contact(&self) {
-        if let Some(listener) = &self.contact_listener {
+        for listener in &self.contact_listeners {
             let _ = listener.shutdown().await;
         }
     }

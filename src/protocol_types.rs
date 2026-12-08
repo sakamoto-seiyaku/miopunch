@@ -2,13 +2,11 @@
 
 use iroh::{EndpointId, KeyParsingError};
 use miocube_types::{
-    AddressHint, DigestId, EndpointAddress, MemberAccess, MemberAccessLevel, NetworkId, NodeId,
+    AddressHint, DigestId, EndpointAddress, MemberAccess, MemberAccessLevel, NodeId,
     VerifyingKeyId,
 };
 use p2panda_auth::{Access, AccessLevel};
 use p2panda_core::{Hash, IdentityError, VerifyingKey};
-
-use crate::management_auth::NetworkAnchor;
 
 pub fn member_access<C>(access: Access<C>) -> MemberAccess<C> {
     let level = match access.level {
@@ -73,29 +71,12 @@ pub(crate) fn digest(id: DigestId) -> Hash {
     Hash::from_bytes(*id.as_bytes())
 }
 
-impl From<NetworkAnchor> for NetworkId {
-    fn from(anchor: NetworkAnchor) -> Self {
-        Self {
-            root: verifying_key_id(anchor.root),
-            genesis: DigestId::from_bytes(*anchor.genesis.as_bytes()),
-        }
-    }
-}
-
-impl TryFrom<NetworkId> for NetworkAnchor {
-    type Error = IdentityError;
-
-    fn try_from(id: NetworkId) -> Result<Self, Self::Error> {
-        Ok(Self {
-            root: verifying_key(id.root)?,
-            genesis: digest(id.genesis),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use miocube_types::NetworkId;
     use serde_json::to_value;
+
+    use crate::management_auth::NetworkAnchor;
 
     use super::*;
 

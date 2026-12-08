@@ -915,8 +915,14 @@ impl NativeAdmission {
                 return Err(ControlFailure::IdentityOrAdmissionRejected.into_io());
             }
         };
-        if purpose.is_none() && scope == crate::admission_gate::ProtocolScope::Member {
-            return self.admit_registered_member(connection).await;
+        let registered_member = purpose.is_none() && scope == crate::admission_gate::ProtocolScope::Member;
+        if registered_member {
+            let restricted_bootstrap = connection.paths().get(noq_proto::PathId::from(0u8))
+                .is_some_and(|path| matches!(path.remote_addr(), TransportAddr::Custom(address)
+                    if crate::resources::ResourceConfig::is_restricted_contact_carrier(address.id())));
+            if !restricted_bootstrap {
+                return self.admit_registered_member(connection).await;
+            }
         }
         if purpose == Some(SessionPurpose::ActiveImprovement)
             || purpose.is_none() && scope != crate::admission_gate::ProtocolScope::Member
@@ -943,23 +949,26 @@ impl NativeAdmission {
                 ),
             );
         }
-        let purpose = SessionPurpose::from_alpn(connection.alpn())
-            .ok_or_else(|| ControlFailure::ProtocolUnsupported.into_io())?;
-        if !matches!(
-            (scope, purpose),
-            (
-                crate::admission_gate::ProtocolScope::AdmissionRequest,
-                SessionPurpose::AdmissionRequest
-            ) | (
-                crate::admission_gate::ProtocolScope::Member,
-                SessionPurpose::MemberBusiness | SessionPurpose::Replica
-            )
-        ) {
-            return Err(ControlFailure::ProtocolUnsupported.into_io());
-        }
         let adapter = NativeControlAdapter(self.coordinator.clone());
         let handle = connection.control_handle();
-        let prepared = super::prepare_control_session(None, &handle, &adapter).await?;
+        let prepared = if registered_member {
+            super::prepare_registered_member_session(None, &handle, &adapter).await?
+        } else {
+            let purpose = purpose.ok_or_else(|| ControlFailure::ProtocolUnsupported.into_io())?;
+            if !matches!(
+                (scope, purpose),
+                (
+                    crate::admission_gate::ProtocolScope::AdmissionRequest,
+                    SessionPurpose::AdmissionRequest
+                ) | (
+                    crate::admission_gate::ProtocolScope::Member,
+                    SessionPurpose::MemberBusiness | SessionPurpose::Replica
+                )
+            ) {
+                return Err(ControlFailure::ProtocolUnsupported.into_io());
+            }
+            super::prepare_control_session(None, &handle, &adapter).await?
+        };
         prepared.into_outcome(connection, || self.gate.allowed_data_carriers(), |prepared| {
             iroh::endpoint::ControlConfirmation::with_control(move |connection| {
                 Box::pin(async move {

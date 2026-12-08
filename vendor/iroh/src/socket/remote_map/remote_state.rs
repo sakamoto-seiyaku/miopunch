@@ -5,7 +5,7 @@ use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
     task::Poll,
 };
 
@@ -981,7 +981,7 @@ fn poll_bootstrap_sends(
             pending.remove(index);
             return std::task::Poll::Ready(());
         }
-        let sender = &work.sender;
+        let sender = &mut work.sender;
         work.pending_paths.retain(|pending| {
             if paths.iter().any(|(path, _)| path == pending) {
                 true
@@ -1133,6 +1133,8 @@ struct ConnectionState {
     /// event. The noq established event is only emitted once at least one datagram is
     /// received from the peer on the path.
     paths: FxHashMap<PathId, transports::PathBinding>,
+    /// A tentative path must survive routing cleanup while its caller validates it.
+    candidate_leases: Mutex<FxHashMap<PathId, Weak<()>>>,
     suspect_paths: FxHashMap<PathId, SuspectPath>,
     remote_path_status: FxHashMap<PathId, (PathStatus, u64)>,
     remote_status_seq: u64,

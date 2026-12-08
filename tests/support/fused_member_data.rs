@@ -539,6 +539,61 @@ async fn accepting_side_can_supply_the_member_relay_on_the_original_stream() {
 }
 
 #[tokio::test]
+async fn a_refused_relay_candidate_can_recover_on_the_original_session() {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let url: RelayUrl = format!("http://{}/", socket.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let relay = TransportAddr::Relay(url.clone());
+    let topology = FusedRelay::bind(std::slice::from_ref(&url), false).await;
+    let connections = topology.connect(&topology.addresses[1]).await;
+    let ids = connections.each_ref().map(MemberConnection::stable_id);
+    let mut stream = OriginalStream::open(&connections[0], &connections[1]).await;
+    let since = Instant::now();
+    let failures = connections[0].test_relay_candidate_failures();
+    topology.reuse(0, &relay, &connections[0]).await;
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if connections[0].test_relay_candidate_failures() > failures
+                && !topology.endpoints[0].test_building_peers().contains(&connections[0].remote_id())
+            {
+                break;
+            }
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a refused relay must promptly release its validation slot");
+    stream.round_trip().await;
+
+    let listener = socket.listen(128).unwrap().into_std().unwrap();
+    let mut config = ServerConfig::default();
+    config.relay = Some(RelayConfig::from_http_listener(listener).unwrap());
+    let native = Server::spawn(config).await.unwrap();
+    timeout(Duration::from_secs(6), async {
+        loop {
+            stream.round_trip().await;
+            if connections.iter().all(|connection| {
+                connection.paths().iter().any(|path| {
+                    path.remote_addr() == &relay
+                        && path.stats().acknowledgment.is_some_and(|ack| ack.sent_at >= since)
+                })
+            }) {
+                break;
+            }
+            time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("the recovered relay must qualify on the original connection");
+    stream.round_trip().await;
+    assert_eq!(connections.each_ref().map(MemberConnection::stable_id), ids);
+    topology.close().await;
+    native.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn reaches_a_third_native_relay_after_member_relay_bootstrap() {
     let native = native_relay().await;
     let url: RelayUrl = format!("http://localhost:{}/", native.http_addr().unwrap().port())
@@ -572,6 +627,8 @@ async fn reaches_a_third_native_relay_after_member_relay_bootstrap() {
         );
     }
     let topology = FusedRelay::bind(&relay_urls, false).await;
+    // Same-tier selection requires a real RTT improvement over the member route.
+    topology.forwarder.test_forward_delay_ms(20);
     topology.online().await;
     let connections = topology.connect(&topology.addresses[1]).await;
     let member = topology.addresses.each_ref();

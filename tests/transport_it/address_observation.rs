@@ -11,6 +11,7 @@ use miopunch_native_probe::{
 };
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroU16,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -322,11 +323,11 @@ async fn configured_qad_keeps_hostname_verification_and_the_actual_family_bindin
     use iroh_relay::{server, tls::CaTlsConfig};
     for (bind, family) in [
         (
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 7842)),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             ObservationFamily::Ipv4,
         ),
         (
-            SocketAddr::from((Ipv6Addr::LOCALHOST, 7842)),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
             ObservationFamily::Ipv6,
         ),
     ] {
@@ -336,6 +337,7 @@ async fn configured_qad_keeps_hostname_verification_and_the_actual_family_bindin
         let mut server_config = server::ServerConfig::default();
         server_config.quic = Some(quic);
         let server = server::Server::spawn(server_config).await.unwrap();
+        let bind = server.quic_addr().unwrap();
         let root = tempfile::tempdir().unwrap();
         let node = NativeNetwork::create(root.path().join("node"))
             .await
@@ -394,6 +396,12 @@ async fn configured_qad_keeps_hostname_verification_and_the_actual_family_bindin
         config
             .observation_addresses
             .insert("https://wrong.invalid/".into(), dial);
+        let port = NonZeroU16::new(bind.port()).unwrap();
+        for observer in config.replacement.as_ref().unwrap() {
+            config
+                .observation_quic_ports
+                .insert(observer.url.clone(), port);
+        }
         node.save_resource_configuration(&config).unwrap();
         let builder = Endpoint::builder(presets::Minimal)
             .clear_ip_transports()
@@ -423,6 +431,16 @@ async fn configured_qad_keeps_hostname_verification_and_the_actual_family_bindin
                 observation.get()
             )
         });
+        let local = endpoint
+            .endpoint()
+            .bound_sockets()
+            .into_iter()
+            .find(|addr| family.matches(*addr))
+            .unwrap();
+        let iroh::endpoint::UdpObservation::Fresh { addresses, .. } = &state else {
+            panic!("{state:?}")
+        };
+        assert!(addresses.contains(&local));
         let sequence = endpoint
             .endpoint()
             .observe_udp_mapping_round_for_family(
@@ -435,16 +453,10 @@ async fn configured_qad_keeps_hostname_verification_and_the_actual_family_bindin
         assert_eq!(sequence.samples.len(), 1);
         assert_eq!(sequence.samples[0].observer, origin.to_string());
         assert_eq!(sequence.samples[0].destination, bind);
-        let local = endpoint
-            .endpoint()
-            .bound_sockets()
-            .into_iter()
-            .find(|addr| family.matches(*addr))
-            .unwrap();
         assert_eq!(sequence.samples[0].mapped, local);
         let mut invalid = RelayConfig::new(
             "https://wrong.invalid/".parse().unwrap(),
-            Some(RelayQuicConfig::new(7842)),
+            Some(RelayQuicConfig::new(bind.port())),
         );
         invalid.quic.as_mut().unwrap().dial_addresses =
             config.observation_addresses["https://wrong.invalid/"].clone();

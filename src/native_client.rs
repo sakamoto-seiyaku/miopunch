@@ -1631,6 +1631,31 @@ impl NativeClient {
         contact.end_legacy(b"client ping ended");
         result
     }
+    /// Hold a transport fault on the live member connection in a test fixture.
+    #[cfg(feature = "miopunch-test-hooks")]
+    #[doc(hidden)]
+    pub async fn test_hold_member_transport_paths(
+        &self,
+        peer: iroh::EndpointId,
+        allowed: Vec<iroh::TransportAddr>,
+        released: Arc<AtomicBool>,
+    ) -> Result<(), ClientError> {
+        let runtime = self.runtime();
+        let (fusion, _) = runtime
+            .resources
+            .member_fusion
+            .as_ref()
+            .ok_or("member owner absent")?;
+        let connection = fusion
+            .reuse_until(peer, tokio::time::Instant::now() + Duration::from_secs(1))
+            .await?
+            .ok_or("member connection absent")?;
+        fusion
+            .test_hold_transport_paths(&connection, allowed, released)
+            .await?;
+        Ok(())
+    }
+
     /// Inspect the real selected connection in an owned transport fixture.
     #[cfg(feature = "nat-lab-test-hooks")]
     #[doc(hidden)]

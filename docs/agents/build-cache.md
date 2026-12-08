@@ -71,7 +71,7 @@ rtk proxy python3 scripts/cargo_cache.py quick --wasm
 
 # Batched tests or explicit Cargo commands:
 rtk proxy python3 scripts/cargo_cache.py run -- \
-  test --locked --offline -p miopunch-native-probe --lib --test admission_completion --jobs 2
+  test --locked --offline -p miopunch-native-probe --lib --test admission_it --jobs 2
 
 # Fetch and lock dependencies for selected targets before offline checks:
 rtk proxy python3 scripts/cargo_cache.py run -- \
@@ -149,7 +149,7 @@ pin or deploy it under the lease before another JNI graph replaces it.
 
 ```sh
 rtk proxy python3 scripts/build_android_pair.py \
-  --ndk /path/to/ndk --output /tmp/android-build-receipt --bin browser_wss_member_native
+  --ndk /path/to/ndk --bin miopunch-client
 ```
 
 For a batch of runtime cases, build each required SDK graph once and reuse its

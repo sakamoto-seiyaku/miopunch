@@ -1929,6 +1929,15 @@ impl MemberConnection {
         self.0.connection.remote_qnt_candidates()
     }
 
+    /// Count refused relay candidates after they release their validation slot.
+    #[cfg(feature = "miopunch-test-hooks")]
+    #[doc(hidden)]
+    pub fn test_relay_candidate_failures(&self) -> usize {
+        self.0.path_candidates.as_ref().map_or(0, |paths| {
+            paths.relay_failures.load(std::sync::atomic::Ordering::Acquire)
+        })
+    }
+
     /// Return the logical business and carrier counts during a real handoff fixture.
     #[cfg(feature = "miopunch-test-hooks")]
     #[doc(hidden)]

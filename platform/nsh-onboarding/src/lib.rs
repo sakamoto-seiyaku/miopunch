@@ -20,7 +20,7 @@ mod ui_refresh_tests;
 #[cfg(windows)]
 pub mod windows_share;
 #[cfg(any(windows, test))]
-pub(crate) mod windows_share_ipc;
+pub(crate) use miocube_share_ipc as windows_share_ipc;
 
 use miocube_types::device::DeviceAction;
 use node::{Action, Snapshot, Stage, Worker, worker};

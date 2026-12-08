@@ -8,11 +8,9 @@ interfaces.
 
 The retained MioCube adaptations are:
 
-- On `wasm32-unknown-unknown`, `p2panda-store` is used with defaults disabled,
-  so ordinary browser consumers can use store traits without SQLite. The
-  manifest restores store defaults for every other target. The upstream
-  `test_utils` feature and this crate's SQLite-based development fixtures are
-  not part of that traits-only browser configuration.
+- `p2panda-store` defaults remain disabled so shared-core and browser consumers
+  can use its traits without SQLite. Native applications opt in via the
+  `native-sqlite` feature; `test_utils` enables its SQLite-based fixtures.
 - `futures-channel/sink` is explicit, rather than relying on a native SQLite
   dependency to enable it transitively.
 - The log-sync sent-byte metric measures the borrowed body length without

@@ -47,6 +47,8 @@ pub mod management_recovery;
 pub use miocube_core::management_recovery_wire;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mdns_lookup;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod mdns_lookup_tests;
 use miocube_core::migration_progress;
 mod management_orderer;
 pub mod management_store;

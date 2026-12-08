@@ -85,32 +85,78 @@ mod tests {
                 .any(|bytes| bytes == [0, 10, 0, 4, 0, 2, 0, 29])
         );
 
-        let mut pending = VecDeque::new();
+        // Rustls randomizes extension order. Exercise SNI both before other
+        // extensions and last, where there is no suffix fragment to emit.
+        let mut remainder = &hello[4 + 34..];
+        super::take_vector::<1>(&mut remainder).unwrap(); // session ID
+        super::take_vector::<2>(&mut remainder).unwrap(); // cipher suites
+        super::take_vector::<1>(&mut remainder).unwrap(); // compression methods
+        let extensions = super::take_vector::<2>(&mut remainder).unwrap();
+        assert!(remainder.is_empty());
+        let extensions_start = hello.len() - extensions.len();
+        let mut position = 0;
+        let mut sni_range = None;
+        while position < extensions.len() {
+            let len = u16::from_be_bytes([extensions[position + 2], extensions[position + 3]])
+                as usize;
+            let end = position + 4 + len;
+            if extensions[position..position + 2] == [0, 0] {
+                sni_range = Some(position..end);
+            }
+            position = end;
+        }
+        let sni_range = sni_range.unwrap();
+        let sni = &extensions[sni_range.clone()];
+        // Extension type and length, server-name-list length, name type and length.
+        assert_eq!(&sni[9..], host.as_bytes());
         let side = |enabled| ConnectionSide::Client {
             token: Bytes::new(),
             token_store: Arc::new(TokenMemoryCache::default()),
             server_name: host.into(),
             initial_sni_fragmentation: enabled,
         };
-        side(false).queue_client_hello(&mut pending, hello.clone());
-        assert_eq!(pending.len(), 1);
-        let whole = pending.pop_front().unwrap();
-        assert_eq!(whole.offset, 0);
-        assert_eq!(whole.data, hello);
 
-        side(true).queue_client_hello(&mut pending, hello.clone());
-        assert_eq!(pending.len(), 3);
-        let tail = pending.back().unwrap();
-        let half = host.len() / 2;
-        assert_eq!(&tail.data[..], &host.as_bytes()[half..]);
-        assert_eq!(pending[0].offset, 0);
-        assert_eq!(pending[0].data.len(), tail.offset as usize);
-        assert_eq!(pending[1].offset, tail.offset + tail.data.len() as u64);
-        let mut reconstructed = vec![0; hello.len()];
-        for fragment in pending {
-            let offset = fragment.offset as usize;
-            reconstructed[offset..offset + fragment.data.len()].copy_from_slice(&fragment.data);
+        for sni_first in [true, false] {
+            let mut reordered = hello[..extensions_start].to_vec();
+            if sni_first {
+                reordered.extend_from_slice(sni);
+            }
+            reordered.extend_from_slice(&extensions[..sni_range.start]);
+            reordered.extend_from_slice(&extensions[sni_range.end..]);
+            if !sni_first {
+                reordered.extend_from_slice(sni);
+            }
+            let hello = Bytes::from(reordered);
+            let host_start = if sni_first {
+                extensions_start + 9
+            } else {
+                hello.len() - sni.len() + 9
+            };
+            let tail_start = host_start + host.len() / 2;
+            let tail_end = host_start + host.len();
+            let mut pending = VecDeque::new();
+            side(false).queue_client_hello(&mut pending, hello.clone());
+            assert_eq!(pending.len(), 1);
+            let whole = pending.pop_front().unwrap();
+            assert_eq!(whole.offset, 0);
+            assert_eq!(whole.data, hello);
+
+            side(true).queue_client_hello(&mut pending, hello.clone());
+            let mut ranges = vec![0..tail_start];
+            if tail_end < hello.len() {
+                ranges.push(tail_end..hello.len());
+            }
+            ranges.push(tail_start..tail_end);
+            assert_eq!(pending.len(), if sni_first { 3 } else { 2 });
+            assert_eq!(pending.len(), ranges.len());
+            assert_eq!(&pending.back().unwrap().data[..], &host.as_bytes()[host.len() / 2..]);
+            let mut reconstructed = vec![0; hello.len()];
+            for (fragment, range) in pending.into_iter().zip(ranges) {
+                assert_eq!(fragment.offset, range.start as u64);
+                assert_eq!(&fragment.data[..], &hello[range.clone()]);
+                reconstructed[range].copy_from_slice(&fragment.data);
+            }
+            assert_eq!(reconstructed, hello);
         }
-        assert_eq!(reconstructed, hello);
     }
 }

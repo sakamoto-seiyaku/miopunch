@@ -45,12 +45,13 @@ pub async fn tcp_binding_observer_on(
                 _ = async { start.as_ref().unwrap().notified().await }, if !started => started = true,
                 accepted = listener.accept(), if started => {
                     let (mut stream, peer) = accepted.unwrap();
-                    let reject = initial_round.clone().try_acquire_owned().map(|permit| permit.forget()).is_ok();
+                    let initial_round = initial_round.clone();
                     let sources = sources.clone();
                     bindings.spawn(async move {
                         let mut frame = [0; 20];
                         stream.read_exact(&mut frame).await?;
                         assert_eq!(&frame[..8], &[0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42]);
+                        let reject = initial_round.try_acquire_owned().map(|permit| permit.forget()).is_ok();
                         let _ = sources.send(peer);
                         if reject {
                             return Ok(());
@@ -73,7 +74,17 @@ pub async fn tcp_binding_observer_on(
                     });
                 }
                 result = bindings.join_next(), if !bindings.is_empty() => {
-                    result.unwrap().unwrap().unwrap();
+                    match result.unwrap().unwrap() {
+                        Ok(()) => {}
+                        Err(error) if matches!(error.kind(),
+                            std::io::ErrorKind::UnexpectedEof
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::NotConnected
+                        ) => {}
+                        Err(error) => panic!("TCP observation connection failed: {error}"),
+                    }
                 }
             }
         }

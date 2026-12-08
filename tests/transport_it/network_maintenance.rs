@@ -30,6 +30,43 @@ use std::{
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn tcp_binding_observer_preserves_rejections_after_an_abandoned_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (observer, server, mut sources) =
+        tcp_binding_observer::tcp_binding_observer_with_sources(None, 2).await;
+    let mut abandoned = tokio::net::TcpStream::connect(observer).await.unwrap();
+    abandoned.shutdown().await.unwrap();
+    drop(abandoned);
+
+    let mut request = [0; 20];
+    request[..8].copy_from_slice(&[0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42]);
+    for rejected in [true, true, false] {
+        let mut stream = tokio::net::TcpStream::connect(observer).await.unwrap();
+        let source = stream.local_addr().unwrap();
+        stream.write_all(&request).await.unwrap();
+        let mut header = [0; 20];
+        let response = tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut header))
+            .await
+            .expect("observer must process the request");
+        if rejected {
+            assert_eq!(response.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        } else {
+            response.expect("the third complete request must receive a response");
+            assert_eq!(&header[..8], &[1, 1, 0, 12, 0x21, 0x12, 0xa4, 0x42]);
+        }
+        let observed = tokio::time::timeout(Duration::from_secs(2), sources.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed, source);
+    }
+    assert!(!server.is_finished());
+    server.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn observed_tcp_moves_the_application_members_original_stream_after_fresh_ack() {
     observed_tcp_on_application_members(TcpRound::Commit).await;
 }

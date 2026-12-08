@@ -36,13 +36,6 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/n0-computer/iroh"
 resolver = "2"
 
-[patch.crates-io]
-iroh-relay = { path = "../iroh-relay" }
-netwatch = { path = "../netwatch" }
-noq = { path = "../noq" }
-noq-proto = { path = "../noq-proto" }
-portmapper = { path = "../portmapper" }
-
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = [

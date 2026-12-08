@@ -4,11 +4,12 @@
 
 ---
 
-## 一、 目标四层 Workspace 拓扑（新增且仅新增 2 个子包）
+## 一、 目标四层 Workspace 拓扑（核心双包 + 2 个零重依赖共享薄叶包）
 
 ```
 [薄交互外壳层]     platform/nsh-onboarding (Win UI 库彻底脱钩 iroh/p2panda；仅最终 exe bin 壳挂服务入口)
-                   platform/browser (Web UI / JS)  │  (未来) miocube-cli (薄 IPC 客户端，1s 编译)
+                   platform/windows-share-shell  │  crates/miocube-share-ipc (Win 屏幕共享薄 IPC 帧叶包，清零跨包 #[path])
+                   platform/browser (Web UI / JS) │  (未来) miocube-cli (薄 IPC 客户端，1s 编译)
 ───────────────────────────────────────────────────┴──────────────┬───────────────────────────────────────
   ★ Seam 3: Host Control Seam  (NamedPipe / UDS IPC Adapter  <──>  In-Memory FakeHost Adapter)
 ──────────────────────────────────────────────────────────────────┼───────────────────────────────────────
@@ -27,9 +28,12 @@
 ──────────────────────────────────────────────────────────────────┼───────────────────────────────────────
   ★ Seam 1: Vendor Extension Seam  (90% miocube_ext.rs / address_scope.rs 旁路模块 + 10% 原文件薄钩子)
 ──────────────────────────────────────────────────────────────────┴───────────────────────────────────────
-[最新底座传输核]   vendor/ (iroh 1.6.0 + noq 1.6.0 + p2panda 0.8.2 + netwatch/portmapper 0.20 + swarm-discovery 0.6.6+)
-                   *(内化并删除 iroh-mdns-address-lookup；核验摘帽 p2panda-sync；原位冻结 js-sys 0.3.106)*
+[最新底座传输核]   vendor/ (iroh 1.6.0 + noq 1.6.0 + p2panda 0.8.2 + netwatch/portmapper 0.20.3 + swarm-discovery 0.6.6)
+                   + crates/miocube-mdns (单模块叶包：供根包 src/mdns_lookup.rs 与 p2panda-net 共享，消除 vendor 反向依赖)
+                   *(删除 iroh-mdns-address-lookup；核验保留 p2panda-sync 0.8.2 WASM native-sqlite 隔离；原位冻结 js-sys 0.3.106)*
 ```
+
+> **偏离说明（相对分册 01 B1「新增且仅新增 2 个核心子包」）**：在实施合流中，为彻底落实「清零全仓跨 crate `#[path = "../..."]` 旁路挂载」且不引入重复源码或 `vendor/ → 根包` 反向依赖，除 `crates/miocube-types` 与 `crates/miocube-core` 两大核心分层包外，额外抽提了两个极薄单用途叶包 `crates/miocube-mdns`（承接原 `iroh-mdns-address-lookup` 协议引擎供 `miopunch-native-probe` 与 `vendor/p2panda-net` 共享）与 `crates/miocube-share-ipc`（承接 `platform/nsh-onboarding` 与 `platform/windows-share-shell` 间单文件屏幕共享 IPC 契约）。两者均为单一职责薄叶包，不构成新的业务分层。
 
 ---
 
@@ -43,12 +47,12 @@
 ### 2. `crates/miocube-core` 清零 57 处 `#[path]` 的 4 处消环切口
 经全量 AST 引用扫描，将 [`browser-probe/src/lib.rs`](../../../browser-probe/src/lib.rs) 挂载的 55 个 `src/*.rs` 文件 + 反向挂载的 `pending_management.rs` + `codec.rs` 迁入 `crates/miocube-core` 时，Native 目标下**仅有以下 4 处反向引用指回根包**，按如下标准手术一次性斩断：
 
-| 源文件与行号 | 现存反向引用 | 精确解耦动作 |
+| 源文件与行号（已迁入 `crates/miocube-core`） | 原存反向引用 | 精确解耦动作 |
 | :--- | :--- | :--- |
-| [`src/path_selection.rs:104,421`](../../../src/path_selection.rs#L104) | `tcp_transport::DATA_TRANSPORT_ID`、`member_transport::DATA_TRANSPORT_ID`、`TcpTransport::socket_addr` | 将两个 `u64` 传输层常量与纯字节地址解析函数直接下沉至 `miocube-core`（零 OS I/O）。 |
-| [`src/connection_coordinator.rs:957`](../../../src/connection_coordinator.rs#L957) | `Option<Arc<crate::member_contacts::MemberContacts>>` | 在 `miocube-core` 定义窄回调接口 `pub trait MemberContactBook: Send + Sync`，根包 `MemberContacts` 实现并注入 `Arc<dyn MemberContactBook>`。 |
-| [`src/rtc_transport.rs:67`](../../../src/rtc_transport.rs#L67) | `crate::rtc_actual_dequeue_fixture::ActualDequeueBarrier` | 纯内存 `Mutex`/`Notify` 测试同步屏障，随 `rtc_invalidation_fixture.rs` 一并迁入 `miocube-core`（`feature = "rtc-probe"`）。 |
-| [`src/admission_history_wire.rs:578`](../../../src/admission_history_wire.rs#L578)<br>[`src/service_protocol.rs:904`](../../../src/service_protocol.rs#L904) | 仅在文件底部 `#[cfg(test)]` 中引用 `ManagementStore`（SQLite） | 模块本体无阻碍迁入 `miocube-core`；仅将这两条测 SQLite 落盘持久化的用例归入根包 / `management_it` 套件。 |
+| [`crates/miocube-core/src/path_selection.rs`](../../../crates/miocube-core/src/path_selection.rs) | `tcp_transport::DATA_TRANSPORT_ID`、`member_transport::DATA_TRANSPORT_ID`、`TcpTransport::socket_addr` | 将两个 `u64` 传输层常量与纯字节地址解析函数直接下沉至 `miocube-core`（零 OS I/O）。 |
+| [`crates/miocube-core/src/connection_coordinator.rs`](../../../crates/miocube-core/src/connection_coordinator.rs) | `Option<Arc<crate::member_contacts::MemberContacts>>` | 在 `miocube-core` 定义窄回调接口 `pub trait MemberContactBook: Send + Sync`，根包 `MemberContacts` 实现并注入 `Arc<dyn MemberContactBook>`。 |
+| [`crates/miocube-core/src/rtc_transport.rs`](../../../crates/miocube-core/src/rtc_transport.rs) | `crate::rtc_actual_dequeue_fixture::ActualDequeueBarrier` | 纯内存 `Mutex`/`Notify` 测试同步屏障，随 `rtc_invalidation_fixture.rs` 一并迁入 `miocube-core`（`feature = "rtc-probe"`）。 |
+| [`crates/miocube-core/src/admission_history_wire.rs`](../../../crates/miocube-core/src/admission_history_wire.rs)<br>[`crates/miocube-core/src/service_protocol.rs`](../../../crates/miocube-core/src/service_protocol.rs) | 仅在文件底部 `#[cfg(test)]` 中引用 `ManagementStore`（SQLite） | 模块本体无阻碍迁入 `miocube-core`；仅将这两条测 SQLite 落盘持久化的用例归入根包 / `management_it` 套件。 |
 
 ### 3. 根包收敛与巨无霸文件拆解
 - **可见性大收敛**：`miocube-core` 承接跨端模块后，根包 [`src/lib.rs`](../../../src/lib.rs) 顶层 75+ 个 `pub mod` 收敛隐藏为 `pub(crate)`，仅公开原生宿主启动与 6 大 L2 聚合测试套件所需的深模块入口。
@@ -62,9 +66,9 @@
 
 | `vendor/` 包 | 当前基线 → 目标版 | 拆分与升级动作 |
 | :--- | :--- | :--- |
-| `iroh-mdns-address-lookup` | `0.5.0` → **删除 fork** | 477 行单文件直接迁入原生层 `src/mdns_lookup.rs`，从 `vendor/` 与 `[patch.crates-io]` 移除。 |
+| `iroh-mdns-address-lookup` | `0.5.0` → **删除 fork** | 从 `vendor/` 与 `[patch.crates-io]` 移除；核心协议实现内化至薄叶包 `crates/miocube-mdns`，原生层 `src/mdns_lookup.rs` 与 `vendor/p2panda-net/src/mdns/` 直接引用，零跨包 `#[path]`。 |
 | `js-sys` | `0.3.106` → **原位冻结** | 保留 16ms 浏览器帧预算让出队列扩展，匹配离线 `wasm-bindgen 0.2.129` ABI，不升级不裸删。 |
-| `p2panda-sync` | `0.7.1` → **`0.8.2` (核验摘帽)** | 当前仅 `Cargo.toml` WASM feature 隔离 + 1 行零拷贝；升 `0.8.2` 时若上游已覆盖则直接删 fork 回官方版。 |
+| `p2panda-sync` | `0.7.1` → **`0.8.2` (核验保留薄补丁)** | 经核验上游 `0.8.2` 仍无条件启用 `p2panda-store/sqlite` 导致 `wasm32-unknown-unknown` 编译链接失败，故升级至 `0.8.2` 并保留 `native-sqlite` WASM feature 隔离与零拷贝薄补丁（记入 `vendor/PATCH_LEDGER.md`）。 |
 | `netwatch` | `0.19.3` → **`0.20.x`** | 将 `interfaces.rs` 中 `+1,140` 行三层 `AddressScope` 分类引擎与单测抽为独立 `src/address_scope.rs`，原文件改动压至 `< 350` 行后三路合并。 |
 | `portmapper` | `0.19.3` → **`0.20.x`** | 保持 97 行薄补丁（`deactivate_and_wait` + RFC 6886 NAT-PMP 零端口释放）直接平移。 |
 | `swarm-discovery` | `0.6.3` → **`0.6.6+`** | 删除 `0.6.6` 已修的 `TTL=120`/无默认路由容错/GC 停止泄漏补丁，仅保留 ~300 行网卡热增删与 IPv6 `receive_scope`/`ENOBUFS` 驱逐。 |

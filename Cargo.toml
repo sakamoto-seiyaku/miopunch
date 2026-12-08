@@ -11,9 +11,8 @@ crate-type = ["rlib"]
 
 [workspace]
 resolver = "2"
-members = ["browser-probe", "crates/miocube-types", "crates/miocube-core", "vendor/iroh-relay", "vendor/p2panda-auth", "vendor/p2panda-net", "vendor/p2panda-sync", "tools/native", "platform/windows-media"]
+members = ["browser-probe", "crates/miocube-types", "crates/miocube-core", "crates/miocube-mdns", "crates/miocube-share-ipc", "vendor/iroh", "vendor/iroh-relay", "vendor/netwatch", "vendor/noq", "vendor/noq-proto", "vendor/portmapper", "vendor/swarm-discovery", "vendor/p2panda-auth", "vendor/p2panda-net", "vendor/p2panda-sync", "tools/native", "platform/windows-media"]
 default-members = ["."]
-exclude = ["vendor/iroh", "vendor/noq", "vendor/noq-proto", "vendor/netwatch", "vendor/portmapper"]
 
 [workspace.lints.clippy]
 unused_async = "warn"
@@ -89,7 +88,7 @@ p2panda-auth = { workspace = true, features = ["serde"] }
 p2panda-store.workspace = true
 p2panda-sync.workspace = true
 tokio-util.workspace = true
-p2panda-net = { path = "vendor/p2panda-net", default-features = false, features = ["iroh_endpoint", "discovery"] }
+p2panda-net = { version = "=0.8.2", default-features = false, features = ["iroh_endpoint", "discovery"] }
 p2panda-discovery.workspace = true
 rand_chacha.workspace = true
 rsasl.workspace = true
@@ -114,6 +113,8 @@ p2panda-sync = { workspace = true, features = ["native-sqlite"] }
 jni = "=0.21.1"
 
 [dev-dependencies]
+# Integration fixtures need fault hooks without enabling them for production builds.
+miopunch-native-probe = { path = ".", features = ["miopunch-test-hooks"] }
 miocube-core = { path = "crates/miocube-core", features = ["miopunch-test-hooks"] }
 bytes = "1.11.1"
 rustix = { version = "1.1.5", features = ["process"] }
@@ -122,6 +123,7 @@ tempfile = "3.22.0"
 iroh-relay = { version = "=1.6.0", features = ["server", "test-utils"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+miocube-mdns = { path = "crates/miocube-mdns" }
 webrtc = { version = "=0.21.0", default-features = false, features = ["runtime-tokio", "crypto-ring"], optional = true }
 async-trait = { version = "0.1.89", optional = true }
 bytes = "1.12.0"
@@ -139,7 +141,9 @@ url = "=2.5.9"
 tokio-websockets = { version = "=0.13.3", default-features = false, features = ["client", "rustls-bring-your-own-connector", "getrandom", "rand", "ring", "sha1_smol"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-p2panda-net = { path = "vendor/p2panda-net", default-features = false, features = ["iroh_mdns"] }
+n0-error = "1.0.0"
+n0-tracing-test = "0.3"
+p2panda-net = { version = "=0.8.2", default-features = false, features = ["iroh_mdns"] }
 noq = { version = "=1.6.0", default-features = false, features = ["runtime-tokio", "rustls", "ring"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -182,6 +186,7 @@ windows-sys = { version = "0.61.2", features = [
 swarm-discovery = { path = "vendor/swarm-discovery" }
 iroh-relay = { path = "vendor/iroh-relay" }
 p2panda-sync = { path = "vendor/p2panda-sync" }
+p2panda-net = { path = "vendor/p2panda-net" }
 iroh = { path = "vendor/iroh" }
 noq = { path = "vendor/noq" }
 noq-proto = { path = "vendor/noq-proto" }

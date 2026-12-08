@@ -44,7 +44,7 @@ def input_paths():
                 raise RuntimeError(f"workspace manifest missing: {path}")
             names.add(path.relative_to(ROOT).as_posix())
     for directory in [
-        ROOT / "src", ROOT / "vendor",
+        ROOT / "src", ROOT / "crates", ROOT / "vendor",
         ROOT / "platform/windows-media/src", ROOT / "platform/windows-media/examples",
     ]:
         for path in directory.rglob("*"):

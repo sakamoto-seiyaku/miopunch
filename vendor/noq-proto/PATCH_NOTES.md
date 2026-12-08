@@ -24,6 +24,8 @@ The fork's earlier changes and their contracts are recorded in [UPSTREAM.md](UPS
   adaptive loss handling, same-path ACK accounting, the late-wakeup pacer,
   and the fork's BBRv3 changes are carried forward. The BBRv3 rounding calls
   use upstream's `math::round`, which delegates to `f64::round`.
+- Validated but unqualified paths can send fresh PINGs and immediate ACKs;
+  ordinary frames remain gated until the application permits the path.
 
 ## Upstream protocol fixes
 

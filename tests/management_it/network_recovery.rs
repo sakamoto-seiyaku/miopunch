@@ -551,7 +551,12 @@ async fn entry_condition(duplicate_hint: bool) {
         mqtt_discovery::{Candidate, respond},
         mqtt_transport::TRANSPORT_ID,
     };
-    let broker = RecoveryBroker::new().await;
+    let broker = if duplicate_hint {
+        RecoveryBroker::new().await
+    } else {
+        // A loopback proxy also supports MIOPUNCH_MQTT_BROKER on another host.
+        RecoveryBroker::recording().await
+    };
     let dir = tempfile::tempdir().unwrap();
     let mut b = create_local_node(dir.path().join("b")).await;
     let a = join(&mut b, &dir.path().join("a")).await;
@@ -562,12 +567,22 @@ async fn entry_condition(duplicate_hint: bool) {
     configure(&a, broker.address);
     configure(&c, broker.address);
     let _unavailable = if !duplicate_hint {
+        // Keep the failed origin first regardless of the allocated ports. Both
+        // peers must use the same healthy origin to agree on its route tag.
+        let healthy_url = format!("mqtt://localhost:{}/", broker.address.port());
+        for node in [&a, &c] {
+            let mut config = node.resource_configuration().unwrap();
+            config.replacement.as_mut().unwrap()[0].url = healthy_url.clone();
+            node.save_resource_configuration(&config).unwrap();
+        }
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
         let unused = socket.local_addr().unwrap();
+        let unavailable_url = format!("mqtt://{unused}/");
+        assert!(unavailable_url < healthy_url);
         let mut config = a.resource_configuration().unwrap();
         config.replacement.as_mut().unwrap().push(Resource {
-            url: format!("mqtt://{unused}/"),
+            url: unavailable_url,
             uses: BTreeSet::from([ResourceUse::Lookup, ResourceUse::Signaling]),
             limitation: "deliberately unavailable owned entry".into(),
         });

@@ -3,6 +3,13 @@
 use super::*;
 
 impl Socket {
+    /// Observe the real relay transport without keeping the shared sender locked.
+    #[cfg(not(wasm_browser))]
+    pub(crate) async fn wait_relay_unavailable(&self, url: RelayUrl, remote: EndpointId) {
+        let unavailable = self.udp_probe_sender.lock().await.wait_relay_unavailable(url, remote);
+        unavailable.await;
+    }
+
     #[cfg(not(wasm_browser))]
     pub(super) async fn send_udp_probe(&self, remote: SocketAddr) -> io::Result<()> {
         // The fixed bit is clear, so the peer's QUIC stack discards this packet.

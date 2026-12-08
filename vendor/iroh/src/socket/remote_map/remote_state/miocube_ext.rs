@@ -1429,8 +1429,13 @@ impl State {
                 }
                 trace!(%conn_id, %path_id, ?open_4tuple, ?path_status, "opening new path");
                 Ok(if owned {
-                    conn.path(path_id)
-                        .map(|path| crate::endpoint::DataCandidatePath(Some(path)))
+                    conn.path(path_id).map(|path| {
+                        let lease = Arc::new(());
+                        let mut leases = conn_state.candidate_leases.lock().expect("candidate leases");
+                        leases.retain(|_, lease| lease.strong_count() > 0);
+                        leases.insert(path_id, Arc::downgrade(&lease));
+                        crate::endpoint::DataCandidatePath { path: Some(path), _lease: lease }
+                    })
                 } else {
                     None
                 })
@@ -2520,6 +2525,7 @@ impl RemoteStateActor {
                 handle: conn.weak_handle(),
                 path_state: path_state_sender,
                 paths: Default::default(),
+                candidate_leases: Default::default(),
                 suspect_paths: Default::default(),
                 remote_path_status: Default::default(),
                 remote_status_seq: 0,
@@ -2994,6 +3000,8 @@ impl RemoteStateActor {
                 if conn.side().is_client()
                     && (close_secondary_ip || close_idle_direct_custom)
                     && !keep_member_path
+                    && !conn_state.candidate_leases.lock().expect("candidate leases")
+                        .get(path_id).is_some_and(|lease| lease.strong_count() > 0)
                     && handoff != Some(*path_id)
                     && !conn_state
                         .suspect_paths

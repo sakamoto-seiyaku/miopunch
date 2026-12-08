@@ -183,6 +183,7 @@ pub struct ValidatedPath {
     pub watermark: u64,
     proof: iroh::endpoint::PathProbe,
     owner: Option<DataCandidatePath>,
+    other_candidates: Vec<DataCandidatePath>,
 }
 
 impl ValidatedPath {
@@ -193,6 +194,7 @@ impl ValidatedPath {
         if let Some(candidate) = self.owner.take() {
             candidate.retain();
         }
+        self.other_candidates.clear();
         Ok(())
     }
 }
@@ -252,10 +254,8 @@ pub(crate) async fn validate_updates<
             if !permits(&address) {
                 continue;
             }
-            match endpoint
-                .open_repair_candidate(original, address.clone())
-                .await
-            {
+            let opened = endpoint.open_repair_candidate(original, address.clone()).await;
+            match opened {
                 Ok(Some(candidate)) => candidates.push(candidate),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => pending.push(address),
                 _ => {}
@@ -294,14 +294,16 @@ pub(crate) async fn validate_updates<
                 ));
             }
             let owner = candidates
-                .into_iter()
-                .find(|candidate| candidate.id() == id);
+                .iter()
+                .position(|candidate| candidate.id() == id)
+                .map(|pos| candidates.swap_remove(pos));
             return Ok(ValidatedPath {
                 address,
                 id: id.to_string(),
                 watermark: proof.watermark(),
                 proof,
                 owner,
+                other_candidates: candidates,
             });
         }
         sleep(Duration::from_millis(20)).await;

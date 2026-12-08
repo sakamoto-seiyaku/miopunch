@@ -298,8 +298,11 @@ impl MemberContacts {
                 .iter_mut()
                 .find(|old| old.address == route.address)
             {
-                // Announcements never refresh evidence from an authenticated path.
-                if (route.verified || !old.verified) && route.observed_at > old.observed_at {
+                // Expired verification can become a fresh unverified hint;
+                // an announcement never renews authenticated path evidence.
+                if (route.verified || !old.verified || !old.is_recent(now))
+                    && route.observed_at > old.observed_at
+                {
                     *old = route;
                 } else if route.verified && !old.verified {
                     *old = route;

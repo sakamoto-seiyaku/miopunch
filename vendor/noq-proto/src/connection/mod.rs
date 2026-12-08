@@ -1168,9 +1168,10 @@ impl Connection {
         let status = path_data.local_status();
         let application_data_allowed = self.application_data_allowed(path_data.network_path);
 
-        // The application gate restricts ordinary traffic, while path probes remain possible.
-        let can_send_data =
-            application_data_allowed && has_cids && !is_abandoned && (is_handshaking || validated);
+        // A validated path can send control probes before it has earned
+        // permission for ordinary application traffic.
+        let can_send_path_control = has_cids && !is_abandoned && (is_handshaking || validated);
+        let can_send_data = application_data_allowed && can_send_path_control;
         let status_allows_data = is_handshaking
             || match status {
                 PathStatus::Available => true,
@@ -1214,6 +1215,7 @@ impl Connection {
 
         PathSchedulingInfo {
             is_abandoned,
+            can_send_path_control,
             can_send_data,
             status_allows_data,
             may_send_data,
@@ -1533,8 +1535,9 @@ impl Connection {
                     // Path validation probes and eligible fallback ACKs may use a restricted path.
                     // not abandoned.
                     true
-                } else if scheduling_info.can_send_data && can_send.space_specific {
-                    // Other space-specific frames are only sent if the path is validated.
+                } else if scheduling_info.can_send_path_control && can_send.space_specific {
+                    // Fresh PINGs and immediate ACKs can qualify a validated
+                    // path even before application traffic is permitted.
                     true
                 } else {
                     // Anything else we only send if we're the best path for SpaceKind::Data
@@ -7894,6 +7897,8 @@ struct PathSchedulingInfo {
     /// sending that packet the CIDs issued by the remote have to be considered retired as
     /// well.
     is_abandoned: bool,
+    /// Path-specific control may use a validated path without application permission.
+    can_send_path_control: bool,
     /// Whether the path has CIDs, is not abandoned, and is validated or handshaking.
     ///
     /// Congestion, pacing, and anti-amplification limits are checked separately.

@@ -439,11 +439,12 @@ impl RoutingDecision {
             }
             for (&id, suspect) in &mut state.suspect_paths {
                 if Some(id) != selected_for_conn
-                    && conn.business_on_path(id)
                     && let Some(path) = conn.path(id)
                 {
-                    // A split stream can lose its backup without a
-                    // connection-level selection change.
+                    // A previously selected path can become suspect after the
+                    // switch, leaving in-flight frames there even when an
+                    // unsplit stream has no explicit path assignment. Split
+                    // streams can also lose a backup without a selection change.
                     path.requeue_unacknowledged_stream_frames();
                     suspect.retained_for_recovery = true;
                 }

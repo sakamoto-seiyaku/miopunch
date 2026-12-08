@@ -37,6 +37,26 @@ pub struct NetworkAnchor {
     pub genesis: Hash,
 }
 
+impl From<NetworkAnchor> for miocube_types::NetworkId {
+    fn from(anchor: NetworkAnchor) -> Self {
+        Self {
+            root: miocube_types::VerifyingKeyId::from_bytes(*anchor.root.as_bytes()),
+            genesis: miocube_types::DigestId::from_bytes(*anchor.genesis.as_bytes()),
+        }
+    }
+}
+
+impl TryFrom<miocube_types::NetworkId> for NetworkAnchor {
+    type Error = p2panda_core::IdentityError;
+
+    fn try_from(id: miocube_types::NetworkId) -> Result<Self, Self::Error> {
+        Ok(Self {
+            root: VerifyingKey::from_bytes(id.root.as_bytes())?,
+            genesis: Hash::from_bytes(*id.genesis.as_bytes()),
+        })
+    }
+}
+
 /// Signed p2panda header extension. A fresh log id lets a device restored
 /// from the same root key start its own `(author, log_id)` sequence at zero.
 /// Log ids are per-author random values; their uniqueness and durable storage
