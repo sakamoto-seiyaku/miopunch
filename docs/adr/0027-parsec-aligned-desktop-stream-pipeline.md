@@ -1,6 +1,6 @@
 # 桌面串流采用四通道低延迟 QUIC、D3D11 零拷贝呈像、系统音频回环与 Parsec 风格控制策略
 
-2026-12-06（2026-12-07 修订补充系统音频与无驱主机静音）。在 [ADR 0025](0025-desktop-stream-session-and-input-arbitration.md) 建立同进程原生窗口与跨屏输入互斥的基础上，本记录确定 MioCube Windows 桌面串流面向低延迟、高清晰度、系统音频与多显示器场景的端到端架构取舍（不再保留旧版协议兼容，`PROTOCOL_VERSION = 2`）。
+2026-12-06（2026-12-07 修订补充系统音频与无驱主机静音）。在 [ADR 0025](0025-desktop-stream-session-and-input-arbitration.md) 建立原生硬解窗口与跨屏输入互斥的基础上（Windows 后台服务三进程特权分离见 [ADR 0028](0028-windows-service-desktop-agent-and-user-companion.md)），本记录确定 MioCube Windows 桌面串流面向低延迟、高清晰度、系统音频与多显示器场景的端到端架构取舍（不再保留旧版协议兼容，`PROTOCOL_VERSION = 2`）。
 
 ## 1. 共享成员 QUIC 上的四通道传输布局
 
