@@ -914,7 +914,6 @@ mod send_tests {
         .unwrap();
         let client = client.unwrap();
         let server = server.unwrap();
-        tokio::time::sleep(Duration::from_millis(5)).await;
         let blocked = SocketAddr::new(
             remote.ip(),
             if remote.port() == u16::MAX {
@@ -927,7 +926,33 @@ mod send_tests {
         let allowed = Arc::new(AtomicBool::new(true));
         let attempted = Arc::new(StdMutex::new(Vec::new()));
         {
-            let state = &mut *client.0.lock_without_waking("controlled send regression");
+            // Opening a path requires the peer's CID, which can arrive after
+            // the handshake. Keep the sender unchanged until it is available.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let (mut guard, blocked_path) = loop {
+                let mut state = client.0.lock_and_wake("controlled send regression");
+                let now = state.runtime.now();
+                match state.inner.open_path(
+                    FourTuple::from_remote(blocked),
+                    PathStatus::Backup,
+                    now,
+                ) {
+                    Ok(path) => break (state, path),
+                    Err(proto::PathError::RemoteCidsExhausted) => {
+                        drop(state);
+                        assert!(
+                            tokio::time::Instant::now() < deadline,
+                            "peer did not provide a path CID before the deadline"
+                        );
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(error) => {
+                        drop(state);
+                        panic!("could not open controlled path: {error}");
+                    }
+                }
+            };
+            let state = &mut *guard;
             state.transmit.sender = Box::pin(ControlledSender {
                 blocked,
                 ready: ready.clone(),
@@ -937,11 +962,6 @@ mod send_tests {
             state
                 .transmit
                 .restrict(move |path| path.remote() != blocked || permit.load(Ordering::Acquire));
-            let now = state.runtime.now();
-            let blocked_path = state
-                .inner
-                .open_path(FourTuple::from_remote(blocked), PathStatus::Backup, now)
-                .unwrap();
             state.inner.ping_path(PathId::ZERO).unwrap();
             let waker = Waker::noop();
             let mut cx = Context::from_waker(waker);

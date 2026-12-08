@@ -1855,6 +1855,37 @@ mod tests {
     }
 
     #[test]
+    fn finished_or_reset_send_is_closed_even_when_flow_control_is_blocked() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_uni: 2u32.into(),
+            ..TransportParameters::default()
+        });
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+
+        for finish in [true, false] {
+            let id = Streams {
+                state: &mut server,
+                conn_state: &state,
+            }
+            .open(Dir::Uni)
+            .unwrap();
+            let mut stream = SendStream {
+                id,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            };
+            if finish {
+                stream.finish().unwrap();
+            } else {
+                stream.reset(0u32.into()).unwrap();
+            }
+            assert_eq!(stream.write(&[]), Err(WriteError::ClosedStream));
+        }
+    }
+
+    #[test]
     fn final_offset_flow_control() {
         let mut client = make(Side::Client);
         assert_eq!(

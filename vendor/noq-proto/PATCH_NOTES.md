@@ -18,6 +18,8 @@ The fork's earlier changes and their contracts are recorded in [UPSTREAM.md](UPS
 - Explicit `set_incremental` uses the 1.6 ordering rules. The previous
   `send_fairness(false)` interrupted-stream behavior remains the default for
   callers that do not explicitly set the incremental flag.
+- A finished or reset send stream reports `ClosedStream` even when flow control
+  is blocked, preserving the previous write error contract.
 - Local socket identity, multi-slot transmits, QNT per-family probe pauses,
   adaptive loss handling, same-path ACK accounting, the late-wakeup pacer,
   and the fork's BBRv3 changes are carried forward. The BBRv3 rounding calls

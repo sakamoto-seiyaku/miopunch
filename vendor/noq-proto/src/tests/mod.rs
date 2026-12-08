@@ -4980,6 +4980,7 @@ fn application_close_in_initial_is_rejected() {
     let event = client.handle(
         now,
         FourTuple {
+            local_socket: None,
             remote: server_addr,
             local_ip: None,
         },

@@ -302,7 +302,7 @@ impl MdnsAddressLookup {
             };
             configure_interfaces(&address_lookup, &initial);
 
-            let mut endpoint_addrs: HashMap<PublicKey, Peer> = HashMap::default();
+            let mut endpoint_addrs: HashMap<PublicKey, AddressLookupItem> = HashMap::default();
             let mut subscribers = Subscribers::new();
             let mut last_id = 0;
             let mut senders: HashMap<PublicKey, HashMap<usize, ResolveSender>> = HashMap::default();
@@ -387,11 +387,13 @@ impl MdnsAddressLookup {
                             continue;
                         }
 
+                        let item = peer_to_discovery_item(&peer_info, &discovered_endpoint_id);
                         let entry = endpoint_addrs.entry(discovered_endpoint_id);
                         if let std::collections::hash_map::Entry::Occupied(ref entry) = entry
-                            && entry.get() == &peer_info
+                            && entry.get().endpoint_info() == item.endpoint_info()
                         {
-                            // this is a republish we already know about
+                            // Use the exposed data, not the receipt time or
+                            // the interface index of a link-independent address.
                             continue;
                         }
 
@@ -402,15 +404,12 @@ impl MdnsAddressLookup {
                         );
 
                         let mut resolved = false;
-                        let item = peer_to_discovery_item(&peer_info, &discovered_endpoint_id);
                         if let Some(senders) = senders.get_mut(&discovered_endpoint_id) {
                             trace!(?item, senders = senders.len(), "sending AddressLookupItem");
                             senders.retain(|_, sender| sender.send(Some(item.clone())).is_ok());
                             resolved = !senders.is_empty();
                         }
-                        entry
-                            .and_modify(|cached| *cached = peer_info.clone())
-                            .or_insert(peer_info);
+                        entry.insert_entry(item.clone());
 
                         // only send endpoints to the `subscriber` if they weren't explicitly resolved
                         // in other words, endpoints sent to the `subscribers` should only be the ones that
@@ -429,10 +428,9 @@ impl MdnsAddressLookup {
                         let id = last_id + 1;
                         last_id = id;
                         trace!(?endpoint_id, "Mdns Message::SendAddrs");
-                        if let Some(peer_info) = endpoint_addrs.get(&endpoint_id) {
-                            let item = peer_to_discovery_item(peer_info, &endpoint_id);
+                        if let Some(item) = endpoint_addrs.get(&endpoint_id) {
                             debug!(?item, "sending AddressLookupItem");
-                            sender.send(Some(item)).ok();
+                            sender.send(Some(item.clone())).ok();
                         }
                         let query = sender.clone();
                         if let Some(senders_for_endpoint_id) = senders.get_mut(&endpoint_id) {
@@ -612,11 +610,10 @@ fn publish_addresses(
 fn configure_interfaces(service: &DropGuard, state: &netwatch::interfaces::State) {
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
-    // The wildcard receiver has a finite number of group memberships. Join
-    // links with carrier first, then register idle links for later use.
-    let mut interfaces: Vec<_> = state.interfaces.values().filter(|i| i.is_up()).collect();
-    interfaces.sort_by_key(|i| !i.is_running());
-    for interface in interfaces {
+    // An administratively up link without carrier cannot carry multicast.
+    // The monitor will add it when it starts running. Joining idle links
+    // ties up the discovery actor and consumes limited group memberships.
+    for interface in state.interfaces.values().filter(|i| i.is_running()) {
         for address in interface.addrs() {
             match address {
                 netwatch::interfaces::IpNet::V4(net) => {

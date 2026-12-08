@@ -24,7 +24,12 @@ upstream examples and simulation suite are not vendored.
 - **Interface changes without a restart.** `DropGuard::set_ipv4_interfaces`,
   `add_interface_v4` and `remove_interface_v4` keep wildcard memberships,
   per-interface sockets and their receivers in sync. Planned receiver
-  retirement leaves discovery running.
+  retirement leaves discovery running. Socket reconciliation runs separately
+  from publication so multicast joins cannot stall advertisements or query
+  timers.
+- **Response suppression across interfaces.** Count distinct peers, rather
+  than packets, against the response cutoff. Every observation still reaches
+  the peer updater.
 - **Scoped IPv6.** `DropGuard::set_ipv6_interfaces` reconciles memberships
   and sends with explicit interface indexes. Hosts may start without an IPv6
   default membership. The reconciliation in `src/socket/ipv6_interfaces.rs`

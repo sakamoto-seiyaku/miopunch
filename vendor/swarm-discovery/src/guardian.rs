@@ -14,16 +14,24 @@ use std::{
 };
 
 pub enum Input {
-    Ipv4Interfaces(Vec<Ipv4Addr>),
-    Ipv6Interfaces(Vec<u32>),
+    Interfaces(InterfaceUpdate),
+    Advertisement(AdvertisementUpdate),
+}
+
+pub enum AdvertisementUpdate {
     RemoveAll,
     RemovePort(u16),
     RemoveAddr(IpAddr),
     AddAddr(u16, Vec<IpAddr>),
     SetTxt(String, Option<String>),
     RemoveTxt(String),
-    AddInterface(IpAddr),
-    RemoveInterface(IpAddr),
+}
+
+pub enum InterfaceUpdate {
+    Ipv4Snapshot(Vec<Ipv4Addr>),
+    Ipv6Snapshot(Vec<u32>),
+    AddIpv4(Ipv4Addr),
+    RemoveIpv4(Ipv4Addr),
 }
 
 pub async fn guardian(
@@ -65,101 +73,111 @@ pub async fn guardian(
         });
     }
 
-    // Track interface receivers so we can stop them when interfaces are removed
-    let mut interface_receivers: HashMap<Ipv4Addr, ActoRef<()>> = HashMap::new();
-    let mut retired_receivers = HashSet::new();
-    sync_interface_receivers(
-        &mut ctx,
-        &sockets2,
-        &service_name,
-        &snd_ref,
-        &mut interface_receivers,
-        &mut retired_receivers,
-    );
-
-    // only stop when a supervised actor stops
+    let interface_sender = snd_ref.clone();
+    let interfaces = ctx.spawn_supervised("interfaces", move |ctx| {
+        manage_interfaces(ctx, sockets2, service_name, interface_sender)
+    });
     loop {
-        let msg = ctx.recv().await;
-        match msg {
+        match ctx.recv().await {
+            ActoInput::Message(Input::Interfaces(update)) => {
+                interfaces.send(update);
+            }
+            ActoInput::Message(Input::Advertisement(update)) => {
+                snd_ref.send(sender::MdnsMsg::Update(update));
+            }
             ActoInput::NoMoreSenders => {}
             ActoInput::Supervision { id, name, result } => {
-                if retired_receivers.remove(&id) {
-                    tracing::debug!("retired interface receiver {:?} ({}) stopped", id, name);
-                    continue;
-                }
                 match result {
-                    Ok(Ok(_)) => tracing::warn!("actor {:?} ({}) stopped", id, name),
-                    Ok(Err(e)) => {
-                        tracing::warn!("actor {:?} ({}) failed: {}", id, name, e)
-                    }
-                    Err(e) => {
-                        tracing::warn!("actor {:?} ({}) aborted: {}", id, name, e);
-                    }
+                    Ok(Ok(())) => tracing::warn!("actor {:?} ({}) stopped", id, name),
+                    Ok(Err(e)) => tracing::warn!("actor {:?} ({}) failed: {}", id, name, e),
+                    Err(e) => tracing::warn!("actor {:?} ({}) aborted: {}", id, name, e),
                 }
                 break;
             }
-            ActoInput::Message(msg) => match &msg {
-                Input::Ipv4Interfaces(interfaces) => {
-                    for previous in sockets2.get_all_interface_addresses_v4() {
-                        if !interfaces.contains(&previous) {
-                            sockets2.remove_interface_v4(previous);
+        }
+    }
+}
+
+// Socket setup can take several query intervals on a multi-interface host.
+// Keep it off the runtime worker and off the publication path.
+async fn manage_interfaces(
+    mut ctx: ActoCell<InterfaceUpdate, AcTokioRuntime, Result<(), ReceiverError>>,
+    sockets: Sockets,
+    service_name: Name,
+    sender: ActoRef<sender::MdnsMsg>,
+) -> Result<(), ReceiverError> {
+    let mut receivers = HashMap::new();
+    let mut retired = HashSet::new();
+    sync_interface_receivers(
+        &mut ctx,
+        &sockets,
+        &service_name,
+        &sender,
+        &mut receivers,
+        &mut retired,
+    );
+    loop {
+        match ctx.recv().await {
+            ActoInput::NoMoreSenders => return Ok(()),
+            ActoInput::Supervision { id, name, result } => {
+                if !retired.remove(&id) {
+                    return match result {
+                        Ok(result) => result,
+                        Err(error) => {
+                            tracing::warn!(?id, %name, %error, "interface receiver aborted");
+                            Ok(())
                         }
-                    }
-                    // Compare with successfully created sockets, not the last
-                    // requested snapshot, so a failed addition can be retried.
-                    for addr in interfaces {
-                        if let Err(error) = sockets2.add_interface_v4(*addr) {
-                            tracing::warn!("Failed to add interface {}: {}", addr, error);
-                        }
-                    }
-                    sync_interface_receivers(
-                        &mut ctx,
-                        &sockets2,
-                        &service_name,
-                        &snd_ref,
-                        &mut interface_receivers,
-                        &mut retired_receivers,
-                    );
+                    };
                 }
-                Input::Ipv6Interfaces(interfaces) => sockets2.set_ipv6_interfaces(interfaces),
-                Input::AddInterface(addr) => {
-                    if let IpAddr::V4(ipv4) = addr {
-                        if let Err(e) = sockets2.add_interface_v4(*ipv4) {
-                            tracing::warn!("Failed to add interface {}: {}", addr, e);
-                        }
-                        sync_interface_receivers(
-                            &mut ctx,
-                            &sockets2,
-                            &service_name,
-                            &snd_ref,
-                            &mut interface_receivers,
-                            &mut retired_receivers,
-                        );
-                    }
-                }
-                Input::RemoveInterface(addr) => {
-                    if let IpAddr::V4(ipv4) = addr {
-                        sockets2.remove_interface_v4(*ipv4);
-                        sync_interface_receivers(
-                            &mut ctx,
-                            &sockets2,
-                            &service_name,
-                            &snd_ref,
-                            &mut interface_receivers,
-                            &mut retired_receivers,
-                        );
+            }
+            ActoInput::Message(update) => {
+                let updated_sockets = sockets.clone();
+                tokio::task::spawn_blocking(move || update.apply(&updated_sockets))
+                    .await
+                    .expect("interface socket reconciliation");
+                sync_interface_receivers(
+                    &mut ctx,
+                    &sockets,
+                    &service_name,
+                    &sender,
+                    &mut receivers,
+                    &mut retired,
+                );
+            }
+        }
+    }
+}
+
+impl InterfaceUpdate {
+    fn apply(self, sockets: &Sockets) {
+        let add_v4 = |addr| {
+            if let Err(error) = sockets.add_interface_v4(addr) {
+                tracing::warn!("Failed to add interface {}: {}", addr, error);
+            }
+        };
+        match self {
+            Self::Ipv4Snapshot(interfaces) => {
+                for previous in sockets.get_all_interface_addresses_v4() {
+                    if !interfaces.contains(&previous) {
+                        sockets.remove_interface_v4(previous);
                     }
                 }
-                _ => {
-                    snd_ref.send(sender::MdnsMsg::Update(msg));
+                // Retry additions that failed to create sockets.
+                for addr in interfaces {
+                    add_v4(addr);
                 }
-            },
+            }
+            Self::Ipv6Snapshot(interfaces) => sockets.set_ipv6_interfaces(&interfaces),
+            Self::AddIpv4(addr) => add_v4(addr),
+            Self::RemoveIpv4(addr) => {
+                sockets.remove_interface_v4(addr);
+            }
         }
     }
 }
 
 fn sync_interface_receivers(
-    ctx: &mut ActoCell<Input, AcTokioRuntime, Result<(), ReceiverError>>,
+    ctx: &mut ActoCell<InterfaceUpdate, AcTokioRuntime, Result<(), ReceiverError>>,
     sockets: &Sockets,
     service_name: &Name,
     sender: &ActoRef<sender::MdnsMsg>,
@@ -226,11 +244,11 @@ mod tests {
             .expect("healthy guardian adds the next interface");
             let old = Arc::downgrade(&socket);
             drop(socket);
-            actor.me.send(if round == 0 {
-                Input::RemoveInterface(Ipv4Addr::LOCALHOST.into())
+            actor.me.send(Input::Interfaces(if round == 0 {
+                InterfaceUpdate::RemoveIpv4(Ipv4Addr::LOCALHOST)
             } else {
-                Input::Ipv4Interfaces(vec![])
-            });
+                InterfaceUpdate::Ipv4Snapshot(vec![])
+            }));
             tokio::time::timeout(Duration::from_secs(1), async {
                 while old.strong_count() != 0 {
                     tokio::task::yield_now().await;
@@ -242,11 +260,11 @@ mod tests {
                 !actor.handle.is_finished(),
                 "planned retirement must not stop discovery"
             );
-            actor.me.send(if round == 0 {
-                Input::AddInterface(Ipv4Addr::LOCALHOST.into())
+            actor.me.send(Input::Interfaces(if round == 0 {
+                InterfaceUpdate::AddIpv4(Ipv4Addr::LOCALHOST)
             } else {
-                Input::Ipv4Interfaces(vec![Ipv4Addr::LOCALHOST])
-            });
+                InterfaceUpdate::Ipv4Snapshot(vec![Ipv4Addr::LOCALHOST])
+            }));
         }
         actor.handle.abort();
     }

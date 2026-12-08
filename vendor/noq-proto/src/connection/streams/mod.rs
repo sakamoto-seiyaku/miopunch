@@ -369,6 +369,9 @@ impl<'a> SendStream<'a> {
             .map(get_or_insert_send(max_send_data, default_incremental))
             .ok_or(WriteError::ClosedStream)?;
 
+        if !stream.is_writable() {
+            return Err(WriteError::ClosedStream);
+        }
         if let Some(code) = stream.stop_reason {
             return Err(WriteError::Stopped(code));
         }

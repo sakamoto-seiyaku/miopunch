@@ -1,5 +1,5 @@
 use crate::{
-    guardian,
+    guardian::AdvertisementUpdate,
     socket::{Mode, Sockets},
     updater, Discoverer, Peer,
 };
@@ -12,7 +12,12 @@ use hickory_proto::{
     },
 };
 use rand::{rng, RngExt};
-use std::{collections::BTreeMap, net::IpAddr, str::FromStr, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
+    str::FromStr,
+    time::Duration,
+};
 
 const RESPONSE_DELAY: Duration = Duration::from_millis(100);
 
@@ -26,7 +31,7 @@ pub enum MdnsMsg {
     Response(BTreeMap<String, Peer>),
     Timeout(usize),
     SizeUpdate(usize),
-    Update(guardian::Input),
+    Update(AdvertisementUpdate),
 }
 
 pub async fn sender(
@@ -119,15 +124,17 @@ pub async fn sender(
             me.send(MdnsMsg::Timeout(timeout_count));
         });
 
-        let mut response_count = 0;
+        let mut responders = BTreeSet::new();
         has_responded = false;
         loop {
             if let ActoInput::Message(msg) = ctx.recv().await {
                 match msg {
                     MdnsMsg::Response(resp) => {
-                        response_count += resp.len() as u32;
+                        // A peer can answer on several interfaces. Count it once
+                        // for suppression, but still forward every observation.
+                        responders.extend(resp.keys().cloned());
                         updater.send(updater::Input::Peers(resp));
-                        if response_count >= cutoff {
+                        if responders.len() >= cutoff as usize {
                             timeout.abort();
                             break;
                         }
@@ -247,27 +254,26 @@ fn make_response(discoverer: &Discoverer, service_name: &Name) -> Option<Message
 fn update_response(
     discoverer: &mut Discoverer,
     service_name: &Name,
-    msg: guardian::Input,
+    msg: AdvertisementUpdate,
 ) -> Option<Message> {
     match msg {
-        guardian::Input::Ipv4Interfaces(_) | guardian::Input::Ipv6Interfaces(_) => None,
-        guardian::Input::RemoveAll => {
+        AdvertisementUpdate::RemoveAll => {
             discoverer.peers.remove(&discoverer.peer_id);
             make_response(discoverer, service_name)
         }
-        guardian::Input::RemovePort(port) => {
+        AdvertisementUpdate::RemovePort(port) => {
             if let Some(peers) = discoverer.peers.get_mut(&discoverer.peer_id) {
                 peers.addrs.retain(|(_, p)| *p != port);
             }
             make_response(discoverer, service_name)
         }
-        guardian::Input::RemoveAddr(addr) => {
+        AdvertisementUpdate::RemoveAddr(addr) => {
             if let Some(peers) = discoverer.peers.get_mut(&discoverer.peer_id) {
                 peers.addrs.retain(|(a, _)| *a != addr);
             }
             make_response(discoverer, service_name)
         }
-        guardian::Input::AddAddr(port, addrs) => {
+        AdvertisementUpdate::AddAddr(port, addrs) => {
             let peer = discoverer
                 .peers
                 .entry(discoverer.peer_id.clone())
@@ -279,7 +285,7 @@ fn update_response(
             }
             make_response(discoverer, service_name)
         }
-        guardian::Input::SetTxt(key, value) => {
+        AdvertisementUpdate::SetTxt(key, value) => {
             let peer = discoverer
                 .peers
                 .entry(discoverer.peer_id.clone())
@@ -287,21 +293,13 @@ fn update_response(
             peer.txt.insert(key, value);
             make_response(discoverer, service_name)
         }
-        guardian::Input::RemoveTxt(key) => {
+        AdvertisementUpdate::RemoveTxt(key) => {
             if let Some(peer) = discoverer.peers.get_mut(&discoverer.peer_id) {
                 let _ = peer.txt.remove(&key);
                 make_response(discoverer, service_name)
             } else {
                 None
             }
-        }
-        guardian::Input::AddInterface(_addr) => {
-            // Interface changes don't affect the response content
-            None
-        }
-        guardian::Input::RemoveInterface(_addr) => {
-            // Interface changes don't affect the response content
-            None
         }
     }
 }

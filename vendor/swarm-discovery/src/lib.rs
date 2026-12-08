@@ -8,6 +8,7 @@ mod socket;
 mod updater;
 
 use acto::{AcTokio, ActoHandle, ActoRef, ActoRuntime, SupervisionRef, TokioJoinHandle};
+use guardian::{AdvertisementUpdate, Input, InterfaceUpdate};
 use hickory_proto::rr::Name;
 use socket::{SocketError, Sockets};
 use std::{
@@ -421,41 +422,49 @@ impl Discoverer {
 #[must_use = "dropping this value will stop the mDNS discovery"]
 pub struct DropGuard {
     task: Option<TokioJoinHandle<()>>,
-    aref: ActoRef<guardian::Input>,
+    aref: ActoRef<Input>,
     _rt: AcTokio,
 }
 
 impl DropGuard {
     /// Remove all local addresses and stop advertising.
     pub fn remove_all(&self) {
-        self.aref.send(guardian::Input::RemoveAll);
+        self.aref
+            .send(Input::Advertisement(AdvertisementUpdate::RemoveAll));
     }
 
     /// Remove a specific port from the local addresses.
     pub fn remove_port(&self, port: u16) {
-        self.aref.send(guardian::Input::RemovePort(port));
+        self.aref
+            .send(Input::Advertisement(AdvertisementUpdate::RemovePort(port)));
     }
 
     /// Remove a specific address from the local addresses.
     pub fn remove_addr(&self, addr: IpAddr) {
-        self.aref.send(guardian::Input::RemoveAddr(addr));
+        self.aref
+            .send(Input::Advertisement(AdvertisementUpdate::RemoveAddr(addr)));
     }
 
     /// Replace the IPv4 interfaces used for multicast with the current snapshot.
     /// Failed socket creation is retried when the same snapshot is supplied again.
     pub fn set_ipv4_interfaces(&self, interfaces: Vec<Ipv4Addr>) {
-        self.aref.send(guardian::Input::Ipv4Interfaces(interfaces));
+        self.aref
+            .send(Input::Interfaces(InterfaceUpdate::Ipv4Snapshot(interfaces)));
     }
 
     /// Replace the local IPv6 interface indexes used for multicast.
     /// Supply preferred links first; an empty snapshot disables IPv6 multicast sends.
     pub fn set_ipv6_interfaces(&self, interfaces: Vec<u32>) {
-        self.aref.send(guardian::Input::Ipv6Interfaces(interfaces));
+        self.aref
+            .send(Input::Interfaces(InterfaceUpdate::Ipv6Snapshot(interfaces)));
     }
 
     /// Add a port and addresses to the local addresses.
     pub fn add(&self, port: u16, addrs: Vec<IpAddr>) {
-        self.aref.send(guardian::Input::AddAddr(port, addrs));
+        self.aref
+            .send(Input::Advertisement(AdvertisementUpdate::AddAddr(
+                port, addrs,
+            )));
     }
 
     /// Sets a TXT attribute for this peer.
@@ -475,13 +484,17 @@ impl DropGuard {
         value: Option<String>,
     ) -> Result<(), TxtAttributeError> {
         validate_txt_attribute(&key, value.as_deref())?;
-        self.aref.send(guardian::Input::SetTxt(key, value));
+        self.aref
+            .send(Input::Advertisement(AdvertisementUpdate::SetTxt(
+                key, value,
+            )));
         Ok(())
     }
 
     /// Removes a TXT attribute.
     pub fn remove_txt_attribute(&self, key: String) {
-        self.aref.send(guardian::Input::RemoveTxt(key));
+        self.aref
+            .send(Input::Advertisement(AdvertisementUpdate::RemoveTxt(key)));
     }
 
     /// Add a new IPv4 interface for multicast operations.
@@ -493,7 +506,7 @@ impl DropGuard {
     /// This does not change the IPv6 multicast configuration.
     pub fn add_interface_v4(&self, interface: Ipv4Addr) {
         self.aref
-            .send(guardian::Input::AddInterface(IpAddr::V4(interface)));
+            .send(Input::Interfaces(InterfaceUpdate::AddIpv4(interface)));
     }
 
     /// Remove an IPv4 interface from multicast operations.
@@ -503,7 +516,7 @@ impl DropGuard {
     /// This does not change the IPv6 multicast configuration.
     pub fn remove_interface_v4(&self, interface: Ipv4Addr) {
         self.aref
-            .send(guardian::Input::RemoveInterface(IpAddr::V4(interface)));
+            .send(Input::Interfaces(InterfaceUpdate::RemoveIpv4(interface)));
     }
 }
 

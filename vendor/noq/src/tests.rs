@@ -1791,7 +1791,8 @@ async fn nat_traversal_wakes_connection_driver() -> TestResult {
 /// to `StreamAffinity::Block`, writes and finishes it, and checks the server does
 /// not see the stream while the connection goes idle. It then unblocks the stream
 /// and checks that the server reads all of its data within 10s.
-#[tokio::test(start_paused = true)]
+// Real UDP I/O must run against real time; a paused clock can jump past QUIC deadlines.
+#[tokio::test]
 async fn stream_affinity_wakes_connection_driver() -> TestResult {
     let _logging = subscribe();
     let factory = EndpointFactory::new();
@@ -1867,7 +1868,7 @@ async fn stream_affinity_wakes_connection_driver() -> TestResult {
 ///
 /// The test sends one stream pinned to the first path, then one pinned to the second path.
 /// This is to ensure that the data was not sent on the first path as a fluke.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn stream_affinity_pins_stream_to_path() -> TestResult {
     let _logging = subscribe();
     let factory = EndpointFactory::new();
