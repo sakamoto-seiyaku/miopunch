@@ -132,20 +132,20 @@ async fn scenario(carrier: Carrier, fault: Fault) {
         config.udp_direct_disabled = false;
         node.save_resource_configuration(&config).unwrap();
         node.admission_gate()
-            .register_protocol(crate::BUSINESS, ProtocolScope::Member);
+            .register_protocol(super::super::BUSINESS, ProtocolScope::Member);
         node.bind_endpoint_with(
             Endpoint::builder(presets::Minimal)
                 .clear_ip_transports()
                 .bind_addr((Ipv4Addr::LOCALHOST, 0))
                 .unwrap()
-                .alpns(vec![crate::BUSINESS.to_vec()]),
+                .alpns(vec![super::super::BUSINESS.to_vec()]),
         )
         .await
         .unwrap()
     }
     let (left, right) = tokio::join!(bind_other(&joining), bind_other(&admin));
     let other_target = EndpointAddr::new(right.id()).with_ip_addr(right.bound_sockets()[0]);
-    let (out, inc) = tokio::join!(left.connect(other_target, crate::BUSINESS), async {
+    let (out, inc) = tokio::join!(left.connect(other_target, super::super::BUSINESS), async {
         right.accept().await.unwrap().await
     });
     let (out, inc) = (out.unwrap(), inc.unwrap());

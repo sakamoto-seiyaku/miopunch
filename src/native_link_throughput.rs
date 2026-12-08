@@ -1945,6 +1945,8 @@ mod tests {
         let config = ResourceConfig {
             replacement: Some(Vec::new()),
             tcp_direct_disabled: true,
+            lan_discovery: crate::resources::LanDiscovery::Disabled,
+            port_mapping: crate::resources::PortMapping::Disabled,
             ..ResourceConfig::default()
         };
         let provider = NativeClient::create_with_resources(

@@ -6,10 +6,11 @@ import readline from 'node:readline';
 import { readFile, readdir, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { checkWasmPackage } from './wasm-package.mjs';
 
 const [packagePath, executablePath, privateDirectory] = process.argv.slice(2);
 const packageRoot = path.resolve(packagePath);
-const entry = (await readdir(packageRoot)).find(name => name.endsWith('.js'));
+const entry = checkWasmPackage(packageRoot) ?? (await readdir(packageRoot)).find(name => name.endsWith('.js'));
 if (!entry) throw new Error('missing package entry');
 const browserHost = new URL('../../platform/browser/', import.meta.url);
 const actors = new Map();

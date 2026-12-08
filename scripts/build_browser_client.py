@@ -1,24 +1,34 @@
 #!/usr/bin/env python3
-"""Build one frozen WASM client graph and pin its complete web package.
-
-No runtime controller builds. Source, lock and standalone bindgen preconditions
-are checked before Cargo and again before publishing immutable artifacts.
-"""
+"""Refresh the development WASM package, or use --inputs to freeze and pin a build."""
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
+import tempfile
 import time
 
-from build_native_client import input_paths as native_inputs, capture_depfiles, RUSTC_VERSION
-from cargo_cache import ROOT, build_environment, cache_lease, cargo_command, disk_state
-from pin_artifact import pin_artifact
+from cargo_cache import (
+    GIB,
+    ROOT,
+    allocate_receipt_directory,
+    build_environment,
+    cache_lease,
+    cargo_artifacts,
+    cargo_command,
+    disk_state,
+    ensure_worktree_allowed,
+    summarize_failure_tail,
+)
 
 WASM_BINDGEN_VERSION = "0.2.129"
 WASM_BINDGEN = ROOT / ".artifacts/tools/wasm-bindgen" / WASM_BINDGEN_VERSION / "wasm-bindgen"
+WASM_TARGET = "wasm32-unknown-unknown"
+WASM_STEM = "miopunch_browser_probe"
 
 
 def default_bindgen():
@@ -29,10 +39,13 @@ def default_bindgen():
 
 
 def sha(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 def input_paths():
+    from build_native_client import input_paths as native_inputs
+
     names = native_inputs() | {"scripts/build_browser_client.py"}
     names.update(path.relative_to(ROOT).as_posix()
                  for path in (ROOT / "browser-probe/src").rglob("*") if path.is_file())
@@ -40,6 +53,8 @@ def input_paths():
 
 
 def validate(expected, bindgen, bindgen_sha):
+    from build_native_client import RUSTC_VERSION
+
     omitted = input_paths() - expected.keys()
     if omitted:
         raise RuntimeError("frozen browser graph omits inputs: " + ", ".join(sorted(omitted)))
@@ -58,14 +73,10 @@ def validate(expected, bindgen, bindgen_sha):
     return toolchain, version
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--inputs", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--wasm-bindgen", type=Path, default=default_bindgen())
-    parser.add_argument("--wasm-bindgen-sha", required=True)
-    parser.add_argument("--validate-only", action="store_true")
-    args = parser.parse_args()
+def build_frozen(args):
+    from build_native_client import capture_depfiles
+    from pin_artifact import pin_artifact
+
     expected = json.loads(args.inputs.read_text())
     bindgen = args.wasm_bindgen.resolve()
     toolchain, version = validate(expected, bindgen, args.wasm_bindgen_sha)
@@ -132,5 +143,190 @@ def main():
     print(json.dumps(report, indent=2, default=str))
 
 
+def workspace_digest(bindgen, version):
+    def unreadable(error):
+        raise error
+
+    paths = [".cargo/config.toml", "Cargo.toml", "Cargo.lock", "browser-probe/Cargo.toml"]
+    for directory in ("crates", "src", "browser-probe/src", "vendor"):
+        if directory == "crates" and not (ROOT / directory).exists():
+            continue
+        for parent, _, names in os.walk(ROOT / directory, onerror=unreadable):
+            relative = os.path.relpath(parent, ROOT)
+            for name in names:
+                if directory != "vendor" or name == "Cargo.toml" or name.endswith(".rs"):
+                    paths.append(f"{relative}/{name}")
+    bindgen_sha = sha(bindgen)
+    digest = hashlib.sha256()
+    digest.update(f"{version}\0{bindgen_sha}\0".encode())
+    for name in sorted(paths):
+        digest.update(os.fsencode(name) + b"\0" + bytes.fromhex(sha(ROOT / name)))
+    return digest.hexdigest(), bindgen_sha
+
+
+def build_identity(bindgen, expected_sha):
+    version = subprocess.check_output([str(bindgen), "--version"], text=True).strip()
+    if version != f"wasm-bindgen {WASM_BINDGEN_VERSION}":
+        raise RuntimeError(f"expected wasm-bindgen {WASM_BINDGEN_VERSION}, got {version!r}")
+    digest, bindgen_sha = workspace_digest(bindgen, version)
+    if expected_sha is not None and bindgen_sha != expected_sha:
+        raise RuntimeError("wasm-bindgen pin changed")
+    return digest, version, bindgen_sha
+
+
+def check_stamp(pkg, bindgen, expected_sha, profile):
+    result = {"fresh": False, "rebuilt": False, "package": str(pkg)}
+    stamp_path = pkg / ".stamp.json"
+    try:
+        recorded = stamp_path.read_text()
+        stamp = json.loads(recorded)
+        if not isinstance(stamp, dict) or stamp.get("profile") not in ("debug", "release"):
+            raise RuntimeError("invalid WASM stamp")
+        for name in (f"{WASM_STEM}_bg.wasm", f"{WASM_STEM}.js"):
+            if not (pkg / name).is_file():
+                raise RuntimeError(f"missing WASM package file: {pkg / name}")
+        if profile is not None and stamp["profile"] != profile:
+            raise RuntimeError(f"WASM package uses {stamp['profile']}, expected {profile}")
+        digest, version, _ = build_identity(bindgen, expected_sha)
+        if stamp.get("inputDigest") != digest or stamp.get("bindgen") != version:
+            raise RuntimeError("workspace source or wasm-bindgen differs from the WASM stamp")
+        if stamp.get("wasmSha256") != sha(pkg / f"{WASM_STEM}_bg.wasm"):
+            raise RuntimeError("WASM package checksum differs from the WASM stamp")
+        if stamp.get("jsSha256") != sha(pkg / f"{WASM_STEM}.js"):
+            raise RuntimeError("JavaScript package checksum differs from the WASM stamp")
+        if stamp_path.read_text() != recorded:
+            raise RuntimeError("WASM stamp changed during the check")
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        return result | {"reason": str(error)}
+    return result | {"fresh": True, "profile": stamp["profile"], "inputDigest": digest}
+
+
+def write_stamp(path, stamp):
+    handle = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False)
+    pending = Path(handle.name)
+    try:
+        with handle:
+            handle.write(json.dumps(stamp, indent=2) + "\n")
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def build_incremental(args):
+    pkg = ROOT / "browser-probe/pkg"
+    bindgen = args.wasm_bindgen.resolve()
+    profile = "release" if args.release else "debug"
+    if args.check_stamp or args.if_needed:
+        selected_profile = profile if args.release or args.if_needed else None
+        status = check_stamp(pkg, bindgen, args.wasm_bindgen_sha, selected_profile)
+        if args.check_stamp or status["fresh"]:
+            print(json.dumps(status))
+            return 0 if status["fresh"] else 1
+
+    ensure_worktree_allowed(allow_worktree=args.allow_worktree_build)
+    target = (ROOT / "target").resolve()
+    cargo_args = ["build", "--locked", "--offline", "--manifest-path", str(ROOT / "browser-probe/Cargo.toml"),
+                  "--target", WASM_TARGET, "--lib", "--features", "rtc-probe"]
+    if args.release:
+        cargo_args.append("--release")
+    if args.jobs is not None:
+        cargo_args.extend(["--jobs", str(args.jobs)])
+    command = cargo_command(cargo_args, target)
+    env = build_environment(target)
+    max_cache = None if args.max_cache_gib is None else int(args.max_cache_gib * GIB)
+    started = time.monotonic()
+    with cache_lease(target, max_cache=max_cache) as before:
+        if args.if_needed:
+            # Another builder could have published while we waited for the lease.
+            status = check_stamp(pkg, bindgen, args.wasm_bindgen_sha, profile)
+            if status["fresh"]:
+                print(json.dumps(status))
+                return 0
+        digest, version, bindgen_sha = build_identity(bindgen, args.wasm_bindgen_sha)
+        output = args.output.resolve() if args.output else allocate_receipt_directory(label="browser-wasm")
+        output.mkdir(parents=True, exist_ok=False)
+        receipt = output / "build-report.json"
+        report = {"fresh": False, "rebuilt": False, "freshArtifacts": 0, "rebuiltArtifacts": 0,
+                  "platform": WASM_TARGET, "profile": profile,
+                  "command": command, "diskBefore": before, "bindgenSha256": bindgen_sha,
+                  "receipt": str(receipt), "exit": 1}
+        try:
+            with (output / "cargo.jsonl").open("w") as out, (output / "cargo.stderr.log").open("w") as err:
+                result = subprocess.run(command, cwd=ROOT, env=env, stdout=out, stderr=err)
+            report["cargoExit"] = result.returncode
+            for artifact in cargo_artifacts(output / "cargo.jsonl"):
+                key = "freshArtifacts" if artifact["fresh"] else "rebuiltArtifacts"
+                report[key] += 1
+            if result.returncode:
+                tail = summarize_failure_tail(output / "cargo.stderr.log", output / "cargo.jsonl")
+                if tail:
+                    print(tail, file=sys.stderr)
+                report["exit"] = result.returncode
+                raise RuntimeError("Cargo failed")
+
+            wasm = target / WASM_TARGET / profile / f"{WASM_STEM}.wasm"
+            pkg.mkdir(parents=True, exist_ok=True)
+            stamp_path = pkg / ".stamp.json"
+            stamp_path.unlink(missing_ok=True)
+            binding = [str(bindgen), "--target", "web", "--out-dir", str(pkg), str(wasm)]
+            report["bindgenCommand"] = binding
+            with (output / "bindgen.log").open("w") as log:
+                result = subprocess.run(binding, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+            report["bindgenExit"] = result.returncode
+            if result.returncode:
+                report["exit"] = result.returncode
+                raise RuntimeError(f"wasm-bindgen failed; see {output / 'bindgen.log'}")
+            report["rebuilt"] = True
+            if workspace_digest(bindgen, version)[0] != digest:
+                raise RuntimeError("workspace source or wasm-bindgen changed during the build; rebuild the package")
+            stamp = {"inputDigest": digest, "bindgen": version, "profile": profile,
+                     "wasmSha256": sha(pkg / f"{WASM_STEM}_bg.wasm"), "jsSha256": sha(pkg / f"{WASM_STEM}.js"),
+                     "updatedAt": time.time()}
+            write_stamp(stamp_path, stamp)
+            report.update(stamp, exit=0, fresh=True, package=str(pkg))
+        except (OSError, RuntimeError) as error:
+            report["reason"] = str(error)
+        finally:
+            report["seconds"] = round(time.monotonic() - started, 3)
+            receipt.write_text(json.dumps(report, indent=2) + "\n")
+        print(json.dumps(report))
+        return report["exit"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--inputs", type=Path, help="frozen source digest manifest")
+    parser.add_argument("--output", type=Path, help="receipt directory (rotating by default for incremental builds)")
+    parser.add_argument("--wasm-bindgen", type=Path, default=default_bindgen())
+    parser.add_argument("--wasm-bindgen-sha")
+    parser.add_argument("--validate-only", action="store_true", help="validate frozen inputs without building")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-stamp", action="store_true", help="check the package without invoking Cargo")
+    mode.add_argument("--if-needed", action="store_true", help="build only when the package is stale")
+    parser.add_argument("--release", action="store_true")
+    parser.add_argument("--max-cache-gib", type=float)
+    parser.add_argument("--jobs", type=int)
+    parser.add_argument("--allow-worktree-build", action="store_true")
+    args = parser.parse_args()
+    if args.inputs is not None:
+        if args.wasm_bindgen_sha is None or (args.output is None and not args.validate_only):
+            parser.error("--inputs requires --wasm-bindgen-sha and, when building, --output")
+        if (args.check_stamp or args.if_needed or args.release or args.allow_worktree_build
+                or args.max_cache_gib is not None or args.jobs is not None):
+            parser.error("--inputs cannot be combined with incremental build options")
+        return build_frozen(args)
+    if args.validate_only:
+        parser.error("--validate-only requires --inputs; use --check-stamp for the development package")
+    if args.jobs is not None and args.jobs < 1:
+        parser.error("--jobs must be positive")
+    if args.max_cache_gib is not None and not 0 < args.max_cache_gib < float("inf"):
+        parser.error("--max-cache-gib must be finite and positive")
+    try:
+        return build_incremental(args)
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+        print(json.dumps({"fresh": False, "rebuilt": False, "reason": str(error)}))
+        return 1
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

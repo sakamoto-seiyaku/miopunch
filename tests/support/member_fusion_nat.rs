@@ -68,7 +68,7 @@ async fn enhanced_udp_through_translated_members() {
     resources.replacement = Some(
         [resource(&relay_url)]
             .into_iter()
-            .chain(STUN_PORTS.map(|port| observation_resource(format!("stun://{WAN}:{port}/"))))
+            .chain(STUN_PORTS.map(|port| observation_resource(format!("stun://{WAN}:{port}/")).resource))
             .collect(),
     );
     resources.udp_direct_disabled = false;

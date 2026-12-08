@@ -17,8 +17,8 @@ path = "src/main.rs"
 miopunch-native-probe = { path = "../.." }
 nsh-core = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1" }
 nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1" }
-tokio = { version = "=1.52.3", features = ["rt-multi-thread", "sync", "time"] }
-serde_json = "=1.0.151"
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "sync", "time"] }
+serde_json = "1.0.151"
 p2panda-auth = { path = "../../vendor/p2panda-auth" }
 qrcodegen = "=1.8.0"
 quircs = "=0.10.3"
@@ -38,6 +38,8 @@ windows = { version = "=0.62.2", features = [
 nsh-platform-android = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
 
 [patch.crates-io]
+iroh-mdns-address-lookup = { path = "../../vendor/iroh-mdns-address-lookup" }
+swarm-discovery = { path = "../../vendor/swarm-discovery" }
 iroh-relay = { path = "../../vendor/iroh-relay" }
 p2panda-sync = { path = "../../vendor/p2panda-sync" }
 iroh = { path = "../../vendor/iroh" }
@@ -46,3 +48,4 @@ noq-proto = { path = "../../vendor/noq-proto" }
 p2panda-auth = { path = "../../vendor/p2panda-auth" }
 netwatch = { path = "../../vendor/netwatch" }
 portmapper = { path = "../../vendor/portmapper" }
+js-sys = { path = "../../vendor/js-sys" }

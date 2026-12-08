@@ -1,4 +1,5 @@
 import { artifactPath } from './artifact-path.mjs';
+import { checkWasmPackage } from './wasm-package.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createReadStream, existsSync, readdirSync } from 'node:fs';
@@ -73,11 +74,12 @@ function staticServer() {
   });
 }
 
+checkWasmPackage(join(browserRoot, 'pkg'));
+
 let browser;
 const web = staticServer();
 try {
   assert(existsSync(probe), 'build browser-probe-native first');
-  assert(existsSync(join(browserRoot, 'pkg/miopunch_browser_probe_bg.wasm')), 'run wasm-bindgen build first');
   const relayAddr = await start(['relay', '0'], /^RELAY (\S+)/);
   const relay = `http://${relayAddr}/`;
   const nativeId = await start(['serve', relay], /^READY (\S+)/);

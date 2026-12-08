@@ -237,7 +237,14 @@ mod tests {
     async fn pairing_not_received_before_acknowledgement_and_closes_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("paired-node");
-        let pairing = NativePairing::start(&target, Ipv4Addr::LOCALHOST, ResourceConfig::default())
+        let resources = ResourceConfig {
+            replacement: Some(Vec::new()),
+            tcp_direct_disabled: true,
+            lan_discovery: crate::resources::LanDiscovery::Disabled,
+            port_mapping: crate::resources::PortMapping::Disabled,
+            ..ResourceConfig::default()
+        };
+        let pairing = NativePairing::start(&target, Ipv4Addr::LOCALHOST, resources)
             .await
             .unwrap();
         assert!(!pairing.received().await);

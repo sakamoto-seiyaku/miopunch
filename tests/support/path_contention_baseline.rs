@@ -1,6 +1,6 @@
 //! Crossed ACTIVE exchanges on the RTC member protocol.
-use crate::member_path_lab::{DEADLINE, FLOOR, delayed_relay, observe_stun};
-use crate::{ObserveBusiness, join, rtc_without_direct_permission};
+use super::member_path_lab::{DEADLINE, FLOOR, delayed_relay, observe_stun};
+use super::{ObserveBusiness, join, rtc_without_direct_permission};
 use iroh::endpoint::{BeforeConnectOutcome, EndpointHooks};
 use iroh::{EndpointAddr, TransportAddr};
 use miopunch_native_probe::resources::{Resource, ResourceUse};

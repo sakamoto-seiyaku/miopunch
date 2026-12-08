@@ -665,3 +665,7 @@ fn policy(
         GroupAction::Create { .. } => false,
     }
 }
+
+#[cfg(test)]
+#[path = "management_auth_tests.rs"]
+mod management_auth_tests;

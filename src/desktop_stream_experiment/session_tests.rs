@@ -22,7 +22,8 @@ fn local_test_config() -> ResourceConfig {
     serde_json::from_value(serde_json::json!({
         "defaults": {"revision": 2, "resources": []}, "replacement": [],
         "disabled": [], "disabled_uses": ["Observation", "Lookup", "Signaling", "DataRelay"],
-        "lan_discovery": "Disabled", "port_mapping": "Disabled"
+        "lan_discovery": "Disabled", "port_mapping": "Disabled",
+        "tcp_listen": "127.0.0.1:0"
     }))
     .unwrap()
 }
@@ -252,6 +253,7 @@ async fn admit(host: &NativeClient, directory: &Path, config: ResourceConfig) ->
         .unwrap();
     client.request_admission(&invite).await.unwrap();
     host.sync_services(client.address()).await.unwrap();
+    client.sync_services(host.address()).await.unwrap();
     client
 }
 

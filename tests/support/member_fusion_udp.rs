@@ -1,11 +1,12 @@
-#[path = "udp_blackhole.rs"]
-mod udp_blackhole;
 #[cfg(target_os = "linux")]
 #[path = "member_fusion_nat.rs"]
 mod nat_lab;
+#[path = "udp_blackhole.rs"]
+mod udp_blackhole;
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::NonZeroU16,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -83,7 +84,7 @@ impl Pair {
         binds: [IpAddr; 2],
         delay: Duration,
         preference: PathPreference,
-        observers: &[Resource],
+        observers: &[Observer],
         configure: impl Fn(iroh::endpoint::Builder) -> iroh::endpoint::Builder,
     ) -> Self {
         let relay = relay().await;
@@ -101,9 +102,16 @@ impl Pair {
             config.replacement = Some(
                 [resource(&url)]
                     .into_iter()
-                    .chain(observers.iter().cloned())
+                    .chain(observers.iter().map(|observer| observer.resource.clone()))
                     .collect(),
             );
+            for observer in observers {
+                if let Some(port) = observer.quic_port {
+                    config
+                        .observation_quic_ports
+                        .insert(observer.resource.url.clone(), port);
+                }
+            }
             config.udp_direct_disabled = false;
             config.path_selection.preference = preference;
             node.save_resource_configuration(&config).unwrap();
@@ -175,11 +183,26 @@ impl Pair {
     }
 }
 
-fn observation_resource(url: String) -> Resource {
-    Resource {
-        url,
-        uses: [ResourceUse::Observation].into(),
-        limitation: "controlled loopback observer".into(),
+struct Observer {
+    resource: Resource,
+    quic_port: Option<NonZeroU16>,
+}
+
+fn observation_resource(url: String) -> Observer {
+    Observer {
+        resource: Resource {
+            url,
+            uses: [ResourceUse::Observation].into(),
+            limitation: "controlled loopback observer".into(),
+        },
+        quic_port: None,
+    }
+}
+
+fn qad_observer(url: String, destination: SocketAddr) -> Observer {
+    Observer {
+        quic_port: Some(NonZeroU16::new(destination.port()).unwrap()),
+        ..observation_resource(url)
     }
 }
 
@@ -199,12 +222,10 @@ use stun_observer::reply_one_stun;
 async fn enhanced_round_uses_two_samples_while_qad_is_waiting_on_the_original() {
     use tokio::net::UdpSocket;
 
-    let qad = UdpSocket::bind((
-        Ipv4Addr::new(127, 0, 0, 14),
-        iroh_relay::defaults::DEFAULT_RELAY_QUIC_PORT,
-    ))
-    .await
-    .unwrap();
+    let qad = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 14), 0))
+        .await
+        .unwrap();
+    let qad_destination = qad.local_addr().unwrap();
     let stun_a = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let stun_b = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let pair = Pair::bind_with_observers(
@@ -213,7 +234,10 @@ async fn enhanced_round_uses_two_samples_while_qad_is_waiting_on_the_original() 
         LOW_RELAY_DELAY,
         PathPreference::Quality,
         &[
-            observation_resource("https://127.0.0.14/".into()),
+            qad_observer(
+                format!("https://{}/", qad_destination.ip()),
+                qad_destination,
+            ),
             observation_resource(format!("stun://{}/", stun_a.local_addr().unwrap())),
             observation_resource(format!("stun://{}/", stun_b.local_addr().unwrap())),
         ],
@@ -306,14 +330,13 @@ async fn qad_only_round_charges_submitted_requests_even_without_a_mapping_reply(
     for extra_binding in [false, true] {
         let addresses = [Ipv4Addr::new(127, 0, 0, 16), Ipv4Addr::new(127, 0, 0, 17)];
         let observers = [
-            UdpSocket::bind((addresses[0], iroh_relay::defaults::DEFAULT_RELAY_QUIC_PORT))
-                .await
-                .unwrap(),
-            UdpSocket::bind((addresses[1], iroh_relay::defaults::DEFAULT_RELAY_QUIC_PORT))
-                .await
-                .unwrap(),
+            UdpSocket::bind((addresses[0], 0)).await.unwrap(),
+            UdpSocket::bind((addresses[1], 0)).await.unwrap(),
         ];
-        let resources = addresses.map(|ip| observation_resource(format!("https://{ip}/")));
+        let resources = observers.each_ref().map(|socket| {
+            let destination = socket.local_addr().unwrap();
+            qad_observer(format!("https://{}/", destination.ip()), destination)
+        });
         let pair = Pair::bind_with_observers(
             LOOPBACK,
             LOOPBACK,
@@ -431,10 +454,12 @@ async fn qad_only_round_without_an_ipv4_sender_can_retry_immediately() {
     use tokio::net::UdpSocket;
 
     let ips = [Ipv4Addr::new(127, 0, 0, 18), Ipv4Addr::new(127, 0, 0, 19)];
-    let port = iroh_relay::defaults::DEFAULT_RELAY_QUIC_PORT;
-    let first = UdpSocket::bind((ips[0], port)).await.unwrap();
-    let second = UdpSocket::bind((ips[1], port)).await.unwrap();
-    let resources = ips.map(|ip| observation_resource(format!("https://{ip}/")));
+    let first = UdpSocket::bind((ips[0], 0)).await.unwrap();
+    let second = UdpSocket::bind((ips[1], 0)).await.unwrap();
+    let resources = [&first, &second].map(|socket| {
+        let destination = socket.local_addr().unwrap();
+        qad_observer(format!("https://{}/", destination.ip()), destination)
+    });
     let pair = Pair::bind_with_observers(
         [Ipv6Addr::LOCALHOST.into(); 2],
         [Ipv6Addr::LOCALHOST.into(); 2],
@@ -500,8 +525,12 @@ async fn paired_plan(pair: &Pair, initiator: usize, plan: &MemberUdpPlan) -> Mem
 
 #[tokio::test]
 async fn enhanced_udp_moves_the_original_business_stream() {
-    let observer_a = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let observer_b = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let observer_a = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let observer_b = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
     let pair = Pair::bind_with_observers(
         LOOPBACK,
         LOOPBACK,
@@ -529,14 +558,27 @@ async fn enhanced_udp_moves_the_original_business_stream() {
         tokio::join!(
             pair.connections[0].coordinate_udp_traversal(deadline, &cancel),
             async {
-                tokio::join!(reply_stun(&observer_a, expected), reply_stun(&observer_b, expected));
+                tokio::join!(
+                    reply_stun(&observer_a, expected),
+                    reply_stun(&observer_b, expected)
+                );
                 qualified_udp(&pair.connections, expected, started, true).await;
-                wait_for("both sides have enhanced winner evidence", BUSINESS_LIMIT, || {
-                    pair.connections.iter().all(|connection| connection.udp_traversal()
-                        .is_some_and(|report| report.first_match.is_some() && report.validated.is_some()))
-                }).await;
+                wait_for(
+                    "both sides have enhanced winner evidence",
+                    BUSINESS_LIMIT,
+                    || {
+                        pair.connections.iter().all(|connection| {
+                            connection.udp_traversal().is_some_and(|report| {
+                                report.first_match.is_some() && report.validated.is_some()
+                            })
+                        })
+                    },
+                )
+                .await;
                 let round = pair.connections[0].udp_traversal().unwrap().round;
-                stream.confirm_round_trip(&pair.connections, round, 151).await;
+                stream
+                    .confirm_round_trip(&pair.connections, round, 151)
+                    .await;
             },
         )
     })
@@ -546,9 +588,13 @@ async fn enhanced_udp_moves_the_original_business_stream() {
     paired_plan(&pair, 0, &plan).await;
     assert!(!plan.fallback);
     wait_for("both sides settled enhanced UDP", BUSINESS_LIMIT, || {
-        pair.connections.iter().all(|connection| connection.udp_traversal()
-            .is_some_and(|report| report.outcome.is_some()))
-    }).await;
+        pair.connections.iter().all(|connection| {
+            connection
+                .udp_traversal()
+                .is_some_and(|report| report.outcome.is_some())
+        })
+    })
+    .await;
     for (side, connection) in pair.connections.iter().enumerate() {
         let report = connection.udp_traversal().unwrap();
         assert_eq!(report.outcome, Some(Ok(())), "{report:?}");
@@ -559,24 +605,29 @@ async fn enhanced_udp_moves_the_original_business_stream() {
         let (matched, matched_at) = report.first_match.as_ref().unwrap();
         assert_eq!(matched.local_addr, expected[side]);
         assert_eq!(matched.remote, expected[1 - side]);
-        assert!(report.started <= *matched_at && *matched_at <= report.validated.unwrap().1.sent_at);
+        assert!(
+            report.started <= *matched_at && *matched_at <= report.validated.unwrap().1.sent_at
+        );
         eprintln!("MIO150 visitor=0 side={side} {report:?}");
     }
-    assert_eq!(pair.connections.each_ref().map(MemberConnection::stable_id), ids);
+    assert_eq!(
+        pair.connections.each_ref().map(MemberConnection::stable_id),
+        ids
+    );
     pair.close().await;
 }
 
 #[tokio::test]
 async fn enhanced_round_deduplicates_qad_destinations_and_falls_back_for_one_sample() {
-    use iroh_relay::{defaults::DEFAULT_RELAY_QUIC_PORT, server, tls::CaTlsConfig};
+    use iroh_relay::{server, tls::CaTlsConfig};
 
-    let destination = (Ipv4Addr::LOCALHOST, DEFAULT_RELAY_QUIC_PORT).into();
     let (certs, tls) = server::testing::self_signed_tls_certs_and_config();
-    let mut quic = server::QuicConfig::new(destination);
+    let mut quic = server::QuicConfig::new((Ipv4Addr::LOCALHOST, 0));
     quic.server_config = Some(tls);
     let mut config = server::ServerConfig::default();
     config.quic = Some(quic);
     let qad = server::Server::spawn(config).await.unwrap();
+    let destination = qad.quic_addr().unwrap();
     let stun = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -587,8 +638,8 @@ async fn enhanced_round_deduplicates_qad_destinations_and_falls_back_for_one_sam
         LOW_RELAY_DELAY,
         PathPreference::Quality,
         &[
-            observation_resource("https://127.0.0.1:44341/".into()),
-            observation_resource("https://127.0.0.1:44342/".into()),
+            qad_observer("https://127.0.0.1/".into(), destination),
+            qad_observer(format!("https://{destination}/"), destination),
             observation_resource(format!("stun://{stun_destination}/")),
         ],
         |builder| builder.ca_tls_config(CaTlsConfig::custom_roots(certs.clone())),
@@ -1126,26 +1177,40 @@ impl OriginalStream {
         self.echo(data).await;
     }
 
-    pub(super) async fn confirm_round_trip(&mut self, connections: &[MemberConnection; 2], round: [u8; 16], data: u64) {
+    pub(super) async fn confirm_round_trip(
+        &mut self,
+        connections: &[MemberConnection; 2],
+        round: [u8; 16],
+        data: u64,
+    ) {
         let payload = data.to_be_bytes();
         tokio::try_join!(
             connections[0].confirm_udp_business(round, &mut self.outgoing, async |stream| {
                 let (send, recv) = stream.streams();
-                send.write_all(&payload).await.map_err(std::io::Error::other)?;
+                send.write_all(&payload)
+                    .await
+                    .map_err(std::io::Error::other)?;
                 let mut response = [0; 8];
-                recv.read_exact(&mut response).await.map_err(std::io::Error::other)?;
+                recv.read_exact(&mut response)
+                    .await
+                    .map_err(std::io::Error::other)?;
                 assert_eq!(response, payload);
                 Ok(())
             }),
             connections[1].confirm_udp_business(round, &mut self.incoming, async |stream| {
                 let (send, recv) = stream.streams();
                 let mut request = [0; 8];
-                recv.read_exact(&mut request).await.map_err(std::io::Error::other)?;
+                recv.read_exact(&mut request)
+                    .await
+                    .map_err(std::io::Error::other)?;
                 assert_eq!(request, payload);
-                send.write_all(&request).await.map_err(std::io::Error::other)?;
+                send.write_all(&request)
+                    .await
+                    .map_err(std::io::Error::other)?;
                 Ok(())
             })
-        ).unwrap();
+        )
+        .unwrap();
     }
 }
 
@@ -1271,7 +1336,12 @@ async fn split_path_occupancy_follows_the_business_lease() {
             .unwrap();
         maintenance.streams().0.write_all(b"check").await.unwrap();
         let mut check = [0; 5];
-        maintenance_peer.streams().1.read_exact(&mut check).await.unwrap();
+        maintenance_peer
+            .streams()
+            .1
+            .read_exact(&mut check)
+            .await
+            .unwrap();
         assert_eq!(&check, b"check");
         assert!(check_path.confirm());
         let pings = || {
@@ -1355,38 +1425,48 @@ async fn wait_split_candidates(
 ) -> [noq_proto::PathId; 2] {
     let mut qualified = None;
     let mut comparable_since = None;
-    wait_for("two comparable physical paths on the original", BUSINESS_LIMIT, || {
-        let paths = sender.paths();
-        let healthy = |path: &iroh::endpoint::Path| {
-            path.is_ip()
-                && path.stats().acknowledgment.is_some()
-                && receiver.paths().get(path.id()).is_some_and(|path| {
-                    path.is_ip() && path.stats().acknowledgment.is_some()
-                })
-        };
-        let Some(primary) = paths.iter().find(|path| path.is_selected() && healthy(path)) else {
-            comparable_since = None;
-            return false;
-        };
-        if let Some(other) = paths.iter().find(|path| {
-            path.remote_addr() != primary.remote_addr()
-                && healthy(path)
-                && path.stats().rtt.abs_diff(primary.stats().rtt) < Duration::from_millis(5)
-        }) {
-            let ids = [primary.id(), other.id()];
-            let mut comparable = ids;
-            comparable.sort();
-            if comparable_since.is_none_or(|(paths, _)| paths != comparable) {
-                comparable_since = Some((comparable, Instant::now()));
+    wait_for(
+        "two comparable physical paths on the original",
+        BUSINESS_LIMIT,
+        || {
+            let paths = sender.paths();
+            let healthy = |path: &iroh::endpoint::Path| {
+                path.is_ip()
+                    && path.stats().acknowledgment.is_some()
+                    && receiver
+                        .paths()
+                        .get(path.id())
+                        .is_some_and(|path| path.is_ip() && path.stats().acknowledgment.is_some())
+            };
+            let Some(primary) = paths
+                .iter()
+                .find(|path| path.is_selected() && healthy(path))
+            else {
+                comparable_since = None;
+                return false;
+            };
+            if let Some(other) = paths.iter().find(|path| {
+                path.remote_addr() != primary.remote_addr()
+                    && healthy(path)
+                    && path.stats().rtt.abs_diff(primary.stats().rtt) < Duration::from_millis(5)
+            }) {
+                let ids = [primary.id(), other.id()];
+                let mut comparable = ids;
+                comparable.sort();
+                if comparable_since.is_none_or(|(paths, _)| paths != comparable) {
+                    comparable_since = Some((comparable, Instant::now()));
+                }
+                if comparable_since
+                    .is_some_and(|(_, since)| since.elapsed() >= Duration::from_millis(1050))
+                {
+                    qualified = Some(ids);
+                }
+            } else {
+                comparable_since = None;
             }
-            if comparable_since.is_some_and(|(_, since)| since.elapsed() >= Duration::from_millis(1050)) {
-                qualified = Some(ids);
-            }
-        } else {
-            comparable_since = None;
-        }
-        qualified.is_some()
-    })
+            qualified.is_some()
+        },
+    )
     .await;
     let paths = qualified.unwrap();
     eprintln!("MIO178 comparable paths {paths:?}");
@@ -1408,7 +1488,9 @@ async fn stream_on_path(
     path: noq_proto::PathId,
     payload: u64,
 ) {
-    let request = receiver.test_observe_stream_receive(path, &stream.incoming).unwrap();
+    let request = receiver
+        .test_observe_stream_receive(path, &stream.incoming)
+        .unwrap();
     stream.round_trip(payload).await;
     assert!(
         request.confirm(),
@@ -1478,13 +1560,21 @@ async fn old_qnt_retries_do_not_probe_new_balancing_candidates() {
     let [client, server] = &pair.connections;
     let addresses = pair.addresses();
     let gate = UdpBlackhole::new(addresses);
-    assert!(pair.connections.iter().all(|conn| {
-        conn.paths().iter().all(|path| !path.is_ip())
-    }));
+    assert!(
+        pair.connections
+            .iter()
+            .all(|conn| { conn.paths().iter().all(|path| !path.is_ip()) })
+    );
     let ids = pair.connections.each_ref().map(MemberConnection::stable_id);
-    let previous_candidate = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 4], 0))).await.unwrap();
-    let candidate_b = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 2], 0))).await.unwrap();
-    let candidate_c = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 3], 0))).await.unwrap();
+    let previous_candidate = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 4], 0)))
+        .await
+        .unwrap();
+    let candidate_b = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 2], 0)))
+        .await
+        .unwrap();
+    let candidate_c = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 3], 0)))
+        .await
+        .unwrap();
     let mut previous_probe = [0; 1200];
     let mut b_probe = [0; 1200];
     let mut c_probe = [0; 1200];
@@ -1492,7 +1582,10 @@ async fn old_qnt_retries_do_not_probe_new_balancing_candidates() {
         pair.endpoints[1]
             .test_add_external_addr(previous_candidate.local_addr().unwrap())
             .await;
-        let (_, source) = previous_candidate.recv_from(&mut previous_probe).await.unwrap();
+        let (_, source) = previous_candidate
+            .recv_from(&mut previous_probe)
+            .await
+            .unwrap();
         assert_eq!(source, addresses[0]);
         assert!(client.stats().frame_tx.reach_out > 0);
 
@@ -1507,8 +1600,10 @@ async fn old_qnt_retries_do_not_probe_new_balancing_candidates() {
         let advertised_before = client.stats().frame_rx.add_address;
         let rounds_before = client.stats().frame_tx.reach_out;
         pair.endpoints[0]
-            .learn_ip_candidates(EndpointAddr::new(pair.endpoints[1].id())
-                .with_ip_addr(candidate_b.local_addr().unwrap()))
+            .learn_ip_candidates(
+                EndpointAddr::new(pair.endpoints[1].id())
+                    .with_ip_addr(candidate_b.local_addr().unwrap()),
+            )
             .await;
         pair.endpoints[1]
             .test_add_external_addr(candidate_b.local_addr().unwrap())
@@ -1525,21 +1620,33 @@ async fn old_qnt_retries_do_not_probe_new_balancing_candidates() {
         })
         .await;
 
-        while previous_candidate.try_recv_from(&mut previous_probe).is_ok() {}
-        let (_, source) = previous_candidate.recv_from(&mut previous_probe).await.unwrap();
+        while previous_candidate
+            .try_recv_from(&mut previous_probe)
+            .is_ok()
+        {}
+        let (_, source) = previous_candidate
+            .recv_from(&mut previous_probe)
+            .await
+            .unwrap();
         assert_eq!(source, addresses[0]);
         assert_eq!(client.stats().frame_tx.reach_out, rounds_before);
         assert!(
-            time::timeout(Duration::from_millis(250), candidate_c.recv_from(&mut c_probe))
-                .await
-                .is_err(),
+            time::timeout(
+                Duration::from_millis(250),
+                candidate_c.recv_from(&mut c_probe)
+            )
+            .await
+            .is_err(),
             "the older QNT round also probed the new candidate C"
         );
         stream_on_path(server, &mut original, paths[1], 5).await;
     })
     .await
     .expect("the prior QNT round retries while a healthy path carries both streams");
-    assert_eq!(pair.connections.each_ref().map(MemberConnection::stable_id), ids);
+    assert_eq!(
+        pair.connections.each_ref().map(MemberConnection::stable_id),
+        ids
+    );
     pair.close().await;
 }
 
@@ -1956,8 +2063,15 @@ async fn ack_return_original_stream_during_one_way_udp_loss() {
     let events = pair.connections.each_ref().map(|c| c.test_path_events());
     let frame_counts = |c: &MemberConnection| {
         let paths = c.paths();
-        [false, true].map(|relay| paths.iter().find(|p| p.is_relay() == relay).unwrap()
-            .stats().frame_tx.stream)
+        [false, true].map(|relay| {
+            paths
+                .iter()
+                .find(|p| p.is_relay() == relay)
+                .unwrap()
+                .stats()
+                .frame_tx
+                .stream
+        })
     };
     let initial = pair.connections.each_ref().map(frame_counts);
     let spec = std::env::var("MIO_ACK_ONE_WAY").unwrap_or_else(|_| "short-server".into());
@@ -1970,13 +2084,26 @@ async fn ack_return_original_stream_during_one_way_udp_loss() {
     };
     let blocked = UdpBlackhole::one_way(sockets[sender], sockets[1 - sender]);
     let cut = Instant::now();
-    let tasks = events.into_iter().enumerate().map(|(side, mut events)| tokio::spawn(async move {
-        while let Some(event) = events.next().await {
-            if let iroh::endpoint::PathEvent::Selected { id, remote_addr, .. } = event {
-                eprintln!("ACK_DIRECTION side={side} path={id} relay={} after_ms={}", remote_addr.is_relay(), cut.elapsed().as_millis());
-            }
-        }
-    })).collect::<Vec<_>>();
+    let tasks = events
+        .into_iter()
+        .enumerate()
+        .map(|(side, mut events)| {
+            tokio::spawn(async move {
+                while let Some(event) = events.next().await {
+                    if let iroh::endpoint::PathEvent::Selected {
+                        id, remote_addr, ..
+                    } = event
+                    {
+                        eprintln!(
+                            "ACK_DIRECTION side={side} path={id} relay={} after_ms={}",
+                            remote_addr.is_relay(),
+                            cut.elapsed().as_millis()
+                        );
+                    }
+                }
+            })
+        })
+        .collect::<Vec<_>>();
     let (mid_fault, ()) = tokio::join!(
         async {
             time::sleep_until(cut + duration).await;
@@ -1996,22 +2123,47 @@ async fn ack_return_original_stream_during_one_way_udp_loss() {
         async {
             for sequence in 2..=12 {
                 let sent = Instant::now();
-                time::timeout(Duration::from_secs(3), stream.round_trip(sequence)).await
-                    .unwrap_or_else(|_| panic!("sequence {sequence} exceeded the heartbeat deadline"));
-                eprintln!("ACK_ONE_WAY case={spec} seq={sequence} rtt_ms={}", sent.elapsed().as_millis());
-                time::sleep(Duration::from_millis(if sender == 0 && duration > Duration::from_secs(3) { 400 } else { 25 })).await;
+                time::timeout(Duration::from_secs(3), stream.round_trip(sequence))
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("sequence {sequence} exceeded the heartbeat deadline")
+                    });
+                eprintln!(
+                    "ACK_ONE_WAY case={spec} seq={sequence} rtt_ms={}",
+                    sent.elapsed().as_millis()
+                );
+                time::sleep(Duration::from_millis(
+                    if sender == 0 && duration > Duration::from_secs(3) {
+                        400
+                    } else {
+                        25
+                    },
+                ))
+                .await;
             }
         }
     );
-    let stream_tx_delta = [0, 1].map(|side| [0, 1].map(|kind| mid_fault[side][kind] - initial[side][kind]));
+    let stream_tx_delta =
+        [0, 1].map(|side| [0, 1].map(|kind| mid_fault[side][kind] - initial[side][kind]));
     if spec == "held-client" {
-        assert!(stream_tx_delta[sender][1] > 0, "the affected sender must carry original traffic on relay while direct UDP is still blocked");
+        assert!(
+            stream_tx_delta[sender][1] > 0,
+            "the affected sender must carry original traffic on relay while direct UDP is still blocked"
+        );
     }
-    eprintln!("ACK_ONE_WAY_PATHS case={spec} original={ids:?} stream={} direct={direct:?} udp_and_relay_tx={stream_tx_delta:?}", stream.stream_id);
-    assert_eq!(ids, pair.connections.each_ref().map(MemberConnection::stable_id));
+    eprintln!(
+        "ACK_ONE_WAY_PATHS case={spec} original={ids:?} stream={} direct={direct:?} udp_and_relay_tx={stream_tx_delta:?}",
+        stream.stream_id
+    );
+    assert_eq!(
+        ids,
+        pair.connections.each_ref().map(MemberConnection::stable_id)
+    );
     drop(stream);
     pair.close().await;
-    for task in tasks { task.await.unwrap(); }
+    for task in tasks {
+        task.await.unwrap();
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2023,8 +2175,14 @@ async fn udp_blackhole_recovers_the_fused_original_with_continuous_and_single_wr
         (LOW_RELAY_DELAY, false),
         (HIGH_RELAY_DELAY, true),
         (HIGH_RELAY_DELAY, false),
-    ].into_iter().enumerate() {
-        if std::env::var("MIO_ACK_HARD_CASE").ok().is_some_and(|value| value.parse::<usize>().unwrap() != case) {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if std::env::var("MIO_ACK_HARD_CASE")
+            .ok()
+            .is_some_and(|value| value.parse::<usize>().unwrap() != case)
+        {
             continue;
         }
         let pair = Pair::new(LOOPBACK, delay, PathPreference::PreferDirect).await;

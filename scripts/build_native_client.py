@@ -118,7 +118,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=["linux", "windows"], required=True)
     target_choice = parser.add_mutually_exclusive_group()
-    target_choice.add_argument("--bin", dest="binary", choices=["miopunch-client", "miopunch-network-demo", "miopunch-windows-stream", "client_resource_probe", "browser-probe-native", "miopunch-native-probe"])
+    target_choice.add_argument("--bin", dest="binary", choices=["miopunch-client", "miopunch-windows-stream", "browser-probe-native", "miopunch-native-probe"])
     target_choice.add_argument("--example", choices=["capture_probe", "desktop_codec_probe"])
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)

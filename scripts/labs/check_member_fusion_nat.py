@@ -2,7 +2,8 @@
 """Run native member streams in the retained two-gateway NAT lab.
 
 Invoke in a disposable mount/user/network namespace with an empty /run/netns.
-Pass the already built resources test executable and a new evidence directory.
+Pass an already built test executable containing the selected case's worker
+and a new evidence directory.
 """
 import argparse
 from contextlib import ExitStack
@@ -11,10 +12,12 @@ from pathlib import Path
 import subprocess
 import time
 
+from libtest_worker import resolve_test
+
 
 REPO = Path(__file__).resolve().parents[2]
-TEST = "member_fusion::udp::nat_lab::enhanced_udp_through_translated_members"
-RESTRICTED_TEST = "native_service_nat::restricted_contact_delivers_the_first_native_reply_through_enhanced_udp"
+TEST = "enhanced_udp_through_translated_members"
+RESTRICTED_TEST = "restricted_contact_delivers_the_first_native_reply_through_enhanced_udp"
 WAN = "100.64.27.1"
 PUBLIC = ("100.64.27.2", "100.64.27.6")
 PRIVATE = ("10.27.1.2", "10.27.2.2")
@@ -95,14 +98,13 @@ def rules(names, case, visitor, primary=PRIMARY):
         wan_rule(side, "-j", "ACCEPT")
 
 
-def worker(stack, names, binary, directory, case, visitor, role):
+def worker(stack, names, binary, test_name, directory, case, visitor, role):
     index = {"setup": 0, "a": 3, "b": 4}[role]
     log = stack.enter_context((directory / f"{role}.log").open("w"))
     process = subprocess.Popen(
         ["ip", "netns", "exec", names[index], "env", f"MIO150_WORKER={role}",
          f"MIO150_ROOT={directory / 'members'}", f"MIO150_CASE={case}",
-         f"MIO150_VISITOR={'ab'[visitor]}", str(binary),
-         RESTRICTED_TEST if case.startswith("restricted-") else TEST, "--exact", "--ignored", "--nocapture"],
+         f"MIO150_VISITOR={'ab'[visitor]}", str(binary), test_name, "--exact", "--ignored", "--nocapture"],
         stdout=log, stderr=subprocess.STDOUT)
     stack.callback(stop, process)
     return process
@@ -174,7 +176,7 @@ def restricted_result(directory, case, visitor, trial, stats):
     return result
 
 
-def cell(binary, output, case, visitor, trial):
+def cell(binary, test_name, output, case, visitor, trial):
     directory = output / f"{case}-{'ab'[visitor]}-{trial}"
     directory.mkdir()
     names = [f"m150-{role}" for role in ("wan", "na", "nb", "a", "b")]
@@ -188,13 +190,13 @@ def cell(binary, output, case, visitor, trial):
                 run("ip", "netns", "exec", names[0], "iptables", "-I", "FORWARD", "1", "-p", "udp",
                     "-s", PUBLIC[side], "-d", PUBLIC[1-side], "-j", "DROP")
         with ExitStack() as stack:
-            setup = worker(stack, names, binary, directory, case, visitor, "setup")
+            setup = worker(stack, names, binary, test_name, directory, case, visitor, "setup")
             ready = directory / "setup.log"
             deadline = time.monotonic() + 35
             while "MIO150 LAB_READY" not in ready.read_text():
                 assert setup.poll() is None and time.monotonic() < deadline, ready
                 time.sleep(0.05)
-            processes = [worker(stack, names, binary, directory, case, visitor, role) for role in "ba"]
+            processes = [worker(stack, names, binary, test_name, directory, case, visitor, role) for role in "ba"]
             deadline = time.monotonic() + 72
             if restricted:
                 members = directory / "members"
@@ -283,15 +285,17 @@ def main():
     parser.add_argument("--random-trials", type=int, default=2)
     args = parser.parse_args()
     binary = args.test_binary.resolve(strict=True)
-    output = args.evidence.resolve()
-    output.mkdir()
     cases = args.case or cases
     assert args.random_trials > 0
+    case_tests = {case: RESTRICTED_TEST if case.startswith("restricted-") else TEST for case in cases}
+    test_names = {name: resolve_test(binary, name, ignored=True) for name in dict.fromkeys(case_tests.values())}
+    output = args.evidence.resolve()
+    output.mkdir()
     summary = []
     for case in cases:
         for visitor in (0, 1):
             for trial in range(1, (args.random_trials if case == "random" else 1) + 1):
-                result = cell(binary, output, case, visitor, trial)
+                result = cell(binary, test_names[case_tests[case]], output, case, visitor, trial)
                 summary.append(result)
                 (output / "results.json").write_text(json.dumps(summary, indent=2) + "\n")
                 success = result["success"] if "success" in result else result["ends"][0]["success"]

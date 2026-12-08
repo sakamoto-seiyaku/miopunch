@@ -39,7 +39,13 @@ impl EndpointAdmission for PendingDataPolicy {
         let path = receive
             .await
             .map_err(|_| io::Error::other("path preparation canceled"))?;
-        let permit = control.qualify_data_path(path, vec![]).await?;
+        let permit = control
+            .qualify_data_path(path, vec![])
+            .await
+            .map_err(|error| {
+                eprintln!("pending control data-path qualification failed: {error:?}");
+                error
+            })?;
         Ok(AdmissionOutcome::AcceptWithConfirmation {
             permit,
             confirmation,

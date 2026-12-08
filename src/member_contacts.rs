@@ -515,6 +515,8 @@ mod tests {
         let mut config = node.resource_configuration().unwrap();
         config.replacement = Some(vec![]);
         config.tcp_direct_disabled = true;
+        config.lan_discovery = crate::resources::LanDiscovery::Disabled;
+        config.port_mapping = crate::resources::PortMapping::Disabled;
         node.save_resource_configuration(&config).unwrap();
         let resources = node
             .bind_application_endpoint(Ipv4Addr::LOCALHOST)
@@ -577,6 +579,8 @@ mod tests {
         let mut config = node.resource_configuration().unwrap();
         config.replacement = Some(vec![]);
         config.tcp_direct_disabled = true;
+        config.lan_discovery = crate::resources::LanDiscovery::Disabled;
+        config.port_mapping = crate::resources::PortMapping::Disabled;
         node.save_resource_configuration(&config).unwrap();
         let raw_alpn = b"miopunch/contact-clock-fixture/1";
         node.admission_gate()

@@ -1,5 +1,8 @@
 //! Real persisted SDK members and ordinary streams for negotiated-context checks.
-use iroh::endpoint::Connection;
+use iroh::{
+    Endpoint, EndpointAddr,
+    endpoint::{Builder, Connection, PortmapperConfig, presets},
+};
 use miopunch_native_probe::{
     admission_gate::ADMISSION_REQUEST_ALPN, manual_admission::ManualExchange,
     native_network::NativeNetwork,
@@ -8,6 +11,25 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     time::Duration,
 };
+
+/// Bind exactly one owned IPv4 socket; the minimal preset also installs
+/// wildcard sockets, whose advertised host addresses are not fixture routes.
+pub fn loopback_builder() -> Builder {
+    Endpoint::builder(presets::Minimal)
+        .portmapper_config(PortmapperConfig::Disabled)
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+}
+
+pub fn loopback_addr(address: EndpointAddr) -> EndpointAddr {
+    let socket = address
+        .ip_addrs()
+        .find(|socket| socket.ip() == Ipv4Addr::LOCALHOST)
+        .copied()
+        .expect("owned IPv4 loopback socket");
+    EndpointAddr::new(address.id).with_ip_addr(socket)
+}
 
 pub async fn admitted_pair() -> (tempfile::TempDir, NativeNetwork, NativeNetwork) {
     let dir = tempfile::tempdir().unwrap();
@@ -18,17 +40,23 @@ pub async fn admitted_pair() -> (tempfile::TempDir, NativeNetwork, NativeNetwork
         .await
         .unwrap();
     for node in [&a, &b] {
-        let mut config = node.resource_configuration().unwrap();
-        config.replacement = Some(vec![]);
+        let mut config = crate::common::local_direct_resource_config();
+        config.tcp_direct_disabled = true;
         node.save_resource_configuration(&config).unwrap();
     }
-    let ae = a.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
-    let be = b.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
+    let ae = a
+        .bind_endpoint_with(loopback_builder().alpns(vec![ADMISSION_REQUEST_ALPN.to_vec()]))
+        .await
+        .unwrap();
+    let be = b
+        .bind_endpoint_with(loopback_builder().alpns(vec![ADMISSION_REQUEST_ALPN.to_vec()]))
+        .await
+        .unwrap();
     let deadline = n0_future::time::Instant::now() + Duration::from_secs(5);
     let options = iroh::endpoint::ConnectOptions::new().with_caller_deadline(deadline);
     let (client, server) = tokio::join!(
         async {
-            be.connect_control_with_opts(ae.addr(), ADMISSION_REQUEST_ALPN, options)
+            be.connect_control_with_opts(loopback_addr(ae.addr()), ADMISSION_REQUEST_ALPN, options)
                 .await
                 .unwrap()
                 .await

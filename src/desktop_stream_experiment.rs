@@ -3940,20 +3940,33 @@ mod ctrl_alt_del_tests {
     #[tokio::test]
     async fn sas_result_slot_never_drops_latest_feedback() {
         let slot = SasResultSlot::default();
-        slot.put(HostControl::CtrlAltDelResult {
-            outcome: CtrlAltDelOutcome::PolicyBlocked,
-            detail: Some("first".into()),
-        });
+        for idx in 0..SasResultSlot::MAX_QUEUED {
+            slot.put(HostControl::CtrlAltDelResult {
+                outcome: CtrlAltDelOutcome::PolicyBlocked,
+                detail: Some(format!("queued-{idx}")),
+            });
+        }
         slot.put(HostControl::CtrlAltDelResult {
             outcome: CtrlAltDelOutcome::Sent,
             detail: None,
         });
+        let mut drained = Vec::new();
+        for _ in 0..SasResultSlot::MAX_QUEUED {
+            drained.push(slot.recv().await);
+        }
         assert_eq!(
-            slot.recv().await,
-            HostControl::CtrlAltDelResult {
+            drained.first(),
+            Some(&HostControl::CtrlAltDelResult {
+                outcome: CtrlAltDelOutcome::PolicyBlocked,
+                detail: Some("queued-1".into()),
+            })
+        );
+        assert_eq!(
+            drained.last(),
+            Some(&HostControl::CtrlAltDelResult {
                 outcome: CtrlAltDelOutcome::Sent,
                 detail: None,
-            }
+            })
         );
     }
 

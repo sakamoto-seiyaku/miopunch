@@ -176,7 +176,7 @@ def build(args, target, environment):
     environment.update(CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=str(clang),
                        CC_aarch64_linux_android=str(clang), AR_aarch64_linux_android=str(archiver),
                        CARGO_BUILD_JOBS=str(args.jobs))
-    bins = args.bins or ["miopunch-native-probe", "browser_wss_member_native"]
+    bins = args.bins or ["miopunch-native-probe", "miopunch-client"]
     command = ["rtk", "proxy", "cargo", "build", "--locked", "--target", "aarch64-linux-android",
                "--target-dir", str(target)]
     if not args.online:

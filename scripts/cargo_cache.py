@@ -280,37 +280,40 @@ def bound_profile_executables(target, keep_versions=DEFAULT_KEEP_VERSIONS, prote
     removed = 0
     for prof in profile_directories(target):
         deps = prof / "deps"
-        top_execs = []
+        top_families = {}
         for p in prof.iterdir():
             if p.is_file() and not p.is_symlink():
                 st = p.lstat()
                 if p.suffix in (".exe", ".wasm") or (p.suffix == "" and (st.st_mode & 0o111) and not p.name.startswith(".")):
-                    top_execs.append((st.st_mtime, p))
-        top_execs.sort(reverse=True)
-        for _, p in top_execs[keep_versions:]:
-            if p.resolve() in protected:
-                continue
-            p.unlink(missing_ok=True)
-            (prof / f"{p.name}.d").unlink(missing_ok=True)
-            (prof / f"{p.stem}.d").unlink(missing_ok=True)
-            (prof / f"{p.stem}.pdb").unlink(missing_ok=True)
-            removed += 1
-        exec_items = []
+                    top_families.setdefault(p.stem, []).append((st.st_mtime, p))
+        for items in top_families.values():
+            items.sort(reverse=True)
+            for _, p in items[keep_versions:]:
+                if p.resolve() in protected:
+                    continue
+                p.unlink(missing_ok=True)
+                (prof / f"{p.name}.d").unlink(missing_ok=True)
+                (prof / f"{p.stem}.d").unlink(missing_ok=True)
+                (prof / f"{p.stem}.pdb").unlink(missing_ok=True)
+                removed += 1
+        exec_families = {}
         for p in deps.iterdir():
             if not p.is_file() or p.is_symlink() or p.suffix in (".d", ".pdb", ".o", ".rcgu.o"):
                 continue
             st = p.lstat()
             if (p.suffix == ".exe") or (p.suffix == "" and bool(st.st_mode & 0o111)):
-                exec_items.append((st.st_mtime, p))
-        exec_items.sort(reverse=True)
-        for _, p in exec_items[keep_versions:]:
-            if p.resolve() in protected:
-                continue
-            stem = p.stem
-            p.unlink(missing_ok=True)
-            (deps / f"{stem}.d").unlink(missing_ok=True)
-            (deps / f"{stem}.pdb").unlink(missing_ok=True)
-            removed += 1
+                prefix = p.stem.rsplit("-", 1)[0] if "-" in p.stem else p.stem
+                exec_families.setdefault((prefix, p.suffix), []).append((st.st_mtime, p))
+        for items in exec_families.values():
+            items.sort(reverse=True)
+            for _, p in items[keep_versions:]:
+                if p.resolve() in protected:
+                    continue
+                stem = p.stem
+                p.unlink(missing_ok=True)
+                (deps / f"{stem}.d").unlink(missing_ok=True)
+                (deps / f"{stem}.pdb").unlink(missing_ok=True)
+                removed += 1
     return removed
 
 
@@ -456,6 +459,17 @@ def cargo_command(arguments, target):
     return ["rtk", "proxy", "cargo", *arguments]
 
 
+def cargo_artifacts(log):
+    with log.open(encoding="utf-8") as source:
+        for line in source:
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(entry, dict) and entry.get("reason") == "compiler-artifact":
+                yield entry
+
+
 def run_cargo(
     arguments,
     target,
@@ -481,17 +495,8 @@ def run_cargo(
             with (output / "cargo.jsonl").open("w") as stdout, (output / "cargo.stderr.log").open("w") as stderr:
                 result = subprocess.run(command, cwd=ROOT, env=environment, stdout=stdout, stderr=stderr)
             report.update(exit=result.returncode, cargoSeconds=time.monotonic() - started)
-            artifacts = []
-            emitted_executables = []
-            for line in (output / "cargo.jsonl").read_text().splitlines():
-                try:
-                    entry = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if entry.get("reason") == "compiler-artifact":
-                    artifacts.append(entry)
-                    if entry.get("executable"):
-                        emitted_executables.append(entry["executable"])
+            artifacts = list(cargo_artifacts(output / "cargo.jsonl"))
+            emitted_executables = [entry["executable"] for entry in artifacts if entry.get("executable")]
             if command[3] in ("build", "test", "rustc"):
                 bound_profile_executables(target, keep_versions=DEFAULT_KEEP_VERSIONS, protected_paths=emitted_executables)
             rebuilt_count = sum(entry["fresh"] is False for entry in artifacts)
@@ -550,12 +555,12 @@ def discover_rtc_probe_tests(root=ROOT):
         return []
     matched = []
     for path in sorted(tests_dir.glob("*.rs")):
-        try:
-            text = path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        if "rtc-probe" in text or "rtc_probe" in text:
-            matched.append(path.stem)
+        sources = [path, *path.with_suffix("").rglob("*.rs")]
+        for source in sources:
+            content = source.read_text(encoding="utf-8")
+            if "rtc-probe" in content or "rtc_probe" in content:
+                matched.append(path.stem)
+                break
     return matched
 
 

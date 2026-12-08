@@ -22,6 +22,8 @@ async fn admitted_pair() -> (tempfile::TempDir, NativeNetwork, NativeNetwork) {
     let mut resources = a.resource_configuration().unwrap();
     resources.replacement = Some(vec![]);
     resources.tcp_direct_disabled = true;
+    resources.lan_discovery = crate::resources::LanDiscovery::Disabled;
+    resources.port_mapping = crate::resources::PortMapping::Disabled;
     a.save_resource_configuration(&resources).unwrap();
     let b = add_member(&mut a, &b_path).await;
     tokio::join!(a.close(), b.close());
@@ -39,6 +41,8 @@ async fn add_member(a: &mut NativeNetwork, path: &std::path::Path) -> NativeNetw
     let mut resources = b.resource_configuration().unwrap();
     resources.replacement = Some(vec![]);
     resources.tcp_direct_disabled = true;
+    resources.lan_discovery = crate::resources::LanDiscovery::Disabled;
+    resources.port_mapping = crate::resources::PortMapping::Disabled;
     b.save_resource_configuration(&resources).unwrap();
     let ae = a.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
     let be = b.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
@@ -202,6 +206,8 @@ async fn maintenance_fairness_fixture() {
         config.maintenance.enhanced_udp_cooldown_ms = 8_000;
         config.maintenance.discovery_interval_ms = 1_000;
         config.maintenance.contact_timeout_ms = 5_000;
+        config.lan_discovery = crate::resources::LanDiscovery::Disabled;
+        config.port_mapping = crate::resources::PortMapping::Disabled;
         node.save_resource_configuration(&config).unwrap();
     }
     let gate = caller.admission_gate();
@@ -355,6 +361,8 @@ async fn repair_window_expiry_preserves_the_original_relay_stream() {
         let mut config = node.resource_configuration().unwrap();
         config.udp_direct_disabled = true;
         config.tcp_direct_disabled = true;
+        config.lan_discovery = crate::resources::LanDiscovery::Disabled;
+        config.port_mapping = crate::resources::PortMapping::Disabled;
         config.replacement = Some(vec![crate::resources::Resource {
             url: relay_url.to_string(),
             uses: [crate::resources::ResourceUse::DataRelay].into(),
@@ -2680,6 +2688,9 @@ async fn cold_admission_with_blackhole(include_bad_candidate: bool) -> &'static 
     for node in [&admin, &member] {
         let mut config = node.resource_configuration().unwrap();
         config.replacement = Some(vec![]);
+        config.tcp_direct_disabled = true;
+        config.lan_discovery = crate::resources::LanDiscovery::Disabled;
+        config.port_mapping = crate::resources::PortMapping::Disabled;
         node.save_resource_configuration(&config).unwrap();
     }
     let server = admin
@@ -2978,6 +2989,8 @@ async fn first_contact_relay_fixture() {
         let mut config = node.resource_configuration().unwrap();
         config.maintenance.contact_timeout_ms = window.as_millis() as u64;
         config.tcp_direct_disabled = true;
+        config.lan_discovery = crate::resources::LanDiscovery::Disabled;
+        config.port_mapping = crate::resources::PortMapping::Disabled;
         config.member_data_relay_disabled = true;
         config.replacement = Some(vec![crate::resources::Resource {
             url: relay.http_url().unwrap().to_string(),

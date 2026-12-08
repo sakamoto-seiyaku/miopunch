@@ -2306,6 +2306,8 @@ mod tests {
         let resources = ResourceConfig {
             udp_direct_disabled: true,
             tcp_direct_disabled: true,
+            lan_discovery: crate::resources::LanDiscovery::Disabled,
+            port_mapping: crate::resources::PortMapping::Disabled,
             maintenance: crate::maintenance_policy::MaintenancePolicy {
                 exploration_interval_ms: 250,
                 quality_interval_ms: 250,
@@ -2449,6 +2451,8 @@ mod tests {
         let resources = ResourceConfig {
             replacement: Some(Vec::new()),
             tcp_direct_disabled: true,
+            lan_discovery: crate::resources::LanDiscovery::Disabled,
+            port_mapping: crate::resources::PortMapping::Disabled,
             ..ResourceConfig::default()
         };
         let provider = NativeClient::create_with_resources(

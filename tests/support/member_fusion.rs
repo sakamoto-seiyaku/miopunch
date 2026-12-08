@@ -344,11 +344,13 @@ async fn worker(
     relay: &RelayUrl,
     expected: &str,
 ) -> process::Output {
+    let (_, rel_mod) = module_path!().split_once("::").unwrap();
+    let exact = format!("{rel_mod}::dialer_process");
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--ignored",
             "--exact",
-            "member_fusion::dialer_process",
+            exact.as_str(),
             "--nocapture",
         ])
         .env("MIOPUNCH_FUSION_DIRECTORY", directory)

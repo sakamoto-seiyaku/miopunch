@@ -1080,3 +1080,7 @@ mod tests {
         assert_eq!(status_b["stage"], "GuestActive");
     }
 }
+
+#[cfg(test)]
+#[path = "service_policy_tests.rs"]
+mod service_policy_tests;

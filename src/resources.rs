@@ -5,6 +5,7 @@
 mod resource_permission_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU16;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -70,6 +71,9 @@ pub struct ResourceConfig {
     /// Observation origin to optional per-family dial IPs. Omitted families use DNS.
     #[serde(default)]
     pub observation_addresses: BTreeMap<String, iroh::endpoint::ObservationDialAddresses>,
+    /// UDP QAD ports by observation origin. Independent of the URL's HTTP port.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub observation_quic_ports: BTreeMap<String, NonZeroU16>,
     #[serde(default)]
     pub udp_direct_disabled: bool,
     /// Direct peer TCP is independent of auxiliary relay permission.
@@ -307,6 +311,7 @@ impl ResourceConfig {
             port_mapping: PortMapping::Disabled,
             tcp_listen: None,
             observation_addresses: BTreeMap::new(),
+            observation_quic_ports: BTreeMap::new(),
             udp_direct_disabled: false,
             tcp_direct_disabled: false,
             member_data_relay_disabled: false,
@@ -377,7 +382,9 @@ impl ResourceConfig {
                     && origin.scheme() == url.scheme()
                     && origin.port() == url.port()
                     && origin.host_str().is_some_and(|allowed_host| {
-                        allowed_host.trim_end_matches('.').eq_ignore_ascii_case(host)
+                        allowed_host
+                            .trim_end_matches('.')
+                            .eq_ignore_ascii_case(host)
                     })
             })
         }
@@ -414,6 +421,11 @@ impl ResourceConfig {
                         if usage == ResourceUse::Observation {
                             if let Some(quic) = &mut relay.quic {
                                 quic.dial_addresses = self.observation_dial_addresses(&relay.url);
+                                if let Some(port) = resource_origin(relay.url.as_str())
+                                    .and_then(|origin| self.observation_quic_ports.get(&origin))
+                                {
+                                    quic.port = port.get();
+                                }
                             }
                         }
                         relay
@@ -476,7 +488,10 @@ impl ResourceConfig {
                     serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
                 // Migrate persisted node settings only. New configuration inputs
                 // still reject the retired business byte limits.
-                if let Some(policy) = stored.get_mut("business_channel").and_then(|v| v.as_object_mut()) {
+                if let Some(policy) = stored
+                    .get_mut("business_channel")
+                    .and_then(|v| v.as_object_mut())
+                {
                     policy.remove("channel_bytes");
                     policy.remove("node_bytes_per_direction");
                 }
@@ -975,7 +990,8 @@ impl ResourceEndpoint {
                 })
                 .map(iroh::TransportAddr::Custom),
         );
-        let address = bounded_contact_hint(address, crate::client_invitation::MAX_CONTACT_ADDRESSES);
+        let address =
+            bounded_contact_hint(address, crate::client_invitation::MAX_CONTACT_ADDRESSES);
         bootstrap.validate()?;
         Ok((address, bootstrap))
     }
@@ -1086,7 +1102,10 @@ impl ResourceEndpoint {
             }) {
                 ids.push(crate::mqtt_datagram::TRANSPORT_ID);
             }
-            if self.endpoint.custom_addrs().iter()
+            if self
+                .endpoint
+                .custom_addrs()
+                .iter()
                 .any(|address| address.id() == crate::member_transport::TRANSPORT_ID)
             {
                 ids.push(crate::member_transport::TRANSPORT_ID);
@@ -1137,7 +1156,10 @@ impl ResourceEndpoint {
     }
 
     #[cfg(all(test, feature = "nat-lab-test-hooks"))]
-    pub(crate) fn test_tcp_channel_source(&self, peer: std::net::SocketAddr) -> Option<std::net::SocketAddr> {
+    pub(crate) fn test_tcp_channel_source(
+        &self,
+        peer: std::net::SocketAddr,
+    ) -> Option<std::net::SocketAddr> {
         self.tcp.as_ref()?.test_channel_source(peer)
     }
 
@@ -1339,9 +1361,10 @@ impl ResourceEndpoint {
 
     /// Actual local TCP listener addresses bound by the direct TCP transport.
     pub fn tcp_listen_addrs(&self) -> Vec<std::net::SocketAddr> {
-        self.tcp
-            .as_ref()
-            .map_or_else(Vec::new, crate::tcp_transport::TcpTransport::bound_socket_addrs)
+        self.tcp.as_ref().map_or_else(
+            Vec::new,
+            crate::tcp_transport::TcpTransport::bound_socket_addrs,
+        )
     }
 
     /// Candidate eligibility for an existing member data connection. Unknown
@@ -1448,7 +1471,8 @@ impl ResourceEndpoint {
         &self,
         target: iroh::EndpointAddr,
         deadline: tokio::time::Instant,
-    ) -> impl std::future::Future<Output = std::io::Result<iroh::endpoint::MemberConnection>> + Send + '_ {
+    ) -> impl std::future::Future<Output = std::io::Result<iroh::endpoint::MemberConnection>> + Send + '_
+    {
         self.connect_member_with_class(target, deadline, ContactClass::Foreground, None)
     }
 
@@ -1467,18 +1491,24 @@ impl ResourceEndpoint {
         target: iroh::EndpointAddr,
         deadline: tokio::time::Instant,
     ) -> std::io::Result<iroh::endpoint::MemberConnection> {
-        let (_, gate) = self.member_fusion.as_ref().ok_or(std::io::ErrorKind::Unsupported)?;
+        let (_, gate) = self
+            .member_fusion
+            .as_ref()
+            .ok_or(std::io::ErrorKind::Unsupported)?;
         if !gate.member_contact_allowed(target.id) {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
-        let attempt = self.begin_contact_attempt_until(target.id, ContactClass::Standby, deadline.into())
+        let attempt = self
+            .begin_contact_attempt_until(target.id, ContactClass::Standby, deadline.into())
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::WouldBlock, error))?;
         let result = self
             .connect_member_with_class(target, deadline, ContactClass::Standby, None)
             .await;
         match &result {
             Ok(_) => attempt.succeeded(),
-            Err(error) => { attempt.failed(error.to_string()); }
+            Err(error) => {
+                attempt.failed(error.to_string());
+            }
         }
         result
     }
@@ -1519,7 +1549,11 @@ impl ResourceEndpoint {
         mut observe: Option<&mut (dyn FnMut(iroh::endpoint::MemberAcquisition) + Send)>,
     ) -> std::io::Result<iroh::endpoint::MemberConnection> {
         let reused = match &mut observe {
-            Some(observe) => owner.reuse_observed_until(target.id, deadline, *observe).await?,
+            Some(observe) => {
+                owner
+                    .reuse_observed_until(target.id, deadline, *observe)
+                    .await?
+            }
             None => owner.reuse_until(target.id, deadline).await?,
         };
         if let Some(connection) = reused {
@@ -1616,7 +1650,9 @@ impl ResourceEndpoint {
                         })?;
                 Ok(move |result: &std::io::Result<()>| match result {
                     Ok(()) => attempt.succeeded(),
-                    Err(error) => { attempt.failed(error.to_string()); }
+                    Err(error) => {
+                        attempt.failed(error.to_string());
+                    }
                 })
             })
         } else {
@@ -1629,7 +1665,9 @@ impl ResourceEndpoint {
         } else {
             routes.with_ip_discovery()
         };
-        let routes = if let Some(candidates) = self.member_relay.as_ref()
+        let routes = if let Some(candidates) = self
+            .member_relay
+            .as_ref()
             .and_then(|relay| relay.transport.candidates(peer))
         {
             use futures_util::StreamExt;
@@ -1639,10 +1677,22 @@ impl ResourceEndpoint {
         };
         let cancellation = tokio_util::sync::CancellationToken::new();
         let connection = match observe {
-            Some(observe) => owner.connect_with_routes_observed_until(
-                target, routes, deadline, &cancellation, observe,
-            ).await?,
-            None => owner.connect_with_routes_until(target, routes, deadline, &cancellation).await?,
+            Some(observe) => {
+                owner
+                    .connect_with_routes_observed_until(
+                        target,
+                        routes,
+                        deadline,
+                        &cancellation,
+                        observe,
+                    )
+                    .await?
+            }
+            None => {
+                owner
+                    .connect_with_routes_until(target, routes, deadline, &cancellation)
+                    .await?
+            }
         };
         if !restricted.is_empty() {
             connection.learn_repair_contacts(restricted);
@@ -1833,7 +1883,8 @@ impl ResourceEndpoint {
                         })
                 });
                 (!additional.uses.is_empty()).then_some(additional)
-            }).collect();
+            })
+            .collect();
         if facilities.is_empty() {
             return None;
         }
@@ -1926,7 +1977,9 @@ impl ResourceEndpoint {
                 Err(
                     error @ (ConnectError::PathDeferred { .. } | ConnectError::LocalNatBudget(_)),
                 ) => Err(ResourceContactError::PathBudget(error)),
-                Err(error @ ConnectError::DeadlineExceeded) if purpose == Some(SessionPurpose::AdmissionRequest) => {
+                Err(error @ ConnectError::DeadlineExceeded)
+                    if purpose == Some(SessionPurpose::AdmissionRequest) =>
+                {
                     attempt.failed(error.to_string());
                     Err(ResourceContactError::PathBudget(error))
                 }
@@ -1936,7 +1989,10 @@ impl ResourceEndpoint {
         let mut options = iroh::endpoint::ConnectOptions::new().with_caller_deadline(deadline);
         if alpn == crate::clipboard::CLIPBOARD_ALPNS[0] {
             options = options.with_additional_alpns(
-                crate::clipboard::CLIPBOARD_ALPNS[1..].iter().map(|alpn| alpn.to_vec()).collect(),
+                crate::clipboard::CLIPBOARD_ALPNS[1..]
+                    .iter()
+                    .map(|alpn| alpn.to_vec())
+                    .collect(),
             );
         }
         if let Some(context) = migration {
@@ -2105,7 +2161,10 @@ impl ResourceEndpoint {
     pub(crate) fn member_retry_after(&self, id: iroh::EndpointId, cause: String) -> Duration {
         let mut states = self.backoff.lock().expect("contact budget");
         let state = states.entry((id, ContactClass::Foreground)).or_default();
-        if let Some(delay) = state.retry_at.and_then(|at| at.checked_duration_since(Instant::now())) {
+        if let Some(delay) = state
+            .retry_at
+            .and_then(|at| at.checked_duration_since(Instant::now()))
+        {
             return delay;
         }
         match state.failed(cause) {
@@ -2145,5 +2204,100 @@ impl Drop for ResourceEndpoint {
         {
             responder.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        NonZeroU16, Resource, ResourceConfig, ResourceTable, ResourceUse, SignedResourceTable,
+        SigningKey, resource_origin,
+    };
+
+    #[test]
+    fn qad_port_override_applies_only_to_permitted_observation() {
+        let url = "https://127.0.0.1:8080/".parse::<iroh::RelayUrl>().unwrap();
+        let baseline = iroh::RelayConfig::from(url.clone()).quic.unwrap().port;
+        let mut config = ResourceConfig::with_defaults(ResourceTable {
+            revision: 1,
+            resources: vec![Resource {
+                url: url.to_string(),
+                uses: [ResourceUse::Observation, ResourceUse::DataRelay].into(),
+                limitation: "loopback relay".into(),
+            }],
+        });
+        config.observation_quic_ports.insert(
+            resource_origin(url.as_str()).unwrap(),
+            NonZeroU16::new(32222).unwrap(),
+        );
+        let json = serde_json::to_string(&config).unwrap();
+        let mut config: ResourceConfig = serde_json::from_str(&json).unwrap();
+        let observation = config.relay_map(ResourceUse::Observation).unwrap();
+        assert_eq!(
+            observation.get(&url).unwrap().quic.as_ref().unwrap().port,
+            32222
+        );
+        let data = config.relay_map(ResourceUse::DataRelay).unwrap();
+        assert_eq!(
+            data.get(&url).unwrap().quic.as_ref().unwrap().port,
+            baseline
+        );
+        config.disabled_uses.insert(ResourceUse::Observation);
+        assert!(
+            config
+                .relay_map(ResourceUse::Observation)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_update_signed_by_an_untrusted_publisher_cannot_change_configuration() {
+        let publisher = SigningKey::generate();
+        let stranger = SigningKey::generate();
+        let mut config = ResourceConfig::default();
+        config.trusted_update_key = Some(publisher.verifying_key());
+        config.disabled_uses.insert(ResourceUse::DataRelay);
+        let before = config.clone();
+        let proposed = ResourceTable {
+            revision: 2,
+            resources: vec![],
+        };
+        let forged = SignedResourceTable::sign(&stranger, &proposed).unwrap();
+        assert_eq!(
+            config.apply_signed_update(&forged).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(config, before);
+    }
+
+    #[test]
+    fn tampering_and_signed_rollback_cannot_change_configuration() {
+        let publisher = SigningKey::generate();
+        let mut config = ResourceConfig::default();
+        config.trusted_update_key = Some(publisher.verifying_key());
+        config.disabled_uses.insert(ResourceUse::Signaling);
+        let before = config.clone();
+        let mut tampered = SignedResourceTable::sign(
+            &publisher,
+            &ResourceTable {
+                revision: 2,
+                resources: vec![],
+            },
+        )
+        .unwrap();
+        *tampered.statement.last_mut().unwrap() ^= 1;
+        assert!(config.apply_signed_update(&tampered).is_err());
+        assert_eq!(config, before);
+        let rollback = SignedResourceTable::sign(
+            &publisher,
+            &ResourceTable {
+                revision: 1,
+                resources: vec![],
+            },
+        )
+        .unwrap();
+        assert!(config.apply_signed_update(&rollback).is_err());
+        assert_eq!(config, before);
     }
 }
