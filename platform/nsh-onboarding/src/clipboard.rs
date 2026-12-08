@@ -182,6 +182,35 @@ impl Panel {
             last_error,
         })
     }
+
+    pub(crate) fn from_service_snapshot(
+        snapshot: &miopunch_native_probe::windows_service::user_protocol::ServiceClipboardSnapshot,
+        devices: &[crate::node::Device],
+    ) -> Result<Self, ClientError> {
+        let status: ClipboardStatus = serde_json::from_value(snapshot.clipboard_status.clone())?;
+        let mut peers = Vec::new();
+        if status.capability.read && status.capability.write {
+            let service = snapshot.service_status["services"]
+                .as_array()
+                .and_then(|services| {
+                    services
+                        .iter()
+                        .find(|entry| entry["service"] == "clipboard")
+                })
+                .ok_or("找不到本机的剪贴板权限")?;
+            let policy: RuleStatus = serde_json::from_value(service["policy"].clone())?;
+            for device in devices.iter().filter(|device| !device.own) {
+                let key = device.id.parse()?;
+                peers.push((device.id.clone(), policy.rule.allows_member(key)));
+            }
+        }
+        let last_error = diagnostics::sync_error(None, status.last_error.clone());
+        Ok(Self {
+            status,
+            peers,
+            last_error,
+        })
+    }
 }
 
 pub(crate) fn panel(ui: Ui) -> AnyElement {

@@ -1868,6 +1868,34 @@ impl NativeClient {
         node.store.changes.publish();
         Ok(text)
     }
+
+    /// Generates the recovery card text WITHOUT mutating `recovery_state.exported`.
+    /// Callers writing the file in another process (e.g. Medium-IL Windows User
+    /// Companion) must call [`Self::mark_recovery_exported`] only after durable
+    /// local write succeeds.
+    pub async fn render_recovery_card(&self, password: Option<&str>) -> Result<String, ClientError> {
+        let client_runtime = self.runtime();
+        let node = client_runtime.node.lock().await;
+        let credential = node.saved_genesis_credential()?;
+        let _ = recovery_state(&node)?.ok_or("no genesis credential")?;
+        let card = crate::recovery_card::RecoveryCard::new(
+            *credential.root.as_bytes(),
+            credential.anchor().genesis,
+        );
+        Ok(card.export(password)?)
+    }
+
+    /// Records that the recovery card has been durably written by an external
+    /// companion process, unlocking [`Self::acknowledge_recovery_saved`].
+    pub async fn mark_recovery_exported(&self) -> Result<(), ClientError> {
+        let client_runtime = self.runtime();
+        let node = client_runtime.node.lock().await;
+        let mut state = recovery_state(&node)?.ok_or("no genesis credential")?;
+        state.exported = true;
+        save_recovery_state(&node, &state)?;
+        node.store.changes.publish();
+        Ok(())
+    }
     /// User confirmation only. No password or read-back test is required.
     /// Retrying this confirmation does not create a new network or credential.
     pub async fn acknowledge_recovery_saved(&self) -> Result<(), ClientError> {

@@ -47,17 +47,17 @@ use windows::{
             Services::{
                 ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
                 CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
-                RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE,
-                SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SERVICE_ACCEPT_POWEREVENT,
-                SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
-                SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS,
-                SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_INTERROGATE,
-                SERVICE_CONTROL_POWEREVENT, SERVICE_CONTROL_SESSIONCHANGE,
-                SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL,
-                SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS,
-                SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
-                SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOP,
-                SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
+                QueryServiceStatusEx, RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART,
+                SC_HANDLE, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO,
+                SERVICE_ACCEPT_POWEREVENT, SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN,
+                SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
+                SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+                SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_POWEREVENT,
+                SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+                SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW,
+                SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
+                SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS,
+                SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
                 SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
             },
             StationsAndDesktops::{
@@ -65,15 +65,18 @@ use windows::{
             },
             SystemServices::MAXIMUM_ALLOWED,
             Threading::{
-                CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+                CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateMutexW,
                 CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, INFINITE,
                 OpenProcessToken, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW,
                 TerminateProcess, WaitForSingleObject,
             },
         },
-        UI::WindowsAndMessaging::{
-            WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
-            WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
+        UI::{
+            Shell::ShellExecuteW,
+            WindowsAndMessaging::{
+                SW_HIDE, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOCK,
+                WTS_SESSION_LOGOFF, WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
+            },
         },
     },
     core::{BOOL, PCWSTR, PWSTR, s, w},
@@ -84,15 +87,16 @@ use super::{
     agent_worker::{AgentBridgeConfig, WindowsAgentBackend, run_agent_bridge_session},
     config::{ServiceConfig, strip_verbatim_prefix, validate_production_install_path},
     ipc::{
-        ConnectionServeConfig, ControlMessage, FrameReader, HANDSHAKE_TIMEOUT,
-        HardenedPipeListener, PipeRole, WRITE_TIMEOUT, complete_agent_server_handshake,
-        connect_named_pipe_with_retry, serve_ipc_connection,
+        ControlMessage, FrameReader, HANDSHAKE_TIMEOUT, HardenedPipeListener, PipeRole,
+        WRITE_TIMEOUT, complete_agent_server_handshake, connect_named_pipe_with_retry,
     },
     leases::LeaseRegistry,
     supervisor::{
         SessionSupervisor, SupervisorCommand, SupervisorEvent, normalize_console_session,
     },
+    user_bridge::UserBridgeHub,
 };
+use crate::native_client::LinkLog;
 
 const DELETE_RIGHT: u32 = 0x0001_0000;
 const UNINSTALL_STOP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1169,13 +1173,31 @@ async fn host_service_async_main(
     status_reporter: ServiceStatusReporter,
 ) -> Result<(), String> {
     let logs_dir = config.logs_dir();
+    let (active_log_path, mut service_link_log, log_error) = match open_service_link_log(&logs_dir)
+    {
+        Ok((path, log)) => (Some(path), Some(log), Arc::new(Mutex::new(None))),
+        Err(err) => (
+            None,
+            None,
+            Arc::new(Mutex::new(Some(format!("无法创建服务日志 · {err}")))),
+        ),
+    };
     let exe_path = std::env::current_exe()
         .map_err(|err| format!("failed to determine service executable path: {err}"))?;
     let shutdown = CancellationToken::new();
+    let coord_shutdown = CancellationToken::new();
     let user_session_cancel = Arc::new(Mutex::new(CancellationToken::new()));
     let leases = LeaseRegistry::new();
     let agent_hub = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::system()));
-    let (active_session_tx, active_session_rx) = watch::channel::<Option<u32>>(None);
+    let user_hub = UserBridgeHub::with_service_node_host(
+        config.clone(),
+        Arc::clone(&agent_hub),
+        leases.clone(),
+        active_log_path,
+        Arc::clone(&log_error),
+        shutdown.clone(),
+    );
+    let (active_session_tx, _active_session_rx) = watch::channel::<Option<u32>>(None);
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<SupervisorEvent>();
 
     // Bind BOTH hardened Named Pipe listeners BEFORE publishing SERVICE_RUNNING.
@@ -1206,11 +1228,10 @@ async fn host_service_async_main(
         accept_cancel.clone(),
         shutdown.clone(),
     ));
-    let user_task = tokio::spawn(run_pipe_accept_loop(
+    let user_task = tokio::spawn(run_user_pipe_accept_loop(
         user_listener,
-        config.service_name.clone(),
-        leases.clone(),
-        active_session_rx.clone(),
+        Arc::clone(&user_hub),
+        accept_cancel.clone(),
         shutdown.clone(),
         Arc::clone(&user_session_cancel),
     ));
@@ -1233,19 +1254,23 @@ async fn host_service_async_main(
     let coord_data_dir = config.data_dir.clone();
     let coord_hub = Arc::clone(&agent_hub);
     let coord_leases = leases.clone();
-    let coord_shutdown = shutdown.clone();
+    let coord_cancel = coord_shutdown.clone();
     let coord_logs_dir = logs_dir.clone();
+    let coord_node_host = user_hub.service_node_host().cloned();
     let coordinator_task = tokio::spawn(async move {
         match ServiceClientCoordinator::start_unattended(
             &coord_data_dir,
             coord_hub,
             coord_leases,
-            coord_shutdown.clone(),
+            coord_cancel.clone(),
         )
         .await
         {
             Ok(coordinator) => {
-                coord_shutdown.cancelled().await;
+                if let (Some(host), Some(client)) = (&coord_node_host, coordinator.client()) {
+                    host.set_external_client(Some(client)).await;
+                }
+                coord_cancel.cancelled().await;
                 coordinator.shutdown().await;
             }
             Err(err) => {
@@ -1377,12 +1402,17 @@ async fn host_service_async_main(
         }
     }
 
-    // Now tear down the Service-side IPC links, UserCompanion pipe loop, and
-    // Session 0 NativeClient coordinator cleanly before reporting SERVICE_STOPPED.
+    // Now tear down the Service-side IPC links, UserCompanion pipe loop (and all
+    // supervised connection tasks), and Session 0 NativeClient coordinator cleanly
+    // before reporting SERVICE_STOPPED.
     shutdown.cancel();
     status_reporter.report_stop_pending(12_000);
     let _ = tokio::time::timeout(Duration::from_secs(2), agent_task).await;
-    let _ = tokio::time::timeout(Duration::from_secs(2), user_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(4), user_task).await;
+    if let Some(host) = user_hub.service_node_host() {
+        host.shutdown().await;
+    }
+    coord_shutdown.cancel();
     match tokio::time::timeout(Duration::from_secs(10), coordinator_task).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
@@ -1396,6 +1426,9 @@ async fn host_service_async_main(
             append_durable_service_log(&logs_dir, "ERROR", &msg);
             cleanup_errors.push(msg);
         }
+    }
+    if let Some(log) = service_link_log.take() {
+        let _ = log.finish();
     }
     if !cleanup_errors.is_empty() {
         return Err(format!(
@@ -1774,70 +1807,296 @@ async fn run_agent_pipe_accept_loop(
     }
 }
 
-async fn run_pipe_accept_loop(
+fn open_service_link_log(logs_dir: &Path) -> std::io::Result<(PathBuf, LinkLog)> {
+    fs::create_dir_all(logs_dir)?;
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(std::io::Error::other)?;
+    let path = logs_dir.join(format!(
+        "link-{}-{}.log",
+        started.as_millis(),
+        std::process::id()
+    ));
+    let log = LinkLog::start(&path)?;
+    Ok((path, log))
+}
+
+/// High-level Windows SCM status of the MioCube Host Service, queryable from
+/// a Medium-IL User Companion process without admin privileges.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceStatusKind {
+    NotInstalled,
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+    Unknown,
+}
+
+impl ServiceStatusKind {
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Starting | Self::Running)
+    }
+}
+
+/// Detailed SCM service process state including the OS-authoritative
+/// `SERVICE_STATUS_PROCESS.dwProcessId` used to authenticate the User Pipe server.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceProcessStatus {
+    NotInstalled,
+    Stopped,
+    Starting { pid: Option<u32> },
+    Running { pid: u32 },
+    Stopping { pid: Option<u32> },
+    Indeterminate,
+}
+
+impl ServiceProcessStatus {
+    pub fn kind(self) -> ServiceStatusKind {
+        match self {
+            Self::NotInstalled => ServiceStatusKind::NotInstalled,
+            Self::Stopped => ServiceStatusKind::Stopped,
+            Self::Starting { .. } => ServiceStatusKind::Starting,
+            Self::Running { .. } => ServiceStatusKind::Running,
+            Self::Stopping { .. } => ServiceStatusKind::Stopping,
+            Self::Indeterminate => ServiceStatusKind::Unknown,
+        }
+    }
+
+    pub fn service_pid(self) -> Option<u32> {
+        match self {
+            // Microsoft only guarantees dwProcessId in SERVICE_STATUS_PROCESS
+            // while the service is in SERVICE_RUNNING.
+            Self::Running { pid } => (pid != 0).then_some(pid),
+            Self::NotInstalled
+            | Self::Stopped
+            | Self::Starting { .. }
+            | Self::Stopping { .. }
+            | Self::Indeterminate => None,
+        }
+    }
+}
+
+/// Queries the Windows Service Control Manager for the current process state and
+/// authoritative PID of `service_name` using read-only
+/// `SC_MANAGER_CONNECT | SERVICE_QUERY_STATUS` access (works from unelevated
+/// Medium-IL user sessions).
+pub fn query_service_process_status(service_name: &str) -> ServiceProcessStatus {
+    let wide_name = encode_wide(service_name);
+    // SAFETY: Read-only SCM query; returned handles are closed by ScHandleGuard.
+    let Ok(scm) =
+        unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+            .map(ScHandleGuard)
+    else {
+        return ServiceProcessStatus::Indeterminate;
+    };
+    let service =
+        match unsafe { OpenServiceW(scm.0, PCWSTR(wide_name.as_ptr()), SERVICE_QUERY_STATUS) } {
+            Ok(h) => ScHandleGuard(h),
+            Err(err) if err.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => {
+                return ServiceProcessStatus::NotInstalled;
+            }
+            Err(_) => return ServiceProcessStatus::Indeterminate,
+        };
+    let mut ssp = SERVICE_STATUS_PROCESS::default();
+    let mut bytes_needed = 0u32;
+    let buf = unsafe {
+        std::slice::from_raw_parts_mut(
+            (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+            std::mem::size_of::<SERVICE_STATUS_PROCESS>(),
+        )
+    };
+    if unsafe {
+        QueryServiceStatusEx(
+            service.0,
+            SC_STATUS_PROCESS_INFO,
+            Some(buf),
+            &mut bytes_needed,
+        )
+    }
+    .is_err()
+    {
+        return ServiceProcessStatus::Indeterminate;
+    }
+    let pid = (ssp.dwProcessId != 0).then_some(ssp.dwProcessId);
+    match ssp.dwCurrentState {
+        SERVICE_RUNNING => match pid {
+            Some(pid) => ServiceProcessStatus::Running { pid },
+            None => ServiceProcessStatus::Indeterminate,
+        },
+        SERVICE_START_PENDING => ServiceProcessStatus::Starting { pid },
+        SERVICE_STOP_PENDING => ServiceProcessStatus::Stopping { pid },
+        SERVICE_STOPPED => ServiceProcessStatus::Stopped,
+        _ => ServiceProcessStatus::Indeterminate,
+    }
+}
+
+/// Queries the Windows Service Control Manager for the current state of
+/// `service_name` using read-only `SC_MANAGER_CONNECT | SERVICE_QUERY_STATUS`
+/// access (works from unelevated Medium-IL user sessions).
+pub fn query_service_status_kind(service_name: &str) -> ServiceStatusKind {
+    query_service_process_status(service_name).kind()
+}
+
+/// Invokes UAC (`ShellExecuteW("runas", "sc.exe", ...)`) to start or stop the
+/// Windows Host Service on explicit user action from the User Companion tray.
+pub fn trigger_elevated_service_control(service_name: &str, start: bool) -> Result<(), String> {
+    if service_name.is_empty()
+        || !service_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!("invalid service name: {service_name}"));
+    }
+    let verb = encode_wide("runas");
+    let file = encode_wide("sc.exe");
+    let action = if start { "start" } else { "stop" };
+    let params = encode_wide(&format!("{action} {service_name}"));
+    // SAFETY: All PCWSTR pointers are NUL-terminated UTF-16 buffers valid for the call.
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR(params.as_ptr()),
+            PCWSTR::null(),
+            SW_HIDE,
+        )
+    };
+    if (res.0 as usize) <= 32 {
+        return Err(format!(
+            "ShellExecuteW(runas sc.exe {action} {service_name}) failed with code {}",
+            res.0 as usize
+        ));
+    }
+    Ok(())
+}
+
+/// Process-lifetime guard holding a per-session named mutex so duplicate
+/// `--tray` launches exit silently without popping the existing tray window.
+pub struct CompanionInstanceGuard {
+    handle: HANDLE,
+}
+
+// SAFETY: Win32 mutex handles can be closed from any thread once owned exclusively.
+unsafe impl Send for CompanionInstanceGuard {}
+
+impl Drop for CompanionInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_invalid() && !self.handle.0.is_null() {
+            // SAFETY: handle was returned by `CreateMutexW`.
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// Acquires the per-user-session `Local\MioCube.Companion.<key>` mutex.
+/// Returns `Ok(Some(guard))` if this process is the primary companion instance,
+/// or `Ok(None)` if another companion instance already holds the mutex.
+pub fn try_acquire_user_companion_guard(
+    instance_key: &str,
+) -> Result<Option<CompanionInstanceGuard>, String> {
+    let sanitized: String = instance_key
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let name = encode_wide(&format!("Local\\MioCube.Companion.{sanitized}"));
+    // SAFETY: `name` is a valid NUL-terminated UTF-16 string.
+    let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }
+        .map_err(|err| format!("CreateMutexW failed: {err}"))?;
+    let last_err = unsafe { windows::Win32::Foundation::GetLastError() };
+    if last_err == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
+        // SAFETY: close the duplicate handle immediately.
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return Ok(None);
+    }
+    Ok(Some(CompanionInstanceGuard { handle }))
+}
+
+const MAX_USER_PIPE_ACCEPT_CONCURRENCY: usize = 16;
+
+async fn run_user_pipe_accept_loop(
     mut listener: HardenedPipeListener,
-    service_name: String,
-    leases: LeaseRegistry,
-    active_session_rx: watch::Receiver<Option<u32>>,
+    user_hub: Arc<UserBridgeHub>,
+    accept_cancel: CancellationToken,
     shutdown: CancellationToken,
     user_session_cancel: Arc<Mutex<CancellationToken>>,
 ) {
-    let role = listener.role();
+    let admission = Arc::new(tokio::sync::Semaphore::new(MAX_USER_PIPE_ACCEPT_CONCURRENCY));
+    let mut active_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+
     loop {
+        while active_tasks.try_join_next().is_some() {}
         let accepted = tokio::select! {
+            _ = accept_cancel.cancelled() => break,
             _ = shutdown.cancelled() => break,
             res = listener.accept_validated(current_active_console_session) => res,
         };
         match accepted {
             Ok((pipe, Ok(client))) => {
-                let svc = service_name.clone();
-                let reg = leases.clone();
-                let session_rx = active_session_rx.clone();
-                let cancel = shutdown.clone();
-                let session_cancel = match role {
-                    PipeRole::UserCompanion => user_session_cancel
-                        .lock()
-                        .expect("user session cancel lock poisoned")
-                        .clone(),
-                    PipeRole::Agent => CancellationToken::new(),
+                let Ok(permit) = Arc::clone(&admission).try_acquire_owned() else {
+                    warn!(
+                        pid = client.pid,
+                        session_id = client.session_id,
+                        "rejecting User Companion pipe connection: admission limit reached"
+                    );
+                    drop(pipe);
+                    continue;
                 };
-                tokio::spawn(async move {
-                    if let Err(err) = serve_ipc_connection(
-                        pipe,
-                        ConnectionServeConfig {
-                            role,
+                let hub = Arc::clone(&user_hub);
+                let cancel = shutdown.clone();
+                let session_cancel = user_session_cancel
+                    .lock()
+                    .expect("user session cancel lock poisoned")
+                    .clone();
+                active_tasks.spawn(async move {
+                    if let Err(err) = hub
+                        .serve_connection_with_handshake_permit(
+                            pipe,
                             client,
-                            service_name: svc,
-                            leases: reg,
-                            active_session_rx: session_rx,
-                            shutdown: cancel,
+                            cancel,
                             session_cancel,
-                            handshake_timeout: HANDSHAKE_TIMEOUT,
-                            write_timeout: WRITE_TIMEOUT,
-                        },
-                        current_active_console_session,
-                    )
-                    .await
+                            current_active_console_session,
+                            Some(permit),
+                        )
+                        .await
                     {
                         warn!(
-                            ?role,
                             pid = client.pid,
                             session_id = client.session_id,
                             %err,
-                            "local IPC connection closed with error"
+                            "User Companion pipe connection closed with error"
                         );
                     }
                 });
             }
             Ok((_pipe, Err(err))) => {
-                warn!(?role, %err, "rejected unauthorized local IPC pipe client");
+                warn!(%err, "rejected unauthorized User Companion pipe client");
             }
             Err(err) => {
-                warn!(?role, %err, "local IPC pipe accept failed");
+                warn!(%err, "User Companion pipe accept failed");
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
     }
+
+    // Drain all supervised connection tasks with a bounded timeout before returning.
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while active_tasks.join_next().await.is_some() {}
+    })
+    .await;
+    active_tasks.abort_all();
+    while active_tasks.join_next().await.is_some() {}
 }
 
 fn has_interactive_desktop() -> bool {

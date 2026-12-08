@@ -17,10 +17,14 @@ pub mod leases;
 #[cfg(windows)]
 pub mod scm;
 pub mod supervisor;
+pub mod user_bridge;
+pub mod user_protocol;
+#[cfg(test)]
+mod user_tests;
 
+pub use agent_bridge::AgentBridgeHub;
 pub(crate) use agent_bridge::{
-    AgentBridgeHub, AgentDesktopHost, AgentDesktopStreamHost, ServiceSasDispatcher,
-    run_companion_pid_sync,
+    AgentDesktopHost, AgentDesktopStreamHost, ServiceSasDispatcher, run_companion_pid_sync,
 };
 #[cfg(any(windows, test))]
 pub(crate) use agent_bridge::run_stream_suspension_coordinator;

@@ -57,6 +57,28 @@ impl ViewState {
         self.viewing.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn host_enabled(&self) -> bool {
+        self.host_enabled
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn apply_service_dto(
+        &mut self,
+        dto: &miopunch_native_probe::windows_service::user_protocol::DesktopStreamHostStatusDto,
+    ) {
+        self.host_enabled = dto.enabled;
+        self.host_ready = dto.host_ready;
+        self.allowed = dto.allowed.iter().cloned().collect();
+        self.viewer = dto.viewer.clone();
+        self.encoder = dto.encoder;
+        self.encoder_backend = dto.encoder_backend;
+        self.host_route = dto.route;
+        self.host_audio_state = dto.audio_state;
+        self.host_muted = dto.host_muted;
+        self.prefs.host_mute_enabled = dto.host_mute_enabled;
+    }
+
     fn host_encoder_name(&self) -> Option<&'static str> {
         Some(self.encoder_backend?.implementation_name(self.encoder?))
     }
@@ -665,11 +687,33 @@ impl Panel {
                 },
             ))
             .child(control(
-                move || host_mute_label(effective_prefs.get().host_mute_enabled),
                 move || {
-                    apply_patch(ViewerPrefsPatch::HostMuteEnabled(
-                        !effective_prefs.get_untracked().host_mute_enabled,
-                    ));
+                    let enabled = ui.state.with(|state| {
+                        if state.runtime_mode.is_service_attached() {
+                            state.desktop_stream.prefs.host_mute_enabled
+                        } else {
+                            effective_prefs.get().host_mute_enabled
+                        }
+                    });
+                    host_mute_label(enabled)
+                },
+                move || {
+                    let (service_attached, current) = ui.state.with_untracked(|state| {
+                        let attached = state.runtime_mode.is_service_attached();
+                        let enabled = if attached {
+                            state.desktop_stream.prefs.host_mute_enabled
+                        } else {
+                            effective_prefs.get_untracked().host_mute_enabled
+                        };
+                        (attached, enabled)
+                    });
+                    if service_attached {
+                        ui.send(node::Action::DesktopStream(Action::UpdatePrefs(
+                            ViewerPrefsPatch::HostMuteEnabled(!current),
+                        )));
+                    } else {
+                        apply_patch(ViewerPrefsPatch::HostMuteEnabled(!current));
+                    }
                 },
             ))
             .child(text(move || host_line.get()))
@@ -883,6 +927,8 @@ mod windows {
 
     pub(crate) struct Controller {
         data_dir: PathBuf,
+        service_pipe_name: Option<String>,
+        service_name: Option<String>,
         media: Option<WindowsMedia>,
         prefs: ViewerPrefsStore,
         host_mute_tx: watch::Sender<bool>,
@@ -928,6 +974,33 @@ mod windows {
             }
             Self {
                 data_dir: data_dir.to_path_buf(),
+                service_pipe_name: None,
+                service_name: None,
+                media: None,
+                prefs,
+                host_mute_tx,
+                running: None,
+                playback: PlaybackStatus::default(),
+                action_issue: None,
+                open_requests: 0,
+                restore_failed: false,
+            }
+        }
+
+        /// Creates a User Companion stream controller attached to the Session 0
+        /// background service. Keeps per-user `%APPDATA%` `ViewerPrefsStore` local
+        /// and never touches host display-mode or speaker-mute crash recovery.
+        pub(crate) fn new_service_companion(
+            data_dir: &Path,
+            pipe_name: String,
+            service_name: String,
+        ) -> Self {
+            let prefs = ViewerPrefsStore::open(data_dir.to_path_buf());
+            let (host_mute_tx, _) = watch::channel(prefs.current().host_mute_enabled);
+            Self {
+                data_dir: data_dir.to_path_buf(),
+                service_pipe_name: Some(pipe_name),
+                service_name: Some(service_name),
                 media: None,
                 prefs,
                 host_mute_tx,
@@ -1138,6 +1211,207 @@ mod windows {
             .flatten()
             .max_by_key(|(at, _)| *at);
             view.issue(latest.map(|(_, issue)| issue));
+            view
+        }
+
+        pub(crate) async fn perform_service(
+            &mut self,
+            control: &miopunch_native_probe::windows_service::user_bridge::UserControlClient,
+            action: Action,
+        ) {
+            self.reap().await;
+            if matches!(action, Action::Open(..)) {
+                self.open_requests += 1;
+            }
+            self.action_issue = self.apply_service(control, action).await.err().map(|error| {
+                let issue = StreamIssue::from_error(&error);
+                eprintln!(
+                    "MioCube desktop stream service action failed: {}",
+                    crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
+                );
+                (Instant::now(), issue)
+            });
+        }
+
+        async fn apply_service(
+            &mut self,
+            control: &miopunch_native_probe::windows_service::user_bridge::UserControlClient,
+            action: Action,
+        ) -> Result<(), ClientError> {
+            use miopunch_native_probe::windows_service::user_protocol::{
+                UserControlRequest, UserControlResponse,
+            };
+            let expect_ok = |resp: UserControlResponse| -> Result<(), ClientError> {
+                match resp {
+                    UserControlResponse::Ok => Ok(()),
+                    UserControlResponse::Error { message } => Err(message.into()),
+                    _ => Err("后台服务返回了意外的桌面串流响应".into()),
+                }
+            };
+            match action {
+                Action::HostEnabled(enabled) => {
+                    let resp = control
+                        .call(UserControlRequest::SetDesktopStreamHostEnabled { enabled })
+                        .await
+                        .map_err(|e| ClientError::from(e.to_string()))?;
+                    expect_ok(resp)?;
+                }
+                Action::Access(peer, allowed) => {
+                    let resp = control
+                        .call(UserControlRequest::SetDesktopStreamAccess { peer, allowed })
+                        .await
+                        .map_err(|e| ClientError::from(e.to_string()))?;
+                    expect_ok(resp)?;
+                }
+                Action::Open(peer) if self.running.is_none() => {
+                    let member = peer.parse()?;
+                    let pipe_name = self
+                        .service_pipe_name
+                        .clone()
+                        .ok_or("缺少后台服务串流管道名称")?;
+                    let service_name = self
+                        .service_name
+                        .clone()
+                        .ok_or("缺少后台服务名称")?;
+                    let media = self.media()?.clone();
+                    let (stop, stop_rx) = watch::channel(false);
+                    let (commands, commands_rx) = mpsc::unbounded_channel();
+                    self.playback = PlaybackStatus::default();
+                    let playback = self.playback.clone();
+                    let prefs_store = self.prefs.clone();
+                    let task = tokio::spawn(async move {
+                        if let Err(error) = media
+                            .run_viewer_via_service_pipe_with_commands(
+                                &pipe_name,
+                                &service_name,
+                                member,
+                                prefs_store,
+                                stop_rx,
+                                playback,
+                                commands_rx,
+                            )
+                            .await
+                        {
+                            eprintln!(
+                                "MioCube desktop viewer (service proxy) stopped: {}",
+                                crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
+                            );
+                        }
+                    });
+                    self.running = Some(Running {
+                        peer,
+                        stop,
+                        commands,
+                        task,
+                    });
+                }
+                Action::SendCtrlAltDel => {
+                    if let Some(running) = &self.running {
+                        let _ = running.commands.send(ViewerCommand::SendCtrlAltDel);
+                    }
+                }
+                Action::UpdatePrefs(ViewerPrefsPatch::HostMuteEnabled(enabled)) => {
+                    // In ServiceAttached mode, `host_mute_enabled` is strictly
+                    // host-scoped and persisted solely in Session 0 (`%ProgramData%`).
+                    // Never write it into per-user `%APPDATA%` viewer preferences.
+                    let resp = control
+                        .call(UserControlRequest::SetDesktopStreamHostMuteEnabled { enabled })
+                        .await
+                        .map_err(|e| ClientError::from(e.to_string()))?;
+                    expect_ok(resp)?;
+                    self.host_mute_tx.send_replace(enabled);
+                }
+                Action::UpdatePrefs(patch) => {
+                    if let Err(error) = self.prefs.apply_patch(patch) {
+                        eprintln!(
+                            "MioCube desktop viewer prefs save failed: {}",
+                            crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
+                        );
+                    }
+                }
+                Action::Close => self.close().await,
+                Action::Open(..) => {}
+            }
+            Ok(())
+        }
+
+        pub(crate) async fn snapshot_from_service(
+            &mut self,
+            host_dto: Option<
+                &miopunch_native_probe::windows_service::user_protocol::DesktopStreamHostStatusDto,
+            >,
+            prev: &ViewState,
+        ) -> ViewState {
+            self.reap().await;
+            let playback = self.playback.snapshot();
+            let (prefs_revision, mut prefs) = self.prefs.current_with_rev();
+            let (
+                host_enabled,
+                host_ready,
+                allowed,
+                viewer,
+                encoder,
+                encoder_backend,
+                host_route,
+                host_audio_state,
+                host_muted,
+                host_issue,
+            ) = match host_dto {
+                Some(dto) => {
+                    prefs.host_mute_enabled = dto.host_mute_enabled;
+                    (
+                        dto.enabled,
+                        dto.host_ready,
+                        dto.allowed.iter().cloned().collect(),
+                        dto.viewer.clone(),
+                        dto.encoder,
+                        dto.encoder_backend,
+                        dto.route,
+                        dto.audio_state,
+                        dto.host_muted,
+                        dto.last_issue,
+                    )
+                }
+                None => (
+                    false,
+                    false,
+                    BTreeSet::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                ),
+            };
+            let mut view = ViewState {
+                host_enabled,
+                host_ready,
+                allowed,
+                viewer,
+                encoder,
+                encoder_backend,
+                host_route,
+                host_audio_state,
+                host_muted,
+                viewing: self.running.as_ref().map(|running| running.peer.clone()),
+                open_requests: self.open_requests,
+                prefs,
+                prefs_revision,
+                error: prev.error.clone(),
+                playback,
+            };
+            let latest = [
+                self.action_issue,
+                view.playback.last_issue_at.zip(view.playback.last_issue),
+            ]
+            .into_iter()
+            .flatten()
+            .max_by_key(|(at, _)| *at)
+            .map(|(_, issue)| issue)
+            .or(host_issue);
+            view.issue(latest);
             view
         }
     }

@@ -128,6 +128,8 @@ impl LinkDiagnostic {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Summary {
+    pub(crate) mode_badge: &'static str,
+    pub(crate) mode_line: String,
     pub(crate) link_line: String,
     pub(crate) peer_lines: Vec<String>,
     pub(crate) services: Vec<ServiceSlot>,
@@ -201,12 +203,22 @@ impl Summary {
             .filter(|text| !text.is_empty());
 
         Self {
+            mode_badge: state.runtime_mode.badge_label(),
+            mode_line: state.runtime_mode.summary_line(),
             link_line: links.link_line,
             peer_lines: links.peer_lines,
             services,
             last_error,
             log_name: links.log_name,
         }
+    }
+
+    pub(crate) fn mode_badge(&self) -> &'static str {
+        self.mode_badge
+    }
+
+    pub(crate) fn mode_line(&self) -> &str {
+        &self.mode_line
     }
 
     pub(crate) fn link_line(&self) -> &str {
@@ -233,6 +245,7 @@ impl Summary {
     pub(crate) fn to_clipboard_text(&self) -> String {
         let mut lines = vec![
             "MioCube 诊断摘要（不含敏感信息）".to_owned(),
+            sanitize_diagnostic_text(self.mode_line()),
             sanitize_diagnostic_text(self.link_line()),
             self.services_line(),
             self.error_line(),
@@ -677,6 +690,9 @@ pub(crate) fn strip(ui: Ui) -> AnyElement {
         .items_center()
         .gap_2()
         .child(text("实时诊断"))
+        .child(text(move || {
+            summary.with(|summary| format!("[{}]", summary.mode_badge()))
+        }))
         .child(control("复制诊断摘要", move || {
             let text = summary.with_untracked(Summary::to_clipboard_text);
             element::set_clipboard(text);
@@ -715,6 +731,7 @@ pub(crate) fn strip(ui: Ui) -> AnyElement {
         .rounded(px(8.0))
         .bg(move || theme().muted)
         .child(header)
+        .child(text(move || summary.with(|summary| summary.mode_line().to_owned())))
         .child(text(move || summary.with(|summary| summary.link_line().to_owned())))
         .child(text(move || summary.with(Summary::services_line)))
         .child(text(move || summary.with(Summary::error_line)))

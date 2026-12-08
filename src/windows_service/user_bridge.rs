@@ -1,0 +1,4461 @@
+//! Session 0 Host Service <-> Session N User Companion double-connection
+//! Zero-HoL IPC bridge (server + client).
+//!
+//! - **Conn #1 (`PipeRole::UserCompanion`)**: Control RPC & streaming events
+//!   (`LinkThroughput` samples/results) holding the single-per-console-session
+//!   `LeaseKind::UserCompanion` lease.
+//! - **Conn #2 (`PipeRole::UserViewer`)**: Dedicated per-session Viewer Media
+//!   Proxy holding a connection-owned `LeaseKind::StreamInputSuspension { peer }`
+//!   lease in `LeaseRegistry`, forwarding 64 KiB fragmented video, Opus audio,
+//!   hardware cursor updates, display topology, route telemetry, and
+//!   `ViewerEvent` / `SendCtrlAltDel`, with shadow `HeldControls` cleanup on
+//!   abrupt companion disconnect.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    future::Future,
+    io,
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot, watch},
+};
+use tokio_util::sync::CancellationToken;
+
+/// Re-exported cancellation token and peer key for cross-crate service-attachment harnesses.
+pub use p2panda_core::VerifyingKey;
+pub use tokio_util::sync::CancellationToken as UserBridgeCancellationToken;
+use tracing::{debug, info, warn};
+
+use super::{
+    agent_bridge::AgentBridgeHub,
+    agent_protocol::{
+        AgentAudioFrame, AgentCursorUpdate, AgentVideoFrame, VideoFragmentReassembler,
+        decode_audio_frame, decode_cursor_update, encode_audio_frame, encode_cursor_update,
+        encode_video_frame_fragments,
+    },
+    config::ServiceConfig,
+    ipc::{
+        BinaryChannelKind, ControlMessage, FrameKind, FrameReader, HANDSHAKE_TIMEOUT, IPC_VERSION,
+        IpcError, IpcFrame, PipeRole, ValidatedPipeClient, WRITE_TIMEOUT,
+        check_pipe_client_session, complete_user_server_handshake, write_control_with_timeout,
+        write_frame_with_timeout, write_json_frame_with_timeout,
+    },
+    leases::{ConnectionLeaseGuard, LeaseAcquireError, LeaseKind, LeaseRegistry},
+    user_protocol::{
+        DesktopInputStatusDto, DesktopStreamHostStatusDto, FileReceiveFolderDto,
+        FileShareStatusDto, FileTaskStatusDto, MAX_PENDING_USER_RPCS, MemberLinksDto,
+        MemberPingDto, MemberRoleDto, ServiceClipboardSnapshot, ServiceDeviceDto,
+        ServiceDiagnosticsSnapshot, ServiceFilesSnapshot, ServiceJoinRequestDto, ServiceNodeStage,
+        ServiceRuntimeSnapshot, ServiceUiSnapshot, ThroughputResultDto, ThroughputSampleDto,
+        USER_CONTROL_EVENT_CAPACITY, USER_VIEWER_AUDIO_CAPACITY, USER_VIEWER_CONTROL_CAPACITY,
+        USER_VIEWER_VIDEO_CAPACITY, UserControlEnvelope, UserControlEvent, UserControlRequest,
+        UserControlResponse, UserControlServerMessage, UserViewerClientMessage, UserViewerOpenInfo,
+        UserViewerServerMessage, format_admission_request_id, map_admission_stage,
+    },
+};
+use crate::{
+    client_host::HostLease,
+    desktop_stream_experiment::{
+        AudioStreamReceiver, Frame, HeldControls, Viewer, ViewerAudioEvent, ViewerEvent,
+        ViewerInput, ViewerMediaEvent, ViewerVideo, cursor_sync::CursorUpdate,
+    },
+    desktop_stream_wire::{
+        AudioFrame, AudioHostState, KeyframeReason, StreamIssue, StreamSettings,
+    },
+    invitation_pairing::PairingInfo,
+    native_client::{ClientError, ClientInvitation, DeviceAlias, NativeClient},
+    native_pairing::NativePairing,
+    path_selection::MemberPathKind,
+    service_policy::{RuleStatus, Service},
+};
+
+const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const VIEWER_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+const VIEWER_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+const SERVICE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const CONTROL_URGENT_CAPACITY: usize = 16;
+const MAX_VIEWER_CONNECTIONS: usize = 8;
+const MAX_CONTROL_HANDSHAKES: usize = 2;
+const ROUTE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+pub const SERVICE_USER_FILE_IO_UNAVAILABLE: &str =
+    "服务模式下后台服务禁止直接访问用户文件路径；用户端文件数据面将在后续版本提供。";
+
+/// Writes a recovery card exported by Session 0 inside the Medium-IL User
+/// Companion process with private permissions and parent-directory fsync.
+pub fn write_recovery_card_file(path: &Path, card_text: &str) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    crate::native_files::write_private(path, card_text.as_bytes())?;
+    crate::native_files::sync_directory(parent)
+}
+
+// =============================================================================
+// Pluggable Server Backends (Production NativeClient + Cross-Platform Tests)
+// =============================================================================
+
+/// Control-plane backend executed inside Session 0 for Conn #1 RPC requests.
+pub trait UserControlBackend: Send + Sync {
+    fn handle_request<'a>(
+        &'a self,
+        request: UserControlRequest,
+        runtime: ServiceRuntimeSnapshot,
+        event_tx: mpsc::Sender<UserControlServerMessage>,
+        conn_cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = UserControlResponse> + Send + 'a>>;
+
+    /// Synchronous, non-blocking emergency desktop-input release invoked on
+    /// the priority bypass path before any queued async RPC.
+    fn force_release_desktop_input(&self);
+}
+
+/// Failure detail returned when opening a remote viewer stream over Conn #2 fails.
+#[derive(Clone, Debug)]
+pub struct UserViewerOpenFailure {
+    pub issue: Option<StreamIssue>,
+    pub message: String,
+    pub retryable: bool,
+}
+
+impl UserViewerOpenFailure {
+    pub fn from_client_error(err: &ClientError) -> Self {
+        let message = err.to_string();
+        let issue = if message.contains("denied") || message.contains("permission") {
+            Some(StreamIssue::Denied)
+        } else if message.contains("busy") {
+            Some(StreamIssue::Busy)
+        } else {
+            Some(StreamIssue::Connection)
+        };
+        let retryable = matches!(
+            issue,
+            Some(StreamIssue::Interrupted | StreamIssue::Connection | StreamIssue::Busy)
+        );
+        Self {
+            issue,
+            message,
+            retryable,
+        }
+    }
+}
+
+/// Abstract remote video/control receiver bridged over Conn #2.
+pub trait ProxiedViewerVideo: Send {
+    fn next_event<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = io::Result<ViewerMediaEvent>> + Send + 'a>>;
+}
+
+/// Abstract remote audio receiver bridged over Conn #2.
+pub trait ProxiedViewerAudio: Send {
+    fn next_event<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = io::Result<ViewerAudioEvent>> + Send + 'a>>;
+}
+
+/// Abstract remote input/control writer bridged over Conn #2.
+pub trait ProxiedViewerInput: Send {
+    fn send<'a>(
+        &'a mut self,
+        event: ViewerEvent,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+
+    fn update_settings<'a>(
+        &'a mut self,
+        settings: StreamSettings,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+
+    fn set_audio_enabled<'a>(
+        &'a mut self,
+        enabled: bool,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+
+    fn request_keyframe<'a>(
+        &'a mut self,
+        media_epoch: u64,
+        reason: KeyframeReason,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+
+    fn release_and_finish<'a>(
+        &'a mut self,
+        held: &'a HeldControls,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+}
+
+pub type RouteSampler = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Option<(MemberPathKind, Option<u64>)>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Live remote viewer session returned by [`UserViewerSessionOpener::open`].
+pub struct ProxiedViewerSession {
+    pub info: UserViewerOpenInfo,
+    pub video: Box<dyn ProxiedViewerVideo>,
+    pub audio: Box<dyn ProxiedViewerAudio>,
+    pub input: Box<dyn ProxiedViewerInput>,
+    pub route_sampler: Option<RouteSampler>,
+}
+
+/// Opens a remote `DesktopStream` viewer session on behalf of Conn #2.
+pub trait UserViewerSessionOpener: Send + Sync {
+    fn open<'a>(
+        &'a self,
+        peer: VerifyingKey,
+        settings: StreamSettings,
+    ) -> Pin<Box<dyn Future<Output = Result<ProxiedViewerSession, UserViewerOpenFailure>> + Send + 'a>>;
+}
+
+impl ProxiedViewerVideo for ViewerVideo {
+    fn next_event<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = io::Result<ViewerMediaEvent>> + Send + 'a>> {
+        Box::pin(ViewerVideo::next_event(self))
+    }
+}
+
+impl ProxiedViewerAudio for AudioStreamReceiver {
+    fn next_event<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = io::Result<ViewerAudioEvent>> + Send + 'a>> {
+        Box::pin(AudioStreamReceiver::next_event(self))
+    }
+}
+
+impl ProxiedViewerInput for ViewerInput {
+    fn send<'a>(
+        &'a mut self,
+        event: ViewerEvent,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(ViewerInput::send(self, event))
+    }
+
+    fn update_settings<'a>(
+        &'a mut self,
+        settings: StreamSettings,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(ViewerInput::update_settings(self, settings))
+    }
+
+    fn set_audio_enabled<'a>(
+        &'a mut self,
+        enabled: bool,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(ViewerInput::set_audio_enabled(self, enabled))
+    }
+
+    fn request_keyframe<'a>(
+        &'a mut self,
+        media_epoch: u64,
+        reason: KeyframeReason,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(ViewerInput::request_keyframe(self, media_epoch, reason))
+    }
+
+    fn release_and_finish<'a>(
+        &'a mut self,
+        held: &'a HeldControls,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(ViewerInput::release_and_finish(self, held))
+    }
+}
+
+impl ProxiedViewerSession {
+    pub fn from_native_viewer(viewer: Viewer) -> Self {
+        let info = UserViewerOpenInfo {
+            session_id: viewer.session_id(),
+            media_epoch: viewer.initial_media_epoch(),
+            audio_epoch: viewer.initial_audio_epoch(),
+            audio_state: viewer.audio_state(),
+            host_muted: viewer.host_muted(),
+            codec: viewer.codec(),
+            encoder_backend: viewer.encoder_backend(),
+            frame_size: viewer.frame_size(),
+            displays: viewer.displays().clone(),
+            initial_route: viewer.route(),
+        };
+        let (video, input, audio) = viewer.into_parts_with_audio();
+        Self {
+            info,
+            video: Box::new(video),
+            audio: Box::new(audio),
+            input: Box::new(input),
+            route_sampler: None,
+        }
+    }
+}
+
+// =============================================================================
+// Production Session 0 Node Host (`ServiceNodeHost`)
+// =============================================================================
+
+struct ServiceNodeState {
+    client: Option<Arc<NativeClient>>,
+    pairing: Option<NativePairing>,
+    pairing_code: Option<String>,
+    invitation: Option<ClientInvitation>,
+    lease: Option<HostLease>,
+    suspension_task: Option<tokio::task::JoinHandle<()>>,
+    throughput_tasks: tokio::task::JoinSet<()>,
+    last_error: Option<String>,
+}
+
+/// Production Session 0 node controller backing `UserBridgeHub`.
+///
+/// Shares the single `NativeClient` owned by Session 0, allows initial
+/// onboarding (`CreateTeam` / `JoinTeam` / `StartPairing`) when the service
+/// started before a node was initialized, persists host auto-mute into
+/// `data_dir`, and propagates live host toggles to `AgentBridgeHub`.
+pub struct ServiceNodeHost {
+    data_dir: PathBuf,
+    agent_hub: Arc<AgentBridgeHub>,
+    leases: LeaseRegistry,
+    shutdown: CancellationToken,
+    state: AsyncMutex<ServiceNodeState>,
+    /// Fast non-blocking pointer to the active `NativeClient` for priority
+    /// `ForceReleaseDesktopInput` and viewer session open without locking the
+    /// async onboarding state mutex.
+    active_client: Mutex<Option<Arc<NativeClient>>>,
+}
+
+impl ServiceNodeHost {
+    pub fn new(
+        data_dir: PathBuf,
+        agent_hub: Arc<AgentBridgeHub>,
+        leases: LeaseRegistry,
+        shutdown: CancellationToken,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            data_dir,
+            agent_hub,
+            leases,
+            shutdown,
+            state: AsyncMutex::new(ServiceNodeState {
+                client: None,
+                pairing: None,
+                pairing_code: None,
+                invitation: None,
+                lease: None,
+                suspension_task: None,
+                throughput_tasks: tokio::task::JoinSet::new(),
+                last_error: None,
+            }),
+            active_client: Mutex::new(None),
+        })
+    }
+
+    /// Publishes an already-opened Session 0 `NativeClient` (e.g. from
+    /// `ServiceClientCoordinator::start_unattended`) into this host.
+    pub async fn set_external_client(&self, client: Option<Arc<NativeClient>>) {
+        *self.active_client.lock().unwrap_or_else(|e| e.into_inner()) = client.clone();
+        let mut guard = self.state.lock().await;
+        guard.client = client;
+    }
+
+    /// Releases any locally-owned `NativeClient` / `NativePairing` created via
+    /// onboarding RPCs on graceful service shutdown, bounded so a slow lock
+    /// holder cannot wedge SCM `SERVICE_STOP`.
+    pub async fn shutdown(&self) {
+        *self.active_client.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let Ok(mut guard) =
+            tokio::time::timeout(SERVICE_SHUTDOWN_TIMEOUT, self.state.lock()).await
+        else {
+            warn!("ServiceNodeHost::shutdown timed out waiting for state lock");
+            return;
+        };
+        if let Some(task) = guard.suspension_task.take() {
+            task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
+        }
+        guard.throughput_tasks.abort_all();
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            while guard.throughput_tasks.join_next().await.is_some() {}
+        })
+        .await;
+        if let Some(pairing) = guard.pairing.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), pairing.close()).await;
+        }
+        if let Some(client) = guard.client.take() {
+            if let Ok(owned) = Arc::try_unwrap(client) {
+                let _ = tokio::time::timeout(Duration::from_secs(2), owned.close()).await;
+            }
+        }
+        guard.lease.take();
+    }
+
+    pub fn active_client(&self) -> Option<Arc<NativeClient>> {
+        self.active_client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn node_dir(&self) -> PathBuf {
+        ServiceConfig::canonical_node_dir(&self.data_dir)
+    }
+
+    async fn install_new_client(
+        &self,
+        guard: &mut ServiceNodeState,
+        client: NativeClient,
+    ) -> Result<Arc<NativeClient>, String> {
+        let client = Arc::new(client);
+
+        #[cfg(windows)]
+        {
+            let captured = Arc::new(crate::native_desktop_input::CaptureQueue::default());
+            self.agent_hub.bind_capture_queue(Arc::clone(&captured));
+            let input_host = self.agent_hub.desktop_input_host();
+            if let Err(err) = client
+                .install_desktop_input_with_hosts(captured, input_host, None)
+                .await
+            {
+                warn!(%err, "failed to install AgentDesktopHost on newly onboarded Session 0 client");
+            }
+        }
+        let disconnect_client = Arc::downgrade(&client);
+        self.agent_hub.set_on_agent_disconnect(Arc::new(move || {
+            if let Some(client) = disconnect_client.upgrade() {
+                client.force_release_desktop_input();
+            }
+        }));
+        let stream_host = self.agent_hub.desktop_stream_host();
+        if let Err(err) = client.restore_desktop_stream_host(stream_host).await {
+            warn!(%err, "failed to restore DesktopStreamHost on newly onboarded Session 0 client");
+        }
+        #[cfg(any(windows, test))]
+        if guard.suspension_task.is_none() {
+            let desktop_input = Arc::clone(&client.runtime().desktop_input);
+            guard.suspension_task = Some(tokio::spawn(
+                super::agent_bridge::run_stream_suspension_coordinator(
+                    self.leases.clone(),
+                    desktop_input,
+                    self.shutdown.child_token(),
+                ),
+            ));
+        }
+
+        *self.active_client.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&client));
+        guard.client = Some(Arc::clone(&client));
+        guard.last_error = None;
+        Ok(client)
+    }
+
+    async fn advance_pairing_if_received(&self, conn_cancel: &CancellationToken) {
+        let mut guard = self.state.lock().await;
+        if conn_cancel.is_cancelled() {
+            return;
+        }
+        let received = match guard.pairing.as_ref() {
+            Some(pairing) => pairing.received().await,
+            None => false,
+        };
+        if !received || conn_cancel.is_cancelled() {
+            return;
+        }
+        let Some(pairing) = guard.pairing.take() else {
+            return;
+        };
+        guard.pairing_code = None;
+        let join_res = async {
+            let invitation = pairing.invitation().await?;
+            let client = pairing.join(Ipv4Addr::UNSPECIFIED).await?;
+            Ok::<_, ClientError>((invitation, client))
+        }
+        .await;
+        match join_res {
+            Ok((invitation, client)) => {
+                guard.invitation = Some(invitation.clone());
+                match self.install_new_client(&mut guard, client).await {
+                    Ok(installed) => {
+                        if let Err(err) = installed.request_admission(&invitation).await {
+                            guard.last_error = Some(err.to_string());
+                        }
+                    }
+                    Err(err) => {
+                        guard.last_error = Some(err);
+                    }
+                }
+            }
+            Err(err) => {
+                guard.last_error = Some(err.to_string());
+            }
+        }
+    }
+
+    async fn build_ui_snapshot(
+        &self,
+        runtime: ServiceRuntimeSnapshot,
+        conn_cancel: &CancellationToken,
+    ) -> ServiceUiSnapshot {
+        self.advance_pairing_if_received(conn_cancel).await;
+        let (client, pairing_code, last_error) = {
+            let guard = self.state.lock().await;
+            (
+                guard.client.clone(),
+                guard.pairing_code.clone(),
+                guard.last_error.clone(),
+            )
+        };
+        let Some(client) = client else {
+            let stage = if pairing_code.is_some() {
+                ServiceNodeStage::Pairing
+            } else {
+                ServiceNodeStage::New
+            };
+            return ServiceUiSnapshot {
+                runtime,
+                stage,
+                pairing_code,
+                last_error,
+                ..Default::default()
+            };
+        };
+
+        let status = client.status().await;
+        let links_raw = client.member_links().await;
+        let online_peers: std::collections::BTreeSet<String> = links_raw
+            .peers
+            .iter()
+            .filter(|peer| peer.session.is_some())
+            .map(|peer| peer.peer.to_string())
+            .collect();
+
+        let self_id = status.node.node_id;
+        let administrator = status
+            .node
+            .members
+            .iter()
+            .find(|(id, _)| *id == self_id)
+            .is_some_and(|(_, access)| access.is_manage());
+        let holds_genesis = self.node_dir().join("genesis.credential").is_file();
+        let recovery_required = status.admission == crate::manual_admission::AdmissionStage::Complete
+            && holds_genesis
+            && !status.recovery_saved;
+        let stage = map_admission_stage(
+            status.admission,
+            status.manual_rejected,
+            status.membership_ended,
+            recovery_required,
+            status.admission_attempt.is_some(),
+        );
+
+        let devices = status
+            .node
+            .members
+            .iter()
+            .map(|(id, access)| {
+                let id_str = id.to_string();
+                let current = *id == self_id;
+                let name = if current {
+                    status.display_name.clone()
+                } else {
+                    status.member_display_names.get(id).cloned()
+                };
+                ServiceDeviceDto {
+                    online: current || online_peers.contains(&id_str),
+                    id: id_str,
+                    name,
+                    current,
+                    role: if access.is_manage() {
+                        MemberRoleDto::Administrator
+                    } else {
+                        MemberRoleDto::Member
+                    },
+                }
+            })
+            .collect();
+
+        let requests = client
+            .requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|req| ServiceJoinRequestDto {
+                name: status.member_display_names.get(&req.applicant).cloned(),
+                applicant: req.applicant.to_string(),
+                id: format_admission_request_id(&req),
+            })
+            .collect();
+
+        let files = if stage == ServiceNodeStage::Ready {
+            let targets = client
+                .file_targets()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|id| id.to_string())
+                .collect();
+            let receiving = client.files_enabled();
+            let shares = client
+                .file_shares()
+                .iter()
+                .map(FileShareStatusDto::from)
+                .collect();
+            let tasks = client
+                .file_tasks()
+                .iter()
+                .map(FileTaskStatusDto::from)
+                .collect();
+            let receive_folder = Some(
+                client
+                    .file_receive_folder()
+                    .map(|(folder, path)| (FileReceiveFolderDto::from(&folder), path))
+                    .map_err(|err| err.to_string()),
+            );
+            Some(ServiceFilesSnapshot {
+                targets,
+                receiving,
+                shares,
+                tasks,
+                receive_folder,
+            })
+        } else {
+            None
+        };
+
+        let desktop_input = Some(DesktopInputStatusDto::from(&client.desktop_input_status()));
+        let desktop_stream = Some(DesktopStreamHostStatusDto::from_status(
+            &client.desktop_stream_status(),
+            self.agent_hub.host_mute_enabled(),
+        ));
+        let clipboard = match (client.service_status().await, client.clipboard_status().await) {
+            (Ok(service_status), Ok(clipboard_status)) => Some(ServiceClipboardSnapshot {
+                service_status,
+                clipboard_status,
+            }),
+            _ => None,
+        };
+
+        ServiceUiSnapshot {
+            runtime,
+            stage,
+            node_id: Some(self_id.to_string()),
+            network_anchor: Some(status.node.anchor),
+            display_name: status.display_name,
+            has_device_alias: status.has_device_alias,
+            administrator,
+            holds_genesis,
+            pairing_code: None,
+            devices,
+            requests,
+            links: Some(MemberLinksDto::from(&links_raw)),
+            files,
+            desktop_input,
+            desktop_stream,
+            clipboard,
+            last_error,
+        }
+    }
+}
+
+fn parse_optional_alias(raw: Option<String>) -> Result<Option<DeviceAlias>, String> {
+    match raw {
+        Some(text) if !text.trim().is_empty() => {
+            DeviceAlias::new(&text).map(Some).map_err(|e| e.to_string())
+        }
+        _ => Ok(None),
+    }
+}
+
+impl UserControlBackend for ServiceNodeHost {
+    fn force_release_desktop_input(&self) {
+        if let Some(client) = self.active_client() {
+            client.force_release_desktop_input();
+        }
+    }
+
+    fn handle_request<'a>(
+        &'a self,
+        request: UserControlRequest,
+        runtime: ServiceRuntimeSnapshot,
+        event_tx: mpsc::Sender<UserControlServerMessage>,
+        conn_cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = UserControlResponse> + Send + 'a>> {
+        Box::pin(async move {
+            match request {
+                UserControlRequest::Ping { seq } => UserControlResponse::Pong { seq },
+                UserControlRequest::GetUiSnapshot => {
+                    let snapshot = self.build_ui_snapshot(runtime, &conn_cancel).await;
+                    UserControlResponse::UiSnapshot {
+                        snapshot: Box::new(snapshot),
+                    }
+                }
+                UserControlRequest::GetDiagnosticsSnapshot => {
+                    let recovery = self.agent_hub.last_recovery_report();
+                    let active_companion = self.leases.active_user_companion();
+                    let suspended_peers = self
+                        .leases
+                        .suspended_peers()
+                        .into_iter()
+                        .map(|bytes| {
+                            VerifyingKey::from_bytes(&bytes)
+                                .map(|vk| vk.to_string())
+                                .unwrap_or_else(|_| hex::encode(bytes))
+                        })
+                        .collect();
+                    UserControlResponse::DiagnosticsSnapshot {
+                        snapshot: ServiceDiagnosticsSnapshot {
+                            runtime,
+                            suspended_peers,
+                            active_companion_pid: active_companion.map(|(pid, _)| pid),
+                            active_companion_session_id: active_companion.map(|(_, sid)| sid),
+                            recovery_interactive_available: recovery
+                                .as_ref()
+                                .map(|r| r.interactive_available),
+                            recovery_display_modes_restored: recovery
+                                .as_ref()
+                                .map(|r| r.display_modes_restored)
+                                .unwrap_or(0),
+                            recovery_audio_mute_restored: recovery
+                                .as_ref()
+                                .map(|r| r.audio_mute_restored)
+                                .unwrap_or(false),
+                        },
+                    }
+                }
+                UserControlRequest::CreateTeam { alias } => {
+                    let alias = match parse_optional_alias(alias) {
+                        Ok(a) => a,
+                        Err(message) => return UserControlResponse::Error { message },
+                    };
+                    let mut guard = self.state.lock().await;
+                    if conn_cancel.is_cancelled() {
+                        return UserControlResponse::Error {
+                            message: "会话已断开，已取消未提交操作".to_owned(),
+                        };
+                    }
+                    if guard.client.is_some() {
+                        return UserControlResponse::Error {
+                            message: "节点已存在".to_owned(),
+                        };
+                    }
+                    let node_dir = self.node_dir();
+                    if guard.lease.is_none() {
+                        match HostLease::acquire(&node_dir) {
+                            Ok(lease) => guard.lease = Some(lease),
+                            Err(err) => {
+                                return UserControlResponse::Error {
+                                    message: err.to_string(),
+                                };
+                            }
+                        }
+                    }
+                    let dir = guard
+                        .lease
+                        .as_ref()
+                        .map(|l| l.directory().to_path_buf())
+                        .unwrap_or(node_dir);
+                    match NativeClient::create_named(&dir, Ipv4Addr::UNSPECIFIED, alias.as_ref())
+                        .await
+                    {
+                        Ok(client) => match self.install_new_client(&mut guard, client).await {
+                            Ok(_) => UserControlResponse::Ok,
+                            Err(message) => UserControlResponse::Error { message },
+                        },
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::JoinTeam {
+                    invitation_text,
+                    alias,
+                } => {
+                    let alias = match parse_optional_alias(alias) {
+                        Ok(a) => a,
+                        Err(message) => return UserControlResponse::Error { message },
+                    };
+                    let invitation =
+                        match ClientInvitation::decode(invitation_text.trim().as_bytes()) {
+                            Ok(inv) => inv,
+                            Err(_) => {
+                                return UserControlResponse::Error {
+                                    message: "邀请无效，请检查完整链接或二维码".to_owned(),
+                                };
+                            }
+                        };
+                    let mut guard = self.state.lock().await;
+                    if conn_cancel.is_cancelled() {
+                        return UserControlResponse::Error {
+                            message: "会话已断开，已取消未提交操作".to_owned(),
+                        };
+                    }
+                    if let Some(pairing) = guard.pairing.take() {
+                        let _ = pairing.close().await;
+                    }
+                    guard.pairing_code = None;
+                    if guard.client.is_some() {
+                        return UserControlResponse::Error {
+                            message: "节点已存在".to_owned(),
+                        };
+                    }
+                    let node_dir = self.node_dir();
+                    if guard.lease.is_none() {
+                        match HostLease::acquire(&node_dir) {
+                            Ok(lease) => guard.lease = Some(lease),
+                            Err(err) => {
+                                return UserControlResponse::Error {
+                                    message: err.to_string(),
+                                };
+                            }
+                        }
+                    }
+                    let dir = guard
+                        .lease
+                        .as_ref()
+                        .map(|l| l.directory().to_path_buf())
+                        .unwrap_or(node_dir);
+                    match NativeClient::join_named(
+                        &dir,
+                        &invitation,
+                        Ipv4Addr::UNSPECIFIED,
+                        alias.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(client) => {
+                            guard.invitation = Some(invitation.clone());
+                            match self.install_new_client(&mut guard, client).await {
+                                Ok(installed) => {
+                                    if let Err(err) = installed.request_admission(&invitation).await
+                                    {
+                                        let message = err.to_string();
+                                        guard.last_error = Some(message.clone());
+                                        UserControlResponse::Error { message }
+                                    } else {
+                                        UserControlResponse::Ok
+                                    }
+                                }
+                                Err(message) => UserControlResponse::Error { message },
+                            }
+                        }
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::StartPairing { alias } => {
+                    let alias = match parse_optional_alias(alias) {
+                        Ok(a) => a,
+                        Err(message) => return UserControlResponse::Error { message },
+                    };
+                    let mut guard = self.state.lock().await;
+                    if conn_cancel.is_cancelled() {
+                        return UserControlResponse::Error {
+                            message: "会话已断开，已取消未提交操作".to_owned(),
+                        };
+                    }
+                    if guard.client.is_some() {
+                        return UserControlResponse::Error {
+                            message: "节点已存在".to_owned(),
+                        };
+                    }
+                    if let Some(code) = &guard.pairing_code {
+                        return UserControlResponse::Code { code: code.clone() };
+                    }
+                    let node_dir = self.node_dir();
+                    if guard.lease.is_none() {
+                        match HostLease::acquire(&node_dir) {
+                            Ok(lease) => guard.lease = Some(lease),
+                            Err(err) => {
+                                return UserControlResponse::Error {
+                                    message: err.to_string(),
+                                };
+                            }
+                        }
+                    }
+                    let dir = guard
+                        .lease
+                        .as_ref()
+                        .map(|l| l.directory().to_path_buf())
+                        .unwrap_or(node_dir);
+                    match NativePairing::start_named(
+                        &dir,
+                        Ipv4Addr::UNSPECIFIED,
+                        Default::default(),
+                        alias,
+                    )
+                    .await
+                    {
+                        Ok(pairing) => match pairing.information().text() {
+                            Ok(code) => {
+                                guard.pairing = Some(pairing);
+                                guard.pairing_code = Some(code.clone());
+                                UserControlResponse::Code { code }
+                            }
+                            Err(err) => {
+                                let _ = pairing.close().await;
+                                UserControlResponse::Error {
+                                    message: err.to_string(),
+                                }
+                            }
+                        },
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::CancelPairing => {
+                    let mut guard = self.state.lock().await;
+                    if conn_cancel.is_cancelled() {
+                        return UserControlResponse::Error {
+                            message: "会话已断开，已取消未提交操作".to_owned(),
+                        };
+                    }
+                    if let Some(pairing) = guard.pairing.take() {
+                        let _ = pairing.close().await;
+                    }
+                    guard.pairing_code = None;
+                    UserControlResponse::Ok
+                }
+                UserControlRequest::CreateInvitation => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    match client.invitation().await.and_then(|inv| Ok(inv.text()?)) {
+                        Ok(code) => UserControlResponse::Code { code },
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::DeliverInvitation { pairing_text } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    let pairing = match PairingInfo::decode(pairing_text.trim().as_bytes()) {
+                        Ok(info) => info,
+                        Err(_) => {
+                            return UserControlResponse::Error {
+                                message: "配对信息无效，请扫描新设备显示的二维码".to_owned(),
+                            };
+                        }
+                    };
+                    let inv = match client.invitation().await {
+                        Ok(inv) => inv,
+                        Err(err) => {
+                            return UserControlResponse::Error {
+                                message: err.to_string(),
+                            };
+                        }
+                    };
+                    match client.deliver_invitation(&pairing, &inv).await {
+                        Ok(()) => UserControlResponse::Message {
+                            message: "已把邀请发给该设备，等待加入申请。".to_owned(),
+                        },
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::DecideAdmission {
+                    applicant,
+                    request_id,
+                    approve,
+                } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    let requests = match client.requests().await {
+                        Ok(r) => r,
+                        Err(err) => {
+                            return UserControlResponse::Error {
+                                message: err.to_string(),
+                            };
+                        }
+                    };
+                    let Some(req) = requests.into_iter().find(|req| {
+                        req.applicant.to_string() == applicant
+                            && format_admission_request_id(req) == request_id
+                    }) else {
+                        return UserControlResponse::Error {
+                            message: "这条加入申请已处理".to_owned(),
+                        };
+                    };
+                    let res = if approve {
+                        client.approve(&req).await.map(|_| ())
+                    } else {
+                        client.reject(&req).await
+                    };
+                    match res {
+                        Ok(()) => UserControlResponse::Message {
+                            message: if approve {
+                                "已批准。等待对方保存入网资料。".to_owned()
+                            } else {
+                                "已拒绝这次加入申请。".to_owned()
+                            },
+                        },
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::ManageDevice { target, action } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    let target: VerifyingKey = match target.parse() {
+                        Ok(t) => t,
+                        Err(err) => {
+                            return UserControlResponse::Error {
+                                message: err.to_string(),
+                            };
+                        }
+                    };
+                    let proposal = match client.propose_device_operation(action, target).await {
+                        Ok(p) => p,
+                        Err(err) => {
+                            return UserControlResponse::Error {
+                                message: err.to_string(),
+                            };
+                        }
+                    };
+                    let Some(op_str) = proposal["operation"]["id"].as_str() else {
+                        return UserControlResponse::Error {
+                            message: "缺少操作标识".to_owned(),
+                        };
+                    };
+                    let operation = match op_str.parse() {
+                        Ok(op) => op,
+                        Err(err) => {
+                            return UserControlResponse::Error {
+                                message: format!("invalid operation id: {err}"),
+                            };
+                        }
+                    };
+                    let res = if proposal["requires_genesis"] == false {
+                        client.execute_device_operation(operation).await.map(|_| ())
+                    } else {
+                        client.confirm_device_operation(operation).await.map(|_| ())
+                    };
+                    match res {
+                        Ok(()) => UserControlResponse::Message {
+                            message: "已保存这次设备权限变更。".to_owned(),
+                        },
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::SaveDeviceAlias { alias } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    match client.set_device_display_name(&alias).await {
+                        Ok(()) => UserControlResponse::Message {
+                            message: "已保存设备别名。".to_owned(),
+                        },
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::UseSystemDeviceName => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    match client.use_system_device_name().await {
+                        Ok(()) => UserControlResponse::Message {
+                            message: "已切换为机器名。".to_owned(),
+                        },
+                        Err(err) => UserControlResponse::Error {
+                            message: format!("无法使用机器名。{err}"),
+                        },
+                    }
+                }
+                UserControlRequest::ExportRecoveryCard => {
+                    if conn_cancel.is_cancelled() {
+                        return UserControlResponse::Error {
+                            message: "会话已断开，已取消未提交操作".to_owned(),
+                        };
+                    }
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    // ADR 0028: Session 0 (LocalSystem) MUST NOT write to a caller-supplied
+                    // user filesystem path. Render the card text without marking exported;
+                    // the Medium-IL User Companion writes the file and then sends
+                    // `MarkRecoveryExported`.
+                    match client.render_recovery_card(None).await {
+                        Ok(card_text) => UserControlResponse::RecoveryCard { card_text },
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::MarkRecoveryExported => {
+                    if conn_cancel.is_cancelled() {
+                        return UserControlResponse::Error {
+                            message: "会话已断开，已取消未提交操作".to_owned(),
+                        };
+                    }
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    match client.mark_recovery_exported().await {
+                        Ok(()) => UserControlResponse::Ok,
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::AcknowledgeRecoverySaved => {
+                    if conn_cancel.is_cancelled() {
+                        return UserControlResponse::Error {
+                            message: "会话已断开，已取消未提交操作".to_owned(),
+                        };
+                    }
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    match client.acknowledge_recovery_saved().await {
+                        Ok(()) => UserControlResponse::Ok,
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::RetryAdmission => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    let invitation = {
+                        let guard = self.state.lock().await;
+                        if conn_cancel.is_cancelled() {
+                            return UserControlResponse::Error {
+                                message: "会话已断开，已取消未提交操作".to_owned(),
+                            };
+                        }
+                        guard.invitation.clone()
+                    };
+                    let status = client.status().await;
+                    if conn_cancel.is_cancelled() {
+                        return UserControlResponse::Error {
+                            message: "会话已断开，已取消未提交操作".to_owned(),
+                        };
+                    }
+                    let res = if status.manual_rejected || status.membership_ended {
+                        let Some(invitation) = invitation else {
+                            return UserControlResponse::Error {
+                                message: "找不到原邀请".to_owned(),
+                            };
+                        };
+                        client.new_manual_attempt(&invitation).await
+                    } else if status.admission_attempt.is_some() {
+                        client.continue_admission(false).await.map(|_| ())
+                    } else if let Some(invitation) = invitation {
+                        client.request_admission(&invitation).await.map(|_| ())
+                    } else {
+                        return UserControlResponse::Error {
+                            message: "找不到原邀请".to_owned(),
+                        };
+                    };
+                    match res {
+                        Ok(()) => UserControlResponse::Ok,
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::PingMember { peer } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    let peer_id = match peer.parse() {
+                        Ok(id) => id,
+                        Err(err) => {
+                            return UserControlResponse::Error {
+                                message: format!("invalid peer id: {err}"),
+                            };
+                        }
+                    };
+                    let ping = client.ping_member(peer_id).await;
+                    let links = client.member_links().await;
+                    UserControlResponse::PingResult {
+                        ping: MemberPingDto::from(&ping),
+                        links: MemberLinksDto::from(&links),
+                    }
+                }
+                UserControlRequest::StartLinkThroughput { token, peer, mode } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    let peer_id = match peer.parse() {
+                        Ok(id) => id,
+                        Err(err) => {
+                            return UserControlResponse::Error {
+                                message: format!("invalid peer id: {err}"),
+                            };
+                        }
+                    };
+                    let peer_str = peer.clone();
+                    let host_shutdown = self.shutdown.clone();
+                    let mut guard = self.state.lock().await;
+                    if conn_cancel.is_cancelled() || host_shutdown.is_cancelled() {
+                        return UserControlResponse::Error {
+                            message: "会话已断开，已取消未提交操作".to_owned(),
+                        };
+                    }
+                    while guard.throughput_tasks.try_join_next().is_some() {}
+                    guard.throughput_tasks.spawn(async move {
+                        let sample_tx = event_tx.clone();
+                        let sample_peer = peer_str.clone();
+                        let sample_cancel = conn_cancel.clone();
+                        let sample_shutdown = host_shutdown.clone();
+                        let result = tokio::select! {
+                            biased;
+                            _ = host_shutdown.cancelled() => {
+                                client.stop_link_throughput(peer_id);
+                                return;
+                            }
+                            _ = conn_cancel.cancelled() => {
+                                client.stop_link_throughput(peer_id);
+                                return;
+                            }
+                            res = client.run_link_throughput(
+                                peer_id,
+                                mode,
+                                move |sample| {
+                                    if !sample_cancel.is_cancelled()
+                                        && !sample_shutdown.is_cancelled()
+                                    {
+                                        let _ = sample_tx.try_send(UserControlServerMessage::Event {
+                                            event: UserControlEvent::ThroughputSample {
+                                                token,
+                                                peer: sample_peer.clone(),
+                                                sample: ThroughputSampleDto::from(&sample),
+                                            },
+                                        });
+                                    }
+                                },
+                            ) => res,
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = host_shutdown.cancelled() => {}
+                            _ = conn_cancel.cancelled() => {}
+                            _ = event_tx.send(UserControlServerMessage::Event {
+                                event: UserControlEvent::ThroughputFinished {
+                                    token,
+                                    peer: peer_str,
+                                    result: ThroughputResultDto::from(&result),
+                                },
+                            }) => {}
+                        }
+                    });
+                    UserControlResponse::Ok
+                }
+                UserControlRequest::StopLinkThroughput { peer } => {
+                    if let Some(client) = self.active_client()
+                        && let Ok(peer_id) = peer.parse()
+                    {
+                        client.stop_link_throughput(peer_id);
+                    }
+                    UserControlResponse::Ok
+                }
+                UserControlRequest::SetMemberDataRelayEnabled { enabled } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    match client.set_member_data_relay_enabled(enabled).await {
+                        Ok(()) => UserControlResponse::Ok,
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::SetFilesEnabled { enabled } => {
+                    if enabled {
+                        // ADR 0028: LocalSystem must never enable native file receiving
+                        // or touch user receive folders until T5 (MIOPUNCH-293) proxies
+                        // user-file storage through the Medium-IL User Companion.
+                        return UserControlResponse::Error {
+                            message: SERVICE_USER_FILE_IO_UNAVAILABLE.to_owned(),
+                        };
+                    }
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    match client.disable_files().await {
+                        Ok(()) => UserControlResponse::Ok,
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::SetFileReceiveFolder { .. } => {
+                    // ADR 0028: LocalSystem must never accept or open caller-supplied user paths.
+                    UserControlResponse::Error {
+                        message: SERVICE_USER_FILE_IO_UNAVAILABLE.to_owned(),
+                    }
+                }
+                UserControlRequest::SubmitFileShare { .. } => {
+                    // ADR 0028: LocalSystem must never open caller-supplied user paths;
+                    // T5 (MIOPUNCH-293) will stream user files from Medium-IL companion.
+                    UserControlResponse::Error {
+                        message: SERVICE_USER_FILE_IO_UNAVAILABLE.to_owned(),
+                    }
+                }
+                UserControlRequest::CancelFileShare { group } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    match client.cancel_file_share(group) {
+                        Ok(_) => UserControlResponse::Ok,
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::SavedFilePath { .. } => UserControlResponse::Error {
+                    message: SERVICE_USER_FILE_IO_UNAVAILABLE.to_owned(),
+                },
+                UserControlRequest::CancelFile { task } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    match client.cancel_file(&task) {
+                        Ok(_) => UserControlResponse::Ok,
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::AbandonFile { task } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    match client.abandon_file(&task) {
+                        Ok(()) => UserControlResponse::Ok,
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::ClearFilePartial { task } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    match client.clear_file_partial(&task).await {
+                        Ok(()) => UserControlResponse::Ok,
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::CheckFileResult { task } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    match client.check_file_result(&task).await {
+                        Ok(()) => UserControlResponse::Ok,
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::ContinueFile { .. } => {
+                    // ADR 0028: LocalSystem must never reopen journaled user source
+                    // paths or write received user files; deferred to T5 (MIOPUNCH-293).
+                    UserControlResponse::Error {
+                        message: SERVICE_USER_FILE_IO_UNAVAILABLE.to_owned(),
+                    }
+                }
+                UserControlRequest::DecideFile { task, approve } => {
+                    if approve {
+                        return UserControlResponse::Error {
+                            message: SERVICE_USER_FILE_IO_UNAVAILABLE.to_owned(),
+                        };
+                    }
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    match client.reject_file(&task) {
+                        Ok(_) => UserControlResponse::Ok,
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::SetClipboardEnabled { enabled } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    let res = if enabled {
+                        client.enable_clipboard().await.map(|_| ())
+                    } else {
+                        client.disable_clipboard().await
+                    };
+                    match res {
+                        Ok(()) => UserControlResponse::Ok,
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::SetClipboardAccess { peer, allowed } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    let peer: VerifyingKey = match peer.parse() {
+                        Ok(vk) => vk,
+                        Err(err) => {
+                            return UserControlResponse::Error {
+                                message: err.to_string(),
+                            };
+                        }
+                    };
+                    let status = match client.service_status().await {
+                        Ok(s) => s,
+                        Err(err) => {
+                            return UserControlResponse::Error {
+                                message: err.to_string(),
+                            };
+                        }
+                    };
+                    let Some(entry) = status["services"]
+                        .as_array()
+                        .and_then(|s| s.iter().find(|e| e["service"] == "clipboard"))
+                    else {
+                        return UserControlResponse::Error {
+                            message: "找不到本机的剪贴板权限".to_owned(),
+                        };
+                    };
+                    let mut policy: RuleStatus =
+                        match serde_json::from_value(entry["policy"].clone()) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                return UserControlResponse::Error {
+                                    message: err.to_string(),
+                                };
+                            }
+                        };
+                    if allowed {
+                        policy.rule.denied.remove(&peer);
+                        if !policy.rule.members {
+                            policy.rule.allowed.insert(peer);
+                        }
+                    } else {
+                        policy.rule.denied.insert(peer);
+                    }
+                    match client
+                        .set_service_rule(
+                            policy.provider,
+                            Service::Clipboard,
+                            policy.revision,
+                            policy.rule,
+                        )
+                        .await
+                    {
+                        Ok(_) => UserControlResponse::Ok,
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::SetDesktopInputEnabled { enabled } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    match client.set_desktop_input_enabled(enabled).await {
+                        Ok(()) => UserControlResponse::Ok,
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::ForceReleaseDesktopInput => {
+                    self.force_release_desktop_input();
+                    UserControlResponse::Ok
+                }
+                UserControlRequest::ArrangeDesktopInput { peer, edge, offset } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    let peer: VerifyingKey = match peer.parse() {
+                        Ok(vk) => vk,
+                        Err(err) => {
+                            return UserControlResponse::Error {
+                                message: err.to_string(),
+                            };
+                        }
+                    };
+                    match client.arrange_desktop_input(peer, edge, offset).await {
+                        Ok(()) => UserControlResponse::Ok,
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::SetDesktopInputPermission { peer, allowed } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    let peer: VerifyingKey = match peer.parse() {
+                        Ok(vk) => vk,
+                        Err(err) => {
+                            return UserControlResponse::Error {
+                                message: err.to_string(),
+                            };
+                        }
+                    };
+                    match client.set_desktop_input_permission(peer, allowed).await {
+                        Ok(()) => UserControlResponse::Ok,
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::RefreshDesktopInputDisplay { peer } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    let peer: VerifyingKey = match peer.parse() {
+                        Ok(vk) => vk,
+                        Err(err) => {
+                            return UserControlResponse::Error {
+                                message: err.to_string(),
+                            };
+                        }
+                    };
+                    let _ = client.refresh_desktop_input_display(peer).await;
+                    UserControlResponse::Ok
+                }
+                UserControlRequest::SaveDesktopInputLayout {
+                    placements,
+                    version,
+                } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    let parsed_version = match version {
+                        Some((v, key)) => match key.parse::<VerifyingKey>() {
+                            Ok(vk) => Some((v, vk)),
+                            Err(err) => {
+                                return UserControlResponse::Error {
+                                    message: err.to_string(),
+                                };
+                            }
+                        },
+                        None => None,
+                    };
+                    match client
+                        .save_desktop_input_layout(placements, parsed_version)
+                        .await
+                    {
+                        Ok((rev, vk)) => UserControlResponse::LayoutVersion {
+                            version: (rev, vk.to_string()),
+                        },
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::SetDesktopStreamHostEnabled { enabled } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    let host = enabled.then(|| self.agent_hub.desktop_stream_host() as _);
+                    match client.set_desktop_stream_host_enabled(enabled, host).await {
+                        Ok(()) => UserControlResponse::Ok,
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::SetDesktopStreamAccess { peer, allowed } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    let peer: VerifyingKey = match peer.parse() {
+                        Ok(vk) => vk,
+                        Err(err) => {
+                            return UserControlResponse::Error {
+                                message: err.to_string(),
+                            };
+                        }
+                    };
+                    match client.set_desktop_stream_member_allowed(peer, allowed).await {
+                        Ok(()) => UserControlResponse::Ok,
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::SetDesktopStreamHostMuteEnabled { enabled } => {
+                    match self.agent_hub.save_host_mute_pref(&self.data_dir, enabled) {
+                        Ok(()) => UserControlResponse::Ok,
+                        Err(err) => UserControlResponse::Error {
+                            message: format!("failed to persist host auto-mute preference: {err}"),
+                        },
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// Default [`UserViewerSessionOpener`] backed by Session 0's `ServiceNodeHost`.
+pub struct ServiceViewerOpener {
+    host: Arc<ServiceNodeHost>,
+}
+
+impl ServiceViewerOpener {
+    pub fn new(host: Arc<ServiceNodeHost>) -> Arc<Self> {
+        Arc::new(Self { host })
+    }
+}
+
+impl UserViewerSessionOpener for ServiceViewerOpener {
+    fn open<'a>(
+        &'a self,
+        peer: VerifyingKey,
+        settings: StreamSettings,
+    ) -> Pin<Box<dyn Future<Output = Result<ProxiedViewerSession, UserViewerOpenFailure>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let Some(client) = self.host.active_client() else {
+                return Err(UserViewerOpenFailure {
+                    issue: Some(StreamIssue::Connection),
+                    message: "后台服务节点尚未就绪".to_owned(),
+                    retryable: true,
+                });
+            };
+            let endpoint_id = iroh::EndpointId::from_bytes(peer.as_bytes()).map_err(|err| {
+                UserViewerOpenFailure {
+                    issue: Some(StreamIssue::Connection),
+                    message: format!("invalid peer endpoint id: {err}"),
+                    retryable: false,
+                }
+            })?;
+            let viewer = client
+                .open_desktop_stream_with_settings(endpoint_id, settings)
+                .await
+                .map_err(|err| UserViewerOpenFailure::from_client_error(&err))?;
+
+            let member_connection = viewer.member_connection();
+            let initial_route = member_connection.as_ref().and_then(|conn| {
+                let runtime = client.runtime();
+                let classify = runtime.resources.member_path_classifier();
+                let paths = conn.paths();
+                let selected = paths.iter().find(|p| p.is_selected())?;
+                let kind = classify(selected.remote_addr())?;
+                let rtt_ms = u64::try_from(selected.rtt().as_millis()).ok();
+                Some((kind, rtt_ms))
+            });
+            let mut session = ProxiedViewerSession::from_native_viewer(viewer);
+            session.info.initial_route = initial_route;
+            let route_client = Arc::clone(&client);
+            session.route_sampler = Some(Arc::new(move || {
+                let conn = member_connection.clone();
+                let client = Arc::clone(&route_client);
+                Box::pin(async move {
+                    let conn = conn?;
+                    let runtime = client.runtime();
+                    let classify = runtime.resources.member_path_classifier();
+                    let paths = conn.paths();
+                    let selected = paths.iter().find(|p| p.is_selected())?;
+                    let kind = classify(selected.remote_addr())?;
+                    let rtt_ms = u64::try_from(selected.rtt().as_millis()).ok();
+                    Some((kind, rtt_ms))
+                })
+            }));
+            Ok(session)
+        })
+    }
+}
+
+// =============================================================================
+// Session 0 User Bridge Hub & Connection Loops (Conn #1 + Conn #2)
+// =============================================================================
+
+#[derive(Clone)]
+struct ActiveCompanionSession {
+    generation: u64,
+    pid: u32,
+    session_id: u32,
+    cancel: CancellationToken,
+}
+
+/// Coordinates all incoming User Companion Named Pipe connections inside Session 0.
+pub struct UserBridgeHub {
+    config: ServiceConfig,
+    agent_hub: Arc<AgentBridgeHub>,
+    leases: LeaseRegistry,
+    active_log_path: Option<PathBuf>,
+    log_error: Arc<Mutex<Option<String>>>,
+    control_backend: Arc<dyn UserControlBackend>,
+    viewer_opener: Arc<dyn UserViewerSessionOpener>,
+    service_node_host: Option<Arc<ServiceNodeHost>>,
+    active_companion: Mutex<Option<ActiveCompanionSession>>,
+    next_companion_gen: AtomicU64,
+    control_permits: Arc<tokio::sync::Semaphore>,
+    viewer_permits: Arc<tokio::sync::Semaphore>,
+}
+
+impl UserBridgeHub {
+    pub fn new(
+        config: ServiceConfig,
+        agent_hub: Arc<AgentBridgeHub>,
+        leases: LeaseRegistry,
+        active_log_path: Option<PathBuf>,
+        log_error: Arc<Mutex<Option<String>>>,
+        control_backend: Arc<dyn UserControlBackend>,
+        viewer_opener: Arc<dyn UserViewerSessionOpener>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            agent_hub,
+            leases,
+            active_log_path,
+            log_error,
+            control_backend,
+            viewer_opener,
+            service_node_host: None,
+            active_companion: Mutex::new(None),
+            next_companion_gen: AtomicU64::new(1),
+            control_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONTROL_HANDSHAKES)),
+            viewer_permits: Arc::new(tokio::sync::Semaphore::new(MAX_VIEWER_CONNECTIONS)),
+        })
+    }
+
+    pub fn with_service_node_host(
+        config: ServiceConfig,
+        agent_hub: Arc<AgentBridgeHub>,
+        leases: LeaseRegistry,
+        active_log_path: Option<PathBuf>,
+        log_error: Arc<Mutex<Option<String>>>,
+        shutdown: CancellationToken,
+    ) -> Arc<Self> {
+        let host = ServiceNodeHost::new(
+            config.data_dir.clone(),
+            Arc::clone(&agent_hub),
+            leases.clone(),
+            shutdown,
+        );
+        let opener = ServiceViewerOpener::new(Arc::clone(&host));
+        Arc::new(Self {
+            config,
+            agent_hub,
+            leases,
+            active_log_path,
+            log_error,
+            control_backend: Arc::clone(&host) as Arc<dyn UserControlBackend>,
+            viewer_opener: opener as Arc<dyn UserViewerSessionOpener>,
+            service_node_host: Some(host),
+            active_companion: Mutex::new(None),
+            next_companion_gen: AtomicU64::new(1),
+            control_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONTROL_HANDSHAKES)),
+            viewer_permits: Arc::new(tokio::sync::Semaphore::new(MAX_VIEWER_CONNECTIONS)),
+        })
+    }
+
+    pub fn service_node_host(&self) -> Option<&Arc<ServiceNodeHost>> {
+        self.service_node_host.as_ref()
+    }
+
+    pub fn config(&self) -> &ServiceConfig {
+        &self.config
+    }
+
+    pub fn leases(&self) -> &LeaseRegistry {
+        &self.leases
+    }
+
+    pub fn agent_hub(&self) -> &Arc<AgentBridgeHub> {
+        &self.agent_hub
+    }
+
+    pub fn runtime_snapshot(&self) -> ServiceRuntimeSnapshot {
+        let agent = self.agent_hub.active_agent_info();
+        ServiceRuntimeSnapshot {
+            service_name: self.config.service_name.clone(),
+            service_pid: std::process::id(),
+            active_log_path: self.active_log_path.clone(),
+            log_error: self
+                .log_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            agent_connected: agent.is_some(),
+            agent_session_id: agent.map(|(_, sid)| sid),
+            host_mute_enabled: self.agent_hub.host_mute_enabled(),
+        }
+    }
+
+    pub fn diagnostics_snapshot(&self) -> ServiceDiagnosticsSnapshot {
+        let companion = self.leases.active_user_companion();
+        let recovery = self.agent_hub.last_recovery_report();
+        ServiceDiagnosticsSnapshot {
+            runtime: self.runtime_snapshot(),
+            suspended_peers: self
+                .leases
+                .suspended_peers()
+                .into_iter()
+                .map(|peer| {
+                    VerifyingKey::from_bytes(&peer)
+                        .map(|vk| vk.to_string())
+                        .unwrap_or_else(|_| {
+                            peer.iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect::<String>()
+                        })
+                })
+                .collect(),
+            active_companion_pid: companion.map(|(pid, _)| pid),
+            active_companion_session_id: companion.map(|(_, sid)| sid),
+            recovery_interactive_available: recovery.as_ref().map(|r| r.interactive_available),
+            recovery_display_modes_restored: recovery
+                .as_ref()
+                .map(|r| r.display_modes_restored)
+                .unwrap_or(0),
+            recovery_audio_mute_restored: recovery
+                .as_ref()
+                .map(|r| r.audio_mute_restored)
+                .unwrap_or(false),
+        }
+    }
+
+    /// Spawns a server-side Conn #1 handler over an in-memory `tokio::io::duplex`
+    /// stream and connects a [`UserControlClient`] to it.
+    pub async fn connect_control_duplex(
+        self: &Arc<Self>,
+        pid: u32,
+        session_id: u32,
+        shutdown: CancellationToken,
+    ) -> Result<(UserControlClient, tokio::task::JoinHandle<Result<(), IpcError>>), IpcError> {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let hub = Arc::clone(self);
+        let server_task = tokio::spawn(async move {
+            hub.serve_connection(
+                server_io,
+                ValidatedPipeClient { pid, session_id },
+                shutdown,
+                CancellationToken::new(),
+                move || Some(session_id),
+            )
+            .await
+        });
+        let client = UserControlClient::connect_stream(client_io, pid, session_id).await?;
+        Ok((client, server_task))
+    }
+
+    /// Serves one accepted User Pipe connection, routing `PipeRole::UserCompanion`
+    /// to Conn #1 (Control RPC) and `PipeRole::UserViewer` to Conn #2 (Viewer
+    /// Media Proxy).
+    pub async fn serve_connection<S, F>(
+        self: &Arc<Self>,
+        stream: S,
+        client: ValidatedPipeClient,
+        shutdown: CancellationToken,
+        session_cancel: CancellationToken,
+        verify_active_session: F,
+    ) -> Result<(), IpcError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: FnMut() -> Option<u32> + Send,
+    {
+        self.serve_connection_with_handshake_permit(
+            stream,
+            client,
+            shutdown,
+            session_cancel,
+            verify_active_session,
+            None,
+        )
+        .await
+    }
+
+    /// Same as [`Self::serve_connection`], releasing the pre-handshake admission
+    /// permit as soon as the connection is classified into its role-specific
+    /// quota so active Conn #2 viewers can never starve Conn #1 control capacity.
+    pub async fn serve_connection_with_handshake_permit<S, F>(
+        self: &Arc<Self>,
+        mut stream: S,
+        client: ValidatedPipeClient,
+        shutdown: CancellationToken,
+        session_cancel: CancellationToken,
+        mut verify_active_session: F,
+        handshake_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<(), IpcError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: FnMut() -> Option<u32> + Send,
+    {
+        let mut reader = FrameReader::new();
+        let Some((role, lease_guard)) = complete_user_server_handshake(
+            &mut stream,
+            &mut reader,
+            client,
+            &self.config.service_name,
+            &self.leases,
+            &shutdown,
+            &session_cancel,
+            HANDSHAKE_TIMEOUT,
+            WRITE_TIMEOUT,
+            &mut verify_active_session,
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+
+        match role {
+            PipeRole::UserCompanion => {
+                let Ok(control_permit) = Arc::clone(&self.control_permits).try_acquire_owned()
+                else {
+                    let _ = write_control_with_timeout(
+                        &mut stream,
+                        &ControlMessage::Shutdown {
+                            reason: Some("control admission capacity reached".to_owned()),
+                        },
+                        WRITE_TIMEOUT,
+                    )
+                    .await;
+                    return Err(IpcError::UnauthorizedClient(
+                        "control admission capacity reached".to_owned(),
+                    ));
+                };
+                drop(handshake_permit);
+                let companion_gen = self.next_companion_gen.fetch_add(1, Ordering::AcqRel);
+                let companion_cancel = shutdown.child_token();
+                {
+                    let mut slot = self
+                        .active_companion
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *slot = Some(ActiveCompanionSession {
+                        generation: companion_gen,
+                        pid: client.pid,
+                        session_id: client.session_id,
+                        cancel: companion_cancel.clone(),
+                    });
+                }
+                let res = self
+                    .serve_control_connection(
+                        stream,
+                        reader,
+                        client,
+                        companion_gen,
+                        lease_guard,
+                        shutdown,
+                        session_cancel,
+                        companion_cancel.clone(),
+                        verify_active_session,
+                    )
+                    .await;
+                drop(control_permit);
+                res
+            }
+            PipeRole::UserViewer => {
+                drop(lease_guard);
+                let companion_cancel = {
+                    let slot = self
+                        .active_companion
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    slot.as_ref()
+                        .filter(|active| {
+                            active.pid == client.pid && active.session_id == client.session_id
+                        })
+                        .map(|active| active.cancel.child_token())
+                };
+                let Some(companion_cancel) = companion_cancel else {
+                    let reason =
+                        "UserViewer rejected: no matching active UserCompanion Conn #1".to_owned();
+                    let _ = write_control_with_timeout(
+                        &mut stream,
+                        &ControlMessage::Shutdown {
+                            reason: Some(reason.clone()),
+                        },
+                        WRITE_TIMEOUT,
+                    )
+                    .await;
+                    return Err(IpcError::UnauthorizedClient(reason));
+                };
+                let Ok(viewer_permit) = Arc::clone(&self.viewer_permits).try_acquire_owned() else {
+                    let reason = "too many concurrent viewer proxy sessions".to_owned();
+                    let _ = write_control_with_timeout(
+                        &mut stream,
+                        &ControlMessage::Shutdown {
+                            reason: Some(reason.clone()),
+                        },
+                        WRITE_TIMEOUT,
+                    )
+                    .await;
+                    return Err(IpcError::UnauthorizedClient(reason));
+                };
+                drop(handshake_permit);
+                let res = self
+                    .serve_viewer_connection(
+                        stream,
+                        reader,
+                        client,
+                        shutdown,
+                        session_cancel,
+                        companion_cancel,
+                        verify_active_session,
+                    )
+                    .await;
+                drop(viewer_permit);
+                res
+            }
+            PipeRole::Agent => Err(IpcError::ProtocolViolation(
+                "unexpected Agent role on user pipe".to_owned(),
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_control_connection<S, F>(
+        self: &Arc<Self>,
+        stream: S,
+        mut reader: FrameReader,
+        client: ValidatedPipeClient,
+        companion_gen: u64,
+        lease_guard: ConnectionLeaseGuard,
+        shutdown: CancellationToken,
+        session_cancel: CancellationToken,
+        conn_cancel: CancellationToken,
+        mut verify_active_session: F,
+    ) -> Result<(), IpcError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: FnMut() -> Option<u32>,
+    {
+        let (mut read_half, mut write_half) = tokio::io::split(stream);
+
+        info!(
+            pid = client.pid,
+            session_id = client.session_id,
+            "User Companion Conn #1 (Control RPC) attached"
+        );
+
+        let (urgent_tx, mut urgent_rx) =
+            mpsc::channel::<UserControlServerMessage>(CONTROL_URGENT_CAPACITY);
+        let (out_tx, mut out_rx) =
+            mpsc::channel::<UserControlServerMessage>(USER_CONTROL_EVENT_CAPACITY);
+        let writer_cancel = conn_cancel.clone();
+        let writer_session_cancel = session_cancel.clone();
+        let writer_exited = CancellationToken::new();
+        let writer_exited_signal = writer_exited.clone();
+        let mut writer_task = tokio::spawn(async move {
+            loop {
+                let msg = tokio::select! {
+                    biased;
+                    _ = writer_cancel.cancelled() => break,
+                    _ = writer_session_cancel.cancelled() => break,
+                    urgent = urgent_rx.recv() => match urgent {
+                        Some(msg) => msg,
+                        None => break,
+                    },
+                    item = out_rx.recv() => match item {
+                        Some(msg) => msg,
+                        None => break,
+                    },
+                };
+                if let Err(err) =
+                    write_json_frame_with_timeout(&mut write_half, &msg, WRITE_TIMEOUT).await
+                {
+                    debug!(%err, "Conn #1 control writer stopped");
+                    break;
+                }
+            }
+            writer_exited_signal.cancel();
+        });
+
+        let inflight_permits = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_USER_RPCS));
+        let mut rpc_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+
+        let loop_result = loop {
+            while rpc_tasks.try_join_next().is_some() {}
+            let raw = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break Ok(()),
+                _ = session_cancel.cancelled() => break Ok(()),
+                _ = conn_cancel.cancelled() => break Ok(()),
+                _ = writer_exited.cancelled() => break Ok(()),
+                frame = reader.read_raw_frame(&mut read_half) => match frame {
+                    Ok(frame) => frame,
+                    Err(IpcError::Io(ref err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                        break Ok(());
+                    }
+                    Err(err) => break Err(err),
+                },
+            };
+
+            let (kind, payload) = raw;
+            if kind != FrameKind::ControlJson {
+                break Err(IpcError::ProtocolViolation(
+                    "binary frame not allowed on Conn #1 Control RPC".to_owned(),
+                ));
+            }
+
+            let envelope: UserControlEnvelope = match serde_json::from_slice(&payload) {
+                Ok(env) => env,
+                Err(err) => {
+                    // Allow clean graceful Shutdown control frames from clients.
+                    if let Ok(ControlMessage::Shutdown { .. }) = serde_json::from_slice(&payload) {
+                        break Ok(());
+                    }
+                    break Err(IpcError::Json(err));
+                }
+            };
+
+            let live_session = verify_active_session();
+            if let Err(err) = check_pipe_client_session(
+                PipeRole::UserCompanion,
+                client.pid,
+                client.session_id,
+                live_session,
+            ) {
+                break Err(err);
+            }
+
+            // Priority non-blocking bypass for emergency desktop-input release
+            // over the dedicated urgent writer lane (independent of normal queue).
+            if matches!(envelope.request, UserControlRequest::ForceReleaseDesktopInput) {
+                self.control_backend.force_release_desktop_input();
+                let _ = urgent_tx.try_send(UserControlServerMessage::Response {
+                    request_id: envelope.request_id,
+                    result: UserControlResponse::Ok,
+                });
+                continue;
+            }
+
+            // Authoritative runtime/lease diagnostics come directly from UserBridgeHub
+            // without ever blocking the reader loop, while charging any queued fallback
+            // against the same bounded RPC permit budget so diagnostics cannot pile up
+            // unbounded tasks when the output queue is saturated.
+            if matches!(envelope.request, UserControlRequest::GetDiagnosticsSnapshot) {
+                let snapshot = self.diagnostics_snapshot();
+                let msg = UserControlServerMessage::Response {
+                    request_id: envelope.request_id,
+                    result: UserControlResponse::DiagnosticsSnapshot { snapshot },
+                };
+                if let Err(mpsc::error::TrySendError::Full(msg)) = out_tx.try_send(msg) {
+                    let Ok(permit) = Arc::clone(&inflight_permits).try_acquire_owned() else {
+                        let _ = urgent_tx.try_send(UserControlServerMessage::Response {
+                            request_id: envelope.request_id,
+                            result: UserControlResponse::Error {
+                                message: "too many concurrent control RPC requests".to_owned(),
+                            },
+                        });
+                        continue;
+                    };
+                    let tx = out_tx.clone();
+                    let send_cancel = conn_cancel.clone();
+                    rpc_tasks.spawn(async move {
+                        let _permit = permit;
+                        tokio::select! {
+                            biased;
+                            _ = send_cancel.cancelled() => {}
+                            _ = tx.send(msg) => {}
+                        }
+                    });
+                }
+                continue;
+            }
+
+            let Ok(permit) = Arc::clone(&inflight_permits).try_acquire_owned() else {
+                let _ = urgent_tx.try_send(UserControlServerMessage::Response {
+                    request_id: envelope.request_id,
+                    result: UserControlResponse::Error {
+                        message: "too many concurrent control RPC requests".to_owned(),
+                    },
+                });
+                continue;
+            };
+
+            let hub = Arc::clone(self);
+            let tx = out_tx.clone();
+            let task_cancel = conn_cancel.clone();
+            rpc_tasks.spawn(async move {
+                let _permit = permit;
+                if task_cancel.is_cancelled() {
+                    return;
+                }
+                let runtime = hub.runtime_snapshot();
+                let result = hub
+                    .control_backend
+                    .handle_request(envelope.request, runtime, tx.clone(), task_cancel.clone())
+                    .await;
+                if task_cancel.is_cancelled() {
+                    return;
+                }
+                let msg = UserControlServerMessage::Response {
+                    request_id: envelope.request_id,
+                    result,
+                };
+                tokio::select! {
+                    biased;
+                    _ = task_cancel.cancelled() => {}
+                    _ = tx.send(msg) => {}
+                }
+            });
+        };
+
+        conn_cancel.cancel();
+        // Clear generation-matched active companion BEFORE dropping `lease_guard`
+        // so a replacement Conn #1 from the same PID can never have its slot cleared.
+        {
+            let mut slot = self
+                .active_companion
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|active| active.generation == companion_gen)
+            {
+                *slot = None;
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while rpc_tasks.join_next().await.is_some() {}
+        })
+        .await;
+        rpc_tasks.abort_all();
+        while rpc_tasks.join_next().await.is_some() {}
+
+        drop(urgent_tx);
+        drop(out_tx);
+        if tokio::time::timeout(Duration::from_secs(2), &mut writer_task)
+            .await
+            .is_err()
+        {
+            writer_task.abort();
+            let _ = writer_task.await;
+        }
+        // Explicitly drop lease_guard last so UserCompanion lease is always released on exit.
+        drop(lease_guard);
+        info!(
+            pid = client.pid,
+            session_id = client.session_id,
+            "User Companion Conn #1 (Control RPC) disconnected"
+        );
+        loop_result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_viewer_connection<S, F>(
+        self: &Arc<Self>,
+        stream: S,
+        mut reader: FrameReader,
+        client: ValidatedPipeClient,
+        shutdown: CancellationToken,
+        session_cancel: CancellationToken,
+        companion_cancel: CancellationToken,
+        mut verify_active_session: F,
+    ) -> Result<(), IpcError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: FnMut() -> Option<u32>,
+    {
+        let mut lease_guard = ConnectionLeaseGuard::allocate(self.leases.clone());
+        let (mut read_half, mut write_half) = tokio::io::split(stream);
+
+        // First message MUST be `UserViewerClientMessage::Open { peer, settings }`.
+        let open_raw = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return Ok(()),
+            _ = session_cancel.cancelled() => return Ok(()),
+            _ = companion_cancel.cancelled() => return Ok(()),
+            res = tokio::time::timeout(HANDSHAKE_TIMEOUT, reader.read_raw_frame(&mut read_half)) => {
+                match res {
+                    Ok(Ok(frame)) => frame,
+                    Ok(Err(err)) => return Err(err),
+                    Err(_) => return Err(IpcError::Timeout("UserViewer Open request")),
+                }
+            }
+        };
+        let (peer_str, settings) = match open_raw {
+            (FrameKind::ControlJson, payload) => {
+                match serde_json::from_slice::<UserViewerClientMessage>(&payload)? {
+                    UserViewerClientMessage::Open { peer, settings } => (peer, settings),
+                    other => {
+                        return Err(IpcError::ProtocolViolation(format!(
+                            "expected UserViewerClientMessage::Open, got {other:?}"
+                        )));
+                    }
+                }
+            }
+            _ => {
+                return Err(IpcError::ProtocolViolation(
+                    "expected ControlJson Open frame on Conn #2".to_owned(),
+                ));
+            }
+        };
+
+        let live_session = verify_active_session();
+        check_pipe_client_session(
+            PipeRole::UserViewer,
+            client.pid,
+            client.session_id,
+            live_session,
+        )?;
+
+        let peer_vk: VerifyingKey = match peer_str.parse() {
+            Ok(vk) => vk,
+            Err(err) => {
+                let _ = write_json_frame_with_timeout(
+                    &mut write_half,
+                    &UserViewerServerMessage::OpenFailed {
+                        issue: Some(StreamIssue::Connection),
+                        message: format!("invalid peer verifying key: {err}"),
+                        retryable: false,
+                    },
+                    WRITE_TIMEOUT,
+                )
+                .await;
+                return Ok(());
+            }
+        };
+
+        // Acquire connection-owned `StreamInputSuspension { peer }` lease BEFORE
+        // opening the remote stream so desktop-input stays suspended for the
+        // entire viewer lifecycle and auto-releases on any disconnect/EOF.
+        if let Err(err) = lease_guard.try_acquire(LeaseKind::StreamInputSuspension {
+            peer: *peer_vk.as_bytes(),
+        }) {
+            let _ = write_json_frame_with_timeout(
+                &mut write_half,
+                &UserViewerServerMessage::OpenFailed {
+                    issue: Some(StreamIssue::Busy),
+                    message: format!("failed to acquire stream suspension lease: {err:?}"),
+                    retryable: true,
+                },
+                WRITE_TIMEOUT,
+            )
+            .await;
+            return Ok(());
+        }
+
+        // Keep local pipe EOF/Close and companion revocation observable WHILE
+        // awaiting the remote viewer opener so the suspension lease never sticks.
+        let session = {
+            let open_fut = self.viewer_opener.open(peer_vk, settings);
+            tokio::pin!(open_fut);
+            let open_res = loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return Ok(()),
+                    _ = session_cancel.cancelled() => return Ok(()),
+                    _ = companion_cancel.cancelled() => return Ok(()),
+                    early_frame = reader.read_raw_frame(&mut read_half) => {
+                        match early_frame {
+                            Ok((FrameKind::ControlJson, payload)) => {
+                                if let Ok(UserViewerClientMessage::Close) =
+                                    serde_json::from_slice::<UserViewerClientMessage>(&payload)
+                                {
+                                    return Ok(());
+                                }
+                                return Err(IpcError::ProtocolViolation(
+                                    "unexpected frame on Conn #2 before Opened".to_owned(),
+                                ));
+                            }
+                            Ok(_) => {
+                                return Err(IpcError::ProtocolViolation(
+                                    "unexpected binary frame on Conn #2 before Opened".to_owned(),
+                                ));
+                            }
+                            Err(_) => return Ok(()),
+                        }
+                    }
+                    res = &mut open_fut => break res,
+                }
+            };
+            match open_res {
+                Ok(session) => session,
+                Err(failure) => {
+                    let _ = write_json_frame_with_timeout(
+                        &mut write_half,
+                        &UserViewerServerMessage::OpenFailed {
+                            issue: failure.issue,
+                            message: failure.message,
+                            retryable: failure.retryable,
+                        },
+                        WRITE_TIMEOUT,
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+        };
+
+        let initial_media_epoch = session.info.media_epoch;
+        let initial_route = session.info.initial_route;
+        let opened = UserViewerServerMessage::Opened {
+            info: Box::new(session.info),
+        };
+        write_json_frame_with_timeout(&mut write_half, &opened, WRITE_TIMEOUT).await?;
+
+        info!(
+            pid = client.pid,
+            session_id = client.session_id,
+            peer = %peer_vk,
+            "User Companion Conn #2 (Viewer Media Proxy) opened"
+        );
+
+        let ProxiedViewerSession {
+            mut video,
+            mut audio,
+            input,
+            route_sampler,
+            ..
+        } = session;
+
+        // Bounded prioritized egress queue (Reliable Control -> Coalesced Route/Cursor
+        // -> Lossy Audio -> Lossy 64 KiB Video with epoch hygiene & keyframe recovery).
+        let keyframe_needed = Arc::new(Notify::new());
+        let egress = ViewerProxyEgress::new(initial_media_epoch, Arc::clone(&keyframe_needed));
+        let writer_egress = egress.clone();
+        let conn_cancel = companion_cancel.child_token();
+        let writer_abort = CancellationToken::new();
+        let writer_cancel = writer_abort.clone();
+        let writer_session_cancel = session_cancel.clone();
+        let mut writer_task: Option<tokio::task::JoinHandle<()>> = Some(tokio::spawn(async move {
+            writer_egress
+                .run_writer(write_half, writer_cancel, writer_session_cancel)
+                .await
+        }));
+
+        let video_egress = egress.clone();
+        let video_cancel = conn_cancel.clone();
+        let mut video_task: Option<tokio::task::JoinHandle<io::Result<()>>> =
+            Some(tokio::spawn(async move {
+                loop {
+                    let event = tokio::select! {
+                        biased;
+                        _ = video_cancel.cancelled() => break Ok(()),
+                        res = video.next_event() => match res {
+                            Ok(ev) => ev,
+                            Err(err) => break Err(err),
+                        },
+                    };
+                    let delivered = match event {
+                        ViewerMediaEvent::Frame { media_epoch, frame } => {
+                            video_egress.push_video(media_epoch, frame);
+                            true
+                        }
+                        ViewerMediaEvent::Cursor(update) => {
+                            video_egress.push_cursor(update);
+                            true
+                        }
+                        ViewerMediaEvent::EpochReset {
+                            media_epoch,
+                            reason,
+                            codec,
+                            backend,
+                            width,
+                            height,
+                        } => video_egress.push_epoch_reset(
+                            media_epoch,
+                            UserViewerServerMessage::EpochReset {
+                                media_epoch,
+                                reason,
+                                codec,
+                                backend,
+                                width,
+                                height,
+                            },
+                        ),
+                        ViewerMediaEvent::SequenceGap {
+                            media_epoch,
+                            expected,
+                            got,
+                        } => video_egress.push_reliable_control(
+                            UserViewerServerMessage::SequenceGap {
+                                media_epoch,
+                                expected,
+                                got,
+                            },
+                        ),
+                        ViewerMediaEvent::DisplaysUpdated {
+                            displays,
+                            active_display_id,
+                            mode_notice,
+                        } => video_egress.push_reliable_control(
+                            UserViewerServerMessage::DisplaysUpdated {
+                                displays,
+                                active_display_id,
+                                mode_notice,
+                            },
+                        ),
+                        ViewerMediaEvent::CtrlAltDelResult { outcome, detail } => video_egress
+                            .push_reliable_control(UserViewerServerMessage::CtrlAltDelResult {
+                                outcome,
+                                detail,
+                            }),
+                    };
+                    if !delivered {
+                        break Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "reliable viewer control queue overflowed",
+                        ));
+                    }
+                }
+            }));
+
+        let audio_egress = egress.clone();
+        let audio_cancel = conn_cancel.clone();
+        let mut audio_task: Option<tokio::task::JoinHandle<()>> = Some(tokio::spawn(async move {
+            loop {
+                let event = tokio::select! {
+                    biased;
+                    _ = audio_cancel.cancelled() => break,
+                    res = audio.next_event() => match res {
+                        Ok(ev) => ev,
+                        Err(_) => break,
+                    },
+                };
+                match event {
+                    ViewerAudioEvent::Frame { audio_epoch, frame } => {
+                        audio_egress.push_audio(audio_epoch, frame);
+                    }
+                    ViewerAudioEvent::EpochReset {
+                        audio_epoch,
+                        reason,
+                    } => {
+                        if !audio_egress.push_reliable_control(
+                            UserViewerServerMessage::AudioEpochReset {
+                                audio_epoch,
+                                reason,
+                            },
+                        ) {
+                            break;
+                        }
+                    }
+                    ViewerAudioEvent::StateChanged { state, host_muted } => {
+                        if !audio_egress.push_reliable_control(
+                            UserViewerServerMessage::AudioStateChanged { state, host_muted },
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }));
+
+        let route_egress = egress.clone();
+        let route_cancel = conn_cancel.clone();
+        let mut route_task: Option<tokio::task::JoinHandle<()>> = route_sampler.map(|sampler| {
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(ROUTE_POLL_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut last_route = initial_route;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = route_cancel.cancelled() => break,
+                        _ = tick.tick() => {
+                            let next = sampler().await;
+                            if next != last_route {
+                                last_route = next;
+                                route_egress.push_route(next);
+                            }
+                        }
+                    }
+                }
+            })
+        });
+
+        // Dedicated upstream writer task so slow/blocked QUIC sends NEVER block
+        // Conn #2 from observing local pipe EOF, shutdown, or companion revocation.
+        enum UpstreamViewerCmd {
+            UpdateSettings(StreamSettings),
+            SetAudioEnabled(bool),
+            RequestKeyframe(u64, KeyframeReason),
+            Input(ViewerEvent),
+        }
+        let (up_tx, mut up_rx) = mpsc::channel::<UpstreamViewerCmd>(64);
+        let upstream_cancel = conn_cancel.clone();
+        let upstream_egress = egress.clone();
+        let upstream_kf_notify = Arc::clone(&keyframe_needed);
+        let mut upstream_task: Option<
+            tokio::task::JoinHandle<(Box<dyn ProxiedViewerInput>, HeldControls, Option<String>)>,
+        > = Some(tokio::spawn(async move {
+            let mut input = input;
+            let mut shadow_held = HeldControls::default();
+            let err_reason = loop {
+                tokio::select! {
+                    biased;
+                    _ = upstream_cancel.cancelled() => break None,
+                    _ = upstream_kf_notify.notified() => {
+                        let epoch = upstream_egress.current_media_epoch();
+                        let kf_res = tokio::select! {
+                            biased;
+                            _ = upstream_cancel.cancelled() => break None,
+                            res = input.request_keyframe(epoch, KeyframeReason::SequenceGap) => res,
+                        };
+                        if let Err(err) = kf_res {
+                            break Some(err.to_string());
+                        }
+                    }
+                    cmd = up_rx.recv() => {
+                        let Some(cmd) = cmd else { break None };
+                        match cmd {
+                            UpstreamViewerCmd::UpdateSettings(settings) => {
+                                let res = tokio::select! {
+                                    biased;
+                                    _ = upstream_cancel.cancelled() => break None,
+                                    res = input.update_settings(settings) => res,
+                                };
+                                if let Err(err) = res {
+                                    break Some(err.to_string());
+                                }
+                            }
+                            UpstreamViewerCmd::SetAudioEnabled(enabled) => {
+                                let res = tokio::select! {
+                                    biased;
+                                    _ = upstream_cancel.cancelled() => break None,
+                                    res = input.set_audio_enabled(enabled) => res,
+                                };
+                                if let Err(err) = res {
+                                    break Some(err.to_string());
+                                }
+                            }
+                            UpstreamViewerCmd::RequestKeyframe(media_epoch, reason) => {
+                                let res = tokio::select! {
+                                    biased;
+                                    _ = upstream_cancel.cancelled() => break None,
+                                    res = input.request_keyframe(media_epoch, reason) => res,
+                                };
+                                if let Err(err) = res {
+                                    break Some(err.to_string());
+                                }
+                            }
+                            UpstreamViewerCmd::Input(event) => {
+                                match event {
+                                    ViewerEvent::ReleaseInput => {
+                                        let res = tokio::select! {
+                                            biased;
+                                            _ = upstream_cancel.cancelled() => break None,
+                                            res = input.send(ViewerEvent::ReleaseInput) => res,
+                                        };
+                                        match res {
+                                            Ok(()) => {
+                                                // Clear shadow state ONLY after ReleaseInput succeeds.
+                                                shadow_held = HeldControls::default();
+                                            }
+                                            Err(err) => break Some(err.to_string()),
+                                        }
+                                    }
+                                    ViewerEvent::SendCtrlAltDel => {
+                                        for release in shadow_held.releases() {
+                                            let res = tokio::select! {
+                                                biased;
+                                                _ = upstream_cancel.cancelled() => break,
+                                                res = input.send(release) => res,
+                                            };
+                                            if res.is_ok() {
+                                                shadow_held.record(release);
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        if upstream_cancel.is_cancelled() {
+                                            break None;
+                                        }
+                                        let res = tokio::select! {
+                                            biased;
+                                            _ = upstream_cancel.cancelled() => break None,
+                                            res = input.send(ViewerEvent::SendCtrlAltDel) => res,
+                                        };
+                                        if let Err(err) = res {
+                                            break Some(err.to_string());
+                                        }
+                                    }
+                                    other => {
+                                        // Record press in shadow state before send so a mid-send
+                                        // disconnect errs on the safe side and releases it; record
+                                        // release only after send succeeds.
+                                        let is_release = matches!(
+                                            other,
+                                            ViewerEvent::Key { down: false, .. }
+                                                | ViewerEvent::Button { down: false, .. }
+                                        );
+                                        if !is_release {
+                                            shadow_held.record(other);
+                                        }
+                                        let res = tokio::select! {
+                                            biased;
+                                            _ = upstream_cancel.cancelled() => break None,
+                                            res = input.send(other) => res,
+                                        };
+                                        match res {
+                                            Ok(()) => {
+                                                if is_release {
+                                                    shadow_held.record(other);
+                                                }
+                                            }
+                                            Err(err) => break Some(err.to_string()),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            (input, shadow_held, err_reason)
+        }));
+
+        let close_reason = loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break Some("service shutting down".to_owned()),
+                _ = session_cancel.cancelled() => break Some("console session changed".to_owned()),
+                _ = companion_cancel.cancelled() => break Some("companion control connection closed".to_owned()),
+                video_res = async {
+                    match video_task.as_mut() {
+                        Some(handle) => handle.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    video_task = None;
+                    match video_res {
+                        Ok(Ok(())) => break None,
+                        Ok(Err(err)) => break Some(err.to_string()),
+                        Err(err) => break Some(err.to_string()),
+                    }
+                }
+                _ = async {
+                    match writer_task.as_mut() {
+                        Some(handle) => handle.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    writer_task = None;
+                    break Some("viewer pipe writer closed".to_owned());
+                }
+                up_res = async {
+                    match upstream_task.as_mut() {
+                        Some(handle) => handle.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    upstream_task = None;
+                    match up_res {
+                        Ok((mut input, shadow_held, reason)) => {
+                            let _ = tokio::time::timeout(
+                                VIEWER_RELEASE_TIMEOUT,
+                                input.release_and_finish(&shadow_held),
+                            )
+                            .await;
+                            break reason;
+                        }
+                        Err(err) => break Some(err.to_string()),
+                    }
+                }
+                frame = reader.read_raw_frame(&mut read_half) => {
+                    match frame {
+                        Ok((FrameKind::ControlJson, payload)) => {
+                            let msg: UserViewerClientMessage = match serde_json::from_slice(&payload) {
+                                Ok(msg) => msg,
+                                Err(err) => break Some(format!("invalid viewer control frame: {err}")),
+                            };
+                            let live_session = verify_active_session();
+                            if check_pipe_client_session(
+                                PipeRole::UserViewer,
+                                client.pid,
+                                client.session_id,
+                                live_session,
+                            ).is_err() {
+                                break Some("console session no longer active".to_owned());
+                            }
+                            match msg {
+                                UserViewerClientMessage::Close => break None,
+                                UserViewerClientMessage::UpdateSettings { settings } => {
+                                    if up_tx.try_send(UpstreamViewerCmd::UpdateSettings(settings)).is_err() {
+                                        break Some("upstream viewer control queue full".to_owned());
+                                    }
+                                }
+                                UserViewerClientMessage::SetAudioEnabled { enabled } => {
+                                    if up_tx.try_send(UpstreamViewerCmd::SetAudioEnabled(enabled)).is_err() {
+                                        break Some("upstream viewer control queue full".to_owned());
+                                    }
+                                }
+                                UserViewerClientMessage::RequestKeyframe { media_epoch, reason } => {
+                                    let _ = up_tx.try_send(UpstreamViewerCmd::RequestKeyframe(media_epoch, reason));
+                                }
+                                UserViewerClientMessage::Input { event } => {
+                                    if up_tx.try_send(UpstreamViewerCmd::Input(event)).is_err() {
+                                        // Drop only coalescible pointer moves under upstream pressure;
+                                        // never silently lose key/button state transitions.
+                                        if !matches!(event, ViewerEvent::Pointer { .. }) {
+                                            break Some("upstream viewer input queue full".to_owned());
+                                        }
+                                    }
+                                }
+                                UserViewerClientMessage::Open { .. } => {
+                                    break Some("duplicate Open on Conn #2".to_owned());
+                                }
+                            }
+                        }
+                        Ok((FrameKind::BinaryPayload, _)) => {
+                            break Some("unexpected binary frame from viewer client".to_owned());
+                        }
+                        Err(IpcError::Io(ref err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                            break Some("viewer pipe EOF".to_owned());
+                        }
+                        Err(err) => break Some(err.to_string()),
+                    }
+                }
+            }
+        };
+
+        // Cancel upstream task first so we immediately reclaim `(input, shadow_held)`
+        // even if a previous QUIC send was stalled, then flush shadow HeldControls +
+        // ReleaseInput with a bounded timeout!
+        conn_cancel.cancel();
+        drop(up_tx);
+        if let Some(task) = upstream_task.take() {
+            if let Ok(Ok((mut input, shadow_held, _))) =
+                tokio::time::timeout(Duration::from_millis(500), task).await
+            {
+                let _ = tokio::time::timeout(
+                    VIEWER_RELEASE_TIMEOUT,
+                    input.release_and_finish(&shadow_held),
+                )
+                .await;
+            }
+        }
+
+        let _ = egress.push_reliable_control(UserViewerServerMessage::Closed {
+            reason: close_reason,
+        });
+        egress.close();
+
+        if let Some(task) = audio_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(task) = route_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(task) = video_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        // Permit a bounded terminal-control drain so `Closed { reason }` is
+        // written to the pipe before aborting the writer task.
+        if let Some(mut task) = writer_task.take() {
+            if tokio::time::timeout(VIEWER_CLOSE_DRAIN_TIMEOUT, &mut task)
+                .await
+                .is_err()
+            {
+                writer_abort.cancel();
+                task.abort();
+                let _ = task.await;
+            }
+        }
+
+        // Release `StreamInputSuspension { peer }` lease deterministically.
+        drop(lease_guard);
+        info!(
+            pid = client.pid,
+            session_id = client.session_id,
+            peer = %peer_vk,
+            "User Companion Conn #2 (Viewer Media Proxy) closed and lease released"
+        );
+        Ok(())
+    }
+}
+
+// =============================================================================
+// Bounded 4-Priority Egress Scheduler for Conn #2 (Zero-HoL + 64 KiB Video)
+// =============================================================================
+
+struct ViewerProxyEgressState {
+    closed: bool,
+    current_media_epoch: u64,
+    awaiting_keyframe: bool,
+    reliable_control: VecDeque<UserViewerServerMessage>,
+    pending_route: Option<Option<(MemberPathKind, Option<u64>)>>,
+    cursor: Option<CursorUpdate>,
+    audio: VecDeque<(u64, AudioFrame)>,
+    video: VecDeque<(u64, Frame)>,
+    active_video_frags: VecDeque<IpcFrame>,
+}
+
+impl ViewerProxyEgressState {
+    fn new(initial_media_epoch: u64) -> Self {
+        Self {
+            closed: false,
+            current_media_epoch: initial_media_epoch,
+            awaiting_keyframe: false,
+            reliable_control: VecDeque::new(),
+            pending_route: None,
+            cursor: None,
+            audio: VecDeque::new(),
+            video: VecDeque::new(),
+            active_video_frags: VecDeque::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ViewerProxyEgress {
+    state: Arc<Mutex<ViewerProxyEgressState>>,
+    notify: Arc<Notify>,
+    keyframe_needed: Arc<Notify>,
+}
+
+enum NextViewerOut {
+    Control(UserViewerServerMessage),
+    Frame(IpcFrame),
+    Closed,
+}
+
+impl ViewerProxyEgress {
+    fn new(initial_media_epoch: u64, keyframe_needed: Arc<Notify>) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(ViewerProxyEgressState::new(initial_media_epoch))),
+            notify: Arc::new(Notify::new()),
+            keyframe_needed,
+        }
+    }
+
+    fn current_media_epoch(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_media_epoch
+    }
+
+    /// Enqueues a reliable control message (`EpochReset`, `DisplaysUpdated`,
+    /// `CtrlAltDelResult`, `SequenceGap`, `AudioEpochReset`, `AudioStateChanged`,
+    /// `Closed`). Never silently drops reliable messages: returns `false` and
+    /// marks the queue closed if bounded capacity is exceeded so the caller
+    /// explicitly fails the viewer connection.
+    fn push_reliable_control(&self, msg: UserViewerServerMessage) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.closed {
+            return false;
+        }
+        if s.reliable_control.len() >= USER_VIEWER_CONTROL_CAPACITY {
+            s.closed = true;
+            drop(s);
+            self.notify.notify_waiters();
+            return false;
+        }
+        s.reliable_control.push_back(msg);
+        drop(s);
+        self.notify.notify_one();
+        true
+    }
+
+    /// Purges all queued stale video frames & in-flight fragments from older
+    /// epochs BEFORE enqueuing the reliable `EpochReset` control message.
+    fn push_epoch_reset(&self, media_epoch: u64, msg: UserViewerServerMessage) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.closed {
+            return false;
+        }
+        s.current_media_epoch = media_epoch;
+        s.awaiting_keyframe = false;
+        s.video.clear();
+        s.active_video_frags.clear();
+        if s.reliable_control.len() >= USER_VIEWER_CONTROL_CAPACITY {
+            s.closed = true;
+            drop(s);
+            self.notify.notify_waiters();
+            return false;
+        }
+        s.reliable_control.push_back(msg);
+        drop(s);
+        self.notify.notify_one();
+        true
+    }
+
+    /// Coalesces latest-only route state (including explicit `None` when the
+    /// selected path disappears) without competing with reliable control messages.
+    fn push_route(&self, route: Option<(MemberPathKind, Option<u64>)>) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.closed {
+            return;
+        }
+        s.pending_route = Some(route);
+        drop(s);
+        self.notify.notify_one();
+    }
+
+    fn push_cursor(&self, update: CursorUpdate) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.closed {
+            return;
+        }
+        match &mut s.cursor {
+            Some(prev) => prev.merge(update),
+            None => s.cursor = Some(update),
+        }
+        drop(s);
+        self.notify.notify_one();
+    }
+
+    fn push_audio(&self, audio_epoch: u64, frame: AudioFrame) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.closed {
+            return;
+        }
+        if s.audio.len() >= USER_VIEWER_AUDIO_CAPACITY {
+            s.audio.pop_front();
+        }
+        s.audio.push_back((audio_epoch, frame));
+        drop(s);
+        self.notify.notify_one();
+    }
+
+    fn push_video(&self, media_epoch: u64, frame: Frame) {
+        let mut need_kf = false;
+        {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.closed || media_epoch < s.current_media_epoch {
+                return;
+            }
+            if frame.random_access {
+                s.video.clear();
+                s.active_video_frags.clear();
+                s.awaiting_keyframe = false;
+                s.video.push_back((media_epoch, frame));
+            } else if s.awaiting_keyframe {
+                // Skip dependent interframes until the recovery keyframe arrives.
+                return;
+            } else if s.video.len() >= USER_VIEWER_VIDEO_CAPACITY {
+                // Local pipe pressure dropped an interframe: purge remaining
+                // dependent frames, enter awaiting-keyframe mode, and request
+                // a fresh random-access frame from the remote host.
+                s.video.clear();
+                s.awaiting_keyframe = true;
+                need_kf = true;
+            } else {
+                s.video.push_back((media_epoch, frame));
+            }
+        }
+        if need_kf {
+            self.keyframe_needed.notify_one();
+        } else {
+            self.notify.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.closed = true;
+        drop(s);
+        self.notify.notify_waiters();
+    }
+
+    fn pop_next(&self) -> Option<NextViewerOut> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(msg) = s.reliable_control.pop_front() {
+            return Some(NextViewerOut::Control(msg));
+        }
+        if s.closed {
+            return Some(NextViewerOut::Closed);
+        }
+        if let Some(route) = s.pending_route.take() {
+            let (kind, rtt_ms) = match route {
+                Some((k, rtt)) => (Some(k), rtt),
+                None => (None, None),
+            };
+            return Some(NextViewerOut::Control(
+                UserViewerServerMessage::RouteUpdated { kind, rtt_ms },
+            ));
+        }
+        if let Some(cursor) = s.cursor.take()
+            && let Ok(frame) = encode_cursor_update(&AgentCursorUpdate {
+                stream_id: 0,
+                update: cursor,
+            })
+        {
+            return Some(NextViewerOut::Frame(frame));
+        }
+        if let Some((audio_epoch, frame)) = s.audio.pop_front()
+            && let Ok(ipc_frame) = encode_audio_frame(&AgentAudioFrame {
+                stream_id: audio_epoch,
+                frame,
+            })
+        {
+            return Some(NextViewerOut::Frame(ipc_frame));
+        }
+        if let Some(frag) = s.active_video_frags.pop_front() {
+            return Some(NextViewerOut::Frame(frag));
+        }
+        if let Some((media_epoch, frame)) = s.video.pop_front()
+            && let Ok(frags) = encode_video_frame_fragments(&AgentVideoFrame {
+                stream_id: media_epoch,
+                frame,
+                reconfigured: false,
+                reconfig_epoch: 0,
+            })
+        {
+            s.active_video_frags.extend(frags);
+            if let Some(frag) = s.active_video_frags.pop_front() {
+                return Some(NextViewerOut::Frame(frag));
+            }
+        }
+        None
+    }
+
+    async fn run_writer<W>(
+        self,
+        mut write_half: W,
+        cancel: CancellationToken,
+        session_cancel: CancellationToken,
+    ) where
+        W: AsyncWrite + Unpin,
+    {
+        loop {
+            let notified = self.notify.notified();
+            if let Some(item) = self.pop_next() {
+                match item {
+                    NextViewerOut::Closed => break,
+                    NextViewerOut::Control(msg) => {
+                        if write_json_frame_with_timeout(&mut write_half, &msg, WRITE_TIMEOUT)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    NextViewerOut::Frame(frame) => {
+                        if write_frame_with_timeout(&mut write_half, &frame, WRITE_TIMEOUT)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = session_cancel.cancelled() => break,
+                _ = notified => {}
+            }
+        }
+    }
+}
+
+// =============================================================================
+// Client Side: UserControlClient (Conn #1) & UserViewerClient (Conn #2)
+// =============================================================================
+
+/// RAII drop guard ensuring cancelled/dropped RPC futures NEVER leak pending
+/// reply entries in `UserControlClient::pending`.
+struct PendingRequestGuard {
+    request_id: u64,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<UserControlResponse>>>>,
+    armed: bool,
+}
+
+impl PendingRequestGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingRequestGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.request_id);
+        }
+    }
+}
+
+/// Async Control RPC client connecting User Companion to Session 0 over Conn #1.
+#[derive(Clone)]
+pub struct UserControlClient {
+    service_name: String,
+    service_pid: u32,
+    next_id: Arc<AtomicU64>,
+    urgent_tx: mpsc::Sender<UserControlEnvelope>,
+    tx: mpsc::Sender<UserControlEnvelope>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<UserControlResponse>>>>,
+    events_tx: broadcast::Sender<UserControlEvent>,
+    closed: Arc<AtomicBool>,
+    cancel: CancellationToken,
+}
+
+impl UserControlClient {
+    /// Connects Conn #1 over any async stream (for `tokio::io::duplex` tests
+    /// or pre-authenticated streams).
+    pub async fn connect_stream<S>(
+        stream: S,
+        pid: u32,
+        session_id: u32,
+    ) -> Result<Self, IpcError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::connect_stream_checked(stream, pid, session_id, None).await
+    }
+
+    async fn connect_stream_checked<S>(
+        mut stream: S,
+        pid: u32,
+        session_id: u32,
+        expected_service: Option<(&str, u32)>,
+    ) -> Result<Self, IpcError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let hello = ControlMessage::Hello {
+            role: PipeRole::UserCompanion,
+            pid,
+            session_id,
+            protocol_version: IPC_VERSION,
+        };
+        write_control_with_timeout(&mut stream, &hello, WRITE_TIMEOUT).await?;
+
+        let mut reader = FrameReader::new();
+        let welcome = tokio::time::timeout(HANDSHAKE_TIMEOUT, reader.read_control(&mut stream))
+            .await
+            .map_err(|_| IpcError::Timeout("UserCompanion Welcome handshake"))??;
+        let (service_name, service_pid) = match welcome {
+            ControlMessage::Welcome {
+                service_name,
+                service_pid,
+                protocol_version,
+                ..
+            } => {
+                if protocol_version != IPC_VERSION {
+                    return Err(IpcError::UnsupportedVersion(protocol_version));
+                }
+                if let Some((expected_name, expected_pid)) = expected_service
+                    && (service_name != expected_name || service_pid != expected_pid)
+                {
+                    return Err(IpcError::UnauthorizedClient(format!(
+                        "pipe Welcome identity mismatch: got ({service_name}, pid={service_pid}), expected ({expected_name}, pid={expected_pid})"
+                    )));
+                }
+                (service_name, service_pid)
+            }
+            ControlMessage::Shutdown { reason } => {
+                return Err(IpcError::UnauthorizedClient(
+                    reason.unwrap_or_else(|| "rejected by service".to_owned()),
+                ));
+            }
+            other => {
+                return Err(IpcError::ProtocolViolation(format!(
+                    "expected Welcome, got {other:?}"
+                )));
+            }
+        };
+
+        let (mut read_half, mut write_half) = tokio::io::split(stream);
+        let (urgent_tx, mut urgent_rx) =
+            mpsc::channel::<UserControlEnvelope>(CONTROL_URGENT_CAPACITY);
+        let (tx, mut rx) = mpsc::channel::<UserControlEnvelope>(MAX_PENDING_USER_RPCS);
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<UserControlResponse>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (events_tx, _) = broadcast::channel::<UserControlEvent>(USER_CONTROL_EVENT_CAPACITY);
+        let closed = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+
+        let writer_cancel = cancel.clone();
+        let writer_closed = Arc::clone(&closed);
+        tokio::spawn(async move {
+            loop {
+                let env = tokio::select! {
+                    biased;
+                    _ = writer_cancel.cancelled() => break,
+                    urgent = urgent_rx.recv() => match urgent {
+                        Some(env) => env,
+                        None => break,
+                    },
+                    item = rx.recv() => match item {
+                        Some(env) => env,
+                        None => break,
+                    },
+                };
+                if write_json_frame_with_timeout(&mut write_half, &env, WRITE_TIMEOUT)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            writer_closed.store(true, Ordering::Release);
+            writer_cancel.cancel();
+        });
+
+        let reader_cancel = cancel.clone();
+        let reader_closed = Arc::clone(&closed);
+        let reader_pending = Arc::clone(&pending);
+        let reader_events = events_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                let raw = tokio::select! {
+                    biased;
+                    _ = reader_cancel.cancelled() => break,
+                    res = reader.read_raw_frame(&mut read_half) => match res {
+                        Ok(frame) => frame,
+                        Err(_) => break,
+                    },
+                };
+                if raw.0 != FrameKind::ControlJson {
+                    break;
+                }
+                if let Ok(msg) = serde_json::from_slice::<UserControlServerMessage>(&raw.1) {
+                    match msg {
+                        UserControlServerMessage::Response { request_id, result } => {
+                            if let Some(waiter) = reader_pending
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&request_id)
+                            {
+                                let _ = waiter.send(result);
+                            }
+                        }
+                        UserControlServerMessage::Event { event } => {
+                            let _ = reader_events.send(event);
+                        }
+                    }
+                } else if let Ok(ControlMessage::Shutdown { .. }) =
+                    serde_json::from_slice::<ControlMessage>(&raw.1)
+                {
+                    break;
+                }
+            }
+            reader_closed.store(true, Ordering::Release);
+            reader_cancel.cancel();
+            let mut map = reader_pending.lock().unwrap_or_else(|e| e.into_inner());
+            map.clear();
+        });
+
+        Ok(Self {
+            service_name,
+            service_pid,
+            next_id: Arc::new(AtomicU64::new(1)),
+            urgent_tx,
+            tx,
+            pending,
+            events_tx,
+            closed,
+            cancel,
+        })
+    }
+
+    /// Connects to the Windows User Pipe after authenticating that the pipe
+    /// server's OS PID matches the running SCM service's `dwProcessId`.
+    #[cfg(windows)]
+    pub async fn connect_named_pipe(
+        pipe_name: &str,
+        service_name: &str,
+    ) -> Result<Self, IpcError> {
+        Self::connect_named_pipe_with_timeout(pipe_name, service_name, Duration::from_secs(3)).await
+    }
+
+    /// Connects to the Windows User Pipe with timeout after authenticating
+    /// `GetNamedPipeServerProcessId` against SCM `QueryServiceStatusEx`.
+    #[cfg(windows)]
+    pub async fn connect_named_pipe_with_timeout(
+        pipe_name: &str,
+        service_name: &str,
+        timeout: Duration,
+    ) -> Result<Self, IpcError> {
+        let status = super::scm::query_service_process_status(service_name);
+        let Some(expected_pid) = status.service_pid() else {
+            return Err(IpcError::UnauthorizedClient(format!(
+                "service {service_name} is not active in SCM ({status:?}); refusing unauthenticated pipe"
+            )));
+        };
+        let pipe = super::ipc::connect_authenticated_service_pipe_with_retry(
+            pipe_name,
+            expected_pid,
+            timeout,
+        )
+        .await?;
+        // Re-verify SCM still reports Running with the exact authenticated PID
+        // after opening the pipe handle, before transmitting `Hello`.
+        let post_open_status = super::scm::query_service_process_status(service_name);
+        if post_open_status.service_pid() != Some(expected_pid) {
+            return Err(IpcError::UnauthorizedClient(format!(
+                "service {service_name} state changed during pipe connect (expected Running pid={expected_pid}, now {post_open_status:?})"
+            )));
+        }
+        let pid = std::process::id();
+        let session_id = current_windows_session_id().unwrap_or(0);
+        Self::connect_stream_checked(pipe, pid, session_id, Some((service_name, expected_pid)))
+            .await
+    }
+
+    pub fn service_name(&self) -> &str {
+        &self.service_name
+    }
+
+    pub fn service_pid(&self) -> u32 {
+        self.service_pid
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of currently pending in-flight RPC waiters (diagnostic/test helper).
+    pub fn pending_count(&self) -> usize {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<UserControlEvent> {
+        self.events_tx.subscribe()
+    }
+
+    /// Non-blocking fire-and-forget enqueue for emergency `ForceReleaseDesktopInput`
+    /// over the dedicated urgent lane (independent of ordinary RPC backpressure).
+    pub fn try_force_release_desktop_input(&self) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.urgent_tx
+            .try_send(UserControlEnvelope {
+                request_id,
+                request: UserControlRequest::ForceReleaseDesktopInput,
+            })
+            .is_ok()
+    }
+
+    /// Async emergency desktop-input release over the dedicated urgent lane.
+    pub async fn force_release_desktop_input(&self) -> Result<(), IpcError> {
+        if self.is_closed() {
+            return Err(IpcError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "user control pipe is closed",
+            )));
+        }
+        let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        {
+            let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(request_id, reply_tx);
+        }
+        let mut guard = PendingRequestGuard {
+            request_id,
+            pending: Arc::clone(&self.pending),
+            armed: true,
+        };
+        self.urgent_tx
+            .send(UserControlEnvelope {
+                request_id,
+                request: UserControlRequest::ForceReleaseDesktopInput,
+            })
+            .await
+            .map_err(|_| {
+                IpcError::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "user control urgent lane closed",
+                ))
+            })?;
+        match tokio::time::timeout(Duration::from_secs(2), reply_rx).await {
+            Ok(Ok(UserControlResponse::Ok)) => {
+                guard.disarm();
+                Ok(())
+            }
+            Ok(Ok(UserControlResponse::Error { message })) => {
+                guard.disarm();
+                Err(IpcError::ProtocolViolation(message))
+            }
+            Ok(Ok(_)) => {
+                guard.disarm();
+                Ok(())
+            }
+            Ok(Err(_)) => Err(IpcError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "user control pipe disconnected before urgent release response",
+            ))),
+            Err(_) => Err(IpcError::Timeout("urgent force release response")),
+        }
+    }
+
+    pub async fn call(&self, request: UserControlRequest) -> Result<UserControlResponse, IpcError> {
+        if self.is_closed() {
+            return Err(IpcError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "user control pipe is closed",
+            )));
+        }
+        let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        {
+            let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if map.len() >= MAX_PENDING_USER_RPCS {
+                return Err(IpcError::Io(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "too many pending user control RPCs",
+                )));
+            }
+            map.insert(request_id, reply_tx);
+        }
+        // RAII guard guarantees pending entry removal even if this future is
+        // cancelled/dropped while awaiting outbound queue capacity or response.
+        let mut guard = PendingRequestGuard {
+            request_id,
+            pending: Arc::clone(&self.pending),
+            armed: true,
+        };
+        if self
+            .tx
+            .send(UserControlEnvelope {
+                request_id,
+                request,
+            })
+            .await
+            .is_err()
+        {
+            return Err(IpcError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "user control pipe writer closed",
+            )));
+        }
+        match tokio::time::timeout(CONTROL_RPC_TIMEOUT, reply_rx).await {
+            Ok(Ok(response)) => {
+                guard.disarm();
+                Ok(response)
+            }
+            Ok(Err(_)) => Err(IpcError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "user control pipe disconnected before response",
+            ))),
+            Err(_) => Err(IpcError::Timeout("user control RPC response")),
+        }
+    }
+
+    /// Explicitly shuts down Conn #1 immediately (cancelling reader/writer so
+    /// the pipe closes and Session 0 releases the `UserCompanion` lease)
+    /// without stopping the Session 0 service.
+    pub fn disconnect(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.cancel.cancel();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+/// Client handle for a dedicated Conn #2 (`PipeRole::UserViewer`) media proxy session.
+pub struct UserViewerClient {
+    info: UserViewerOpenInfo,
+    video: ProxyViewerVideo,
+    input: ProxyViewerInput,
+    audio: ProxyAudioReceiver,
+    route_rx: watch::Receiver<Option<(MemberPathKind, Option<u64>)>>,
+}
+
+const MAX_PROXY_RELIABLE_INBOX: usize = 256;
+
+struct ProxyMediaInboxState {
+    closed: bool,
+    current_epoch: u64,
+    awaiting_keyframe: bool,
+    reliable: VecDeque<io::Result<ViewerMediaEvent>>,
+    cursor: Option<CursorUpdate>,
+    video: VecDeque<(u64, Frame)>,
+}
+
+struct ProxyMediaInbox {
+    state: Mutex<ProxyMediaInboxState>,
+    notify: Notify,
+}
+
+impl ProxyMediaInbox {
+    fn new(initial_epoch: u64) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ProxyMediaInboxState {
+                closed: false,
+                current_epoch: initial_epoch,
+                awaiting_keyframe: false,
+                reliable: VecDeque::new(),
+                cursor: None,
+                video: VecDeque::new(),
+            }),
+            notify: Notify::new(),
+        })
+    }
+
+    fn push_reliable(&self, event: ViewerMediaEvent) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.closed {
+            return false;
+        }
+        if s.reliable.len() >= MAX_PROXY_RELIABLE_INBOX {
+            s.reliable.clear();
+            s.reliable.push_back(Err(io::Error::new(
+                io::ErrorKind::Other,
+                "viewer reliable control inbox overflow",
+            )));
+            s.closed = true;
+            drop(s);
+            self.notify.notify_waiters();
+            return false;
+        }
+        s.reliable.push_back(Ok(event));
+        drop(s);
+        self.notify.notify_one();
+        true
+    }
+
+    fn push_epoch_reset(&self, media_epoch: u64, event: ViewerMediaEvent) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.closed {
+            return false;
+        }
+        s.current_epoch = media_epoch;
+        s.awaiting_keyframe = false;
+        s.video.clear();
+        if s.reliable.len() >= MAX_PROXY_RELIABLE_INBOX {
+            s.reliable.clear();
+            s.reliable.push_back(Err(io::Error::new(
+                io::ErrorKind::Other,
+                "viewer reliable control inbox overflow",
+            )));
+            s.closed = true;
+            drop(s);
+            self.notify.notify_waiters();
+            return false;
+        }
+        s.reliable.push_back(Ok(event));
+        drop(s);
+        self.notify.notify_one();
+        true
+    }
+
+    fn push_cursor(&self, update: CursorUpdate) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.closed {
+            return;
+        }
+        match &mut s.cursor {
+            Some(prev) => prev.merge(update),
+            None => s.cursor = Some(update),
+        }
+        drop(s);
+        self.notify.notify_one();
+    }
+
+    /// Returns `true` when local inbox pressure evicted an interframe and
+    /// entered `awaiting_keyframe` mode, signaling the reader to request an
+    /// upstream keyframe.
+    fn push_video(&self, media_epoch: u64, frame: Frame) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.closed || media_epoch < s.current_epoch {
+            return false;
+        }
+        if frame.random_access {
+            s.video.clear();
+            s.awaiting_keyframe = false;
+            s.video.push_back((media_epoch, frame));
+            drop(s);
+            self.notify.notify_one();
+            return false;
+        }
+        if s.awaiting_keyframe {
+            return false;
+        }
+        if s.video.len() >= 64 {
+            s.video.clear();
+            s.awaiting_keyframe = true;
+            return true;
+        }
+        s.video.push_back((media_epoch, frame));
+        drop(s);
+        self.notify.notify_one();
+        false
+    }
+
+    fn push_terminal_err(&self, err: io::Error) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.reliable.push_back(Err(err));
+        s.closed = true;
+        drop(s);
+        self.notify.notify_waiters();
+    }
+
+    fn close(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.closed = true;
+        drop(s);
+        self.notify.notify_waiters();
+    }
+
+    fn pop_next(&self) -> Option<io::Result<ViewerMediaEvent>> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = s.reliable.pop_front() {
+            return Some(item);
+        }
+        if let Some(cursor) = s.cursor.take() {
+            return Some(Ok(ViewerMediaEvent::Cursor(cursor)));
+        }
+        if let Some((media_epoch, frame)) = s.video.pop_front() {
+            return Some(Ok(ViewerMediaEvent::Frame { media_epoch, frame }));
+        }
+        if s.closed {
+            return Some(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "viewer media proxy closed",
+            )));
+        }
+        None
+    }
+}
+
+/// Video & control event receiver on the User Companion side of Conn #2.
+pub struct ProxyViewerVideo {
+    inbox: Arc<ProxyMediaInbox>,
+    current_epoch: Arc<AtomicU64>,
+}
+
+impl ProxyViewerVideo {
+    pub fn current_media_epoch(&self) -> u64 {
+        self.current_epoch.load(Ordering::Acquire)
+    }
+
+    pub async fn next_event(&mut self) -> io::Result<ViewerMediaEvent> {
+        loop {
+            let notified = self.inbox.notify.notified();
+            if let Some(item) = self.inbox.pop_next() {
+                if let Ok(ViewerMediaEvent::EpochReset { media_epoch, .. }) = &item {
+                    self.current_epoch.store(*media_epoch, Ordering::Release);
+                }
+                return item;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct ProxyAudioInboxState {
+    closed: bool,
+    reliable: VecDeque<io::Result<ViewerAudioEvent>>,
+    frames: VecDeque<(u64, AudioFrame)>,
+}
+
+struct ProxyAudioInbox {
+    state: Mutex<ProxyAudioInboxState>,
+    notify: Notify,
+}
+
+impl ProxyAudioInbox {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ProxyAudioInboxState {
+                closed: false,
+                reliable: VecDeque::new(),
+                frames: VecDeque::new(),
+            }),
+            notify: Notify::new(),
+        })
+    }
+
+    fn push_reliable(&self, event: ViewerAudioEvent) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.closed {
+            return false;
+        }
+        if s.reliable.len() >= MAX_PROXY_RELIABLE_INBOX {
+            s.reliable.clear();
+            s.reliable.push_back(Err(io::Error::new(
+                io::ErrorKind::Other,
+                "viewer reliable audio control inbox overflow",
+            )));
+            s.closed = true;
+            drop(s);
+            self.notify.notify_waiters();
+            return false;
+        }
+        s.reliable.push_back(Ok(event));
+        drop(s);
+        self.notify.notify_one();
+        true
+    }
+
+    fn push_frame(&self, audio_epoch: u64, frame: AudioFrame) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.closed {
+            return;
+        }
+        if s.frames.len() >= 32 {
+            s.frames.pop_front();
+        }
+        s.frames.push_back((audio_epoch, frame));
+        drop(s);
+        self.notify.notify_one();
+    }
+
+    fn close(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.closed = true;
+        drop(s);
+        self.notify.notify_waiters();
+    }
+
+    fn pop_next(&self) -> Option<io::Result<ViewerAudioEvent>> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = s.reliable.pop_front() {
+            return Some(item);
+        }
+        if let Some((audio_epoch, frame)) = s.frames.pop_front() {
+            return Some(Ok(ViewerAudioEvent::Frame { audio_epoch, frame }));
+        }
+        if s.closed {
+            return Some(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "viewer audio proxy closed",
+            )));
+        }
+        None
+    }
+}
+
+/// Audio event receiver on the User Companion side of Conn #2 (API-compatible
+/// with `AudioStreamReceiver` for `windows_audio_player::spawn_viewer_audio`).
+pub struct ProxyAudioReceiver {
+    inbox: Arc<ProxyAudioInbox>,
+    active_epoch: Arc<AtomicU64>,
+    host_state: Arc<Mutex<AudioHostState>>,
+    host_muted: Arc<AtomicBool>,
+}
+
+impl ProxyAudioReceiver {
+    pub fn active_epoch(&self) -> u64 {
+        self.active_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn host_state(&self) -> AudioHostState {
+        *self.host_state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn host_muted(&self) -> bool {
+        self.host_muted.load(Ordering::Acquire)
+    }
+
+    pub async fn next_event(&mut self) -> io::Result<ViewerAudioEvent> {
+        loop {
+            let notified = self.inbox.notify.notified();
+            if let Some(item) = self.inbox.pop_next() {
+                if let Ok(event) = &item {
+                    match event {
+                        ViewerAudioEvent::EpochReset { audio_epoch, .. } => {
+                            self.active_epoch.store(*audio_epoch, Ordering::Release);
+                        }
+                        ViewerAudioEvent::StateChanged { state, host_muted } => {
+                            *self.host_state.lock().unwrap_or_else(|e| e.into_inner()) = *state;
+                            self.host_muted.store(*host_muted, Ordering::Release);
+                        }
+                        ViewerAudioEvent::Frame { .. } => {}
+                    }
+                }
+                return item;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct ViewerClientOut {
+    msg: UserViewerClientMessage,
+    flushed: Option<oneshot::Sender<()>>,
+}
+
+/// Control & input sender on the User Companion side of Conn #2 (API-compatible
+/// with `ViewerInput` for `windows_player::play_attempt`).
+pub struct ProxyViewerInput {
+    tx: mpsc::Sender<ViewerClientOut>,
+    cancel: CancellationToken,
+}
+
+impl ProxyViewerInput {
+    async fn send_msg(&mut self, msg: UserViewerClientMessage) -> io::Result<()> {
+        self.tx
+            .send(ViewerClientOut { msg, flushed: None })
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "viewer proxy input channel closed",
+                )
+            })
+    }
+
+    pub async fn send(&mut self, event: ViewerEvent) -> io::Result<()> {
+        self.send_msg(UserViewerClientMessage::Input { event }).await
+    }
+
+    pub async fn update_settings(&mut self, settings: StreamSettings) -> io::Result<()> {
+        self.send_msg(UserViewerClientMessage::UpdateSettings { settings })
+            .await
+    }
+
+    pub async fn set_audio_enabled(&mut self, enabled: bool) -> io::Result<()> {
+        self.send_msg(UserViewerClientMessage::SetAudioEnabled { enabled })
+            .await
+    }
+
+    pub async fn request_keyframe(
+        &mut self,
+        media_epoch: u64,
+        reason: KeyframeReason,
+    ) -> io::Result<()> {
+        self.send_msg(UserViewerClientMessage::RequestKeyframe {
+            media_epoch,
+            reason,
+        })
+        .await
+    }
+
+    /// Gracefully flushes all held-key releases, `ReleaseInput`, and `Close`
+    /// with a single joint bounded drain timeout BEFORE cancelling the transport
+    /// writer. An unconditional drop guard guarantees transport cancellation even
+    /// if an outer caller timeout drops this future early.
+    pub(crate) async fn release_and_finish(&mut self, held: &HeldControls) -> io::Result<()> {
+        struct CancelOnDrop(CancellationToken);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+        let _cancel_on_drop = CancelOnDrop(self.cancel.clone());
+        let _ = tokio::time::timeout(VIEWER_CLOSE_DRAIN_TIMEOUT, async {
+            for event in held.releases() {
+                if self.send(event).await.is_err() {
+                    return;
+                }
+            }
+            if self.send(ViewerEvent::ReleaseInput).await.is_err() {
+                return;
+            }
+            let (flushed_tx, flushed_rx) = oneshot::channel();
+            if self
+                .tx
+                .send(ViewerClientOut {
+                    msg: UserViewerClientMessage::Close,
+                    flushed: Some(flushed_tx),
+                })
+                .await
+                .is_ok()
+            {
+                let _ = flushed_rx.await;
+            }
+        })
+        .await;
+        Ok(())
+    }
+
+    /// Abruptly cancels and drops the underlying pipe transport without sending
+    /// `Close` or `ReleaseInput` (used by tests to simulate a companion crash).
+    pub fn abort_transport(&self) {
+        self.cancel.cancel();
+    }
+}
+
+impl UserViewerClient {
+    pub async fn open_stream<S>(
+        stream: S,
+        pid: u32,
+        session_id: u32,
+        peer: String,
+        settings: StreamSettings,
+    ) -> Result<Self, UserViewerOpenFailure>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::open_stream_checked(stream, pid, session_id, peer, settings, None).await
+    }
+
+    async fn open_stream_checked<S>(
+        mut stream: S,
+        pid: u32,
+        session_id: u32,
+        peer: String,
+        settings: StreamSettings,
+        expected_service: Option<(&str, u32)>,
+    ) -> Result<Self, UserViewerOpenFailure>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let hello = ControlMessage::Hello {
+            role: PipeRole::UserViewer,
+            pid,
+            session_id,
+            protocol_version: IPC_VERSION,
+        };
+        write_control_with_timeout(&mut stream, &hello, WRITE_TIMEOUT)
+            .await
+            .map_err(|err| UserViewerOpenFailure {
+                issue: Some(StreamIssue::Connection),
+                message: err.to_string(),
+                retryable: true,
+            })?;
+
+        let mut reader = FrameReader::new();
+        let welcome = tokio::time::timeout(HANDSHAKE_TIMEOUT, reader.read_control(&mut stream))
+            .await
+            .map_err(|_| UserViewerOpenFailure {
+                issue: Some(StreamIssue::Connection),
+                message: "viewer pipe Welcome timed out".to_owned(),
+                retryable: true,
+            })?
+            .map_err(|err| UserViewerOpenFailure {
+                issue: Some(StreamIssue::Connection),
+                message: err.to_string(),
+                retryable: true,
+            })?;
+        match welcome {
+            ControlMessage::Welcome {
+                service_name,
+                service_pid,
+                protocol_version,
+                ..
+            } if protocol_version == IPC_VERSION => {
+                if let Some((expected_name, expected_pid)) = expected_service
+                    && (service_name != expected_name || service_pid != expected_pid)
+                {
+                    return Err(UserViewerOpenFailure {
+                        issue: Some(StreamIssue::Denied),
+                        message: format!(
+                            "viewer pipe Welcome identity mismatch: got ({service_name}, pid={service_pid}), expected ({expected_name}, pid={expected_pid})"
+                        ),
+                        retryable: false,
+                    });
+                }
+            }
+            ControlMessage::Shutdown { reason } => {
+                return Err(UserViewerOpenFailure {
+                    issue: Some(StreamIssue::Denied),
+                    message: reason.unwrap_or_else(|| "viewer pipe rejected".to_owned()),
+                    retryable: false,
+                });
+            }
+            other => {
+                return Err(UserViewerOpenFailure {
+                    issue: Some(StreamIssue::Connection),
+                    message: format!("unexpected handshake message: {other:?}"),
+                    retryable: false,
+                });
+            }
+        }
+
+        write_json_frame_with_timeout(
+            &mut stream,
+            &UserViewerClientMessage::Open { peer, settings },
+            WRITE_TIMEOUT,
+        )
+        .await
+        .map_err(|err| UserViewerOpenFailure {
+            issue: Some(StreamIssue::Connection),
+            message: err.to_string(),
+            retryable: true,
+        })?;
+
+        let first = tokio::time::timeout(CONTROL_RPC_TIMEOUT, reader.read_raw_frame(&mut stream))
+            .await
+            .map_err(|_| UserViewerOpenFailure {
+                issue: Some(StreamIssue::Connection),
+                message: "remote desktop stream open timed out".to_owned(),
+                retryable: true,
+            })?
+            .map_err(|err| UserViewerOpenFailure {
+                issue: Some(StreamIssue::Connection),
+                message: err.to_string(),
+                retryable: true,
+            })?;
+
+        if first.0 != FrameKind::ControlJson {
+            return Err(UserViewerOpenFailure {
+                issue: Some(StreamIssue::InvalidMedia),
+                message: "expected Opened control frame".to_owned(),
+                retryable: false,
+            });
+        }
+        let opened_msg: UserViewerServerMessage =
+            serde_json::from_slice(&first.1).map_err(|err| UserViewerOpenFailure {
+                issue: Some(StreamIssue::InvalidMedia),
+                message: err.to_string(),
+                retryable: false,
+            })?;
+        let info = match opened_msg {
+            UserViewerServerMessage::Opened { info } => *info,
+            UserViewerServerMessage::OpenFailed {
+                issue,
+                message,
+                retryable,
+            } => {
+                return Err(UserViewerOpenFailure {
+                    issue,
+                    message,
+                    retryable,
+                });
+            }
+            other => {
+                return Err(UserViewerOpenFailure {
+                    issue: Some(StreamIssue::InvalidMedia),
+                    message: format!("unexpected server response to Open: {other:?}"),
+                    retryable: false,
+                });
+            }
+        };
+
+        let (mut read_half, mut write_half) = tokio::io::split(stream);
+        let (in_tx, mut in_rx) = mpsc::channel::<ViewerClientOut>(128);
+        let video_inbox = ProxyMediaInbox::new(info.media_epoch);
+        let audio_inbox = ProxyAudioInbox::new();
+        let (route_tx, route_rx) = watch::channel(info.initial_route);
+        let cancel = CancellationToken::new();
+
+        let writer_cancel = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                let out = tokio::select! {
+                    biased;
+                    _ = writer_cancel.cancelled() => break,
+                    item = in_rx.recv() => match item {
+                        Some(out) => out,
+                        None => break,
+                    },
+                };
+                let is_close = matches!(out.msg, UserViewerClientMessage::Close);
+                let write_res =
+                    write_json_frame_with_timeout(&mut write_half, &out.msg, WRITE_TIMEOUT).await;
+                if write_res.is_ok()
+                    && let Some(flushed) = out.flushed
+                {
+                    let _ = flushed.send(());
+                }
+                if write_res.is_err() || is_close {
+                    break;
+                }
+            }
+            writer_cancel.cancel();
+        });
+
+        let reader_cancel = cancel.clone();
+        let reader_video = Arc::clone(&video_inbox);
+        let reader_audio = Arc::clone(&audio_inbox);
+        let reader_kf_tx = in_tx.clone();
+        let mut reader_media_epoch = info.media_epoch;
+        tokio::spawn(async move {
+            let mut reassembler = VideoFragmentReassembler::default();
+            loop {
+                let raw = tokio::select! {
+                    biased;
+                    _ = reader_cancel.cancelled() => break,
+                    res = reader.read_raw_frame(&mut read_half) => match res {
+                        Ok(frame) => frame,
+                        Err(err) => {
+                            reader_video.push_terminal_err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                err.to_string(),
+                            ));
+                            break;
+                        }
+                    },
+                };
+                match raw {
+                    (FrameKind::ControlJson, payload) => {
+                        let Ok(msg) = serde_json::from_slice::<UserViewerServerMessage>(&payload)
+                        else {
+                            continue;
+                        };
+                        let ok = match msg {
+                            UserViewerServerMessage::EpochReset {
+                                media_epoch,
+                                reason,
+                                codec,
+                                backend,
+                                width,
+                                height,
+                            } => {
+                                reader_media_epoch = media_epoch;
+                                reassembler = VideoFragmentReassembler::default();
+                                reader_video.push_epoch_reset(
+                                    media_epoch,
+                                    ViewerMediaEvent::EpochReset {
+                                        media_epoch,
+                                        reason,
+                                        codec,
+                                        backend,
+                                        width,
+                                        height,
+                                    },
+                                )
+                            }
+                            UserViewerServerMessage::SequenceGap {
+                                media_epoch,
+                                expected,
+                                got,
+                            } => reader_video.push_reliable(ViewerMediaEvent::SequenceGap {
+                                media_epoch,
+                                expected,
+                                got,
+                            }),
+                            UserViewerServerMessage::DisplaysUpdated {
+                                displays,
+                                active_display_id,
+                                mode_notice,
+                            } => reader_video.push_reliable(ViewerMediaEvent::DisplaysUpdated {
+                                displays,
+                                active_display_id,
+                                mode_notice,
+                            }),
+                            UserViewerServerMessage::CtrlAltDelResult { outcome, detail } => {
+                                reader_video.push_reliable(ViewerMediaEvent::CtrlAltDelResult {
+                                    outcome,
+                                    detail,
+                                })
+                            }
+                            UserViewerServerMessage::AudioEpochReset {
+                                audio_epoch,
+                                reason,
+                            } => reader_audio.push_reliable(ViewerAudioEvent::EpochReset {
+                                audio_epoch,
+                                reason,
+                            }),
+                            UserViewerServerMessage::AudioStateChanged { state, host_muted } => {
+                                reader_audio.push_reliable(ViewerAudioEvent::StateChanged {
+                                    state,
+                                    host_muted,
+                                })
+                            }
+                            UserViewerServerMessage::RouteUpdated { kind, rtt_ms } => {
+                                let _ = route_tx.send(kind.map(|k| (k, rtt_ms)));
+                                true
+                            }
+                            UserViewerServerMessage::Closed { reason } => {
+                                reader_video.push_terminal_err(io::Error::new(
+                                    io::ErrorKind::ConnectionReset,
+                                    reason.unwrap_or_else(|| "stream closed".to_owned()),
+                                ));
+                                break;
+                            }
+                            UserViewerServerMessage::Opened { .. }
+                            | UserViewerServerMessage::OpenFailed { .. } => true,
+                        };
+                        if !ok {
+                            break;
+                        }
+                    }
+                    (FrameKind::BinaryPayload, payload) => {
+                        let Some((&tag, body)) = payload.split_first() else {
+                            continue;
+                        };
+                        let Ok(channel) = BinaryChannelKind::try_from(tag) else {
+                            continue;
+                        };
+                        match channel {
+                            BinaryChannelKind::VideoFrame => {
+                                if let Ok(Some(assembled)) = reassembler.push(body)
+                                    && assembled.stream_id >= reader_media_epoch
+                                {
+                                    if reader_video.push_video(assembled.stream_id, assembled.frame)
+                                    {
+                                        let _ = reader_kf_tx.try_send(ViewerClientOut {
+                                            msg: UserViewerClientMessage::RequestKeyframe {
+                                                media_epoch: assembled.stream_id,
+                                                reason: KeyframeReason::SequenceGap,
+                                            },
+                                            flushed: None,
+                                        });
+                                    }
+                                }
+                            }
+                            BinaryChannelKind::AudioFrame => {
+                                if let Ok(decoded) = decode_audio_frame(body) {
+                                    reader_audio.push_frame(decoded.stream_id, decoded.frame);
+                                }
+                            }
+                            BinaryChannelKind::CursorUpdate => {
+                                if let Ok(decoded) = decode_cursor_update(body) {
+                                    reader_video.push_cursor(decoded.update);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            reader_video.close();
+            reader_audio.close();
+            reader_cancel.cancel();
+        });
+
+        let video = ProxyViewerVideo {
+            inbox: video_inbox,
+            current_epoch: Arc::new(AtomicU64::new(info.media_epoch)),
+        };
+        let audio = ProxyAudioReceiver {
+            inbox: audio_inbox,
+            active_epoch: Arc::new(AtomicU64::new(info.audio_epoch)),
+            host_state: Arc::new(Mutex::new(info.audio_state)),
+            host_muted: Arc::new(AtomicBool::new(info.host_muted)),
+        };
+        let input = ProxyViewerInput { tx: in_tx, cancel };
+
+        Ok(Self {
+            info,
+            video,
+            input,
+            audio,
+            route_rx,
+        })
+    }
+
+    /// Opens a dedicated Conn #2 viewer session over the Windows User Pipe
+    /// after authenticating the pipe server's OS PID against SCM.
+    #[cfg(windows)]
+    pub async fn open_named_pipe(
+        pipe_name: &str,
+        service_name: &str,
+        peer: String,
+        settings: StreamSettings,
+    ) -> Result<Self, UserViewerOpenFailure> {
+        let status = super::scm::query_service_process_status(service_name);
+        let Some(expected_pid) = status.service_pid() else {
+            return Err(UserViewerOpenFailure {
+                issue: Some(StreamIssue::Connection),
+                message: format!(
+                    "service {service_name} is not active in SCM ({status:?}); refusing unauthenticated viewer pipe"
+                ),
+                retryable: true,
+            });
+        };
+        let pipe = super::ipc::connect_authenticated_service_pipe_with_retry(
+            pipe_name,
+            expected_pid,
+            Duration::from_secs(3),
+        )
+        .await
+        .map_err(|err| UserViewerOpenFailure {
+            issue: Some(StreamIssue::Connection),
+            message: err.to_string(),
+            retryable: true,
+        })?;
+        let post_open_status = super::scm::query_service_process_status(service_name);
+        if post_open_status.service_pid() != Some(expected_pid) {
+            return Err(UserViewerOpenFailure {
+                issue: Some(StreamIssue::Connection),
+                message: format!(
+                    "service {service_name} state changed during viewer pipe connect (expected Running pid={expected_pid}, now {post_open_status:?})"
+                ),
+                retryable: true,
+            });
+        }
+        let pid = std::process::id();
+        let session_id = current_windows_session_id().unwrap_or(0);
+        Self::open_stream_checked(
+            pipe,
+            pid,
+            session_id,
+            peer,
+            settings,
+            Some((service_name, expected_pid)),
+        )
+        .await
+    }
+
+    pub fn info(&self) -> &UserViewerOpenInfo {
+        &self.info
+    }
+
+    pub fn into_parts(
+        self,
+    ) -> (
+        ProxyViewerVideo,
+        ProxyViewerInput,
+        ProxyAudioReceiver,
+        watch::Receiver<Option<(MemberPathKind, Option<u64>)>>,
+    ) {
+        (self.video, self.input, self.audio, self.route_rx)
+    }
+}
+
+#[cfg(windows)]
+fn current_windows_session_id() -> Option<u32> {
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let mut session_id = 0u32;
+    let ok = unsafe { ProcessIdToSessionId(std::process::id(), &mut session_id) }.is_ok();
+    ok.then_some(session_id)
+}

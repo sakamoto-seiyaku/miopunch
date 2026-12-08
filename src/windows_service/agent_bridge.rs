@@ -393,6 +393,7 @@ pub struct AgentBridgeHub {
     active_stream: Mutex<Option<ActiveStreamBridge>>,
     desktop_input: Arc<AgentDesktopInputState>,
     data_dir: Mutex<Option<std::path::PathBuf>>,
+    host_mute_lock: Mutex<()>,
     host_mute_enabled: AtomicBool,
     audio_exclude_pid: Mutex<Option<u32>>,
     sas_dispatcher: Arc<dyn SasDispatcher>,
@@ -410,6 +411,7 @@ impl AgentBridgeHub {
             active_stream: Mutex::new(None),
             desktop_input: Arc::new(AgentDesktopInputState::default()),
             data_dir: Mutex::new(None),
+            host_mute_lock: Mutex::new(()),
             // Default to enabled when unset, matching `docs/specs/services/stream.md`.
             host_mute_enabled: AtomicBool::new(true),
             audio_exclude_pid: Mutex::new(None),
@@ -423,6 +425,7 @@ impl AgentBridgeHub {
     /// (defaulting to `true` when unset) and remembers `data_dir` so future
     /// stream starts pick up persisted preference updates.
     pub fn load_host_mute_pref_from_data_dir(&self, data_dir: &std::path::Path) -> bool {
+        let _guard = self.host_mute_lock.lock().unwrap_or_else(|e| e.into_inner());
         *self.data_dir.lock().unwrap() = Some(data_dir.to_path_buf());
         let enabled = ViewerPrefsStore::open(data_dir.to_path_buf())
             .current()
@@ -431,20 +434,51 @@ impl AgentBridgeHub {
         enabled
     }
 
-    fn current_host_mute_enabled(&self) -> bool {
+    /// Returns the currently cached host auto-mute preference.
+    pub fn host_mute_enabled(&self) -> bool {
+        self.host_mute_enabled.load(Ordering::Acquire)
+    }
+
+    /// Persists `host_mute_enabled` into `data_dir` and propagates the change
+    /// live to any attached Session N Desktop Agent. Serialized behind
+    /// `host_mute_lock` so concurrent updates cannot reorder disk vs live state.
+    pub fn save_host_mute_pref(&self, data_dir: &std::path::Path, enabled: bool) -> io::Result<()> {
+        let _guard = self.host_mute_lock.lock().unwrap_or_else(|e| e.into_inner());
+        *self.data_dir.lock().unwrap() = Some(data_dir.to_path_buf());
+        let store = ViewerPrefsStore::open(data_dir.to_path_buf());
+        store.update(|prefs| prefs.host_mute_enabled = enabled)?;
+        self.set_host_mute_enabled(enabled);
+        Ok(())
+    }
+
+    fn current_host_mute_enabled_locked(&self) -> bool {
         if let Some(dir) = self.data_dir.lock().unwrap().clone() {
             let enabled = ViewerPrefsStore::open(dir).current().host_mute_enabled;
-            let prev = self.host_mute_enabled.swap(enabled, Ordering::AcqRel);
-            if prev != enabled
-                && let Some(egress) = self.active_egress()
-            {
-                egress.send_p0_control(ControlMessage::StreamHostMuteChanged {
-                    host_mute_enabled: enabled,
-                });
-            }
+            self.host_mute_enabled.store(enabled, Ordering::Release);
             return enabled;
         }
         self.host_mute_enabled.load(Ordering::Acquire)
+    }
+
+    fn publish_initial_host_mute(&self, egress: &PriorityEgressTx) {
+        let _guard = self.host_mute_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let host_mute_enabled = self.current_host_mute_enabled_locked();
+        egress.send_p0_control(ControlMessage::StreamHostMuteChanged { host_mute_enabled });
+    }
+
+    fn send_stream_start_serialized(
+        &self,
+        egress: &PriorityEgressTx,
+        stream_id: u64,
+        settings: StreamSettings,
+    ) -> bool {
+        let _guard = self.host_mute_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let host_mute_enabled = self.current_host_mute_enabled_locked();
+        egress.send_p0_control(ControlMessage::StreamStart {
+            stream_id,
+            settings,
+            host_mute_enabled,
+        })
     }
 
     pub fn sas_dispatcher(&self) -> Arc<dyn SasDispatcher> {
@@ -660,8 +694,7 @@ impl AgentBridgeHub {
         egress_tx.send_p0_control(ControlMessage::DesktopInputCapture {
             enabled: capture_enabled,
         });
-        let host_mute_enabled = self.current_host_mute_enabled();
-        egress_tx.send_p0_control(ControlMessage::StreamHostMuteChanged { host_mute_enabled });
+        self.publish_initial_host_mute(&egress_tx);
         let exclude_pid = *self.audio_exclude_pid.lock().unwrap();
         egress_tx.send_p0_control(ControlMessage::StreamAudioExcludePid { pid: exclude_pid });
 
@@ -1123,7 +1156,6 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
             let stream_id = self.hub.next_stream_id.fetch_add(1, Ordering::Relaxed);
             let mut initial_settings = session.initial_settings();
             initial_settings.codec = codec;
-            let host_mute_enabled = self.hub.current_host_mute_enabled();
 
             let (ready_tx, ready_rx) = oneshot::channel();
             let (frames_tx, frames_rx) =
@@ -1156,11 +1188,10 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
                 });
             }
 
-            if !egress.send_p0_control(ControlMessage::StreamStart {
-                stream_id,
-                settings: initial_settings,
-                host_mute_enabled,
-            }) {
+            if !self
+                .hub
+                .send_stream_start_serialized(&egress, stream_id, initial_settings)
+            {
                 self.cleanup_stream(stream_id);
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
@@ -1717,6 +1748,60 @@ pub struct ServiceClientCoordinator {
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
+/// Installs `AgentDesktopHost`, restores `DesktopStreamHost`, binds the
+/// disconnect force-release callback, and spawns `run_stream_suspension_coordinator`
+/// for a Session 0 `NativeClient`.
+#[cfg(windows)]
+pub async fn attach_service_client_subsystems(
+    client: &Arc<crate::native_client::NativeClient>,
+    hub: &Arc<AgentBridgeHub>,
+    leases: LeaseRegistry,
+    cancel: CancellationToken,
+    data_dir: &std::path::Path,
+) -> tokio::task::JoinHandle<()> {
+    // Install AgentDesktopHost with drag_host = None (UserCompanion drag
+    // host attaches later in T5 via NativeDesktopInput::set_drag_host).
+    let captured = Arc::new(CaptureQueue::default());
+    hub.bind_capture_queue(Arc::clone(&captured));
+    let input_host = hub.desktop_input_host();
+    if let Err(err) = client
+        .install_desktop_input_with_hosts(captured, input_host, None)
+        .await
+    {
+        warn!(%err, "failed to install AgentDesktopHost on Session 0 NativeClient");
+    }
+
+    // Hold only a Weak<NativeClient> in the hub callback so shutdown
+    // can cleanly Arc::try_unwrap and execute full NativeClient::close().await on SCM STOP.
+    let disconnect_client = Arc::downgrade(client);
+    hub.set_on_agent_disconnect(Arc::new(move || {
+        if let Some(client) = disconnect_client.upgrade() {
+            let _ = client.force_release_desktop_input();
+        }
+    }));
+
+    let stream_host = hub.desktop_stream_host();
+    match client.restore_desktop_stream_host(stream_host).await {
+        Ok(restored) => {
+            info!(
+                restored,
+                data_dir = %data_dir.display(),
+                "Session 0 NativeClient unattended DesktopStream host ready"
+            );
+        }
+        Err(err) => {
+            warn!(%err, "failed to restore unattended DesktopStream host on Session 0 NativeClient");
+        }
+    }
+
+    let desktop_input = Arc::clone(&client.runtime().desktop_input);
+    tokio::spawn(run_stream_suspension_coordinator(
+        leases,
+        desktop_input,
+        cancel,
+    ))
+}
+
 #[cfg(windows)]
 impl ServiceClientCoordinator {
     /// Starts unattended hosting in Session 0 if `data_dir` contains an
@@ -1755,11 +1840,12 @@ impl ServiceClientCoordinator {
             });
         }
 
-        let host_lease = match crate::client_host::HostLease::acquire(data_dir) {
+        let node_dir = super::config::ServiceConfig::canonical_node_dir(data_dir);
+        let host_lease = match crate::client_host::HostLease::acquire(&node_dir) {
             Ok(lease) => lease,
             Err(err) => {
                 warn!(
-                    data_dir = %data_dir.display(),
+                    data_dir = %node_dir.display(),
                     %err,
                     "failed to acquire HostLease in Session 0 Service; unattended NativeClient idle"
                 );
@@ -1786,57 +1872,27 @@ impl ServiceClientCoordinator {
                     %err,
                     "NativeClient node not yet initialized in data_dir; unattended hosting idle"
                 );
+                drop(host_lease);
                 return Ok(Self {
                     hub,
                     shutdown: task_cancel,
                     client: None,
-                    _lease: Some(host_lease),
+                    _lease: None,
                     tasks,
                 });
             }
         };
 
-        // Install AgentDesktopHost with drag_host = None (UserCompanion drag
-        // host attaches later in T5 via NativeDesktopInput::set_drag_host).
-        let captured = Arc::new(CaptureQueue::default());
-        hub.bind_capture_queue(Arc::clone(&captured));
-        let input_host = hub.desktop_input_host();
-        if let Err(err) = client
-            .install_desktop_input_with_hosts(captured, input_host, None)
-            .await
-        {
-            warn!(%err, "failed to install AgentDesktopHost on Session 0 NativeClient");
-        }
-
-        // Hold only a Weak<NativeClient> in the hub callback so ServiceClientCoordinator::shutdown
-        // can cleanly Arc::try_unwrap and execute full NativeClient::close().await on SCM STOP.
-        let disconnect_client = Arc::downgrade(&client);
-        hub.set_on_agent_disconnect(Arc::new(move || {
-            if let Some(client) = disconnect_client.upgrade() {
-                let _ = client.force_release_desktop_input();
-            }
-        }));
-
-        let stream_host = hub.desktop_stream_host();
-        match client.restore_desktop_stream_host(stream_host).await {
-            Ok(restored) => {
-                info!(
-                    restored,
-                    data_dir = %host_lease.directory().display(),
-                    "Session 0 NativeClient unattended DesktopStream host ready"
-                );
-            }
-            Err(err) => {
-                warn!(%err, "failed to restore unattended DesktopStream host on Session 0 NativeClient");
-            }
-        }
-
-        let desktop_input = Arc::clone(&client.runtime().desktop_input);
-        tasks.push(tokio::spawn(run_stream_suspension_coordinator(
-            leases,
-            desktop_input,
-            task_cancel.child_token(),
-        )));
+        tasks.push(
+            attach_service_client_subsystems(
+                &client,
+                &hub,
+                leases,
+                task_cancel.child_token(),
+                host_lease.directory(),
+            )
+            .await,
+        );
 
         Ok(Self {
             hub,
@@ -1845,6 +1901,11 @@ impl ServiceClientCoordinator {
             _lease: Some(host_lease),
             tasks,
         })
+    }
+
+    /// Returns a cloned handle to the active Session 0 `NativeClient`, if initialized.
+    pub fn client(&self) -> Option<Arc<crate::native_client::NativeClient>> {
+        self.client.clone()
     }
 
     pub async fn shutdown(mut self) {
@@ -2028,12 +2089,7 @@ impl AgentBridgeHub {
             }
         }
 
-        let host_mute_enabled = self.current_host_mute_enabled();
-        if !egress.send_p0_control(ControlMessage::StreamStart {
-            stream_id,
-            settings,
-            host_mute_enabled,
-        }) {
+        if !self.send_stream_start_serialized(&egress, stream_id, settings) {
             self.cleanup_stream(stream_id);
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,

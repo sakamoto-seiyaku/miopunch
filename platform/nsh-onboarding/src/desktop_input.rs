@@ -79,6 +79,86 @@ impl Action {
             }
         }
     }
+
+    #[cfg(any(windows, test))]
+    pub(crate) async fn run_via_service(
+        self,
+        client: &miopunch_native_probe::windows_service::user_bridge::UserControlClient,
+    ) -> Result<(), ClientError> {
+        use miopunch_native_probe::windows_service::user_protocol::{
+            UserControlRequest, UserControlResponse,
+        };
+        match self {
+            Self::Enable(enabled) => {
+                match client
+                    .call(UserControlRequest::SetDesktopInputEnabled { enabled })
+                    .await
+                    .map_err(|e| ClientError::from(e.to_string()))?
+                {
+                    UserControlResponse::Ok => Ok(()),
+                    UserControlResponse::Error { message } => Err(message.into()),
+                    _ => Err("后台服务返回了意外的键鼠响应".into()),
+                }
+            }
+            Self::ForceRelease => {
+                let _ = client.try_force_release_desktop_input();
+                Ok(())
+            }
+            Self::Arrange { peer, edge, offset } => {
+                match client
+                    .call(UserControlRequest::ArrangeDesktopInput { peer, edge, offset })
+                    .await
+                    .map_err(|e| ClientError::from(e.to_string()))?
+                {
+                    UserControlResponse::Ok => Ok(()),
+                    UserControlResponse::Error { message } => Err(message.into()),
+                    _ => Err("后台服务返回了意外的键鼠响应".into()),
+                }
+            }
+            Self::Permit { peer, allowed } => {
+                match client
+                    .call(UserControlRequest::SetDesktopInputPermission { peer, allowed })
+                    .await
+                    .map_err(|e| ClientError::from(e.to_string()))?
+                {
+                    UserControlResponse::Ok => Ok(()),
+                    UserControlResponse::Error { message } => Err(message.into()),
+                    _ => Err("后台服务返回了意外的键鼠响应".into()),
+                }
+            }
+            Self::Refresh(peer) => {
+                let _ = client
+                    .call(UserControlRequest::RefreshDesktopInputDisplay { peer })
+                    .await;
+                Ok(())
+            }
+            Self::Save {
+                edit_session_id: _,
+                placements,
+                version,
+                done,
+            } => {
+                let rpc = client
+                    .call(UserControlRequest::SaveDesktopInputLayout {
+                        placements,
+                        version: version.map(|(rev, vk)| (rev, vk.to_string())),
+                    })
+                    .await
+                    .map_err(|e| e.to_string());
+                let result: Result<DesktopLayoutVersion, String> = match rpc {
+                    Ok(UserControlResponse::LayoutVersion { version: (rev, vk) }) => vk
+                        .parse()
+                        .map(|parsed| (rev, parsed))
+                        .map_err(|err: _| format!("invalid layout version key: {err}")),
+                    Ok(UserControlResponse::Error { message }) => Err(message),
+                    Ok(_) => Err("后台服务返回了意外的布局保存响应".into()),
+                    Err(err) => Err(err),
+                };
+                let _ = done.send(result.clone());
+                result.map(|_| ()).map_err(ClientError::from)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -110,6 +190,20 @@ impl ViewState {
         };
         next.sync_error_from(self);
         *self = next;
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn from_service_dto(
+        dto: &miopunch_native_probe::windows_service::user_protocol::DesktopInputStatusDto,
+        previous: &Self,
+    ) -> Self {
+        let mut next = Self {
+            input: dto.clone().into_status(),
+            error: None,
+            latest_error: None,
+        };
+        next.sync_error_from(previous);
+        next
     }
 
     #[cfg(test)]

@@ -30,6 +30,56 @@ use super::{
     },
     clamp_audio_volume_percent,
 };
+use crate::windows_service::user_bridge::ProxyAudioReceiver;
+
+/// Audio stream receiver abstraction supporting both standalone QUIC sessions
+/// and Session 0 User Pipe viewer proxy sessions.
+pub(super) enum ViewerAudioSource {
+    Direct(AudioStreamReceiver),
+    Proxy(ProxyAudioReceiver),
+}
+
+impl From<AudioStreamReceiver> for ViewerAudioSource {
+    fn from(rx: AudioStreamReceiver) -> Self {
+        Self::Direct(rx)
+    }
+}
+
+impl From<ProxyAudioReceiver> for ViewerAudioSource {
+    fn from(rx: ProxyAudioReceiver) -> Self {
+        Self::Proxy(rx)
+    }
+}
+
+impl ViewerAudioSource {
+    fn active_epoch(&self) -> u64 {
+        match self {
+            Self::Direct(rx) => rx.active_epoch(),
+            Self::Proxy(rx) => rx.active_epoch(),
+        }
+    }
+
+    fn host_state(&self) -> crate::desktop_stream_wire::AudioHostState {
+        match self {
+            Self::Direct(rx) => rx.host_state(),
+            Self::Proxy(rx) => rx.host_state(),
+        }
+    }
+
+    fn host_muted(&self) -> bool {
+        match self {
+            Self::Direct(rx) => rx.host_muted(),
+            Self::Proxy(rx) => rx.host_muted(),
+        }
+    }
+
+    async fn next_event(&mut self) -> std::io::Result<ViewerAudioEvent> {
+        match self {
+            Self::Direct(rx) => rx.next_event().await,
+            Self::Proxy(rx) => rx.next_event().await,
+        }
+    }
+}
 
 const AUDIO_EVENT_QUEUE_CAP: usize = 64;
 const OUTPUT_FIFO_MAX_SAMPLES: usize = 4 * AUDIO_FRAME_INTERLEAVED_SAMPLES;
@@ -172,11 +222,12 @@ impl Drop for ViewerAudioWorker {
 /// render thread for one desktop stream viewing attempt.
 pub(super) fn spawn_viewer_audio(
     backend: Arc<HwBackend>,
-    mut audio_rx: AudioStreamReceiver,
+    audio_rx: impl Into<ViewerAudioSource>,
     controls: ViewerAudioControls,
     status: PlaybackStatus,
     session_cancel: CancellationToken,
 ) -> ViewerAudioWorker {
+    let mut audio_rx = audio_rx.into();
     let audio_cancel = session_cancel.child_token();
     let initial_epoch = audio_rx.active_epoch();
     let initial_state = audio_rx.host_state();

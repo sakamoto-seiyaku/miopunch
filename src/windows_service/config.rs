@@ -95,6 +95,26 @@ impl ServiceConfig {
         )
     }
 
+    /// Canonical on-disk directory holding the service's single `NativeClient`
+    /// node identity. Both unattended startup (`ServiceClientCoordinator`) and
+    /// onboarding (`ServiceNodeHost`) resolve through this helper so a newly
+    /// onboarded service node always reopens cleanly across SCM restarts while
+    /// preserving any existing legacy flat identity directly under `data_dir`.
+    pub fn canonical_node_dir(data_dir: &Path) -> PathBuf {
+        let nested = data_dir.join("node");
+        if nested.exists() {
+            return nested;
+        }
+        let has_direct_identity = data_dir.join("node.key").is_file()
+            || data_dir.join("management.db").is_file()
+            || data_dir.join("identity.key").is_file();
+        if has_direct_identity {
+            data_dir.to_path_buf()
+        } else {
+            nested
+        }
+    }
+
     /// Deterministic local Named Pipe path for the Session N User companion.
     pub fn user_pipe_name(&self) -> String {
         format!(
@@ -107,7 +127,7 @@ impl ServiceConfig {
     pub fn pipe_name(&self, role: PipeRole) -> String {
         match role {
             PipeRole::Agent => self.agent_pipe_name(),
-            PipeRole::UserCompanion => self.user_pipe_name(),
+            PipeRole::UserCompanion | PipeRole::UserViewer => self.user_pipe_name(),
         }
     }
 

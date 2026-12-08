@@ -12,6 +12,7 @@ pub mod launch;
 #[cfg(any(windows, test))]
 mod links;
 mod node;
+pub use node::{RuntimeMode, WorkerOptions, configure_worker_options};
 #[cfg(any(windows, test))]
 mod shares;
 #[cfg(test)]
@@ -657,6 +658,8 @@ pub fn App() -> impl IntoElement {
     }
     #[cfg(windows)]
     keep_window_background(ui);
+    #[cfg(windows)]
+    let tray_service_mode = signal(false);
     element::set_interval(Duration::from_millis(300), move || {
         let next = ui
             .worker
@@ -666,9 +669,16 @@ pub fn App() -> impl IntoElement {
             .clone();
         if next != ui.state.get() {
             #[cfg(windows)]
-            if next.external_share != ui.state.with(|state| state.external_share) {
-                ui.tab.set(Tab::Share);
-                element::desktop::main_window().focus();
+            {
+                if next.external_share != ui.state.with(|state| state.external_share) {
+                    ui.tab.set(Tab::Share);
+                    element::desktop::main_window().focus();
+                }
+                let service_attached = next.runtime_mode.is_service_attached();
+                if service_attached != tray_service_mode.get() {
+                    tray_service_mode.set(service_attached);
+                    apply_tray_menu(ui, service_attached);
+                }
             }
             ui.state.set(next);
         }
@@ -704,7 +714,23 @@ pub fn App() -> impl IntoElement {
             view()
                 .p_5()
                 .gap_4()
-                .child(text("MioCube").text_size(px(32.0)))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(text("MioCube").text_size(px(32.0)))
+                        .child(
+                            view()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(6.0))
+                                .bg(move || theme().muted)
+                                .child(text(move || {
+                                    ui.state.with(|state| state.runtime_mode.badge_label())
+                                })),
+                        ),
+                )
                 .child(ui.screen_region())
                 .child(
                     text(move || {
@@ -746,9 +772,43 @@ pub fn App() -> impl IntoElement {
         .child(content)
 }
 
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TrayMenuAction {
+    Open,
+    StartService,
+    StopService,
+    Quit,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn tray_menu_descriptors(service_attached: bool) -> Vec<(&'static str, TrayMenuAction)> {
+    if service_attached {
+        vec![
+            ("打开 MioCube", TrayMenuAction::Open),
+            ("启动后台服务（需要管理员）", TrayMenuAction::StartService),
+            ("停止后台服务（需要管理员）", TrayMenuAction::StopService),
+            ("退出界面（保持后台服务运行）", TrayMenuAction::Quit),
+        ]
+    } else {
+        vec![
+            ("打开 MioCube", TrayMenuAction::Open),
+            ("退出 MioCube", TrayMenuAction::Quit),
+        ]
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn tray_menu_labels(service_attached: bool) -> Vec<&'static str> {
+    tray_menu_descriptors(service_attached)
+        .into_iter()
+        .map(|(label, _)| label)
+        .collect()
+}
+
 #[cfg(windows)]
 fn keep_window_background(ui: Ui) {
-    use element::desktop::{MenuItem, main_window, quit, set_tray, tray};
+    use element::desktop::main_window;
     use nsh_core::desktop::WindowAttributes;
 
     let window = main_window();
@@ -756,24 +816,47 @@ fn keep_window_background(ui: Ui) {
     attributes.close_on_press = Some(false);
     window.set(attributes);
     window.on_close_press(|_| main_window().hide());
-    set_tray(
-        tray()
-            .tooltip("MioCube")
-            .on_click(|_| main_window().focus())
-            .menu([
-                MenuItem::new("打开 MioCube").on_select(|| main_window().focus()),
-                MenuItem::new("退出 MioCube").on_select(move || {
-                    let (done, closed) = tokio::sync::oneshot::channel();
-                    ui.send(crate::node::Action::Quit(done));
+    let initial_service = ui.state.with_untracked(|state| state.runtime_mode.is_service_attached());
+    apply_tray_menu(ui, initial_service);
+}
+
+#[cfg(windows)]
+fn apply_tray_menu(ui: Ui, service_attached: bool) {
+    use element::desktop::{MenuItem, main_window, quit, set_tray, tray};
+
+    let items: Vec<MenuItem> = tray_menu_descriptors(service_attached)
+        .into_iter()
+        .map(|(label, action)| match action {
+            TrayMenuAction::Open => MenuItem::new(label).on_select(|| main_window().focus()),
+            TrayMenuAction::StartService => MenuItem::new(label)
+                .on_select(move || ui.send(crate::node::Action::ControlBackgroundService(true))),
+            TrayMenuAction::StopService => MenuItem::new(label)
+                .on_select(move || ui.send(crate::node::Action::ControlBackgroundService(false))),
+            TrayMenuAction::Quit => MenuItem::new(label).on_select(move || {
+                let (done, closed) = tokio::sync::oneshot::channel();
+                ui.send(crate::node::Action::Quit(done));
+                ui.owner.run(|| {
                     spawn(async move {
                         match closed.await {
                             Ok(Ok(())) => quit(),
                             Ok(Err(error)) => ui.message.set(error),
-                            Err(_) => ui.message.set("节点未能正常退出。".into()),
+                            Err(_) => ui.message.set("界面未能正常退出。".into()),
                         }
                     });
-                }),
-            ]),
+                });
+            }),
+        })
+        .collect();
+    let tooltip = if service_attached {
+        "MioCube（服务模式）"
+    } else {
+        "MioCube"
+    };
+    set_tray(
+        tray()
+            .tooltip(tooltip)
+            .on_click(|_| main_window().focus())
+            .menu(items),
     );
 }
 

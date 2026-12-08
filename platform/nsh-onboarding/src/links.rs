@@ -281,11 +281,12 @@ impl Snapshot {
     }
 
     pub(crate) fn diagnostic(&self, devices: &[node::Device]) -> LinkDiagnostic {
-        let log_name = self
-            .log_path
-            .as_ref()
-            .and_then(|path| path.file_name())
-            .map(|name| name.to_string_lossy().into_owned());
+        let log_name = self.log_path.as_ref().and_then(|path| {
+            let text = path.to_string_lossy();
+            text.rsplit(['/', '\\'])
+                .find(|segment| !segment.is_empty())
+                .map(ToOwned::to_owned)
+        });
         let mut latest_error = self.log_error.clone();
 
         let Some(current) = &self.current else {
@@ -447,6 +448,7 @@ pub(crate) struct Controller {
     tasks: JoinSet<()>,
     running: BTreeMap<EndpointId, (u64, AbortHandle)>,
     throughput_tasks: BTreeMap<EndpointId, (u64, Arc<NativeClient>, AbortHandle)>,
+    service_throughput_tasks: BTreeMap<EndpointId, (u64, AbortHandle)>,
     next_run_id: u64,
     snapshot_seq: Arc<tokio::sync::Mutex<u64>>,
 }
@@ -469,6 +471,7 @@ impl Controller {
             tasks: JoinSet::new(),
             running: BTreeMap::new(),
             throughput_tasks: BTreeMap::new(),
+            service_throughput_tasks: BTreeMap::new(),
             next_run_id: 0,
             snapshot_seq: Arc::new(tokio::sync::Mutex::new(0)),
         }
@@ -487,6 +490,267 @@ impl Controller {
         (*seq, current)
     }
 
+    pub(crate) fn new_service() -> Self {
+        Self {
+            log: None,
+            tasks: JoinSet::new(),
+            running: BTreeMap::new(),
+            throughput_tasks: BTreeMap::new(),
+            service_throughput_tasks: BTreeMap::new(),
+            next_run_id: 0,
+            snapshot_seq: Arc::new(tokio::sync::Mutex::new(0)),
+        }
+    }
+
+    pub(crate) fn set_service_log_status(
+        view: &mut Snapshot,
+        path: Option<PathBuf>,
+        log_error: Option<String>,
+    ) {
+        view.log_path = path;
+        if view.log_path.is_some() {
+            view.log_error = None;
+        } else if let Some(err) = log_error {
+            view.log_error = diagnostics::record_error(err);
+        }
+    }
+
+    pub(crate) fn start_service_ping(
+        &mut self,
+        control: miopunch_native_probe::windows_service::user_bridge::UserControlClient,
+        view: Arc<Mutex<node::Snapshot>>,
+        network: NetworkAnchor,
+        peer: EndpointId,
+    ) {
+        use miopunch_native_probe::windows_service::user_protocol::{
+            UserControlRequest, UserControlResponse,
+        };
+        let snapshot_seq = self.snapshot_seq.clone();
+        let peer_str = peer.to_string();
+        self.start_ping_with(
+            view,
+            network.clone(),
+            peer,
+            Duration::from_secs(1),
+            move || {
+                let control = control.clone();
+                let snapshot_seq = snapshot_seq.clone();
+                let peer_str = peer_str.clone();
+                let network = network.clone();
+                async move {
+                    let resp = control
+                        .call(UserControlRequest::PingMember { peer: peer_str })
+                        .await;
+                    let mut seq = snapshot_seq.lock().await;
+                    *seq += 1;
+                    match resp {
+                        Ok(UserControlResponse::PingResult { ping, links }) => {
+                            let parsed_ping = MemberPing::try_from(ping).unwrap_or(MemberPing {
+                                request_id: 0,
+                                network: network.clone(),
+                                session_id: None,
+                                acquisition: None,
+                                total_time: Duration::ZERO,
+                                response_time: None,
+                                failure: Some(
+                                    miopunch_native_probe::native_client::MemberPingFailure {
+                                        stage: MemberPingStage::Response,
+                                        reason: "解析测速结果失败".into(),
+                                    },
+                                ),
+                            });
+                            let parsed_links =
+                                MemberLinks::try_from(links).unwrap_or(MemberLinks {
+                                    network,
+                                    peers: Vec::new(),
+                                    member_data_relay_enabled: false,
+                                    member_data_relay_available: false,
+                                });
+                            (parsed_ping, *seq, parsed_links)
+                        }
+                        Ok(UserControlResponse::Error { message }) => (
+                            MemberPing {
+                                request_id: 0,
+                                network: network.clone(),
+                                session_id: None,
+                                acquisition: None,
+                                total_time: Duration::ZERO,
+                                response_time: None,
+                                failure: Some(
+                                    miopunch_native_probe::native_client::MemberPingFailure {
+                                        stage: MemberPingStage::Connect,
+                                        reason: message,
+                                    },
+                                ),
+                            },
+                            *seq,
+                            MemberLinks {
+                                network,
+                                peers: Vec::new(),
+                                member_data_relay_enabled: false,
+                                member_data_relay_available: false,
+                            },
+                        ),
+                        _ => (
+                            MemberPing {
+                                request_id: 0,
+                                network: network.clone(),
+                                session_id: None,
+                                acquisition: None,
+                                total_time: Duration::ZERO,
+                                response_time: None,
+                                failure: Some(
+                                    miopunch_native_probe::native_client::MemberPingFailure {
+                                        stage: MemberPingStage::Connect,
+                                        reason: "后台服务连接已断开".into(),
+                                    },
+                                ),
+                            },
+                            *seq,
+                            MemberLinks {
+                                network,
+                                peers: Vec::new(),
+                                member_data_relay_enabled: false,
+                                member_data_relay_available: false,
+                            },
+                        ),
+                    }
+                }
+            },
+        );
+    }
+
+    pub(crate) fn start_service_throughput(
+        &mut self,
+        control: miopunch_native_probe::windows_service::user_bridge::UserControlClient,
+        view: Arc<Mutex<node::Snapshot>>,
+        network: NetworkAnchor,
+        peer: EndpointId,
+        mode: LinkThroughputMode,
+    ) {
+        use miopunch_native_probe::windows_service::user_protocol::{
+            UserControlEvent, UserControlRequest, UserControlResponse,
+        };
+        let run_id = {
+            self.next_run_id = self.next_run_id.wrapping_add(1);
+            self.next_run_id
+        };
+        if !view
+            .lock()
+            .expect("onboarding view state")
+            .links
+            .begin_throughput(network.clone(), peer, run_id, mode)
+        {
+            return;
+        }
+        let mut events = control.subscribe_events();
+        let peer_str = peer.to_string();
+        let task_view = view.clone();
+        if let Some((_, old_handle)) = self.service_throughput_tasks.remove(&peer) {
+            old_handle.abort();
+        }
+        let handle = self.tasks.spawn(async move {
+            let started = control
+                .call(UserControlRequest::StartLinkThroughput {
+                    token: run_id,
+                    peer: peer_str.clone(),
+                    mode,
+                })
+                .await;
+            match started {
+                Ok(UserControlResponse::Ok) => {}
+                Ok(UserControlResponse::Error { .. }) | Ok(_) | Err(_) => {
+                    task_view
+                        .lock()
+                        .expect("onboarding view state")
+                        .links
+                        .finish_throughput(
+                            network,
+                            peer,
+                            run_id,
+                            LinkThroughputResult {
+                                mode,
+                                streams: 0,
+                                bytes: 0,
+                                elapsed_ms: 0,
+                                mb_per_sec: 0.0,
+                                mbps: 0.0,
+                                path_kind: None,
+                                rtt: None,
+                                lost_packets_delta: 0,
+                                path_switches: 0,
+                                stop_reason: LinkThroughputStopReason::Failed,
+                                failure: Some(LinkThroughputFailure::NotConnected),
+                                detail: None,
+                            },
+                        );
+                    return;
+                }
+            }
+            loop {
+                match events.recv().await {
+                    Ok(UserControlEvent::ThroughputSample {
+                        token: ev_id,
+                        sample,
+                        ..
+                    }) if ev_id == run_id => {
+                        let parsed = LinkThroughputSample::from(sample);
+                        if !task_view
+                            .lock()
+                            .expect("onboarding view state")
+                            .links
+                            .update_throughput(network.clone(), peer, run_id, parsed)
+                        {
+                            return;
+                        }
+                    }
+                    Ok(UserControlEvent::ThroughputFinished {
+                        token: ev_id,
+                        result,
+                        ..
+                    }) if ev_id == run_id => {
+                        let parsed = LinkThroughputResult::from(result);
+                        task_view
+                            .lock()
+                            .expect("onboarding view state")
+                            .links
+                            .finish_throughput(network, peer, run_id, parsed);
+                        return;
+                    }
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
+        self.service_throughput_tasks.insert(peer, (run_id, handle));
+    }
+
+    pub(crate) async fn stop_service_throughput(
+        &mut self,
+        control: &miopunch_native_probe::windows_service::user_bridge::UserControlClient,
+        view: &Mutex<node::Snapshot>,
+        network: NetworkAnchor,
+        peer: EndpointId,
+    ) {
+        use miopunch_native_probe::windows_service::user_protocol::UserControlRequest;
+        if let Some((_, handle)) = self.service_throughput_tasks.remove(&peer) {
+            handle.abort();
+        }
+        if view
+            .lock()
+            .expect("onboarding view state")
+            .links
+            .cancel_throughput(network, peer)
+        {
+            let _ = control
+                .call(UserControlRequest::StopLinkThroughput {
+                    peer: peer.to_string(),
+                })
+                .await;
+        }
+    }
+
     #[cfg(test)]
     fn new_without_log() -> Self {
         Self {
@@ -494,6 +758,7 @@ impl Controller {
             tasks: JoinSet::new(),
             running: BTreeMap::new(),
             throughput_tasks: BTreeMap::new(),
+            service_throughput_tasks: BTreeMap::new(),
             next_run_id: 0,
             snapshot_seq: Arc::new(tokio::sync::Mutex::new(0)),
         }
@@ -520,6 +785,13 @@ impl Controller {
             let active = view.throughput_run_id(*peer) == Some(*run_id);
             if !active {
                 client.stop_link_throughput(*peer);
+                handle.abort();
+            }
+            active
+        });
+        self.service_throughput_tasks.retain(|peer, (run_id, handle)| {
+            let active = view.throughput_run_id(*peer) == Some(*run_id);
+            if !active {
                 handle.abort();
             }
             active
@@ -696,14 +968,15 @@ impl Controller {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) async fn stop_probes(&mut self) {
         self.tasks.shutdown().await;
         self.running.clear();
         self.throughput_tasks.clear();
+        self.service_throughput_tasks.clear();
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn finish_log(&mut self) {
         if let Some(log) = self.log.take() {
             let _ = log.finish();

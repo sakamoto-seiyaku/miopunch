@@ -20,20 +20,204 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::native_client::{ClientError, NativeClient};
+use crate::{
+    native_client::{ClientError, NativeClient},
+    path_selection::MemberPathKind,
+    windows_service::user_bridge::{
+        ProxyViewerInput, ProxyViewerVideo, UserViewerClient, UserViewerOpenFailure,
+    },
+};
 
 use super::{
     Codec, DisplayTopology, Frame, HostDisplayMode, KeyframeReason, PlaybackStatus, StreamIssue,
-    StreamSettings, Viewer, ViewerEvent,
-    ViewerMediaEvent, ViewerPhase, interrupted, retry_open,
+    StreamSettings, Viewer, ViewerEvent, ViewerInput, ViewerMediaEvent, ViewerPhase, ViewerVideo,
+    interrupted, retry_open,
     viewer_input::HeldControls,
     viewer_prefs::{ViewerPrefs, ViewerPrefsStore},
-    windows_audio_player::{self, ViewerAudioControls},
+    windows_audio_player::{self, ViewerAudioControls, ViewerAudioSource},
     windows_evidence::{
         DecodePoint, Sample, Timeline, attempt_directory, hardware_session, micros, write_json,
     },
     windows_view::{BgraFrame, ViewerWindow, WindowSignal},
 };
+
+#[derive(Clone, Copy)]
+enum ViewerOpenSource<'a> {
+    Direct(&'a NativeClient),
+    ServicePipe {
+        pipe_name: &'a str,
+        service_name: &'a str,
+    },
+}
+
+enum ActiveViewer {
+    Direct(Viewer),
+    Proxy(UserViewerClient),
+}
+
+enum ActiveViewerVideo {
+    Direct(ViewerVideo),
+    Proxy(ProxyViewerVideo),
+}
+
+enum ActiveViewerInput {
+    Direct(ViewerInput),
+    Proxy(ProxyViewerInput),
+}
+
+enum RouteMonitor {
+    Direct(Option<iroh::endpoint::MemberConnection>),
+    Proxy(watch::Receiver<Option<(MemberPathKind, Option<u64>)>>),
+}
+
+impl ActiveViewer {
+    fn encoder_backend(&self) -> Option<crate::desktop_stream_wire::EncoderBackend> {
+        match self {
+            Self::Direct(v) => v.encoder_backend(),
+            Self::Proxy(p) => p.info().encoder_backend,
+        }
+    }
+
+    fn displays(&self) -> &DisplayTopology {
+        match self {
+            Self::Direct(v) => v.displays(),
+            Self::Proxy(p) => &p.info().displays,
+        }
+    }
+
+    fn media_epoch(&self) -> u64 {
+        match self {
+            Self::Direct(v) => v.media_epoch(),
+            Self::Proxy(p) => p.info().media_epoch,
+        }
+    }
+
+    fn frame_size(&self) -> (u32, u32) {
+        match self {
+            Self::Direct(v) => v.frame_size(),
+            Self::Proxy(p) => p.info().frame_size,
+        }
+    }
+
+    fn direct_transport(&self) -> Option<crate::native_member_services::ServiceTransport> {
+        match self {
+            Self::Direct(v) => Some(v.transport.clone()),
+            Self::Proxy(_) => None,
+        }
+    }
+
+    fn into_parts(
+        self,
+    ) -> (
+        ActiveViewerVideo,
+        ActiveViewerInput,
+        ViewerAudioSource,
+        RouteMonitor,
+    ) {
+        match self {
+            Self::Direct(v) => {
+                let conn = v.transport.member_connection();
+                let (video, input, audio) = v.into_parts_with_audio();
+                (
+                    ActiveViewerVideo::Direct(video),
+                    ActiveViewerInput::Direct(input),
+                    ViewerAudioSource::Direct(audio),
+                    RouteMonitor::Direct(conn),
+                )
+            }
+            Self::Proxy(p) => {
+                let (video, input, audio, route_rx) = p.into_parts();
+                (
+                    ActiveViewerVideo::Proxy(video),
+                    ActiveViewerInput::Proxy(input),
+                    ViewerAudioSource::Proxy(audio),
+                    RouteMonitor::Proxy(route_rx),
+                )
+            }
+        }
+    }
+}
+
+impl ActiveViewerVideo {
+    async fn next_event(&mut self) -> io::Result<ViewerMediaEvent> {
+        match self {
+            Self::Direct(v) => v.next_event().await,
+            Self::Proxy(p) => p.next_event().await,
+        }
+    }
+}
+
+impl ActiveViewerInput {
+    async fn send(&mut self, event: ViewerEvent) -> io::Result<()> {
+        match self {
+            Self::Direct(i) => i.send(event).await,
+            Self::Proxy(p) => p.send(event).await,
+        }
+    }
+
+    async fn update_settings(&mut self, settings: StreamSettings) -> io::Result<()> {
+        match self {
+            Self::Direct(i) => i.update_settings(settings).await,
+            Self::Proxy(p) => p.update_settings(settings).await,
+        }
+    }
+
+    async fn set_audio_enabled(&mut self, enabled: bool) -> io::Result<()> {
+        match self {
+            Self::Direct(i) => i.set_audio_enabled(enabled).await,
+            Self::Proxy(p) => p.set_audio_enabled(enabled).await,
+        }
+    }
+
+    async fn request_keyframe(
+        &mut self,
+        media_epoch: u64,
+        reason: KeyframeReason,
+    ) -> io::Result<()> {
+        match self {
+            Self::Direct(i) => i.request_keyframe(media_epoch, reason).await,
+            Self::Proxy(p) => p.request_keyframe(media_epoch, reason).await,
+        }
+    }
+
+    async fn release_and_finish(&mut self, held: &HeldControls) -> io::Result<()> {
+        match self {
+            Self::Direct(i) => i.release_and_finish(held).await,
+            Self::Proxy(p) => p.release_and_finish(held).await,
+        }
+    }
+}
+
+fn proxy_open_failure_to_client_error(err: UserViewerOpenFailure) -> ClientError {
+    match err.issue {
+        Some(StreamIssue::Denied) => {
+            Box::new(super::RemoteIssue(StreamIssue::Denied, "desktop stream denied"))
+        }
+        Some(StreamIssue::Busy) => {
+            Box::new(super::RemoteIssue(StreamIssue::Busy, "desktop stream busy"))
+        }
+        Some(StreamIssue::Interrupted) => Box::new(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            err.message,
+        )),
+        Some(StreamIssue::Hardware) => Box::new(super::RemoteIssue(
+            StreamIssue::Hardware,
+            "desktop stream hardware unavailable",
+        )),
+        Some(StreamIssue::InvalidMedia) => Box::new(super::RemoteIssue(
+            StreamIssue::InvalidMedia,
+            "invalid desktop stream media",
+        )),
+        _ => Box::new(io::Error::new(
+            if err.retryable {
+                io::ErrorKind::ConnectionReset
+            } else {
+                io::ErrorKind::Other
+            },
+            err.message,
+        )),
+    }
+}
 
 const RECOVERY_BUDGET: Duration = Duration::from_secs(8);
 const CONTROL_BUDGET: Duration = Duration::from_millis(600);
@@ -124,7 +308,7 @@ pub async fn play_windows_view<P: WindowsVideoPresenter>(
     });
     let stop = CancellationToken::new();
     play(
-        client,
+        ViewerOpenSource::Direct(client),
         target,
         prefs_store,
         stop,
@@ -154,7 +338,7 @@ pub(super) async fn play_windows_view_with_audio<P: WindowsVideoPresenter>(
     });
     let stop = CancellationToken::new();
     play(
-        client,
+        ViewerOpenSource::Direct(client),
         sender,
         prefs_store,
         stop,
@@ -172,6 +356,58 @@ pub(super) async fn play_windows_view_with_audio<P: WindowsVideoPresenter>(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn play_product<P: WindowsVideoPresenter>(
     client: &NativeClient,
+    target: EndpointAddr,
+    prefs_store: ViewerPrefsStore,
+    stop: watch::Receiver<bool>,
+    status: PlaybackStatus,
+    audio_backend: Arc<HwBackend>,
+    commands: Option<mpsc::UnboundedReceiver<ViewerCommand>>,
+    open_presenter: impl Fn(isize, u32, u32) -> io::Result<P> + Send + Sync + 'static,
+) -> Result<(), ClientError> {
+    play_product_with_source(
+        ViewerOpenSource::Direct(client),
+        target,
+        prefs_store,
+        stop,
+        status,
+        audio_backend,
+        commands,
+        open_presenter,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn play_product_via_service_pipe<P: WindowsVideoPresenter>(
+    pipe_name: &str,
+    service_name: &str,
+    target: EndpointAddr,
+    prefs_store: ViewerPrefsStore,
+    stop: watch::Receiver<bool>,
+    status: PlaybackStatus,
+    audio_backend: Arc<HwBackend>,
+    commands: Option<mpsc::UnboundedReceiver<ViewerCommand>>,
+    open_presenter: impl Fn(isize, u32, u32) -> io::Result<P> + Send + Sync + 'static,
+) -> Result<(), ClientError> {
+    play_product_with_source(
+        ViewerOpenSource::ServicePipe {
+            pipe_name,
+            service_name,
+        },
+        target,
+        prefs_store,
+        stop,
+        status,
+        audio_backend,
+        commands,
+        open_presenter,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn play_product_with_source<P: WindowsVideoPresenter>(
+    source: ViewerOpenSource<'_>,
     target: EndpointAddr,
     prefs_store: ViewerPrefsStore,
     mut stop: watch::Receiver<bool>,
@@ -193,7 +429,7 @@ pub(super) async fn play_product<P: WindowsVideoPresenter>(
         })
     };
     let result = play(
-        client,
+        source,
         target,
         prefs_store,
         stop_token,
@@ -217,7 +453,7 @@ pub(super) async fn play_product<P: WindowsVideoPresenter>(
 
 #[allow(clippy::too_many_arguments)]
 async fn play<P: WindowsVideoPresenter>(
-    client: &NativeClient,
+    source: ViewerOpenSource<'_>,
     target: EndpointAddr,
     prefs_store: ViewerPrefsStore,
     stop_viewer: CancellationToken,
@@ -236,16 +472,19 @@ async fn play<P: WindowsVideoPresenter>(
         return Ok(());
     }
     let watch_started = Instant::now();
-    let suspension = if product {
-        let peer = p2panda_core::VerifyingKey::from_bytes(target.id.as_bytes())?;
-        let runtime = client.runtime();
-        tokio::select! {
-            biased;
-            _ = stop_viewer.cancelled() => return Ok(()),
-            suspension = runtime.desktop_input.suspend_for_stream(peer) => Some(suspension),
+    let suspension = match source {
+        ViewerOpenSource::Direct(client) if product => {
+            let peer = p2panda_core::VerifyingKey::from_bytes(target.id.as_bytes())?;
+            let runtime = client.runtime();
+            tokio::select! {
+                biased;
+                _ = stop_viewer.cancelled() => return Ok(()),
+                suspension = runtime.desktop_input.suspend_for_stream(peer) => Some(suspension),
+            }
         }
-    } else {
-        None
+        // In ServicePipe mode, Session 0 Conn #2 owns the StreamInputSuspension
+        // lease in LeaseRegistry for this exact peer and auto-releases it on EOF.
+        _ => None,
     };
 
     let mut prefs_rx = prefs_store.subscribe();
@@ -286,8 +525,14 @@ async fn play<P: WindowsVideoPresenter>(
     let mut phase = ViewerPhase::Connecting;
     let mut retrying = false;
     let mut issue = None;
-    let resource = client.runtime();
-    let classify = resource.resources.member_path_classifier();
+    let direct_runtime = match source {
+        ViewerOpenSource::Direct(client) => Some(client.runtime()),
+        ViewerOpenSource::ServicePipe { .. } => None,
+    };
+    let classify: Option<Box<dyn Fn(&iroh::TransportAddr) -> Option<MemberPathKind> + Send + Sync>> =
+        direct_runtime
+            .as_ref()
+            .map(|resource| Box::new(resource.resources.member_path_classifier()) as _);
     let mut settings = session_settings(initial_prefs, window.monitor_size());
 
     let result = 'watch: loop {
@@ -299,14 +544,36 @@ async fn play<P: WindowsVideoPresenter>(
             if retrying {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            if product {
-                client
-                    .open_desktop_stream_with_settings(dial_target.id, dial_settings)
+            match source {
+                ViewerOpenSource::Direct(client) => {
+                    let viewer = if product {
+                        client
+                            .open_desktop_stream_with_settings(dial_target.id, dial_settings)
+                            .await?
+                    } else {
+                        client
+                            .open_desktop_stream_with_settings_at(
+                                dial_target.clone(),
+                                dial_settings,
+                            )
+                            .await?
+                    };
+                    Ok::<ActiveViewer, ClientError>(ActiveViewer::Direct(viewer))
+                }
+                ViewerOpenSource::ServicePipe {
+                    pipe_name,
+                    service_name,
+                } => {
+                    let proxy = UserViewerClient::open_named_pipe(
+                        pipe_name,
+                        service_name,
+                        dial_target.id.to_string(),
+                        dial_settings,
+                    )
                     .await
-            } else {
-                client
-                    .open_desktop_stream_with_settings_at(dial_target.clone(), dial_settings)
-                    .await
+                    .map_err(proxy_open_failure_to_client_error)?;
+                    Ok(ActiveViewer::Proxy(proxy))
+                }
             }
         };
         let open = async move {
@@ -463,8 +730,8 @@ async fn play<P: WindowsVideoPresenter>(
                 codec,
                 watch_started,
             });
-        if let Some(evidence) = &evidence {
-            let path = viewer.transport.status();
+        if let (Some(evidence), Some(transport)) = (&evidence, viewer.direct_transport()) {
+            let path = transport.status();
             write_json(
                 &evidence.directory.join("member-stream.json"),
                 &json!({
@@ -494,7 +761,7 @@ async fn play<P: WindowsVideoPresenter>(
             &stop_viewer,
             &status,
             product,
-            &classify,
+            classify.as_deref(),
             &mut presented,
         )
         .await;
@@ -754,7 +1021,7 @@ impl Drop for CloseMailboxOnDrop {
 
 #[allow(clippy::too_many_arguments)]
 async fn play_attempt<P: WindowsVideoPresenter>(
-    viewer: Viewer,
+    viewer: ActiveViewer,
     mut presenter: P,
     settings: &mut StreamSettings,
     window: &ViewerWindow,
@@ -771,7 +1038,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     stop_viewer: &CancellationToken,
     status: &PlaybackStatus,
     product: bool,
-    classify: &(impl Fn(&iroh::TransportAddr) -> Option<crate::path_selection::MemberPathKind> + Sync),
+    classify: Option<&(dyn Fn(&iroh::TransportAddr) -> Option<MemberPathKind> + Send + Sync)>,
     presented: &mut bool,
 ) -> (Result<End, AttemptError>, Option<P>) {
     let initial_codec = settings.codec;
@@ -1159,27 +1426,46 @@ async fn play_attempt<P: WindowsVideoPresenter>(
 
     let closed = window.closed();
     let mut path_trace = evidence.as_ref().map(|_| Timeline::new());
+    let transport = viewer.direct_transport();
     let path_evidence = evidence
         .as_ref()
-        .map(|evidence| (viewer.transport.clone(), evidence.watch_started));
+        .and_then(|evidence| transport.as_ref().map(|t| (t.clone(), evidence.watch_started)));
     let paths = &mut path_trace;
-    let transport = viewer.transport.clone();
-    let connection = transport.member_connection();
+    let (mut video, mut controls, audio_rx, mut route_monitor) = viewer.into_parts();
     let monitor_path = async {
-        let mut clock = tokio::time::interval(Duration::from_secs(1));
-        loop {
-            clock.tick().await;
-            if let Some(connection) = &connection {
-                let paths = connection.paths();
-                let path = paths.iter().find(|path| path.is_selected());
-                status.path(
-                    path.as_ref().and_then(|path| classify(path.remote_addr())),
-                    path.map(|path| path.rtt().as_millis() as u64),
-                );
+        match &mut route_monitor {
+            RouteMonitor::Direct(connection) => {
+                let mut clock = tokio::time::interval(Duration::from_secs(1));
+                loop {
+                    clock.tick().await;
+                    if let (Some(connection), Some(classify)) = (connection.as_ref(), classify) {
+                        let paths = connection.paths();
+                        let path = paths.iter().find(|path| path.is_selected());
+                        status.path(
+                            path.as_ref().and_then(|path| classify(path.remote_addr())),
+                            path.map(|path| path.rtt().as_millis() as u64),
+                        );
+                    }
+                }
+            }
+            RouteMonitor::Proxy(route_rx) => {
+                if let Some((kind, rtt)) = *route_rx.borrow() {
+                    status.path(Some(kind), rtt);
+                }
+                loop {
+                    if route_rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                    let latest = *route_rx.borrow_and_update();
+                    if let Some((kind, rtt)) = latest {
+                        status.path(Some(kind), rtt);
+                    } else {
+                        status.path(None, None);
+                    }
+                }
             }
         }
     };
-    let (mut video, mut controls, audio_rx) = viewer.into_parts_with_audio();
     let audio_worker = audio_backend.map(|backend| {
         windows_audio_player::spawn_viewer_audio(
             backend.clone(),
@@ -1252,7 +1538,10 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                 ViewerMediaEvent::CtrlAltDelResult { outcome, detail } => {
                     status.set_ctrl_alt_del_result(outcome, detail);
                 }
-                ViewerMediaEvent::Frame { frame, .. } => {
+                ViewerMediaEvent::Frame { media_epoch, frame } => {
+                    if media_epoch < receive_epoch {
+                        continue;
+                    }
                     let received = Instant::now();
                     first = false;
                     status.received(frame.data.len());
@@ -1561,7 +1850,9 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     if !writing {
         let drain = tokio::time::timeout(CONTROL_BUDGET, async {
             controls.release_and_finish(&sent).await?;
-            transport.peer_end().await;
+            if let Some(transport) = &transport {
+                transport.peer_end().await;
+            }
             Ok::<_, io::Error>(())
         });
         tokio::select! {

@@ -92,8 +92,12 @@ impl TryFrom<u8> for FrameKind {
 pub enum PipeRole {
     /// Session N `SYSTEM` Desktop agent (`D:P(A;;GA;;;SY)`).
     Agent,
-    /// Active console Session N User companion (`D:P(A;;GA;;;SY)(A;;0x0012019b;;;IU)`).
+    /// Active console Session N User companion Control RPC (`D:P(A;;GA;;;SY)(A;;0x0012019b;;;IU)`).
     UserCompanion,
+    /// Active console Session N User companion dedicated Viewer Media session
+    /// (Conn #2 — zero-HoL media stream proxy; acquires `StreamInputSuspension`
+    /// rather than a duplicate `UserCompanion` lease).
+    UserViewer,
 }
 
 impl PipeRole {
@@ -101,7 +105,7 @@ impl PipeRole {
     pub const fn sddl(self) -> &'static str {
         match self {
             Self::Agent => AGENT_PIPE_SDDL,
-            Self::UserCompanion => USER_COMPANION_PIPE_SDDL,
+            Self::UserCompanion | Self::UserViewer => USER_COMPANION_PIPE_SDDL,
         }
     }
 }
@@ -401,15 +405,15 @@ pub fn check_pipe_client_session(
         ));
     }
     match role {
-        PipeRole::UserCompanion => {
+        PipeRole::UserCompanion | PipeRole::UserViewer => {
             let Some(active) = active_console_session else {
                 return Err(IpcError::UnauthorizedClient(format!(
-                    "rejecting UserCompanion pid={client_pid} session={client_session_id}: no active console session"
+                    "rejecting {role:?} pid={client_pid} session={client_session_id}: no active console session"
                 )));
             };
             if client_session_id == 0 || client_session_id != active {
                 return Err(IpcError::UnauthorizedClient(format!(
-                    "rejecting UserCompanion pid={client_pid}: session {client_session_id} does not match active console session {active}"
+                    "rejecting {role:?} pid={client_pid}: session {client_session_id} does not match active console session {active}"
                 )));
             }
         }
@@ -703,6 +707,216 @@ where
         IpcFrame::Control(msg) => Ok(msg),
         IpcFrame::Binary(_) => Err(IpcError::UnknownFrameKind(FrameKind::BinaryPayload as u8)),
     }
+}
+
+/// Writes a serialized JSON payload as a `FrameKind::ControlJson` frame with a deadline.
+pub async fn write_json_frame_with_timeout<W, T>(
+    writer: &mut W,
+    msg: &T,
+    timeout: Duration,
+) -> Result<(), IpcError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let payload = serde_json::to_vec(msg)?;
+    tokio::time::timeout(
+        timeout,
+        write_raw_frame(writer, FrameKind::ControlJson, &payload),
+    )
+    .await
+    .map_err(|_| IpcError::Timeout("json control frame write"))?
+}
+
+/// Writes a [`BinaryFrame`] with a deadline.
+pub async fn write_binary_frame_with_timeout<W>(
+    writer: &mut W,
+    channel: BinaryChannelKind,
+    payload: &[u8],
+    timeout: Duration,
+) -> Result<(), IpcError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let total = 1usize.saturating_add(payload.len());
+    if total > MAX_FRAME_BYTES {
+        return Err(IpcError::FrameTooLarge {
+            size: total,
+            limit: MAX_FRAME_BYTES,
+        });
+    }
+    let mut framed = Vec::with_capacity(total);
+    framed.push(channel as u8);
+    framed.extend_from_slice(payload);
+    tokio::time::timeout(
+        timeout,
+        write_raw_frame(writer, FrameKind::BinaryPayload, &framed),
+    )
+    .await
+    .map_err(|_| IpcError::Timeout("binary frame write"))?
+}
+
+/// Performs the hardened server-side `Hello` -> `Welcome` handshake on the
+/// User Companion Named Pipe, accepting either `PipeRole::UserCompanion`
+/// (Conn #1 Control RPC) or `PipeRole::UserViewer` (Conn #2 Viewer Media).
+///
+/// For `PipeRole::UserCompanion`, acquires the single-per-session
+/// `LeaseKind::UserCompanion` lease **before** sending `Welcome` so a duplicate
+/// companion in the same console session receives `Shutdown` immediately.
+///
+/// Returns `Ok(Some((role, lease_guard)))` on success or `Ok(None)` when cancelled cleanly.
+pub async fn complete_user_server_handshake<S, F>(
+    stream: &mut S,
+    reader: &mut FrameReader,
+    client: ValidatedPipeClient,
+    service_name: &str,
+    leases: &LeaseRegistry,
+    shutdown: &CancellationToken,
+    session_cancel: &CancellationToken,
+    handshake_timeout: Duration,
+    write_timeout: Duration,
+    mut verify_active_session: F,
+) -> Result<Option<(PipeRole, ConnectionLeaseGuard)>, IpcError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnMut() -> Option<u32>,
+{
+    let first_frame = tokio::select! {
+        _ = shutdown.cancelled() => return Ok(None),
+        _ = session_cancel.cancelled() => return Ok(None),
+        res = tokio::time::timeout(handshake_timeout, reader.read_frame(stream)) => {
+            match res {
+                Ok(Ok(frame)) => frame,
+                Ok(Err(err)) => return Err(err),
+                Err(_) => return Err(IpcError::Timeout("initial User Pipe Hello handshake")),
+            }
+        }
+    };
+
+    let role = match first_frame {
+        IpcFrame::Control(ControlMessage::Hello {
+            role,
+            protocol_version,
+            ..
+        }) => {
+            if !matches!(role, PipeRole::UserCompanion | PipeRole::UserViewer) {
+                let reason = format!(
+                    "Hello role mismatch on user pipe: expected UserCompanion or UserViewer, got {:?}",
+                    role
+                );
+                let _ = write_control_with_timeout(
+                    stream,
+                    &ControlMessage::Shutdown {
+                        reason: Some(reason.clone()),
+                    },
+                    write_timeout,
+                )
+                .await;
+                return Err(IpcError::ProtocolViolation(reason));
+            }
+            if protocol_version != IPC_VERSION {
+                let _ = write_control_with_timeout(
+                    stream,
+                    &ControlMessage::Shutdown {
+                        reason: Some(format!("unsupported protocol version {protocol_version}")),
+                    },
+                    write_timeout,
+                )
+                .await;
+                return Err(IpcError::UnsupportedVersion(protocol_version));
+            }
+            role
+        }
+        other => {
+            let reason = format!("expected Hello as first frame, got {other:?}");
+            let _ = write_control_with_timeout(
+                stream,
+                &ControlMessage::Shutdown {
+                    reason: Some(reason.clone()),
+                },
+                write_timeout,
+            )
+            .await;
+            return Err(IpcError::ProtocolViolation(reason));
+        }
+    };
+
+    if shutdown.is_cancelled() || session_cancel.is_cancelled() {
+        return Ok(None);
+    }
+    let live_session = verify_active_session();
+    check_pipe_client_session(role, client.pid, client.session_id, live_session)?;
+
+    let mut lease_guard = ConnectionLeaseGuard::allocate(leases.clone());
+    if role == PipeRole::UserCompanion {
+        let companion_lease = LeaseKind::UserCompanion {
+            pid: client.pid,
+            session_id: client.session_id,
+        };
+        if let Err(err) = lease_guard.try_acquire(companion_lease) {
+            let reason = match err {
+                super::leases::LeaseAcquireError::CompanionAlreadyRegistered { .. } => {
+                    "another MioCube companion UI is already attached in this session".to_owned()
+                }
+                other => format!("{other:?}"),
+            };
+            let _ = write_control_with_timeout(
+                stream,
+                &ControlMessage::Shutdown {
+                    reason: Some(reason.clone()),
+                },
+                write_timeout,
+            )
+            .await;
+            return Err(IpcError::UnauthorizedClient(reason));
+        }
+    } else if role == PipeRole::UserViewer {
+        match leases.active_user_companion() {
+            Some((owner_pid, owner_session))
+                if owner_pid == client.pid && owner_session == client.session_id => {}
+            Some((owner_pid, owner_session)) => {
+                let reason = format!(
+                    "UserViewer (pid={} session={}) does not match active UserCompanion (pid={} session={})",
+                    client.pid, client.session_id, owner_pid, owner_session
+                );
+                let _ = write_control_with_timeout(
+                    stream,
+                    &ControlMessage::Shutdown {
+                        reason: Some(reason.clone()),
+                    },
+                    write_timeout,
+                )
+                .await;
+                return Err(IpcError::UnauthorizedClient(reason));
+            }
+            None => {
+                let reason = "UserViewer requires an active UserCompanion Conn #1 session".to_owned();
+                let _ = write_control_with_timeout(
+                    stream,
+                    &ControlMessage::Shutdown {
+                        reason: Some(reason.clone()),
+                    },
+                    write_timeout,
+                )
+                .await;
+                return Err(IpcError::UnauthorizedClient(reason));
+            }
+        }
+    }
+
+    let welcome = ControlMessage::Welcome {
+        service_name: service_name.to_owned(),
+        service_pid: std::process::id(),
+        active_console_session: live_session,
+        protocol_version: IPC_VERSION,
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => return Ok(None),
+        _ = session_cancel.cancelled() => return Ok(None),
+        res = write_control_with_timeout(stream, &welcome, write_timeout) => res?,
+    }
+    Ok(Some((role, lease_guard)))
 }
 
 /// Configuration for [`serve_ipc_connection`].
@@ -1182,8 +1396,8 @@ mod win_pipe {
             },
             System::Pipes::{
                 CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeClientSessionId,
-                PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-                PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+                GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
             },
         },
         core::PCWSTR,
@@ -1353,6 +1567,45 @@ mod win_pipe {
         }
     }
 
+    /// Verifies that the OS-reported Named Pipe server PID matches the
+    /// authoritative SCM service PID before any protocol frame is exchanged.
+    pub fn verify_named_pipe_server_pid(
+        raw_handle: RawHandle,
+        expected_service_pid: u32,
+    ) -> Result<(), IpcError> {
+        if expected_service_pid == 0 {
+            return Err(IpcError::UnauthorizedClient(
+                "expected SCM service PID is zero".to_owned(),
+            ));
+        }
+        let handle = HANDLE(raw_handle);
+        let mut server_pid = 0u32;
+        // SAFETY: `handle` is an open Named Pipe client handle.
+        unsafe { GetNamedPipeServerProcessId(handle, &mut server_pid) }.map_err(|err| {
+            IpcError::UnauthorizedClient(format!("GetNamedPipeServerProcessId failed: {err}"))
+        })?;
+        if server_pid == 0 || server_pid != expected_service_pid {
+            return Err(IpcError::UnauthorizedClient(format!(
+                "pipe server PID mismatch: OS reported {server_pid}, expected SCM service PID {expected_service_pid}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Connects to a Named Pipe with retry and immediately authenticates that
+    /// the pipe server's OS PID matches `expected_service_pid` before returning.
+    pub async fn connect_authenticated_service_pipe_with_retry(
+        pipe_name: &str,
+        expected_service_pid: u32,
+        timeout: Duration,
+    ) -> Result<NamedPipeClient, IpcError> {
+        let client = connect_named_pipe_with_retry(pipe_name, timeout)
+            .await
+            .map_err(IpcError::Io)?;
+        verify_named_pipe_server_pid(client.as_raw_handle(), expected_service_pid)?;
+        Ok(client)
+    }
+
     /// Continuous multi-instance hardened Named Pipe listener with zero accept gap.
     pub struct HardenedPipeListener {
         pipe_name: String,
@@ -1404,8 +1657,9 @@ mod win_pipe {
 
 #[cfg(windows)]
 pub use win_pipe::{
-    HardenedPipeListener, connect_named_pipe_with_retry, create_hardened_named_pipe_server,
-    open_named_pipe_client, validate_pipe_client_session,
+    HardenedPipeListener, connect_authenticated_service_pipe_with_retry,
+    connect_named_pipe_with_retry, create_hardened_named_pipe_server, open_named_pipe_client,
+    validate_pipe_client_session, verify_named_pipe_server_pid,
 };
 
 #[cfg(test)]

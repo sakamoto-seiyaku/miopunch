@@ -35,7 +35,7 @@ impl BarCodecChoice {
 /// Input owned by a single media epoch. Releases never synthesize presses,
 /// and use the same order at the window, on retirement, and at the receiver.
 #[derive(Default)]
-pub(super) struct HeldControls {
+pub(crate) struct HeldControls {
     keys: BTreeSet<u16>,
     buttons: BTreeSet<MouseButton>,
 }

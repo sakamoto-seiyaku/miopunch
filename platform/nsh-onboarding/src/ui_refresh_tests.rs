@@ -3322,3 +3322,558 @@ fn desktop_stream_ctrl_alt_del_policy_blocked_renders_guidance_without_disconnec
         "close viewer button must remain active"
     );
 }
+
+#[test]
+fn service_mode_vs_standalone_badge_diagnostics_strip_and_log_path() {
+    static TEST_SNAPSHOT: Mutex<Option<Snapshot>> = Mutex::new(None);
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+
+    #[component]
+    fn HeaderAndDiagnosticsPanel() -> impl IntoElement {
+        let snapshot = TEST_SNAPSHOT.lock().unwrap().clone().unwrap_or_default();
+        let worker = WORKER.get_or_init(|| Worker {
+            sender: tokio::sync::mpsc::unbounded_channel().0,
+            state: Arc::new(Mutex::new(Snapshot::default())),
+            #[cfg(windows)]
+            active_client: Default::default(),
+        });
+        let ui = Ui {
+            worker,
+            owner: Owner::current(),
+            state: signal(snapshot),
+            draft: signal(String::new()),
+            initial_alias: signal(String::new()),
+            alias_edit: signal(None),
+            message: signal(String::new()),
+            tab: signal(Tab::Devices),
+            confirmation: signal(None),
+            desktop_input: desktop_input::Panel::new(),
+            desktop_stream: desktop_stream::Panel::new(),
+            links: links::Panel::new(),
+            #[cfg(target_os = "android")]
+            recovery_exported: signal(false),
+        };
+        let state = ui.state.get();
+        let mode_badge = state.runtime_mode.badge_label().to_owned();
+        view()
+            .child(view().child(text("MioCube")).child(text(mode_badge)))
+            .child(diagnostics::strip(ui))
+    }
+
+    // 1. Standalone mode renders 独立模式 badge & summary.
+    let mut standalone = Snapshot {
+        stage: Stage::Ready,
+        runtime_mode: node::RuntimeMode::Standalone,
+        code: "miopunch://invite/SECRET_MUST_NOT_LEAK_STANDALONE".into(),
+        ..Default::default()
+    };
+    standalone.links = links::Snapshot::from_test_parts(
+        None,
+        Some(PathBuf::from("/var/local/miocube/link-2026-12-08-standalone.log")),
+    );
+    *TEST_SNAPSHOT.lock().unwrap() = Some(standalone.clone());
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(720.0), Points(960.0)));
+    core.mount_root(&element::Root::of::<HeaderAndDiagnosticsPanel>());
+    let mounted = core.commit().expect("standalone mounted");
+    let texts: Vec<String> = mounted
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::Text { text, .. } => Some(text.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.iter().any(|t| t == "独立模式"),
+        "expected header 独立模式 badge, got {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("[独立模式]")),
+        "expected diagnostics strip [独立模式] badge, got {texts:?}"
+    );
+
+    // 2. ServiceAttached mode renders 服务模式 badge, resolves active service log path,
+    // and keeps copied diagnostics summary sanitized (no secret URI or raw full path).
+    let service_log = PathBuf::from(r"C:\ProgramData\MioCube\logs\link-2026-12-08-service.log");
+    let mut service = Snapshot {
+        stage: Stage::Ready,
+        runtime_mode: node::RuntimeMode::ServiceAttached {
+            service_name: "MioCubeService".into(),
+            pipe_connected: true,
+            agent_active: true,
+            agent_session_id: Some(1),
+        },
+        code: "miopunch://invite/SECRET_MUST_NOT_LEAK_SERVICE".into(),
+        ..Default::default()
+    };
+    service.links = links::Snapshot::from_test_parts(None, Some(service_log.clone()));
+    assert_eq!(service.links.log_path(), Some(service_log.clone()));
+
+    *TEST_SNAPSHOT.lock().unwrap() = Some(service.clone());
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(720.0), Points(960.0)));
+    core.mount_root(&element::Root::of::<HeaderAndDiagnosticsPanel>());
+    let mounted = core.commit().expect("service mode mounted");
+    let texts: Vec<String> = mounted
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::Text { text, .. } => Some(text.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.iter().any(|t| t == "服务模式"),
+        "expected header 服务模式 badge, got {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("[服务模式]")),
+        "expected diagnostics strip [服务模式] badge, got {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("服务模式（MioCubeService，已连接，桌面代理在线）")),
+        "expected service runtime line in diagnostics strip, got {texts:?}"
+    );
+    assert!(
+        !find_all_press_nodes(&mounted.items, "打开本次日志").is_empty(),
+        "open active log button must be visible when service log path is present"
+    );
+
+    let summary = diagnostics::Summary::from_snapshot(&service);
+    assert_eq!(summary.mode_badge, "服务模式");
+    assert_eq!(
+        summary.log_name.as_deref(),
+        Some("link-2026-12-08-service.log")
+    );
+    let copied = summary.to_clipboard_text();
+    assert!(copied.contains("服务模式"), "copied summary must include mode: {copied}");
+    assert!(
+        copied.contains("link-2026-12-08-service.log"),
+        "copied summary should mention sanitized log filename: {copied}"
+    );
+    assert!(
+        !copied.contains("SECRET_MUST_NOT_LEAK_SERVICE") && !copied.contains("ProgramData"),
+        "copied summary must not leak secrets or raw directory paths: {copied}"
+    );
+}
+
+#[test]
+fn tray_menu_labels_distinguish_service_mode_from_standalone() {
+    let service_labels = crate::tray_menu_labels(true);
+    assert!(service_labels.contains(&"打开 MioCube"));
+    assert!(service_labels.contains(&"退出界面（保持后台服务运行）"));
+    assert!(service_labels.contains(&"启动后台服务（需要管理员）"));
+    assert!(service_labels.contains(&"停止后台服务（需要管理员）"));
+    assert!(
+        !service_labels.contains(&"退出 MioCube"),
+        "service mode must clarify that quitting UI keeps the background service running"
+    );
+
+    let standalone_labels = crate::tray_menu_labels(false);
+    assert_eq!(standalone_labels, vec!["打开 MioCube", "退出 MioCube"]);
+}
+
+#[test]
+fn service_attached_ctrl_alt_del_dispatch_and_service_mode_badge() {
+    static TEST_SNAPSHOT: Mutex<Option<Snapshot>> = Mutex::new(None);
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+    static ACTIONS: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Action>>> = Mutex::new(None);
+
+    #[component]
+    fn ServiceStreamPanel() -> impl IntoElement {
+        let snapshot = TEST_SNAPSHOT.lock().unwrap().clone().unwrap_or_default();
+        let worker = WORKER.get_or_init(|| {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            *ACTIONS.lock().unwrap() = Some(receiver);
+            Worker {
+                sender,
+                state: Arc::new(Mutex::new(Snapshot::default())),
+                #[cfg(windows)]
+                active_client: Default::default(),
+            }
+        });
+        let ui = Ui {
+            worker,
+            owner: Owner::current(),
+            state: signal(snapshot),
+            draft: signal(String::new()),
+            initial_alias: signal(String::new()),
+            alias_edit: signal(None),
+            message: signal(String::new()),
+            tab: signal(Tab::DesktopStream),
+            confirmation: signal(None),
+            desktop_input: desktop_input::Panel::new(),
+            desktop_stream: desktop_stream::Panel::new(),
+            links: links::Panel::new(),
+            #[cfg(target_os = "android")]
+            recovery_exported: signal(false),
+        };
+        ui.screen_region()
+    }
+
+    let mut snap = Snapshot {
+        stage: Stage::Ready,
+        runtime_mode: node::RuntimeMode::ServiceAttached {
+            service_name: "MioCubeService".into(),
+            pipe_connected: true,
+            agent_active: true,
+            agent_session_id: Some(1),
+        },
+        ..Default::default()
+    };
+    snap.desktop_stream
+        .set_test_viewing(Some("peer-service-01".into()));
+    *TEST_SNAPSHOT.lock().unwrap() = Some(snap);
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(720.0), Points(960.0)));
+    core.mount_root(&element::Root::of::<ServiceStreamPanel>());
+    let mounted = core.commit().expect("service stream panel mounted");
+    let texts: Vec<String> = mounted
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::Text { text, .. } => Some(text.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.contains("[服务模式]")),
+        "expected [服务模式] in desktop stream tab diagnostics strip, got {texts:?}"
+    );
+    let target = find_press_node(&mounted.items, "发送 Ctrl+Alt+Del");
+    assert!(core.component_event(target, EventKind::Press, &EventPayload::None));
+    let mut actions = ACTIONS.lock().unwrap();
+    let rx = actions.as_mut().expect("action receiver");
+    assert!(matches!(
+        rx.try_recv().expect("SendCtrlAltDel emitted"),
+        Action::DesktopStream(desktop_stream::Action::SendCtrlAltDel)
+    ));
+}
+
+#[test]
+fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
+    use miopunch_native_probe::windows_service::AgentBridgeHub;
+    use miopunch_native_probe::windows_service::config::ServiceConfig;
+    use miopunch_native_probe::windows_service::leases::LeaseRegistry;
+    use miopunch_native_probe::windows_service::user_bridge::{
+        ProxiedViewerSession, UserBridgeCancellationToken as CancellationToken, UserBridgeHub,
+        UserControlBackend, UserViewerOpenFailure, UserViewerSessionOpener,
+    };
+    use miopunch_native_probe::windows_service::user_protocol::{
+        DesktopStreamHostStatusDto, MemberRoleDto, ServiceDeviceDto, ServiceNodeStage,
+        ServiceRuntimeSnapshot, ServiceUiSnapshot, UserControlRequest, UserControlResponse,
+        UserControlServerMessage,
+    };
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct StubBackend {
+        host_enabled: AtomicBool,
+        host_mute_enabled: AtomicBool,
+    }
+
+    impl UserControlBackend for StubBackend {
+        fn handle_request<'a>(
+            &'a self,
+            request: UserControlRequest,
+            runtime: ServiceRuntimeSnapshot,
+            _event_tx: tokio::sync::mpsc::Sender<UserControlServerMessage>,
+            _conn_cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = UserControlResponse> + Send + 'a>> {
+            Box::pin(async move {
+                match request {
+                    UserControlRequest::GetUiSnapshot => UserControlResponse::UiSnapshot {
+                        snapshot: Box::new(ServiceUiSnapshot {
+                            runtime,
+                            stage: ServiceNodeStage::Ready,
+                            node_id: Some("local-service-node".into()),
+                            network_anchor: None,
+                            display_name: Some("Service PC".into()),
+                            has_device_alias: true,
+                            administrator: true,
+                            holds_genesis: true,
+                            pairing_code: None,
+                            devices: vec![ServiceDeviceDto {
+                                id: "local-service-node".into(),
+                                name: Some("Service PC".into()),
+                                current: true,
+                                role: MemberRoleDto::Administrator,
+                                online: true,
+                            }],
+                            requests: Vec::new(),
+                            links: None,
+                            files: None,
+                            desktop_input: None,
+                            desktop_stream: Some(DesktopStreamHostStatusDto {
+                                enabled: self.host_enabled.load(Ordering::Acquire),
+                                host_ready: true,
+                                allowed: Vec::new(),
+                                viewer: None,
+                                encoder: None,
+                                encoder_backend: None,
+                                route: None,
+                                audio_state: None,
+                                host_muted: self.host_mute_enabled.load(Ordering::Acquire),
+                                host_mute_enabled: self.host_mute_enabled.load(Ordering::Acquire),
+                                last_issue: None,
+                            }),
+                            clipboard: None,
+                            last_error: None,
+                        }),
+                    },
+                    UserControlRequest::SetDesktopStreamHostEnabled { enabled } => {
+                        self.host_enabled.store(enabled, Ordering::Release);
+                        UserControlResponse::Ok
+                    }
+                    UserControlRequest::SetDesktopStreamHostMuteEnabled { enabled } => {
+                        self.host_mute_enabled.store(enabled, Ordering::Release);
+                        UserControlResponse::Ok
+                    }
+                    UserControlRequest::ExportRecoveryCard => UserControlResponse::RecoveryCard {
+                        card_text: "RECOVERY-CARD-FROM-SERVICE".to_owned(),
+                    },
+                    _ => UserControlResponse::Ok,
+                }
+            })
+        }
+
+        fn force_release_desktop_input(&self) {}
+    }
+
+    struct NoopViewerOpener;
+    impl UserViewerSessionOpener for NoopViewerOpener {
+        fn open<'a>(
+            &'a self,
+            _peer: miopunch_native_probe::windows_service::user_bridge::VerifyingKey,
+            _settings: miopunch_native_probe::desktop_stream_experiment::StreamSettings,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<ProxiedViewerSession, UserViewerOpenFailure>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                Err(UserViewerOpenFailure {
+                    message: "unused in control test".to_owned(),
+                    issue: None,
+                    retryable: false,
+                })
+            })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("test tokio runtime");
+
+    struct NoopSas;
+    impl miopunch_native_probe::desktop_stream_experiment::SasDispatcher for NoopSas {
+        fn send_ctrl_alt_del(
+            &self,
+        ) -> (
+            miopunch_native_probe::desktop_stream_experiment::CtrlAltDelOutcome,
+            Option<String>,
+        ) {
+            (
+                miopunch_native_probe::desktop_stream_experiment::CtrlAltDelOutcome::Sent,
+                None,
+            )
+        }
+    }
+
+    let service_log = PathBuf::from(r"C:\ProgramData\MioCube\logs\link-2026-12-08-reattach.log");
+    let config = ServiceConfig::new(Some("MioCubeServiceTest".into()), None)
+        .expect("valid test service config");
+    let leases = LeaseRegistry::new();
+    let agent_hub = AgentBridgeHub::new(Arc::new(NoopSas));
+    let backend = Arc::new(StubBackend {
+        host_enabled: AtomicBool::new(false),
+        host_mute_enabled: AtomicBool::new(false),
+    });
+    let hub = UserBridgeHub::new(
+        config,
+        agent_hub,
+        leases.clone(),
+        Some(service_log.clone()),
+        Arc::new(Mutex::new(None)),
+        backend.clone(),
+        Arc::new(NoopViewerOpener),
+    );
+    let service_shutdown = CancellationToken::new();
+
+    // 1. Attach Companion UI #1 to background service over duplex pipe.
+    let (control_1, server_task_1) = rt
+        .block_on(hub.connect_control_duplex(5101, 1, service_shutdown.clone()))
+        .expect("connect companion #1");
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "miocube-nsh-service-test-{}",
+        std::process::id()
+    ));
+    let worker_1 = Worker::start_with_service_control_for_test(
+        temp_dir.clone(),
+        "MioCubeServiceTest".into(),
+        control_1,
+    );
+
+    // Wait for initial service snapshot refresh.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let snap = worker_1.state.lock().unwrap().clone();
+        if snap.stage == Stage::Ready
+            && matches!(
+                snap.runtime_mode,
+                node::RuntimeMode::ServiceAttached {
+                    pipe_connected: true,
+                    ..
+                }
+            )
+        {
+            assert_eq!(snap.links.log_path(), Some(service_log.clone()));
+            assert_eq!(snap.display_name.as_deref(), Some("Service PC"));
+            assert!(
+                snap.devices
+                    .iter()
+                    .any(|dev| dev.id == "local-service-node" && dev.own && dev.administrator),
+                "MemberRoleDto::Administrator must map to Device::administrator == true"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for companion #1 service snapshot, stage={:?} mode={:?}",
+            snap.stage,
+            snap.runtime_mode
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Toggle stream host via Companion UI #1 and confirm state persisted in background service.
+    worker_1
+        .sender
+        .send(Action::DesktopStream(desktop_stream::Action::HostEnabled(true)))
+        .expect("send HostEnabled");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !backend.host_enabled.load(Ordering::Acquire) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for HostEnabled RPC on service"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Export recovery card in ServiceAttached mode: Session 0 returns card text and
+    // Medium-IL companion writes the file locally.
+    let card_path = temp_dir.join("recovery-card-service.txt");
+    let _ = std::fs::remove_file(&card_path);
+    worker_1
+        .sender
+        .send(Action::ExportRecovery(card_path.clone(), None))
+        .expect("send ExportRecovery");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&card_path) {
+            assert_eq!(text, "RECOVERY-CARD-FROM-SERVICE");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for companion local recovery card write"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Toggle host auto-mute via Companion UI #1: must propagate to Session 0 and NOT write
+    // `host_mute_enabled` into per-user `%APPDATA%` ViewerPrefsStore.
+    worker_1
+        .sender
+        .send(Action::DesktopStream(desktop_stream::Action::UpdatePrefs(
+            miopunch_native_probe::desktop_stream_experiment::ViewerPrefsPatch::HostMuteEnabled(
+                true,
+            ),
+        )))
+        .expect("send HostMuteEnabled");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !backend.host_mute_enabled.load(Ordering::Acquire) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for SetDesktopStreamHostMuteEnabled RPC on service"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let local_prefs_path = temp_dir.join("desktop-stream-viewer-prefs.json");
+    assert!(
+        !local_prefs_path.exists(),
+        "HostMuteEnabled in ServiceAttached mode must not persist into per-user ViewerPrefsStore"
+    );
+
+    // 2. Quit Companion UI #1 ("退出界面（保持后台服务运行）"):
+    //    must cleanly release UserCompanion lease WITHOUT stopping background service!
+    let (quit_tx, quit_rx) = tokio::sync::oneshot::channel();
+    worker_1
+        .sender
+        .send(Action::Quit(quit_tx))
+        .expect("send Quit #1");
+    let quit_res = rt
+        .block_on(async { tokio::time::timeout(Duration::from_secs(3), quit_rx).await })
+        .expect("quit timeout")
+        .expect("quit oneshot");
+    assert_eq!(quit_res, Ok(()));
+    let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), server_task_1).await });
+
+    assert!(
+        !service_shutdown.is_cancelled(),
+        "quitting UI must NOT cancel or stop the background service"
+    );
+    assert_eq!(
+        leases.active_user_companion(),
+        None,
+        "quitting UI must release its UserCompanion lease"
+    );
+    assert!(
+        backend.host_enabled.load(Ordering::Acquire),
+        "background service state must persist after UI exits"
+    );
+
+    // 3. Re-attach Companion UI #2 and verify immediate refresh sees preserved service state.
+    let (control_2, server_task_2) = rt
+        .block_on(hub.connect_control_duplex(5102, 1, service_shutdown.clone()))
+        .expect("re-attach companion #2");
+    let worker_2 = Worker::start_with_service_control_for_test(
+        temp_dir,
+        "MioCubeServiceTest".into(),
+        control_2,
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let snap = worker_2.state.lock().unwrap().clone();
+        if snap.stage == Stage::Ready && snap.desktop_stream.host_enabled() {
+            assert_eq!(snap.links.log_path(), Some(service_log.clone()));
+            assert_eq!(leases.active_user_companion(), Some((5102, 1)));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for companion #2 re-attach snapshot, stage={:?} mode={:?}",
+            snap.stage,
+            snap.runtime_mode
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let (quit2_tx, quit2_rx) = tokio::sync::oneshot::channel();
+    worker_2
+        .sender
+        .send(Action::Quit(quit2_tx))
+        .expect("send Quit #2");
+    let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), quit2_rx).await });
+    service_shutdown.cancel();
+    let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), server_task_2).await });
+}

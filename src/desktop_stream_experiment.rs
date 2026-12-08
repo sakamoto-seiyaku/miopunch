@@ -30,6 +30,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use iroh::{
     EndpointAddr, EndpointId,
     endpoint::{MemberConnection, MemberStreamLease, ReadError, WriteError},
@@ -99,8 +100,8 @@ mod playback_status;
 mod presentation;
 #[cfg(test)]
 mod session_tests;
-#[cfg(any(windows, test))]
 mod viewer_input;
+pub(crate) use viewer_input::HeldControls;
 pub use playback_status::{PlaybackSnapshot, PlaybackStatus};
 #[cfg(windows)]
 mod windows_audio_host;
@@ -463,7 +464,8 @@ fn interrupted(error: &io::Error) -> bool {
     )
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ViewerEvent {
     Presented {
         media_epoch: u64,
@@ -2217,6 +2219,10 @@ impl Viewer {
         self.frame_size
     }
 
+    pub(crate) fn member_connection(&self) -> Option<iroh::endpoint::MemberConnection> {
+        self.transport.member_connection()
+    }
+
     pub fn route(&self) -> Option<(MemberPathKind, Option<u64>)> {
         let connection = self.transport.member_connection()?;
         let paths = connection.paths();
@@ -2767,8 +2773,10 @@ impl ViewerInput {
             .map_err(remote_stream_error)
     }
 
-    #[cfg(any(windows, test))]
-    async fn release_and_finish(&mut self, held: &viewer_input::HeldControls) -> io::Result<()> {
+    pub(crate) async fn release_and_finish(
+        &mut self,
+        held: &viewer_input::HeldControls,
+    ) -> io::Result<()> {
         for event in held.releases() {
             self.send(event).await?;
         }

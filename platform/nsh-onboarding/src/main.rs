@@ -28,18 +28,18 @@ fn main() -> std::process::ExitCode {
         return run_non_ui_mode(&launch);
     }
 
-    // T1 silent `--tray` contract: `AppOptions` does not yet support starting
-    // hidden to the notification area (wired in T4), so avoid popping an
-    // unwanted standalone foreground window on machine-wide logon autostart.
-    if launch.mode == LaunchMode::Tray {
-        if let Ok(svc_cfg) = launch.to_service_config() {
-            install_panic_log(svc_cfg.logs_dir());
+    let service_config = match launch.to_service_config() {
+        Ok(config) => config,
+        Err(error) => {
+            nsh_platform_windows::debug_output(&error);
+            eprintln!("{error}");
+            return std::process::ExitCode::FAILURE;
         }
-        nsh_platform_windows::debug_output(
-            "MioCube --tray companion deferred to T4; exiting silently without opening foreground window",
-        );
-        return std::process::ExitCode::SUCCESS;
-    }
+    };
+    let standalone_only = launch.mode == LaunchMode::Standalone;
+    miocube_onboarding::configure_worker_options(
+        miocube_onboarding::WorkerOptions::from_service_config(&service_config, standalone_only),
+    );
 
     let mut options = nsh_platform_windows::AppOptions {
         app_id: miocube_onboarding::APP_ID.into(),
@@ -54,6 +54,17 @@ fn main() -> std::process::ExitCode {
         options.data_dir = Some(profile.path.clone());
         options.schemes.clear();
     }
+    let _companion_guard = match miopunch_native_probe::windows_service::scm::try_acquire_user_companion_guard(
+        &options.app_id,
+    ) {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) if launch.mode == LaunchMode::Tray && launch.share_paths.is_empty() => {
+            // Another companion instance is already running in this console session;
+            // duplicate `--tray` launches exit silently without popping the window.
+            return std::process::ExitCode::SUCCESS;
+        }
+        Ok(None) | Err(_) => None,
+    };
     // Match NSH's Windows support directory (AppData/Roaming) when no
     // explicit profile was supplied.
     let data_dir = options.data_dir.clone().or_else(|| {
@@ -76,7 +87,12 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     }
-    let root = miocube_onboarding::root().app_id(options.app_id.clone());
+    let mut root = miocube_onboarding::root().app_id(options.app_id.clone());
+    if launch.mode == LaunchMode::Tray {
+        let mut window_options = nsh_core::desktop::MainWindowOptions::default();
+        window_options.default_visible = Some(false);
+        root = root.main_window(window_options);
+    }
     nsh_platform_windows::set_ui_sets(vec![nsh_base::registry()]);
     nsh_platform_windows::run_app(nsh_platform_windows::AppSource::Rust(root), options)
 }

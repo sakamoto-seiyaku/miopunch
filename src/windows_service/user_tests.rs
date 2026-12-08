@@ -1,0 +1,1665 @@
+//! Cross-platform `tokio::io::duplex` integration tests for User Pipe Conn #1
+//! (Control RPC) and Conn #2 (Viewer Media Proxy) — MIOPUNCH-292 (T4).
+
+use std::{
+    future::Future,
+    io,
+    path::PathBuf,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use p2panda_core::{Hash, SigningKey};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    desktop_stream_experiment::{
+        Frame, HeldControls, MouseButton, ViewerAudioEvent, ViewerEvent, ViewerMediaEvent,
+        cursor_sync::{CursorShape, CursorShapeKind, CursorUpdate},
+    },
+    desktop_stream_wire::{
+        AudioFrame, AudioHostState, Codec, CtrlAltDelOutcome, DisplayDescriptor, DisplayTopology,
+        EncoderBackend, KeyframeReason, StreamSettings, TargetFps,
+    },
+    management_auth::NetworkAnchor,
+    native_client::{LinkThroughputMode, MemberPathKind},
+    windows_service::{
+        agent_bridge::{AgentBridgeHub, ServiceSasDispatcher},
+        config::ServiceConfig,
+        ipc::ValidatedPipeClient,
+        leases::{LeaseKind, LeaseRegistry},
+        user_bridge::{
+            ProxiedViewerAudio, ProxiedViewerInput, ProxiedViewerSession, ProxiedViewerVideo,
+            RouteSampler, UserBridgeHub, UserControlBackend, UserControlClient, UserViewerClient,
+            UserViewerOpenFailure, UserViewerSessionOpener,
+        },
+        user_protocol::{
+            DesktopStreamHostStatusDto, LinkThroughputStopReasonDto, MemberLinksDto, MemberPingDto,
+            ServiceClipboardSnapshot, ServiceFilesSnapshot, ServiceNodeStage,
+            ServiceRuntimeSnapshot, ServiceUiSnapshot, ThroughputResultDto, ThroughputSampleDto,
+            UserControlEvent, UserControlRequest, UserControlResponse, UserControlServerMessage,
+            UserViewerOpenInfo,
+        },
+    },
+};
+
+fn test_network_anchor() -> NetworkAnchor {
+    NetworkAnchor {
+        root: SigningKey::generate().verifying_key(),
+        genesis: Hash::digest(b"miocube-user-tests-genesis"),
+    }
+}
+
+fn new_test_agent_hub() -> Arc<AgentBridgeHub> {
+    AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
+        (CtrlAltDelOutcome::Sent, None)
+    })))
+}
+
+struct MockControlBackend {
+    agent_hub: Arc<AgentBridgeHub>,
+    data_dir: PathBuf,
+    anchor: NetworkAnchor,
+    files_enabled: AtomicBool,
+    clipboard_enabled: AtomicBool,
+    desktop_input_enabled: AtomicBool,
+    desktop_stream_host_enabled: AtomicBool,
+    force_release_count: AtomicUsize,
+    allowed_stream_peers: Mutex<Vec<String>>,
+    throughput_cancel: Mutex<Option<CancellationToken>>,
+}
+
+impl MockControlBackend {
+    fn new(agent_hub: Arc<AgentBridgeHub>, data_dir: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            agent_hub,
+            data_dir,
+            anchor: test_network_anchor(),
+            files_enabled: AtomicBool::new(false),
+            clipboard_enabled: AtomicBool::new(false),
+            desktop_input_enabled: AtomicBool::new(false),
+            desktop_stream_host_enabled: AtomicBool::new(false),
+            force_release_count: AtomicUsize::new(0),
+            allowed_stream_peers: Mutex::new(Vec::new()),
+            throughput_cancel: Mutex::new(None),
+        })
+    }
+}
+
+impl UserControlBackend for MockControlBackend {
+    fn handle_request<'a>(
+        &'a self,
+        request: UserControlRequest,
+        runtime: ServiceRuntimeSnapshot,
+        event_tx: mpsc::Sender<UserControlServerMessage>,
+        conn_cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = UserControlResponse> + Send + 'a>> {
+        Box::pin(async move {
+            match request {
+                UserControlRequest::GetUiSnapshot => {
+                    let allowed = self
+                        .allowed_stream_peers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let snapshot = ServiceUiSnapshot {
+                        runtime,
+                        stage: ServiceNodeStage::Ready,
+                        node_id: Some(self.anchor.root.to_string()),
+                        network_anchor: Some(self.anchor),
+                        display_name: Some("Service Host".to_owned()),
+                        has_device_alias: true,
+                        administrator: true,
+                        holds_genesis: true,
+                        pairing_code: None,
+                        devices: Vec::new(),
+                        requests: Vec::new(),
+                        links: Some(MemberLinksDto {
+                            network: self.anchor,
+                            peers: Vec::new(),
+                            member_data_relay_enabled: true,
+                            member_data_relay_available: true,
+                        }),
+                        files: Some(ServiceFilesSnapshot {
+                            receiving: self.files_enabled.load(Ordering::Acquire),
+                            ..Default::default()
+                        }),
+                        desktop_input: None,
+                        desktop_stream: Some(DesktopStreamHostStatusDto {
+                            enabled: self.desktop_stream_host_enabled.load(Ordering::Acquire),
+                            host_ready: true,
+                            allowed,
+                            host_muted: self.agent_hub.host_mute_enabled(),
+                            host_mute_enabled: self.agent_hub.host_mute_enabled(),
+                            ..Default::default()
+                        }),
+                        clipboard: Some(ServiceClipboardSnapshot {
+                            service_status: serde_json::json!({
+                                "enabled": self.clipboard_enabled.load(Ordering::Acquire)
+                            }),
+                            clipboard_status: serde_json::json!({}),
+                        }),
+                        last_error: None,
+                    };
+                    UserControlResponse::UiSnapshot {
+                        snapshot: Box::new(snapshot),
+                    }
+                }
+                UserControlRequest::SetFilesEnabled { enabled } => {
+                    self.files_enabled.store(enabled, Ordering::Release);
+                    UserControlResponse::Ok
+                }
+                UserControlRequest::SetClipboardEnabled { enabled } => {
+                    self.clipboard_enabled.store(enabled, Ordering::Release);
+                    UserControlResponse::Ok
+                }
+                UserControlRequest::SetDesktopInputEnabled { enabled } => {
+                    self.desktop_input_enabled.store(enabled, Ordering::Release);
+                    UserControlResponse::Ok
+                }
+                UserControlRequest::ForceReleaseDesktopInput => {
+                    self.force_release_desktop_input();
+                    UserControlResponse::Ok
+                }
+                UserControlRequest::SetDesktopStreamHostEnabled { enabled } => {
+                    self.desktop_stream_host_enabled
+                        .store(enabled, Ordering::Release);
+                    UserControlResponse::Ok
+                }
+                UserControlRequest::SetDesktopStreamAccess { peer, allowed } => {
+                    let mut peers = self
+                        .allowed_stream_peers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    peers.retain(|p| p != &peer);
+                    if allowed {
+                        peers.push(peer);
+                    }
+                    UserControlResponse::Ok
+                }
+                UserControlRequest::SetDesktopStreamHostMuteEnabled { enabled } => {
+                    match self.agent_hub.save_host_mute_pref(&self.data_dir, enabled) {
+                        Ok(()) => UserControlResponse::Ok,
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::PingMember { .. } => UserControlResponse::PingResult {
+                    ping: MemberPingDto {
+                        request_id: 1,
+                        network: self.anchor,
+                        session_id: Some("sess-1".to_owned()),
+                        total_time_us: 4_500,
+                        response_time_us: Some(4_200),
+                        failure: None,
+                    },
+                    links: MemberLinksDto {
+                        network: self.anchor,
+                        peers: Vec::new(),
+                        member_data_relay_enabled: true,
+                        member_data_relay_available: true,
+                    },
+                },
+                UserControlRequest::StartLinkThroughput { token, peer, mode } => {
+                    let run_cancel = conn_cancel.child_token();
+                    {
+                        let mut slot = self
+                            .throughput_cancel
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(prev) = slot.replace(run_cancel.clone()) {
+                            prev.cancel();
+                        }
+                    }
+                    let task_peer = peer.clone();
+                    tokio::spawn(async move {
+                        let sample = ThroughputSampleDto {
+                            mode,
+                            streams: 4,
+                            elapsed_ms: 1000,
+                            interval_ms: 1000,
+                            interval_bytes: 50_000_000,
+                            total_bytes: 50_000_000,
+                            mb_per_sec: 50.0,
+                            mbps: 400.0,
+                            avg_mb_per_sec: 50.0,
+                            avg_mbps: 400.0,
+                            path_kind: Some(MemberPathKind::Direct),
+                            rtt_us: Some(3_500),
+                            lost_packets_delta: 0,
+                            path_switches: 0,
+                        };
+                        let _ = event_tx
+                            .send(UserControlServerMessage::Event {
+                                event: UserControlEvent::ThroughputSample {
+                                    token,
+                                    peer: task_peer.clone(),
+                                    sample,
+                                },
+                            })
+                            .await;
+                        let result = ThroughputResultDto {
+                            mode,
+                            streams: 4,
+                            bytes: 50_000_000,
+                            elapsed_ms: 1000,
+                            mb_per_sec: 50.0,
+                            mbps: 400.0,
+                            path_kind: Some(MemberPathKind::Direct),
+                            rtt_us: Some(3_500),
+                            lost_packets_delta: 0,
+                            path_switches: 0,
+                            stop_reason: if run_cancel.is_cancelled() {
+                                LinkThroughputStopReasonDto::ManualStop
+                            } else {
+                                LinkThroughputStopReasonDto::Completed
+                            },
+                            failure: None,
+                            detail: None,
+                        };
+                        let _ = event_tx
+                            .send(UserControlServerMessage::Event {
+                                event: UserControlEvent::ThroughputFinished {
+                                    token,
+                                    peer: task_peer,
+                                    result,
+                                },
+                            })
+                            .await;
+                    });
+                    UserControlResponse::Ok
+                }
+                UserControlRequest::StopLinkThroughput { .. } => {
+                    if let Some(cancel) = self
+                        .throughput_cancel
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        cancel.cancel();
+                    }
+                    UserControlResponse::Ok
+                }
+                _ => UserControlResponse::Ok,
+            }
+        })
+    }
+
+    fn force_release_desktop_input(&self) {
+        self.force_release_count.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum RecordedInputCall {
+    Event(ViewerEvent),
+    UpdateSettings(StreamSettings),
+    SetAudioEnabled(bool),
+    RequestKeyframe {
+        media_epoch: u64,
+        reason: KeyframeReason,
+    },
+    ReleaseAndFinish {
+        releases: Vec<ViewerEvent>,
+    },
+}
+
+struct MockProxiedVideo {
+    rx: mpsc::Receiver<io::Result<ViewerMediaEvent>>,
+}
+
+impl ProxiedViewerVideo for MockProxiedVideo {
+    fn next_event<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = io::Result<ViewerMediaEvent>> + Send + 'a>> {
+        Box::pin(async move {
+            match self.rx.recv().await {
+                Some(item) => item,
+                None => Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "mock video channel closed",
+                )),
+            }
+        })
+    }
+}
+
+struct MockProxiedAudio {
+    rx: mpsc::Receiver<io::Result<ViewerAudioEvent>>,
+}
+
+impl ProxiedViewerAudio for MockProxiedAudio {
+    fn next_event<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = io::Result<ViewerAudioEvent>> + Send + 'a>> {
+        Box::pin(async move {
+            match self.rx.recv().await {
+                Some(item) => item,
+                None => Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "mock audio channel closed",
+                )),
+            }
+        })
+    }
+}
+
+struct MockProxiedInput {
+    tx: mpsc::UnboundedSender<RecordedInputCall>,
+}
+
+impl ProxiedViewerInput for MockProxiedInput {
+    fn send<'a>(
+        &'a mut self,
+        event: ViewerEvent,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let _ = self.tx.send(RecordedInputCall::Event(event));
+            Ok(())
+        })
+    }
+
+    fn update_settings<'a>(
+        &'a mut self,
+        settings: StreamSettings,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let _ = self.tx.send(RecordedInputCall::UpdateSettings(settings));
+            Ok(())
+        })
+    }
+
+    fn set_audio_enabled<'a>(
+        &'a mut self,
+        enabled: bool,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let _ = self.tx.send(RecordedInputCall::SetAudioEnabled(enabled));
+            Ok(())
+        })
+    }
+
+    fn request_keyframe<'a>(
+        &'a mut self,
+        media_epoch: u64,
+        reason: KeyframeReason,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let _ = self.tx.send(RecordedInputCall::RequestKeyframe {
+                media_epoch,
+                reason,
+            });
+            Ok(())
+        })
+    }
+
+    fn release_and_finish<'a>(
+        &'a mut self,
+        held: &'a HeldControls,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        let releases: Vec<ViewerEvent> = held.releases().collect();
+        Box::pin(async move {
+            let _ = self
+                .tx
+                .send(RecordedInputCall::ReleaseAndFinish { releases });
+            Ok(())
+        })
+    }
+}
+
+struct MockViewerHarness {
+    video_tx: mpsc::Sender<io::Result<ViewerMediaEvent>>,
+    audio_tx: mpsc::Sender<io::Result<ViewerAudioEvent>>,
+    input_rx: mpsc::UnboundedReceiver<RecordedInputCall>,
+}
+
+struct MockViewerOpener {
+    pending: Mutex<Option<ProxiedViewerSession>>,
+}
+
+impl MockViewerOpener {
+    fn with_session(route: Option<(MemberPathKind, Option<u64>)>) -> (Arc<Self>, MockViewerHarness) {
+        let (video_tx, video_rx) = mpsc::channel(32);
+        let (audio_tx, audio_rx) = mpsc::channel(32);
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let info = UserViewerOpenInfo {
+            session_id: 77,
+            media_epoch: 1,
+            audio_epoch: 1,
+            audio_state: AudioHostState::ProcessLoopback,
+            host_muted: false,
+            codec: Codec::H264,
+            encoder_backend: Some(EncoderBackend::Nvenc),
+            frame_size: (1920, 1080),
+            displays: DisplayTopology {
+                displays: vec![DisplayDescriptor {
+                    id: 1,
+                    name: "Primary".to_owned(),
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                    origin_x: 0,
+                    origin_y: 0,
+                    primary: true,
+                    device_name: r"\\.\DISPLAY1".to_owned(),
+                }],
+                active_display_id: Some(1),
+                mode_notice: None,
+            },
+            initial_route: None,
+        };
+        let route_sampler = route.map(|pair| {
+            Arc::new(move || {
+                Box::pin(async move { Some(pair) })
+                    as Pin<Box<dyn Future<Output = Option<(MemberPathKind, Option<u64>)>> + Send>>
+            }) as RouteSampler
+        });
+        let session = ProxiedViewerSession {
+            info,
+            video: Box::new(MockProxiedVideo { rx: video_rx }),
+            audio: Box::new(MockProxiedAudio { rx: audio_rx }),
+            input: Box::new(MockProxiedInput { tx: input_tx }),
+            route_sampler,
+        };
+        (
+            Arc::new(Self {
+                pending: Mutex::new(Some(session)),
+            }),
+            MockViewerHarness {
+                video_tx,
+                audio_tx,
+                input_rx,
+            },
+        )
+    }
+}
+
+impl UserViewerSessionOpener for MockViewerOpener {
+    fn open<'a>(
+        &'a self,
+        _peer: p2panda_core::VerifyingKey,
+        _settings: StreamSettings,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<ProxiedViewerSession, UserViewerOpenFailure>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .ok_or_else(|| UserViewerOpenFailure {
+                    issue: None,
+                    message: "mock session already consumed".to_owned(),
+                    retryable: false,
+                })
+        })
+    }
+}
+
+fn spawn_hub_connection(
+    hub: &Arc<UserBridgeHub>,
+    pid: u32,
+    session_id: u32,
+    cancel: CancellationToken,
+) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let hub = Arc::clone(hub);
+    let session_cancel = cancel.child_token();
+    let task = tokio::spawn(async move {
+        let _ = hub
+            .serve_connection(
+                server_io,
+                ValidatedPipeClient { pid, session_id },
+                cancel,
+                session_cancel,
+                || Some(1),
+            )
+            .await;
+    });
+    (client_io, task)
+}
+
+#[tokio::test]
+async fn control_rpc_conn1_snapshot_ping_throughput_and_host_mute_propagation() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().to_path_buf();
+    let active_log_path = data_dir.join("logs").join("link-20260417-service.log");
+    let config = ServiceConfig::new(Some("MioCubeTestSvc".to_owned()), Some(data_dir.clone()))
+        .expect("service config");
+    let agent_hub = new_test_agent_hub();
+    agent_hub.set_host_mute_enabled(false);
+    let leases = LeaseRegistry::new();
+    let backend = MockControlBackend::new(Arc::clone(&agent_hub), data_dir.clone());
+    let (opener, _harness) = MockViewerOpener::with_session(None);
+    let hub = UserBridgeHub::new(
+        config,
+        Arc::clone(&agent_hub),
+        leases.clone(),
+        Some(active_log_path.clone()),
+        Arc::new(Mutex::new(None)),
+        Arc::clone(&backend) as Arc<dyn UserControlBackend>,
+        opener as Arc<dyn UserViewerSessionOpener>,
+    );
+
+    let cancel = CancellationToken::new();
+    let (client_io, server_task) = spawn_hub_connection(&hub, 4101, 1, cancel.clone());
+    let client = UserControlClient::connect_stream(client_io, 4101, 1)
+        .await
+        .expect("Conn #1 handshake");
+
+    assert_eq!(leases.active_user_companion(), Some((4101, 1)));
+
+    // Single authoritative UserCompanion per console session: a second Conn #1 on session 1 is rejected.
+    let (dup_io, dup_task) = spawn_hub_connection(&hub, 4102, 1, cancel.clone());
+    let dup_err = UserControlClient::connect_stream(dup_io, 4102, 1)
+        .await
+        .err()
+        .expect("duplicate companion on same session must fail");
+    assert!(
+        dup_err.to_string().contains("companion") || dup_err.to_string().contains("unauthorized"),
+        "unexpected duplicate companion error: {dup_err}"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), dup_task).await;
+
+    // Poll UI snapshot and verify runtime info + active service log path.
+    let snap = match client
+        .call(UserControlRequest::GetUiSnapshot)
+        .await
+        .expect("GetUiSnapshot")
+    {
+        UserControlResponse::UiSnapshot { snapshot } => *snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(snap.runtime.service_name, "MioCubeTestSvc");
+    assert_eq!(snap.runtime.active_log_path, Some(active_log_path.clone()));
+    assert!(!snap.runtime.host_mute_enabled);
+
+    // Service toggles + live host mute propagation to AgentBridgeHub + disk persistence.
+    assert!(matches!(
+        client
+            .call(UserControlRequest::SetFilesEnabled { enabled: true })
+            .await
+            .expect("SetFilesEnabled"),
+        UserControlResponse::Ok
+    ));
+    assert!(matches!(
+        client
+            .call(UserControlRequest::SetClipboardEnabled { enabled: true })
+            .await
+            .expect("SetClipboardEnabled"),
+        UserControlResponse::Ok
+    ));
+    assert!(matches!(
+        client
+            .call(UserControlRequest::SetDesktopInputEnabled { enabled: true })
+            .await
+            .expect("SetDesktopInputEnabled"),
+        UserControlResponse::Ok
+    ));
+    assert!(matches!(
+        client
+            .call(UserControlRequest::SetDesktopStreamHostEnabled { enabled: true })
+            .await
+            .expect("SetDesktopStreamHostEnabled"),
+        UserControlResponse::Ok
+    ));
+    let peer_key = SigningKey::generate().verifying_key().to_string();
+    assert!(matches!(
+        client
+            .call(UserControlRequest::SetDesktopStreamAccess {
+                peer: peer_key.clone(),
+                allowed: true,
+            })
+            .await
+            .expect("SetDesktopStreamAccess"),
+        UserControlResponse::Ok
+    ));
+    assert!(matches!(
+        client
+            .call(UserControlRequest::SetDesktopStreamHostMuteEnabled { enabled: true })
+            .await
+            .expect("SetDesktopStreamHostMuteEnabled"),
+        UserControlResponse::Ok
+    ));
+    assert!(
+        agent_hub.host_mute_enabled(),
+        "host_mute_enabled must propagate live into AgentBridgeHub"
+    );
+    let reloaded_hub = new_test_agent_hub();
+    reloaded_hub.set_host_mute_enabled(false);
+    reloaded_hub.load_host_mute_pref_from_data_dir(&data_dir);
+    assert!(
+        reloaded_hub.host_mute_enabled(),
+        "host_mute_enabled must persist in service data_dir"
+    );
+
+    // Priority bypass ForceReleaseDesktopInput.
+    assert!(matches!(
+        client
+            .call(UserControlRequest::ForceReleaseDesktopInput)
+            .await
+            .expect("ForceReleaseDesktopInput"),
+        UserControlResponse::Ok
+    ));
+    assert_eq!(backend.force_release_count.load(Ordering::Acquire), 1);
+
+    // Ping + 4-mode LinkThroughput async event stream.
+    let ping = client
+        .call(UserControlRequest::PingMember {
+            peer: peer_key.clone(),
+        })
+        .await
+        .expect("PingMember");
+    assert!(matches!(
+        ping,
+        UserControlResponse::PingResult {
+            ping: MemberPingDto {
+                response_time_us: Some(4_200),
+                ..
+            },
+            ..
+        }
+    ));
+
+    let mut events = client.subscribe_events();
+    assert!(matches!(
+        client
+            .call(UserControlRequest::StartLinkThroughput {
+                token: 42,
+                peer: peer_key.clone(),
+                mode: LinkThroughputMode::RawTcp4,
+            })
+            .await
+            .expect("StartLinkThroughput"),
+        UserControlResponse::Ok
+    ));
+    let first = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("throughput sample timeout")
+        .expect("throughput sample event");
+    assert!(matches!(
+        first,
+        UserControlEvent::ThroughputSample {
+            token: 42,
+            sample: ThroughputSampleDto {
+                mode: LinkThroughputMode::RawTcp4,
+                ..
+            },
+            ..
+        }
+    ));
+    let second = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("throughput finished timeout")
+        .expect("throughput finished event");
+    assert!(matches!(
+        second,
+        UserControlEvent::ThroughputFinished {
+            token: 42,
+            result: ThroughputResultDto {
+                mode: LinkThroughputMode::RawTcp4,
+                stop_reason: LinkThroughputStopReasonDto::Completed,
+                ..
+            },
+            ..
+        }
+    ));
+
+    // Sanitized diagnostics snapshot reflects active companion & runtime metadata.
+    let diag = match client
+        .call(UserControlRequest::GetDiagnosticsSnapshot)
+        .await
+        .expect("GetDiagnosticsSnapshot")
+    {
+        UserControlResponse::DiagnosticsSnapshot { snapshot } => snapshot,
+        other => panic!("unexpected diagnostics response: {other:?}"),
+    };
+    assert_eq!(diag.active_companion_pid, Some(4101));
+    assert_eq!(diag.runtime.active_log_path, Some(active_log_path));
+    assert!(diag.runtime.host_mute_enabled);
+
+    // Disconnect Conn #1 -> lease released -> a new companion can cleanly re-attach!
+    client.disconnect();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    assert_eq!(leases.active_user_companion(), None);
+
+    let (reattach_io, reattach_task) = spawn_hub_connection(&hub, 4199, 1, cancel.clone());
+    let reattached = UserControlClient::connect_stream(reattach_io, 4199, 1)
+        .await
+        .expect("re-attach after UI exit must succeed");
+    assert_eq!(leases.active_user_companion(), Some((4199, 1)));
+    let snap2 = match reattached
+        .call(UserControlRequest::GetUiSnapshot)
+        .await
+        .expect("re-attached GetUiSnapshot")
+    {
+        UserControlResponse::UiSnapshot { snapshot } => *snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert!(snap2.files.as_ref().expect("files").receiving);
+    assert_eq!(
+        snap2
+            .clipboard
+            .as_ref()
+            .expect("clipboard")
+            .service_status
+            .get("enabled")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    let stream2 = snap2.desktop_stream.as_ref().expect("desktop_stream");
+    assert!(stream2.enabled);
+    assert!(stream2.host_muted);
+    assert!(stream2.host_mute_enabled);
+
+    reattached.disconnect();
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), reattach_task).await;
+}
+
+#[tokio::test]
+async fn viewer_conn2_coexists_with_conn1_and_roundtrips_media_audio_cursor_and_ctrl_alt_del() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().to_path_buf();
+    let config = ServiceConfig::new(Some("MioCubeViewerSvc".to_owned()), Some(data_dir.clone()))
+        .expect("service config");
+    let agent_hub = new_test_agent_hub();
+    let leases = LeaseRegistry::new();
+    let backend = MockControlBackend::new(Arc::clone(&agent_hub), data_dir);
+    let (opener, mut harness) =
+        MockViewerOpener::with_session(Some((MemberPathKind::Direct, Some(4))));
+    let hub = UserBridgeHub::new(
+        config,
+        agent_hub,
+        leases.clone(),
+        None,
+        Arc::new(Mutex::new(None)),
+        backend as Arc<dyn UserControlBackend>,
+        opener as Arc<dyn UserViewerSessionOpener>,
+    );
+
+    let cancel = CancellationToken::new();
+    // Keep Conn #1 active on session 1 while opening Conn #2 on the SAME session 1!
+    let (ctrl_io, ctrl_task) = spawn_hub_connection(&hub, 5101, 1, cancel.clone());
+    let ctrl_client = UserControlClient::connect_stream(ctrl_io, 5101, 1)
+        .await
+        .expect("Conn #1 connect");
+    assert_eq!(leases.active_user_companion(), Some((5101, 1)));
+
+    let peer_vk = SigningKey::generate().verifying_key();
+    let (viewer_io, viewer_task) = spawn_hub_connection(&hub, 5101, 1, cancel.clone());
+    let viewer = UserViewerClient::open_stream(
+        viewer_io,
+        5101,
+        1,
+        peer_vk.to_string(),
+        StreamSettings::default(),
+    )
+    .await
+    .expect("Conn #2 open_stream must coexist with Conn #1");
+
+    // Conn #2 must automatically acquire a real StreamInputSuspension lease for this peer.
+    assert!(
+        leases.is_input_suspended_for(peer_vk.as_bytes()),
+        "StreamInputSuspension lease must be active while Conn #2 is open"
+    );
+    assert_eq!(viewer.info().codec, Codec::H264);
+    assert_eq!(viewer.info().frame_size, (1920, 1080));
+
+    let (mut video, mut input, mut audio, mut route_rx) = viewer.into_parts();
+
+    // 1. Multi-fragment encoded video frame (> 150 KiB exercises 64 KiB fragmentation + reassembly).
+    let large_payload: Vec<u8> = (0..(180 * 1024)).map(|i| (i % 251) as u8).collect();
+    harness
+        .video_tx
+        .send(Ok(ViewerMediaEvent::Frame {
+            media_epoch: 1,
+            frame: Frame {
+                sequence: 7,
+                capture_us: 123_456,
+                random_access: true,
+                data: large_payload.clone(),
+            },
+        }))
+        .await
+        .expect("send large video frame");
+
+    let ev = tokio::time::timeout(Duration::from_secs(3), video.next_event())
+        .await
+        .expect("receive video timeout")
+        .expect("receive video event");
+    match ev {
+        ViewerMediaEvent::Frame { media_epoch, frame } => {
+            assert_eq!(media_epoch, 1);
+            assert_eq!(frame.sequence, 7);
+            assert!(frame.random_access);
+            assert_eq!(frame.capture_us, 123_456);
+            assert_eq!(frame.data, large_payload);
+        }
+        other => panic!("expected fragmented video Frame, got {other:?}"),
+    }
+
+    // 2. Cursor update with RGBA shape.
+    let cursor = CursorUpdate {
+        visible: true,
+        shape: Some(CursorShape {
+            kind: CursorShapeKind::Color,
+            width: 2,
+            height: 2,
+            pitch: 8,
+            hotspot_x: 1,
+            hotspot_y: 1,
+            data: vec![0xAA; 16],
+        }),
+        clear_shape: false,
+    };
+    harness
+        .video_tx
+        .send(Ok(ViewerMediaEvent::Cursor(cursor.clone())))
+        .await
+        .expect("send cursor");
+    let ev = tokio::time::timeout(Duration::from_secs(2), video.next_event())
+        .await
+        .expect("cursor timeout")
+        .expect("cursor event");
+    assert_eq!(ev, ViewerMediaEvent::Cursor(cursor));
+
+    // 3. Display topology + CtrlAltDelResult feedback.
+    let displays = vec![DisplayDescriptor {
+        id: 2,
+        name: "Secondary".to_owned(),
+        width: 2560,
+        height: 1440,
+        refresh_hz: 120,
+        origin_x: 1920,
+        origin_y: 0,
+        primary: false,
+        device_name: r"\\.\DISPLAY2".to_owned(),
+    }];
+    harness
+        .video_tx
+        .send(Ok(ViewerMediaEvent::DisplaysUpdated {
+            displays: displays.clone(),
+            active_display_id: Some(2),
+            mode_notice: Some("switched".to_owned()),
+        }))
+        .await
+        .expect("send displays");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), video.next_event())
+            .await
+            .expect("displays timeout")
+            .expect("displays event"),
+        ViewerMediaEvent::DisplaysUpdated {
+            displays,
+            active_display_id: Some(2),
+            mode_notice: Some("switched".to_owned()),
+        }
+    );
+
+    harness
+        .video_tx
+        .send(Ok(ViewerMediaEvent::CtrlAltDelResult {
+            outcome: CtrlAltDelOutcome::Sent,
+            detail: None,
+        }))
+        .await
+        .expect("send CtrlAltDelResult");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), video.next_event())
+            .await
+            .expect("cad timeout")
+            .expect("cad event"),
+        ViewerMediaEvent::CtrlAltDelResult {
+            outcome: CtrlAltDelOutcome::Sent,
+            detail: None,
+        }
+    );
+
+    // 4. Opus audio frame + AudioHostState update.
+    let opus_frame = AudioFrame::opus(9, 20_000, vec![0x11, 0x22, 0x33, 0x44]);
+    harness
+        .audio_tx
+        .send(Ok(ViewerAudioEvent::Frame {
+            audio_epoch: 1,
+            frame: opus_frame.clone(),
+        }))
+        .await
+        .expect("send audio");
+    let aev = tokio::time::timeout(Duration::from_secs(2), audio.next_event())
+        .await
+        .expect("audio timeout")
+        .expect("audio event");
+    assert_eq!(
+        aev,
+        ViewerAudioEvent::Frame {
+            audio_epoch: 1,
+            frame: opus_frame,
+        }
+    );
+
+    harness
+        .audio_tx
+        .send(Ok(ViewerAudioEvent::StateChanged {
+            state: AudioHostState::ProcessLoopback,
+            host_muted: true,
+        }))
+        .await
+        .expect("send audio state");
+    let aev2 = tokio::time::timeout(Duration::from_secs(2), audio.next_event())
+        .await
+        .expect("audio state timeout")
+        .expect("audio state event");
+    assert_eq!(
+        aev2,
+        ViewerAudioEvent::StateChanged {
+            state: AudioHostState::ProcessLoopback,
+            host_muted: true,
+        }
+    );
+    assert!(audio.host_muted());
+
+    // 5. Route sampler update propagates to viewer.
+    tokio::time::timeout(Duration::from_secs(3), route_rx.wait_for(|v| v.is_some()))
+        .await
+        .expect("route update timeout")
+        .expect("route watch");
+    assert_eq!(*route_rx.borrow(), Some((MemberPathKind::Direct, Some(4))));
+
+    // 6. Upward ViewerControl roundtrip (settings, audio toggle, keyframe, input, SendCtrlAltDel).
+    let mut updated_settings = StreamSettings::default();
+    updated_settings.target_fps = TargetFps::Fps120;
+    input
+        .update_settings(updated_settings)
+        .await
+        .expect("update_settings");
+    input
+        .set_audio_enabled(false)
+        .await
+        .expect("set_audio_enabled");
+    input
+        .request_keyframe(1, KeyframeReason::Explicit)
+        .await
+        .expect("request_keyframe");
+    input
+        .send(ViewerEvent::SendCtrlAltDel)
+        .await
+        .expect("send CtrlAltDel");
+
+    let mut received = Vec::new();
+    for _ in 0..4 {
+        let call = tokio::time::timeout(Duration::from_secs(2), harness.input_rx.recv())
+            .await
+            .expect("input call timeout")
+            .expect("input call");
+        received.push(call);
+    }
+    assert_eq!(
+        received,
+        vec![
+            RecordedInputCall::UpdateSettings(updated_settings),
+            RecordedInputCall::SetAudioEnabled(false),
+            RecordedInputCall::RequestKeyframe {
+                media_epoch: 1,
+                reason: KeyframeReason::Explicit,
+            },
+            RecordedInputCall::Event(ViewerEvent::SendCtrlAltDel),
+        ]
+    );
+
+    // Clean close releases StreamInputSuspension lease while Conn #1 stays connected.
+    let held = HeldControls::default();
+    input
+        .release_and_finish(&held)
+        .await
+        .expect("release_and_finish");
+    drop(video);
+    drop(audio);
+    drop(input);
+    tokio::time::timeout(Duration::from_secs(2), viewer_task)
+        .await
+        .expect("viewer_task timed out")
+        .expect("viewer_task panicked");
+    assert!(
+        !leases.is_input_suspended_for(peer_vk.as_bytes()),
+        "StreamInputSuspension lease must be released on Conn #2 close"
+    );
+    assert_eq!(leases.active_user_companion(), Some((5101, 1)));
+
+    ctrl_client.disconnect();
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), ctrl_task)
+        .await
+        .expect("ctrl_task timed out")
+        .expect("ctrl_task panicked");
+}
+
+#[tokio::test]
+async fn abrupt_viewer_pipe_eof_releases_held_input_and_stream_suspension_lease() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().to_path_buf();
+    let config = ServiceConfig::new(Some("MioCubeCrashSvc".to_owned()), Some(data_dir.clone()))
+        .expect("service config");
+    let agent_hub = new_test_agent_hub();
+    let leases = LeaseRegistry::new();
+    let backend = MockControlBackend::new(Arc::clone(&agent_hub), data_dir);
+    let (opener, mut harness) = MockViewerOpener::with_session(None);
+    let hub = UserBridgeHub::new(
+        config,
+        agent_hub,
+        leases.clone(),
+        None,
+        Arc::new(Mutex::new(None)),
+        backend as Arc<dyn UserControlBackend>,
+        opener as Arc<dyn UserViewerSessionOpener>,
+    );
+
+    let cancel = CancellationToken::new();
+    let peer_vk = SigningKey::generate().verifying_key();
+    let (ctrl_io, ctrl_task) = spawn_hub_connection(&hub, 6101, 1, cancel.clone());
+    let _ctrl = UserControlClient::connect_stream(ctrl_io, 6101, 1)
+        .await
+        .expect("Conn #1 must be active before opening Conn #2");
+    let (viewer_io, viewer_task) = spawn_hub_connection(&hub, 6101, 1, cancel.clone());
+    let viewer = UserViewerClient::open_stream(
+        viewer_io,
+        6101,
+        1,
+        peer_vk.to_string(),
+        StreamSettings::default(),
+    )
+    .await
+    .expect("open Conn #2");
+    assert!(leases.is_input_suspended_for(peer_vk.as_bytes()));
+
+    let (video, mut input, audio, _route_rx) = viewer.into_parts();
+    // Press a key (HID usage 0x04 = 'A') and Left mouse button WITHOUT releasing them.
+    input
+        .send(ViewerEvent::Key {
+            usage: 0x04,
+            down: true,
+        })
+        .await
+        .expect("send key down");
+    input
+        .send(ViewerEvent::Button {
+            button: MouseButton::Left,
+            down: true,
+        })
+        .await
+        .expect("send mouse down");
+
+    // Wait until Session 0 receives both press events into its shadow HeldControls.
+    let e1 = tokio::time::timeout(Duration::from_secs(2), harness.input_rx.recv())
+        .await
+        .expect("press 1 timeout")
+        .expect("press 1");
+    let e2 = tokio::time::timeout(Duration::from_secs(2), harness.input_rx.recv())
+        .await
+        .expect("press 2 timeout")
+        .expect("press 2");
+    assert_eq!(
+        e1,
+        RecordedInputCall::Event(ViewerEvent::Key {
+            usage: 0x04,
+            down: true,
+        })
+    );
+    assert_eq!(
+        e2,
+        RecordedInputCall::Event(ViewerEvent::Button {
+            button: MouseButton::Left,
+            down: true,
+        })
+    );
+
+    // Simulate an abrupt User Companion crash: abort transport & drop without Close or ReleaseInput!
+    input.abort_transport();
+    drop(video);
+    drop(audio);
+    drop(input);
+
+    // Session 0 must immediately call release_and_finish with both shadow-held releases...
+    let release_call = tokio::time::timeout(Duration::from_secs(3), harness.input_rx.recv())
+        .await
+        .expect("abrupt EOF release timeout")
+        .expect("abrupt EOF release call");
+    assert_eq!(
+        release_call,
+        RecordedInputCall::ReleaseAndFinish {
+            releases: vec![
+                ViewerEvent::Key {
+                    usage: 0x04,
+                    down: false,
+                },
+                ViewerEvent::Button {
+                    button: MouseButton::Left,
+                    down: false,
+                },
+            ],
+        }
+    );
+
+    // ...and release the StreamInputSuspension lease automatically on pipe teardown!
+    tokio::time::timeout(Duration::from_secs(3), viewer_task)
+        .await
+        .expect("viewer_task timed out on abrupt EOF")
+        .expect("viewer_task panicked on abrupt EOF");
+    assert!(
+        !leases.is_input_suspended_for(peer_vk.as_bytes()),
+        "StreamInputSuspension lease must be auto-released on abrupt viewer EOF"
+    );
+
+    // Explicitly double-check LeaseRegistry has zero lingering leases.
+    assert!(leases.suspended_peers().is_empty());
+    assert!(
+        leases
+            .try_acquire(
+                999,
+                LeaseKind::StreamInputSuspension {
+                    peer: *peer_vk.as_bytes(),
+                }
+            )
+            .is_ok()
+    );
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), ctrl_task)
+        .await
+        .expect("ctrl_task timed out")
+        .expect("ctrl_task panicked");
+}
+
+#[tokio::test]
+async fn viewer_conn2_requires_matching_conn1_and_cancels_when_conn1_closes() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().to_path_buf();
+    let config = ServiceConfig::new(Some("MioCubeBindTest".to_owned()), Some(data_dir.clone()))
+        .expect("service config");
+    let agent_hub = new_test_agent_hub();
+    let leases = LeaseRegistry::new();
+    let backend = MockControlBackend::new(Arc::clone(&agent_hub), data_dir);
+    let (opener, mut harness) = MockViewerOpener::with_session(None);
+    let hub = UserBridgeHub::new(
+        config,
+        agent_hub,
+        leases.clone(),
+        None,
+        Arc::new(Mutex::new(None)),
+        backend as Arc<dyn UserControlBackend>,
+        opener as Arc<dyn UserViewerSessionOpener>,
+    );
+
+    let cancel = CancellationToken::new();
+    let peer_vk = SigningKey::generate().verifying_key();
+
+    // 1. Without an active Conn #1, Conn #2 must be rejected before opening any viewer session.
+    let (orphan_io, orphan_task) = spawn_hub_connection(&hub, 7101, 1, cancel.clone());
+    let orphan_err = UserViewerClient::open_stream(
+        orphan_io,
+        7101,
+        1,
+        peer_vk.to_string(),
+        StreamSettings::default(),
+    )
+    .await
+    .err()
+    .expect("orphan Conn #2 without Conn #1 must be rejected");
+    assert!(
+        orphan_err.message.contains("UserCompanion")
+            || orphan_err.message.contains("unauthorized")
+            || orphan_err.message.contains("rejected")
+            || orphan_err.message.contains("shutdown"),
+        "unexpected orphan error: {}",
+        orphan_err.message
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), orphan_task).await;
+
+    // 2. Establish Conn #1 for PID 7101 on session 1.
+    let (ctrl_io, ctrl_task) = spawn_hub_connection(&hub, 7101, 1, cancel.clone());
+    let ctrl = UserControlClient::connect_stream(ctrl_io, 7101, 1)
+        .await
+        .expect("connect Conn #1");
+
+    // 3. Mismatched PID 7102 on session 1 must be rejected even though Conn #1 is active.
+    let (rogue_io, rogue_task) = spawn_hub_connection(&hub, 7102, 1, cancel.clone());
+    let rogue_err = UserViewerClient::open_stream(
+        rogue_io,
+        7102,
+        1,
+        peer_vk.to_string(),
+        StreamSettings::default(),
+    )
+    .await
+    .err()
+    .expect("mismatched PID Conn #2 must be rejected");
+    assert!(!rogue_err.message.is_empty());
+    let _ = tokio::time::timeout(Duration::from_secs(2), rogue_task).await;
+
+    // 4. Matching PID 7101 succeeds, holds a key, and is torn down when Conn #1 disconnects!
+    let (viewer_io, viewer_task) = spawn_hub_connection(&hub, 7101, 1, cancel.clone());
+    let viewer = UserViewerClient::open_stream(
+        viewer_io,
+        7101,
+        1,
+        peer_vk.to_string(),
+        StreamSettings::default(),
+    )
+    .await
+    .expect("matching Conn #2 must succeed");
+    assert!(leases.is_input_suspended_for(peer_vk.as_bytes()));
+
+    let (_video, mut input, _audio, _route_rx) = viewer.into_parts();
+    input
+        .send(ViewerEvent::Key {
+            usage: 0x05,
+            down: true,
+        })
+        .await
+        .expect("send key down");
+    let _ = tokio::time::timeout(Duration::from_secs(2), harness.input_rx.recv())
+        .await
+        .expect("press received")
+        .expect("press item");
+
+    // Disconnect Conn #1 — child token must cancel Conn #2, release held input, and clear lease!
+    ctrl.disconnect();
+    let _ = tokio::time::timeout(Duration::from_secs(3), ctrl_task).await;
+    let release_call = tokio::time::timeout(Duration::from_secs(3), harness.input_rx.recv())
+        .await
+        .expect("Conn #1 close must release Conn #2 held input")
+        .expect("release call");
+    assert_eq!(
+        release_call,
+        RecordedInputCall::ReleaseAndFinish {
+            releases: vec![ViewerEvent::Key {
+                usage: 0x05,
+                down: false,
+            }],
+        }
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(3), viewer_task).await;
+    assert!(!leases.is_input_suspended_for(peer_vk.as_bytes()));
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn viewer_egress_handles_epoch_reset_route_clear_and_backpressure_keyframe_recovery() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().to_path_buf();
+    let config = ServiceConfig::new(Some("MioCubeEgressTest".to_owned()), Some(data_dir.clone()))
+        .expect("service config");
+    let agent_hub = new_test_agent_hub();
+    let leases = LeaseRegistry::new();
+    let backend = MockControlBackend::new(Arc::clone(&agent_hub), data_dir);
+
+    let (video_tx, video_rx) = mpsc::channel(64);
+    let (audio_tx, audio_rx) = mpsc::channel(32);
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel();
+    let route_state = Arc::new(Mutex::new(Some((MemberPathKind::Direct, Some(5)))));
+    let route_state_sampler = Arc::clone(&route_state);
+    let route_sampler: RouteSampler = Arc::new(move || {
+        let current = *route_state_sampler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Box::pin(async move { current })
+    });
+    let session = ProxiedViewerSession {
+        info: UserViewerOpenInfo {
+            session_id: 88,
+            media_epoch: 1,
+            audio_epoch: 1,
+            audio_state: AudioHostState::ProcessLoopback,
+            host_muted: false,
+            codec: Codec::H264,
+            encoder_backend: Some(EncoderBackend::Nvenc),
+            frame_size: (1920, 1080),
+            displays: DisplayTopology::default(),
+            initial_route: Some((MemberPathKind::Direct, Some(5))),
+        },
+        video: Box::new(MockProxiedVideo { rx: video_rx }),
+        audio: Box::new(MockProxiedAudio { rx: audio_rx }),
+        input: Box::new(MockProxiedInput { tx: input_tx }),
+        route_sampler: Some(route_sampler),
+    };
+    let opener = Arc::new(MockViewerOpener {
+        pending: Mutex::new(Some(session)),
+    });
+    let hub = UserBridgeHub::new(
+        config,
+        agent_hub,
+        leases,
+        None,
+        Arc::new(Mutex::new(None)),
+        backend as Arc<dyn UserControlBackend>,
+        opener as Arc<dyn UserViewerSessionOpener>,
+    );
+
+    let cancel = CancellationToken::new();
+    let peer_vk = SigningKey::generate().verifying_key();
+    let (ctrl_io, ctrl_task) = spawn_hub_connection(&hub, 7201, 1, cancel.clone());
+    let _ctrl = UserControlClient::connect_stream(ctrl_io, 7201, 1)
+        .await
+        .expect("Conn #1");
+
+    let (viewer_io, viewer_task) = spawn_hub_connection(&hub, 7201, 1, cancel.clone());
+    let viewer = UserViewerClient::open_stream(
+        viewer_io,
+        7201,
+        1,
+        peer_vk.to_string(),
+        StreamSettings::default(),
+    )
+    .await
+    .expect("Conn #2");
+    assert_eq!(
+        viewer.info().initial_route,
+        Some((MemberPathKind::Direct, Some(5)))
+    );
+    let (mut video, input, mut audio, mut route_rx) = viewer.into_parts();
+
+    // 1. Route transitions from Some(Direct, 5) to None (disconnected) must be delivered!
+    assert_eq!(*route_rx.borrow(), Some((MemberPathKind::Direct, Some(5))));
+    *route_state.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            route_rx.changed().await.expect("route watch open");
+            if route_rx.borrow().is_none() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("route clearing Some -> None must propagate");
+
+    // 2. Flood epoch 1 frames followed by EpochReset(2) + epoch 2 keyframe
+    //    and reliable CtrlAltDelResult control message.
+    for seq in 1u64..=12 {
+        let _ = video_tx
+            .send(Ok(ViewerMediaEvent::Frame {
+                media_epoch: 1,
+                frame: Frame {
+                    sequence: seq,
+                    capture_us: seq * 16_000,
+                    random_access: seq == 1,
+                    data: vec![0xAA; 16 * 1024],
+                },
+            }))
+            .await;
+    }
+    let _ = audio_tx
+        .send(Ok(ViewerAudioEvent::Frame {
+            audio_epoch: 1,
+            frame: AudioFrame::opus(1, 20_000, vec![1, 2, 3, 4]),
+        }))
+        .await;
+    let _ = video_tx
+        .send(Ok(ViewerMediaEvent::EpochReset {
+            media_epoch: 2,
+            reason: None,
+            codec: Codec::H264,
+            backend: EncoderBackend::Nvenc,
+            width: 1280,
+            height: 720,
+        }))
+        .await;
+    let _ = video_tx
+        .send(Ok(ViewerMediaEvent::CtrlAltDelResult {
+            outcome: CtrlAltDelOutcome::Sent,
+            detail: Some("sas-ok".to_owned()),
+        }))
+        .await;
+    let _ = video_tx
+        .send(Ok(ViewerMediaEvent::Frame {
+            media_epoch: 2,
+            frame: Frame {
+                sequence: 1,
+                capture_us: 100_000,
+                random_access: true,
+                data: vec![0xBB; 4096],
+            },
+        }))
+        .await;
+    let _ = audio_tx
+        .send(Ok(ViewerAudioEvent::Frame {
+            audio_epoch: 2,
+            frame: AudioFrame::opus(2, 100_000, vec![9, 8, 7, 6]),
+        }))
+        .await;
+
+    let mut saw_epoch_reset = false;
+    let mut saw_cad_result = false;
+    let mut saw_epoch2_keyframe = false;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !(saw_epoch_reset && saw_cad_result && saw_epoch2_keyframe) {
+            match video.next_event().await.expect("viewer media event") {
+                ViewerMediaEvent::EpochReset {
+                    media_epoch: 2,
+                    width: 1280,
+                    height: 720,
+                    ..
+                } => saw_epoch_reset = true,
+                ViewerMediaEvent::CtrlAltDelResult {
+                    outcome: CtrlAltDelOutcome::Sent,
+                    detail,
+                } if detail.as_deref() == Some("sas-ok") => saw_cad_result = true,
+                ViewerMediaEvent::Frame { media_epoch: 2, frame }
+                    if frame.random_access && frame.data.len() == 4096 =>
+                {
+                    saw_epoch2_keyframe = true;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("must receive EpochReset, CtrlAltDelResult, and epoch 2 keyframe");
+
+    // Epoch 2 audio frame must arrive cleanly after EpochReset.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let ViewerAudioEvent::Frame {
+                audio_epoch: 2,
+                frame,
+            } = audio.next_event().await.expect("viewer audio event")
+            {
+                if frame.payload == vec![9, 8, 7, 6] {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("must receive epoch 2 audio frame");
+
+    // Clean close must invoke release_and_finish cleanly.
+    let mut input = input;
+    let empty_held = crate::desktop_stream_experiment::HeldControls::default();
+    let _ = input.release_and_finish(&empty_held).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(call) = input_rx.recv().await {
+            if matches!(call, RecordedInputCall::ReleaseAndFinish { .. }) {
+                break;
+            }
+        }
+    })
+    .await;
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), viewer_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), ctrl_task).await;
+}
+
+#[tokio::test]
+async fn control_client_cancelled_call_cleans_up_pending_and_urgent_force_release_works() {
+    struct BlockingControlBackend {
+        started: Arc<tokio::sync::Notify>,
+        release_gate: Arc<tokio::sync::Notify>,
+        force_release_count: AtomicUsize,
+    }
+
+    impl UserControlBackend for BlockingControlBackend {
+        fn handle_request<'a>(
+            &'a self,
+            request: UserControlRequest,
+            _runtime: ServiceRuntimeSnapshot,
+            _event_tx: mpsc::Sender<UserControlServerMessage>,
+            conn_cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = UserControlResponse> + Send + 'a>> {
+            Box::pin(async move {
+                match request {
+                    UserControlRequest::PingMember { .. } => {
+                        self.started.notify_one();
+                        tokio::select! {
+                            _ = self.release_gate.notified() => UserControlResponse::Ok,
+                            _ = conn_cancel.cancelled() => UserControlResponse::Error {
+                                message: "cancelled".to_owned(),
+                            },
+                        }
+                    }
+                    UserControlRequest::ForceReleaseDesktopInput => {
+                        self.force_release_desktop_input();
+                        UserControlResponse::Ok
+                    }
+                    _ => UserControlResponse::Ok,
+                }
+            })
+        }
+
+        fn force_release_desktop_input(&self) {
+            self.force_release_count.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config = ServiceConfig::new(
+        Some("MioCubePendingTest".to_owned()),
+        Some(temp.path().to_path_buf()),
+    )
+    .expect("service config");
+    let agent_hub = new_test_agent_hub();
+    let leases = LeaseRegistry::new();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release_gate = Arc::new(tokio::sync::Notify::new());
+    let backend = Arc::new(BlockingControlBackend {
+        started: Arc::clone(&started),
+        release_gate: Arc::clone(&release_gate),
+        force_release_count: AtomicUsize::new(0),
+    });
+    let (opener, _harness) = MockViewerOpener::with_session(None);
+    let hub = UserBridgeHub::new(
+        config,
+        agent_hub,
+        leases,
+        None,
+        Arc::new(Mutex::new(None)),
+        Arc::clone(&backend) as Arc<dyn UserControlBackend>,
+        opener as Arc<dyn UserViewerSessionOpener>,
+    );
+
+    let cancel = CancellationToken::new();
+    let (client_io, server_task) = spawn_hub_connection(&hub, 7301, 1, cancel.clone());
+    let client = UserControlClient::connect_stream(client_io, 7301, 1)
+        .await
+        .expect("connect Conn #1");
+
+    // 1. Start a blocking RPC, then cancel/timeout the caller future; pending map must clean up immediately!
+    let cancelled_call = tokio::time::timeout(
+        Duration::from_millis(80),
+        client.call(UserControlRequest::PingMember {
+            peer: "peer-block".to_owned(),
+        }),
+    )
+    .await;
+    assert!(cancelled_call.is_err(), "blocking RPC should time out");
+    assert_eq!(
+        client.pending_count(),
+        0,
+        "dropped/timed-out RPC future must remove its pending map entry via RAII guard"
+    );
+
+    // 2. While the blocking RPC is still running on the server, urgent ForceReleaseDesktopInput
+    //    must bypass and complete immediately!
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        client.force_release_desktop_input(),
+    )
+    .await
+    .expect("urgent force release timeout")
+    .expect("urgent force release ok");
+    assert_eq!(backend.force_release_count.load(Ordering::Acquire), 1);
+
+    release_gate.notify_waiters();
+    client.disconnect();
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[tokio::test]
+async fn service_node_host_rejects_user_file_io_and_companion_writes_recovery_card_locally() {
+    use super::user_bridge::{
+        SERVICE_USER_FILE_IO_UNAVAILABLE, ServiceNodeHost, write_recovery_card_file,
+    };
+    use super::user_protocol::FileReceiveFolderDto;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("service-data");
+    let agent_hub = new_test_agent_hub();
+    let leases = LeaseRegistry::new();
+    let shutdown = CancellationToken::new();
+    let host = ServiceNodeHost::new(data_dir, agent_hub, leases, shutdown);
+    let runtime = ServiceRuntimeSnapshot {
+        service_name: "MioCubeFileIoTest".to_owned(),
+        service_pid: 4242,
+        active_log_path: None,
+        log_error: None,
+        agent_connected: false,
+        agent_session_id: None,
+        host_mute_enabled: false,
+    };
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    let conn_cancel = CancellationToken::new();
+
+    for req in [
+        UserControlRequest::SetFileReceiveFolder {
+            folder: FileReceiveFolderDto::ChosenDirectory {
+                path: temp.path().join("user-recv"),
+            },
+        },
+        UserControlRequest::SubmitFileShare {
+            peer: "peer-1".to_owned(),
+            paths: vec![temp.path().join("secret.txt")],
+        },
+        UserControlRequest::SavedFilePath {
+            task: "tx-1".to_owned(),
+        },
+        UserControlRequest::ContinueFile {
+            task: "tx-1".to_owned(),
+            path: Some(temp.path().join("user-recv")),
+        },
+    ] {
+        let resp = host
+            .handle_request(req, runtime.clone(), event_tx.clone(), conn_cancel.clone())
+            .await;
+        match resp {
+            UserControlResponse::Error { message } => {
+                assert!(
+                    message.contains(SERVICE_USER_FILE_IO_UNAVAILABLE),
+                    "expected SERVICE_USER_FILE_IO_UNAVAILABLE, got: {message}"
+                );
+            }
+            other => panic!("expected Error for LocalSystem user-file I/O, got: {other:?}"),
+        }
+    }
+
+    // Companion-side recovery card helper writes locally at Medium IL without LocalSystem I/O.
+    let card_path = temp.path().join("nested").join("recovery-card.txt");
+    write_recovery_card_file(&card_path, "MIOCUBE-RECOVERY-TEST-CARD")
+        .expect("companion local recovery card write");
+    let content = std::fs::read_to_string(&card_path).expect("read written card");
+    assert_eq!(content, "MIOCUBE-RECOVERY-TEST-CARD");
+}

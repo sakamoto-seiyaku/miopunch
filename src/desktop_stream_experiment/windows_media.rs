@@ -14,7 +14,9 @@ use super::{
     ViewerCommand, WindowsCaptureHost, WindowsVideoDecoder, WindowsVideoEncoder,
     WindowsVideoPresenter, WindowsZeroCopyDecoder,
     viewer_prefs::ViewerPrefsStore,
-    windows_player::{DecodedPicture, play_product, play_windows_view_with_audio},
+    windows_player::{
+        DecodedPicture, play_product, play_product_via_service_pipe, play_windows_view_with_audio,
+    },
     windows_view::BgraFrame,
 };
 
@@ -110,6 +112,32 @@ impl WindowsMedia {
         let audio_backend = self.0.clone();
         play_product(
             client,
+            EndpointAddr::new(peer),
+            prefs_store,
+            stop,
+            status,
+            audio_backend,
+            Some(commands),
+            move |hwnd, width, height| backend.open_presenter(hwnd, width, height),
+        )
+        .await
+    }
+
+    pub async fn run_viewer_via_service_pipe_with_commands(
+        &self,
+        pipe_name: &str,
+        service_name: &str,
+        peer: iroh::EndpointId,
+        prefs_store: ViewerPrefsStore,
+        stop: watch::Receiver<bool>,
+        status: PlaybackStatus,
+        commands: mpsc::UnboundedReceiver<ViewerCommand>,
+    ) -> Result<(), ClientError> {
+        let backend = self.0.clone();
+        let audio_backend = self.0.clone();
+        play_product_via_service_pipe(
+            pipe_name,
+            service_name,
             EndpointAddr::new(peer),
             prefs_store,
             stop,
