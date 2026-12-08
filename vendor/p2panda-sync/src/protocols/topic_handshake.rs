@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Two-party topic handshake protocol.
+use std::fmt::{Debug, Display};
+use std::marker::PhantomData;
+
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::SendError;
+
+use crate::traits::Protocol;
+
+/// Initiator side of the topic handshake protocol.
+///
+/// After the protocol is complete both peers know the T of the initiator.
+pub struct TopicHandshakeInitiator<T> {
+    pub topic: T,
+    pub event_tx: mpsc::Sender<TopicHandshakeEvent<T>>,
+}
+
+impl<T> TopicHandshakeInitiator<T>
+where
+    T: Clone + for<'de> Deserialize<'de> + Serialize,
+{
+    pub fn new(topic: T, event_tx: mpsc::Sender<TopicHandshakeEvent<T>>) -> Self {
+        Self { topic, event_tx }
+    }
+}
+
+impl<T> Protocol for TopicHandshakeInitiator<T>
+where
+    T: Clone + Debug + for<'de> Deserialize<'de> + Serialize + Send + Sync + 'static,
+{
+    type Error = TopicHandshakeError<T>;
+    type Output = ();
+    type Message = TopicHandshakeMessage<T>;
+
+    async fn run(
+        self,
+        sink: &mut (impl Sink<Self::Message, Error = impl Debug> + Unpin),
+        stream: &mut (impl Stream<Item = Result<Self::Message, impl Debug>> + Unpin),
+    ) -> Result<Self::Output, Self::Error> {
+        // Announce that the topic handshake session has been initiated.
+        self.event_tx
+            .send(TopicHandshakeEvent::Initiate(self.topic.clone()))
+            .await?;
+
+        // Send our T topic to the remote peer.
+        sink.send(TopicHandshakeMessage::Topic(self.topic.clone()))
+            .await
+            .map_err(|err| TopicHandshakeError::MessageSink(format!("{err:?}")))?;
+
+        // Receive their Done message.
+        let Some(message) = stream.next().await else {
+            return Err(TopicHandshakeError::UnexpectedStreamClosure);
+        };
+        let message =
+            message.map_err(|err| TopicHandshakeError::MessageSink(format!("{err:?}")))?;
+        let TopicHandshakeMessage::Done = message else {
+            return Err(TopicHandshakeError::UnexpectedMessage(message));
+        };
+
+        // Send our Done message.
+        sink.send(TopicHandshakeMessage::Done)
+            .await
+            .map_err(|err| TopicHandshakeError::MessageSink(format!("{err:?}")))?;
+
+        // Announce that the topic handshake session has completed successfully.
+        self.event_tx
+            .send(TopicHandshakeEvent::Done(self.topic))
+            .await?;
+
+        sink.flush()
+            .await
+            .map_err(|err| TopicHandshakeError::MessageSink(format!("{err:?}")))?;
+
+        Ok(())
+    }
+}
+
+/// Acceptor side of the topic handshake protocol.
+///
+/// After the protocol is complete both peers know the T of the initiator.
+pub struct TopicHandshakeAcceptor<T> {
+    pub event_tx: mpsc::Sender<TopicHandshakeEvent<T>>,
+    _phantom: PhantomData<T>,
+}
+
+impl<T> TopicHandshakeAcceptor<T>
+where
+    T: Clone + for<'de> Deserialize<'de> + Serialize,
+{
+    pub fn new(event_tx: mpsc::Sender<TopicHandshakeEvent<T>>) -> Self {
+        Self {
+            event_tx,
+            _phantom: PhantomData,
+        }
+    }
+}
+
+impl<T> Protocol for TopicHandshakeAcceptor<T>
+where
+    T: Clone + Debug + for<'de> Deserialize<'de> + Serialize + Send + Sync + 'static,
+{
+    type Error = TopicHandshakeError<T>;
+    type Output = T;
+    type Message = TopicHandshakeMessage<T>;
+
+    async fn run(
+        self,
+        sink: &mut (impl Sink<Self::Message, Error = impl Debug> + Unpin),
+        stream: &mut (impl Stream<Item = Result<Self::Message, impl Debug>> + Unpin),
+    ) -> Result<Self::Output, Self::Error> {
+        // Announce that the topic handshake session has been accepted.
+        self.event_tx.send(TopicHandshakeEvent::Accept).await?;
+
+        // Receive the remote peers T topic.
+        let Some(message) = stream.next().await else {
+            return Err(TopicHandshakeError::UnexpectedStreamClosure);
+        };
+        let message =
+            message.map_err(|err| TopicHandshakeError::MessageSink(format!("{err:?}")))?;
+        let TopicHandshakeMessage::Topic(topic) = message else {
+            return Err(TopicHandshakeError::UnexpectedMessage(message));
+        };
+
+        // Announce that the topic was received.
+        self.event_tx
+            .send(TopicHandshakeEvent::TopicReceived(topic.clone()))
+            .await?;
+
+        // Send our Done message.
+        sink.send(TopicHandshakeMessage::Done)
+            .await
+            .map_err(|err| TopicHandshakeError::MessageStream(format!("{err:?}")))?;
+
+        // Receive the remote peers Done message.
+        let Some(message) = stream.next().await else {
+            return Err(TopicHandshakeError::UnexpectedStreamClosure);
+        };
+        let message =
+            message.map_err(|err| TopicHandshakeError::MessageSink(format!("{err:?}")))?;
+        let TopicHandshakeMessage::Done = message else {
+            return Err(TopicHandshakeError::UnexpectedMessage(message));
+        };
+
+        // Announce that the topic handshake session completed successfully.
+        self.event_tx
+            .send(TopicHandshakeEvent::Done(topic.clone()))
+            .await?;
+
+        sink.flush()
+            .await
+            .map_err(|err| TopicHandshakeError::MessageSink(format!("{err:?}")))?;
+
+        Ok(topic)
+    }
+}
+
+/// Protocol message types.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub enum TopicHandshakeMessage<T> {
+    Topic(T),
+    Done,
+}
+
+/// Protocol error types.
+#[derive(Clone, Debug, Error)]
+pub enum TopicHandshakeError<T> {
+    #[error("unexpected protocol message: {0}")]
+    UnexpectedMessage(TopicHandshakeMessage<T>),
+
+    #[error("stream ended before protocol completion")]
+    UnexpectedStreamClosure,
+
+    #[error("error sending on message sink: {0}")]
+    MessageSink(String),
+
+    #[error("error receiving from message stream: {0}")]
+    MessageStream(String),
+
+    #[error(transparent)]
+    MpscSend(#[from] SendError<TopicHandshakeEvent<T>>),
+}
+
+impl<T: std::fmt::Debug> Display for TopicHandshakeError<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+/// Events emitted from topic handshake protocol sessions.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TopicHandshakeEvent<T> {
+    Initiate(T),
+    Accept,
+    TopicReceived(T),
+    Done(T),
+}

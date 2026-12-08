@@ -1,0 +1,126 @@
+{
+  "packages": {
+    "iroh": {
+      "cargo_vcs_info_present": true,
+      "cargo_vcs_path": "iroh",
+      "cargo_vcs_sha": "9432590936f1bb9b7ad6d3933d5584c0da1478fd",
+      "crates_io_archive_sha256": "b47ccc5094758ea037a2b87086a36f8f1964b64a0088b3e7e01533f290f7b6ad",
+      "files": 87,
+      "source": "/home/js/.gemini/antigravity-cli/brain/242f8410-a49b-43d2-baca-922e244b9d96/scratch/upstream/tarballs/iroh-1.6.0.crate",
+      "source_format": "crate_archive",
+      "source_kind": "exact_crates_io_archive",
+      "version": "1.6.0"
+    },
+    "iroh-relay": {
+      "cargo_vcs_info_present": true,
+      "cargo_vcs_path": "iroh-relay",
+      "cargo_vcs_sha": "9432590936f1bb9b7ad6d3933d5584c0da1478fd",
+      "crates_io_archive_sha256": "4fe759bdaf2395995b4ae7411c8a6cd2e80cf52da9bb346cccc743228593d0f6",
+      "files": 45,
+      "source": "/home/js/.gemini/antigravity-cli/brain/242f8410-a49b-43d2-baca-922e244b9d96/scratch/upstream/tarballs/iroh-relay-1.6.0.crate",
+      "source_format": "crate_archive",
+      "source_kind": "exact_crates_io_archive",
+      "version": "1.6.0"
+    },
+    "js-sys": {
+      "cargo_vcs_info_present": true,
+      "cargo_vcs_path": "crates/js-sys",
+      "cargo_vcs_sha": "165586f854c852bcbc4d14d8a75a0a0e0d0abc12",
+      "crates_io_archive_sha256": "7883d941dae510fb2d978fc3fe018c71c9e2892fd38854de3e8b92c2e5ad9cc5",
+      "files": 18,
+      "source": "/home/js/.cargo/registry/cache/index.crates.io-1949cf8c6b5b557f/js-sys-0.3.106.crate",
+      "source_format": "crate_archive",
+      "source_kind": "exact_crates_io_archive",
+      "version": "0.3.106"
+    },
+    "netwatch": {
+      "cargo_vcs_info_present": true,
+      "cargo_vcs_path": "netwatch",
+      "cargo_vcs_sha": "900a2e64d244f21bbf0dfd610506d511fae5a45a",
+      "crates_io_archive_sha256": "e3e277344dc7e07c1e91ed254bf5cbc944feb2ab523caa9a7067de21ac6a0c18",
+      "files": 32,
+      "source": "/home/js/.gemini/antigravity-cli/brain/242f8410-a49b-43d2-baca-922e244b9d96/scratch/upstream/tarballs/netwatch-0.20.3.crate",
+      "source_format": "crate_archive",
+      "source_kind": "exact_crates_io_archive",
+      "version": "0.20.3"
+    },
+    "noq": {
+      "cargo_vcs_info_present": true,
+      "cargo_vcs_path": "noq",
+      "cargo_vcs_sha": "e7ccaf74afc63b29003f48c817cb6ac4260684a9",
+      "crates_io_archive_sha256": "916613ad7057fd36e8a120f720b61c72e3680b78e7be614c09a89149129833b6",
+      "files": 33,
+      "source": "/home/js/.gemini/antigravity-cli/brain/242f8410-a49b-43d2-baca-922e244b9d96/scratch/upstream/tarballs/noq-1.6.0.crate",
+      "source_format": "crate_archive",
+      "source_kind": "exact_crates_io_archive",
+      "version": "1.6.0"
+    },
+    "noq-proto": {
+      "cargo_vcs_info_present": true,
+      "cargo_vcs_path": "noq-proto",
+      "cargo_vcs_sha": "e7ccaf74afc63b29003f48c817cb6ac4260684a9",
+      "crates_io_archive_sha256": "caa60875afd25ee7507525f76707a88aa2c2d05a0da0bd06f53d82317847450a",
+      "files": 73,
+      "source": "/home/js/.gemini/antigravity-cli/brain/242f8410-a49b-43d2-baca-922e244b9d96/scratch/upstream/tarballs/noq-proto-1.6.0.crate",
+      "source_format": "crate_archive",
+      "source_kind": "exact_crates_io_archive",
+      "version": "1.6.0"
+    },
+    "p2panda-auth": {
+      "cargo_vcs_info_present": true,
+      "cargo_vcs_path": "p2panda-auth",
+      "cargo_vcs_sha": "5c17446bbc23f0fd970b26e23b8690d74ff968df",
+      "crates_io_archive_sha256": "ae9b2f2e6b73cd743b5ad745f48b438165f48eeb8a08ee412fb78d7c05738d59",
+      "files": 24,
+      "source": "/home/js/.gemini/antigravity-cli/brain/242f8410-a49b-43d2-baca-922e244b9d96/scratch/upstream/tarballs/p2panda-auth-0.8.2.crate",
+      "source_format": "crate_archive",
+      "source_kind": "exact_crates_io_archive",
+      "version": "0.8.2"
+    },
+    "p2panda-net": {
+      "cargo_vcs_info_present": true,
+      "cargo_vcs_path": "p2panda-net",
+      "cargo_vcs_sha": "5c17446bbc23f0fd970b26e23b8690d74ff968df",
+      "crates_io_archive_sha256": "06f8915d9a26b166d9d6a384a1f60d6ac1ff62ffffa52488004ad0bab4a31905",
+      "files": 91,
+      "source": "/home/js/.gemini/antigravity-cli/brain/242f8410-a49b-43d2-baca-922e244b9d96/scratch/upstream/tarballs/p2panda-net-0.8.2.crate",
+      "source_format": "crate_archive",
+      "source_kind": "exact_crates_io_archive",
+      "version": "0.8.2"
+    },
+    "p2panda-sync": {
+      "cargo_vcs_info_present": true,
+      "cargo_vcs_path": "p2panda-sync",
+      "cargo_vcs_sha": "5c17446bbc23f0fd970b26e23b8690d74ff968df",
+      "crates_io_archive_sha256": "0259189d1f149560d72c08e7f10ffce2042dd9beb7ae282c75dfb4277a01b433",
+      "files": 18,
+      "source": "/home/js/.gemini/antigravity-cli/brain/242f8410-a49b-43d2-baca-922e244b9d96/scratch/upstream/tarballs/p2panda-sync-0.8.2.crate",
+      "source_format": "crate_archive",
+      "source_kind": "exact_crates_io_archive",
+      "version": "0.8.2"
+    },
+    "portmapper": {
+      "cargo_vcs_info_present": true,
+      "cargo_vcs_path": "portmapper",
+      "cargo_vcs_sha": "900a2e64d244f21bbf0dfd610506d511fae5a45a",
+      "crates_io_archive_sha256": "22ed50a148a024a1a11b0e3162ac9ddb5fd540fa43f6cc67ec21fb698dbb154a",
+      "files": 21,
+      "source": "/home/js/.gemini/antigravity-cli/brain/242f8410-a49b-43d2-baca-922e244b9d96/scratch/upstream/tarballs/portmapper-0.20.3.crate",
+      "source_format": "crate_archive",
+      "source_kind": "exact_crates_io_archive",
+      "version": "0.20.3"
+    },
+    "swarm-discovery": {
+      "cargo_vcs_info_present": true,
+      "cargo_vcs_path": "",
+      "cargo_vcs_sha": "6ab4e590b36efd0135d25a3f2cf5520f074daefd",
+      "crates_io_archive_sha256": "c349937bc28998d12eed97a4fabcf71e78e15342b10af81eb99e6e0c248ba5fd",
+      "files": 16,
+      "source": "/home/js/.cargo/registry/cache/index.crates.io-1949cf8c6b5b557f/swarm-discovery-0.6.6.crate",
+      "source_format": "crate_archive",
+      "source_kind": "exact_crates_io_archive",
+      "version": "0.6.6"
+    }
+  },
+  "schema_version": 1
+}
