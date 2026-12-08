@@ -20,8 +20,7 @@ Windows 服务模式采用单可执行文件（`MioCube-Onboarding.exe` 与同�
    - 当活动控制台会话存在时（含尚未有用户登录的登录屏），复制自身 `SYSTEM` 主令牌并设置 `TokenSessionId` 后经 `CreateProcessAsUserW` 拉起对应会话的桌面代理；会话切换时自动迁移。
 2. **Session N `SYSTEM` 桌面代理（`--desktop-agent`）**：
    - 运行在当前活动控制台会话，仅通过 `PIPE_REJECT_REMOTE_CLIENTS` + `D:P(A;;GA;;;SY)` 命名管道与后台节点服务通信。
-   - 专责需要交互式桌面与 `SYSTEM` 权限的能力：跨 `Default`／`Winlogon`／UAC 桌面动态执行 `OpenInputDesktop` + `SetThreadDesktop` 的无窗口无 Hook DXGI 采集与硬件编码、穿透管理员窗口／UAC／受控端锁屏的 `SendInput` 与低级键鼠 Hook、宿主机显示模式切换与还原，以及息屏唤醒（`PowerRequestDisplayRequired` + `SetThreadExecutionState` + 安全桌面相对输入，不含 S3/S4 WoL）。
-   - 系统音频回环与主机静音归属以 Windows 11 真机 Session 1 `SYSTEM` 探针实测为准：若 Session 1 `SYSTEM` 支持 `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` + `SetMute(TRUE)`，则收敛在桌面代理内；否则留在用户伴随进程（登录前降级为纯视频）。
+   - 专责需要交互式桌面与 `SYSTEM` 权限的能力：跨 `Default`／`Winlogon`／UAC 桌面动态执行 `OpenInputDesktop` + `SetThreadDesktop` 的无窗口无 Hook DXGI 采集与硬件编码、穿透管理员窗口／UAC／受控端锁屏的 `SendInput` 与低级键鼠 Hook、宿主机显示模式切换与还原、息屏唤醒（`PowerRequestDisplayRequired` + `SetThreadExecutionState` + 安全桌面相对输入，不含 S3/S4 WoL），以及宿主机系统音频回环与自动静音（已于 Windows 11 Build 26100 实机探针证实：Session 1 `SYSTEM` 代理可直接调用 `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` + `IAudioEndpointVolume::SetMute(TRUE)` 采集交互用户音频并在静音下持续输出非静音 PCM，无需拆回用户进程；仅在排除播放端进程树时可由服务传入当前 User Companion PID 防嵌套回声）。
 3. **Session N 普通用户伴随进程（默认 UI / `--tray`，Medium IL）**：
    - 随用户登录静默自启到托盘，经 `PIPE_REJECT_REMOTE_CLIENTS` + `D:P(A;;GA;;;SY)(A;;GRGW;;;IU)` 命名管道接入后台服务（服务端校验客户端属于当前活动控制台会话），绝不创建第二个 QUIC 节点。
    - 承载 NSH 图形界面、托盘、D3D11 串流观看窗口与 WASAPI 播放、用户观看偏好（`%APPDATA%`）、Explorer `--share` 管道（`\\.\pipe\MioCube.Share.<SID>`），以及**全部用户上下文协作能力**：剪贴板（`RelayHost` / `OleSetClipboard` / `IStream`）、跨屏文件拖放（`RegisterDragDrop` / `DoDragDrop` / `IShellWindows`）与用户文件收发落盘。

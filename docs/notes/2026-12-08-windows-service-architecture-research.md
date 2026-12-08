@@ -133,3 +133,14 @@
    - 先在 `laptop` / `u22sz` 跑 1 个最小 Session 1 `SYSTEM` 探针：若 Session 1 `SYSTEM` 下 `Process Loopback + SetMute(TRUE)` 工作正常，则音视频 Host 全部收敛在 `DesktopAgent` 内（最简架构，甚至锁屏后仍有声音）；若 Windows 11 拒绝 `SYSTEM` 的 Process Loopback，则把音频采集/静音留在 User Helper，视频/输入留在 `DesktopAgent`。
 5. **安装／注册体验与测试闭环**：
    - 命令行子命令支持一键注册/卸载/状态查询（如 `--install-service` / `--uninstall-service` + 配置 `SoftwareSASGeneration = 1` + 服务故障自动重启 Recovery Actions），同时保留免安装开发调试入口，确保 `scripts/nsh_windows_ops.py` 能在 `laptop` 与 `u22sz` 上自动部署真实 Windows Service 并实测 **锁屏采集（`WTS_SESSIONSTATE_LOCK = 0`）+ 管理员窗口键鼠穿透 + `Ctrl+Alt+Del` (`SendSAS`) + 用户重开 UI 接管同节点**。
+
+---
+
+## 5. Windows 11 Build 26100 Session 1 `SYSTEM` 真机探针实测结果（2026-12-08）
+
+在 `laptop`（Windows 11 Build 26100，AMD Radeon 780M，3072×1920）上通过 Session 0 `NT AUTHORITY\SYSTEM`（`S-1-5-18`）调用 `WTSGetActiveConsoleSessionId` -> `DuplicateTokenEx(TokenPrimary)` -> `SetTokenInformation(TokenSessionId)` -> `CreateProcessAsUserW` 拉起 Session 1 `SYSTEM` 代理进程，并由独立 Session 1 登录用户进程播放 440 Hz 测试音，实测全部 4 项均一次性通过：
+
+1. **跨会话拉起**：`session=0 (S-1-5-18)` -> 成功拉起 `session=1 (S-1-5-18)` 代理进程。
+2. **`Default` 桌面采集与输入**：`SetThreadDesktop("Default")=OK`、`IDXGIOutput1::DuplicateOutput=OK (3072x1920)`、`AcquireNextFrame=OK`、`SendInput=OK`。
+3. **Session 1 `SYSTEM` WASAPI Process Loopback + 主机静音**：`wasapi_audio_probe.exe` 以 Session 1 `SYSTEM` 运行，成功捕获登录用户进程播放的 440 Hz 测试音——`capture_mode=process_loopback`，未静音 `unmuted_rms=0.3789 (-8.43 dBFS, 150 pkts)`，静音后 `muted_rms=0.3801 (-8.40 dBFS, 150/150 non-silent pkts)`，退出精确还原 `restored_muted=true`。**结论：主机音视频采集、编码与静音全部收敛在 `DesktopAgent` 内，关闭 User UI 或锁屏仍具备完整音画远控能力**。
+4. **`SendSAS(FALSE)` 切 `Winlogon` 安全桌面采集与 `SendInput` 返回**：Session 0 调用 `SendSAS(FALSE)` 后代理即时检测到 `OpenInputDesktop="Winlogon"`，`SetThreadDesktop("Winlogon")=OK`、`IDXGIOutput1::DuplicateOutput=OK (3072x1920)`、`AcquireNextFrame=OK`（零 `0x80070005`），随后在 `Winlogon` 桌面执行 `SendInput(VK_ESCAPE)` 成功关闭安全屏幕并回到 `Default` 桌面（`returned_default=1`）。
