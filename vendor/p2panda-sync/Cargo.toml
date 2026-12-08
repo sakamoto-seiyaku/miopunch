@@ -47,11 +47,13 @@ rustdoc-args = [
 [features]
 default = []
 ingest = ["dep:p2panda-stream"]
+native-sqlite = ["p2panda-store/sqlite", "p2panda-store/macros"]
 test_utils = [
     "dep:rand",
     "dep:tracing-subscriber",
     "p2panda-core/test_utils",
     "p2panda-store/test_utils",
+    "p2panda-store/macros",
 ]
 
 [lib]
@@ -87,15 +89,12 @@ default-features = true
 version = "0.8.2"
 default-features = false
 
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.p2panda-store]
-version = "0.8.2"
-default-features = true
-
 [dependencies.p2panda-stream]
 version = "0.8.2"
 features = ["ingest"]
 optional = true
 default-features = false
+
 
 [dependencies.pin-project-lite]
 version = "0.2.16"

@@ -1091,7 +1091,9 @@ impl ResourceEndpoint {
         )
         .with_member_contact(crate::member_transport::TRANSPORT_ID)
         .with_member_data(crate::member_transport::DATA_TRANSPORT_ID)
-        .with_member_contacts(self.member_contacts.clone())
+        .with_member_contacts(self.member_contacts.clone().map(|contacts| {
+            contacts as std::sync::Arc<dyn crate::connection_coordinator::MemberContactBook>
+        }))
     }
 
     fn signaling_contact_ids(&self) -> Vec<u64> {
@@ -1947,7 +1949,9 @@ impl ResourceEndpoint {
             self.add_configured_relays(&mut target)?;
         }
         if purpose.is_some() {
-            let mut coordinator = self.coordinator().with_migration(migration);
+            let mut coordinator = self.coordinator().with_migration(
+                migration.map(|context| context as std::sync::Arc<dyn std::any::Any + Send + Sync>),
+            );
             if race_relays {
                 use n0_watcher::Watcher;
                 let current = self.endpoint.home_relay_status().get();

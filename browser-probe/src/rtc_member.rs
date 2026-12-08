@@ -283,14 +283,6 @@ fn channel_metadata(association: &Association) -> Result<Value, JsValue> {
     )
 }
 
-// Browser API exceptions can disqualify the RTC candidate. Protected protocol
-// failures are generated as ControlFailure by the negotiation itself.
-impl From<JsValue> for ControlFailure {
-    fn from(_: JsValue) -> Self {
-        Self::DataPathUnavailable
-    }
-}
-
 pub(super) async fn bootstrap_control_unified(
     connection: &ControlHandle,
     gate: &BrowserGate,

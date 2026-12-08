@@ -377,6 +377,24 @@ impl MemberContacts {
     }
 }
 
+impl miocube_core::connection_coordinator::MemberContactBook for MemberContacts {
+    fn candidates(
+        self: Arc<Self>,
+        peer: EndpointId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = io::Result<Vec<(TransportAddr, MemberDialSource)>>> + Send>,
+    > {
+        Box::pin(async move { MemberContacts::candidates(&self, peer).await })
+    }
+
+    fn observe_async<'a>(
+        self: Arc<Self>,
+        connection: &'a Connection,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move { MemberContacts::observe_async(&self, connection).await })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

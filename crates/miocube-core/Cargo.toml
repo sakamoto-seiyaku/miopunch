@@ -1,0 +1,57 @@
+[package]
+name = "miocube-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+
+[features]
+default = []
+miopunch-test-hooks = ["iroh/miopunch-test-hooks"]
+nat-lab-test-hooks = ["iroh/miopunch-test-hooks"]
+replica-test-hooks = []
+member-signaling-test-hooks = []
+member-data-test-hooks = []
+rtc-probe = ["dep:webrtc"]
+
+[dependencies]
+miocube-types = { path = "../miocube-types" }
+base64.workspace = true
+blake3.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
+hex.workspace = true
+iroh = { version = "=1.6.0", default-features = false, features = ["tls-ring", "unstable-custom-transports"] }
+iroh-base.workspace = true
+n0-future.workspace = true
+n0-watcher.workspace = true
+noq-udp = "=1.6.0"
+p2panda-auth = { workspace = true, features = ["serde"] }
+p2panda-core.workspace = true
+p2panda-net = { path = "../../vendor/p2panda-net", default-features = false }
+p2panda-store.workspace = true
+p2panda-sync.workspace = true
+rand.workspace = true
+ring.workspace = true
+rsasl.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "io-util", "macros", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rustls.workspace = true
+tokio = { workspace = true, features = ["full"] }
+webrtc = { version = "=0.21.0", default-features = false, features = ["runtime-tokio", "crypto-ring"], optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3.106"
+wasm-bindgen = "=0.2.129"
+wasm-bindgen-futures = "0.4.79"
+
+[dev-dependencies]
+iroh = { version = "=1.6.0", default-features = false, features = ["miopunch-test-hooks"] }
+rcgen.workspace = true
+noq = { version = "=1.6.0", default-features = false, features = ["runtime-tokio", "rustls", "ring"] }

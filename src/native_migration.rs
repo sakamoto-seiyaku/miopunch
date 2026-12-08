@@ -1,5 +1,6 @@
 //! The native host keeps one endpoint registered for this device while a
 //! separately persisted destination proves admission and a member data path.
+use crate::native_client::NativeInvitationExt;
 use std::{
     collections::BTreeSet,
     net::Ipv4Addr,
