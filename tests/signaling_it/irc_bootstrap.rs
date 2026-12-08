@@ -273,6 +273,7 @@ async fn bind(node: &NativeNetwork) -> miopunch_native_probe::resources::Resourc
             Endpoint::builder(presets::Minimal)
                 .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
                 .clear_relay_transports()
+                .clear_ip_transports()
                 .bind_addr((Ipv4Addr::LOCALHOST, 0))
                 .unwrap()
                 .transport_config(
@@ -302,13 +303,13 @@ async fn formal_connect(
     server: &RestrictedEndpoint,
 ) -> (Connection, Connection) {
     let expected = client.endpoint().id();
-    let (client, server) = tokio::time::timeout(Duration::from_secs(15), async {
-        tokio::join!(client.connect(target(server), BUSINESS), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::try_join!(client.connect(target(server), BUSINESS), async {
             loop {
                 match server.accept().await.unwrap().await {
                     Ok(connection) => {
                         assert_eq!(connection.remote_id(), expected);
-                        break connection;
+                        break Ok(connection);
                     }
                     Err(error) => eprintln!("IRC_REJECTED_INCOMING error={error}"),
                 }
@@ -316,8 +317,8 @@ async fn formal_connect(
         })
     })
     .await
-    .unwrap();
-    (client.unwrap(), server)
+    .expect("bounded IRC member setup")
+    .expect("IRC member setup failed")
 }
 async fn echo(client: &Connection, server: &Connection) {
     tokio::join!(

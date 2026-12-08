@@ -1,6 +1,7 @@
 //! Three persistent members, real admission and QUIC, one intermediate member.
 #[path = "../support/native_connections.rs"]
 mod native_connections;
+use crate::common::{bind_ipv4_loopback, local_custom_resource_config};
 use iroh::endpoint::RestrictedEndpoint;
 
 use iroh::{
@@ -31,8 +32,8 @@ async fn join(admin: &mut NativeNetwork, path: &Path) -> NativeNetwork {
         .unwrap();
     node.save_resource_configuration(&admin.resource_configuration().unwrap())
         .unwrap();
-    let ae = admin.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
-    let ne = node.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
+    let ae = bind_ipv4_loopback(admin, &[ADMISSION_REQUEST_ALPN]).await;
+    let ne = bind_ipv4_loopback(&node, &[ADMISSION_REQUEST_ALPN]).await;
     let (client, server) = native_connections::control_pair(&ne, &ae, ADMISSION_REQUEST_ALPN).await;
     let (request, served) = tokio::join!(
         node.request_manual_admission(&client),
@@ -69,8 +70,7 @@ async fn nodes() -> (
         .await
         .unwrap();
     // No MQTT, native relay, address observer or member data-relay facility.
-    let mut config = b.resource_configuration().unwrap();
-    config.replacement = Some(vec![]);
+    let config = local_custom_resource_config(vec![], true);
     b.save_resource_configuration(&config).unwrap();
     let mut a = join(&mut b, &directory.path().join("a")).await;
     let c = join(&mut b, &directory.path().join("c")).await;
@@ -93,6 +93,7 @@ async fn endpoint(
 ) -> RestrictedEndpoint {
     let mut builder = Endpoint::builder(presets::Minimal)
         .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+        .clear_ip_transports()
         .bind_addr((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
         .transport_config(

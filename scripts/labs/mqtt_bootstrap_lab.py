@@ -44,7 +44,7 @@ ip netns exec "$wan" env RUST_LOG=iroh_relay::quic=info "$iroh_relay" --dev \
   --config-path "$runtime/qad.toml" > "$evidence/qad.log" 2>&1 &
 jobs+=("$!")
 ''' + source[end:]
-    source = source.replace('QAD_READY', 'QUIC server listening on')
+    source = source.replace('grep -q QAD_READY', "grep -q 'QUIC server listening on'")
     source = source.replace('positive|no_prime|path_id_retry|blocked|wrong|stale|control_cut)', 'positive|duplicate|data_cut|no_prime|path_id_retry|blocked|wrong|stale|control_cut)')
     source = source.replace('  for ns in "${names[@]}"; do', '''  for nat in "$nat_a" "$nat_b"; do
     ip netns exec "$nat" iptables-save -c > "$evidence/$nat-rules.txt" 2>/dev/null || true

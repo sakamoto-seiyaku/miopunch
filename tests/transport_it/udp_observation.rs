@@ -234,12 +234,9 @@ async fn relay_disabled_observes_the_real_quic_socket_through_a_controlled_nat()
         endpoint.bound_sockets().first().copied()
     );
     assert!(nat.packets.load(Ordering::Relaxed) > 0);
-    assert!(
-        endpoint
-            .addr()
-            .ip_addrs()
-            .any(|address| *address == nat.mapped_addr)
-    );
+    // The controlled NAT is on loopback. Observation can report its mapping,
+    // but that mapping is not eligible for automatic advertisement.
+    assert!(!endpoint.addr().ip_addrs().any(|addr| *addr == nat.mapped_addr));
     assert!(endpoint.home_relay_status().get().is_empty());
     endpoint.close().await;
 }

@@ -1,4 +1,5 @@
 //! Public Endpoint and configured-node boundaries for actual STUN datagrams.
+use crate::common::local_custom_resource_config;
 use miopunch_native_probe::control_protocol::AuthenticatedControl;
 use std::{collections::BTreeSet, net::Ipv4Addr, time::Duration};
 
@@ -302,7 +303,7 @@ async fn tcp_stun_retains_the_configured_transport_port_and_expires_on_close() {
     let node = NativeNetwork::create(directory.path().join("node"))
         .await
         .unwrap();
-    let mut config = node.resource_configuration().unwrap();
+    let mut config = local_custom_resource_config(vec![], true);
     config
         .import_trusted_replacement(vec![Resource {
             url: url.to_string(),
@@ -358,12 +359,14 @@ async fn closing_the_endpoint_retires_a_retained_tcp_observation_even_while_reso
     let node = NativeNetwork::create(directory.path().join("node"))
         .await
         .unwrap();
-    let mut config = node.resource_configuration().unwrap();
-    config.replacement = Some(vec![Resource {
-        url: url.to_string(),
-        uses: BTreeSet::from([ResourceUse::Observation]),
-        limitation: "owned endpoint-lifetime observer".into(),
-    }]);
+    let mut config = local_custom_resource_config(
+        vec![Resource {
+            url: url.to_string(),
+            uses: BTreeSet::from([ResourceUse::Observation]),
+            limitation: "owned endpoint-lifetime observer".into(),
+        }],
+        true,
+    );
     config.tcp_listen = Some((Ipv4Addr::LOCALHOST, 0).into());
     node.save_resource_configuration(&config).unwrap();
     let resources = node
@@ -451,7 +454,7 @@ async fn tcp_stun_accepts_ipv6_mapping_of_the_actual_ipv4_transport_connection()
     let node = NativeNetwork::create(directory.path().join("node"))
         .await
         .unwrap();
-    let mut config = node.resource_configuration().unwrap();
+    let mut config = local_custom_resource_config(vec![], true);
     config
         .import_trusted_replacement(vec![Resource {
             url: url.to_string(),

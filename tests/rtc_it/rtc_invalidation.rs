@@ -50,8 +50,21 @@ async fn durable_current_credential_install_invalidates_old_member_proof_and_sur
         node.save_resource_configuration(&crate::common::local_direct_resource_config())
             .unwrap();
     }
-    let admin_endpoint = admin.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
-    let member_endpoint = member.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
+    let admission_endpoint = || {
+        Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .alpns(vec![ADMISSION_REQUEST_ALPN.to_vec()])
+    };
+    let admin_endpoint = admin
+        .bind_endpoint_with(admission_endpoint())
+        .await
+        .unwrap();
+    let member_endpoint = member
+        .bind_endpoint_with(admission_endpoint())
+        .await
+        .unwrap();
     let (request, served) =
         native_connections::control_pair(&member_endpoint, &admin_endpoint, ADMISSION_REQUEST_ALPN)
             .await;

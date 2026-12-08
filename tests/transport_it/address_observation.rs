@@ -1,4 +1,5 @@
 //! Actual native observation sockets, resource selection and hostname verification.
+use crate::common::local_custom_resource_config;
 use iroh::{
     Endpoint, RelayConfig, RelayMap,
     endpoint::{ObservationDialAddresses, ObservationFamily, presets},
@@ -113,13 +114,13 @@ async fn native_stun_uses_each_actual_binding_and_refills_to_the_fifth_station()
         );
         silent_stations.push(socket);
     }
-    let mut config = node.resource_configuration().unwrap();
-    config.replacement = Some(
+    let mut config = local_custom_resource_config(
         failures
             .iter()
             .chain([&origin_v4, &origin_v6, &alias])
             .map(|url| resource(url.to_string()))
             .collect(),
+        true,
     );
     config.tcp_direct_disabled = true;
     config.observation_addresses.insert(
@@ -266,12 +267,12 @@ async fn native_tcp_stun_uses_the_corresponding_listener_and_per_family_dns_rule
         );
         sources.push(receive);
     }
-    let mut config = node.resource_configuration().unwrap();
-    config.replacement = Some(
+    let mut config = local_custom_resource_config(
         origins
             .iter()
             .map(|url| resource(url.to_string()))
             .collect(),
+        true,
     );
     config.observation_addresses.insert(
         origins[0].to_string(),
@@ -340,11 +341,13 @@ async fn configured_qad_keeps_hostname_verification_and_the_actual_family_bindin
             .await
             .unwrap();
         let origin: iroh::RelayUrl = "https://localhost/".parse().unwrap();
-        let mut config = node.resource_configuration().unwrap();
-        config.replacement = Some(vec![
-            resource(origin.to_string()),
-            resource("https://wrong.invalid/".into()),
-        ]);
+        let mut config = local_custom_resource_config(
+            vec![
+                resource(origin.to_string()),
+                resource("https://wrong.invalid/".into()),
+            ],
+            true,
+        );
         config.tcp_direct_disabled = true;
         // The reachable localhost station sorts after five real failed destinations.
         for index in 0..5 {

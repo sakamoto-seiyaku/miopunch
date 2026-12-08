@@ -10,7 +10,7 @@ use n0_future::time::Instant;
 use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 const ALPN: &[u8] = b"miopunch/member-attempt-test/1";
@@ -65,7 +65,7 @@ async fn no_joint_member_data_path_is_reported_as_unreachable_without_a_handle()
 }
 #[derive(Debug, Clone)]
 struct DeadlineGate {
-    expected: Instant,
+    expected: Arc<OnceLock<Instant>>,
     observed: Arc<Mutex<Vec<Instant>>>,
 }
 impl EndpointAdmission for DeadlineGate {
@@ -73,12 +73,12 @@ impl EndpointAdmission for DeadlineGate {
         false
     }
     async fn admit(&self, connection: &ControlConnection) -> io::Result<AdmissionOutcome> {
-        assert_eq!(connection.caller_deadline(), Some(self.expected));
+        let expected = *self.expected.get().expect("fixture armed before dialing");
         let deadline = connection
             .caller_deadline()
             .expect("caller supplied one absolute deadline");
         self.observed.lock().unwrap().push(deadline);
-        assert_eq!(deadline, self.expected);
+        assert_eq!(deadline, expected);
         n0_future::time::timeout(
             deadline.saturating_duration_since(Instant::now()),
             std::future::pending::<()>(),
@@ -91,6 +91,7 @@ impl EndpointAdmission for DeadlineGate {
 async fn endpoint(gate: impl EndpointAdmission + 'static) -> RestrictedEndpoint {
     Endpoint::builder(presets::Minimal)
         .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+        .clear_ip_transports()
         .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .unwrap()
         .clear_relay_transports()
@@ -102,14 +103,16 @@ async fn endpoint(gate: impl EndpointAdmission + 'static) -> RestrictedEndpoint 
 }
 #[tokio::test]
 async fn one_absolute_caller_deadline_reaches_both_protected_hooks_without_refresh() {
-    let deadline = Instant::now() + Duration::from_millis(350);
+    let expected = Arc::new(OnceLock::new());
     let observed = Arc::new(Mutex::new(Vec::new()));
     let gate = DeadlineGate {
-        expected: deadline,
+        expected: expected.clone(),
         observed: observed.clone(),
     };
     let a = endpoint(gate.clone()).await;
     let b = endpoint(gate).await;
+    let deadline = Instant::now() + Duration::from_millis(350);
+    expected.set(deadline).unwrap();
     tokio::time::sleep(Duration::from_millis(150)).await;
     let started = std::time::Instant::now();
     let (local, remote) = tokio::time::timeout(Duration::from_secs(2), async {

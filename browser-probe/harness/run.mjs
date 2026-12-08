@@ -67,11 +67,20 @@ function staticServer() {
     ['/pkg/miopunch_browser_probe_bg.wasm', ['pkg/miopunch_browser_probe_bg.wasm', 'application/wasm']],
   ]);
   return createServer((request, response) => {
-    const [path, type] = files.get(new URL(request.url, 'http://localhost').pathname) ?? [];
+    const pathname = new URL(request.url, 'http://localhost').pathname;
+    // wasm-bindgen's entry module imports the generated JavaScript snippets.
+    const snippet = /^\/pkg\/snippets\/(?:[\w-]+\/)+[\w-]+\.js$/.test(pathname);
+    const [path, type] = files.get(pathname) ?? (snippet ? [pathname.slice(1), 'text/javascript'] : []);
     if (!path) return response.writeHead(404).end();
     response.setHeader('Content-Type', type);
     createReadStream(join(browserRoot, path)).on('error', () => response.writeHead(500).end()).pipe(response);
   });
+}
+
+async function browserIdentity(page, label) {
+  const identity = await withTimeout(page.evaluate(() => window.ready), label);
+  assert.ok(typeof identity === 'string' && identity, `${label}: browser did not initialize`);
+  return identity;
 }
 
 checkWasmPackage(join(browserRoot, 'pkg'));
@@ -95,20 +104,20 @@ try {
   page.on('pageerror', error => console.error(`browser error: ${error}`));
   const url = `http://127.0.0.1:${web.address().port}/?relay=${encodeURIComponent(relay)}`;
   await page.goto(url);
-  const first = await withTimeout(page.evaluate(() => window.ready), 'first browser start');
+  const first = await browserIdentity(page, 'first browser start');
   assert.notEqual(first, nativeId, 'browser needs its own node identity');
   assert.equal(await withTimeout(page.evaluate(target => window.node.ping(target), nativeId), 'first exchange'), 'PONG');
   console.log(`FIRST_EXCHANGE browser=${first} native=${nativeId} relay=${relay}`);
 
   await page.reload();
-  const restored = await withTimeout(page.evaluate(() => window.ready), 'reloaded browser start');
+  const restored = await browserIdentity(page, 'reloaded browser start');
   assert.equal(restored, first, 'reload must restore browser identity');
   assert.equal(await withTimeout(page.evaluate(target => window.node.ping(target), nativeId), 'reloaded exchange'), 'PONG');
   console.log(`RELOAD_IDENTITY ${restored}`);
 
   await page.evaluate(() => localStorage.clear());
   await page.reload();
-  const cleared = await withTimeout(page.evaluate(() => window.ready), 'cleared browser start');
+  const cleared = await browserIdentity(page, 'cleared browser start');
   assert.notEqual(cleared, first, 'cleared storage must not impersonate old identity');
   assert.equal(await withTimeout(page.evaluate(target => window.node.ping(target), nativeId), 'cleared exchange'), 'PONG');
   console.log(`CLEARED_IDENTITY ${cleared}`);

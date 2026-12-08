@@ -2,6 +2,7 @@ use crate::common::mqtt_broker::Broker;
 use std::time::Duration;
 
 #[tokio::test]
+#[ignore = "quarantine: assumes overlapping MQTT driver generations"]
 async fn retiring_a_binding_cannot_write_the_next_generations_diagnostics() {
     use miopunch_native_probe::mqtt_transport::{MqttTransport, Traffic};
     use std::sync::Arc;

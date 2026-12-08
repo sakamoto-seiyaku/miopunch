@@ -8,6 +8,7 @@ mod member_relay_backpressure;
 mod member_relay_rate_baseline;
 #[path = "../support/native_connections.rs"]
 mod native_connections;
+use crate::common::{bind_ipv4_loopback, local_custom_resource_config};
 use iroh::endpoint::RestrictedEndpoint;
 
 use iroh::{
@@ -38,8 +39,8 @@ async fn join(admin: &mut NativeNetwork, path: &Path) -> NativeNetwork {
         .unwrap();
     node.save_resource_configuration(&admin.resource_configuration().unwrap())
         .unwrap();
-    let ae = admin.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
-    let ne = node.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
+    let ae = bind_ipv4_loopback(admin, &[ADMISSION_REQUEST_ALPN]).await;
+    let ne = bind_ipv4_loopback(&node, &[ADMISSION_REQUEST_ALPN]).await;
     let (client, server) = native_connections::control_pair(&ne, &ae, ADMISSION_REQUEST_ALPN).await;
     let (request, served) = tokio::join!(
         node.request_manual_admission(&client),
@@ -76,13 +77,14 @@ async fn nodes() -> (
         .await
         .unwrap();
     // No MQTT, native relay, address observer or member data-relay facility.
-    let mut config = b.resource_configuration().unwrap();
-    config.replacement = Some(vec![]);
-    config.tcp_listen = Some("127.0.0.1:0".parse().unwrap());
-    config.udp_direct_disabled = true;
+    let mut config = local_custom_resource_config(vec![], true);
     b.save_resource_configuration(&config).unwrap();
     let mut a = join(&mut b, &directory.path().join("a")).await;
     let mut c = join(&mut b, &directory.path().join("c")).await;
+    // Admission uses local UDP. Only the subsequent relay topology uses
+    // TCP-only outer links unless the scenario adds a UDP backup.
+    config.tcp_listen = Some((Ipv4Addr::LOCALHOST, 0).into());
+    config.udp_direct_disabled = true;
     let saved = std::fs::read(directory.path().join("b/genesis.credential")).unwrap();
     let credential = miopunch_native_probe::genesis_recovery::GenesisCredential::from_saved(
         saved[..32].try_into().unwrap(),
@@ -141,6 +143,7 @@ async fn endpoint_with_signal(
 ) -> RestrictedEndpoint {
     let mut builder = Endpoint::builder(presets::Minimal)
         .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+        .clear_ip_transports()
         .bind_addr((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
         .transport_config(

@@ -10,7 +10,12 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use iroh::{
+    Endpoint,
+    endpoint::{RestrictedEndpoint, presets},
+};
 use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+use miopunch_native_probe::native_network::NativeNetwork;
 use miopunch_native_probe::resources::{Resource, ResourceConfig, ResourceTable, ResourceUse};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -21,6 +26,18 @@ use tokio::{
 
 #[path = "../support/relay_contact_broker.rs"]
 pub mod mqtt_broker;
+
+pub async fn bind_ipv4_loopback(node: &NativeNetwork, alpns: &[&[u8]]) -> RestrictedEndpoint {
+    node.bind_endpoint_with(
+        Endpoint::builder(presets::Minimal)
+            .alpns(alpns.iter().map(|alpn| alpn.to_vec()).collect())
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+}
 
 pub fn local_direct_resource_config() -> ResourceConfig {
     let mut config = local_custom_resource_config(vec![], true);

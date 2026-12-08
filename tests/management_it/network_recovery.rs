@@ -7,7 +7,7 @@ use crate::common::{local_custom_resource_config, mqtt_broker::Broker};
 use bytes::BytesMut;
 use iroh::{
     EndpointAddr,
-    endpoint::{Connection, RestrictedEndpoint},
+    endpoint::{Connection, ControlConnection, RestrictedEndpoint},
 };
 use miopunch_native_probe::{
     admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope},
@@ -153,6 +153,11 @@ async fn connect(
 ) -> (Connection, Connection) {
     native_connections::member_pair(client, server, alpn).await
 }
+
+async fn accept_recovery(endpoint: &RestrictedEndpoint) -> Arc<ControlConnection> {
+    let incoming = endpoint.accept().await.unwrap().accept_control().unwrap();
+    Arc::new(incoming.await.unwrap())
+}
 async fn join(c: &mut NativeNetwork, path: &std::path::Path) -> NativeNetwork {
     let mut node = join_local_node(path, c.manual_invitation().unwrap()).await;
     let ce = c.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
@@ -224,7 +229,7 @@ async fn old_member_recovers_from_the_only_online_unknown_member_at_startup() {
         BUSINESS.to_vec(),
     ]);
     let serving = async {
-        let connection = c_endpoint.endpoint().accept().await.unwrap().await.unwrap();
+        let connection = accept_recovery(c_endpoint.endpoint()).await;
         c.serve_network_recovery(&c_endpoint, &connection)
             .await
             .unwrap();
@@ -355,7 +360,7 @@ async fn old_secret_with_a_new_identity_keeps_only_bootstrap_scope() {
         BUSINESS.to_vec(),
     ]);
     let serve = async {
-        let incoming = c_endpoint.endpoint().accept().await.unwrap().await.unwrap();
+        let incoming = accept_recovery(c_endpoint.endpoint()).await;
         assert!(
             c.admission_gate()
                 .allows(&incoming, ProtocolScope::Bootstrap)
@@ -459,7 +464,7 @@ async fn missing_causal_dependency_waits_then_recovers_from_the_saved_source() {
         .filter(|record| Hash::digest(record.header()) != missing)
         .collect();
     let serving = async {
-        let connection = endpoint.endpoint().accept().await.unwrap().await.unwrap();
+        let connection = accept_recovery(endpoint.endpoint()).await;
         c.serve_network_recovery_fixture(&endpoint, &connection, &incomplete)
             .await
             .unwrap();
@@ -476,7 +481,7 @@ async fn missing_causal_dependency_waits_then_recovers_from_the_saved_source() {
     );
     assert!(a.management_record(pending).await.unwrap().is_none());
     let serving = async {
-        let connection = endpoint.endpoint().accept().await.unwrap().await.unwrap();
+        let connection = accept_recovery(endpoint.endpoint()).await;
         c.serve_network_recovery(&endpoint, &connection)
             .await
             .unwrap();
@@ -521,7 +526,7 @@ async fn no_online_candidate_waits_and_new_contact_recovers_on_the_same_endpoint
         .await
         .unwrap();
     let serving = async {
-        let connection = c_endpoint.endpoint().accept().await.unwrap().await.unwrap();
+        let connection = accept_recovery(c_endpoint.endpoint()).await;
         c.serve_network_recovery(&c_endpoint, &connection)
             .await
             .unwrap();
@@ -603,7 +608,7 @@ async fn entry_condition(duplicate_hint: bool) {
         None
     };
     let serving = async {
-        let connection = c_endpoint.endpoint().accept().await.unwrap().await.unwrap();
+        let connection = accept_recovery(c_endpoint.endpoint()).await;
         c.serve_network_recovery(&c_endpoint, &connection)
             .await
             .unwrap();
@@ -713,7 +718,7 @@ async fn a_false_candidate_without_the_network_secret_never_supplies_history() {
         .await
         .unwrap();
     let serving = async {
-        let connection = ce.endpoint().accept().await.unwrap().await.unwrap();
+        let connection = accept_recovery(ce.endpoint()).await;
         c.serve_network_recovery(&ce, &connection).await.unwrap();
     };
     let (status, ()) = tokio::time::timeout(Duration::from_secs(30), async {

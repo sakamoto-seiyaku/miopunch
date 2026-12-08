@@ -1437,6 +1437,7 @@ async fn default_lan_discovery_publishes_and_local_disclosure_choices_are_respec
 }
 
 #[tokio::test]
+#[ignore = "quarantine: retired p2panda high-level LAN actor probe"]
 async fn p2panda_high_level_active_publishes_while_its_passive_branch_is_inactive() {
     use futures_util::StreamExt;
     use miopunch_native_probe::mdns_lookup::{DiscoveryEvent, MdnsAddressLookup};

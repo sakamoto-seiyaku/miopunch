@@ -670,24 +670,32 @@ async fn cancel_and_deadline_close_only_the_pending_original_m_and_preserve_heal
             &_dir.path().join("b"),
             Endpoint::builder(iroh::endpoint::presets::Minimal)
                 .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
-                .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+                .clear_ip_transports()
+                .bind_addr((Ipv4Addr::LOCALHOST, 0))
                 .unwrap(),
             PendingControl {
                 entered: Arc::new(Mutex::new(Some(entered))),
             },
         )
         .await;
-        let token = tokio_util::sync::CancellationToken::new();
-        let deadline = n0_future::time::Instant::now() + Duration::from_secs(2);
-        let ctx = AttemptContext::new(deadline, token.clone());
         // A fresh endpoint prevents the healthy session's peer address cache
         // from selecting its existing socket instead of this controlled route.
         let pending_client = a
-            .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+            .bind_configured_endpoint_with(
+                Endpoint::builder(iroh::endpoint::presets::Minimal)
+                    .clear_ip_transports()
+                    .bind_addr((Ipv4Addr::LOCALHOST, 0))
+                    .unwrap(),
+            )
             .await
             .unwrap();
         let caller = pending_client.coordinator();
-        let address = pending.addr();
+        let address = iroh::EndpointAddr::new(pending.id()).with_ip_addr(
+            *pending.addr().ip_addrs().next().expect("pending IPv4 socket"),
+        );
+        let token = tokio_util::sync::CancellationToken::new();
+        let deadline = n0_future::time::Instant::now() + Duration::from_secs(2);
+        let ctx = AttemptContext::new(deadline, token.clone());
         let started = std::time::Instant::now();
         let out = tokio::spawn(async move {
             caller
