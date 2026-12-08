@@ -1,26 +1,32 @@
-use std::{
-    cmp,
+use alloc::{
+    borrow::ToOwned,
+    boxed::Box,
     collections::{BTreeMap, VecDeque, btree_map},
+    format,
+    string::String,
+    sync::Arc,
+    vec::Vec,
+};
+use core::{
+    cmp,
     convert::TryFrom,
-    fmt, io, mem,
+    fmt, mem,
     net::SocketAddr,
     num::{NonZeroU32, NonZeroUsize},
-    sync::Arc,
 };
+use std::io;
 
 use bytes::{Bytes, BytesMut};
 use frame::StreamMetaVec;
 
 use rand::{RngExt, SeedableRng, rngs::StdRng};
-use rustc_hash::FxHashMap;
 use thiserror::Error;
 use tracing::{debug, error, trace, trace_span, warn};
 
 use crate::{
-    Dir, Duration, EndpointConfig, FourTuple, Frame, INITIAL_MTU, Instant, MAX_CID_SIZE,
+    Dir, Duration, EndpointConfig, FourTuple, Frame, FxHashMap, INITIAL_MTU, Instant, MAX_CID_SIZE,
     MAX_STREAM_COUNT, MIN_INITIAL_SIZE, Side, StreamId, TIMER_GRANULARITY, TokenStore, Transmit,
     TransportError, TransportErrorCode, VarInt,
-    cid_generator::ConnectionIdGenerator,
     cid_queue::CidQueue,
     config::{ServerConfig, TransportConfig},
     congestion::Controller,
@@ -50,6 +56,8 @@ use crate::{
     transport_parameters::TransportParameters,
 };
 
+mod miocube_ext;
+use miocube_ext::MiocubeConnFields;
 mod ack_frequency;
 use ack_frequency::AckFrequencyState;
 
@@ -72,6 +80,7 @@ mod packet_builder;
 use packet_builder::{PacketBuilder, PadDatagram};
 
 mod packet_crypto;
+mod packet_map;
 use packet_crypto::CryptoState;
 pub(crate) use packet_crypto::EncryptionLevel;
 
@@ -90,7 +99,9 @@ pub use spaces::Retransmits;
 #[cfg(not(fuzzing))]
 use spaces::Retransmits;
 pub(crate) use spaces::SpaceKind;
-use spaces::{OpenStatus, PacketSpace, SendableFrames, SentPacket, ThinRetransmits};
+use spaces::{
+    OpenStatus, PacketNumberSpace, PacketSpace, SendableFrames, SentPacket, ThinRetransmits,
+};
 
 mod stats;
 pub use stats::{ConnectionStats, FrameStats, PathAcknowledgment, PathStats, UdpStats};
@@ -104,10 +115,10 @@ pub use streams::StreamsState;
 use streams::StreamsState;
 pub use streams::{
     Chunks, ClosedStream, FinishError, ReadError, ReadableError, RecvStream, SendStream,
-    ShouldTransmit, StreamEvent, Streams, WriteError,
+    ShouldTransmit, StreamAffinity, StreamEvent, Streams, WriteError,
 };
 
-mod timer;
+pub(crate) mod timer;
 use timer::{Timer, TimerTable};
 
 mod transmit_buf;
@@ -179,13 +190,7 @@ impl FreshPathProbe {
 pub struct Connection {
     endpoint_config: Arc<EndpointConfig>,
     config: Arc<TransportConfig>,
-    /// Dynamic, connection-local ordinary-frame eligibility. Validation and
-    /// acknowledgment probes remain possible on an unqualified path.
-    application_data_permit: Option<Arc<dyn Fn(FourTuple) -> bool + Send + Sync>>,
-    application_path_ack_required: Option<Arc<dyn Fn(FourTuple) -> bool + Send + Sync>>,
-    stream_receive_observation: Option<Box<StreamReceiveObservation>>,
-    #[cfg(feature = "miopunch-test-hooks")]
-    suppressed_path_acks: Option<(TestAckTarget, Arc<std::sync::atomic::AtomicBool>)>,
+    pub(crate) miocube: MiocubeConnFields,
     rng: StdRng,
     /// Consolidated cryptographic state
     crypto_state: CryptoState,
@@ -210,10 +215,6 @@ pub struct Connection {
     /// migrations. So a single multipath path ID could see several [`PathData`]s each with
     /// their unique [`PathData::generation].
     path_generation_counter: u64,
-    /// Socket chosen by the current transmit poll, including previous/off-path data.
-    transmit_local_socket: Option<crate::LocalSocketId>,
-    /// Whether any encoded packet in the current transmit needs application permission.
-    transmit_requires_application_permission: bool,
     /// Whether MTU detection is supported in this environment
     allow_mtud: bool,
     state: State,
@@ -336,11 +337,6 @@ pub struct Connection {
 
     /// State for n0's (<https://n0.computer>) nat traversal protocol.
     n0_nat_traversal: n0_nat_traversal::State,
-    ipv4_nat_traversal_probes_paused: bool,
-    ipv6_nat_traversal_probes_paused: bool,
-    nat_traversal_probe_gate: Option<Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>>,
-    retained_nat_mappings: FxHashMap<FourTuple, usize>,
-    nat_traversal_probes_permitted: bool,
     qlog: QlogSink,
 }
 
@@ -363,7 +359,8 @@ impl Connection {
         remote_cid: ConnectionId,
         network_path: FourTuple,
         crypto: Box<dyn crypto::Session>,
-        cid_gen: &dyn ConnectionIdGenerator,
+        local_cid_len: usize,
+        local_cid_lifetime: Option<Duration>,
         now: Instant,
         version: u32,
         allow_mtud: bool,
@@ -429,20 +426,21 @@ impl Connection {
         let local_cid_state = FxHashMap::from_iter([(
             PathId::ZERO,
             CidState::new(
-                cid_gen.cid_len(),
-                cid_gen.cid_lifetime(),
+                local_cid_len,
+                local_cid_lifetime,
                 now,
                 if pref_addr_cid.is_some() { 2 } else { 1 },
             ),
         )]);
 
+        let crypto_state = CryptoState::new(crypto, init_cid, side, &mut rng);
+        #[cfg(test)]
+        let crypto_state = crypto_state.with_key_phase_size(config.initial_key_phase_size);
+
         let mut this = Self {
             endpoint_config,
-            application_data_permit: None,
-            application_path_ack_required: None,
-            #[cfg(feature = "miopunch-test-hooks")]
-            suppressed_path_acks: None,
-            crypto_state: CryptoState::new(crypto, init_cid, side, &mut rng),
+            miocube: MiocubeConnFields::default(),
+            crypto_state,
             handshake_cid: local_cid,
             remote_handshake_cid: remote_cid,
             local_cid_state,
@@ -454,8 +452,6 @@ impl Connection {
                 },
             )]),
             path_generation_counter: 0,
-            transmit_local_socket: None,
-            transmit_requires_application_permission: false,
             allow_mtud,
             state,
             side: connection_side,
@@ -486,7 +482,6 @@ impl Connection {
 
             next_observed_addr_seq_no: 0u32.into(),
 
-            stream_receive_observation: None,
             streams: StreamsState::new(
                 side,
                 config.max_concurrent_uni_streams,
@@ -494,6 +489,7 @@ impl Connection {
                 config.send_window,
                 config.receive_window,
                 config.stream_receive_window,
+                config.send_fairness,
             ),
             datagrams: DatagramState::default(),
             config,
@@ -511,11 +507,6 @@ impl Connection {
             abandoned_paths: Default::default(),
 
             n0_nat_traversal: Default::default(),
-            ipv4_nat_traversal_probes_paused: false,
-            ipv6_nat_traversal_probes_paused: false,
-            nat_traversal_probe_gate: None,
-            retained_nat_mappings: FxHashMap::default(),
-            nat_traversal_probes_permitted: true,
             qlog,
         };
         if path_validated {
@@ -541,6 +532,21 @@ impl Connection {
     #[must_use]
     pub fn poll_timeout(&self) -> Option<Instant> {
         self.timers.peek()
+    }
+
+    /// Returns the instant at which `timer` is armed to fire, or `None` if it is not.
+    ///
+    /// `None` covers the timer never having been armed, having fired, and having been
+    /// cancelled.
+    #[cfg(test)]
+    pub(crate) fn timer_pending(&self, timer: Timer) -> Option<Instant> {
+        self.timers.get(timer)
+    }
+
+    /// Whether the connection is in the draining state
+    #[cfg(test)]
+    pub(crate) fn is_draining(&self) -> bool {
+        matches!(self.state.as_type(), StateType::Draining)
     }
 
     /// Returns application-facing events
@@ -628,37 +634,6 @@ impl Connection {
         self.open_path_ensure_inner(network_path, initial_status, now, false)
     }
 
-    /// Open a tentative path only if one more consecutive path ID and its
-    /// remote CID are available for a later, higher-priority path.
-    pub fn open_path_ensure_with_spare(
-        &mut self,
-        network_path: FourTuple,
-        initial_status: PathStatus,
-        now: Instant,
-    ) -> Result<(PathId, bool), PathError> {
-        self.open_path_ensure_inner(network_path, initial_status, now, true)
-    }
-
-    fn open_path_ensure_inner(
-        &mut self,
-        network_path: FourTuple,
-        initial_status: PathStatus,
-        now: Instant,
-        keep_spare: bool,
-    ) -> Result<(PathId, bool), PathError> {
-        let existing_open_path = self.paths.iter().find(|(id, path)| {
-            network_path.is_probably_same_path(&path.data.network_path)
-                && !self.abandoned_paths.contains(id)
-        });
-        match existing_open_path {
-            Some((path_id, _state)) => Ok((*path_id, true)),
-            None => Ok((
-                self.open_path_inner(network_path, initial_status, now, keep_spare)?,
-                false,
-            )),
-        }
-    }
-
     /// Opens a new path.
     ///
     /// Further errors might occur and they will be emitted in [`PathEvent::Abandoned`]
@@ -671,51 +646,6 @@ impl Connection {
         now: Instant,
     ) -> Result<PathId, PathError> {
         self.open_path_inner(network_path, initial_status, now, false)
-    }
-
-    fn open_path_inner(
-        &mut self,
-        network_path: FourTuple,
-        initial_status: PathStatus,
-        now: Instant,
-        keep_spare: bool,
-    ) -> Result<PathId, PathError> {
-        let Some(max_path_id) = self.max_path_id() else {
-            return Err(PathError::MultipathNotNegotiated);
-        };
-        if self.side().is_server() {
-            return Err(PathError::ServerSideNotAllowed);
-        }
-
-        let max_abandoned = self.abandoned_paths.max();
-        let max_used = self.paths.keys().last().copied();
-        let path_id = max_abandoned
-            .max(max_used)
-            .unwrap_or(PathId::ZERO)
-            .saturating_add(1u8);
-
-        let last_required = if keep_spare { path_id.next() } else { path_id };
-        if last_required > max_path_id || (keep_spare && last_required == path_id) {
-            trace!(?last_required, ?max_path_id, ?network_path, "path ID limit reached");
-            self.spaces[SpaceId::Data].pending.paths_blocked = Some(self.remote_max_path_id);
-            return Err(PathError::MaxPathIdReached);
-        }
-        if let Some(missing) = [path_id, last_required]
-            .into_iter()
-            .find(|id| !self.remote_cids.contains_key(id))
-        {
-            trace!(?missing, ?network_path, "remote path CID unavailable");
-            self.spaces[SpaceId::Data]
-                .pending
-                .path_cids_blocked
-                .insert(missing, VarInt(0));
-            return Err(PathError::RemoteCidsExhausted);
-        }
-
-        let path = self.create_path(path_id, network_path, now, None);
-        path.status.local_update_initial(initial_status);
-
-        Ok(path_id)
     }
 
     /// Closes a path and sends a PATH_ABANDON frame with the passed error code.
@@ -803,7 +733,8 @@ impl Connection {
     /// Only to be called once sure this path should be abandoned, all checks
     /// should have happened before calling this.
     fn abandon_path(&mut self, now: Instant, path_id: PathId, reason: PathAbandonReason) {
-        self.streams.release_business_path(path_id);
+        self.streams.retire_path(path_id);
+        self.requeue_unacknowledged_stream_frames(path_id);
         trace!(%path_id, ?reason, "abandoning path");
 
         let pending_space = &mut self.spaces[SpaceId::Data].pending;
@@ -1023,6 +954,8 @@ impl Connection {
     /// The timer is extended to 3*PTO if such value is greater than the configured timeout,
     /// applying the guidance of RFC9000 §10.1 to multipaths.
     ///
+    /// The extension is at most [`MAX_THREE_PTO`].
+    ///
     /// The timer only applies for non-closed, multiplath-negotiated connections.
     fn rearm_path_max_idle_timer(&mut self, now: Instant, space: SpaceKind, path_id: PathId) {
         let timer = Timer::PerPath(path_id, PathTimer::PathIdle);
@@ -1032,7 +965,10 @@ impl Connection {
         }
 
         if let Some(timeout) = self.path_data(path_id).idle_timeout {
-            let dt = cmp::max(timeout, 3 * self.pto(space, path_id));
+            let dt = cmp::max(
+                timeout,
+                cmp::min(3 * self.pto(space, path_id), MAX_THREE_PTO),
+            );
             self.timers.set(timer, now + dt, self.qlog.with_time(now));
         } else {
             self.timers.stop(timer, self.qlog.with_time(now));
@@ -1189,276 +1125,6 @@ impl Connection {
         Some(transmit.into_parts().0)
     }
 
-    /// Return a packet together with the actual local socket selected for it.
-    ///
-    /// Drivers using [`FourTuple::with_local_socket`] must use this method and
-    /// keep the binding when buffering a pending send. In particular, a
-    /// previous-path challenge or an off-path response need not use the current
-    /// socket of its `PathId`.
-    pub fn poll_transmit_with_socket(
-        &mut self,
-        now: Instant,
-        max_datagrams: NonZeroUsize,
-        buf: &mut Vec<u8>,
-    ) -> Option<crate::SocketTransmit> {
-        self.poll_transmit_with_socket_options(now, max_datagrams, buf, &mut |_| {
-            Some(max_datagrams)
-        })
-    }
-
-    /// Build a transmit on eligible bindings, using each binding's batch limit.
-    /// Returning `None` from `path_options` leaves the path's frames queued and
-    /// allows other bindings to advance. Off-path probes use their actual binding.
-    pub fn poll_transmit_with_socket_options(
-        &mut self,
-        now: Instant,
-        max_datagrams: NonZeroUsize,
-        buf: &mut Vec<u8>,
-        path_options: &mut dyn FnMut(FourTuple) -> Option<NonZeroUsize>,
-    ) -> Option<crate::SocketTransmit> {
-        self.transmit_local_socket = None;
-        self.transmit_requires_application_permission = false;
-        let transmit = self.poll_transmit_inner(now, max_datagrams, buf, path_options)?;
-        Some(crate::SocketTransmit::new(
-            transmit,
-            self.transmit_local_socket,
-            self.transmit_requires_application_permission,
-        ))
-    }
-
-    fn poll_transmit_inner(
-        &mut self,
-        now: Instant,
-        max_datagrams: NonZeroUsize,
-        buf: &mut Vec<u8>,
-        path_options: &mut dyn FnMut(FourTuple) -> Option<NonZeroUsize>,
-    ) -> Option<Transmit> {
-        let max_datagrams = match self.config.enable_segmentation_offload {
-            false => NonZeroUsize::MIN,
-            true => max_datagrams,
-        };
-
-        // Each call to poll_transmit can only send datagrams to one destination, because
-        // all datagrams in a GSO batch are for the same destination.  Therefore only
-        // datagrams for one destination address are produced for each poll_transmit call.
-
-        // Check whether we need to send a close message
-        let connection_close_pending = match self.state.as_type() {
-            StateType::Drained => {
-                for path in self.paths.values_mut() {
-                    path.data.app_limited = true;
-                }
-                return None;
-            }
-            StateType::Draining | StateType::Closed => {
-                // self.connection_close_pending is only reset once the associated packet
-                // had been encoded successfully
-                if !self.connection_close_pending {
-                    for path in self.paths.values_mut() {
-                        path.data.app_limited = true;
-                    }
-                    return None;
-                }
-                true
-            }
-            _ => false,
-        };
-
-        // Schedule an ACK_FREQUENCY frame if a new one needs to be sent.
-        if let Some(config) = &self.config.ack_frequency_config {
-            let rtt = self
-                .paths
-                .values()
-                .map(|p| p.data.rtt.get())
-                .min()
-                .expect("one path exists");
-            self.spaces[SpaceId::Data].pending.ack_frequency = self
-                .ack_frequency
-                .should_send_ack_frequency(rtt, config, &self.peer_params)
-                && self.highest_space == SpaceKind::Data
-                && self.peer_supports_ack_frequency();
-        }
-
-        // Validated, non-draining data paths return their own PATH_ACKs on the
-        // receiving path by default (ADR 0026). Prioritize healthy paths with
-        // pending own ACKs when multiple paths exist so busy paths cannot starve
-        // another path's return ACKs into fallback.
-        if !connection_close_pending && self.paths.len() > 1 {
-            let mut next_ack_path = self.spaces[SpaceId::Data]
-                .number_spaces
-                .first_key_value()
-                .map(|(&id, _)| id);
-            while let Some(path_id) = next_ack_path {
-                next_ack_path = self.spaces[SpaceId::Data]
-                    .number_spaces
-                    .keys()
-                    .find(|id| **id > path_id)
-                    .copied();
-                let has_own_ack = self.spaces[SpaceId::Data]
-                    .path_space(path_id)
-                    .is_some_and(|space| space.pending_acks.can_send());
-                if !has_own_ack
-                    || self.abandoned_paths.contains(&path_id)
-                    || !self.remote_cids.contains_key(&path_id)
-                {
-                    continue;
-                }
-                let Some(path) = self.paths.get(&path_id) else {
-                    continue;
-                };
-                if path.data.draining || !path.data.validated || path.data.pto_count >= 2 {
-                    continue;
-                }
-                let network_path = path.data.network_path;
-                let Some(path_limit) = path_options(network_path) else {
-                    self.arm_ack_fallback_timer(now, path_id);
-                    continue;
-                };
-                let info = self.scheduling_info(path_id);
-                if let Some(transmit) = self.poll_transmit_on_path(
-                    now,
-                    buf,
-                    path_id,
-                    max_datagrams.min(path_limit),
-                    &info,
-                    connection_close_pending,
-                ) {
-                    #[cfg(test)]
-                    {
-                        self.partial_stats.transmits_tx += 1;
-                    }
-                    return Some(transmit);
-                }
-                if self.spaces[SpaceId::Data]
-                    .path_space(path_id)
-                    .is_some_and(|space| space.pending_acks.can_send())
-                {
-                    self.arm_ack_fallback_timer(now, path_id);
-                }
-            }
-        }
-
-        let mut next_path_id = self.paths.first_entry().map(|e| *e.key());
-        while let Some(path_id) = next_path_id {
-            if !connection_close_pending
-                && let Some(transmit) = self.poll_transmit_off_path(now, buf, path_id, path_options)
-            {
-                #[cfg(test)]
-                {
-                    self.partial_stats.transmits_tx += 1;
-                }
-                return Some(transmit);
-            }
-
-            let info = self.scheduling_info(path_id);
-            if let Some(path_limit) = path_options(self.path_data(path_id).network_path) {
-                if let Some(transmit) = self.poll_transmit_on_path(
-                    now,
-                    buf,
-                    path_id,
-                    max_datagrams.min(path_limit),
-                    &info,
-                    connection_close_pending,
-                ) {
-                    #[cfg(test)]
-                    {
-                        self.partial_stats.transmits_tx += 1;
-                    }
-                    return Some(transmit);
-                }
-                if self.paths.len() > 1
-                    && self.spaces[SpaceId::Data]
-                        .path_space(path_id)
-                        .is_some_and(|space| space.pending_acks.can_send())
-                    && !self.cross_path_ack_fallback_allowed(now, path_id)
-                {
-                    self.arm_ack_fallback_timer(now, path_id);
-                }
-            } else {
-                self.interrupt_pacing(path_id, now);
-                if self.paths.len() > 1
-                    && self.spaces[SpaceId::Data]
-                        .path_space(path_id)
-                        .is_some_and(|space| space.pending_acks.can_send())
-                    && !self.cross_path_ack_fallback_allowed(now, path_id)
-                {
-                    self.arm_ack_fallback_timer(now, path_id);
-                }
-            }
-
-            // Continue checking other paths, tail-loss probes may need to be sent
-            // in all spaces.
-            debug_assert!(
-                buf.is_empty(),
-                "nothing to send on path but buffer not empty"
-            );
-
-            next_path_id = self.paths.keys().find(|i| **i > path_id).copied();
-        }
-
-        // We didn't produce any application data packet
-        debug_assert!(
-            buf.is_empty(),
-            "there was data in the buffer, but it was not sent"
-        );
-
-        if self.state.is_established() {
-            // Try MTU probing now
-            let mut next_path_id = self.paths.first_entry().map(|e| *e.key());
-            while let Some(path_id) = next_path_id {
-                if path_options(self.path_data(path_id).network_path).is_some()
-                    && let Some(transmit) = self.poll_transmit_mtu_probe(now, buf, path_id)
-                {
-                    #[cfg(test)]
-                    {
-                        self.partial_stats.transmits_tx += 1;
-                    }
-                    return Some(transmit);
-                }
-                next_path_id = self.paths.keys().find(|i| **i > path_id).copied();
-            }
-        }
-
-        None
-    }
-
-    /// Configure qualified, comparable direct paths for newly marked business streams.
-    pub fn set_business_paths(&mut self, preferred: Option<PathId>, paths: &[PathId]) {
-        let evicted = self.streams.set_business_paths(preferred, paths, None);
-        for path in evicted {
-            self.requeue_unacknowledged_stream_frames(path);
-        }
-    }
-
-    /// Publish comparable paths and atomically split an existing business on a newly qualified path.
-    #[doc(hidden)]
-    pub fn set_member_business_paths(
-        &mut self,
-        preferred: Option<PathId>,
-        paths: &[PathId],
-        split_origin: Option<PathId>,
-        new_split: Option<(PathId, PathId)>,
-    ) {
-        let evicted = self.streams.set_business_paths(preferred, paths, split_origin);
-        for path in evicted {
-            self.requeue_unacknowledged_stream_frames(path);
-        }
-        if let Some((original, spare)) = new_split {
-            self.streams.split_existing_business(original, spare);
-        }
-    }
-
-    /// Return assigned and draining business senders to the selected relay.
-    #[doc(hidden)]
-    pub fn return_business_to_preferred_path(&mut self) {
-        self.streams.return_business_to_preferred_path();
-    }
-
-    /// Whether an ordinary business lease or its draining sender still uses this path.
-    pub fn business_on_path(&self, path: PathId) -> bool {
-        self.streams.has_business_on_path(path)
-    }
-
     /// Computes the packet scheduling information for this path.
     ///
     /// While this information is only returned for a single path, it is important to know
@@ -1502,42 +1168,19 @@ impl Connection {
         let status = path_data.local_status();
         let application_data_allowed = self.application_data_allowed(path_data.network_path);
 
-        // This is the core packet scheduling, whether this space ID may send
-        // SpaceKind::Data frames.
-        let may_send_data = application_data_allowed
-            && has_cids
-            && !is_abandoned
-            && if is_handshaking {
-                // There is only one path during the handshake. We want to
-                // already send 0-RTT and 0.5-RTT (permitting anti-amplification
-                // limit) data.
-                true
-            } else if !validated {
-                // TODO(flub): When we have a network change we might end up
-                //    having to abandon all paths and re-open new ones to the
-                //    same remotes. This leaves us without any validated
-                //    path. Perhaps we should have a way to figure out if the
-                //    path is to a previously-validated remote address and allow
-                //    sending data to such remotes immediately.
-                false
-            } else {
-                match status {
-                    PathStatus::Available => {
-                        // Best possible space to send data on.
-                        true
-                    }
-                    PathStatus::Backup => {
-                        // If there is a status-available path we prefer that.
-                        !have_validated_status_available_space
-                    }
-                }
+        // The application gate restricts ordinary traffic, while path probes remain possible.
+        let can_send_data =
+            application_data_allowed && has_cids && !is_abandoned && (is_handshaking || validated);
+        let status_allows_data = is_handshaking
+            || match status {
+                PathStatus::Available => true,
+                PathStatus::Backup => !have_validated_status_available_space,
             };
-        let may_send_stream_data = may_send_data
-            || (application_data_allowed
-                && has_cids
-                && !is_abandoned
-                && validated
-                && self.streams.has_business_sender_on_path(path_id));
+        let may_send_data = can_send_data && status_allows_data;
+        let may_send_stream_data = can_send_data
+            && (status_allows_data
+                || self.streams.has_business_sender_on_path(path_id)
+                || self.streams.can_send_sticky_stream_data(path_id));
 
         // CONNECTION_CLOSE is allowed to be sent on a non-validated
         // path. Particularly during the handshake we want to send it before the
@@ -1571,77 +1214,14 @@ impl Connection {
 
         PathSchedulingInfo {
             is_abandoned,
+            can_send_data,
+            status_allows_data,
             may_send_data,
             may_send_stream_data,
             may_fallback_acks,
-            // Validated backups still return their own PATH_ACKs (and may carry
-            // cross-path fallback PATH_ACKs for closing/stalled paths) without
-            // opening ordinary STREAM/DATAGRAM transmission on Backup.
             validation_only: !application_data_allowed || own_acks_only,
             may_send_close,
             may_self_abandon,
-        }
-    }
-
-    fn ack_stall_timeout(&self, path_id: PathId) -> Duration {
-        let pto = if self.paths.contains_key(&path_id) {
-            self.pto(SpaceKind::Data, path_id)
-        } else {
-            RttEstimator::new(self.config.initial_rtt).pto_base()
-                + self.ack_frequency.max_ack_delay_for_pto()
-        };
-        pto.max(2 * self.ack_frequency.max_ack_delay)
-    }
-
-    fn cross_path_ack_fallback_allowed(&self, now: Instant, ack_path: PathId) -> bool {
-        let Some(path) = self.paths.get(&ack_path) else {
-            return true;
-        };
-        if self.abandoned_paths.contains(&ack_path)
-            || path.data.draining
-            || !path.data.validated
-            || !self.remote_cids.contains_key(&ack_path)
-            || path.data.pto_count >= 2
-        {
-            return true;
-        }
-        let stall_timeout = self.ack_stall_timeout(ack_path);
-        self.spaces[SpaceId::Data]
-            .path_space(ack_path)
-            .and_then(|space| space.pending_acks.ack_due_since())
-            .is_some_and(|due| now.saturating_duration_since(due) >= stall_timeout)
-    }
-
-    fn allows_ack_for_path(
-        &self,
-        now: Instant,
-        space_id: SpaceId,
-        sending: PathId,
-        acknowledged: PathId,
-        scheduling_info: &PathSchedulingInfo,
-    ) -> bool {
-        if space_id != SpaceId::Data || sending == acknowledged {
-            return true;
-        }
-        !scheduling_info.is_abandoned
-            && scheduling_info.may_fallback_acks
-            && self.cross_path_ack_fallback_allowed(now, acknowledged)
-    }
-
-    fn arm_ack_fallback_timer(&mut self, now: Instant, path_id: PathId) {
-        let Some(due) = self.spaces[SpaceId::Data]
-            .path_space(path_id)
-            .and_then(|space| space.pending_acks.ack_due_since())
-        else {
-            return;
-        };
-        let deadline = due + self.ack_stall_timeout(path_id);
-        if deadline <= now {
-            return;
-        }
-        let timer = Timer::PerPath(path_id, PathTimer::AckFallback);
-        if self.timers.get(timer) != Some(deadline) {
-            self.timers.set(timer, deadline, self.qlog.with_time(now));
         }
     }
 
@@ -1652,7 +1232,7 @@ impl Connection {
         );
 
         let network_path = self.path_data(path_id).network_path;
-        self.transmit_local_socket = network_path.local_socket_id();
+        self.miocube.transmit_local_socket = network_path.local_socket_id();
         trace!(
             segment_size = transmit.segment_size(),
             last_datagram_len = transmit.len() % transmit.segment_size(),
@@ -1910,7 +1490,7 @@ impl Connection {
         // - If coalescing, finish packet without padding to leave space in the datagram.
         // - If not coalescing, complete the datagram:
         //   - Finish packet with padding.
-        //   - Set the transmit segment size if this is the first datagram.
+        //   - Finish the datagram, which sets the segment size if this is the first datagram.
         // - Loop: next iteration will exit the loop if nothing more to send in this space. The
         //   TransmitBuf will contain a started datagram with space if coalescing, or completely
         //   filled datagram if not coalescing.
@@ -1936,8 +1516,8 @@ impl Connection {
                 if scheduling_info.is_abandoned {
                     // If this path is abandoned then we might still have to send
                     // PATH_ABANDON itself on it if there was no better space
-                    // available. Otherwise we want to send the PATH_ABANDON as permitted by
-                    // may_send_data however.
+                    // available. Otherwise PATH_ABANDON follows the normal data-sending
+                    // eligibility and status preference.
                     scheduling_info.may_self_abandon
                         && self.spaces[space_id]
                             .pending
@@ -1947,16 +1527,21 @@ impl Connection {
                     // This is the best path to send a CONNECTION_CLOSE on.
                     true
                 } else if needs_loss_probe
-                    || can_send.space_specific
+                    || can_send.probing_frames
                     || (scheduling_info.validation_only && can_send.acks)
                 {
-                    // We always send a loss probe or space-specific frames if the path is
+                    // Path validation probes and eligible fallback ACKs may use a restricted path.
                     // not abandoned.
+                    true
+                } else if scheduling_info.can_send_data && can_send.space_specific {
+                    // Other space-specific frames are only sent if the path is validated.
                     true
                 } else {
                     // Anything else we only send if we're the best path for SpaceKind::Data
                     // frames.
-                    !can_send.is_empty() && scheduling_info.may_send_data
+                    !can_send.is_empty()
+                        && scheduling_info.can_send_data
+                        && scheduling_info.status_allows_data
                 }
             };
 
@@ -2092,22 +1677,20 @@ impl Connection {
                 // especially important with ack delay, since the peer might not
                 // have gotten any other ACK for the data earlier on.
                 let is_multipath_negotiated = self.is_multipath_negotiated();
-                for path_id in self.spaces[space_id]
+                for (path_id, pns) in self.spaces[space_id]
                     .number_spaces
-                    .iter()
+                    .iter_mut()
                     .filter(|(_, pns)| !pns.pending_acks.ranges().is_empty())
-                    .map(|(&path_id, _)| path_id)
-                    .collect::<Vec<_>>()
                 {
                     Self::populate_acks(
                         now,
                         self.receiving_ecn,
-                        path_id,
+                        *path_id,
                         space_id,
-                        &mut self.spaces[space_id],
+                        pns,
                         is_multipath_negotiated,
                         &mut builder,
-                        &mut self.path_stats.get_mut(path_id).frame_tx,
+                        &mut self.path_stats.get_mut(*path_id).frame_tx,
                         self.crypto_state.has_keys(space_id.encryption_level()),
                     );
                 }
@@ -2153,15 +1736,18 @@ impl Connection {
                 // Send a close frame in every possible space for robustness, per
                 // RFC9000 "Immediate Close during the Handshake". Don't bother trying
                 // to send anything else.
-                // TODO(flub): This breaks during the handshake if we can not coalesce
-                //    packets due to space reasons: the next space would either fail a
-                //    debug_assert checking for enough packet space or produce an invalid
-                //    packet. We need to keep track of per-space pending CONNECTION_CLOSE to
-                //    be able to send these across multiple calls to poll_transmit. Then
-                //    check for coalescing space here because initial packets need to be in
-                //    padded datagrams. And also add space checks for CONNECTION_CLOSE in
-                //    space_can_send so it would stop a GSO batch if the datagram is too
-                //    small for another CONNECTION_CLOSE packet.
+                // TODO(flub): We need to keep track of per-space pending CONNECTION_CLOSE to
+                //    be able to send these across multiple calls to poll_transmit. And also
+                //    add space checks for CONNECTION_CLOSE in space_can_send so it would
+                //    stop a GSO batch if the datagram is too small for another
+                //    CONNECTION_CLOSE packet.
+
+                // If what is left of this datagram is too small for another packet, finish
+                // it so the next space starts a fresh datagram rather than a packet being
+                // coalesced past its end.
+                if transmit.datagram_remaining_mut() < MIN_PACKET_SPACE {
+                    transmit.finish_datagram();
+                }
                 return PollPathSpaceStatus::WrotePacket {
                     last_packet_number: last_pn,
                     pad_datagram,
@@ -2285,11 +1871,7 @@ impl Connection {
                     builder.finish_and_track(now, self, path_id, pad_datagram);
                 }
 
-                // If this is the first datagram we set the segment size to the size of the
-                // first datagram.
-                if transmit.num_datagrams() == 1 {
-                    transmit.clip_segment_size();
-                }
+                transmit.finish_datagram();
             }
         }
     }
@@ -2322,8 +1904,6 @@ impl Connection {
         }
 
         builder.finish_and_track(now, self, path_id, PadDatagram::ToSize(probe_size));
-
-        self.path_stats.get_mut(path_id).sent_plpmtud_probes += 1;
 
         Some(self.build_transmit(path_id, transmit))
     }
@@ -2427,7 +2007,7 @@ impl Connection {
         let bytes_to_send = transmit.segment_size() as u64;
         let need_loss_probe = self.spaces[space_id].for_path(path_id).loss_probes > 0;
 
-        if can_send.other && !need_loss_probe && !can_send.close {
+        if (can_send.other || can_send.space_specific) && !need_loss_probe && !can_send.close {
             let path = self.path_data(path_id);
             if path.in_flight.bytes + bytes_to_send > path.congestion.window() {
                 trace!(
@@ -2442,38 +2022,6 @@ impl Connection {
         }
 
         PathBlocked::No
-    }
-
-    fn path_pacing_check(
-        &mut self,
-        space_id: SpaceId,
-        path_id: PathId,
-        transmit: &TransmitBuf<'_>,
-        now: Instant,
-    ) -> PathBlocked {
-        let bytes_to_send = transmit.segment_size() as u64;
-        if let Some(delay) = self.path_data_mut(path_id).pacing_delay(bytes_to_send, now) {
-            let resume_time = now + delay;
-            self.timers.set(
-                Timer::PerPath(path_id, PathTimer::Pacing),
-                resume_time,
-                self.qlog.with_time(now),
-            );
-            // Loss probes and CONNECTION_CLOSE should be subject to pacing, even though
-            // they are not congestion controlled.
-            trace!(?space_id, %path_id, ?delay, "blocked by pacing");
-            return PathBlocked::Pacing;
-        }
-
-        PathBlocked::No
-    }
-
-    fn interrupt_pacing(&mut self, path_id: PathId, now: Instant) {
-        self.path_data_mut(path_id).pacing.interrupt();
-        self.timers.stop(
-            Timer::PerPath(path_id, PathTimer::Pacing),
-            self.qlog.with_time(now),
-        );
     }
 
     /// Send PATH_CHALLENGE for a previous path if necessary
@@ -2533,7 +2081,7 @@ impl Connection {
             len = buf.len(),
             "sending prev_path off-path challenge",
         );
-        self.transmit_local_socket = network_path.local_socket_id();
+        self.miocube.transmit_local_socket = network_path.local_socket_id();
         Some(Transmit {
             destination: network_path.remote,
             size: buf.len(),
@@ -2541,12 +2089,6 @@ impl Connection {
             segment_size: None,
             src_ip: network_path.local_ip,
         })
-    }
-
-    fn can_answer_without_probe_budget(&self, binding: FourTuple) -> bool {
-        self.nat_traversal_probe_gate.is_none()
-            || self.retained_nat_mappings.contains_key(&Self::canonical_nat_mapping(binding))
-            || self.find_validated_path_on_network_path(binding).is_some()
     }
 
     fn send_off_path_path_response(
@@ -2568,16 +2110,18 @@ impl Connection {
             .find(|(_, response_path)| {
                 path_options(*response_path).is_some()
                     && (self.can_answer_without_probe_budget(*response_path)
-                        || (self.nat_traversal_probes_permitted
+                        || (self.miocube.nat_traversal_probes_permitted
                             && !self.nat_traversal_probes_paused(
                                 response_path.remote.ip().to_canonical().is_ipv6(),
                             )
-                            && self.nat_traversal_probe_gate.as_ref().is_some_and(|permit| {
-                                permit(SocketAddr::new(
-                                    response_path.remote.ip().to_canonical(),
-                                    response_path.remote.port(),
-                                ))
-                            })))
+                            && self.miocube.nat_traversal_probe_gate.as_ref().is_some_and(
+                                |permit| {
+                                    permit(SocketAddr::new(
+                                        response_path.remote.ip().to_canonical(),
+                                        response_path.remote.port(),
+                                    ))
+                                },
+                            )))
             })?;
         let cid_queue = self.remote_cids.get_mut(&path_id)?;
         let pns = self.spaces[SpaceKind::Data].for_path(path_id);
@@ -2606,7 +2150,7 @@ impl Connection {
             .find_validated_path_on_network_path(network_path)
             .is_none()
             && self.n0_nat_traversal.client_side().is_ok()
-            && self.nat_traversal_probes_permitted
+            && self.miocube.nat_traversal_probes_permitted
             && !self.nat_traversal_probes_paused(network_path.remote.ip().to_canonical().is_ipv6())
         {
             let token = self.rng.random();
@@ -2637,7 +2181,7 @@ impl Connection {
             len = buf.len(),
             "sending off-path PATH_RESPONSE",
         );
-        self.transmit_local_socket = network_path.local_socket_id();
+        self.miocube.transmit_local_socket = network_path.local_socket_id();
         Some(Transmit {
             destination: network_path.remote,
             size,
@@ -2655,13 +2199,13 @@ impl Connection {
         path_id: PathId,
         path_options: &mut dyn FnMut(FourTuple) -> Option<NonZeroUsize>,
     ) -> Option<Transmit> {
-        if !self.nat_traversal_probes_permitted {
+        if !self.miocube.nat_traversal_probes_permitted {
             return None;
         }
         let remote = self.n0_nat_traversal.next_probe_addr_permitted(
-            self.ipv4_nat_traversal_probes_paused,
-            self.ipv6_nat_traversal_probes_paused,
-            self.nat_traversal_probe_gate.as_deref(),
+            self.miocube.ipv4_nat_traversal_probes_paused,
+            self.miocube.ipv6_nat_traversal_probes_paused,
+            self.miocube.nat_traversal_probe_gate.as_deref(),
         )?;
         path_options(FourTuple::from_remote(remote.into()))?;
 
@@ -2754,12 +2298,20 @@ impl Connection {
 
         // Use exactly the same same-path / fallback ACK ownership predicate as
         // `populate_packet` so paths never announce or steal unauthorized ACKs.
-        let can_send_acks = self.spaces[space_id].number_spaces.iter().any(|(ack_path, pn)| {
-            pn.pending_acks.can_send()
-                && self.allows_ack_for_path(now, space_id, path_id, *ack_path, scheduling_info)
-        });
+        let can_send_acks = self.spaces[space_id]
+            .number_spaces
+            .iter()
+            .any(|(ack_path, pn)| {
+                pn.pending_acks.can_send()
+                    && self.allows_ack_for_path(now, space_id, path_id, *ack_path, scheduling_info)
+            });
         let space = &mut self.spaces[space_id];
-        let network_path = self.paths.get(&path_id).expect("send path exists").data.network_path;
+        let network_path = self
+            .paths
+            .get(&path_id)
+            .expect("send path exists")
+            .data
+            .network_path;
         let mut can_send = space.can_send(path_id, network_path, &self.streams);
         can_send.acks = can_send_acks;
 
@@ -3082,12 +2634,12 @@ impl Connection {
                         }
                     }
                     ConnTimer::NatTraversalProbeRetry => {
-                        if self.nat_traversal_probes_permitted {
+                        if self.miocube.nat_traversal_probes_permitted {
                             let paused = [
-                                self.ipv4_nat_traversal_probes_paused,
-                                self.ipv6_nat_traversal_probes_paused,
+                                self.miocube.ipv4_nat_traversal_probes_paused,
+                                self.miocube.ipv6_nat_traversal_probes_paused,
                             ];
-                            let gate = &self.nat_traversal_probe_gate;
+                            let gate = &self.miocube.nat_traversal_probe_gate;
                             let permit = |remote: SocketAddr| {
                                 !paused[usize::from(remote.is_ipv6())]
                                     && gate.as_ref().is_none_or(|gate| gate(remote))
@@ -3280,153 +2832,9 @@ impl Connection {
         }
         stats.cwnd = path.data.congestion.window();
         stats.bytes_in_flight = path.data.in_flight.bytes;
+        stats.bandwidth_estimate = path.data.congestion.metrics().bandwidth_estimate;
         stats.current_mtu = path.data.mtud.current_mtu();
         Some(stats)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn path_congestion_tracked_packets_len(&self, path_id: PathId) -> Option<usize> {
-        self.paths
-            .get(&path_id)
-            .map(|path| path.data.congestion.tracked_packets_len())
-    }
-
-    /// Queue one authenticated on-path confirmation on an established binding.
-    #[doc(hidden)]
-    pub fn start_path_confirmation(
-        &mut self,
-        path: PathId,
-        binding: FourTuple,
-        now: Instant,
-        deadline: Instant,
-    ) -> Result<(), ClosedPath> {
-        if !self.state.is_established() || self.abandoned_paths.contains(&path) {
-            return Err(ClosedPath { _private: () });
-        }
-        let Some(data) = self
-            .path_mut(path)
-            .filter(|data| data.validated && data.network_path == binding)
-        else {
-            return Err(ClosedPath { _private: () });
-        };
-        if !data
-            .return_confirmation
-            .is_some_and(|confirmation| confirmation.is_pending(now))
-        {
-            data.return_confirmation = Some(paths::ReturnConfirmation::Queued { deadline });
-        }
-        Ok(())
-    }
-
-    /// Time of the last matched on-path response on this live binding.
-    #[doc(hidden)]
-    pub fn path_confirmation(&self, path: PathId) -> Option<(FourTuple, Instant)> {
-        if self.abandoned_paths.contains(&path) {
-            return None;
-        }
-        let data = self.path(path)?;
-        if let Some(paths::ReturnConfirmation::Confirmed { received_at }) = data.return_confirmation
-        {
-            Some((data.network_path, received_at))
-        } else {
-            None
-        }
-    }
-
-    /// Latest authenticated return on the current binding, from a PATH_RESPONSE
-    /// or from an ACK sent and received on this path.
-    #[doc(hidden)]
-    pub fn path_return_evidence(&self, path: PathId) -> Option<(FourTuple, Instant)> {
-        if self.abandoned_paths.contains(&path) {
-            return None;
-        }
-        let data = self.path(path)?;
-        let ack = data.same_path_acked.map(|(_, received_at)| received_at);
-        let received_at = self.path_confirmation(path).map(|(_, at)| at).max(ack)?;
-        Some((data.network_path, received_at))
-    }
-
-    /// Return outstanding stream frames to the scheduler after moving application traffic
-    /// off a suspect path. Packets still count as in flight until ACK or loss. Move the
-    /// stream metadata so a late ACK cannot account for the same bytes a second time.
-    pub fn requeue_unacknowledged_stream_frames(&mut self, path: PathId) {
-        self.streams.release_business_path(path);
-        if let Some(space) = self.spaces[SpaceId::Data].path_space_mut(path) {
-            for packet in space.sent_packets.values_mut() {
-                for frame in mem::take(&mut packet.stream_frames) {
-                    self.streams.retransmit(frame);
-                }
-            }
-        }
-    }
-
-    /// Ping the remote endpoint
-    ///
-    /// Causes an ACK-eliciting packet to be transmitted on the connection.
-    /// Compose a dynamic ordinary-frame gate without prohibiting path probes.
-    /// Callbacks must not acquire this connection's runtime lock.
-    pub fn restrict_application_data_paths(
-        &mut self,
-        permit: impl Fn(FourTuple) -> bool + Send + Sync + 'static,
-    ) {
-        let next = Arc::new(permit);
-        self.application_data_permit = Some(match self.application_data_permit.take() {
-            Some(previous) => Arc::new(move |path| previous(path) && next(path)),
-            None => next,
-        });
-    }
-
-    fn application_data_allowed(&self, path: FourTuple) -> bool {
-        self.application_data_permit
-            .as_ref()
-            .is_none_or(|permit| permit(path))
-            && self
-                .application_path_ack_required
-                .as_ref()
-                .is_none_or(|requires_ack| {
-                    !requires_ack(path)
-                        || self.paths.iter().any(|(id, candidate)| {
-                            !self.abandoned_paths.contains(id)
-                                && candidate.data.network_path == path
-                                && candidate.data.acknowledgment.is_some()
-                        })
-                })
-    }
-
-    /// Require an authenticated data-space ACK on each selected physical
-    /// binding before it may carry ordinary frames. A binding change resets
-    /// this evidence. The predicate must not re-enter the connection.
-    pub fn require_application_path_ack(
-        &mut self,
-        requires_ack: impl Fn(FourTuple) -> bool + Send + Sync + 'static,
-    ) {
-        self.application_path_ack_required = Some(Arc::new(requires_ack));
-    }
-
-    /// Recheck application permission immediately before sending a transmit from this connection.
-    ///
-    /// Drivers must retain the [`crate::SocketTransmit`] while waiting for I/O capacity and
-    /// call this again before each send attempt: a dynamic predicate can change after encoding.
-    /// Validation-only packets remain permitted on live connection-scoped carriers,
-    /// including when coalesced into a GSO batch. Retired scoped bindings cannot send
-    /// queued packets. A batch containing ordinary frames requires application permission.
-    /// The callback must not acquire this connection's runtime lock.
-    pub fn application_data_transmit_permitted(&self, transmit: &crate::SocketTransmit) -> bool {
-        let network_path = transmit.network_path();
-        // A connection-scoped carrier must not be recreated by a validation
-        // packet encoded before its candidate was retired. New paths on this
-        // or another connection still own their own live binding.
-        if self
-            .application_path_ack_required
-            .as_ref()
-            .is_some_and(|required| required(network_path))
-            && !self.paths.iter().any(|(id, path)| {
-                !self.abandoned_paths.contains(id) && path.data.network_path == network_path
-            })
-        {
-            return false;
-        }
-        !transmit.requires_application_permission || self.application_data_allowed(network_path)
     }
 
     /// Queue an ACK-eliciting PING on every current path.
@@ -3448,116 +2856,6 @@ impl Connection {
             .ok_or(ClosedPath { _private: () })?;
         path_data.pending_ping = true;
         Ok(())
-    }
-
-    /// Queue a data-space PING and capture the first not-yet-sent packet number.
-    /// Callers must keep this watermark bound to this exact connection and path.
-    /// Validated, open data paths return their own PATH_ACKs on the receiving
-    /// path by default (ADR 0026); frame permissions do not change.
-    pub fn start_path_probe(&mut self, path: PathId) -> Result<u64, ClosedPath> {
-        self.queue_path_probe(path)
-    }
-
-    fn queue_path_probe(&mut self, path: PathId) -> Result<u64, ClosedPath> {
-        if !self.state.is_established()
-            || !self.paths.contains_key(&path)
-            || self.abandoned_paths.contains(&path)
-        {
-            return Err(ClosedPath { _private: () });
-        }
-        let space = self.spaces[SpaceId::Data]
-            .number_spaces
-            .get_mut(&path)
-            .ok_or(ClosedPath { _private: () })?;
-        let watermark = space.next_packet_number;
-        space.pending_ping = true;
-        Ok(watermark)
-    }
-
-    /// Start a probe bound to this path's current physical binding generation.
-    pub fn start_bound_path_probe(&mut self, path: PathId) -> Result<(u64, u64), ClosedPath> {
-        let watermark = self.start_path_probe(path)?;
-        Ok((watermark, self.path_data(path).generation()))
-    }
-
-    /// Start a fresh packet watermark on this physical path. When `return_path` is
-    /// true, `fresh_path_probe_acknowledged` additionally requires that an ACK arrived
-    /// over that exact physical binding.
-    pub fn start_fresh_path_probe(
-        &mut self,
-        path: PathId,
-        return_path: bool,
-    ) -> Result<FreshPathProbe, ClosedPath> {
-        let watermark = self.queue_path_probe(path)?;
-        let data = self.path_data(path);
-        Ok(FreshPathProbe {
-            path,
-            watermark,
-            generation: data.generation(),
-            epoch: data.local_binding_epoch,
-            require_same_path_ack: return_path,
-        })
-    }
-
-    /// Start a fresh packet watermark on this physical path that accepts either a
-    /// same-path ACK or a cross-path fallback ACK to confirm delivery.
-    pub fn start_scoped_path_probe(&mut self, path: PathId) -> Result<FreshPathProbe, ClosedPath> {
-        self.start_fresh_path_probe(path, false)
-    }
-
-    /// Check the probe on its original connection. When the probe requires a return
-    /// path, the ACK must also have arrived over that same physical binding.
-    pub fn fresh_path_probe_acknowledged(
-        &self,
-        probe: &FreshPathProbe,
-    ) -> Result<bool, ClosedPath> {
-        let acked =
-            self.bound_path_probe_acknowledged(probe.path, probe.watermark, probe.generation)?;
-        let data = self.path_data(probe.path);
-        if data.local_binding_epoch != probe.epoch {
-            return Err(ClosedPath { _private: () });
-        }
-        Ok(acked
-            && (!probe.require_same_path_ack
-                || data
-                    .same_path_acked
-                    .is_some_and(|(pn, _)| pn >= probe.watermark)))
-    }
-
-    /// Check a probe without letting a migrated `PathId` reuse the old proof.
-    pub fn bound_path_probe_acknowledged(
-        &self,
-        path: PathId,
-        watermark: u64,
-        generation: u64,
-    ) -> Result<bool, ClosedPath> {
-        let data = self.paths.get(&path).ok_or(ClosedPath { _private: () })?;
-        if data.data.generation() != generation {
-            return Err(ClosedPath { _private: () });
-        }
-        self.path_probe_acknowledged(path, watermark)
-    }
-
-    /// Whether this path has acknowledged a packet sent after the probe began.
-    /// Existing authenticated ACK processing validates packet numbers per path.
-    pub fn path_probe_acknowledged(
-        &self,
-        path: PathId,
-        watermark: u64,
-    ) -> Result<bool, ClosedPath> {
-        if !self.state.is_established()
-            || !self.paths.contains_key(&path)
-            || self.abandoned_paths.contains(&path)
-        {
-            return Err(ClosedPath { _private: () });
-        }
-        let space = self.spaces[SpaceId::Data]
-            .number_spaces
-            .get(&path)
-            .ok_or(ClosedPath { _private: () })?;
-        Ok(space
-            .largest_acked_packet_pn
-            .is_some_and(|pn| pn >= watermark))
     }
 
     /// Update traffic keys spontaneously
@@ -3675,16 +2973,6 @@ impl Connection {
         self.streams.queue_max_stream_id(pending);
     }
 
-    /// Reserve one additional bidirectional stream for shared-session control.
-    /// Nonzero configured and subsequent bidi limits count application streams;
-    /// zero still disables new incoming streams. Control credit is returned
-    /// without the ordinary MAX_STREAMS batching delay.
-    #[doc(hidden)]
-    pub fn enable_bi_control_reserve(&mut self) {
-        self.streams.enable_bi_control_reserve();
-        self.streams.queue_max_stream_id(&mut self.spaces[SpaceId::Data].pending);
-    }
-
     /// Modify the number of open paths allowed when multipath is enabled
     ///
     /// When reducing the number of concurrent paths this will only affect delaying sending
@@ -3739,11 +3027,6 @@ impl Connection {
         self.streams.max_concurrent(dir)
     }
 
-    /// Configured capacity of the transport's outgoing byte buffer.
-    pub fn send_window(&self) -> u64 {
-        self.streams.send_window()
-    }
-
     /// See [`TransportConfig::send_window()`]
     pub fn set_send_window(&mut self, send_window: u64) {
         self.streams.set_send_window(send_window);
@@ -3788,22 +3071,6 @@ impl Connection {
         self.inner_on_ack_received(now, space, path, ack, ingress)
     }
 
-    #[cfg(feature = "miopunch-test-hooks")]
-    #[doc(hidden)]
-    pub fn test_suppress_path_acks(
-        &mut self,
-        id: PathId,
-        suppressed: Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        self.suppressed_path_acks = Some((TestAckTarget::Id(id), suppressed));
-    }
-
-    #[cfg(feature = "miopunch-test-hooks")]
-    #[doc(hidden)]
-    pub fn test_suppress_remote_acks(&mut self, remote: SocketAddr, suppressed: Arc<std::sync::atomic::AtomicBool>) {
-        self.suppressed_path_acks = Some((TestAckTarget::Remote(remote), suppressed));
-    }
-
     /// Handles an ACK frame acknowledging packets sent on *path*.
     fn inner_on_ack_received(
         &mut self,
@@ -3815,14 +3082,18 @@ impl Connection {
     ) -> Result<(), TransportError> {
         #[cfg(feature = "miopunch-test-hooks")]
         if self
+            .miocube
             .suppressed_path_acks
             .as_ref()
             .is_some_and(|(target, suppressed)| {
-                suppressed.load(std::sync::atomic::Ordering::Acquire) && match target {
-                    TestAckTarget::Id(id) => *id == path,
-                    TestAckTarget::Remote(remote) => self.paths.get(&path)
-                        .is_some_and(|state| state.data.network_path.remote() == *remote),
-                }
+                suppressed.load(std::sync::atomic::Ordering::Acquire)
+                    && match target {
+                        TestAckTarget::Id(id) => *id == path,
+                        TestAckTarget::Remote(remote) => self
+                            .paths
+                            .get(&path)
+                            .is_some_and(|state| state.data.network_path.remote() == *remote),
+                    }
             })
         {
             return Ok(());
@@ -4045,18 +3316,6 @@ impl Connection {
         Ok(())
     }
 
-    fn loss_delay(&self, space: SpaceId, path: PathId) -> Duration {
-        let path_data = self.path_data(path);
-        let time_threshold = self.spaces[space]
-            .path_space(path)
-            .map_or(self.config.time_threshold, |s| s.time_threshold);
-        path_data
-            .rtt
-            .conservative()
-            .mul_f32(time_threshold)
-            .max(TIMER_GRANULARITY)
-    }
-
     fn detect_spurious_loss(
         &mut self,
         now: Instant,
@@ -4082,20 +3341,18 @@ impl Connection {
             spurious_losses.extend(
                 pn_space
                     .lost_packets
-                    .iter_range(range.clone())
-                    .map(|(pn, _info)| pn),
+                    .range(range.clone())
+                    .map(|(&pn, _info)| pn),
             );
 
             for &pn in &spurious_losses {
-                let Some(lost_info) = pn_space.lost_packets.remove(pn) else {
+                let Some(lost_info) = pn_space.lost_packets.remove(&pn) else {
                     continue;
                 };
                 // RFC 9002 §6.1.1 / Linux tcp_update_reordering: monotonically raise
                 // packet reordering threshold up to 256 on late original-PN deliveries.
-                let reordering_threshold = largest_acked
-                    .saturating_sub(pn)
-                    .saturating_add(1)
-                    .min(256) as u32;
+                let reordering_threshold =
+                    largest_acked.saturating_sub(pn).saturating_add(1).min(256) as u32;
                 pn_space.packet_threshold = pn_space.packet_threshold.max(reordering_threshold);
                 // RFC 9002 §6.1.2 / RACK RFC 8985 §6.2: gently adapt time_threshold up to 2.0x
                 // conservative RTT on late original-PN deliveries past loss_delay without adding
@@ -4118,7 +3375,7 @@ impl Connection {
         // loss episode have been delivered by their original PN, even if genuinely lost
         // packets from an earlier episode are still awaiting `2 * PTO` drain.
         let episode_cleared = match episode_min_pn {
-            Some(min_pn) => pn_space.lost_packets.iter_range(min_pn..).next().is_none(),
+            Some(min_pn) => pn_space.lost_packets.range(min_pn..).next().is_none(),
             None => pn_space.lost_packets.is_empty(),
         };
         if episode_cleared {
@@ -4154,7 +3411,7 @@ impl Connection {
             pn_space.time_threshold = (pn_space.time_threshold - 0.0625).max(min_time_threshold);
         }
         if let Some(min_pn) = pn_space.loss_episode_min_pn
-            && pn_space.lost_packets.iter_range(min_pn..).next().is_none()
+            && pn_space.lost_packets.range(min_pn..).next().is_none()
         {
             pn_space.loss_episode_min_pn = None;
             pn_space.loss_episode_recovery_pn = None;
@@ -4219,8 +3476,14 @@ impl Connection {
                 // Otherwise cross-path fallback latency or an old 4-tuple would pollute
                 // the path's RTT/BBRv3 model.
                 let rtt = path.rtt;
-                path.congestion
-                    .on_ack(now, info.time_sent, info.size.into(), pn, app_limited, &rtt);
+                path.congestion.on_ack(
+                    now,
+                    info.time_sent,
+                    info.size.into(),
+                    pn,
+                    app_limited,
+                    &rtt,
+                );
             } else {
                 path.congestion.on_ack_without_sample(pn);
             }
@@ -4246,10 +3509,8 @@ impl Connection {
                 .prev_crypto
                 .as_ref()
                 .expect("no previous keys")
-                .end_packet
-                .as_ref()
+                .end_time
                 .expect("update not acknowledged yet")
-                .1
         };
 
         // QUIC-MULTIPATH § 2.5 Key Phase Update Process: use largest PTO of all paths.
@@ -4379,8 +3640,10 @@ impl Connection {
             if packet_too_old || largest_acked_packet_pn >= packet + packet_threshold {
                 // The packet should be declared lost.
                 if Some(packet) == in_flight_mtu_probe {
-                    // Lost MTU probes are not included in `lost_packets`, because they
-                    // should not trigger a congestion control response
+                    // MTU probes are handled separately: they should not trigger
+                    // retransmission or a congestion control response. They are still
+                    // counted in the `lost_packets`/`lost_bytes` stats (in
+                    // `handle_lost_packets`), consistent with `sent_packets`.
                     lost_mtu_probe = in_flight_mtu_probe;
                 } else {
                     lost_packets.push(packet);
@@ -4513,12 +3776,11 @@ impl Connection {
                         // The previous loss episode finished with genuine (un-recovered) loss;
                         // gently decay time_threshold back toward the configured baseline so
                         // paths with real packet drops keep fast time-based recovery.
-                        pn_space_mut.time_threshold = (pn_space_mut.time_threshold - 0.0625)
-                            .max(self.config.time_threshold);
+                        pn_space_mut.time_threshold =
+                            (pn_space_mut.time_threshold - 0.0625).max(self.config.time_threshold);
                     }
                     pn_space_mut.loss_episode_min_pn = Some(first_lost);
-                    pn_space_mut.loss_episode_recovery_pn =
-                        Some(pn_space_mut.next_packet_number);
+                    pn_space_mut.loss_episode_recovery_pn = Some(pn_space_mut.next_packet_number);
                 } else if let Some(min_pn) = pn_space_mut.loss_episode_min_pn {
                     pn_space_mut.loss_episode_min_pn = Some(min_pn.min(first_lost));
                 }
@@ -4612,7 +3874,10 @@ impl Connection {
             let path_data = self.path_data_mut(path_id);
             path_data.congestion.on_packet_discarded(packet);
             path_data.mtud.on_probe_lost();
-            self.path_stats.get_mut(path_id).lost_plpmtud_probes += 1;
+            let path_stats = self.path_stats.get_mut(path_id);
+            path_stats.lost_plpmtud_probes += 1;
+            path_stats.lost_packets += 1;
+            path_stats.lost_bytes += info.size as u64;
         }
     }
 
@@ -4928,7 +4193,10 @@ impl Connection {
                 self.timers
                     .stop(Timer::Conn(ConnTimer::Idle), self.qlog.with_time(now));
             } else {
-                let dt = cmp::max(timeout, 3 * self.max_pto_for_space(space));
+                let dt = cmp::max(
+                    timeout,
+                    cmp::min(3 * self.max_pto_for_space(space), MAX_THREE_PTO),
+                );
                 self.timers.set(
                     Timer::Conn(ConnTimer::Idle),
                     now + dt,
@@ -5035,7 +4303,16 @@ impl Connection {
             &mut qlog,
         )?;
         self.qlog.emit_packet_received(qlog, now);
-        if let Some(data) = remaining {
+
+        // The first packet may already close the connection, e.g. via a CONNECTION_CLOSE
+        // frame. In that case, clean up, arm the close timer as `handle_packet` does on
+        // closing, and skip any remaining coalesced packets.
+        if self.state.is_closed() {
+            self.close_common();
+            if !self.state.is_drained() {
+                self.set_close_timer(now);
+            }
+        } else if let Some(data) = remaining {
             self.handle_coalesced(now, network_path, path_id, ecn, data);
         }
 
@@ -5131,7 +4408,8 @@ impl Connection {
 
         crypto_space
             .crypto_stream
-            .insert(crypto.offset, crypto.data.clone(), payload_len);
+            .insert(crypto.offset, crypto.data.clone(), payload_len)
+            .map_err(|_| TransportError::INTERNAL_ERROR("too many gaps in crypto stream buffer"))?;
         while let Some(chunk) = crypto_space.crypto_stream.read(usize::MAX, true) {
             trace!("consumed {} CRYPTO bytes", chunk.bytes.len());
             if self.crypto_state.session.read_handshake(&chunk.bytes)? {
@@ -5232,7 +4510,7 @@ impl Connection {
             .paths
             .get_mut(&PathId::ZERO)
             .expect("PathId::ZERO is alive while Initial/Handshake spaces exist");
-        for (pn, packet) in sent_packets.into_iter() {
+        for (pn, packet) in sent_packets.into_entries() {
             path.data.remove_in_flight(&packet);
             if packet.ack_eliciting && packet.size != 0 {
                 path.data.congestion.on_packet_discarded(pn);
@@ -5335,6 +4613,23 @@ impl Connection {
                 network_path,
                 packet.header.dst_cid(),
             );
+        }
+
+        // Per RFC 9000 §10.2.2, a draining endpoint must discard all further packets
+        // (https://www.rfc-editor.org/rfc/rfc9000.html#section-10.2.2), except for a
+        // stateless reset, which transitions the connection to drained immediately.
+        //
+        // Returning before `decrypt_packet` also keeps the error handling below from ever
+        // seeing a draining or drained connection: it would otherwise try to close it on a
+        // transport error from a malformed packet, which is not a valid state transition.
+        if !stateless_reset
+            && matches!(
+                self.state.as_type(),
+                StateType::Draining | StateType::Drained
+            )
+        {
+            trace!("dropping packet on draining connection");
+            return;
         }
 
         let was_closed = self.state.is_closed();
@@ -5578,7 +4873,9 @@ impl Connection {
             if self
                 .paths
                 .get(&path_id)
-                .map(|p| p.data.validated && p.data.network_path == network_path)
+                .map(|p| {
+                    p.data.validated && p.data.network_path.is_probably_same_path(&network_path)
+                })
                 .unwrap_or(false)
             {
                 self.connection_close_pending = true;
@@ -5734,7 +5031,7 @@ impl Connection {
                         .for_path(PathId::ZERO)
                         .sent_packets,
                 );
-                for (_, info) in zero_rtt.into_iter() {
+                for info in zero_rtt.into_values() {
                     self.paths
                         .get_mut(&PathId::ZERO)
                         .unwrap()
@@ -5810,7 +5107,7 @@ impl Connection {
                             let sent_packets = mem::take(
                                 &mut self.spaces[SpaceId::Data].for_path(path_id).sent_packets,
                             );
-                            for (_, packet) in sent_packets.into_iter() {
+                            for packet in sent_packets.into_values() {
                                 self.paths
                                     .get_mut(&path_id)
                                     .unwrap()
@@ -5970,7 +5267,10 @@ impl Connection {
                         .map(|span| span.record("path", tracing::field::display(&ack.path_id)));
                     self.on_path_ack_received(now, packet.header.space().into(), ack, None)?;
                 }
-                Frame::Close(reason) => {
+                // Per RFC 9000 §12.4 Table 3, only a CONNECTION_CLOSE frame of type 0x1c may appear
+                // in Initial or Handshake packets. An application close (0x1d) falls through to the
+                // catch-all arm below.
+                Frame::Close(reason @ Close::Connection(_)) => {
                     self.state
                         .move_to_draining(Some(reason.into()), &mut self.endpoint_events);
                     return Ok(());
@@ -5994,50 +5294,6 @@ impl Connection {
 
         self.write_crypto();
         Ok(())
-    }
-
-    /// Observe new, ordered reads of one currently drained stream on an exact physical path.
-    pub fn observe_stream_receive_path(&mut self, stream: StreamId, path: PathId) -> bool {
-        if self.stream_receive_observation.is_some() {
-            return false;
-        }
-        let Ok(binding) = self.network_path(path) else {
-            return false;
-        };
-        let Some(start) = self.recv_stream(stream).drained_ordered_offset() else {
-            return false;
-        };
-        self.stream_receive_observation = Some(Box::new(StreamReceiveObservation {
-            stream,
-            path,
-            binding,
-            start,
-            consumed: start,
-            other_path_at: u64::MAX,
-        }));
-        true
-    }
-
-    /// Record the application reads that occur while a receive-path observation is armed.
-    pub fn observe_stream_read(&mut self, stream: StreamId, bytes: u64, ordered: bool) {
-        if let Some(observation) = &mut self.stream_receive_observation
-            && observation.stream == stream
-        {
-            if ordered {
-                observation.consumed += bytes;
-            } else {
-                observation.other_path_at = observation.start;
-            }
-        }
-    }
-
-    /// Finish the scoped observation and confirm that new bytes were consumed only on its path.
-    pub fn finish_stream_receive_observation(&mut self) -> bool {
-        self.stream_receive_observation.take().is_some_and(|observation| {
-            observation.consumed > observation.start
-                && observation.consumed <= observation.other_path_at
-                && self.network_path(observation.path).is_ok_and(|path| path == observation.binding)
-        })
     }
 
     /// Processes the decrypted packet payload, always in the data space.
@@ -6077,7 +5333,11 @@ impl Connection {
                     trace!(id = %f.id, offset = f.offset, len = f.data.len(), fin = f.fin, "got frame STREAM");
                     #[cfg(feature = "miopunch-test-hooks")]
                     crate::packet_witness::trace_stream_path(
-                        "rx", f.id, path_id, f.offset, f.data.len() as u64,
+                        "rx",
+                        f.id,
+                        path_id,
+                        f.offset,
+                        f.data.len() as u64,
                     );
                 }
                 Frame::Datagram(f) => {
@@ -6089,9 +5349,12 @@ impl Connection {
             }
 
             let _guard = span.enter();
+            // RFC 9000 §12.5: CRYPTO frames cannot be sent in 0-RTT packets. Both CONNECTION_CLOSE
+            // types are permitted there, as 0-RTT belongs to the application data packet number
+            // space; see §12.4 Table 3.
             if packet.header.is_0rtt() {
                 match frame {
-                    Frame::Crypto(_) | Frame::Close(Close::Application(_)) => {
+                    Frame::Crypto(_) => {
                         return Err(TransportError::PROTOCOL_VIOLATION(
                             "illegal frame type in 0-RTT",
                         ));
@@ -6124,7 +5387,7 @@ impl Connection {
                     self.read_crypto(SpaceId::Data, &frame, payload_len)?;
                 }
                 Frame::Stream(frame) => {
-                    if let Some(observation) = &mut self.stream_receive_observation
+                    if let Some(observation) = &mut self.miocube.stream_receive_observation
                         && observation.stream == frame.id
                         && !frame.data.is_empty()
                         && frame.offset + frame.data.len() as u64 > observation.start
@@ -6135,7 +5398,8 @@ impl Connection {
                     if self.streams.received(frame, payload_len)?.should_transmit() {
                         self.spaces[SpaceId::Data].pending.max_data = true;
                     }
-                    self.streams.queue_member_control_consumed(&mut self.spaces[SpaceId::Data].pending);
+                    self.streams
+                        .queue_member_control_consumed(&mut self.spaces[SpaceId::Data].pending);
                 }
                 Frame::Ack(ack) => {
                     self.inner_on_ack_received(
@@ -6237,7 +5501,8 @@ impl Connection {
                     if self.streams.received_reset(frame)?.should_transmit() {
                         self.spaces[SpaceId::Data].pending.max_data = true;
                     }
-                    self.streams.queue_member_control_consumed(&mut self.spaces[SpaceId::Data].pending);
+                    self.streams
+                        .queue_member_control_consumed(&mut self.spaces[SpaceId::Data].pending);
                 }
                 Frame::DataBlocked(DataBlocked(offset)) => {
                     debug!(offset, "peer claims to be blocked at connection level");
@@ -6356,22 +5621,9 @@ impl Connection {
                             self.open_nat_traversed_paths(now);
                         }
                         Ok(Some((retired, reset_token))) => {
-                            let pending_retired =
-                                &mut self.spaces[SpaceId::Data].pending.retire_cids;
-                            /// Ensure `pending_retired` cannot grow without bound. Limit is
-                            /// somewhat arbitrary but very permissive.
-                            const MAX_PENDING_RETIRED_CIDS: u64 = CidQueue::LEN as u64 * 10;
-                            // We don't bother counting in-flight frames because those are bounded
-                            // by congestion control.
-                            if (pending_retired.len() as u64)
-                                .saturating_add(retired.end.saturating_sub(retired.start))
-                                > MAX_PENDING_RETIRED_CIDS
-                            {
-                                return Err(TransportError::CONNECTION_ID_LIMIT_ERROR(
-                                    "queued too many retired CIDs",
-                                ));
-                            }
-                            pending_retired.extend(retired.map(|seq| (path_id, seq)));
+                            self.spaces[SpaceId::Data]
+                                .pending
+                                .retire_cids(path_id, retired)?;
                             self.set_reset_token(path_id, network_path.remote, reset_token);
                             self.open_nat_traversed_paths(now);
                         }
@@ -6383,10 +5635,10 @@ impl Connection {
                             // RETIRE_CONNECTION_ID might not have been previously sent if e.g. a
                             // range of connection IDs larger than the active connection ID limit
                             // was retired all at once via retire_prior_to.
-                            self.spaces[SpaceId::Data]
-                                .pending
-                                .retire_cids
-                                .push((path_id, frame.sequence));
+                            self.spaces[SpaceId::Data].pending.retire_cids(
+                                path_id,
+                                frame.sequence..frame.sequence.saturating_add(1),
+                            )?;
                             continue;
                         }
                     };
@@ -6724,9 +5976,13 @@ impl Connection {
 
                     let round_before = server_state.current_round();
 
-                    let added = server_state.handle_reach_out(reach_out, ipv6).map_err(|err| {
-                        TransportError::PROTOCOL_VIOLATION(format!("Nat traversal(REACH_OUT): {err}"))
-                    })?;
+                    let added = server_state
+                        .handle_reach_out(reach_out, ipv6)
+                        .map_err(|err| {
+                            TransportError::PROTOCOL_VIOLATION(format!(
+                                "Nat traversal(REACH_OUT): {err}"
+                            ))
+                        })?;
 
                     if server_state.current_round() > round_before
                         || (added.is_some()
@@ -7093,7 +6349,9 @@ impl Connection {
         }
         if self.highest_space < SpaceKind::Data {
             for path in self.paths.values_mut() {
-                if hint.is_some_and(|hint| !hint.is_path_affected(path.data.network_path)) { continue; }
+                if hint.is_some_and(|hint| !hint.is_path_affected(path.data.network_path)) {
+                    continue;
+                }
                 // Clear the local address for it to be obtained from the socket again.
                 let local_ip = hint.and_then(|h| h.local_ip_for_recovery(path.data.network_path));
                 path.data.set_local_ip(local_ip);
@@ -7373,7 +6631,8 @@ impl Connection {
         // HANDSHAKE_DONE
         if !is_0rtt
             && !scheduling_info.is_abandoned
-            && scheduling_info.may_send_data
+            && scheduling_info.can_send_data
+            && scheduling_info.status_allows_data
             && mem::replace(&mut space.pending.handshake_done, false)
         {
             builder.write_frame(frame::HandshakeDone, stats);
@@ -7405,7 +6664,7 @@ impl Connection {
                 self.receiving_ecn,
                 ack_path_id,
                 space_id,
-                space,
+                space.for_path(ack_path_id),
                 is_multipath_negotiated,
                 builder,
                 stats,
@@ -7554,7 +6813,8 @@ impl Connection {
 
         // REACH_OUT
         while !scheduling_info.is_abandoned
-            && scheduling_info.may_send_data
+            && scheduling_info.can_send_data
+            && scheduling_info.status_allows_data
             && let Some(reach_out) = space
                 .pending
                 .reach_out
@@ -7581,7 +6841,8 @@ impl Connection {
             self.remote_cids.remove(&path_id);
         }
         while space_id == SpaceId::Data
-            && scheduling_info.may_send_data
+            && scheduling_info.can_send_data
+            && scheduling_info.status_allows_data
             && frame::PathAbandon::SIZE_BOUND <= builder.frame_space_remaining()
             && let Some((abandoned_path_id, error_code)) = space.pending.path_abandon.pop_first()
         {
@@ -7613,7 +6874,8 @@ impl Connection {
         // CRYPTO
         while !is_0rtt
             && !scheduling_info.is_abandoned
-            && scheduling_info.may_send_data
+            && scheduling_info.can_send_data
+            && scheduling_info.status_allows_data
             && builder.frame_space_remaining() > frame::Crypto::SIZE_BOUND
         {
             let Some(mut frame) = space.pending.crypto.pop_front() else {
@@ -7649,7 +6911,8 @@ impl Connection {
         // PATH_STATUS_AVAILABLE & PATH_STATUS_BACKUP
         while space_id == SpaceId::Data
             && !scheduling_info.is_abandoned
-            && scheduling_info.may_send_data
+            && scheduling_info.can_send_data
+            && scheduling_info.status_allows_data
             && frame::PathStatusAvailable::SIZE_BOUND <= builder.frame_space_remaining()
         {
             let Some(path_id) = space.pending.path_status.pop_first() else {
@@ -7682,7 +6945,8 @@ impl Connection {
         // MAX_PATH_ID
         if space_id == SpaceId::Data
             && !scheduling_info.is_abandoned
-            && scheduling_info.may_send_data
+            && scheduling_info.can_send_data
+            && scheduling_info.status_allows_data
             && space.pending.max_path_id
             && frame::MaxPathId::SIZE_BOUND <= builder.frame_space_remaining()
         {
@@ -7694,7 +6958,8 @@ impl Connection {
         // PATHS_BLOCKED
         if space_id == SpaceId::Data
             && !scheduling_info.is_abandoned
-            && scheduling_info.may_send_data
+            && scheduling_info.can_send_data
+            && scheduling_info.status_allows_data
             && frame::PathsBlocked::SIZE_BOUND <= builder.frame_space_remaining()
             && let Some(remote_max_path_id) = space.pending.paths_blocked.take()
         {
@@ -7705,7 +6970,8 @@ impl Connection {
         // PATH_CIDS_BLOCKED
         while space_id == SpaceId::Data
             && !scheduling_info.is_abandoned
-            && scheduling_info.may_send_data
+            && scheduling_info.can_send_data
+            && scheduling_info.status_allows_data
             && frame::PathCidsBlocked::SIZE_BOUND <= builder.frame_space_remaining()
         {
             let Some((path_id, next_seq)) = space.pending.path_cids_blocked.pop_first() else {
@@ -7718,7 +6984,8 @@ impl Connection {
         // RESET_STREAM, STOP_SENDING, MAX_DATA, MAX_STREAM_DATA, MAX_STREAMS
         if space_id == SpaceId::Data
             && !scheduling_info.is_abandoned
-            && scheduling_info.may_send_data
+            && scheduling_info.can_send_data
+            && scheduling_info.status_allows_data
         {
             self.streams
                 .write_control_frames(builder, &mut space.pending, stats);
@@ -7734,20 +7001,22 @@ impl Connection {
         let new_cid_size_bound =
             frame::NewConnectionId::size_bound(is_multipath_negotiated, cid_len);
         while !scheduling_info.is_abandoned
-            && scheduling_info.may_send_data
+            && scheduling_info.can_send_data
+            && scheduling_info.status_allows_data
             && builder.frame_space_remaining() > new_cid_size_bound
         {
             let Some(issued) = space.pending.new_cids.pop() else {
                 break;
             };
             // Path was discarded after this CID was queued, drop.
-            let Some(cid_state) = self.local_cid_state.get(&issued.path_id) else {
+            let Some(cid_state) = self.local_cid_state.get_mut(&issued.path_id) else {
                 debug!(
                     path = %issued.path_id, seq = issued.sequence,
                     "dropping queued NEW_CONNECTION_ID for discarded path",
                 );
                 continue;
             };
+            cid_state.on_cid_sent(issued.sequence);
             let retire_prior_to = cid_state.retire_prior_to();
 
             let cid_path_id = match is_multipath_negotiated {
@@ -7770,7 +7039,8 @@ impl Connection {
         // RETIRE_CONNECTION_ID
         let retire_cid_bound = frame::RetireConnectionId::size_bound(is_multipath_negotiated);
         while !scheduling_info.is_abandoned
-            && scheduling_info.may_send_data
+            && scheduling_info.can_send_data
+            && scheduling_info.status_allows_data
             && builder.frame_space_remaining() > retire_cid_bound
         {
             let (path_id, sequence) = match space.pending.retire_cids.pop() {
@@ -7785,7 +7055,8 @@ impl Connection {
         // DATAGRAM
         let mut sent_datagrams = false;
         while !scheduling_info.is_abandoned
-            && scheduling_info.may_send_data
+            && scheduling_info.can_send_data
+            && scheduling_info.status_allows_data
             && builder.frame_space_remaining() > Datagram::SIZE_BOUND
             && space_id == SpaceId::Data
         {
@@ -7804,7 +7075,10 @@ impl Connection {
         let path = &mut self.paths.get_mut(&path_id).expect("known path").data;
 
         // NEW_TOKEN
-        if !scheduling_info.is_abandoned && scheduling_info.may_send_data {
+        if !scheduling_info.is_abandoned
+            && scheduling_info.can_send_data
+            && scheduling_info.status_allows_data
+        {
             while let Some(network_path) = space.pending.new_tokens.pop() {
                 debug_assert_eq!(space_id, SpaceId::Data);
                 let ConnectionSide::Server { server_config } = &self.side else {
@@ -7847,7 +7121,6 @@ impl Connection {
         {
             self.streams.write_stream_frames(
                 builder,
-                self.config.send_fairness,
                 stats,
                 path_id,
                 scheduling_info.may_send_data,
@@ -7861,7 +7134,7 @@ impl Connection {
         receiving_ecn: bool,
         path_id: PathId,
         space_id: SpaceId,
-        space: &mut PacketSpace,
+        pns: &mut PacketNumberSpace,
         is_multipath_negotiated: bool,
         builder: &mut PacketBuilder<'a, 'b>,
         stats: &mut FrameStats,
@@ -7881,7 +7154,6 @@ impl Connection {
             );
         }
 
-        let pns = space.for_path(path_id);
         let ranges = pns.pending_acks.ranges();
         debug_assert!(!ranges.is_empty(), "can not send empty ACK range");
         let ecn = if receiving_ecn {
@@ -7916,7 +7188,7 @@ impl Connection {
         let pto_max = self.max_pto_for_space(self.highest_space);
         self.timers.set(
             Timer::Conn(ConnTimer::Close),
-            now + 3 * pto_max,
+            now + cmp::min(3 * pto_max, MAX_THREE_PTO),
             self.qlog.with_time(now),
         );
     }
@@ -8043,14 +7315,20 @@ impl Connection {
         if result.outgoing_key_update_acked
             && let Some(prev) = self.crypto_state.prev_crypto.as_mut()
         {
-            prev.end_packet = Some((result.packet_number, now));
+            prev.end_time = Some(now);
             self.set_key_discard_timer(now, packet.header.space());
+        }
+
+        if result.current_keys
+            && let Some(prev) = self.crypto_state.prev_crypto.as_mut()
+        {
+            prev.record_end(path_id, result.packet_number);
         }
 
         if result.incoming_key_update {
             trace!("key update authenticated");
             self.crypto_state
-                .update_keys(Some((result.packet_number, now)), true);
+                .update_keys(Some((path_id, result.packet_number, now)), true);
             self.set_key_discard_timer(now, packet.header.space());
         }
 
@@ -8105,56 +7383,10 @@ impl Connection {
         Some(packet.payload.to_vec())
     }
 
-    /// Queue a raw close frame to exercise duplicate and invalid peer input.
+    /// How many 1-RTT packets may still be sent before the keys are updated
     #[cfg(test)]
-    pub(crate) fn queue_path_abandon(&mut self, path_id: PathId) {
-        self.spaces[SpaceId::Data]
-            .pending
-            .path_abandon
-            .insert(path_id, TransportErrorCode::NO_ERROR);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn data_packet_threshold(&self, path: PathId) -> u32 {
-        self.spaces[SpaceId::Data]
-            .path_space(path)
-            .expect("missing data path space")
-            .packet_threshold
-    }
-
-    #[cfg(test)]
-    pub(crate) fn data_lost_packets_len(&self, path: PathId) -> usize {
-        self.spaces[SpaceId::Data]
-            .path_space(path)
-            .expect("missing data path space")
-            .lost_packets
-            .iter_range(0..)
-            .count()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn record_test_lost_for_spurious_cap(
-        &mut self,
-        path: PathId,
-        lost_pn: u64,
-        largest_acked: u64,
-    ) -> bool {
-        let pn_space = self.spaces[SpaceId::Data].for_path(path);
-        pn_space.largest_acked_packet_pn = Some(largest_acked);
-        let time_sent = pn_space.largest_acked_packet_send_time;
-        pn_space
-            .lost_packets
-            .insert(lost_pn, LostPacket { time_sent });
-        pn_space.loss_episode_min_pn = Some(lost_pn);
-        let mut ranges = ArrayRangeSet::new();
-        ranges.insert_one(lost_pn);
-        let ack = frame::Ack {
-            largest: lost_pn,
-            delay: 0,
-            ranges,
-            ecn: None,
-        };
-        self.detect_spurious_loss(time_sent, &ack, SpaceId::Data, path)
+    pub(crate) fn key_phase_size(&self) -> u64 {
+        self.crypto_state.key_phase_size
     }
 
     /// The number of bytes of packets containing retransmittable frames that have not been
@@ -8253,50 +7485,6 @@ impl Connection {
         self.path_data(path_id).current_mtu()
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_ack_frequency_test_delay(&mut self, delay: Duration) {
-        Arc::make_mut(&mut self.config)
-            .ack_frequency_config
-            .as_mut()
-            .unwrap()
-            .max_ack_delay(Some(delay));
-    }
-
-    /// Constrain a single 1-RTT transmit to exactly the size of its pending ACK.
-    #[cfg(test)]
-    pub(crate) fn transmit_with_only_ack_space(
-        &mut self,
-        now: Instant,
-        buf: &mut Vec<u8>,
-    ) -> Transmit {
-        let path = PathId::ZERO;
-        assert!(!self.is_multipath_negotiated());
-        let pns = self.spaces[SpaceId::Data].for_path(path);
-        pns.pending_acks.set_immediate_ack_required();
-        assert!(pns.pending_acks.can_send());
-        let delay = pns.pending_acks.ack_delay(now).as_micros() as u64
-            >> TransportParameters::default().ack_delay_exponent.into_inner();
-        use crate::coding::Encodable as _;
-        let mut ack = Vec::new();
-        frame::Ack::encoder(
-            delay,
-            pns.pending_acks.ranges(),
-            self.receiving_ecn.then_some(&pns.ecn_counters),
-        )
-        .encode(&mut ack);
-        let pn = pns.peek_tx_number();
-        let packet_size = u16::try_from(self.predict_1rtt_overhead(pn, path) + ack.len()).unwrap();
-
-        let mtud = mem::replace(
-            &mut self.path_data_mut(path).mtud,
-            mtud::MtuDiscovery::disabled(packet_size, packet_size),
-        );
-        let transmit = self.poll_transmit(now, NonZeroUsize::MIN, buf).unwrap();
-        self.path_data_mut(path).mtud = mtud;
-        assert_eq!(transmit.size, usize::from(packet_size));
-        transmit
-    }
-
     /// Triggers path validation on all paths
     #[cfg(test)]
     pub(crate) fn trigger_path_validation(&mut self) {
@@ -8336,7 +7524,7 @@ impl Connection {
         scheduling: &PathSchedulingInfo,
     ) -> SendableFrames {
         let network_path = self.path_data(path_id).network_path;
-        let space_specific = self.paths.get(&path_id).is_some_and(|path| {
+        let probing_frames = self.paths.get(&path_id).is_some_and(|path| {
             path.data.pending_challenge
                 || matches!(
                     path.data.return_confirmation,
@@ -8350,21 +7538,19 @@ impl Connection {
 
         // Stream control frames are checked in PacketSpace::can_send, only check data here.
         let stream_data = scheduling.may_send_stream_data
-            && self.streams.can_send_stream_data(path_id, scheduling.may_send_data);
+            && self
+                .streams
+                .can_send_stream_data(path_id, scheduling.may_send_data);
         let other = (stream_data && scheduling.may_send_data)
-            || self
-                .datagrams
-                .outgoing
-                .front()
-                .is_some_and(|x| x.size(true) <= max_size);
+            || self.datagrams.outgoing.can_send_1rtt(max_size);
 
         // All `false` fields are set in PacketSpace::can_send.
         SendableFrames {
             acks: false,
             close: false,
-            // An assigned STREAM may use its backup path without opening that
-            // path to unassigned STREAMs or changes to control-frame routing.
-            space_specific: space_specific || (stream_data && !scheduling.may_send_data),
+            probing_frames,
+            // Assigned streams may use an eligible backup without enabling unassigned traffic.
+            space_specific: stream_data && !scheduling.may_send_data,
             other,
         }
     }
@@ -8528,11 +7714,6 @@ impl Connection {
         Ok(())
     }
 
-    /// Negotiated capacity for local QNT candidate advertisements.
-    pub fn local_nat_traversal_address_limit(&self) -> Result<usize, n0_nat_traversal::Error> {
-        self.n0_nat_traversal.local_address_limit()
-    }
-
     /// Get the current local nat traversal addresses
     pub fn get_local_nat_traversal_addresses(
         &self,
@@ -8548,145 +7729,6 @@ impl Connection {
             .n0_nat_traversal
             .client_side()?
             .get_remote_nat_traversal_addresses())
-    }
-
-    /// Require an explicit probe or new round for future peer announcements.
-    pub fn defer_probes_for_new_nat_addresses(&mut self) {
-        self.n0_nat_traversal.defer_probes_for_new_addresses();
-    }
-
-    /// Probe a known peer address without exchanging candidate advertisements.
-    pub fn probe_known_nat_traversal_address(
-        &mut self,
-        address: SocketAddr,
-    ) -> Result<(), n0_nat_traversal::Error> {
-        if self.state.is_closed() {
-            return Err(n0_nat_traversal::Error::Closed);
-        }
-        let ipv6 = self.is_ipv6();
-        let result = self.n0_nat_traversal.probe_known_address(address, ipv6);
-        if address.ip().to_canonical().is_ipv6()
-            && std::env::var_os("MIOPUNCH_TRACE_PEER_IPV6").is_some()
-        {
-            eprintln!(
-                "PEER_IPV6 qnt-known-probe side={:?} target={address} supports_ipv6={ipv6} ipv4_paused={} result={result:?}",
-                self.side.side(),
-                self.ipv4_nat_traversal_probes_paused,
-            );
-        }
-        result
-    }
-
-    /// Pause off-path IPv4 NAT traversal probe transmission, retaining queued probes.
-    /// IPv6 probing and QUIC path validation continue.
-    pub fn set_ipv4_nat_traversal_probes_paused(&mut self, paused: bool) {
-        self.ipv4_nat_traversal_probes_paused = paused;
-    }
-
-    /// Pause ordinary probes only in the requested address family.
-    pub fn set_nat_traversal_probes_paused(&mut self, ipv6: bool, paused: bool) {
-        if !ipv6 {
-            self.set_ipv4_nat_traversal_probes_paused(paused);
-            return;
-        }
-        self.ipv6_nat_traversal_probes_paused = paused;
-    }
-    /// Whether the requested family is paused by its enhanced round.
-    pub fn nat_traversal_probes_paused(&self, ipv6: bool) -> bool {
-        if ipv6 {
-            self.ipv6_nat_traversal_probes_paused
-        } else {
-            self.ipv4_nat_traversal_probes_paused
-        }
-    }
-    /// Whether the family has queued or scheduled ordinary probe work.
-    pub fn nat_traversal_probes_pending_for_family(&self, ipv6: bool) -> bool {
-        self.n0_nat_traversal.has_family_probes(ipv6)
-    }
-
-    /// Whether off-path IPv4 NAT traversal probe transmission is paused.
-    pub fn ipv4_nat_traversal_probes_paused(&self) -> bool {
-        self.ipv4_nat_traversal_probes_paused
-    }
-
-    fn canonical_nat_mapping(binding: FourTuple) -> FourTuple {
-        let remote = match binding.remote() {
-            SocketAddr::V6(addr) if addr.ip().to_ipv4_mapped().is_some() => {
-                SocketAddr::new(std::net::IpAddr::V6(*addr.ip()).to_canonical(), addr.port())
-            }
-            remote => remote,
-        };
-        FourTuple::new(remote, binding.local_ip().map(|ip| ip.to_canonical()))
-            .with_local_socket(binding.local_socket_id())
-    }
-
-    /// Keep QUIC validation responses on an independently retained bidirectional binding.
-    pub fn retain_nat_mapping(&mut self, binding: FourTuple) {
-        *self.retained_nat_mappings.entry(Self::canonical_nat_mapping(binding)).or_default() += 1;
-    }
-
-    /// Release one retention of this exact binding after validation or cancellation.
-    pub fn release_nat_mapping(&mut self, binding: FourTuple) {
-        let binding = Self::canonical_nat_mapping(binding);
-        if let Some(count) = self.retained_nat_mappings.get_mut(&binding) {
-            *count -= 1;
-            if *count == 0 { self.retained_nat_mappings.remove(&binding); }
-        }
-    }
-
-    /// Permit ordinary IPv4 mapping work on the member's current interface.
-    pub fn set_nat_traversal_probe_gate(
-        &mut self,
-        gate: Option<Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>>,
-    ) {
-        self.nat_traversal_probe_gate = gate;
-    }
-    /// Whether this IPv4 short-probe round is still in progress.
-    pub fn ipv4_nat_traversal_probes_pending(&self) -> bool {
-        self.n0_nat_traversal.has_ipv4_probes()
-    }
-
-    /// Gate active off-path probing while retaining incoming responses and data.
-    pub fn set_nat_traversal_probes_permitted(&mut self, permitted: bool) {
-        self.nat_traversal_probes_permitted = permitted;
-    }
-
-    /// Retire active off-path probes after member work completes or is cancelled.
-    /// Late probe responses cannot reopen work from the retired round.
-    pub fn stop_nat_traversal_probes(&mut self) {
-        self.n0_nat_traversal.stop_probes();
-    }
-
-    /// Whether this round still has off-path probes queued or scheduled.
-    pub fn nat_traversal_probes_pending(&self) -> bool {
-        self.n0_nat_traversal.has_probes()
-    }
-
-    /// Whether an authenticated off-path challenge is waiting for its
-    /// responder's existing traversal budget. Stale packets cannot hold it.
-    #[doc(hidden)]
-    pub fn member_response_pending(
-        &self,
-        now: Instant,
-        max_age: Duration,
-        permits: impl Fn(SocketAddr) -> bool,
-    ) -> bool {
-        self.paths.iter().any(|(id, path)| {
-            !self.abandoned_paths.contains(id)
-                && self.spaces[SpaceKind::Data].path_space(*id).is_some_and(|space| {
-                    space.pending_path_responses.has_fresh_off_path(
-                        path.data.network_path,
-                        now,
-                        max_age,
-                        |candidate| {
-                            let remote = candidate.remote.ip().to_canonical();
-                            !self.can_answer_without_probe_budget(candidate)
-                                && !self.nat_traversal_probes_paused(remote.is_ipv6())
-                                && permits(SocketAddr::new(remote, candidate.remote.port()))
-                        },
-                    )
-                })
-        })
     }
 
     /// Initiates a new nat traversal round
@@ -8705,58 +7747,6 @@ impl Connection {
         now: Instant,
     ) -> Result<Vec<SocketAddr>, n0_nat_traversal::Error> {
         self.initiate_nat_traversal_round_filtered(now, |_| true)
-    }
-
-    /// Exchange traversal candidates while skipping ineligible or already
-    /// verified remote probes on this connection.
-    pub fn initiate_nat_traversal_round_filtered(
-        &mut self,
-        now: Instant,
-        should_probe: impl Fn(SocketAddr) -> bool,
-    ) -> Result<Vec<SocketAddr>, n0_nat_traversal::Error> {
-        self.initiate_nat_traversal_round_scoped(now, None, should_probe)
-    }
-
-    /// Start a round for one address family, retaining the other family's probes.
-    pub fn initiate_nat_traversal_round_for_family(
-        &mut self,
-        now: Instant,
-        ipv6: bool,
-        should_probe: impl Fn(SocketAddr) -> bool,
-    ) -> Result<Vec<SocketAddr>, n0_nat_traversal::Error> {
-        self.initiate_nat_traversal_round_scoped(now, Some(ipv6), should_probe)
-    }
-
-    fn initiate_nat_traversal_round_scoped(
-        &mut self,
-        now: Instant,
-        family: Option<bool>,
-        should_probe: impl Fn(SocketAddr) -> bool,
-    ) -> Result<Vec<SocketAddr>, n0_nat_traversal::Error> {
-        if self.state.is_closed() {
-            return Err(n0_nat_traversal::Error::Closed);
-        }
-
-        let ipv6 = self.is_ipv6();
-        let client_state = self.n0_nat_traversal.client_side_mut()?;
-        let (mut reach_out_frames, probed_addrs) = match family {
-            Some(family) => client_state.initiate_round(ipv6, Some(family), should_probe)?,
-            None => client_state.initiate_nat_traversal_round(ipv6, should_probe)?,
-        };
-        if let Some(delay) = self.n0_nat_traversal.retry_delay(self.config.initial_rtt) {
-            self.timers.set(
-                Timer::Conn(ConnTimer::NatTraversalProbeRetry),
-                now + delay,
-                self.qlog.with_time(now),
-            );
-        }
-
-        self.spaces[SpaceId::Data]
-            .pending
-            .reach_out
-            .append(&mut reach_out_frames);
-
-        Ok(probed_addrs)
     }
 
     /// Whether the handshake is considered **confirmed**.
@@ -8825,7 +7815,9 @@ impl AbandonedPaths {
 /// Hints when the caller identifies a network change.
 pub trait NetworkChangeHint: fmt::Debug + 'static {
     /// Whether this particular physical path needs network-change recovery.
-    fn is_path_affected(&self, _network_path: FourTuple) -> bool { true }
+    fn is_path_affected(&self, _network_path: FourTuple) -> bool {
+        true
+    }
     /// Preserve a still-valid socket's real local IP while rechecking liveness.
     /// Ordinary interface IPs default to rediscovery from receive metadata.
     fn local_ip_for_recovery(&self, _network_path: FourTuple) -> Option<std::net::IpAddr> {
@@ -8902,31 +7894,22 @@ struct PathSchedulingInfo {
     /// sending that packet the CIDs issued by the remote have to be considered retired as
     /// well.
     is_abandoned: bool,
-    /// Whether the path may send [`SpaceKind::Data`] frames.
+    /// Whether the path has CIDs, is not abandoned, and is validated or handshaking.
     ///
-    /// Some paths should only send frames from [`SendableFrames::space_specific`]. All other
-    /// frames are essentially frames that can be sent on any [`SpaceKind::Data`] space. For
-    /// those we want to respect packet scheduling rules however.
+    /// Congestion, pacing, and anti-amplification limits are checked separately.
+    can_send_data: bool,
+    /// Whether the available/backup preference permits data on this path.
     ///
-    /// Roughly speaking data frames are only sent on spaces that have CIDs, are not
-    /// abandoned and have no *better* spaces. However see to comments where this is
-    /// populated for the exact packet scheduling implementation.
-    ///
-    /// This essentially marks this paths as the best validated space ID. Except during
-    /// the handshake in which case it does not need to be validated. Several paths could be
-    /// equally good and all have this set to `true`, in that case packet scheduling can
-    /// choose which path to use. Currently it chooses the lowest path that is not
-    /// congestion blocked.
-    ///
-    /// Note that once in the closed or draining states this will never be true.
+    /// Always true during the handshake.
+    status_allows_data: bool,
+    /// Whether ordinary application frames may use this path.
     may_send_data: bool,
-    /// May also be true on a backup for its assigned STREAM frames.
+    /// Also true on eligible backups for streams assigned to this path.
     may_send_stream_data: bool,
     /// Whether the path may send a CONNECTION_CLOSE frame.
     ///
     /// This essentially marks this path as the best validated space ID with a fallback
-    /// to unvalidated spaces if there are no validated spaces. Like for
-    /// [`Self::may_send_data`] other paths could be equally good.
+    /// to unvalidated spaces if there are no validated spaces. Other paths could be equally good.
     may_send_close: bool,
     may_self_abandon: bool,
 }
@@ -9207,6 +8190,11 @@ const MAX_BACKOFF_EXPONENT: u32 = 16;
 ///
 /// This is the "normal" value we use.
 const MAX_PTO_INTERVAL: Duration = Duration::from_secs(2);
+
+/// The longest time 3*PTO extends an idle timeout or keeps a closing connection.
+// The peer controls the PTO through its ACK timing. Without this bound it decides how long a
+// silent connection or a graceful close lasts.
+const MAX_THREE_PTO: Duration = Duration::from_secs(60);
 
 /// The idle time, below which we use the shorter [`MAX_PTO_FAST_INTERVAL`].
 const MIN_IDLE_FOR_FAST_PTO: Duration = Duration::from_secs(25);

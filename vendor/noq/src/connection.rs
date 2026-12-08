@@ -4,7 +4,6 @@ use std::{
     future::Future,
     io,
     net::{IpAddr, SocketAddr},
-    num::NonZeroUsize,
     pin::Pin,
     sync::{
         Arc, Weak,
@@ -23,38 +22,18 @@ use tracing::{Instrument, Span, debug_span};
 use crate::{
     ConnectionEvent, Duration, Instant, Path, VarInt,
     endpoint::ensure_ipv6,
+    miocube_ext::PathIo,
     mutex::{Mutex, MutexGuard},
     path::{OpenPath, PathRef, PathRefOwner},
     recv_stream::RecvStream,
     runtime::{AsyncTimer, Runtime, UdpSender},
     send_stream::SendStream,
-    udp_transmit,
 };
 use proto::{
     ConnectionError, ConnectionHandle, ConnectionStats, Dir, EndpointEvent, FourTuple, PathError,
     PathEvent, PathId, PathStats, PathStatus, Side, StreamEvent, StreamId, TransportError,
     TransportErrorCode, congestion::Controller, n0_nat_traversal,
 };
-
-/// Per-connection transport admission, evaluated before handling inbound
-/// datagrams and immediately before handing outbound packets to the sender.
-#[derive(Clone)]
-struct PathPermit(Arc<dyn Fn(FourTuple) -> bool + Send + Sync>);
-
-/// Packets rejected by this connection's transport path policy.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PathFilterStats {
-    /// Received datagrams rejected before QUIC processed them.
-    pub denied_inbound: u64,
-    /// Packets rejected before reaching the transport sender.
-    pub denied_outbound: u64,
-}
-
-impl fmt::Debug for PathPermit {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("PathPermit(..)")
-    }
-}
 
 /// In-progress connection attempt future
 #[derive(Debug)]
@@ -355,108 +334,9 @@ impl Future for ConnectionDriver {
 ///
 /// [`Connection::close()`]: Connection::close
 #[derive(Debug, Clone)]
-pub struct Connection(ConnectionRef);
+pub struct Connection(pub(crate) ConnectionRef);
 
 impl Connection {
-    /// Resolve when this connection's driver has finished sending, including
-    /// its closing packets. Waiting does not keep the connection alive.
-    pub fn drained(&self) -> impl Future<Output = ()> + Send + 'static {
-        let mut stopped = self.0.driver_stopped.clone();
-        async move {
-            let _ = stopped.changed().await;
-        }
-    }
-    /// Packet counts rejected before QUIC received them or the transport sent them.
-    pub fn path_filter_stats(&self) -> PathFilterStats {
-        self.0
-            .lock_without_waking("path_filter_stats")
-            .path_filter_stats
-    }
-    /// Install a one-way path restriction on this connection. Packet admission
-    /// is checked under the same lock as the QUIC connection driver, so a
-    /// buffered transmit cannot escape on a newly forbidden path.
-    pub fn restrict_paths(&self, permit: impl Fn(SocketAddr) -> bool + Send + Sync + 'static) {
-        self.restrict_network_paths(move |path| permit(path.remote()));
-    }
-
-    /// Restrict both remote and local binding before QUIC handles or sends packets.
-    /// Restrictions compose and cannot be loosened later.
-    pub fn restrict_network_paths(
-        &self,
-        permit: impl Fn(FourTuple) -> bool + Send + Sync + 'static,
-    ) {
-        let mut state = self.0.lock_and_wake("restrict_paths");
-        let next = PathPermit(Arc::new(permit));
-        state.path_permit = Some(match state.path_permit.take() {
-            Some(previous) => {
-                PathPermit(Arc::new(move |addr| (previous.0)(addr) && (next.0)(addr)))
-            }
-            None => next,
-        });
-        let permit = state.path_permit.as_ref().unwrap().clone();
-        let State {
-            sender,
-            buffered_transmits,
-            ..
-        } = &mut **state;
-        buffered_transmits.retain(|pending| {
-            let path = pending.transmit.network_path();
-            if (permit.0)(path) {
-                true
-            } else {
-                sender.as_mut().cancel_pending(path);
-                false
-            }
-        });
-    }
-
-    /// Gate ordinary frames separately from path validation. The callback is
-    /// invoked under the connection lock and must not re-enter Connection.
-    pub fn restrict_application_data_paths(
-        &self,
-        permit: impl Fn(FourTuple) -> bool + Send + Sync + 'static,
-    ) {
-        self.0
-            .lock_and_wake("restrict application data paths")
-            .inner
-            .restrict_application_data_paths(permit);
-    }
-
-    /// Require the current binding's authenticated ACK before it can carry
-    /// ordinary frames. The predicate runs under the connection lock.
-    pub fn require_application_path_ack(
-        &self,
-        requires_ack: impl Fn(FourTuple) -> bool + Send + Sync + 'static,
-    ) {
-        self.0
-            .lock_and_wake("require application path ack")
-            .inner
-            .require_application_path_ack(requires_ack);
-    }
-
-    #[cfg(feature = "miopunch-test-hooks")]
-    #[doc(hidden)]
-    pub fn test_suppress_path_acks(&self, id: PathId, suppressed: Arc<AtomicBool>) {
-        self.0
-            .lock_and_wake("test path ACK fault")
-            .inner
-            .test_suppress_path_acks(id, suppressed);
-    }
-
-    #[cfg(feature = "miopunch-test-hooks")]
-    #[doc(hidden)]
-    pub fn test_suppress_remote_acks(&self, remote: SocketAddr, suppressed: Arc<AtomicBool>) {
-        self.0.lock_and_wake("test route ACK fault").inner.test_suppress_remote_acks(remote, suppressed);
-    }
-
-    /// Hold just this connection's actual state while a fixture witnesses its use.
-    #[cfg(feature = "miopunch-test-hooks")]
-    #[doc(hidden)]
-    pub fn test_with_state_held<T>(&self, action: impl FnOnce() -> T) -> T {
-        let _state = self.0.lock_without_waking("test_with_state_held");
-        action()
-    }
-
     /// Returns a weak reference to the inner connection struct.
     pub fn weak_handle(&self) -> WeakConnectionHandle {
         self.0.weak_handle()
@@ -485,36 +365,14 @@ impl Connection {
     /// [`SendStream`]: crate::SendStream
     /// [`RecvStream`]: crate::RecvStream
     pub fn open_bi(&self) -> OpenBi<'_> {
-        OpenBi {
-            conn: &self.0,
-            control_reserve: false,
-            notify: self.0.shared.stream_budget_available[Dir::Bi as usize].notified(),
-        }
-    }
-
-    /// Opt this connection into one extra bidirectional control credit.
-    /// Both shared-session peers enable this before delivering application streams.
-    /// Nonzero configured and later bidi limits count application streams plus
-    /// this one control credit; zero retains its original disabling behavior.
-    /// Application streams use `open_bi_with_control_reserve`; bounded internal
-    /// control exchanges use ordinary `open_bi`.
-    #[doc(hidden)]
-    pub fn enable_bi_control_reserve(&self) {
-        self.0.lock_and_wake("enable_bi_control_reserve").inner.enable_bi_control_reserve();
-    }
-
-    /// Open an application stream without consuming the installed control credit.
-    /// Its credit check and allocation share the original connection lock.
-    #[doc(hidden)]
-    pub fn open_bi_with_control_reserve(&self) -> OpenBi<'_> {
-        OpenBi {
-            conn: &self.0,
-            control_reserve: true,
-            notify: self.0.shared.stream_budget_available[Dir::Bi as usize].notified(),
-        }
+        OpenBi::new(&self.0, false)
     }
 
     /// Accept the next incoming uni-directional stream
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is cancellation safe. If this does not resolve, no streams were consumed.
     pub fn accept_uni(&self) -> AcceptUni<'_> {
         AcceptUni {
             conn: &self.0,
@@ -533,6 +391,10 @@ impl Connection {
     /// [`open_bi()`]: crate::Connection::open_bi
     /// [`SendStream`]: crate::SendStream
     /// [`RecvStream`]: crate::RecvStream
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is cancellation safe. If this does not resolve, no streams were consumed.
     pub fn accept_bi(&self) -> AcceptBi<'_> {
         AcceptBi {
             conn: &self.0,
@@ -541,6 +403,10 @@ impl Connection {
     }
 
     /// Receive an application datagram
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is cancellation safe. If this does not resolve, no datagrams were consumed.
     pub fn read_datagram(&self) -> ReadDatagram<'_> {
         ReadDatagram {
             conn: &self.0,
@@ -589,59 +455,6 @@ impl Connection {
             .0
     }
 
-    /// Open a tentative path while leaving one more usable path ID and remote
-    /// CID. The boolean is true only if this invocation allocated the path.
-    pub fn open_path_ensure_with_spare(
-        &self,
-        network_path: impl Into<FourTuple>,
-        initial_status: PathStatus,
-    ) -> (OpenPath, bool) {
-        self.open_path_ensure_inner(network_path.into(), initial_status, true)
-    }
-
-    fn open_path_ensure_inner(
-        &self,
-        network_path: FourTuple,
-        initial_status: PathStatus,
-        keep_spare: bool,
-    ) -> (OpenPath, bool) {
-        let mut state = self.0.lock_and_wake("open_path");
-
-        let network_path = match normalize_network_path(network_path, &state.inner) {
-            Ok(network_path) => network_path,
-            Err(err) => return (OpenPath::rejected(err), false),
-        };
-
-        let now = state.runtime.now();
-        let open_res = if keep_spare {
-            state
-                .inner
-                .open_path_ensure_with_spare(network_path, initial_status, now)
-        } else {
-            state
-                .inner
-                .open_path_ensure(network_path, initial_status, now)
-        };
-        match open_res {
-            Ok((path_id, existed)) if existed => {
-                let recv = state.open_path.get(&path_id).map(|tx| tx.subscribe());
-                drop(state);
-                let open = match recv {
-                    Some(recv) => OpenPath::new(path_id, recv, self.0.clone()),
-                    None => OpenPath::ready(path_id, self.0.clone()),
-                };
-                (open, false)
-            }
-            Ok((path_id, _)) => {
-                let (tx, rx) = watch::channel(Ok(()));
-                state.open_path.insert(path_id, tx);
-                drop(state);
-                (OpenPath::new(path_id, rx, self.0.clone()), true)
-            }
-            Err(err) => (OpenPath::rejected(err), false),
-        }
-    }
-
     /// Opens an additional path if the multipath extension is negotiated.
     ///
     /// This function takes a [`FourTuple`], which contains the remote address and an optional
@@ -687,64 +500,9 @@ impl Connection {
         }
     }
 
-    /// Open an additional path through a registered local socket.
-    ///
-    /// The endpoint's I/O implementation owns the socket and must support
-    /// explicit bindings. The original `open_path` remains available for
-    /// ordinary default-socket paths.
-    pub fn open_path_on_socket(
-        &self,
-        socket: crate::LocalSocketId,
-        network_path: impl Into<FourTuple>,
-        initial_status: PathStatus,
-    ) -> std::io::Result<OpenPath> {
-        self.check_local_socket(socket)?;
-        Ok(self.open_path(
-            network_path.into().with_local_socket(Some(socket)),
-            initial_status,
-        ))
-    }
-
-    /// Like `open_path_ensure`, with an explicit local socket binding.
-    pub fn open_path_ensure_on_socket(
-        &self,
-        socket: crate::LocalSocketId,
-        network_path: impl Into<FourTuple>,
-        initial_status: PathStatus,
-    ) -> std::io::Result<OpenPath> {
-        self.check_local_socket(socket)?;
-        Ok(self.open_path_ensure(
-            network_path.into().with_local_socket(Some(socket)),
-            initial_status,
-        ))
-    }
-
-    fn check_local_socket(&self, socket: crate::LocalSocketId) -> std::io::Result<()> {
-        let state = self.0.lock_without_waking("check local socket");
-        if !state.sender.supports_local_socket(socket) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "local socket is not available through this sender",
-            ));
-        }
-        Ok(())
-    }
-
     /// Returns the [`Path`] structure of an open path
     pub fn path(&self, id: PathId) -> Option<Path> {
         Path::new(&self.0, id)
-    }
-
-    /// Actual bindings for all protocol paths, including opening paths and
-    /// abandoned paths still in their packet-draining grace period.
-    pub fn network_paths(&self) -> Vec<(PathId, FourTuple)> {
-        let state = self.0.lock_without_waking("network_paths");
-        state
-            .inner
-            .paths()
-            .into_iter()
-            .filter_map(|id| state.inner.network_path(id).ok().map(|path| (id, path)))
-            .collect()
     }
 
     /// A stream of [`PathEvent`]s for all paths in this connection.
@@ -816,36 +574,6 @@ impl Connection {
         }
     }
 
-    /// Set qualified direct candidates for ordinary stream allocation.
-    pub fn set_business_paths(&self, preferred: Option<PathId>, paths: &[PathId]) {
-        self.0.lock_and_wake("set_business_paths").inner.set_business_paths(preferred, paths);
-    }
-
-    /// Publish comparable paths and atomically split an existing business on a newly qualified path.
-    #[doc(hidden)]
-    pub fn set_member_business_paths(
-        &self,
-        preferred: Option<PathId>,
-        paths: &[PathId],
-        split_origin: Option<PathId>,
-        new_split: Option<(PathId, PathId)>,
-    ) {
-        self.0.lock_and_wake("set_member_business_paths")
-            .inner.set_member_business_paths(preferred, paths, split_origin, new_split);
-    }
-
-    /// Return assigned and draining business senders to the selected relay.
-    #[doc(hidden)]
-    pub fn return_business_to_preferred_path(&self) {
-        self.0.lock_and_wake("return_business_to_preferred_path")
-            .inner.return_business_to_preferred_path();
-    }
-
-    /// Whether an ordinary business lease or its draining sender still uses this path.
-    pub fn business_on_path(&self, path: PathId) -> bool {
-        self.0.lock_without_waking("business_on_path").inner.business_on_path(path)
-    }
-
     /// Whether the connection is closed, and why.
     ///
     /// The close_reason is always set to `Some(ConnectionError)` when a socket is
@@ -893,20 +621,6 @@ impl Connection {
     pub fn close(&self, error_code: VarInt, reason: &[u8]) {
         let conn = &mut *self.0.lock_without_waking("close"); // conn.close self-wakes
         conn.close(error_code, Bytes::copy_from_slice(reason), &self.0.shared);
-    }
-
-    /// Close with the same semantics as `close`, returning any reason already
-    /// set before this call acquired the connection lock.
-    #[doc(hidden)]
-    pub fn close_with_previous_reason(
-        &self,
-        error_code: VarInt,
-        reason: &[u8],
-    ) -> Option<ConnectionError> {
-        let conn = &mut *self.0.lock_without_waking("close");
-        let previous = conn.error.clone();
-        conn.close(error_code, Bytes::copy_from_slice(reason), &self.0.shared);
-        previous
     }
 
     /// Wait for the handshake to be confirmed.
@@ -1248,14 +962,6 @@ impl Connection {
         conn.inner.remove_nat_traversal_address(address)
     }
 
-    /// Negotiated capacity for local QNT candidate advertisements.
-    pub fn local_nat_traversal_address_limit(&self) -> Result<usize, n0_nat_traversal::Error> {
-        self.0
-            .lock_without_waking("local_nat_traversal_address_limit")
-            .inner
-            .local_nat_traversal_address_limit()
-    }
-
     /// Get the current local nat traversal addresses
     pub fn get_local_nat_traversal_addresses(
         &self,
@@ -1276,125 +982,6 @@ impl Connection {
         conn.inner.get_remote_nat_traversal_addresses()
     }
 
-    /// Require an explicit probe or new round for future peer announcements.
-    pub fn defer_probes_for_new_nat_addresses(&self) {
-        self.0
-            .lock_without_waking("defer_probes_for_new_nat_addresses")
-            .inner
-            .defer_probes_for_new_nat_addresses();
-    }
-
-    /// Probe an IP address known locally on this original connection.
-    pub fn probe_known_nat_traversal_address(
-        &self,
-        address: SocketAddr,
-    ) -> Result<(), n0_nat_traversal::Error> {
-        self.0
-            .lock_and_wake("probe_known_nat_traversal_address")
-            .inner
-            .probe_known_nat_traversal_address(address)
-    }
-
-    /// Pause off-path IPv4 NAT traversal probe transmission on this connection.
-    pub fn set_ipv4_nat_traversal_probes_paused(&self, paused: bool) {
-        self.0
-            .lock_and_wake("set_ipv4_nat_traversal_probes_paused")
-            .inner
-            .set_ipv4_nat_traversal_probes_paused(paused);
-    }
-
-    /// Pause the ordinary probe family while its enhanced round executes.
-    pub fn set_nat_traversal_probes_paused(&self, ipv6: bool, paused: bool) {
-        self.0
-            .lock_and_wake("set_family_nat_probes_paused")
-            .inner
-            .set_nat_traversal_probes_paused(ipv6, paused);
-    }
-    /// Read the current family-specific ordinary probe pause.
-    pub fn nat_traversal_probes_paused(&self, ipv6: bool) -> bool {
-        self.0
-            .lock_without_waking("family_nat_probes_paused")
-            .inner
-            .nat_traversal_probes_paused(ipv6)
-    }
-    /// Read actual queued or scheduled ordinary family probes.
-    pub fn nat_traversal_probes_pending_for_family(&self, ipv6: bool) -> bool {
-        self.0
-            .lock_without_waking("family_nat_probes_pending")
-            .inner
-            .nat_traversal_probes_pending_for_family(ipv6)
-    }
-
-    /// Whether off-path IPv4 NAT traversal probe transmission is paused.
-    pub fn ipv4_nat_traversal_probes_paused(&self) -> bool {
-        self.0
-            .lock_without_waking("ipv4_nat_traversal_probes_paused")
-            .inner
-            .ipv4_nat_traversal_probes_paused()
-    }
-
-    /// Retain one exact raw bidirectional binding while QUIC validates it.
-    pub fn retain_nat_mapping(&self, binding: FourTuple) -> RetainedNatMapping {
-        self.0
-            .lock_and_wake("retain NAT mapping")
-            .inner
-            .retain_nat_mapping(binding);
-        RetainedNatMapping {
-            connection: self.0.clone(),
-            binding,
-        }
-    }
-
-    /// Gate native IPv4 mapping work independently of other families.
-    pub fn set_nat_traversal_probe_gate(
-        &self,
-        gate: Option<Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>>,
-    ) {
-        self.0
-            .lock_and_wake("physical reservation")
-            .inner
-            .set_nat_traversal_probe_gate(gate);
-    }
-    /// Whether native IPv4 short-probe work remains active.
-    pub fn ipv4_nat_traversal_probes_pending(&self) -> bool {
-        self.0
-            .lock_without_waking("IPv4 probes pending")
-            .inner
-            .ipv4_nat_traversal_probes_pending()
-    }
-
-    /// Permit active off-path probing while preserving normal receive traffic.
-    pub fn set_nat_traversal_probes_permitted(&self, permitted: bool) {
-        self.0
-            .lock_and_wake("set_nat_traversal_probes_permitted")
-            .inner
-            .set_nat_traversal_probes_permitted(permitted);
-    }
-
-    /// Retire queued probes and correlations for a completed or cancelled round.
-    pub fn stop_nat_traversal_probes(&self) {
-        self.0.lock_and_wake("stop_nat_traversal_probes").inner.stop_nat_traversal_probes();
-    }
-
-    /// Whether off-path probes remain in this round.
-    pub fn nat_traversal_probes_pending(&self) -> bool {
-        self.0
-            .lock_without_waking("nat_traversal_probes_pending")
-            .inner
-            .nat_traversal_probes_pending()
-    }
-
-    /// Whether a fresh authenticated peer path challenge is waiting for a traversal reply.
-    #[doc(hidden)]
-    pub fn member_response_pending(
-        &self,
-        max_age: Duration,
-        permits: impl Fn(SocketAddr) -> bool,
-    ) -> bool {
-        let state = self.0.lock_without_waking("member_response_pending");
-        state.inner.member_response_pending(state.runtime.now(), max_age, permits)
-    }
-
     /// Initiates a new nat traversal round
     ///
     /// A nat traversal round involves advertising the client's local addresses in `REACH_OUT`
@@ -1407,32 +994,6 @@ impl Connection {
         let now = conn.runtime.now();
         conn.inner.initiate_nat_traversal_round(now)
     }
-
-    /// Initiate QNT on this connection, skipping peer IP paths the caller
-    /// already verified or that are currently forbidden.
-    pub fn initiate_nat_traversal_round_filtered(
-        &self,
-        should_probe: impl Fn(SocketAddr) -> bool,
-    ) -> Result<Vec<SocketAddr>, n0_nat_traversal::Error> {
-        let mut conn = self.0.lock_and_wake("initiate_nat_traversal_round");
-        let now = conn.runtime.now();
-        conn.inner
-            .initiate_nat_traversal_round_filtered(now, should_probe)
-    }
-
-    /// Start a round for one family without cancelling the other family's probes.
-    pub fn initiate_nat_traversal_round_for_family(
-        &self,
-        ipv6: bool,
-        should_probe: impl Fn(SocketAddr) -> bool,
-    ) -> Result<Vec<SocketAddr>, n0_nat_traversal::Error> {
-        let mut conn = self
-            .0
-            .lock_and_wake("initiate_nat_traversal_round_for_family");
-        let now = conn.runtime.now();
-        conn.inner
-            .initiate_nat_traversal_round_for_family(now, ipv6, should_probe)
-    }
 }
 
 /// Normalizes a [`FourTuple`] against the connection's address family.
@@ -1440,7 +1001,7 @@ impl Connection {
 /// If the connection already uses IPv6 paths, the remote is canonicalised via
 /// [`ensure_ipv6`]. If it uses IPv4 and the requested remote is IPv6, this returns
 /// [`PathError::InvalidRemoteAddress`].
-fn normalize_network_path(
+pub(crate) fn normalize_network_path(
     network_path: FourTuple,
     conn: &proto::Connection,
 ) -> Result<FourTuple, PathError> {
@@ -1498,11 +1059,27 @@ pin_project! {
     }
 }
 
+impl<'a> OpenBi<'a> {
+    pub(crate) fn new(conn: &'a ConnectionRef, control_reserve: bool) -> Self {
+        Self {
+            conn,
+            control_reserve,
+            notify: conn.shared.stream_budget_available[Dir::Bi as usize].notified(),
+        }
+    }
+}
+
 impl Future for OpenBi<'_> {
     type Output = Result<(SendStream, RecvStream), ConnectionError>;
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let (conn, id, is_0rtt) = ready!(poll_open(ctx, this.conn, this.notify, Dir::Bi, *this.control_reserve))?;
+        let (conn, id, is_0rtt) = ready!(poll_open(
+            ctx,
+            this.conn,
+            this.notify,
+            Dir::Bi,
+            *this.control_reserve
+        ))?;
 
         Poll::Ready(Ok((
             SendStream::new(conn.clone(), id, is_0rtt),
@@ -1821,37 +1398,11 @@ impl Future for OnClosed {
     }
 }
 
-/// A retained raw binding whose QUIC validation responses may continue during probing pauses.
-#[derive(Debug)]
-#[must_use]
-pub struct RetainedNatMapping {
-    connection: ConnectionRef,
-    binding: FourTuple,
-}
-
-impl Drop for RetainedNatMapping {
-    fn drop(&mut self) {
-        self.connection.lock_and_wake("release NAT mapping").inner.release_nat_mapping(self.binding);
-    }
-}
-
 #[derive(Debug)]
 #[allow(clippy::redundant_allocation)]
 pub(crate) struct ConnectionRef(Arc<Arc<ConnectionInner>>);
 
 impl ConnectionRef {
-    pub(crate) async fn closed(&self) -> ConnectionError {
-        {
-            let state = self.lock_without_waking("closed");
-            if let Some(error) = state.error.as_ref() {
-                return error.clone();
-            }
-            self.shared.closed.notified()
-        }.await;
-        self.lock_without_waking("closed").error.as_ref()
-            .expect("closed without an error").clone()
-    }
-
     #[allow(clippy::redundant_allocation)]
     fn from_arc(inner: Arc<Arc<ConnectionInner>>) -> Self {
         inner.shared.ref_count.fetch_add(1, Ordering::Relaxed);
@@ -1903,7 +1454,7 @@ pub(crate) struct ConnectionInner {
     /// Kept private intentionally, use [`Self::lock_and_wake`].
     state: Mutex<State>,
     pub(crate) shared: Shared,
-    driver_stopped: watch::Receiver<()>,
+    pub(crate) driver_stopped: watch::Receiver<()>,
 }
 
 impl ConnectionInner {
@@ -1958,16 +1509,9 @@ impl Drop for WakeGuard<'_> {
 /// This contains a weak reference to the connection so will not itself keep the connection
 /// alive.
 #[derive(Debug, Clone)]
-pub struct WeakConnectionHandle(Weak<Arc<ConnectionInner>>);
+pub struct WeakConnectionHandle(pub(crate) Weak<Arc<ConnectionInner>>);
 
 impl WeakConnectionHandle {
-    /// Whether this original connection is alive and has not terminated.
-    /// This lock-free check is safe inside packet/path admission callbacks.
-    pub fn is_open(&self) -> bool {
-        self.0
-            .upgrade()
-            .is_some_and(|connection| !connection.shared.terminal.load(Ordering::Acquire))
-    }
     /// Returns `true` if the [`Connection`] associated with this handle is still alive.
     pub fn is_alive(&self) -> bool {
         self.0.upgrade().is_some()
@@ -1990,7 +1534,7 @@ impl WeakConnectionHandle {
 
 #[derive(Debug, Default)]
 pub(crate) struct Shared {
-    terminal: AtomicBool,
+    pub(crate) terminal: AtomicBool,
     handshake_confirmed: Notify,
     /// Notified when new streams may be locally initiated due to an increase in stream ID flow
     /// control budget
@@ -1999,7 +1543,7 @@ pub(crate) struct Shared {
     stream_incoming: [Notify; 2],
     datagram_received: Notify,
     datagrams_unblocked: Notify,
-    closed: Notify,
+    pub(crate) closed: Notify,
     connected: Notify,
     /// Number of live handles that can be used to initiate or handle I/O; excludes the driver
     ref_count: AtomicUsize,
@@ -2023,7 +1567,7 @@ pub(crate) struct State {
     /// Always set to Some before the connection becomes drained
     pub(crate) error: Option<ConnectionError>,
     /// Tracks paths being opened
-    open_path: FxHashMap<PathId, watch::Sender<Result<(), PathError>>>,
+    pub(crate) open_path: FxHashMap<PathId, watch::Sender<Result<(), PathError>>>,
     /// Tracks reference counts for paths.
     ///
     /// I.e. how many [`Path`] and [`WeakPathHandle`] structs are alive for a path.
@@ -2040,24 +1584,13 @@ pub(crate) struct State {
     /// from both maps.
     pub(crate) final_path_stats: FxHashMap<PathId, PathStats>,
     pub(crate) path_events: tokio::sync::broadcast::Sender<PathEvent>,
-    sender: Pin<Box<dyn UdpSender>>,
+    pub(crate) transmit: PathIo,
     pub(crate) runtime: Arc<dyn Runtime>,
-    send_buffer: Vec<u8>,
-    /// At most one pending batch per physical binding, bounded by the connection's
-    /// transmit work budget. A blocked carrier cannot stall the other bindings.
-    buffered_transmits: Vec<BufferedTransmit>,
-    path_permit: Option<PathPermit>,
-    path_filter_stats: PathFilterStats,
     /// Our last external address reported by the peer. When multipath is enabled, this will be the
     /// last report across all paths.
     pub(crate) observed_external_addr: watch::Sender<Option<SocketAddr>>,
     pub(crate) nat_traversal_updates: tokio::sync::broadcast::Sender<n0_nat_traversal::Event>,
     on_closed: Vec<oneshot::Sender<Closed>>,
-}
-
-struct BufferedTransmit {
-    transmit: proto::SocketTransmit,
-    contents: Vec<u8>,
 }
 
 impl State {
@@ -2089,12 +1622,8 @@ impl State {
             stopped: FxHashMap::default(),
             open_path: FxHashMap::default(),
             error: None,
-            sender,
+            transmit: PathIo::new(sender),
             runtime,
-            send_buffer: Vec::new(),
-            buffered_transmits: Vec::new(),
-            path_permit: None,
-            path_filter_stats: PathFilterStats::default(),
             path_events: tokio::sync::broadcast::channel(32).0,
             observed_external_addr: watch::Sender::new(None),
             nat_traversal_updates: tokio::sync::broadcast::channel(32).0,
@@ -2104,141 +1633,9 @@ impl State {
         }
     }
 
-    fn transmit_permitted(&mut self, t: &proto::SocketTransmit) -> bool {
-        let permitted = self
-            .path_permit
-            .as_ref()
-            .is_none_or(|permit| (permit.0)(t.network_path()))
-            && self.inner.application_data_transmit_permitted(t);
-        if !permitted {
-            self.path_filter_stats.denied_outbound += 1;
-        }
-        permitted
-    }
-
-    fn drive_transmit(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
-        let now = self.runtime.now();
-        let mut transmits = 0;
-        let mut pending_index = 0;
-        // Poll each blocked binding once. Pending polls register readiness but
-        // consume no datagram budget; successful retries share the same budget
-        // as newly encoded packets below.
-        while pending_index < self.buffered_transmits.len() {
-            let pending = self.buffered_transmits.remove(pending_index);
-            if !self.transmit_permitted(&pending.transmit) {
-                self.sender.as_mut().cancel_pending(pending.transmit.network_path());
-                continue;
-            }
-            let count = transmit_datagrams(pending.transmit.transmit());
-            if count > MAX_TRANSMIT_DATAGRAMS - transmits {
-                self.buffered_transmits.insert(pending_index, pending);
-                return Ok(true);
-            }
-            match self.poll_send_transmit(&pending.transmit, &pending.contents, cx) {
-                Poll::Pending => {
-                    self.buffered_transmits.insert(pending_index, pending);
-                    pending_index += 1;
-                }
-                Poll::Ready(Err(error)) => return Err(error),
-                Poll::Ready(Ok(())) => transmits += count,
-            }
-        }
-
-        while transmits < MAX_TRANSMIT_DATAGRAMS
-            && self.buffered_transmits.len() < MAX_TRANSMIT_DATAGRAMS
-        {
-            self.send_buffer.clear();
-            let pending = &self.buffered_transmits;
-            let sender = &self.sender;
-            let max_datagrams = NonZeroUsize::new(MAX_TRANSMIT_DATAGRAMS - transmits).unwrap();
-            let mut path_options = |path| {
-                (!pending
-                    .iter()
-                    .any(|pending| pending.transmit.network_path() == path))
-                .then(|| {
-                    sender
-                        .max_transmit_segments_on_path(path)
-                        .min(MAX_TRANSMIT_SEGMENTS)
-                })
-            };
-            let Some(t) = self.inner.poll_transmit_with_socket_options(
-                now,
-                max_datagrams,
-                &mut self.send_buffer,
-                &mut path_options,
-            ) else {
-                break;
-            };
-            transmits += transmit_datagrams(t.transmit());
-            if !self.transmit_permitted(&t) {
-                continue;
-            }
-            // Keep ownership of the original encoded bytes across readiness
-            // waits; no carrier queue or retransmission copy is introduced.
-            let contents = std::mem::take(&mut self.send_buffer);
-            match self.poll_send_transmit(&t, &contents, cx) {
-                Poll::Pending => self.buffered_transmits.push(BufferedTransmit {
-                    transmit: t,
-                    contents,
-                }),
-                Poll::Ready(Err(error)) => return Err(error),
-                Poll::Ready(Ok(())) => self.send_buffer = contents,
-            }
-        }
-        Ok(transmits >= MAX_TRANSMIT_DATAGRAMS)
-    }
-
-    fn poll_send_transmit(
-        &mut self,
-        t: &proto::SocketTransmit,
-        contents: &[u8],
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        let transmit = t.transmit();
-        let len = transmit.size;
-        if proto::packet_witness::enabled() {
-            use proto::packet_witness::{Value as W, emit};
-            if len <= 64 * 1024 {
-                emit(
-                    "before-actual-carrier-call",
-                    vec![
-                        ("handle", W::U64(self.handle.0 as u64)),
-                        ("transmit_len", W::U64(len as u64)),
-                        (
-                            "segment_size",
-                            W::U64(transmit.segment_size.unwrap_or(len) as u64),
-                        ),
-                        ("destination", W::Text(transmit.destination.to_string())),
-                        ("ciphertext_exact", W::Bytes(contents[..len].to_vec())),
-                    ],
-                );
-            } else {
-                emit(
-                    "private-transmit-bound-exceeded",
-                    vec![("transmit_len", W::U64(len as u64))],
-                );
-            }
-        }
-        match self.sender.as_mut().poll_send_on_socket(
-            &udp_transmit(transmit, &contents[..len]),
-            t.local_socket_id(),
-            cx,
-        ) {
-            Poll::Pending => {
-                if proto::packet_witness::enabled() {
-                    proto::packet_witness::emit("actual-sender-poll-pending", vec![]);
-                }
-                return Poll::Pending;
-            }
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Ready(Ok(())) => {
-                // Iroh can suppress carrier failures; this is NOT wire-send proof.
-                if proto::packet_witness::enabled() {
-                    proto::packet_witness::emit("actual-sender-returned-ok", vec![]);
-                }
-            }
-        }
-        Poll::Ready(Ok(()))
+    pub(crate) fn drive_transmit(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
+        self.transmit
+            .drive(&mut self.inner, self.handle, self.runtime.now(), cx)
     }
 
     fn forward_endpoint_events(&mut self) {
@@ -2267,7 +1664,7 @@ impl State {
             }
             match self.conn_events.poll_recv(cx) {
                 Poll::Ready(Some(ConnectionEvent::Rebind(sender))) => {
-                    self.sender = sender;
+                    self.transmit.sender = sender;
                     self.inner.handle_network_change(None, self.runtime.now());
                 }
                 Poll::Ready(Some(ConnectionEvent::LocalAddressChanged(hint))) => {
@@ -2275,12 +1672,10 @@ impl State {
                         .handle_network_change(hint.as_deref().map(|x| x as _), self.runtime.now());
                 }
                 Poll::Ready(Some(ConnectionEvent::Proto(event))) => {
-                    if event.datagram_network_path().is_some_and(|path| {
-                        self.path_permit
-                            .as_ref()
-                            .is_some_and(|permit| !(permit.0)(path))
-                    }) {
-                        self.path_filter_stats.denied_inbound += 1;
+                    if event
+                        .datagram_network_path()
+                        .is_some_and(|path| !self.transmit.admit_receive(path))
+                    {
                         continue;
                     }
                     self.inner.handle_event(event);
@@ -2345,9 +1740,7 @@ impl State {
                 DatagramsUnblocked => {
                     shared.datagrams_unblocked.notify_waiters();
                 }
-                Stream(StreamEvent::Readable { id }) => {
-                    wake_stream(id, &mut self.blocked_readers);
-                }
+                Stream(StreamEvent::Readable { id }) => wake_stream(id, &mut self.blocked_readers),
                 Stream(StreamEvent::Available { dir }) => {
                     // Might mean any number of streams are ready, so we wake up everyone
                     shared.stream_budget_available[dir as usize].notify_waiters();
@@ -2500,7 +1893,7 @@ impl State {
         shared.connected.notify_waiters();
     }
 
-    fn close(&mut self, error_code: VarInt, reason: Bytes, shared: &Shared) {
+    pub(crate) fn close(&mut self, error_code: VarInt, reason: Bytes, shared: &Shared) {
         self.inner.close(self.runtime.now(), error_code, reason);
         self.terminate(ConnectionError::LocallyClosed, shared);
         self.wake();
@@ -2611,167 +2004,4 @@ pub enum SendDatagramError {
     /// The connection was lost
     #[error("connection lost")]
     ConnectionLost(#[from] ConnectionError),
-}
-
-/// The maximum amount of datagrams which will be produced in a single `drive_transmit` call
-///
-/// This limits the amount of CPU resources consumed by datagram generation,
-/// and allows other tasks (like receiving ACKs) to run in between.
-const MAX_TRANSMIT_DATAGRAMS: usize = 20;
-
-/// The maximum amount of datagrams that are sent in a single transmit
-///
-/// This can be lower than the maximum platform capabilities, to avoid excessive
-/// memory allocations when calling `poll_transmit()`. Benchmarks have shown
-/// that numbers around 10 are a good compromise.
-const MAX_TRANSMIT_SEGMENTS: NonZeroUsize = NonZeroUsize::new(10).expect("known");
-
-fn transmit_datagrams(transmit: &proto::Transmit) -> usize {
-    transmit
-        .segment_size
-        .map_or(1, |size| transmit.size.div_ceil(size))
-}
-
-#[cfg(all(test, feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
-mod send_tests {
-    use super::*;
-    use std::sync::Mutex as StdMutex;
-
-    #[derive(Debug)]
-    struct ControlledSender {
-        blocked: SocketAddr,
-        ready: Arc<AtomicBool>,
-        attempted: Arc<StdMutex<Vec<(SocketAddr, Vec<u8>, bool)>>>,
-    }
-
-    impl UdpSender for ControlledSender {
-        fn poll_send(
-            self: Pin<&mut Self>,
-            transmit: &crate::udp::Transmit<'_>,
-            _cx: &mut Context<'_>,
-        ) -> Poll<io::Result<()>> {
-            let ready = transmit.destination != self.blocked || self.ready.load(Ordering::Acquire);
-            self.attempted.lock().unwrap().push((
-                transmit.destination,
-                transmit.contents.to_vec(),
-                ready,
-            ));
-            if ready {
-                Poll::Ready(Ok(()))
-            } else {
-                Poll::Pending
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn pending_binding_keeps_exact_packet_without_stalling_healthy_path() {
-        pending_binding(false).await;
-    }
-
-    #[tokio::test]
-    async fn pending_binding_rechecks_permission_before_retry() {
-        pending_binding(true).await;
-    }
-
-    async fn pending_binding(revoke: bool) {
-        let mut config = crate::TransportConfig::default();
-        config.max_concurrent_multipath_paths(2);
-        let endpoint = crate::tests::endpoint_with_config(config);
-        let remote = endpoint.local_addr().unwrap();
-        let (client, server) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(endpoint.connect(remote, "localhost").unwrap(), async {
-                endpoint.accept().await.unwrap().await
-            })
-        })
-        .await
-        .unwrap();
-        let client = client.unwrap();
-        let server = server.unwrap();
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        let blocked = SocketAddr::new(
-            remote.ip(),
-            if remote.port() == u16::MAX {
-                remote.port() - 1
-            } else {
-                remote.port() + 1
-            },
-        );
-        let ready = Arc::new(AtomicBool::new(false));
-        let allowed = Arc::new(AtomicBool::new(true));
-        let attempted = Arc::new(StdMutex::new(Vec::new()));
-        {
-            let mut state = client.0.lock_without_waking("controlled send regression");
-            state.sender = Box::pin(ControlledSender {
-                blocked,
-                ready: ready.clone(),
-                attempted: attempted.clone(),
-            });
-            let permit = allowed.clone();
-            state.path_permit = Some(PathPermit(Arc::new(move |path| {
-                path.remote() != blocked || permit.load(Ordering::Acquire)
-            })));
-            let now = state.runtime.now();
-            let blocked_path = state
-                .inner
-                .open_path(FourTuple::from_remote(blocked), PathStatus::Backup, now)
-                .unwrap();
-            state.inner.ping_path(PathId::ZERO).unwrap();
-            let waker = Waker::noop();
-            let mut cx = Context::from_waker(waker);
-            state.drive_transmit(&mut cx).unwrap();
-            assert_eq!(state.buffered_transmits.len(), 1);
-            assert!(
-                attempted
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|(destination, _, sent)| *destination == remote && *sent),
-                "the healthy path advances while the other binding is pending"
-            );
-            let original = state.buffered_transmits[0].contents.clone();
-            for _ in 0..MAX_TRANSMIT_DATAGRAMS * 2 {
-                state.inner.ping_path(blocked_path).unwrap();
-                state.drive_transmit(&mut cx).unwrap();
-                assert_eq!(
-                    state.buffered_transmits.len(),
-                    1,
-                    "a blocked binding does not accumulate encoded packets"
-                );
-            }
-            let before = attempted.lock().unwrap().len();
-            ready.store(true, Ordering::Release);
-            if revoke {
-                allowed.store(false, Ordering::Release);
-            }
-            state.drive_transmit(&mut cx).unwrap();
-            let attempts = attempted.lock().unwrap();
-            if revoke {
-                assert!(
-                    !attempts[before..]
-                        .iter()
-                        .any(|(destination, _, _)| *destination == blocked),
-                    "permission is rechecked before calling the carrier"
-                );
-                assert!(
-                    state.buffered_transmits.iter().all(|pending| pending
-                        .transmit
-                        .network_path()
-                        .remote()
-                        != blocked)
-                );
-            } else {
-                assert!(
-                    attempts[before..]
-                        .iter()
-                        .any(|(destination, contents, sent)| *destination == blocked
-                            && *sent
-                            && *contents == original),
-                    "capacity returns the original encoded packet, without a loss timeout or reconstruction"
-                );
-            }
-        }
-        client.close(0u32.into(), b"fixture ended");
-        server.close(0u32.into(), b"fixture ended");
-    }
 }

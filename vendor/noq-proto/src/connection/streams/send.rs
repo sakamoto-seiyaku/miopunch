@@ -1,6 +1,8 @@
+use alloc::boxed::Box;
 use bytes::Bytes;
 use thiserror::Error;
 
+use super::StreamAffinity;
 use crate::{
     VarInt,
     connection::{send_buffer::SendBuffer, streams::BytesOrSlice},
@@ -17,6 +19,10 @@ pub(super) struct Send {
     /// Route for STREAM frames, including retransmissions after the business lease ends.
     pub(super) path: Option<crate::PathId>,
     pub(super) queued: Option<super::PendingStream>,
+    pub(super) incremental: bool,
+    pub(super) incremental_explicit: bool,
+    pub(super) business_path: Option<crate::PathId>,
+    pub(super) affinity: StreamAffinity,
     /// Whether a frame containing a FIN bit must be transmitted.
     ///
     /// Even if we don't have any new data.
@@ -28,7 +34,7 @@ pub(super) struct Send {
 }
 
 impl Send {
-    pub(super) fn new(max_data: VarInt) -> Box<Self> {
+    pub(super) fn new(max_data: VarInt, incremental: bool) -> Box<Self> {
         Box::new(Self {
             member_control: false,
             max_data: max_data.into(),
@@ -37,6 +43,10 @@ impl Send {
             priority: 0,
             path: None,
             queued: None,
+            incremental,
+            incremental_explicit: false,
+            business_path: None,
+            affinity: StreamAffinity::Any,
             fin_pending: false,
             connection_blocked: false,
             stop_reason: None,
@@ -101,6 +111,8 @@ impl Send {
         use SendState::*;
         if let DataSent { .. } | Ready = self.state {
             self.state = ResetSent;
+            self.pending.clear();
+            self.fin_pending = false;
         }
     }
 
@@ -189,7 +201,7 @@ impl<'a> BytesSource<'a> for BytesArray<'a> {
             let chunk = &mut self.chunks[self.consumed];
 
             if chunk.len() <= limit {
-                let chunk = std::mem::take(chunk);
+                let chunk = core::mem::take(chunk);
                 self.consumed += 1;
                 chunks_consumed += 1;
                 if chunk.is_empty() {
@@ -326,6 +338,8 @@ pub enum FinishError {
 
 #[cfg(test)]
 mod tests {
+    use alloc::{borrow::ToOwned, vec::Vec};
+
     use super::*;
 
     #[test]

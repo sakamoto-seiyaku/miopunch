@@ -1,10 +1,6 @@
-use std::{
-    collections::{VecDeque, hash_map},
-    convert::TryFrom,
-    mem,
-};
+use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
+use core::{convert::TryFrom, mem};
 
-use rustc_hash::FxHashMap;
 use tracing::{debug, trace};
 
 use super::{
@@ -12,9 +8,10 @@ use super::{
     StreamHalf,
 };
 use crate::{
-    Dir, MAX_STREAM_COUNT, PathId, Side, StreamId, TransportError, VarInt,
+    Dir, FxHashMap, MAX_STREAM_COUNT, PathId, Side, StreamId, TransportError, VarInt,
     connection::{PacketBuilder, stats::FrameStats},
     frame::{self, FrameStruct},
+    hash_map,
     transport_parameters::TransportParameters,
 };
 
@@ -166,6 +163,15 @@ pub struct StreamsState {
     receive_window_shrink_debt: u64,
     /// Whether the locally-initiated stream limit has been hit, per direction
     pub(super) streams_blocked: [bool; 2],
+
+    /// Whether streams are interleaved by default.
+    /// [`TransportConfig::send_fairness`] sets this default. [`SendStream::set_incremental`]
+    /// overrides it for an individual stream and describes how interleaving works within a
+    /// priority group.
+    ///
+    /// [`TransportConfig::send_fairness`]: crate::TransportConfig::send_fairness
+    /// [`SendStream::set_incremental`]: crate::SendStream::set_incremental
+    pub(super) default_incremental: bool,
 }
 
 impl StreamsState {
@@ -181,6 +187,7 @@ impl StreamsState {
         send_window: u64,
         receive_window: VarInt,
         stream_receive_window: VarInt,
+        default_incremental: bool,
     ) -> Self {
         Self {
             side,
@@ -228,10 +235,14 @@ impl StreamsState {
             initial_max_stream_data_bidi_remote: 0u32.into(),
             receive_window_shrink_debt: 0,
             streams_blocked: [false, false],
+            default_incremental,
         }
     }
 
-    pub(in crate::connection) fn queue_member_control_consumed(&mut self, pending: &mut Retransmits) {
+    pub(in crate::connection) fn queue_member_control_consumed(
+        &mut self,
+        pending: &mut Retransmits,
+    ) {
         if self.control_credit_dirty {
             self.control_credit_dirty = false;
             // Preserve the existing frame encoding; obsolete data-credit operations
@@ -280,8 +291,7 @@ impl StreamsState {
                 // counters below.
                 let id = StreamId::new(self.side, dir, i);
                 if let Some(mut stream) = self.send.remove(&id).unwrap() {
-                    self.pending.remove(&mut stream);
-                    self.pending.assign(&mut stream, None);
+                    self.pending.forget(&mut stream);
                 }
                 self.release_business_stream(id);
                 if let Dir::Bi = dir {
@@ -334,8 +344,12 @@ impl StreamsState {
 
         let control = rs.member_control;
         let new_offset = (frame.offset + frame.data.len() as u64).saturating_sub(rs.end);
-        if control && self.control_arrived - self.control_consumed + new_offset > MEMBER_CONTROL_BYTES {
-            return Err(TransportError::FLOW_CONTROL_ERROR("member control exceeded dedicated pool"));
+        if control
+            && self.control_arrived - self.control_consumed + new_offset > MEMBER_CONTROL_BYTES
+        {
+            return Err(TransportError::FLOW_CONTROL_ERROR(
+                "member control exceeded dedicated pool",
+            ));
         }
         let (new_bytes, closed) =
             rs.ingest(frame, payload_len, self.data_recvd, self.local_max_data)?;
@@ -353,14 +367,19 @@ impl StreamsState {
             return Ok(ShouldTransmit(false));
         }
 
+        // We don't buffer data on stopped streams, so issue flow control credit immediately
+        let credit = rs.take_unread_credit();
+
+        // Stopped streams become closed instantly on FIN, so check whether we need to clean up
         if closed {
             let rs = self.recv.remove(&id).flatten().unwrap();
             self.stream_recv_freed(id, rs);
         }
 
-        // We don't buffer data on stopped streams, so issue flow control credit immediately.
-        let control_update = control && self.consume_member_control(new_bytes);
-        Ok(ShouldTransmit(self.add_read_credits(new_bytes).0 || control_update))
+        let control_update = control && self.consume_member_control(credit);
+        Ok(ShouldTransmit(
+            self.add_read_credits(credit).0 || control_update,
+        ))
     }
 
     /// Process incoming RESET_STREAM frame
@@ -394,8 +413,12 @@ impl StreamsState {
 
         let control = rs.member_control;
         let new_offset = final_offset.into_inner().saturating_sub(rs.end);
-        if control && self.control_arrived - self.control_consumed + new_offset > MEMBER_CONTROL_BYTES {
-            return Err(TransportError::FLOW_CONTROL_ERROR("member control reset exceeded dedicated pool"));
+        if control
+            && self.control_arrived - self.control_consumed + new_offset > MEMBER_CONTROL_BYTES
+        {
+            return Err(TransportError::FLOW_CONTROL_ERROR(
+                "member control reset exceeded dedicated pool",
+            ));
         }
         // State transition
         if !rs.reset(
@@ -407,7 +430,7 @@ impl StreamsState {
             // Redundant reset
             return Ok(ShouldTransmit(false));
         }
-        let bytes_read = rs.assembler.bytes_read();
+        let credit = rs.take_unread_credit();
         let stopped = rs.stopped;
         let end = rs.end;
         if stopped {
@@ -420,22 +443,19 @@ impl StreamsState {
             self.events.push_back(StreamEvent::Readable { id });
         }
 
-        if control {
+        let control_update = if control {
             self.control_arrived += new_offset;
-            // stop() already returned the prefix retained before STOP.
-            let consumed = final_offset.into_inner() - if stopped { end } else { bytes_read };
-            self.consume_member_control(consumed);
-        }
-        // Update connection-level flow control
-        Ok(if bytes_read != final_offset.into_inner() {
-            // bytes_read is always <= end, so this won't underflow.
-            self.data_recvd = self
-                .data_recvd
-                .saturating_add(u64::from(final_offset) - end);
-            self.add_read_credits(u64::from(final_offset) - bytes_read)
+            self.consume_member_control(credit)
         } else {
-            ShouldTransmit(false)
-        })
+            false
+        };
+        // reset validated the final offset; unread credit is returned exactly once.
+        self.data_recvd = self
+            .data_recvd
+            .saturating_add(u64::from(final_offset) - end);
+        Ok(ShouldTransmit(
+            (credit != 0 && self.add_read_credits(credit).0) || control_update,
+        ))
     }
 
     /// Process incoming `STOP_SENDING` frame
@@ -448,7 +468,7 @@ impl StreamsState {
         let Some(stream) = self
             .send
             .get_mut(&id)
-            .map(get_or_insert_send(max_send_data))
+            .map(get_or_insert_send(max_send_data, self.default_incremental))
         else {
             return;
         };
@@ -474,6 +494,16 @@ impl StreamsState {
     /// Whether any stream data is queued, regardless of control frames
     pub(crate) fn can_send_stream_data(&self, path: PathId, allow_unassigned: bool) -> bool {
         self.pending.can_send(path, allow_unassigned)
+    }
+
+    /// Whether this path has assigned STREAM data, regardless of control frames.
+    pub(crate) fn can_send_sticky_stream_data(&self, path: PathId) -> bool {
+        self.pending.can_send(path, false)
+    }
+
+    /// Whether unassigned STREAM data is pending.
+    pub(crate) fn can_send_any_stream_data(&self) -> bool {
+        !self.pending.unassigned.is_empty() || !self.pending.member_control.is_empty()
     }
 
     /// Whether MAX_STREAM_DATA frames could be sent for stream `id`
@@ -612,7 +642,7 @@ impl StreamsState {
             .business_occupancy
             .keys()
             .copied()
-            .chain(self.pending.assigned.iter().map(|entry| entry.path))
+            .chain(self.pending.business_assigned.keys().copied())
             .any(|id| !paths.contains(&id) && preferred != Some(id));
         if !has_evicted
             && self.preferred_path == preferred
@@ -628,7 +658,7 @@ impl StreamsState {
                 .business_occupancy
                 .keys()
                 .copied()
-                .chain(self.pending.assigned.iter().map(|entry| entry.path))
+                .chain(self.pending.business_assigned.keys().copied())
             {
                 if !paths.contains(&id) && preferred != Some(id) && !evicted.contains(&id) {
                     evicted.push(id);
@@ -676,12 +706,17 @@ impl StreamsState {
         {
             return;
         }
-        let route = self.business_routes.values_mut()
+        let route = self
+            .business_routes
+            .values_mut()
             .filter(|route| route.path == Some(original))
             .max_by_key(|route| route.opened)
             .expect("occupied original path");
         route.path = Some(spare);
-        *self.business_occupancy.get_mut(&original).expect("occupied original path") -= 1;
+        *self
+            .business_occupancy
+            .get_mut(&original)
+            .expect("occupied original path") -= 1;
         self.business_occupancy.insert(spare, 1);
         for id in &route.carriers {
             if let Some(stream) = self.send.get_mut(id).and_then(Option::as_mut) {
@@ -707,11 +742,14 @@ impl StreamsState {
             } else {
                 None
             };
-            self.business_routes.insert(business, BusinessRoute {
-                opened: self.next_business_order,
-                path,
-                carriers: vec![id],
-            });
+            self.business_routes.insert(
+                business,
+                BusinessRoute {
+                    opened: self.next_business_order,
+                    path,
+                    carriers: vec![id],
+                },
+            );
             self.next_business_order += 1;
             if let Some(path) = path {
                 *self.business_occupancy.entry(path).or_default() += 1;
@@ -728,14 +766,25 @@ impl StreamsState {
         let Some(business) = self.business_streams.remove(&id) else {
             return;
         };
-        let route = self.business_routes.get_mut(&business).expect("live business route");
+        let route = self
+            .business_routes
+            .get_mut(&business)
+            .expect("live business route");
         route.carriers.retain(|carrier| *carrier != id);
         if !route.carriers.is_empty() {
             return;
         }
         // The released send half may still be delivering bytes or FIN on this path.
-        if let Some(path) = self.business_routes.remove(&business).expect("live business route").path {
-            let occupancy = self.business_occupancy.get_mut(&path).expect("occupied business path");
+        if let Some(path) = self
+            .business_routes
+            .remove(&business)
+            .expect("live business route")
+            .path
+        {
+            let occupancy = self
+                .business_occupancy
+                .get_mut(&path)
+                .expect("occupied business path");
             *occupancy -= 1;
             if *occupancy == 0 {
                 self.business_occupancy.remove(&path);
@@ -752,39 +801,53 @@ impl StreamsState {
             }
         }
         for stream in self.send.values_mut().flatten() {
-            if stream.path == Some(path) {
+            if stream.business_path == Some(path) {
                 self.pending.assign(stream, None);
+            }
+        }
+    }
+
+    /// Release a closed path, including any public sticky affinity on it.
+    pub(crate) fn retire_path(&mut self, path: PathId) {
+        self.release_business_path(path);
+        for stream in self.send.values_mut().flatten() {
+            if stream.affinity == super::StreamAffinity::Sticky(path) {
+                stream.affinity = super::StreamAffinity::Any;
+                self.pending.reroute(stream);
             }
         }
     }
 
     pub(crate) fn return_business_to_preferred_path(&mut self) {
         self.business_paths.clear();
-        if self.business_occupancy.is_empty() && self.pending.assigned.is_empty() {
+        if self.business_occupancy.is_empty() && self.pending.business_assigned.is_empty() {
             return;
         }
         self.business_occupancy.clear();
         for route in self.business_routes.values_mut() {
             route.path = None;
         }
-        for stream in self.send.values_mut().flatten().filter(|stream| stream.path.is_some()) {
+        for stream in self
+            .send
+            .values_mut()
+            .flatten()
+            .filter(|stream| stream.business_path.is_some())
+        {
             self.pending.assign(stream, None);
         }
     }
 
     pub(crate) fn has_business_on_path(&self, path: PathId) -> bool {
-        self.business_occupancy.contains_key(&path)
-            || self.has_business_sender_on_path(path)
+        self.business_occupancy.contains_key(&path) || self.has_business_sender_on_path(path)
     }
 
     pub(crate) fn has_business_sender_on_path(&self, path: PathId) -> bool {
-        self.pending.lane(path).is_some()
+        self.pending.business_assigned.contains_key(&path)
     }
 
     pub(in crate::connection) fn write_stream_frames<'a, 'b>(
         &mut self,
         builder: &mut PacketBuilder<'a, 'b>,
-        fair: bool,
         stats: &mut FrameStats,
         path: PathId,
         allow_unassigned: bool,
@@ -794,8 +857,9 @@ impl StreamsState {
         let mut allow_control = true;
         while builder.frame_space_remaining() > frame::Stream::SIZE_BOUND {
             // Reserve enough for the largest header and SendBuffer's minimum.
-            let control = (allow_control && builder.frame_space_remaining() > frame::Stream::SIZE_BOUND + 8)
-                .then(|| self.pending.pop_member_control(allow_unassigned))
+            let control = (allow_control
+                && builder.frame_space_remaining() > frame::Stream::SIZE_BOUND + 8)
+                .then(|| self.pending.pop_member_control(path, allow_unassigned))
                 .flatten();
             allow_control = false;
             let reserved = control.is_some();
@@ -809,6 +873,9 @@ impl StreamsState {
                 .and_then(Option::as_mut)
                 .expect("queued stream has a live send half");
             stream.queued = None;
+            if stream.is_reset() || !stream.is_pending() {
+                continue;
+            }
 
             // Now that we know the `StreamId`, we can better account for how many bytes
             // are required to encode it.
@@ -827,12 +894,10 @@ impl StreamsState {
             }
 
             if stream.is_pending() {
-                // If the stream still has pending data, reinsert it, possibly with an updated
-                // priority value Fairness with other streams is achieved by
-                // implementing round-robin scheduling, so that the other streams
-                // will have a chance to write data before we touch this stream
-                // again.
-                self.pending.push(id, stream, !fair && !reserved);
+                // Requeue incremental streams after peers; preserve the legacy
+                // interrupted-send behavior for default non-incremental streams.
+                let interrupted = !stream.incremental && !reserved;
+                self.pending.push(id, stream, interrupted);
             }
 
             let range = offsets.clone();
@@ -843,7 +908,13 @@ impl StreamsState {
             #[cfg(feature = "ring")]
             let witness_payload_start = builder.buf.len();
             #[cfg(feature = "miopunch-test-hooks")]
-            crate::packet_witness::trace_stream_path("tx", id, path, range.start, range.end - range.start);
+            crate::packet_witness::trace_stream_path(
+                "tx",
+                id,
+                path,
+                range.start,
+                range.end - range.start,
+            );
             stream.pending.get_into(range, builder.buf);
             #[cfg(feature = "ring")]
             if crate::packet_witness::enabled() {
@@ -863,14 +934,29 @@ impl StreamsState {
     }
 
     #[cfg(test)]
-    fn write_frames_for_test(&mut self, capacity: usize, fair: bool) -> frame::StreamMetaVec {
+    fn write_frames_for_test(&mut self, capacity: usize) -> frame::StreamMetaVec {
         let buf = &mut Vec::with_capacity(capacity);
-        let mut tbuf = crate::connection::TransmitBuf::new(buf, std::num::NonZeroUsize::MIN, 1_200);
+        let mut tbuf =
+            crate::connection::TransmitBuf::new(buf, core::num::NonZeroUsize::MIN, 1_200);
         tbuf.start_new_datagram_with_size(capacity);
         let builder = &mut PacketBuilder::simple_data_buf(&mut tbuf);
         let stats = &mut FrameStats::default();
-        self.write_stream_frames(builder, fair, stats, PathId::ZERO, true);
+        self.write_stream_frames(builder, stats, PathId::ZERO, true);
         builder.sent_frames().stream_frames.clone()
+    }
+
+    #[cfg(test)]
+    fn write_frames_for_test_with_fairness(
+        &mut self,
+        capacity: usize,
+        fair: bool,
+    ) -> frame::StreamMetaVec {
+        for stream in self.send.values_mut().flatten() {
+            if !stream.incremental_explicit {
+                stream.incremental = fair;
+            }
+        }
+        self.write_frames_for_test(capacity)
     }
 
     pub(crate) fn received_ack_of(&mut self, frame: frame::StreamMeta) {
@@ -907,7 +993,7 @@ impl StreamsState {
             return;
         }
 
-        self.pending.assign(stream, None);
+        self.pending.forget(stream);
         entry.remove_entry();
         self.stream_freed(id, StreamHalf::Send);
         self.events.push_back(StreamEvent::Finished { id });
@@ -992,7 +1078,7 @@ impl StreamsState {
         if let Some(ss) = self
             .send
             .get_mut(&id)
-            .map(get_or_insert_send(max_send_data))
+            .map(get_or_insert_send(max_send_data, self.default_incremental))
         {
             if ss.increase_max_data(offset) {
                 if Self::stream_write_limit(ss, ordinary_limit, reserve) > 0 {
@@ -1016,7 +1102,9 @@ impl StreamsState {
     }
 
     pub(super) fn consume_member_control(&mut self, count: u64) -> bool {
-        if count == 0 { return false; }
+        if count == 0 {
+            return false;
+        }
         self.control_consumed += count;
         self.control_credit_dirty = true;
         true
@@ -1034,9 +1122,15 @@ impl StreamsState {
         // The peer's connection credit and our actual retransmission window
         // are independent constraints; ordinary streams must leave both.
         (
-            credit.saturating_sub(reserve).min(self.send_window.saturating_sub(reserve + ordinary)),
-            credit.min(reserve.saturating_sub(self.unacked_member_control))
-                .min(MEMBER_CONTROL_BYTES.saturating_sub(self.control_sent - self.peer_control_consumed)),
+            credit
+                .saturating_sub(reserve)
+                .min(self.send_window.saturating_sub(reserve + ordinary)),
+            credit
+                .min(reserve.saturating_sub(self.unacked_member_control))
+                .min(
+                    MEMBER_CONTROL_BYTES
+                        .saturating_sub(self.control_sent - self.peer_control_consumed),
+                ),
         )
     }
 
@@ -1291,8 +1385,9 @@ impl StreamsState {
 #[inline]
 pub(super) fn get_or_insert_send(
     max_data: VarInt,
+    incremental: bool,
 ) -> impl Fn(&mut Option<Box<Send>>) -> &mut Box<Send> {
-    move |opt| opt.get_or_insert_with(|| Send::new(max_data))
+    move |opt| opt.get_or_insert_with(|| Send::new(max_data, incremental))
 }
 
 #[inline]
@@ -1312,6 +1407,8 @@ pub(super) fn get_or_insert_recv(
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
     use crate::{
         ReadableError, RecvStream, SendStream, TransportErrorCode, WriteError,
@@ -1327,6 +1424,7 @@ mod tests {
             1024 * 1024,
             (1024 * 1024u32).into(),
             (1024 * 1024u32).into(),
+            true,
         )
     }
 
@@ -1339,6 +1437,7 @@ mod tests {
             1024 * 1024,
             (1024 * 1024u32).into(),
             (1024 * 1024u32).into(),
+            true,
         );
         let id = StreamId::new(Side::Server, Dir::Uni, 0);
         let initial_max = client.local_max_data;
@@ -1635,6 +1734,81 @@ mod tests {
         assert_eq!(client.max_remote[Dir::Uni as usize], prev_max + 1);
     }
 
+    /// Connection-level credit for a stream that is both stopped and reset must be issued once
+    #[test]
+    fn stopped_reset_flow_control() {
+        let mut client = make(Side::Client);
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let initial_max = client.local_max_data;
+        let _ = client
+            .received(
+                frame::Stream {
+                    id,
+                    offset: 0,
+                    fin: false,
+                    data: Bytes::from_static(&[0; 32]),
+                },
+                32,
+            )
+            .unwrap();
+
+        let mut pending = Retransmits::default();
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        recv.stop(0u32.into()).unwrap();
+        assert_eq!(client.local_max_data - initial_max, 32);
+
+        let _ = client
+            .received_reset(frame::ResetStream {
+                id,
+                error_code: 0u32.into(),
+                final_offset: 64u32.into(),
+            })
+            .unwrap();
+        assert_eq!(client.data_recvd, 64);
+        assert_eq!(client.local_max_data - initial_max, 64);
+    }
+
+    /// Connection-level credit for a stream that is both reset and stopped must be issued once
+    #[test]
+    fn reset_stopped_flow_control() {
+        let mut client = make(Side::Client);
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let initial_max = client.local_max_data;
+        let _ = client
+            .received(
+                frame::Stream {
+                    id,
+                    offset: 0,
+                    fin: false,
+                    data: Bytes::from_static(&[0; 32]),
+                },
+                32,
+            )
+            .unwrap();
+        let _ = client
+            .received_reset(frame::ResetStream {
+                id,
+                error_code: 0u32.into(),
+                final_offset: 64u32.into(),
+            })
+            .unwrap();
+        assert_eq!(client.local_max_data - initial_max, 64);
+
+        let mut pending = Retransmits::default();
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        recv.stop(0u32.into()).unwrap();
+        assert_eq!(client.data_recvd, 64);
+        assert_eq!(client.local_max_data - initial_max, 64);
+    }
+
     #[test]
     fn send_stopped() {
         let mut server = make(Side::Server);
@@ -1742,13 +1916,181 @@ mod tests {
         high.set_priority(1).unwrap();
         high.write(b"high").unwrap();
 
-        let meta = server.write_frames_for_test(40, true);
+        let meta = server.write_frames_for_test(40);
         assert_eq!(meta[0].id, id_high);
         assert_eq!(meta[1].id, id_mid);
         assert_eq!(meta[2].id, id_low);
 
-        assert!(!server.can_send_stream_data(PathId::ZERO, true));
+        assert!(!server.can_send_any_stream_data());
         assert_eq!(server.pending.len(), 0);
+    }
+
+    #[test]
+    fn affinity_queues_share_priority_and_recency() {
+        use crate::StreamAffinity::{Any, Sticky};
+        let mut queue = PendingStreamsQueue::default();
+        let ids = [0, 1, 2, 3].map(|i| StreamId::new(Side::Client, Dir::Uni, i));
+        let mut sends = ids.map(|_| Send::new(1u32.into(), true));
+        let path = PathId::ZERO;
+        for (i, send) in sends.iter_mut().enumerate() {
+            send.affinity = if i == 0 { Any } else { Sticky(path) };
+            send.fin_pending = true;
+            if i == 3 {
+                send.priority = 1;
+            }
+            queue.reroute(send);
+            queue.push(ids[i], send, false);
+        }
+        assert_eq!(queue.pop(path, true).unwrap().id, ids[3]);
+        sends[3].queued = None;
+        queue.forget(&mut sends[3]);
+        for _ in 0..2 {
+            for i in 0..3 {
+                assert_eq!(queue.pop(path, true).unwrap().id, ids[i]);
+                sends[i].queued = None;
+                queue.push(ids[i], &mut sends[i], false);
+            }
+        }
+        sends[0].affinity = Sticky(path);
+        queue.reroute(&mut sends[0]);
+        for i in 0..3 {
+            assert_eq!(queue.pop(path, true).unwrap().id, ids[i]);
+            sends[i].queued = None;
+            queue.forget(&mut sends[i]);
+        }
+        assert_eq!(queue.len(), 0);
+        assert!(queue.assigned.is_empty());
+    }
+
+    #[test]
+    fn unblocking_requeues_after_eligible_streams() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_bidi: 2u32.into(),
+            initial_max_data: 1000u32.into(),
+            initial_max_stream_data_bidi_remote: 1000u32.into(),
+            ..TransportParameters::default()
+        });
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &state,
+        };
+        let first = streams.open(Dir::Bi).unwrap();
+        let second = streams.open(Dir::Bi).unwrap();
+        for id in [first, second] {
+            SendStream {
+                id,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            }
+            .write(&[0; 200])
+            .unwrap();
+        }
+
+        let frames = server.write_frames_for_test(40);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].id, first);
+
+        SendStream {
+            id: first,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        }
+        .set_affinity(crate::StreamAffinity::Block)
+        .unwrap();
+        assert_eq!(server.pending.len(), 1);
+        let frames = server.write_frames_for_test(40);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].id, second);
+        assert_eq!(server.pending.len(), 1);
+
+        SendStream {
+            id: first,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        }
+        .set_affinity(crate::StreamAffinity::Any)
+        .unwrap();
+        let frames = server.write_frames_for_test(1000);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].id, second);
+        assert_eq!(frames[1].id, first);
+        assert_eq!(server.pending.len(), 0);
+    }
+
+    #[test]
+    fn sticky_override_and_block_preserve_business_route_until_path_retirement() {
+        use crate::StreamAffinity::{Any, Block, Sticky};
+
+        let mut sender = make(Side::Client);
+        sender.set_params(&TransportParameters {
+            initial_max_streams_uni: 1u32.into(),
+            initial_max_data: 128u32.into(),
+            initial_max_stream_data_uni: 128u32.into(),
+            ..TransportParameters::default()
+        });
+        let primary = PathId::ZERO;
+        let alternate = PathId::from(1u8);
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let id = Streams {
+            state: &mut sender,
+            conn_state: &state,
+        }
+        .open(Dir::Uni)
+        .unwrap();
+        sender.set_business_paths(Some(primary), &[primary, alternate], None);
+
+        let mut stream = SendStream {
+            id,
+            state: &mut sender,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream.mark_business().unwrap();
+        stream.write(b"route me").unwrap();
+        stream.finish().unwrap();
+        stream.set_affinity(Sticky(alternate)).unwrap();
+        assert!(sender.has_business_sender_on_path(primary));
+        assert!(!sender.can_send_stream_data(primary, false));
+        assert!(sender.can_send_stream_data(alternate, false));
+
+        SendStream {
+            id,
+            state: &mut sender,
+            pending: &mut pending,
+            conn_state: &state,
+        }
+        .set_affinity(Block)
+        .unwrap();
+        assert!(!sender.can_send_stream_data(primary, true));
+        assert!(!sender.can_send_stream_data(alternate, true));
+        SendStream {
+            id,
+            state: &mut sender,
+            pending: &mut pending,
+            conn_state: &state,
+        }
+        .set_affinity(Any)
+        .unwrap();
+        assert!(sender.can_send_stream_data(primary, false));
+
+        SendStream {
+            id,
+            state: &mut sender,
+            pending: &mut pending,
+            conn_state: &state,
+        }
+        .set_affinity(Sticky(alternate))
+        .unwrap();
+        sender.retire_path(alternate);
+        assert!(sender.can_send_stream_data(primary, false));
+        assert!(!sender.can_send_stream_data(alternate, false));
+        assert_eq!(sender.send[&id].as_ref().unwrap().affinity, Any);
+        assert_eq!(sender.write_frames_for_test(128)[0].id, id);
     }
 
     #[test]
@@ -1763,8 +2105,18 @@ mod tests {
         let (mut pending, state) = (Retransmits::default(), ConnState::established());
         let paths = [PathId::ZERO, PathId::from(1u8), PathId::from(2u8)];
         let open = |sender: &mut StreamsState, pending: &mut Retransmits| {
-            let id = Streams { state: sender, conn_state: &state }.open(Dir::Bi).unwrap();
-            let mut stream = SendStream { id, state: sender, pending, conn_state: &state };
+            let id = Streams {
+                state: sender,
+                conn_state: &state,
+            }
+            .open(Dir::Bi)
+            .unwrap();
+            let mut stream = SendStream {
+                id,
+                state: sender,
+                pending,
+                conn_state: &state,
+            };
             stream.mark_business().unwrap();
             stream.write(b"held").unwrap();
             stream.finish().unwrap();
@@ -1785,8 +2137,11 @@ mod tests {
         sender.release_business_stream(fourth);
         assert!(sender.has_business_sender_on_path(paths[0]));
         let fifth = open(&mut sender, &mut pending);
-        assert_eq!(sender.business_routes[&fifth].path, Some(paths[0]),
-            "released leases do not count the send halves still draining their FIN");
+        assert_eq!(
+            sender.business_routes[&fifth].path,
+            Some(paths[0]),
+            "released leases do not count the send halves still draining their FIN"
+        );
         sender.assign_business_path(fifth, fifth); // Repeated marking does not acquire another lease.
         sender.release_business_stream(fifth);
         sender.release_business_stream(fifth);
@@ -1795,19 +2150,27 @@ mod tests {
 
         sender.release_business_path(paths[2]);
         sender.set_business_paths(Some(paths[0]), &paths[..2], None);
-        assert_eq!(sender.business_routes[&third].path, Some(paths[0]),
-            "a retired route's lease is assigned even if the filtered path list is unchanged");
+        assert_eq!(
+            sender.business_routes[&third].path,
+            Some(paths[0]),
+            "a retired route's lease is assigned even if the filtered path list is unchanged"
+        );
         let seventh = open(&mut sender, &mut pending);
         assert_eq!(sender.business_routes[&seventh].path, Some(paths[1]));
 
         for id in [second, third, sixth, seventh] {
             sender.release_business_stream(id);
         }
-        assert!(paths.iter().all(|path| sender.has_business_on_path(*path) == sender.has_business_sender_on_path(*path)));
+        assert!(
+            paths.iter().all(|path| sender.has_business_on_path(*path)
+                == sender.has_business_sender_on_path(*path))
+        );
         open(&mut sender, &mut pending);
         sender.zero_rtt_rejected();
-        assert!(paths.iter().all(|path| !sender.has_business_on_path(*path)),
-            "rejected early streams release both their lease and draining sender");
+        assert!(
+            paths.iter().all(|path| !sender.has_business_on_path(*path)),
+            "rejected early streams release both their lease and draining sender"
+        );
     }
 
     #[test]
@@ -1831,18 +2194,32 @@ mod tests {
                     sender.set_business_paths(Some(paths[0]), paths, None);
                     let mut ids = Vec::new();
                     for _ in 0..count {
-                        let id = Streams { state: &mut sender, conn_state: &state }
-                            .open(Dir::Bi).unwrap();
+                        let id = Streams {
+                            state: &mut sender,
+                            conn_state: &state,
+                        }
+                        .open(Dir::Bi)
+                        .unwrap();
                         SendStream {
-                            id, state: &mut sender, pending: &mut pending, conn_state: &state,
-                        }.set_priority(0).unwrap();
+                            id,
+                            state: &mut sender,
+                            pending: &mut pending,
+                            conn_state: &state,
+                        }
+                        .set_priority(0)
+                        .unwrap();
                         ids.push(id);
                     }
                     let start = Instant::now();
                     for &id in &ids {
                         SendStream {
-                            id, state: &mut sender, pending: &mut pending, conn_state: &state,
-                        }.mark_business().unwrap();
+                            id,
+                            state: &mut sender,
+                            pending: &mut pending,
+                            conn_state: &state,
+                        }
+                        .mark_business()
+                        .unwrap();
                     }
                     samples.push(start.elapsed().as_nanos());
                     let start = Instant::now();
@@ -1852,16 +2229,30 @@ mod tests {
                     updates.push(start.elapsed().as_nanos() / 100);
                     assert_eq!(sender.business_streams.len(), count as usize);
                     if path_count > 1 {
-                        let occupancy: Vec<_> = paths.iter().map(|path| sender.business_routes
-                            .values().filter(|route| route.path == Some(*path)).count()).collect();
-                        assert!(occupancy.iter().max().unwrap() - occupancy.iter().min().unwrap() <= 1);
+                        let occupancy: Vec<_> = paths
+                            .iter()
+                            .map(|path| {
+                                sender
+                                    .business_routes
+                                    .values()
+                                    .filter(|route| route.path == Some(*path))
+                                    .count()
+                            })
+                            .collect();
+                        assert!(
+                            occupancy.iter().max().unwrap() - occupancy.iter().min().unwrap() <= 1
+                        );
                     }
                     black_box(sender);
                 }
                 samples.sort_unstable();
                 updates.sort_unstable();
-                eprintln!("BUSINESS_ALLOCATION_COST streams={count} paths={path_count} median_total_ns={} median_ns_per_stream={} same_paths_update_ns={}",
-                    samples[3], samples[3] / u128::from(count), updates[3]);
+                eprintln!(
+                    "BUSINESS_ALLOCATION_COST streams={count} paths={path_count} median_total_ns={} median_ns_per_stream={} same_paths_update_ns={}",
+                    samples[3],
+                    samples[3] / u128::from(count),
+                    updates[3]
+                );
             }
         }
     }
@@ -1901,7 +2292,7 @@ mod tests {
             sender.set_business_paths(Some(primary), &[primary, backup], None);
             assert!(sender.can_send_stream_data(primary, false));
             assert!(!sender.can_send_stream_data(backup, true));
-            let partial = sender.write_frames_for_test(40, fair);
+            let partial = sender.write_frames_for_test_with_fairness(40, fair);
             assert_eq!(partial[0].id, bound);
             assert!(!partial[0].fin);
 
@@ -1932,7 +2323,7 @@ mod tests {
             sender.release_business_path(backup);
             assert!(!sender.can_send_stream_data(backup, false));
             assert!(!sender.has_business_sender_on_path(backup));
-            let frames = sender.write_frames_for_test(200, fair);
+            let frames = sender.write_frames_for_test_with_fairness(200, fair);
             let expected = if fair {
                 [ordinary, draining, bound]
             } else {
@@ -1999,7 +2390,7 @@ mod tests {
         };
         high.set_priority(-1).unwrap();
 
-        let meta = server.write_frames_for_test(40, true);
+        let meta = server.write_frames_for_test(40);
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id_high);
 
@@ -2007,7 +2398,7 @@ mod tests {
         assert_eq!(server.pending.len(), 2);
 
         // Send the remaining data. The initial mid priority one should go first now
-        let meta = server.write_frames_for_test(1000 - 40, true);
+        let meta = server.write_frames_for_test(1000 - 40);
         assert_eq!(meta.len(), 2);
         assert_eq!(meta[0].id, id_mid);
         assert_eq!(meta[1].id, id_high);
@@ -2019,80 +2410,312 @@ mod tests {
     #[test]
     fn same_stream_priority() {
         for fair in [true, false] {
-            let mut server = make(Side::Server);
-            server.set_params(&TransportParameters {
-                initial_max_streams_bidi: 3u32.into(),
-                initial_max_data: 300u32.into(),
-                initial_max_stream_data_bidi_remote: 300u32.into(),
-                ..TransportParameters::default()
-            });
+            for incremental in [None, Some(true), Some(false)] {
+                let mut server = make(Side::Server);
+                server.set_params(&TransportParameters {
+                    initial_max_streams_bidi: 3u32.into(),
+                    initial_max_data: 300u32.into(),
+                    initial_max_stream_data_bidi_remote: 300u32.into(),
+                    ..TransportParameters::default()
+                });
+                server.default_incremental = fair;
+                let expected_incremental = incremental.unwrap_or(fair);
 
-            let (mut pending, state) = (Retransmits::default(), ConnState::established());
-            let mut streams = Streams {
-                state: &mut server,
-                conn_state: &state,
-            };
+                let (mut pending, state) = (Retransmits::default(), ConnState::established());
+                let mut streams = Streams {
+                    state: &mut server,
+                    conn_state: &state,
+                };
 
-            // a, b and c all have the same priority
-            let id_a = streams.open(Dir::Bi).unwrap();
-            let id_b = streams.open(Dir::Bi).unwrap();
-            let id_c = streams.open(Dir::Bi).unwrap();
+                // a, b and c all have the same priority
+                let id_a = streams.open(Dir::Bi).unwrap();
+                let id_b = streams.open(Dir::Bi).unwrap();
+                let id_c = streams.open(Dir::Bi).unwrap();
 
-            let mut stream_a = SendStream {
-                id: id_a,
-                state: &mut server,
-                pending: &mut pending,
-                conn_state: &state,
-            };
-            stream_a.write(&[b'a'; 100]).unwrap();
+                let mut stream_a = SendStream {
+                    id: id_a,
+                    state: &mut server,
+                    pending: &mut pending,
+                    conn_state: &state,
+                };
 
-            let mut stream_b = SendStream {
-                id: id_b,
-                state: &mut server,
-                pending: &mut pending,
-                conn_state: &state,
-            };
-            stream_b.write(&[b'b'; 100]).unwrap();
+                // Verify the stream's default incremental value before and after setting it
+                assert_eq!(stream_a.incremental().unwrap(), fair);
 
-            let mut stream_c = SendStream {
-                id: id_c,
-                state: &mut server,
-                pending: &mut pending,
-                conn_state: &state,
-            };
-            stream_c.write(&[b'c'; 100]).unwrap();
-
-            let mut metas = vec![];
-
-            // loop until all the streams are written
-            loop {
-                let meta = server.write_frames_for_test(40, fair);
-                if meta.is_empty() {
-                    break;
+                if let Some(i) = incremental {
+                    stream_a.set_incremental(i).unwrap();
                 }
-                metas.extend(meta);
-            }
 
-            assert!(!server.can_send_stream_data(PathId::ZERO, true));
-            assert_eq!(server.pending.len(), 0);
+                assert_eq!(stream_a.incremental().unwrap(), expected_incremental);
+                stream_a.write(&[b'a'; 100]).unwrap();
 
-            let stream_ids = metas.iter().map(|m| m.id).collect::<Vec<_>>();
-            if fair {
-                // When fairness is enabled, if we run out of buffer space to write out a stream,
-                // the stream is re-queued after all the streams with the same priority.
-                assert_eq!(
-                    stream_ids,
-                    vec![id_a, id_b, id_c, id_a, id_b, id_c, id_a, id_b, id_c]
-                );
-            } else {
-                // When fairness is disabled the stream is re-queued before all the other streams
-                // with the same priority.
-                assert_eq!(
-                    stream_ids,
-                    vec![id_a, id_a, id_a, id_b, id_b, id_b, id_c, id_c, id_c]
-                );
+                let mut stream_b = SendStream {
+                    id: id_b,
+                    state: &mut server,
+                    pending: &mut pending,
+                    conn_state: &state,
+                };
+
+                // Allocate the stream using the default
+                stream_b.set_priority(0).unwrap();
+                if let Some(i) = incremental {
+                    stream_b.set_incremental(i).unwrap();
+                }
+
+                assert_eq!(stream_b.incremental().unwrap(), expected_incremental);
+                stream_b.write(&[b'b'; 100]).unwrap();
+
+                let mut stream_c = SendStream {
+                    id: id_c,
+                    state: &mut server,
+                    pending: &mut pending,
+                    conn_state: &state,
+                };
+
+                if let Some(i) = incremental {
+                    stream_c.set_incremental(i).unwrap();
+                }
+
+                stream_c.write(&[b'c'; 100]).unwrap();
+
+                let mut metas = vec![];
+
+                // loop until all the streams are written
+                loop {
+                    let meta = server.write_frames_for_test(40);
+                    if meta.is_empty() {
+                        break;
+                    }
+                    metas.extend(meta);
+                }
+
+                assert!(!server.can_send_any_stream_data());
+                assert_eq!(server.pending.len(), 0);
+
+                let stream_ids = metas.iter().map(|m| m.id).collect::<Vec<_>>();
+
+                if expected_incremental {
+                    // When fairness is enabled, if we run out of buffer space to write out a
+                    // stream, the stream is re-queued after all the streams
+                    // with the same priority.
+                    assert_eq!(
+                        stream_ids,
+                        vec![id_a, id_b, id_c, id_a, id_b, id_c, id_a, id_b, id_c]
+                    );
+                } else {
+                    // When fairness is disabled the stream is re-queued before all the other
+                    // streams with the same priority.
+                    assert_eq!(
+                        stream_ids,
+                        vec![id_a, id_a, id_a, id_b, id_b, id_b, id_c, id_c, id_c]
+                    );
+                }
             }
         }
+    }
+
+    #[test]
+    fn fair_scheduling_with_strict_priority() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_bidi: 7u32.into(),
+            initial_max_data: 700u32.into(),
+            initial_max_stream_data_bidi_remote: 700u32.into(),
+            ..TransportParameters::default()
+        });
+
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &state,
+        };
+
+        // a, b, c, and d have the default urgency
+        // e, f have the highest urgency; g the lowest
+        // c, d, and e are non-incremental
+        let id_a = streams.open(Dir::Bi).unwrap();
+        let id_b = streams.open(Dir::Bi).unwrap();
+        let id_c = streams.open(Dir::Bi).unwrap();
+        let id_d = streams.open(Dir::Bi).unwrap();
+        let id_e = streams.open(Dir::Bi).unwrap();
+        let id_f = streams.open(Dir::Bi).unwrap();
+        let id_g = streams.open(Dir::Bi).unwrap();
+
+        let mut stream_a = SendStream {
+            id: id_a,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream_a.set_priority(0).unwrap();
+        stream_a.set_incremental(true).unwrap();
+        stream_a.write(&[b'a'; 100]).unwrap();
+
+        let mut stream_b = SendStream {
+            id: id_b,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream_b.set_priority(0).unwrap();
+        stream_b.set_incremental(true).unwrap();
+        stream_b.write(&[b'b'; 100]).unwrap();
+
+        let mut stream_d = SendStream {
+            id: id_d,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream_d.set_priority(0).unwrap();
+        stream_d.set_incremental(false).unwrap();
+        stream_d.write(&[b'd'; 100]).unwrap();
+
+        // Write to C *after* D to test stream ID order rather than write order.
+        let mut stream_c = SendStream {
+            id: id_c,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream_c.set_priority(0).unwrap();
+        stream_c.set_incremental(false).unwrap();
+        stream_c.write(&[b'c'; 100]).unwrap();
+
+        let mut stream_e = SendStream {
+            id: id_e,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        // Mark stream e as non-incremental with the highest priority
+        stream_e.set_priority(i32::MAX).unwrap();
+        stream_e.set_incremental(false).unwrap();
+        stream_e.write(&[b'e'; 100]).unwrap();
+
+        let mut stream_f = SendStream {
+            id: id_f,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream_f.set_priority(i32::MAX).unwrap();
+        stream_f.set_incremental(true).unwrap();
+        stream_f.write(&[b'f'; 100]).unwrap();
+
+        let mut stream_g = SendStream {
+            id: id_g,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream_g.set_priority(i32::MIN).unwrap();
+        stream_g.set_incremental(true).unwrap();
+        stream_g.write(&[b'g'; 100]).unwrap();
+
+        let mut metas = vec![];
+
+        // loop until all the streams are written
+        loop {
+            let meta = server.write_frames_for_test(40);
+            if meta.is_empty() {
+                break;
+            }
+            metas.extend(meta);
+        }
+
+        assert!(!server.can_send_any_stream_data());
+        assert_eq!(server.pending.len(), 0);
+
+        let stream_ids = metas.iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(
+            stream_ids,
+            vec![
+                id_e, id_e, id_e, // non-incremental before incremental, highest urgency
+                id_f, id_f, id_f, // high-prio i=true sends before low-prio i=false
+                id_c, id_c, id_c, id_d, id_d, id_d, // non-incremental tie sorts by stream ID
+                id_a, id_b, id_a, id_b, id_a, id_b, // incremental, round-robin scheduling
+                id_g, id_g, id_g // incremental, scheduled alone due to lowest priority
+            ]
+        );
+    }
+
+    #[test]
+    fn priority_bump() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_bidi: 3u32.into(),
+            initial_max_data: 300u32.into(),
+            initial_max_stream_data_bidi_remote: 300u32.into(),
+            ..TransportParameters::default()
+        });
+
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &state,
+        };
+
+        // a, and b have the same priority, c has higher priority
+        let id_a = streams.open(Dir::Bi).unwrap();
+        let id_b = streams.open(Dir::Bi).unwrap();
+        let id_c = streams.open(Dir::Bi).unwrap();
+
+        let mut stream_a = SendStream {
+            id: id_a,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream_a.set_incremental(false).unwrap();
+        stream_a.write(&[b'a'; 100]).unwrap();
+
+        let mut stream_b = SendStream {
+            id: id_b,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream_b.set_incremental(false).unwrap();
+        stream_b.write(&[b'b'; 100]).unwrap();
+
+        let mut metas = vec![];
+
+        // Write the first chunk of stream_a
+        let meta = server.write_frames_for_test(40);
+        assert!(!meta.is_empty());
+        metas.extend(meta);
+
+        // Queue stream_c which has higher priority
+        let mut stream_c = SendStream {
+            id: id_c,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream_c.set_priority(1).unwrap();
+        stream_c.set_incremental(false).unwrap();
+        stream_c.write(&[b'b'; 100]).unwrap();
+
+        // loop until all the streams are written
+        loop {
+            let meta = server.write_frames_for_test(40);
+            if meta.is_empty() {
+                break;
+            }
+            metas.extend(meta);
+        }
+
+        assert!(!server.can_send_stream_data(PathId::ZERO, true));
+        assert_eq!(server.pending.len(), 0);
+
+        let stream_ids = metas.iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(
+            stream_ids,
+            // stream_c bumps stream_a which had already been partly written out
+            // when stream_c completes, resume stream_a since its stream_id is lower
+            vec![id_a, id_c, id_c, id_c, id_a, id_a, id_b, id_b, id_b]
+        );
     }
 
     #[test]
@@ -2135,7 +2758,7 @@ mod tests {
         let mut metas = vec![];
 
         // Write the first chunk of stream_a
-        let meta = server.write_frames_for_test(40, false);
+        let meta = server.write_frames_for_test_with_fairness(40, false);
         assert!(!meta.is_empty());
         metas.extend(meta);
 
@@ -2151,7 +2774,7 @@ mod tests {
 
         // loop until all the streams are written
         loop {
-            let meta = server.write_frames_for_test(40, false);
+            let meta = server.write_frames_for_test_with_fairness(40, false);
             if meta.is_empty() {
                 break;
             }
@@ -2223,7 +2846,40 @@ mod tests {
         stream.reset(0u32.into()).unwrap();
 
         assert_eq!(pending.reset_stream, &[(id, 0u32.into())]);
-        assert!(!server.can_send_stream_data(PathId::ZERO, true));
+        assert!(!server.can_send_any_stream_data());
+    }
+
+    #[test]
+    fn reset_streams_hold_at_most_one_send_window() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_uni: 2u32.into(),
+            initial_max_data: VarInt::MAX,
+            initial_max_stream_data_uni: VarInt::MAX,
+            ..TransportParameters::default()
+        });
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let window: alloc::sync::Arc<[u8]> = vec![0xFF; server.send_window as usize].into();
+
+        for _ in 0..2 {
+            let id = Streams {
+                state: &mut server,
+                conn_state: &state,
+            }
+            .open(Dir::Uni)
+            .unwrap();
+            let mut stream = SendStream {
+                id,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            };
+            let _ = stream.write_chunks(&mut &mut [Bytes::from_owner(window.clone())][..]);
+            stream.reset(0u32.into()).unwrap();
+        }
+
+        let windows_held = alloc::sync::Arc::strong_count(&window) - 1;
+        assert!(windows_held <= 1, "{windows_held} send windows held");
     }
 
     #[test]
@@ -2438,6 +3094,7 @@ mod tests {
             1024 * 1024,
             (1024 * 1024u32).into(),
             (1024 * 1024u32).into(),
+            true,
         );
         // No slots allocated until a stream is actually received.
         assert!(client.recv.is_empty());

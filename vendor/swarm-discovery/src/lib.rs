@@ -1,4 +1,5 @@
 #![doc = include_str!("../README.md")]
+#![allow(clippy::result_large_err)]
 
 mod guardian;
 mod receiver;
@@ -367,8 +368,8 @@ impl Discoverer {
     /// Provide a list of local IPv4 addresses to send multicast messages on specific interfaces.
     ///
     /// This improves discovery in multi-homed environments where peers may be on different
-    /// network segments. Note that this only affects IPv4; IPv6 multicast always uses the
-    /// default interface.
+    /// network segments. IPv6 uses its default interface unless configured via
+    /// [DropGuard::set_ipv6_interfaces].
     pub fn with_multicast_interfaces_v4(mut self, interfaces: Vec<Ipv4Addr>) -> Self {
         self.multicast_interfaces = interfaces;
         self
@@ -446,7 +447,8 @@ impl DropGuard {
         self.aref.send(guardian::Input::Ipv4Interfaces(interfaces));
     }
 
-    /// Configure the local IPv6 interfaces used for multicast.
+    /// Replace the local IPv6 interface indexes used for multicast.
+    /// Supply preferred links first; an empty snapshot disables IPv6 multicast sends.
     pub fn set_ipv6_interfaces(&self, interfaces: Vec<u32>) {
         self.aref.send(guardian::Input::Ipv6Interfaces(interfaces));
     }
@@ -488,7 +490,7 @@ impl DropGuard {
     /// has started. Useful for systems where network interfaces may come up after
     /// the application starts.
     ///
-    /// Note: This only affects IPv4. IPv6 multicast always uses the default interface.
+    /// This does not change the IPv6 multicast configuration.
     pub fn add_interface_v4(&self, interface: Ipv4Addr) {
         self.aref
             .send(guardian::Input::AddInterface(IpAddr::V4(interface)));
@@ -498,7 +500,7 @@ impl DropGuard {
     ///
     /// This stops sending multicast messages on the specified interface.
     ///
-    /// Note: This only affects IPv4. IPv6 multicast always uses the default interface.
+    /// This does not change the IPv6 multicast configuration.
     pub fn remove_interface_v4(&self, interface: Ipv4Addr) {
         self.aref
             .send(guardian::Input::RemoveInterface(IpAddr::V4(interface)));

@@ -5,7 +5,7 @@ mod member_fusion;
 use std::{collections::BTreeSet, net::Ipv4Addr, time::Duration};
 
 use iroh::{Endpoint, EndpointAddr, endpoint::presets};
-use iroh_relay::server::{RelayConfig as ServerRelayConfig, Server, ServerConfig};
+use iroh_relay::server::{RelayConfig as ServerRelayConfig, RelayUrls, Server, ServerConfig};
 use miopunch_native_probe::control_protocol::AuthenticatedControl;
 use miopunch_native_probe::{
     admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope},
@@ -19,6 +19,19 @@ const BUSINESS: &[u8] = b"miopunch/resources-business/1";
 async fn relay() -> Server {
     let mut config = ServerConfig::default();
     config.relay = Some(ServerRelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+    Server::spawn(config).await.unwrap()
+}
+
+async fn relay_v3_only() -> Server {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let mut relay = ServerRelayConfig::from_http_listener(listener).unwrap();
+    relay.relay_urls = Some(RelayUrls::new([url]).unwrap());
+    relay.min_protocol_version = iroh::RelayProtocolVersion::V3;
+    let mut config = ServerConfig::default();
+    config.relay = Some(relay);
     Server::spawn(config).await.unwrap()
 }
 
@@ -133,8 +146,7 @@ async fn admit(
     server.close(0u32.into(), b"admitted");
 }
 
-async fn admission_and_business(self_hosted: bool) {
-    let service = relay().await;
+async fn admission_and_business(self_hosted: bool, service: Server) {
     let url = service.http_url().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut admin = NativeNetwork::create(dir.path().join("admin"))
@@ -216,12 +228,17 @@ async fn admission_and_business(self_hosted: bool) {
 
 #[tokio::test]
 async fn first_real_default_test_configuration_admits_and_communicates() {
-    admission_and_business(false).await;
+    admission_and_business(false, relay().await).await;
 }
 
 #[tokio::test]
 async fn first_real_self_hosted_replacement_admits_and_communicates() {
-    admission_and_business(true).await;
+    admission_and_business(true, relay().await).await;
+}
+
+#[tokio::test]
+async fn first_real_v3_only_relay_admits_and_communicates() {
+    admission_and_business(true, relay_v3_only().await).await;
 }
 
 #[tokio::test]
@@ -1265,7 +1282,7 @@ async fn a_disabled_signaling_broker_cannot_be_opened_by_a_custom_carrier() {
 #[tokio::test]
 async fn default_lan_discovery_publishes_and_local_disclosure_choices_are_respected() {
     use futures_util::StreamExt;
-    use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
+    use miopunch_native_probe::mdns_lookup::{DiscoveryEvent, MdnsAddressLookup};
     use miopunch_native_probe::resources::{LanDiscovery, PortMapping};
     let spy = MdnsAddressLookup::builder()
         .advertise(false)
@@ -1422,7 +1439,7 @@ async fn default_lan_discovery_publishes_and_local_disclosure_choices_are_respec
 #[tokio::test]
 async fn p2panda_high_level_active_publishes_while_its_passive_branch_is_inactive() {
     use futures_util::StreamExt;
-    use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
+    use miopunch_native_probe::mdns_lookup::{DiscoveryEvent, MdnsAddressLookup};
     use p2panda_net::{MdnsDiscovery, iroh_mdns::MdnsDiscoveryMode};
     let spy = MdnsAddressLookup::builder()
         .advertise(false)

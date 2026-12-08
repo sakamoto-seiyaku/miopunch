@@ -1,9 +1,10 @@
 # noq-proto packet-source accessor
 
-Based on the published crates.io `noq-proto` 1.3.0 package, registry SHA-256
+The original fork was based on the published crates.io `noq-proto` 1.3.0 package, registry SHA-256
 `7c1e5b6fe668491eca022f745a0a9402585626c73a7b839b3424ace15d6a9c8f`.
 The package's `.cargo_vcs_info.json` names upstream commit
 `c1f411562e6078852749b8bcf1190523096a107f`, path `noq-proto`.
+The current vendor base is 1.6.0; see [PATCH_NOTES.md](PATCH_NOTES.md).
 
 MIOPUNCH-21 changes `src/shared.rs` and removes one trailing space in
 `src/config/transport.rs`. `ConnectionEvent::datagram_remote_addr`

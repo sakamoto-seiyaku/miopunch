@@ -4,7 +4,13 @@ use hickory_proto::{
     op::Message,
     rr::{DNSClass, Name, RData, RecordType},
 };
-use std::{collections::BTreeMap, net::IpAddr, str::FromStr, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, SocketAddr},
+    str::FromStr,
+    sync::Arc,
+    time::Instant,
+};
 use thiserror::Error;
 use tokio::net::UdpSocket;
 
@@ -50,18 +56,13 @@ async fn receive(
             .map_err(ReceiverError::from)?;
         let msg = &buf[..len];
         tracing::trace!("received {} bytes from {}", len, addr);
-        if let Some(mut msg) = handle_msg(msg, &service_name, addr.ip()) {
-            if let (std::net::SocketAddr::V6(source), MdnsMsg::Response(peers)) = (addr, &mut msg) {
-                for peer in peers.values_mut() {
-                    peer.receive_scope = source.scope_id();
-                }
-            }
+        if let Some(msg) = handle_msg(msg, &service_name, addr) {
             target.send(msg);
         }
     }
 }
 
-fn handle_msg(buf: &[u8], service_name: &Name, addr: IpAddr) -> Option<MdnsMsg> {
+pub(super) fn handle_msg(buf: &[u8], service_name: &Name, addr: SocketAddr) -> Option<MdnsMsg> {
     let packet = match Message::from_vec(buf) {
         Ok(p) => p,
         Err(e) => {
@@ -90,8 +91,8 @@ fn handle_msg(buf: &[u8], service_name: &Name, addr: IpAddr) -> Option<MdnsMsg> 
         }
         tracing::debug!("received mDNS query for {}", question.name());
         return Some(match addr {
-            IpAddr::V4(_) => MdnsMsg::QueryV4,
-            IpAddr::V6(_) => MdnsMsg::QueryV6,
+            SocketAddr::V4(_) => MdnsMsg::QueryV4,
+            SocketAddr::V6(_) => MdnsMsg::QueryV6,
         });
     }
 
@@ -187,6 +188,10 @@ fn handle_msg(buf: &[u8], service_name: &Name, addr: IpAddr) -> Option<MdnsMsg> 
                 .push((ip, *port));
         }
     }
+    let receive_scope = match addr {
+        SocketAddr::V4(_) => 0,
+        SocketAddr::V6(source) => source.scope_id(),
+    };
     let mut ret = BTreeMap::new();
     for (peer_id, mut addrs) in peer_addrs {
         addrs.sort_unstable();
@@ -194,7 +199,7 @@ fn handle_msg(buf: &[u8], service_name: &Name, addr: IpAddr) -> Option<MdnsMsg> 
         let txt = peer_txt.remove(&peer_id).unwrap_or_default();
         let last_seen = Instant::now();
         let peer = Peer {
-            receive_scope: 0,
+            receive_scope,
             addrs,
             last_seen,
             txt,

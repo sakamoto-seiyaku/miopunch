@@ -159,6 +159,9 @@ pub struct PkarrPublisherBuilder {
     filter: AddrFilter,
     #[cfg(not(wasm_browser))]
     dns_resolver: Option<DnsResolver>,
+    /// Taken from the endpoint in `into_address_lookup`.
+    #[cfg(not(wasm_browser))]
+    proxy_url: Option<Url>,
 }
 
 impl PkarrPublisherBuilder {
@@ -172,6 +175,8 @@ impl PkarrPublisherBuilder {
             filter: AddrFilter::relay_only(),
             #[cfg(not(wasm_browser))]
             dns_resolver: None,
+            #[cfg(not(wasm_browser))]
+            proxy_url: None,
         }
     }
 
@@ -237,16 +242,29 @@ impl PkarrPublisherBuilder {
     ///
     /// This publisher will be able to publish [pkarr](https://pkarr.org) records for [`SecretKey`].
     pub fn build(self, secret_key: SecretKey, tls_config: rustls::ClientConfig) -> PkarrPublisher {
+        #[cfg(wasm_browser)]
+        let builder = PkarrRelayClient::builder(self.pkarr_relay);
+
+        #[cfg(not(wasm_browser))]
+        let builder = PkarrRelayClient::builder(
+            self.pkarr_relay,
+            tls_config,
+            self.dns_resolver.unwrap_or_default(),
+        );
+
+        let pkarr_client = PkarrRelayClientBuilder {
+            resource_policy: self.resource_policy,
+            #[cfg(not(wasm_browser))]
+            proxy_url: self.proxy_url,
+            ..builder
+        }
+        .build();
         PkarrPublisher::new(
             secret_key,
-            self.pkarr_relay,
+            pkarr_client,
             self.ttl,
             self.republish_interval,
-            #[cfg(not(wasm_browser))]
-            self.dns_resolver.unwrap_or_default(),
-            tls_config,
             self.filter,
-            self.resource_policy,
         )
     }
 }
@@ -264,6 +282,10 @@ impl AddressLookupBuilder for PkarrPublisherBuilder {
             self.resource_policy,
             &endpoint.address_lookup()?.resource_policy,
         );
+        #[cfg(not(wasm_browser))]
+        {
+            self.proxy_url = endpoint.proxy_url().cloned();
+        }
         let tls_config = endpoint.tls_config().clone();
         Ok(self.build(endpoint.secret_key().clone(), tls_config))
     }
@@ -318,30 +340,18 @@ impl PkarrPublisher {
     /// [`SignedPacket`]s as well as a custom republish interval.
     fn new(
         secret_key: SecretKey,
-        pkarr_relay: Url,
+        pkarr_client: PkarrRelayClient,
         ttl: u32,
         republish_interval: Duration,
-        #[cfg(not(wasm_browser))] dns_resolver: DnsResolver,
-        tls_config: rustls::ClientConfig,
         addr_filter: AddrFilter,
-        resource_policy: Option<RelayResourcePolicy>,
     ) -> Self {
-        debug!("creating pkarr publisher that publishes to {pkarr_relay}");
+        debug!(
+            "creating pkarr publisher that publishes to {}",
+            pkarr_client.pkarr_relay_url
+        );
         let endpoint_id = secret_key.public();
-        let resource = pkarr_relay.clone().into();
-
-        #[cfg(wasm_browser)]
-        let builder = PkarrRelayClient::builder(pkarr_relay);
-
-        #[cfg(not(wasm_browser))]
-        let builder = PkarrRelayClient::builder(pkarr_relay, tls_config, dns_resolver);
-
-        let constrained_resource_access = resource_policy.is_some();
-        let pkarr_client = PkarrRelayClientBuilder {
-            resource_policy,
-            ..builder
-        }
-        .build();
+        let resource = pkarr_client.pkarr_relay_url.clone().into();
+        let constrained_resource_access = pkarr_client.resource_policy.is_some();
 
         let watchable = Watchable::default();
         let service = PublisherService {
@@ -484,6 +494,9 @@ pub struct PkarrResolverBuilder {
     resource_policy: Option<RelayResourcePolicy>,
     #[cfg(not(wasm_browser))]
     dns_resolver: Option<DnsResolver>,
+    /// Taken from the endpoint in `into_address_lookup`.
+    #[cfg(not(wasm_browser))]
+    proxy_url: Option<Url>,
 }
 
 impl PkarrResolverBuilder {
@@ -518,6 +531,8 @@ impl PkarrResolverBuilder {
 
         let pkarr_client = PkarrRelayClientBuilder {
             resource_policy: self.resource_policy,
+            #[cfg(not(wasm_browser))]
+            proxy_url: self.proxy_url,
             ..builder
         }
         .build();
@@ -538,6 +553,10 @@ impl AddressLookupBuilder for PkarrResolverBuilder {
             self.resource_policy,
             &endpoint.address_lookup()?.resource_policy,
         );
+        #[cfg(not(wasm_browser))]
+        {
+            self.proxy_url = endpoint.proxy_url().cloned();
+        }
         let tls_config = endpoint.tls_config().clone();
         Ok(self.build(tls_config))
     }
@@ -570,6 +589,8 @@ impl PkarrResolver {
             resource_policy: None,
             #[cfg(not(wasm_browser))]
             dns_resolver: None,
+            #[cfg(not(wasm_browser))]
+            proxy_url: None,
         }
     }
 
@@ -639,6 +660,8 @@ pub struct PkarrRelayClientBuilder {
     dns_resolver: DnsResolver,
     #[cfg(not(wasm_browser))]
     tls_config: rustls::ClientConfig,
+    #[cfg(not(wasm_browser))]
+    proxy_url: Option<Url>,
 }
 
 impl PkarrRelayClientBuilder {
@@ -656,7 +679,13 @@ impl PkarrRelayClientBuilder {
     pub fn build(self) -> PkarrRelayClient {
         #[cfg(not(wasm_browser))]
         let builder = {
-            let builder = reqwest_client_builder(self.tls_config, self.dns_resolver);
+            let mut builder = reqwest_client_builder(self.tls_config, self.dns_resolver);
+            if let Some(proxy_url) = self.proxy_url {
+                match reqwest::Proxy::all(proxy_url.clone()) {
+                    Ok(proxy) => builder = builder.proxy(proxy),
+                    Err(err) => warn!(%proxy_url, "ignoring invalid proxy url for pkarr: {err:#}"),
+                }
+            }
             if self.resource_policy.is_some() {
                 builder.redirect(reqwest::redirect::Policy::none())
             } else {
@@ -705,6 +734,7 @@ impl PkarrRelayClient {
             tls_config,
             dns_resolver,
             resource_policy: None,
+            proxy_url: None,
         }
     }
 
@@ -819,4 +849,74 @@ fn endpoint_resource_policy(
             policy.allows(url, usage) && configured.allows(url, usage)
         }),
     })
+}
+
+#[cfg(all(test, not(wasm_browser)))]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use n0_error::{Result, StdResultExt};
+    use n0_future::{StreamExt, task, time};
+    use tokio::{io::AsyncReadExt, sync::oneshot};
+
+    use super::*;
+    use crate::endpoint::presets;
+
+    /// Spawns a fake HTTP proxy which captures the request line of the first connection
+    /// it receives and then hangs up.
+    async fn capturing_proxy() -> Result<(Url, oneshot::Receiver<String>)> {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .anyerr()?;
+        let url: Url = format!("http://{}", listener.local_addr().anyerr()?)
+            .parse()
+            .anyerr()?;
+        let (tx, rx) = oneshot::channel();
+        task::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            while let Ok(1) = stream.read(&mut byte).await {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                line.push(byte[0]);
+            }
+            tx.send(String::from_utf8_lossy(&line).trim().to_string())
+                .ok();
+        });
+        Ok((url, rx))
+    }
+
+    /// The pkarr resolver sends its requests through the endpoint's proxy.
+    #[tokio::test]
+    async fn resolver_uses_endpoint_proxy() -> Result {
+        let (proxy_url, request_line) = capturing_proxy().await?;
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .proxy_url(proxy_url)
+            .address_lookup(PkarrResolver::builder(
+                "https://pkarr.test/pkarr".parse().anyerr()?,
+            ))
+            .bind()
+            .await?;
+
+        // The fake proxy never completes the tunnel, so the lookup fails. What
+        // matters is that it was attempted through the proxy.
+        let id = SecretKey::generate().public();
+        let mut lookup = endpoint.address_lookup()?.resolve(id);
+        let _ = time::timeout(Duration::from_secs(10), lookup.next()).await;
+
+        let request_line = time::timeout(Duration::from_secs(10), request_line)
+            .await
+            .expect("proxy did not receive a request, the lookup bypassed it")
+            .anyerr()?;
+        assert!(
+            request_line.starts_with("CONNECT pkarr.test:443 "),
+            "proxy received: {request_line}"
+        );
+        endpoint.close().await;
+        Ok(())
+    }
 }

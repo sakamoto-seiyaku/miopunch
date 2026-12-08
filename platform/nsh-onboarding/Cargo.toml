@@ -38,7 +38,6 @@ windows = { version = "=0.62.2", features = [
 nsh-platform-android = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
 
 [patch.crates-io]
-iroh-mdns-address-lookup = { path = "../../vendor/iroh-mdns-address-lookup" }
 swarm-discovery = { path = "../../vendor/swarm-discovery" }
 iroh-relay = { path = "../../vendor/iroh-relay" }
 p2panda-sync = { path = "../../vendor/p2panda-sync" }

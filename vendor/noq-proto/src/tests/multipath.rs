@@ -1,22 +1,26 @@
 //! Tests for multipath
 
-use std::net::SocketAddr;
-use std::num::{NonZeroU32, NonZeroUsize};
-use std::sync::Arc;
-use std::time::Duration;
+use alloc::{boxed::Box, format, sync::Arc, vec, vec::Vec};
+use core::{
+    net::SocketAddr,
+    num::{NonZeroU32, NonZeroUsize},
+    time::Duration,
+};
+use std::dbg;
 
 use assert_matches::assert_matches;
 use testresult::TestResult;
 use tracing::info;
 
+use crate::connection::timer::{PathTimer, Timer};
 use crate::{
     ClientConfig, ConnectionId, ConnectionIdGenerator, Endpoint, EndpointConfig, FourTuple,
     LOCAL_CID_COUNT, NetworkChangeHint, PathId, PathStatus, RandomConnectionIdGenerator,
     ServerConfig, Side::*, TransportConfig, cid_queue::CidQueue,
 };
 use crate::{
-    ClosePathError, Dir, Event, PathAbandonReason, PathEvent, StreamEvent, TransportErrorCode,
-    n0_nat_traversal,
+    ClosePathError, Dir, Event, PathAbandonReason, PathEvent, StreamAffinity, StreamEvent,
+    TransportErrorCode, n0_nat_traversal,
 };
 
 use super::util::{
@@ -160,8 +164,16 @@ fn evicting_business_path_releases_bound_stream_to_healthy_path() -> TestResult 
     // Put both paths in business_paths, open two streams so the second binds onto alt_path.
     pair.conn_mut(Client)
         .set_business_paths(Some(PathId::ZERO), &[PathId::ZERO, alt_path]);
-    let s1 = pair.conn_mut(Client).streams().open(Dir::Uni).expect("open s1");
-    let s2 = pair.conn_mut(Client).streams().open(Dir::Uni).expect("open s2");
+    let s1 = pair
+        .conn_mut(Client)
+        .streams()
+        .open(Dir::Uni)
+        .expect("open s1");
+    let s2 = pair
+        .conn_mut(Client)
+        .streams()
+        .open(Dir::Uni)
+        .expect("open s2");
     pair.conn_mut(Client)
         .send_stream(s1)
         .write(b"first-stream")
@@ -708,6 +720,50 @@ fn open_path_key_update() -> TestResult {
     Ok(())
 }
 
+/// Packet numbers are per path, so an old-key packet still in flight on one path can carry a
+/// higher number than the first new-key packet on another. It must be decrypted with the previous
+/// keys, not taken for a further key update and dropped.
+#[test]
+fn key_update_keeps_late_old_key_packets_on_another_path() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+
+    // Number path 0's packets well past where the new path starts.
+    for _ in 0..20 {
+        pair.ping_path(Client, PathId::ZERO)?;
+        pair.drive();
+    }
+    let server_addr = pair.routes.public_server_addr();
+    let path_id = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Backup,
+    )?;
+    pair.drive();
+    assert_matches!(
+        pair.poll(Client),
+        Some(Event::Path(PathEvent::Established { id })) if id == path_id
+    );
+
+    // An old-key packet on path 0, held back behind a new-key packet on the new path.
+    pair.ping_path(Client, PathId::ZERO)?;
+    let now = pair.time;
+    pair.client.drive(now);
+    pair.client.delay_outbound();
+    pair.force_key_update(Client);
+    pair.ping_path(Client, path_id)?;
+    pair.client.drive(now);
+    pair.client.finish_delay();
+    pair.drive();
+
+    assert_eq!(
+        pair.path_stats(Client, PathId::ZERO).unwrap().lost_packets,
+        0
+    );
+    assert_eq!(pair.path_stats(Client, path_id).unwrap().lost_packets, 0);
+    Ok(())
+}
+
 /// Client starts opening a path but the server fails to validate the path
 ///
 /// The client should receive an event closing the path.
@@ -748,9 +804,16 @@ fn open_path_validation_fails_server_side() -> TestResult {
 
     info!("manual keep-alive of PathId::ZERO");
     pair.ping_path(Client, PathId::ZERO)?;
+    // Sent here, before the clock moves: `drive_until_timer` advances time before it
+    // drives, so a queued keep-alive would otherwise go out at the deadline itself.
     pair.drive();
 
-    drive_until_paths_expire(&mut pair, &[path_id]);
+    info!("advancing time to past client path {path_id} idle");
+    pair.drive_until_timer(Client, Timer::PerPath(path_id, PathTimer::PathIdle));
+    // Deliver the abandonment to the server: the timer fires while driving the client, and
+    // the loop drives the server before that packet arrives. Without this step the
+    // `poll(Server)` check below would pass simply because the server never heard about it.
+    pair.drive();
 
     // The client gave up first and timed out.
     assert_matches!(
@@ -1274,7 +1337,7 @@ fn per_path_observed_address() -> TestResult {
 
     let mut found_first = false;
     let mut found_second = false;
-    let post_connect_events = std::iter::from_fn(|| pair.poll(Client));
+    let post_connect_events = core::iter::from_fn(|| pair.poll(Client));
     for event in client_events.into_iter().chain(post_connect_events) {
         if let Event::Path(PathEvent::ObservedAddr { id, addr }) = event {
             if id == PathId::ZERO && addr == first_addr {
@@ -1757,6 +1820,406 @@ fn path_scheduling_path_status() -> TestResult {
     assert!((stats_path0_t1.udp_tx.datagrams - stats_path0_t0.udp_tx.datagrams) == 0);
     assert!((stats_path1_t1.udp_tx.datagrams - stats_path1_t0.udp_tx.datagrams) > 0);
 
+    Ok(())
+}
+
+#[test]
+fn stream_affinity_overrides_backup_status() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+
+    let available = PathId::ZERO;
+    let server_addr = pair.routes.public_server_addr();
+    let backup = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Backup,
+    )?;
+    pair.drive();
+    assert_matches!(
+        pair.poll(Client),
+        Some(Event::Path(PathEvent::Established { id })) if id == backup
+    );
+
+    let ordinary = pair.streams(Client).open(Dir::Uni).unwrap();
+    let pinned = pair.streams(Client).open(Dir::Uni).unwrap();
+    pair.send_stream(Client, pinned)
+        .set_affinity(StreamAffinity::Sticky(backup))?;
+
+    // Send separately so each path's STREAM counter identifies the stream it carried.
+    for (stream, expected_path, other_path) in
+        [(ordinary, available, backup), (pinned, backup, available)]
+    {
+        let expected_before = pair
+            .path_stats(Client, expected_path)
+            .unwrap()
+            .frame_tx
+            .stream;
+        let other_before = pair.path_stats(Client, other_path).unwrap().frame_tx.stream;
+
+        const MSG: &[u8] = b"stream affinity";
+        pair.send_stream(Client, stream).write(MSG)?;
+        pair.send_stream(Client, stream).finish()?;
+        pair.drive();
+
+        assert_eq!(
+            pair.path_stats(Client, expected_path)
+                .unwrap()
+                .frame_tx
+                .stream,
+            expected_before + 1,
+            "stream {stream} should use path {expected_path}"
+        );
+        assert_eq!(
+            pair.path_stats(Client, other_path).unwrap().frame_tx.stream,
+            other_before,
+            "stream {stream} should not use path {other_path}"
+        );
+        assert_eq!(pair.conn(Client).path_status(backup)?, PathStatus::Backup);
+
+        assert_eq!(pair.streams(Server).accept(Dir::Uni), Some(stream));
+        let mut recv = pair.recv_stream(Server, stream);
+        let mut chunks = recv.read(true)?;
+        assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == MSG);
+        assert_matches!(chunks.next(usize::MAX), Ok(None));
+        let _ = chunks.finalize();
+    }
+
+    Ok(())
+}
+
+#[test]
+fn stream_affinity_selects_second_available_path() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+
+    let first = PathId::ZERO;
+    let server_addr = pair.routes.public_server_addr();
+    let second = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    pair.drive();
+    assert!(second > first);
+    assert_matches!(
+        pair.poll(Client),
+        Some(Event::Path(PathEvent::Established { id })) if id == second
+    );
+
+    // First establish the default choice, then override it for another stream.
+    for (affinity, expected_path, other_path) in [
+        (StreamAffinity::Any, first, second),
+        (StreamAffinity::Sticky(second), second, first),
+    ] {
+        let expected_before = pair
+            .path_stats(Client, expected_path)
+            .unwrap()
+            .frame_tx
+            .stream;
+        let other_before = pair.path_stats(Client, other_path).unwrap().frame_tx.stream;
+
+        let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+        pair.send_stream(Client, stream).set_affinity(affinity)?;
+        const MSG: &[u8] = b"choose the second available path";
+        pair.send_stream(Client, stream).write(MSG)?;
+        pair.send_stream(Client, stream).finish()?;
+        pair.drive();
+
+        assert_eq!(
+            pair.path_stats(Client, expected_path)
+                .unwrap()
+                .frame_tx
+                .stream,
+            expected_before + 1,
+            "stream {stream} should use path {expected_path}"
+        );
+        assert_eq!(
+            pair.path_stats(Client, other_path).unwrap().frame_tx.stream,
+            other_before,
+            "stream {stream} should not use path {other_path}"
+        );
+        for path in [first, second] {
+            assert_eq!(pair.conn(Client).path_status(path)?, PathStatus::Available);
+        }
+
+        assert_eq!(pair.streams(Server).accept(Dir::Uni), Some(stream));
+        let mut recv = pair.recv_stream(Server, stream);
+        let mut chunks = recv.read(true)?;
+        assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == MSG);
+        assert_matches!(chunks.next(usize::MAX), Ok(None));
+        let _ = chunks.finalize();
+    }
+
+    Ok(())
+}
+
+#[test]
+fn stream_affinity_block_and_resume() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let first = PathId::ZERO;
+    let server_addr = pair.routes.public_server_addr();
+    let backup = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Backup,
+    )?;
+    pair.drive();
+
+    // A blocked high-priority stream must not prevent an ordinary stream from sending.
+    let blocked = pair.streams(Client).open(Dir::Uni).unwrap();
+    let ordinary = pair.streams(Client).open(Dir::Uni).unwrap();
+    pair.send_stream(Client, blocked).set_priority(1)?;
+    pair.send_stream(Client, blocked)
+        .set_affinity(StreamAffinity::Block)?;
+    pair.send_stream(Client, blocked).write(b"blocked")?;
+    pair.send_stream(Client, blocked).finish()?;
+    pair.send_stream(Client, ordinary).write(b"ordinary")?;
+    pair.send_stream(Client, ordinary).finish()?;
+
+    let first_before = pair.path_stats(Client, first).unwrap().frame_tx.stream;
+    let backup_before = pair.path_stats(Client, backup).unwrap().frame_tx.stream;
+    pair.drive();
+    assert_eq!(
+        pair.path_stats(Client, first).unwrap().frame_tx.stream,
+        first_before + 1
+    );
+    assert_eq!(
+        pair.path_stats(Client, backup).unwrap().frame_tx.stream,
+        backup_before
+    );
+    {
+        let mut recv = pair.recv_stream(Server, ordinary);
+        let mut chunks = recv.read(true)?;
+        assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == b"ordinary"[..]);
+        assert_matches!(chunks.next(usize::MAX), Ok(None));
+        let _ = chunks.finalize();
+    }
+
+    // No new write is needed to resume the buffered data and FIN on the backup path.
+    pair.send_stream(Client, blocked)
+        .set_affinity(StreamAffinity::Sticky(backup))?;
+    pair.drive();
+    assert_eq!(
+        pair.path_stats(Client, first).unwrap().frame_tx.stream,
+        first_before + 1
+    );
+    assert_eq!(
+        pair.path_stats(Client, backup).unwrap().frame_tx.stream,
+        backup_before + 1
+    );
+    let mut recv = pair.recv_stream(Server, blocked);
+    let mut chunks = recv.read(true)?;
+    assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == b"blocked"[..]);
+    assert_matches!(chunks.next(usize::MAX), Ok(None));
+    let _ = chunks.finalize();
+    Ok(())
+}
+
+#[test]
+fn stream_affinity_persists_across_packets() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+
+    let available = PathId::ZERO;
+    let server_addr = pair.routes.public_server_addr();
+    let backup = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Backup,
+    )?;
+    pair.drive();
+    assert_matches!(
+        pair.poll(Client),
+        Some(Event::Path(PathEvent::Established { id })) if id == backup
+    );
+
+    // Too large for one packet, so the stream is requeued after each packet it fills.
+    // The backup path cannot send unpinned data, so a requeue that drops the affinity would
+    // move the remaining data to the available path.
+    let pinned = pair.streams(Client).open(Dir::Uni).unwrap();
+    pair.send_stream(Client, pinned)
+        .set_affinity(StreamAffinity::Sticky(backup))?;
+
+    let available_before = pair.path_stats(Client, available).unwrap().frame_tx.stream;
+    let backup_before = pair.path_stats(Client, backup).unwrap().frame_tx.stream;
+
+    const MSG: &[u8] = &[42u8; 10_000];
+    assert_eq!(pair.send_stream(Client, pinned).write(MSG)?, MSG.len());
+    pair.send_stream(Client, pinned).finish()?;
+    pair.drive();
+
+    assert_eq!(
+        pair.path_stats(Client, available).unwrap().frame_tx.stream,
+        available_before,
+        "stream {pinned} should not use path {available}"
+    );
+    assert!(
+        pair.path_stats(Client, backup).unwrap().frame_tx.stream > backup_before + 1,
+        "stream {pinned} should need more than one packet on path {backup}"
+    );
+
+    // sanity check that the data transferred
+    assert_eq!(pair.streams(Server).accept(Dir::Uni), Some(pinned));
+    let mut recv = pair.recv_stream(Server, pinned);
+    let mut chunks = recv.read(true)?;
+    let mut received = Vec::new();
+    while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+        received.extend_from_slice(&chunk.bytes);
+    }
+    let _ = chunks.finalize();
+    assert_eq!(received, MSG);
+
+    Ok(())
+}
+
+#[test]
+fn stream_affinity_moves_buffered_data() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let first = PathId::ZERO;
+    let server_addr = pair.routes.public_server_addr();
+    let second = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Backup,
+    )?;
+    pair.drive();
+
+    let affinities = [
+        StreamAffinity::Any,
+        StreamAffinity::Sticky(first),
+        StreamAffinity::Sticky(second),
+        StreamAffinity::Block,
+    ];
+    for old in affinities {
+        for new in affinities {
+            let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+            pair.send_stream(Client, stream).set_affinity(old)?;
+            pair.send_stream(Client, stream).write(b"move me")?;
+            pair.send_stream(Client, stream).finish()?;
+            pair.send_stream(Client, stream).set_affinity(new)?;
+
+            let first_before = pair.path_stats(Client, first).unwrap().frame_tx.stream;
+            let second_before = pair.path_stats(Client, second).unwrap().frame_tx.stream;
+            pair.drive();
+            if new == StreamAffinity::Block {
+                assert_eq!(
+                    pair.path_stats(Client, first).unwrap().frame_tx.stream,
+                    first_before
+                );
+                assert_eq!(
+                    pair.path_stats(Client, second).unwrap().frame_tx.stream,
+                    second_before
+                );
+                pair.send_stream(Client, stream)
+                    .set_affinity(StreamAffinity::Any)?;
+                pair.drive();
+            }
+
+            let use_second = new == StreamAffinity::Sticky(second);
+            assert_eq!(
+                pair.path_stats(Client, first).unwrap().frame_tx.stream,
+                first_before + u64::from(!use_second)
+            );
+            assert_eq!(
+                pair.path_stats(Client, second).unwrap().frame_tx.stream,
+                second_before + u64::from(use_second)
+            );
+            assert_eq!(pair.streams(Server).accept(Dir::Uni), Some(stream));
+            let mut recv = pair.recv_stream(Server, stream);
+            let mut chunks = recv.read(true)?;
+            assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == b"move me"[..]);
+            assert_matches!(chunks.next(usize::MAX), Ok(None));
+            let _ = chunks.finalize();
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stream_affinity_retransmit_on_new_path() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let first = PathId::ZERO;
+    let server_addr = pair.routes.public_server_addr();
+    let second = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Backup,
+    )?;
+    pair.drive();
+
+    // Exercise both data retransmission and a FIN-only retransmission.
+    for msg in [&b"retransmitted"[..], &b""[..]] {
+        let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+        pair.send_stream(Client, stream)
+            .set_affinity(StreamAffinity::Sticky(first))?;
+        if !msg.is_empty() {
+            pair.send_stream(Client, stream).write(msg)?;
+        }
+        pair.send_stream(Client, stream).finish()?;
+        let first_before = pair.path_stats(Client, first).unwrap().frame_tx.stream;
+        let second_before = pair.path_stats(Client, second).unwrap().frame_tx.stream;
+        pair.drive_client();
+        assert_eq!(
+            pair.path_stats(Client, first).unwrap().frame_tx.stream,
+            first_before + 1
+        );
+        pair.server.inbound.clear();
+
+        pair.send_stream(Client, stream)
+            .set_affinity(StreamAffinity::Sticky(second))?;
+        pair.drive();
+        assert_eq!(
+            pair.path_stats(Client, first).unwrap().frame_tx.stream,
+            first_before + 1
+        );
+        assert!(pair.path_stats(Client, second).unwrap().frame_tx.stream > second_before);
+        assert_eq!(pair.streams(Server).accept(Dir::Uni), Some(stream));
+        let mut recv = pair.recv_stream(Server, stream);
+        let mut chunks = recv.read(true)?;
+        if !msg.is_empty() {
+            assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == msg);
+        }
+        assert_matches!(chunks.next(usize::MAX), Ok(None));
+        let _ = chunks.finalize();
+    }
+    Ok(())
+}
+
+#[test]
+fn sticky_stream_retransmits_when_its_path_is_abandoned() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let server_addr = pair.routes.public_server_addr();
+    let alternate = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    pair.drive();
+
+    let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+    pair.send_stream(Client, stream)
+        .set_affinity(StreamAffinity::Sticky(alternate))?;
+    const MSG: &[u8] = b"retransmit after path retirement";
+    pair.send_stream(Client, stream).write(MSG)?;
+    pair.send_stream(Client, stream).finish()?;
+    let before = pair.path_stats(Client, alternate).unwrap().frame_tx.stream;
+    pair.drive_client();
+    assert!(pair.path_stats(Client, alternate).unwrap().frame_tx.stream > before);
+    pair.server.inbound.clear(); // The sent STREAM and FIN have not been acknowledged.
+
+    pair.close_path(Client, alternate, 0u8.into())?;
+    pair.drive();
+    assert_eq!(pair.streams(Server).accept(Dir::Uni), Some(stream));
+    let mut recv = pair.recv_stream(Server, stream);
+    let mut chunks = recv.read(true)?;
+    assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == MSG);
+    assert_matches!(chunks.next(usize::MAX), Ok(None));
+    let _ = chunks.finalize();
     Ok(())
 }
 
@@ -2304,6 +2767,34 @@ fn assert_nat_path_established(pair: &mut ConnPair, advertised_client: SocketAdd
     );
 }
 
+#[test]
+fn late_ack_does_not_extend_path_idle_timeout() {
+    let _guard = subscribe();
+    let mut builder = ConnPair::builder()
+        .with_latency(Duration::from_millis(1))
+        .enable_multipath();
+    builder
+        .server_transport_cfg
+        .default_path_max_idle_timeout(Some(Duration::from_secs(25)));
+    let mut pair = builder.connect();
+
+    pair.routes.set_latency(Duration::from_secs(10));
+    pair.ping(Server);
+    pair.drive();
+    let rtt = pair.conn(Server).rtt(PathId::ZERO).unwrap();
+    assert!(rtt > Duration::from_secs(2), "the smoothed RTT is {rtt:?}");
+
+    let idle = pair
+        .conn(Server)
+        .timer_pending(Timer::PerPath(PathId::ZERO, PathTimer::PathIdle))
+        .unwrap();
+    assert!(
+        idle - pair.time <= Duration::from_secs(60),
+        "path idle timer in {:?}",
+        idle - pair.time
+    );
+}
+
 /// Tests NAT traversal manages to open a 2nd path.
 #[test]
 fn test_simple_nat_traveral_opens_path() -> TestResult {
@@ -2445,8 +2936,14 @@ fn test_simple_nat_traversal_challenge_with_response() -> TestResult {
     let occupied = pair.stats(Client);
     pair.step();
     let blocked = pair.stats(Client);
-    assert_eq!(blocked.frame_tx.path_response, occupied.frame_tx.path_response);
-    assert_eq!(blocked.frame_tx.path_challenge, occupied.frame_tx.path_challenge);
+    assert_eq!(
+        blocked.frame_tx.path_response,
+        occupied.frame_tx.path_response
+    );
+    assert_eq!(
+        blocked.frame_tx.path_challenge,
+        occupied.frame_tx.path_challenge
+    );
     pair.conn_mut(Client).set_nat_traversal_probe_gate(None);
 
     // Client receives probe, includes its own challenge with the response.
@@ -3792,7 +4289,11 @@ fn cross_path_ack_fallback_on_draining_and_abandoned_path() -> TestResult {
     pair.conn_mut(Server).handle_event(event);
 
     // Server immediately abandons `second` before its delayed ACK fires.
-    let before_primary = pair.path_stats(Server, PathId::ZERO).unwrap().frame_tx.path_acks;
+    let before_primary = pair
+        .path_stats(Server, PathId::ZERO)
+        .unwrap()
+        .frame_tx
+        .path_acks;
     pair.conn_mut(Server)
         .close_path(now, second, crate::VarInt::from_u32(0))?;
     let after_ack_deadline = now + Duration::from_millis(30);
@@ -3854,7 +4355,11 @@ fn cross_path_ack_fallback_on_stalled_path_without_premature_hijack() -> TestRes
 
     // Block `backup` writes transiently while `PathId::ZERO` remains writable.
     // Before the stall timeout expires, `PathId::ZERO` must NOT hijack `backup`'s PATH_ACK.
-    let before_primary_acks = pair.path_stats(Server, PathId::ZERO).unwrap().frame_tx.path_acks;
+    let before_primary_acks = pair
+        .path_stats(Server, PathId::ZERO)
+        .unwrap()
+        .frame_tx
+        .path_acks;
     let before_backup_acks = pair.path_stats(Server, backup).unwrap().frame_tx.path_acks;
     let early = now + Duration::from_millis(25);
     pair.handle_timeout(Server, early);
@@ -3870,7 +4375,10 @@ fn cross_path_ack_fallback_on_stalled_path_without_premature_hijack() -> TestRes
         "transient send blockage before stall threshold must not trigger cross-path ACK hijack"
     );
     assert_eq!(
-        pair.path_stats(Server, PathId::ZERO).unwrap().frame_tx.path_acks,
+        pair.path_stats(Server, PathId::ZERO)
+            .unwrap()
+            .frame_tx
+            .path_acks,
         before_primary_acks
     );
 
@@ -3896,7 +4404,11 @@ fn cross_path_ack_fallback_on_stalled_path_without_premature_hijack() -> TestRes
         .expect("once stalled past threshold, healthy PathId::ZERO must emit fallback PATH_ACK");
     assert_eq!(fallback_tx.network_path(), primary_binding);
     assert!(
-        pair.path_stats(Server, PathId::ZERO).unwrap().frame_tx.path_acks > before_primary_acks
+        pair.path_stats(Server, PathId::ZERO)
+            .unwrap()
+            .frame_tx
+            .path_acks
+            > before_primary_acks
     );
     assert_eq!(
         pair.path_stats(Server, backup).unwrap().frame_tx.path_acks,
@@ -3979,7 +4491,9 @@ fn cross_path_ack_isolates_rtt_and_bbr3_without_packet_leak() -> TestResult {
         Some(0)
     );
     assert!(
-        baseline.min_rtt.is_some_and(|r| r <= Duration::from_millis(30)),
+        baseline
+            .min_rtt
+            .is_some_and(|r| r <= Duration::from_millis(30)),
         "fast path baseline min_rtt should reflect 20ms RTT, got {:?}",
         baseline.min_rtt
     );
@@ -4181,10 +4695,7 @@ fn path_status_seq_survives_cross_ip_migration() -> TestResult {
     );
 
     // Server must preserve both local and remote PATH_STATUS state across cross-IP migration.
-    assert_eq!(
-        pair.path_status(Server, PathId::ZERO)?,
-        PathStatus::Backup
-    );
+    assert_eq!(pair.path_status(Server, PathId::ZERO)?, PathStatus::Backup);
     assert_eq!(
         pair.remote_path_status(Server, PathId::ZERO),
         Some(PathStatus::Available)

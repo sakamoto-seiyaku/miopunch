@@ -12,11 +12,12 @@ use std::{
 
 use clap::Parser;
 use http::StatusCode;
-use iroh_base::EndpointId;
+use iroh_base::{EndpointId, RelayUrl};
 use iroh_relay::{
     defaults::{
         DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, DEFAULT_METRICS_PORT, DEFAULT_RELAY_QUIC_PORT,
     },
+    http::ProtocolVersion,
     quic::CongestionControl,
     server::{
         self as relay, Access, AccessControl, AcmeConfig, ClientRateLimit, ClientRequest,
@@ -24,7 +25,7 @@ use iroh_relay::{
     },
     tls::CaTlsConfig,
 };
-use n0_error::{AnyError, Result, StdResultExt, bail_any};
+use n0_error::{AnyError, Result, StdResultExt, bail_any, ensure_any};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 use tracing_subscriber::{EnvFilter, prelude::*};
@@ -34,7 +35,10 @@ use webpki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 /// The default `http_bind_port` when using `--dev`.
 const DEV_MODE_HTTP_PORT: u16 = 3340;
 /// The header name for setting the endpoint id in HTTP auth requests.
-const X_IROH_ENDPOINT_ID: &str = "X-Iroh-NodeId";
+const X_IROH_ENDPOINT_ID: &str = "X-Iroh-Endpoint-Id";
+/// Deprecated name for `X-Iroh-Endpoint-Id`. Sent temporarily so existing auth services keep working.
+// Removal tracked in https://github.com/n0-computer/iroh/issues/4585
+const X_IROH_NODE_ID_DEPRECATED: &str = "X-Iroh-NodeId";
 /// Environment variable to read a bearer token for HTTP auth requests from.
 const ENV_HTTP_BEARER_TOKEN: &str = "IROH_RELAY_HTTP_BEARER_TOKEN";
 /// Environment variable to verify relay access (without an external auth service)
@@ -152,11 +156,83 @@ struct Config {
     metrics_bind_addr: Option<SocketAddr>,
     /// The capacity of the key cache.
     key_cache_capacity: Option<usize>,
+    /// Listen queue length (defaults to 1024, capped by `net.core.somaxconn` on Linux).
+    listen_backlog: Option<u32>,
     /// Access control for relaying connections.
     ///
     /// This controls which endpoints are allowed to relay connections, other endpoints are not controlled by this.
     #[serde(default)]
     access: AccessConfig,
+    /// Relay URLs clients use to reach this relay (e.g. `["https://relay.example.com/"]`).
+    ///
+    /// Required to enable relay protocol v3, which binds the client's handshake signature to
+    /// the dialed URL. Must not be empty when set. If unset, defaults to `https://` URLs
+    /// derived from `tls.hostname` (unless running with `--dev` or a random HTTPS port).
+    #[serde(default, with = "relay_urls_serde")]
+    relay_urls: Option<relay::RelayUrls>,
+    /// Minimum relay protocol version to accept (e.g. `"iroh-relay-v3"`).
+    ///
+    /// See [`ProtocolVersion`] for valid values. Defaults to [`ProtocolVersion::OLDEST`].
+    /// Requiring `"iroh-relay-v3"` prevents malicious relays from replaying client handshake
+    /// signatures to this relay, but rejects clients without v3 support and requires
+    /// `relay_urls` to be configured.
+    #[serde(default, with = "protocol_version_serde")]
+    min_protocol_version: Option<ProtocolVersion>,
+}
+
+/// Serde helper that serializes and deserializes an optional [`ProtocolVersion`] as its
+/// identifier string, for example `"iroh-relay-v3"`.
+mod protocol_version_serde {
+    use iroh_relay::http::ProtocolVersion;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub(super) fn serialize<S: Serializer>(
+        version: &Option<ProtocolVersion>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match version {
+            Some(version) => serializer.serialize_some(version.to_str()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<ProtocolVersion>, D::Error> {
+        Option::<String>::deserialize(deserializer)?
+            .map(|version| {
+                version.parse().map_err(|_| {
+                    D::Error::custom(format!("unsupported relay protocol version {version:?}"))
+                })
+            })
+            .transpose()
+    }
+}
+
+/// Serde helper that serializes and deserializes optional [`relay::RelayUrls`] as a list
+/// of URL strings, for example `["https://relay.example.com/"]`.
+mod relay_urls_serde {
+    use iroh_base::RelayUrl;
+    use iroh_relay::server::RelayUrls;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub(super) fn serialize<S: Serializer>(
+        urls: &Option<RelayUrls>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match urls {
+            Some(urls) => serializer.collect_seq(urls.iter()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<RelayUrls>, D::Error> {
+        Option::<Vec<RelayUrl>>::deserialize(deserializer)?
+            .map(|urls| RelayUrls::new(urls).map_err(D::Error::custom))
+            .transpose()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -172,7 +248,8 @@ enum AccessConfig {
     /// Performs a HTTP POST request to determine access for each endpoint that connects to the relay.
     ///
     /// The request will have a header `X-Iroh-Endpoint-Id` set to the hex-encoded endpoint id attempting
-    /// to connect to the relay.
+    /// to connect to the relay. For backwards compatibility, the same value is also sent in the
+    /// deprecated `X-Iroh-NodeId` header, which will be removed in a future release.
     ///
     /// To grant access, the HTTP endpoint must return a `200` response with `true` as the response text.
     /// In all other cases, the endpoint will be denied access.
@@ -320,7 +397,8 @@ async fn http_access_check_inner(
 ) -> Result<()> {
     let mut request = client
         .post(config.url.clone())
-        .header(X_IROH_ENDPOINT_ID, endpoint_id.to_string());
+        .header(X_IROH_ENDPOINT_ID, endpoint_id.to_string())
+        .header(X_IROH_NODE_ID_DEPRECATED, endpoint_id.to_string());
     if let Some(token) = config.bearer_token.as_ref() {
         request = request.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
     }
@@ -349,6 +427,40 @@ impl Config {
         self.metrics_bind_addr
             .unwrap_or_else(|| SocketAddr::new(self.http_bind_addr().ip(), DEFAULT_METRICS_PORT))
     }
+
+    /// Returns the configured `relay_urls`, or falls back to `https://` URLs from `tls.hostname`.
+    ///
+    /// Explicit `relay_urls` are validated when the config is parsed. Invalid `tls.hostname`
+    /// entries are skipped with a warning since that field is primarily for ACME/TLS
+    /// configuration. The fallback is skipped when running in `--dev` (HTTP-only) mode or
+    /// with a random HTTPS port.
+    fn relay_urls(&self) -> Option<relay::RelayUrls> {
+        if let Some(urls) = &self.relay_urls {
+            return Some(urls.clone());
+        }
+        let tls = self.tls.as_ref().filter(|tls| !tls.dangerous_http_only)?;
+        let port = match tls.https_bind_addr.map(|addr| addr.port()) {
+            // The public port of a randomly bound relay is unknown.
+            Some(0) => return None,
+            Some(port) if port != 443 => format!(":{port}"),
+            _ => String::new(),
+        };
+        let urls = tls.hostname.iter().filter_map(|hostname| {
+            // Only accepts plain hosts, not ports, paths or other URL parts.
+            let url = url::Host::parse(hostname)
+                .ok()
+                .and_then(|host| format!("https://{host}{port}/").parse::<RelayUrl>().ok())
+                .filter(|url| url.signature_canonical().is_some());
+            match url {
+                Some(url) => Some(url),
+                None => {
+                    warn!("ignoring tls.hostname {hostname:?} for relay_urls");
+                    None
+                }
+            }
+        });
+        relay::RelayUrls::new(urls).ok()
+    }
 }
 
 impl Default for Config {
@@ -363,7 +475,10 @@ impl Default for Config {
             enable_metrics: cfg_defaults::enable_metrics(),
             metrics_bind_addr: None,
             key_cache_capacity: Default::default(),
+            listen_backlog: None,
             access: AccessConfig::Everyone,
+            relay_urls: None,
+            min_protocol_version: None,
         }
     }
 }
@@ -771,7 +886,18 @@ async fn build_relay_config(cfg: Config) -> Result<relay::ServerConfig> {
         relay_config.tls = tls_config;
         relay_config.limits = limits;
         relay_config.key_cache_capacity = cfg.key_cache_capacity;
+        relay_config.listen_backlog = cfg.listen_backlog;
         relay_config.access = cfg.access.clone().try_into()?;
+        relay_config.relay_urls = cfg.relay_urls();
+        relay_config.min_protocol_version =
+            cfg.min_protocol_version.unwrap_or(ProtocolVersion::OLDEST);
+        if relay_config.relay_urls.is_none() {
+            ensure_any!(
+                relay_config.min_protocol_version < ProtocolVersion::V3,
+                "min_protocol_version requires v3 or later, which requires relay_urls"
+            );
+            warn!("no relay_urls configured, relay protocol v3 is disabled");
+        }
         Some(relay_config)
     } else {
         None
@@ -818,6 +944,79 @@ mod tests {
             Some(NonZeroU32::try_from(800).unwrap())
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_min_protocol_version_config() -> Result {
+        let relay = build_relay_config(Config::from_str("")?)
+            .await?
+            .relay
+            .expect("relay config");
+        assert_eq!(relay.min_protocol_version, ProtocolVersion::OLDEST);
+        assert!(relay.relay_urls.is_none());
+
+        let config = r#"
+            min_protocol_version = "iroh-relay-v3"
+            relay_urls = ["wss://Relay.Example.com.:443"]
+        "#;
+        let relay = build_relay_config(Config::from_str(config)?)
+            .await?
+            .relay
+            .expect("relay config");
+        assert_eq!(relay.min_protocol_version, ProtocolVersion::V3);
+        let urls = relay.relay_urls.expect("relay URLs");
+        assert_eq!(
+            urls.iter().collect::<Vec<_>>(),
+            ["https://relay.example.com/"]
+        );
+
+        // Invalid values are rejected during deserialization, before `build_relay_config`.
+        for invalid in [
+            r#"min_protocol_version = "iroh-relay-v4""#,
+            "relay_urls = []",
+            r#"relay_urls = ["relay.example.com"]"#,
+            r#"relay_urls = ["foo://relay.example.com"]"#,
+        ] {
+            assert!(Config::from_str(invalid).is_err(), "{invalid}");
+        }
+
+        // v3 can't be offered without relay URLs.
+        let config = Config::from_str(r#"min_protocol_version = "iroh-relay-v3""#)?;
+        assert!(build_relay_config(config).await.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_relay_urls_tls_fallback() -> Result {
+        fn urls(config: &str) -> Result<Option<Vec<String>>> {
+            let urls = Config::from_str(config)?.relay_urls();
+            Ok(urls.map(|urls| urls.iter().map(String::from).collect()))
+        }
+        let tls = "[tls]\ncert_mode = \"Manual\"\n";
+        let hostname =
+            r#"hostname = ["", ".", "Relay.Example.com", "a.example.com:443", "b.example.com/c"]"#;
+        assert_eq!(
+            urls(&format!("{tls}{hostname}"))?,
+            Some(vec!["https://relay.example.com/".to_string()])
+        );
+        assert_eq!(
+            urls(&format!(
+                "{tls}{hostname}\nhttps_bind_addr = \"0.0.0.0:8443\""
+            ))?,
+            Some(vec!["https://relay.example.com:8443/".to_string()])
+        );
+        // `--dev` serves plain HTTP, where the TLS hostnames don't apply.
+        assert_eq!(
+            urls(&format!("{tls}{hostname}\ndangerous_http_only = true"))?,
+            None
+        );
+        assert_eq!(
+            urls(&format!(
+                "relay_urls = [\"https://relay.example.org\"]\n{tls}hostname = \"\""
+            ))?,
+            Some(vec!["https://relay.example.org/".to_string()])
+        );
         Ok(())
     }
 

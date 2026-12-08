@@ -1,0 +1,44 @@
+# MioCube `noq-proto` 1.6.0 vendor patch
+
+This tree combines the custom 1.3.0 fork with upstream 1.6.0, whose
+`.cargo_vcs_info.json` identifies commit `e7ccaf74afc63b29003f48c817cb6ac4260684a9`.
+The fork's earlier changes and their contracts are recorded in [UPSTREAM.md](UPSTREAM.md).
+`Cargo.lock` is intentionally excluded from this vendored crate.
+
+## Connection and stream integration
+
+- Connection-specific helpers and local fields are grouped in
+  `src/connection/miocube_ext.rs` and `MiocubeConnFields`; `client_hello.rs`,
+  `streams/credit.rs` and `packet_witness.rs` remain separate modules.
+- The 1.6 `StreamAffinity` API uses the existing per-path ordered stream
+  queues. `Sticky` temporarily overrides a business route, `Any` restores it,
+  and `Block` suppresses STREAM frames without discarding the route. Retiring a
+  path releases sticky affinities and requeues unacknowledged STREAM metadata.
+  The existing member-credit frame and control reserve are retained.
+- Explicit `set_incremental` uses the 1.6 ordering rules. The previous
+  `send_fairness(false)` interrupted-stream behavior remains the default for
+  callers that do not explicitly set the incremental flag.
+- Local socket identity, multi-slot transmits, QNT per-family probe pauses,
+  adaptive loss handling, same-path ACK accounting, the late-wakeup pacer,
+  and the fork's BBRv3 changes are carried forward. The BBRv3 rounding calls
+  use upstream's `math::round`, which delegates to `f64::round`.
+
+## Upstream protocol fixes
+
+The 1.6 first-packet handler closes and arms the drain timer before processing
+any remaining coalesced packets, and the packet handler discards packets in a
+draining or drained connection before decryption. These retain the fix for
+GHSA-58v7-prvq-5462 described in the [iroh 1.6.0 release notes](https://iroh-computer.vercel.app/blog/iroh-1-6-0).
+Upstream's `draining_connection_ignores_coalesced_protocol_violation`,
+`draining_connection_ignores_protocol_violation`, and
+`close_in_first_packet_drains_after_close_timer` regressions are present.
+
+Upstream's `#![no_std]` preparation is not enabled in this fork: the custom
+modules use the standard prelude, and upstream 1.6 itself still requires `std`.
+
+## Integration checks
+
+The workspace dependency pins and lockfile must select the matching 1.6.0
+versions. Exercise the affinity, path-retirement retransmission, member-credit,
+cross-path ACK, BBRv3 and coalesced-Initial regressions alongside the `noq`
+integration tests.

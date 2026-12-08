@@ -931,7 +931,7 @@ impl NativeNetwork {
         let builder = match resources.lan_discovery {
             crate::resources::LanDiscovery::Disabled => builder,
             mode => builder.address_lookup(
-                iroh_mdns_address_lookup::MdnsAddressLookup::builder()
+                crate::mdns_lookup::MdnsAddressLookup::builder()
                     .advertise(mode == crate::resources::LanDiscovery::Active)
                     .service_name("miopunchv1"),
             ),

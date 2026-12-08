@@ -1,7 +1,20 @@
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use iroh_dns::dns::{BoxIter, DnsError, DnsResolver, Resolver, TxtRecordData};
 use n0_future::boxed::BoxFuture;
+use tokio::net::TcpSocket;
+
+/// Keeps a local address bound without listening, so TCP connections are refused.
+pub(crate) fn reserve_unreachable(addr: SocketAddr) -> TcpSocket {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()
+    } else {
+        TcpSocket::new_v6()
+    }
+    .expect("create TCP socket");
+    socket.bind(addr).expect("reserve non-listening address");
+    socket
+}
 
 /// Returns a [`DnsResolver`] that hands out fixed IPv4 and IPv6 addresses for every host.
 pub(crate) fn static_resolver(v4: Vec<Ipv4Addr>, v6: Vec<Ipv6Addr>) -> DnsResolver {

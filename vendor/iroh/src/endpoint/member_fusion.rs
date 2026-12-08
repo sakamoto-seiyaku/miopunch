@@ -507,12 +507,13 @@ impl MemberFusionBuilder {
         admission: impl MemberFusionAdmission + 'static,
     ) -> Self {
         let owner = Arc::new(Fusion::default());
-        let custom_data_limit = builder.restricted_data_custom_transports.take();
+        let custom_data_limit = builder.miocube.restricted_data_custom_transports.take();
         let standby_recycle_grace = builder
+            .miocube
             .member_standby_recycle_grace
             .take()
             .unwrap_or(DEFAULT_STANDBY_RECYCLE_GRACE);
-        builder.admission = Some(Arc::new(Admission {
+        builder.miocube.admission = Some(Arc::new(Admission {
             inner: admission,
             fusion: owner.clone(),
             alternate: None,

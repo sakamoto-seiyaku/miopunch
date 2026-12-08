@@ -46,6 +46,7 @@ mod connection;
 mod endpoint;
 mod event_stream;
 mod incoming;
+mod miocube_ext;
 mod mutex;
 mod path;
 mod recv_stream;
@@ -66,8 +67,8 @@ pub use proto::{
     ConnectionIdGenerator, ConnectionStats, DecryptedInitial, Dir, EcnCodepoint, EndpointConfig,
     FourTuple, FrameStats, FrameType, IdleTimeout, InvalidCid, LocalSocketId, MtuDiscoveryConfig,
     NetworkChangeHint, NoneTokenLog, NoneTokenStore, PathError, PathEvent, PathId, PathStats,
-    PathStatus, ServerConfig, SetPathStatusError, Side, StdSystemTime, StreamId, TimeSource,
-    TokenLog, TokenMemoryCache, TokenReuseError, TokenStore, Transmit, TransportConfig,
+    PathStatus, ServerConfig, SetPathStatusError, Side, StdSystemTime, StreamAffinity, StreamId,
+    TimeSource, TokenLog, TokenMemoryCache, TokenReuseError, TokenStore, Transmit, TransportConfig,
     TransportErrorCode, UdpStats, ValidationTokenConfig, VarInt, VarIntBoundsExceeded, congestion,
     crypto,
 };
@@ -79,13 +80,13 @@ pub use rustls;
 pub use udp;
 
 pub use crate::connection::{
-    AcceptBi, AcceptUni, Closed, Connecting, Connection, OnClosed, OpenBi, OpenUni,
-    PathFilterStats, ReadDatagram, ReadManyDatagrams, RetainedNatMapping, SendDatagram, SendDatagramError,
-    WeakConnectionHandle, ZeroRttAccepted,
+    AcceptBi, AcceptUni, Closed, Connecting, Connection, OnClosed, OpenBi, OpenUni, ReadDatagram,
+    ReadManyDatagrams, SendDatagram, SendDatagramError, WeakConnectionHandle, ZeroRttAccepted,
 };
 pub use crate::endpoint::{Accept, Endpoint, EndpointStats};
 pub use crate::event_stream::{Lagged, NatTraversalUpdates, ObservedExternalAddr, PathEvents};
 pub use crate::incoming::{Incoming, IncomingFuture, RetryError};
+pub use crate::miocube_ext::{PathFilterStats, RetainedNatMapping, StreamControl};
 pub use crate::path::{AddressDiscovery, OpenPath, Path, PathProbe, WeakPathHandle};
 pub use crate::recv_stream::{
     ReadError, ReadExactError, ReadToEndError, RecvStream, ResetError, StreamReceivePath,
@@ -98,7 +99,7 @@ pub use crate::runtime::TokioRuntime;
 #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
 pub use crate::runtime::default_runtime;
 pub use crate::runtime::{AsyncTimer, AsyncUdpSocket, Runtime, UdpSender};
-pub use crate::send_stream::{SendStream, Stopped, StoppedError, StreamControl, WriteError};
+pub use crate::send_stream::{SendStream, Stopped, StoppedError, WriteError};
 
 #[cfg(test)]
 mod tests;

@@ -1,6 +1,6 @@
 //! Implements support for emitting qlog events.
 //!
-//! This uses the [`qlog`] crate to emit qlog events. The n0-qlog crate, and thus this
+//! This uses the [n0-qlog] crate to emit qlog events. The n0-qlog crate, and thus this
 //! implementation, is currently based on [draft-ietf-quic-qlog-main-schema-13] an
 //! [draft-ietf-quic-qlog-quic-events-12].
 //!
@@ -10,14 +10,22 @@
 // Function bodies in this module are regularly cfg'd out
 #![allow(unused_variables)]
 
-#[cfg(not(feature = "qlog"))]
-use std::marker::PhantomData;
 #[cfg(feature = "qlog")]
-use std::sync::{Arc, Mutex};
-use std::{
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    sync::Arc,
+    vec,
+};
+#[cfg(not(feature = "qlog"))]
+use core::marker::PhantomData;
+use core::{
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
+#[cfg(feature = "qlog")]
+use std::sync::Mutex;
 
 #[cfg(feature = "qlog")]
 use qlog::{
@@ -121,7 +129,7 @@ impl QlogStream {
     }
 }
 
-/// A [`QlogStream`] that may be either dynamically disabled or compiled out entirely
+/// A qlog output stream that may be either dynamically disabled or compiled out entirely.
 #[derive(Clone, Default)]
 pub(crate) struct QlogSink {
     #[cfg(feature = "qlog")]
@@ -212,7 +220,7 @@ impl QlogSink {
                 }),
                 frames: None,
                 trigger: Some(
-                    match info.time_sent.saturating_duration_since(now) >= loss_delay {
+                    match now.saturating_duration_since(info.time_sent) >= loss_delay {
                         true => PacketLostTrigger::TimeThreshold,
                         false => PacketLostTrigger::ReorderingThreshold,
                     },

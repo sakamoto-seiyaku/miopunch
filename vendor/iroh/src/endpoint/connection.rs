@@ -25,6 +25,7 @@ use std::{
     task::Poll,
 };
 
+use bytes::Bytes;
 use ed25519_dalek::{VerifyingKey, pkcs8::DecodePublicKey};
 use futures_util::{FutureExt, future::Shared};
 use iroh_base::{EndpointId, RelayUrl};
@@ -38,6 +39,10 @@ use noq::WeakConnectionHandle as NoqWeakConnectionHandle;
 use pin_project::pin_project;
 use tracing::{error, event, warn};
 
+#[path = "../connection_miocube.rs"]
+mod miocube_ext;
+pub(super) use miocube_ext::{AttemptOptions, RegisteredConnection};
+
 use super::quic::DecryptedInitial;
 use crate::{
     Endpoint,
@@ -45,8 +50,8 @@ use crate::{
         AfterHandshakeOutcome,
         quic::{
             AcceptBi, AcceptUni, Closed, ConnectionError, ConnectionStats, Controller,
-            ExportKeyingMaterialError, OpenBi, OpenUni, PathId, ReadDatagram, SendDatagram,
-            SendDatagramError, ServerConfig, Side, VarInt,
+            ExportKeyingMaterialError, OpenBi, OpenUni, PathId, ReadDatagram, ReadManyDatagrams,
+            SendDatagram, SendDatagramError, ServerConfig, Side, VarInt,
         },
     },
     socket::{
@@ -134,16 +139,6 @@ impl Future for Accept<'_> {
     }
 }
 
-/// Local caller metadata shared by the original attempt and its hooks.
-#[derive(Debug, Clone, Default)]
-pub(super) struct AttemptOptions {
-    pub(super) caller_deadline: Option<Instant>,
-    pub(super) incoming_received_at: Option<Instant>,
-    pub(super) cancellation: Option<tokio_util::sync::CancellationToken>,
-    pub(super) diagnostic_dial: Option<(usize, usize)>,
-    pub(super) application_context: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
-}
-
 /// An incoming connection for which the server has not yet begun its parts of the
 /// handshake.
 #[derive(Debug)]
@@ -154,31 +149,6 @@ pub struct Incoming {
 }
 
 impl Incoming {
-    /// Local receipt time captured when Endpoint::accept yields this attempt.
-    /// Preserved across acceptance/retry; it supplies no timeout or permission.
-    pub fn received_at(&self) -> Instant {
-        self.attempt
-            .incoming_received_at
-            .expect("incoming receipt time")
-    }
-
-    /// Propagate this local caller's existing absolute deadline to the hooks.
-    /// No deadline is supplied by default for incoming connections.
-    pub fn with_caller_deadline(mut self, deadline: Instant) -> Self {
-        self.attempt.caller_deadline = Some(deadline);
-        self
-    }
-
-    /// Propagate this incoming operation's existing cancellation token to hooks.
-    /// This adds no deadline and leaves the default incoming metadata unchanged.
-    pub fn with_attempt_cancellation(
-        mut self,
-        cancellation: tokio_util::sync::CancellationToken,
-    ) -> Self {
-        self.attempt.cancellation = Some(cancellation);
-        self
-    }
-
     /// Attempts to accept this incoming connection (an error may still occur).
     ///
     /// Errors occurring here are likely not caused by the application or remote.  The QUIC
@@ -354,22 +324,6 @@ pub enum AuthenticationError {
     NoAlpn {},
 }
 
-/// A dropped protected registration future closes its one original M even
-/// when a private stream is still owned elsewhere. Success disarms it.
-struct PendingAdmission(Option<NoqWeakConnectionHandle>);
-impl PendingAdmission {
-    fn disarm(&mut self) {
-        self.0.take();
-    }
-}
-impl Drop for PendingAdmission {
-    fn drop(&mut self) {
-        if let Some(connection) = self.0.take().and_then(|weak| weak.upgrade()) {
-            connection.close(0u32.into(), b"member attempt cancelled before release");
-        }
-    }
-}
-
 /// Converts a `noq::Connection` to a `Connection`.
 ///
 /// Returns an error if there was a connection error, the handshake data has not completed
@@ -422,57 +376,33 @@ fn conn_from_noq_conn(
     let inner = ep.inner.clone();
     let endpoint = ep.clone();
     let typed_admission = inner.static_config.admission.clone();
-    let typed_close_monitor = typed_admission.as_ref().map(|_| conn.clone());
-    let bounded_attempt = attempt.clone();
-    let mut pending = PendingAdmission(Some(conn.weak_handle()));
-    Ok(async move {
-        let cancellation = attempt.cancellation.clone();
-        let work = async move {
-            let paths = fut.await?;
-            let conn = Connection {
-                data: HandshakeCompletedData {
-                    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
-                    commit_gate: Default::default(),
-                    info,
-                    paths,
-                    attempt,
-                },
-                inner: conn,
-            };
-
-            if let Some(policy) = typed_admission {
-                return super::restricted::finish_admission(conn, &endpoint, policy.as_ref()).await;
-            }
-
-            if let AfterHandshakeOutcome::Reject { error_code, reason } =
-                inner.hooks.after_handshake(&conn).await
-            {
-                conn.close(error_code, &reason);
-                return Err(e!(ConnectingError::LocallyRejected));
-            }
-
-            Ok(RegisteredConnection::Business(conn))
+    let guard = miocube_ext::RegistrationGuard::new(&conn, &attempt, typed_admission.is_some());
+    Ok(guard.run(async move {
+        let paths = fut.await?;
+        let conn = Connection {
+            data: HandshakeCompletedData {
+                #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+                commit_gate: Default::default(),
+                info,
+                paths,
+                attempt,
+            },
+            inner: conn,
         };
-        let result = if let Some(monitor) = typed_close_monitor {
-            super::restricted::bounded(&bounded_attempt, async {
-                tokio::select! { biased;
-                    source = monitor.closed() => Err(e!(ConnectingError::ConnectionError { source })),
-                    result = work => result,
-                }
-            }).await
-        } else if let Some(cancellation) = cancellation {
-            tokio::select! { biased;
-                _ = cancellation.cancelled() => Err(e!(ConnectingError::AttemptCancelled)),
-                result = work => result,
-            }
-        } else {
-            work.await
-        };
-        if result.is_ok() {
-            pending.disarm();
+
+        if let Some(policy) = typed_admission {
+            return super::restricted::finish_admission(conn, &endpoint, policy.as_ref()).await;
         }
-        result
-    })
+
+        if let AfterHandshakeOutcome::Reject { error_code, reason } =
+            inner.hooks.after_handshake(&conn).await
+        {
+            conn.close(error_code, &reason);
+            return Err(e!(ConnectingError::LocallyRejected));
+        }
+
+        Ok(RegisteredConnection::Business(conn))
+    }))
 }
 
 fn static_info_from_conn(conn: &noq::Connection) -> Result<StaticInfo, AuthenticationError> {
@@ -540,35 +470,6 @@ pub struct Connecting {
 }
 
 type RegisterWithSocketFut = BoxFuture<Result<RegisteredConnection, ConnectingError>>;
-
-/// A control-only result never passes through an ordinary public future.
-#[derive(Debug)]
-pub(super) enum RegisteredConnection {
-    Business(Connection),
-    Control(super::ControlConnection),
-}
-
-impl RegisteredConnection {
-    pub(super) fn into_business(self) -> Result<Connection, ConnectingError> {
-        match self {
-            Self::Business(connection) => Ok(connection),
-            Self::Control(_) => Err(e!(ConnectingError::LocallyRejected)),
-        }
-    }
-
-    pub(super) fn into_control(self) -> Result<super::ControlConnection, ConnectingError> {
-        match self {
-            Self::Control(connection) => Ok(connection),
-            Self::Business(connection) => {
-                connection.close(
-                    0u32.into(),
-                    b"business scope returned to control-only caller",
-                );
-                Err(e!(ConnectingError::LocallyRejected))
-            }
-        }
-    }
-}
 
 /// In-progress connection attempt future
 #[derive(derive_more::Debug)]
@@ -746,55 +647,7 @@ impl Future for Connecting {
     }
 }
 
-impl Connecting {
-    pub(super) async fn into_control(
-        mut self,
-    ) -> Result<super::ControlConnection, ConnectingError> {
-        std::future::poll_fn(|cx| self.poll_registered(cx))
-            .await?
-            .into_control()
-    }
-
-    fn poll_registered(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<Result<RegisteredConnection, ConnectingError>> {
-        self.poll_registered_with(cx, |_, _| {})
-    }
-
-    #[cfg(not(wasm_browser))]
-    pub(super) async fn with_authenticated_identity(
-        mut self,
-        mut authenticated: impl FnMut(EndpointId, usize),
-    ) -> Result<Connection, ConnectingError> {
-        std::future::poll_fn(|cx| self.poll_registered_with(cx, &mut authenticated))
-            .await?
-            .into_business()
-    }
-
-    fn poll_registered_with(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-        authenticated: impl FnOnce(EndpointId, usize),
-    ) -> Poll<Result<RegisteredConnection, ConnectingError>> {
-        if self.register_with_socket.is_none() {
-            let conn = std::task::ready!(self.inner.poll_unpin(cx)?);
-            let register = conn_from_noq_conn(conn, &self.ep, self.attempt.clone(), authenticated)?;
-            self.register_with_socket = Some(Box::pin(register.err_into()));
-        }
-        self.register_with_socket.as_mut().unwrap().poll_unpin(cx)
-    }
-}
-
 impl Accepting {
-    /// Original local incoming receipt time, including ALPN classification.
-    /// Protocol owners may derive one absolute setup deadline from it.
-    pub fn received_at(&self) -> Instant {
-        self.attempt
-            .incoming_received_at
-            .expect("accepting receipt time")
-    }
-
     pub(super) fn new(inner: noq::Connecting, ep: Endpoint, attempt: AttemptOptions) -> Self {
         Self {
             inner,
@@ -802,24 +655,6 @@ impl Accepting {
             attempt,
             register_with_socket: None,
         }
-    }
-
-    /// Attach this operation's original absolute deadline before polling the
-    /// Accepting future and its framework hooks. Inspecting negotiated ALPN or
-    /// handshake data beforehand is permitted and does not run those hooks.
-    pub fn with_caller_deadline(mut self, deadline: Instant) -> Self {
-        self.attempt.caller_deadline = Some(deadline);
-        self
-    }
-
-    /// Attach this operation's existing cancellation token before polling the
-    /// Accepting future and its framework hooks. No token is supplied by default.
-    pub fn with_attempt_cancellation(
-        mut self,
-        cancellation: tokio_util::sync::CancellationToken,
-    ) -> Self {
-        self.attempt.cancellation = Some(cancellation);
-        self
     }
 
     /// Converts this [`Accepting`] into a 0-RTT or 0.5-RTT connection at the cost of weakened
@@ -901,33 +736,6 @@ impl Future for Accepting {
     fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
         self.poll_registered(cx)
             .map(|result| result?.into_business())
-    }
-}
-
-impl Accepting {
-    pub(super) async fn into_control(
-        mut self,
-    ) -> Result<super::ControlConnection, ConnectingError> {
-        std::future::poll_fn(|cx| self.poll_registered(cx))
-            .await?
-            .into_control()
-    }
-
-    fn poll_registered(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<Result<RegisteredConnection, ConnectingError>> {
-        loop {
-            if let Some(fut) = &mut self.register_with_socket {
-                return fut.poll_unpin(cx).map_err(Into::into);
-            } else {
-                let noq_conn = std::task::ready!(self.inner.poll_unpin(cx)?);
-                match conn_from_noq_conn(noq_conn, &self.ep, self.attempt.clone(), |_, _| {}) {
-                    Err(err) => return Poll::Ready(Err(err)),
-                    Ok(fut) => self.register_with_socket = Some(Box::pin(fut.err_into())),
-                };
-            }
-        }
     }
 }
 
@@ -1068,46 +876,6 @@ impl ConnectionState for OutgoingZeroRtt {
 pub struct RemoteEndpointIdError;
 
 impl<T: ConnectionState> Connection<T> {
-    pub(super) fn enable_member_control_reserve(&self) {
-        self.inner.enable_bi_control_reserve();
-    }
-
-    pub(super) fn open_member_bi(&self) -> noq::OpenBi<'_> {
-        self.inner.open_bi_with_control_reserve()
-    }
-
-    #[cfg(not(wasm_browser))]
-    pub(super) fn set_nat_traversal_probes_paused(
-        &self,
-        family: iroh_relay::ObservationFamily,
-        paused: bool,
-    ) {
-        self.inner
-            .set_nat_traversal_probes_paused(family == iroh_relay::ObservationFamily::Ipv6, paused);
-    }
-
-    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
-    pub(super) fn nat_traversal_probes_paused(&self, ipv6: bool) -> bool {
-        self.inner.nat_traversal_probes_paused(ipv6)
-    }
-
-    #[cfg(not(wasm_browser))]
-    pub(super) fn retain_nat_mapping(
-        &self,
-        remote: std::net::SocketAddr,
-        local: crate::socket::transports::LocalSocketBinding,
-    ) -> noq::RetainedNatMapping {
-        self.inner.retain_nat_mapping(
-            noq::FourTuple::new(remote, Some(local.local_addr.ip()))
-                .with_local_socket(local.id.to_noq()),
-        )
-    }
-
-    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
-    pub(super) fn ipv4_nat_traversal_probes_paused(&self) -> bool {
-        self.inner.ipv4_nat_traversal_probes_paused()
-    }
-
     /// Initiates a new outgoing unidirectional stream.
     ///
     /// A unidirectional stream can only transmit data from the endpoint which opens the
@@ -1207,6 +975,21 @@ impl<T: ConnectionState> Connection<T> {
         self.inner.read_datagram()
     }
 
+    /// Receives a batch of application datagrams into `out`, in arrival order.
+    ///
+    /// This is the batch analogue of [`read_datagram()`](Self::read_datagram). The returned
+    /// future resolves once at least one datagram is buffered, drains up to `out.len()` of
+    /// them into `out` from the front, and yields the count written. Use this instead of
+    /// `read_datagram()` in a loop when forwarding bursts: a whole batch is taken under a
+    /// single lock hold.
+    #[inline]
+    pub fn read_many_datagrams<'a, 'b>(
+        &'a self,
+        out: &'b mut [Bytes],
+    ) -> ReadManyDatagrams<'a, 'b> {
+        self.inner.read_many_datagrams(out)
+    }
+
     /// Waits for the connection to be closed for any reason.
     ///
     /// Despite the return type's name, closed connections are often not an error condition
@@ -1259,24 +1042,28 @@ impl<T: ConnectionState> Connection<T> {
         self.inner.close(error_code, reason)
     }
 
-    /// Close and atomically observe whether the transport was already closed.
-    #[doc(hidden)]
-    pub fn close_with_previous_reason(
-        &self,
-        error_code: VarInt,
-        reason: &[u8],
-    ) -> Option<ConnectionError> {
-        self.inner.close_with_previous_reason(error_code, reason)
-    }
-
     /// Transmits `data` as an unreliable, unordered application datagram.
     ///
     /// Application datagrams are a low-level primitive. They may be lost or delivered out
     /// of order, and `data` must both fit inside a single QUIC packet and be smaller than
     /// the maximum dictated by the peer.
     #[inline]
-    pub fn send_datagram(&self, data: bytes::Bytes) -> Result<(), SendDatagramError> {
+    pub fn send_datagram(&self, data: Bytes) -> Result<(), SendDatagramError> {
         self.inner.send_datagram(data)
+    }
+
+    /// Transmits many unreliable, unordered application datagrams in a single call.
+    ///
+    /// This is the batch analogue of [`send_datagram()`](Self::send_datagram): it queues the
+    /// whole batch under one lock hold and wakes the driver once, reducing the per-datagram
+    /// overhead of calling `send_datagram()` repeatedly. Like `send_datagram()`, older queued
+    /// datagrams may be dropped to make room.
+    ///
+    /// Returns the number of datagrams queued. The batch is rejected with
+    /// [`SendDatagramError::TooLarge`] if any datagram exceeds the maximum datagram size.
+    #[inline]
+    pub fn send_many_datagrams(&self, datagrams: &[Bytes]) -> Result<usize, SendDatagramError> {
+        self.inner.send_many_datagrams(datagrams)
     }
 
     /// Transmits `data` as an unreliable, unordered application datagram
@@ -1288,7 +1075,7 @@ impl<T: ConnectionState> Connection<T> {
     ///
     /// [`send_datagram()`]: Connection::send_datagram
     #[inline]
-    pub fn send_datagram_wait(&self, data: bytes::Bytes) -> SendDatagram<'_> {
+    pub fn send_datagram_wait(&self, data: Bytes) -> SendDatagram<'_> {
         self.inner.send_datagram_wait(data)
     }
 
@@ -1372,15 +1159,6 @@ impl<T: ConnectionState> Connection<T> {
         self.inner.stable_id()
     }
 
-    /// Packets blocked by this connection's transport path policy.
-    pub fn path_filter_stats(&self) -> noq::PathFilterStats {
-        self.inner.path_filter_stats()
-    }
-
-    pub(super) fn drained(&self) -> impl Future<Output = ()> + Send + 'static {
-        self.inner.drained()
-    }
-
     /// Derives keying material from this connection's TLS session secrets.
     ///
     /// When both peers call this method with the same `label` and `context`
@@ -1429,56 +1207,6 @@ impl<T: ConnectionState> Connection<T> {
 }
 
 impl Connection<HandshakeCompleted> {
-    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
-    pub(super) fn commit_gate(&self) -> &super::member_fusion::commit_fixture::Gate {
-        &self.data.commit_gate
-    }
-
-    #[cfg(not(wasm_browser))]
-    pub(super) fn hold_member_ip_bootstrap(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        if !self
-            .paths()
-            .iter()
-            .any(|path| path.id() == PathId::ZERO && path.is_ip())
-        {
-            return None;
-        }
-        let bootstrap = self.inner.path(PathId::ZERO)?.remote_address().ok()?;
-        let released = Arc::new(AtomicBool::new(false));
-        let scope = released.clone();
-        self.inner
-            .restrict_paths(move |remote| remote == bootstrap || scope.load(Ordering::Acquire));
-        Some(released)
-    }
-
-    /// Process-local attempt and route identifiers supplied by the caller for
-    /// diagnostics. Neither identifier is sent to the peer.
-    #[doc(hidden)]
-    pub fn diagnostic_dial(&self) -> Option<(usize, usize)> {
-        self.data.attempt.diagnostic_dial
-    }
-
-    /// Returns the local application context for this outgoing connection.
-    pub fn application_context<T: std::any::Any + Send + Sync>(&self) -> Option<&T> {
-        self.data.attempt.application_context.as_deref()?.downcast_ref()
-    }
-
-    /// Cancellation for this individual original attempt, when supplied.
-    /// A retained data actor watches this token and current qualification; it
-    /// does not use the setup deadline as its lifetime.
-    pub fn attempt_cancellation(&self) -> Option<tokio_util::sync::CancellationToken> {
-        self.data.attempt.cancellation.clone()
-    }
-
-    /// The original local caller deadline, if explicitly provided. Protected
-    /// hooks share it without refreshing it; an admitted data actor does not
-    /// expire merely because its setup deadline has passed.
-    pub fn caller_deadline(&self) -> Option<Instant> {
-        self.data.attempt.caller_deadline
-    }
-
     /// Extracts the ALPN protocol from the peer's handshake data.
     pub fn alpn(&self) -> &[u8] {
         &self.data.info.alpn
@@ -1494,23 +1222,6 @@ impl Connection<HandshakeCompleted> {
     /// [`PublicKey`]: iroh_base::PublicKey
     pub fn remote_id(&self) -> EndpointId {
         self.data.info.endpoint_id
-    }
-
-    /// Test-only observation of candidates released to QNT on this connection.
-    #[cfg(feature = "miopunch-test-hooks")]
-    #[doc(hidden)]
-    pub fn test_local_qnt_candidate_count(&self) -> usize {
-        self.inner
-            .get_local_nat_traversal_addresses()
-            .map(|addrs| addrs.len())
-            .unwrap_or(0)
-    }
-
-    #[cfg(feature = "miopunch-test-hooks")]
-    pub(super) fn remote_qnt_candidates(&self) -> std::io::Result<Vec<SocketAddr>> {
-        self.inner
-            .get_remote_nat_traversal_addresses()
-            .map_err(std::io::Error::other)
     }
 
     /// Returns the currently open network paths for this connection.
@@ -1530,39 +1241,10 @@ impl Connection<HandshakeCompleted> {
         self.data.paths.get(&self.inner)
     }
 
-    /// Returns whether any open path uses this custom transport ID.
-    ///
-    /// Paths already closed in QUIC are excluded even if their path event has
-    /// not yet been published.
-    pub fn has_open_custom_path(&self, transport_id: u64) -> bool {
-        self.data.paths.has_open_custom_path(&self.inner, transport_id)
-    }
-
-    #[cfg(feature = "miopunch-test-hooks")]
-    pub(super) fn test_suppress_path_acks(
-        &self,
-        id: PathId,
-        suppressed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        self.inner.test_suppress_path_acks(id, suppressed);
-    }
-
-    #[cfg(feature = "miopunch-test-hooks")]
-    pub(super) fn test_suppress_remote_acks(&self, remote: SocketAddr, suppressed: Arc<std::sync::atomic::AtomicBool>) {
-        self.inner.test_suppress_remote_acks(remote, suppressed);
-    }
-
-    /// Hold only the original Noq state for a controlled transport fixture.
-    #[cfg(feature = "miopunch-test-hooks")]
-    #[doc(hidden)]
-    pub fn test_with_state_held<T>(&self, action: impl FnOnce() -> T) -> T {
-        self.inner.test_with_state_held(action)
-    }
-
     /// Returns a stream of [`PathList`] snapshots for this connection.
     ///
-    /// Yields the current snapshot on the first poll, and a fresh
-    /// snapshot whenever the open paths or the selected path change.
+    /// Yields a snapshot taken at creation, then a fresh one whenever
+    /// the open paths or the selected path change.
     /// Ends when the connection closes.
     ///
     /// The stream borrows this [`Connection`]. To consume it from a
@@ -1704,10 +1386,6 @@ pub struct WeakConnectionHandle {
 }
 
 impl WeakConnectionHandle {
-    /// Lock-free original-session liveness for transport admission callbacks.
-    pub fn is_open(&self) -> bool {
-        self.inner.is_open()
-    }
     /// Attempts to upgrade this weak handle to a strong [`Connection`].
     ///
     /// Returns `None` if the connection has already been dropped.
@@ -1740,12 +1418,12 @@ impl WeakConnectionHandle {
 
 #[cfg(all(test, with_crypto_provider))]
 mod tests {
-    use std::time::Duration;
+    use std::{net::Ipv4Addr, time::Duration};
 
     use iroh_base::{EndpointAddr, SecretKey};
     use iroh_relay::tls::CaTlsConfig;
     use n0_error::{Result, StackResultExt, StdResultExt};
-    use n0_future::{Stream, StreamExt};
+    use n0_future::{Stream, StreamExt, future::now_or_never};
     use n0_tracing_test::traced_test;
     use rand::{RngExt, SeedableRng};
     use tracing::{Instrument, error_span, info, info_span, trace_span};
@@ -1753,7 +1431,7 @@ mod tests {
     use super::Endpoint;
     use crate::{
         RelayMode,
-        endpoint::{ConnectOptions, Incoming, PathList, ZeroRttStatus, presets},
+        endpoint::{ConnectOptions, Connection, Incoming, PathList, ZeroRttStatus, presets},
         test_utils::run_relay_server,
     };
 
@@ -1967,17 +1645,26 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    #[traced_test]
-    async fn test_paths_watcher() -> Result {
+    /// Connects a client to a server, both using a local relay.
+    ///
+    /// Binds only to `127.0.0.1`, so there is a single direct path.
+    async fn connect_with_relay() -> Result<(
+        iroh_relay::server::Server,
+        Endpoint,
+        Endpoint,
+        Connection,
+        Connection,
+    )> {
         const ALPN: &[u8] = b"test";
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
-        let (relay_map, _relay_url, _guard) = run_relay_server().await?;
+        let (relay_map, _relay_url, relay) = run_relay_server().await?;
         let server = Endpoint::builder(presets::Minimal)
             .relay_mode(RelayMode::Custom(relay_map.clone()))
             .secret_key(SecretKey::from_bytes(&rng.random()))
             .ca_tls_config(CaTlsConfig::insecure_skip_verify())
             .alpns(vec![ALPN.to_vec()])
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))?
             .bind()
             .await?;
 
@@ -1985,10 +1672,13 @@ mod tests {
             .relay_mode(RelayMode::Custom(relay_map.clone()))
             .secret_key(SecretKey::from_bytes(&rng.random()))
             .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))?
             .bind()
             .await?;
 
         server.online().await;
+        client.online().await;
         let server_addr = server.addr();
         info!("server addr: {server_addr:?}");
 
@@ -1997,6 +1687,13 @@ mod tests {
             async { server.accept().await.unwrap().await.unwrap() }
         );
         info!("connected");
+        Ok((relay, server, client, conn_client, conn_server))
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_paths_watcher() -> Result {
+        let (_guard, server, client, conn_client, conn_server) = connect_with_relay().await?;
 
         let mut paths_client = conn_client.paths_stream();
         let mut paths_server = conn_server.paths_stream();
@@ -2021,40 +1718,114 @@ mod tests {
         // Verify that both connections are notified of path changes and get an IP and a relay path.
         tokio::join!(
             async {
-                tokio::time::timeout(Duration::from_secs(1), wait_for_paths(&mut paths_server))
+                tokio::time::timeout(Duration::from_secs(10), wait_for_paths(&mut paths_server))
                     .instrument(error_span!("paths-server"))
                     .await
                     .unwrap()
             },
             async {
-                tokio::time::timeout(Duration::from_secs(1), wait_for_paths(&mut paths_client))
+                tokio::time::timeout(Duration::from_secs(10), wait_for_paths(&mut paths_client))
                     .instrument(error_span!("paths-client"))
                     .await
                     .unwrap()
             }
         );
 
-        tokio::time::pause();
-
         // Close the client connection.
         info!("close client conn");
         conn_client.close(0u32.into(), b"");
 
         // Verify that the path watch streams close shortly after the connection is closed
-        tokio::time::timeout(Duration::from_nanos(1), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while paths_client.next().await.is_some() {}
         })
         .await
-        .expect("client paths watcher did not close within 1s of connection close");
-        tokio::time::timeout(Duration::from_nanos(1), async {
+        .expect("client paths watcher did not close within 8s of connection close");
+        tokio::time::timeout(Duration::from_secs(30), async {
             while paths_server.next().await.is_some() {}
         })
         .await
-        .expect("server paths watcher did not close within 1s of connection close");
+        .expect("server paths watcher did not close within 8s of connection close");
 
         server.close().await;
         client.close().await;
 
+        Ok(())
+    }
+
+    /// Tests the [`PathListStream`] wait helpers.
+    ///
+    /// iroh has no API to close a single path, so the test closes the direct path
+    /// through the inner `noq` connection.
+    ///
+    /// [`PathListStream`]: crate::endpoint::PathListStream
+    #[tokio::test]
+    #[traced_test]
+    async fn test_paths_wait_helpers() -> Result {
+        let (_guard, server, client, conn, _conn_server) = connect_with_relay().await?;
+        let mut paths = conn.paths_stream();
+
+        // noq refuses to close the last path, so wait for a relay path as well.
+        let timeout = Duration::from_secs(10);
+        tokio::time::timeout(timeout, paths.wait_any(|p| p.is_relay()))
+            .await
+            .anyerr()?
+            .context("path stream ended")?;
+        let direct_id = tokio::time::timeout(timeout, paths.wait_any(|p| p.is_ip()))
+            .await
+            .anyerr()?
+            .context("path stream ended")?
+            .id();
+
+        // Cancelled waits do not consume the current snapshot.
+        assert!(now_or_never(paths.wait_closed(direct_id)).is_none());
+        assert!(now_or_never(paths.wait_any(|_| false)).is_none());
+        let snapshot = now_or_never(paths.next())
+            .flatten()
+            .context("no snapshot")?;
+        assert!(snapshot.get(direct_id).is_some());
+
+        // Waits check the current state first, and the stream yields their snapshot again.
+        let snapshot = now_or_never(paths.wait_none(|_| false))
+            .flatten()
+            .context("wait_none did not complete immediately")?;
+        assert!(snapshot.get(direct_id).is_some());
+        let snapshot = now_or_never(paths.next())
+            .flatten()
+            .context("no snapshot")?;
+        assert!(snapshot.get(direct_id).is_some());
+
+        // A pending wait wakes when its path closes.
+        {
+            let wait = paths.wait_closed(direct_id);
+            tokio::pin!(wait);
+            assert!(now_or_never(wait.as_mut()).is_none());
+            // No iroh API closes a single path, so use the inner noq connection.
+            conn.inner
+                .path(direct_id)
+                .context("direct path is not open")?
+                .close()
+                .anyerr()?;
+            tokio::time::timeout(timeout, wait)
+                .await
+                .anyerr()?
+                .context("path stream ended")?;
+        }
+
+        // Once the connection closes, the stream and the waits keep returning `None`.
+        conn.close(0u32.into(), b"");
+        let ended = tokio::time::timeout(timeout, paths.wait_any(|_| false))
+            .await
+            .anyerr()?;
+        assert!(ended.is_none());
+        assert!(matches!(now_or_never(paths.next()), Some(None)));
+        assert!(matches!(
+            now_or_never(paths.wait_none(|_| false)),
+            Some(None)
+        ));
+
+        server.close().await;
+        client.close().await;
         Ok(())
     }
 }

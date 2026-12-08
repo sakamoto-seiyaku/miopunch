@@ -1,8 +1,6 @@
-use std::{
-    cmp::Reverse,
-    collections::{BTreeSet, hash_map},
-    io,
-};
+use alloc::collections::BTreeSet;
+use core::cmp::Reverse;
+use std::io;
 
 use bytes::Bytes;
 use thiserror::Error;
@@ -10,9 +8,9 @@ use tracing::trace;
 
 use super::spaces::Retransmits;
 use crate::{
-    Dir, PathId, StreamId, VarInt,
+    Dir, FxHashMap, PathId, StreamId, VarInt,
     connection::streams::state::{StreamRecv, get_or_insert_recv, get_or_insert_send},
-    frame,
+    frame, hash_map,
 };
 
 mod recv;
@@ -129,7 +127,10 @@ impl RecvStream<'_> {
     /// Charge incoming control bytes against their dedicated connection pool.
     #[doc(hidden)]
     pub fn mark_member_control(&mut self) -> Result<(), ClosedStream> {
-        let stream = self.state.recv.get_mut(&self.id)
+        let stream = self
+            .state
+            .recv
+            .get_mut(&self.id)
             .map(get_or_insert_recv(self.state.stream_receive_window))
             .ok_or(ClosedStream { _private: () })?;
         if !stream.member_control {
@@ -343,7 +344,7 @@ impl<'a> SendStream<'a> {
     /// the chunk will be advanced and contain only non-written data after the call.
     pub fn write_chunks(&mut self, data: &mut &mut [Bytes]) -> Result<usize, WriteError> {
         let written = self.write_source(&mut BytesArray::from_chunks(data))?;
-        *data = &mut std::mem::take(data)[written.chunks..];
+        *data = &mut core::mem::take(data)[written.chunks..];
         Ok(written.bytes)
     }
 
@@ -359,12 +360,13 @@ impl<'a> SendStream<'a> {
         let (ordinary, control) = self.state.write_limits();
 
         let max_send_data = self.state.max_send_data(self.id);
+        let default_incremental = self.state.default_incremental;
 
         let stream = self
             .state
             .send
             .get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data))
+            .map(get_or_insert_send(max_send_data, default_incremental))
             .ok_or(WriteError::ClosedStream)?;
 
         if let Some(code) = stream.stop_reason {
@@ -411,11 +413,12 @@ impl<'a> SendStream<'a> {
     /// [`StreamEvent::Finished`]: crate::StreamEvent::Finished
     pub fn finish(&mut self) -> Result<(), FinishError> {
         let max_send_data = self.state.max_send_data(self.id);
+        let default_incremental = self.state.default_incremental;
         let stream = self
             .state
             .send
             .get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data))
+            .map(get_or_insert_send(max_send_data, default_incremental))
             .ok_or(FinishError::ClosedStream)?;
 
         stream.finish()?;
@@ -430,11 +433,12 @@ impl<'a> SendStream<'a> {
     /// - when applied to a receive stream
     pub fn reset(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
         let max_send_data = self.state.max_send_data(self.id);
+        let default_incremental = self.state.default_incremental;
         let stream = self
             .state
             .send
             .get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data))
+            .map(get_or_insert_send(max_send_data, default_incremental))
             .ok_or(ClosedStream { _private: () })?;
 
         if matches!(stream.state, SendState::ResetSent) {
@@ -450,8 +454,7 @@ impl<'a> SendStream<'a> {
         if stream.member_control {
             self.state.unacked_member_control -= unacked;
         }
-        self.state.pending.remove(stream);
-        self.state.pending.assign(stream, None);
+        self.state.pending.forget(stream);
         stream.reset();
         self.pending.reset_stream.push((self.id, error_code));
 
@@ -465,11 +468,12 @@ impl<'a> SendStream<'a> {
     /// - when applied to a receive stream
     pub fn set_priority(&mut self, priority: i32) -> Result<(), ClosedStream> {
         let max_send_data = self.state.max_send_data(self.id);
+        let default_incremental = self.state.default_incremental;
         let stream = self
             .state
             .send
             .get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data))
+            .map(get_or_insert_send(max_send_data, default_incremental))
             .ok_or(ClosedStream { _private: () })?;
 
         stream.priority = priority;
@@ -480,8 +484,14 @@ impl<'a> SendStream<'a> {
     #[doc(hidden)]
     pub fn mark_member_control(&mut self) -> Result<(), ClosedStream> {
         let max_send_data = self.state.max_send_data(self.id);
-        let stream = self.state.send.get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data))
+        let stream = self
+            .state
+            .send
+            .get_mut(&self.id)
+            .map(get_or_insert_send(
+                max_send_data,
+                self.state.default_incremental,
+            ))
             .ok_or(ClosedStream { _private: () })?;
         assert_eq!(stream.offset(), 0, "mark control before writing");
         stream.member_control = true;
@@ -500,7 +510,10 @@ impl<'a> SendStream<'a> {
         self.state
             .send
             .get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data))
+            .map(get_or_insert_send(
+                max_send_data,
+                self.state.default_incremental,
+            ))
             .ok_or(ClosedStream { _private: () })?;
         self.state.assign_business_path(self.id, business);
         Ok(())
@@ -509,6 +522,74 @@ impl<'a> SendStream<'a> {
     /// End the ordinary business stream's ownership of its allocated path.
     pub fn release_business(&mut self) {
         self.state.release_business_stream(self.id);
+    }
+
+    /// Sets the path affinity of a stream.
+    ///
+    /// Applies to pending and future STREAM data, including retransmissions and FINs.
+    /// Does not affect stream control frames.
+    /// Unblocking requeues the stream in its priority group.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClosedStream`] if the stream no longer exists.
+    ///
+    /// # Panics
+    ///
+    /// Panics when applied to a receive-only stream.
+    pub fn set_affinity(&mut self, new_affinity: StreamAffinity) -> Result<(), ClosedStream> {
+        let max_send_data = self.state.max_send_data(self.id);
+        let default_incremental = self.state.default_incremental;
+
+        let stream = self
+            .state
+            .send
+            .get_mut(&self.id)
+            .map(get_or_insert_send(max_send_data, default_incremental))
+            .ok_or(ClosedStream { _private: () })?;
+
+        if stream.affinity == new_affinity {
+            return Ok(());
+        }
+        let was_blocked = stream.affinity == StreamAffinity::Block;
+        if new_affinity == StreamAffinity::Block {
+            self.state.pending.remove(stream);
+        }
+        stream.affinity = new_affinity;
+        self.state.pending.reroute(stream);
+        if was_blocked && !stream.is_reset() && stream.is_pending() {
+            self.state.pending.push(self.id, stream, false);
+        }
+        Ok(())
+    }
+
+    /// Sets the send stream's incremental flag (see [RFC 9218 §4.2]).
+    ///
+    /// Incremental streams with the same priority are fairly multiplexed in a round-robin manner,
+    /// while non-incremental streams are scheduled without interleaving. Non-incremental streams
+    /// are sent before incremental ones when the priority is tied. Among non-incremental streams,
+    /// lower stream IDs are favored. The default incremental value (`true`) can be changed with
+    /// [`TransportConfig::send_fairness`]. Changing the incrementality of a stream with pending
+    /// data may only take effect after that data has been transmitted.
+    ///
+    /// # Panics
+    ///
+    /// This call will panic when applied to a receive stream.
+    ///
+    /// [RFC 9218 §4.2]: https://www.rfc-editor.org/rfc/rfc9218.html#section-4.2
+    /// [`TransportConfig::send_fairness`]: crate::TransportConfig::send_fairness
+    pub fn set_incremental(&mut self, incremental: bool) -> Result<(), ClosedStream> {
+        let max_send_data = self.state.max_send_data(self.id);
+        let stream = self
+            .state
+            .send
+            .get_mut(&self.id)
+            .map(get_or_insert_send(max_send_data, incremental))
+            .ok_or(ClosedStream { _private: () })?;
+
+        stream.incremental = incremental;
+        stream.incremental_explicit = true;
+        Ok(())
     }
 
     /// Get the priority of a stream
@@ -524,14 +605,49 @@ impl<'a> SendStream<'a> {
 
         Ok(stream.as_ref().map(|s| s.priority).unwrap_or_default())
     }
+
+    /// Returns whether the send stream is incremental.
+    ///
+    /// See [`set_incremental`] for how this flag affects stream scheduling.
+    ///
+    /// # Panics
+    ///
+    /// This call will panic when applied to a receive stream.
+    ///
+    /// [`set_incremental`]: Self::set_incremental
+    pub fn incremental(&self) -> Result<bool, ClosedStream> {
+        let stream = self
+            .state
+            .send
+            .get(&self.id)
+            .ok_or(ClosedStream { _private: () })?;
+
+        Ok(stream
+            .as_ref()
+            .map(|s| s.incremental)
+            .unwrap_or(self.state.default_incremental))
+    }
 }
 
-/// Pending STREAM work is ordered globally but indexed by the path that may send it.
+/// Restricts which paths may carry a stream's STREAM frames.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum StreamAffinity {
+    /// Uses the connection's available/backup scheduling policy.
+    #[default]
+    Any,
+    /// Uses only this path, overriding available/backup preference but not transport limits.
+    Sticky(PathId),
+    /// Prevents transmission of STREAM frames for this stream.
+    Block,
+}
+
+/// Pending STREAM work is indexed by the path that may carry it.
 #[derive(Default)]
 struct PendingStreamsQueue {
     unassigned: BTreeSet<PendingStream>,
     member_control: BTreeSet<PendingStream>,
     assigned: Vec<PathSenders>,
+    business_assigned: FxHashMap<PathId, usize>,
     sequence: u64,
 }
 
@@ -540,6 +656,7 @@ struct PathSenders {
     // A send half keeps its path between writes and after the business lease ends.
     senders: usize,
     pending: BTreeSet<PendingStream>,
+    member_control: BTreeSet<PendingStream>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -550,9 +667,10 @@ struct PendingStream {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PendingOrder {
-    /// Higher priority first, then the least recently scheduled at this priority.
-    Ready(i32, Reverse<u64>),
-    /// With fairness disabled the most recently interrupted eligible stream continues first.
+    // Explicit RFC 9218 non-incremental streams sort first at equal priority,
+    // then by the lowest stream ID. Ordinary incremental work is round-robin.
+    Ready(i32, bool, Reverse<u64>),
+    // Preserve the established send_fairness(false) behavior for existing callers.
     Interrupted(u64),
 }
 
@@ -561,26 +679,67 @@ impl PendingStreamsQueue {
         self.assigned.iter().find(|lane| lane.path == path)
     }
 
-    fn entries(&mut self, path: Option<PathId>) -> &mut BTreeSet<PendingStream> {
+    fn entries(&mut self, path: Option<PathId>, control: bool) -> &mut BTreeSet<PendingStream> {
         match path {
+            None if control => &mut self.member_control,
             None => &mut self.unassigned,
             Some(path) => {
-                &mut self
+                let lane = self
                     .assigned
                     .iter_mut()
                     .find(|lane| lane.path == path)
-                    .expect("assigned send half owns a path queue")
-                    .pending
+                    .expect("assigned send half owns a path queue");
+                if control {
+                    &mut lane.member_control
+                } else {
+                    &mut lane.pending
+                }
             }
         }
     }
 
+    // Business selection and the public affinity are independent: a sticky
+    // override must not destroy the business route that Any can later restore.
     fn assign(&mut self, stream: &mut Send, path: Option<PathId>) {
-        if stream.member_control || stream.path == path || stream.is_reset() {
+        if stream.business_path != path {
+            if let Some(old) = stream.business_path {
+                let count = self
+                    .business_assigned
+                    .get_mut(&old)
+                    .expect("owned business path");
+                *count -= 1;
+                if *count == 0 {
+                    self.business_assigned.remove(&old);
+                }
+            }
+            if let Some(path) = path {
+                *self.business_assigned.entry(path).or_default() += 1;
+            }
+            stream.business_path = path;
+        }
+        self.reroute(stream);
+    }
+
+    fn forget(&mut self, stream: &mut Send) {
+        self.remove(stream);
+        stream.affinity = StreamAffinity::Any;
+        self.assign(stream, None);
+    }
+
+    fn reroute(&mut self, stream: &mut Send) {
+        if stream.is_reset() {
+            return;
+        }
+        let path = match stream.affinity {
+            StreamAffinity::Sticky(path) => Some(path),
+            StreamAffinity::Any | StreamAffinity::Block => stream.business_path,
+        };
+        if stream.path == path {
             return;
         }
         if let Some(entry) = stream.queued {
-            self.entries(stream.path).remove(&entry);
+            self.entries(stream.path, stream.member_control)
+                .remove(&entry);
         }
         if let Some(old) = stream.path {
             let index = self
@@ -602,62 +761,80 @@ impl PendingStreamsQueue {
                     path,
                     senders: 1,
                     pending: BTreeSet::new(),
+                    member_control: BTreeSet::new(),
                 });
             }
         }
         if let Some(entry) = stream.queued {
-            self.entries(path).insert(entry);
+            self.entries(path, stream.member_control).insert(entry);
         }
     }
 
     fn push(&mut self, id: StreamId, stream: &mut Send, resumed: bool) {
-        if stream.queued.is_some() {
+        if stream.queued.is_some()
+            || !stream.is_pending()
+            || stream.affinity == StreamAffinity::Block
+        {
             return;
         }
         self.sequence += 1;
+        let strict_non_incremental = !stream.incremental && stream.incremental_explicit;
         let entry = PendingStream {
-            order: if resumed {
+            order: if resumed && !stream.incremental_explicit {
                 PendingOrder::Interrupted(self.sequence)
             } else {
-                PendingOrder::Ready(stream.priority, Reverse(self.sequence))
+                let rank = if strict_non_incremental {
+                    u64::from(id)
+                } else {
+                    self.sequence
+                };
+                PendingOrder::Ready(stream.priority, strict_non_incremental, Reverse(rank))
             },
             id,
         };
-        if stream.member_control {
-            self.member_control.insert(entry);
-        } else {
-            self.entries(stream.path).insert(entry);
-        }
+        self.entries(stream.path, stream.member_control)
+            .insert(entry);
         stream.queued = Some(entry);
     }
 
     fn remove(&mut self, stream: &mut Send) {
         if let Some(entry) = stream.queued.take() {
-            if stream.member_control {
-                self.member_control.remove(&entry);
-            } else {
-                self.entries(stream.path).remove(&entry);
-            }
+            self.entries(stream.path, stream.member_control)
+                .remove(&entry);
         }
     }
 
-    fn pop_member_control(&mut self, allow_unassigned: bool) -> Option<PendingStream> {
-        if allow_unassigned { self.member_control.pop_last() } else { None }
+    fn pop_member_control(
+        &mut self,
+        path: PathId,
+        allow_unassigned: bool,
+    ) -> Option<PendingStream> {
+        let lane = self.assigned.iter_mut().find(|lane| lane.path == path);
+        let Some(lane) = lane else {
+            return allow_unassigned
+                .then(|| self.member_control.pop_last())
+                .flatten();
+        };
+        if allow_unassigned && self.member_control.last() > lane.member_control.last() {
+            self.member_control.pop_last()
+        } else {
+            lane.member_control.pop_last()
+        }
     }
 
     fn can_send(&self, path: PathId, allow_unassigned: bool) -> bool {
         (allow_unassigned && !(self.unassigned.is_empty() && self.member_control.is_empty()))
-            || self.lane(path).is_some_and(|lane| !lane.pending.is_empty())
+            || self
+                .lane(path)
+                .is_some_and(|lane| !lane.pending.is_empty() || !lane.member_control.is_empty())
     }
 
     fn pop(&mut self, path: PathId, allow_unassigned: bool) -> Option<PendingStream> {
-        let assigned = self.assigned.iter_mut().find(|lane| lane.path == path);
-        let Some(lane) = assigned else {
-            return if allow_unassigned {
-                self.unassigned.pop_last()
-            } else {
-                None
-            };
+        let lane = self.assigned.iter_mut().find(|lane| lane.path == path);
+        let Some(lane) = lane else {
+            return allow_unassigned
+                .then(|| self.unassigned.pop_last())
+                .flatten();
         };
         if allow_unassigned && self.unassigned.last() > lane.pending.last() {
             self.unassigned.pop_last()
@@ -673,7 +850,7 @@ impl PendingStreamsQueue {
             + self
                 .assigned
                 .iter()
-                .map(|lane| lane.pending.len())
+                .map(|lane| lane.pending.len() + lane.member_control.len())
                 .sum::<usize>()
     }
 }

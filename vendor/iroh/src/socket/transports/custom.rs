@@ -93,11 +93,13 @@ struct ResourceBoundSender {
 
 impl CustomSender for ResourceBoundSender {
     fn independent_sender(&self) -> Option<Arc<dyn CustomSender>> {
-        self.inner.independent_sender().map(|inner| Arc::new(Self {
-            inner,
-            resource: self.resource.clone(),
-            policy: self.policy.clone(),
-        }) as Arc<dyn CustomSender>)
+        self.inner.independent_sender().map(|inner| {
+            Arc::new(Self {
+                inner,
+                resource: self.resource.clone(),
+                policy: self.policy.clone(),
+            }) as Arc<dyn CustomSender>
+        })
     }
 
     fn cancel_pending(&self, remote: &CustomAddr, local: Option<&CustomAddr>) {
@@ -112,7 +114,11 @@ impl CustomSender for ResourceBoundSender {
         self.policy.allows_custom(addr) && self.inner.is_valid_send_addr(addr)
     }
 
-    fn network_path_is_current(&self, addr: &CustomAddr, local_ips: &std::collections::HashSet<std::net::IpAddr>) -> bool {
+    fn network_path_is_current(
+        &self,
+        addr: &CustomAddr,
+        local_ips: &std::collections::HashSet<std::net::IpAddr>,
+    ) -> bool {
         self.inner.network_path_is_current(addr, local_ips)
     }
 
@@ -121,8 +127,7 @@ impl CustomSender for ResourceBoundSender {
     }
 
     fn is_valid_connection_addr(&self, addr: &CustomAddr, connection_id: usize) -> bool {
-        self.is_valid_send_addr(addr)
-            && self.inner.is_valid_connection_addr(addr, connection_id)
+        self.is_valid_send_addr(addr) && self.inner.is_valid_connection_addr(addr, connection_id)
     }
 
     fn guards_application_data(&self, addr: &CustomAddr) -> bool {
@@ -235,7 +240,9 @@ pub trait CustomSender: std::fmt::Debug + Send + Sync + 'static {
     /// for another driver (including first-flight routing). Queue-backed
     /// carriers use this to keep capacity reservations and wakers owned by that
     /// driver. Returning `None` retains the existing shared `Arc` behavior.
-    fn independent_sender(&self) -> Option<Arc<dyn CustomSender>> { None }
+    fn independent_sender(&self) -> Option<Arc<dyn CustomSender>> {
+        None
+    }
 
     /// Release an abandoned readiness wait for this exact remote/local binding.
     /// This synchronous cleanup may run under the QUIC connection lock and must
@@ -267,11 +274,19 @@ pub trait CustomSender: std::fmt::Debug + Send + Sync + 'static {
     }
     /// Report whether this carrier's actual source survived an interface update.
     /// Carriers with transparent reconnection keep their current path.
-    fn network_path_is_current(&self, _addr: &CustomAddr, _local_ips: &std::collections::HashSet<std::net::IpAddr>) -> bool { true }
+    fn network_path_is_current(
+        &self,
+        _addr: &CustomAddr,
+        _local_ips: &std::collections::HashSet<std::net::IpAddr>,
+    ) -> bool {
+        true
+    }
     /// Opt in to validation-only QUIC scheduling before ordinary-data
     /// qualification. Legacy transports retain their existing packet/lifetime
     /// behavior; a connection-owned RTC bridge must return true for its ID.
-    fn guards_application_data(&self, _addr: &CustomAddr) -> bool { false }
+    fn guards_application_data(&self, _addr: &CustomAddr) -> bool {
+        false
+    }
     /// Whether this exact connection/address may carry ordinary data. A false
     /// result still permits QUIC path validation and fresh acknowledgment probes;
     /// it is never an ordinary-data fallback, even with no other usable path.
@@ -283,6 +298,9 @@ pub trait CustomSender: std::fmt::Debug + Send + Sync + 'static {
     /// This will only be called from iroh with addresses for which [CustomSender::is_valid_send_addr] returns true.
     ///
     /// You should handle invalid addresses by returning an error.
+    ///
+    /// iroh may drop a transmit for which this returns [`Poll::Pending`] and not poll it again,
+    /// so a pending send must only register for a wakeup and must not reserve capacity.
     fn poll_send(
         &self,
         cx: &mut std::task::Context,

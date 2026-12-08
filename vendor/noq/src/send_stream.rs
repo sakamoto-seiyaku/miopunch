@@ -7,7 +7,7 @@ use std::{
 
 use bytes::Bytes;
 use pin_project_lite::pin_project;
-use proto::{ClosedStream, ConnectionError, Dir, FinishError, StreamId};
+use proto::{ClosedStream, ConnectionError, FinishError, StreamAffinity, StreamId};
 use thiserror::Error;
 use tokio::sync::futures::OwnedNotified;
 
@@ -32,11 +32,11 @@ use crate::{
 ///
 /// [`reset()`]: SendStream::reset
 /// [`finish()`]: SendStream::finish
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SendStream {
-    conn: ConnectionRef,
-    stream: StreamId,
-    is_0rtt: bool,
+    pub(crate) conn: ConnectionRef,
+    pub(crate) stream: StreamId,
+    pub(crate) is_0rtt: bool,
     #[cfg(feature = "miopunch-test-hooks")]
     trace_flow_blocked: Option<std::time::Instant>,
 }
@@ -172,9 +172,12 @@ impl SendStream {
                 #[cfg(feature = "miopunch-test-hooks")]
                 if trace_flow && self.trace_flow_blocked.is_none() {
                     self.trace_flow_blocked = Some(std::time::Instant::now());
-                    eprintln!("STREAM_FLOW blocked stable={} stream={} state={:?}",
-                        self.conn.stable_id(), u64::from(self.stream),
-                        conn.inner.send_stream(self.stream).test_flow_state());
+                    eprintln!(
+                        "STREAM_FLOW blocked stable={} stream={} state={:?}",
+                        self.conn.stable_id(),
+                        u64::from(self.stream),
+                        conn.inner.send_stream(self.stream).test_flow_state()
+                    );
                 }
                 conn.blocked_writers.insert(self.stream, cx.waker().clone());
                 conn.skip_waking();
@@ -192,8 +195,13 @@ impl SendStream {
 
         #[cfg(feature = "miopunch-test-hooks")]
         if let Some(started) = self.trace_flow_blocked.take() {
-            eprintln!("STREAM_FLOW resumed stable={} stream={} blocked_us={} state={:?}",
-                self.conn.stable_id(), u64::from(self.stream), started.elapsed().as_micros(), flow_before.flatten());
+            eprintln!(
+                "STREAM_FLOW resumed stable={} stream={} blocked_us={} state={:?}",
+                self.conn.stable_id(),
+                u64::from(self.stream),
+                started.elapsed().as_micros(),
+                flow_before.flatten()
+            );
         }
         Poll::Ready(Ok(result))
     }
@@ -256,31 +264,76 @@ impl SendStream {
         Ok(())
     }
 
-    /// Mark an ordinary business stream before writing its first byte.
-    /// Its owner pairs this with [`StreamControl::release_business`].
-    pub fn mark_business(&self) -> Result<(), ClosedStream> {
-        self.conn.lock_and_wake("mark_business").inner.send_stream(self.stream).mark_business()
-    }
-
-    /// Share the path allocation of another carrier of the same logical business.
-    #[doc(hidden)]
-    pub fn mark_business_carrier(&self, business: StreamId) -> Result<(), ClosedStream> {
-        self.conn.lock_and_wake("mark_business_carrier")
-            .inner.send_stream(self.stream).mark_business_carrier(business)
-    }
-
-    /// Use the shared member connection's reserved control write credit.
-    #[doc(hidden)]
-    pub fn mark_member_control(&self) -> Result<(), ClosedStream> {
-        let mut conn = self.conn.lock_and_wake("mark_member_control");
-        conn.inner.send_stream(self.stream).mark_member_control()?;
-        conn.inner.recv_stream(self.stream).mark_member_control()
-    }
-
     /// Get the priority of the send stream
     pub fn priority(&self) -> Result<i32, ClosedStream> {
         let mut conn = self.conn.lock_without_waking("SendStream::priority");
         conn.inner.send_stream(self.stream).priority()
+    }
+
+    /// Sets the send stream's incremental flag (see [RFC 9218 §4.2]).
+    ///
+    /// Incremental streams with the same priority are fairly multiplexed in a round-robin manner,
+    /// while non-incremental streams are scheduled without interleaving. Non-incremental streams
+    /// are sent before incremental ones when the priority is tied. Among non-incremental streams,
+    /// lower stream IDs are favored. The default incremental value (`true`) can be changed with
+    /// [`TransportConfig::send_fairness`]. Changing the incrementality of a stream with pending
+    /// data may only take effect after that data has been transmitted.
+    ///
+    /// [RFC 9218 §4.2]: https://www.rfc-editor.org/rfc/rfc9218.html#section-4.2
+    /// [`TransportConfig::send_fairness`]: crate::TransportConfig::send_fairness
+    pub fn set_incremental(&self, incremental: bool) -> Result<(), ClosedStream> {
+        let mut conn = self.conn.lock_without_waking("SendStream::set_incremental");
+        conn.inner
+            .send_stream(self.stream)
+            .set_incremental(incremental)?;
+        Ok(())
+    }
+
+    /// Returns whether the send stream is incremental.
+    ///
+    /// See [`set_incremental`] for how this flag affects stream scheduling.
+    ///
+    /// [`set_incremental`]: Self::set_incremental
+    pub fn incremental(&self) -> Result<bool, ClosedStream> {
+        let mut conn = self.conn.lock_without_waking("SendStream::incremental");
+        conn.inner.send_stream(self.stream).incremental()
+    }
+
+    /// Sets a new affinity for this stream's application data.
+    ///
+    /// Stream affinity allows setting the exact network path over which the STREAM frames
+    /// for a particular stream are sent. Setting the affinity to a path that can not carry
+    /// any data will mean the stream's data can not be transmitted. This is equivalent to
+    /// setting the affinity to [`StreamAffinity::Block`]. It is up to the application to
+    /// monitor for path changes and update a stream's affinity if a
+    /// [`StreamAffinity::Sticky`] path closes.
+    ///
+    /// Note that blocking stream frames from this API is not ideal: it uses up data from
+    /// the connection-wide [send window] before further writes to the stream are
+    /// blocked. Therefore it should be used as a last resort only, it is better not to
+    /// create a stream if no suitable network path exists. If the desired network path
+    /// disappears before the entire stream is delivered consider using
+    /// [`SendStream::reset`] as an alternative to blocking the stream data.
+    ///
+    /// Packet scheduling affects all QUIC frames, not only application data. It functions
+    /// entirely independent of stream affinity. It may decide to stop scheduling packets on
+    /// a path depending on many circumstances, e.g. because of increased packet loss on a
+    /// path, while the path might still be able to carry packets. When packet scheduling
+    /// stops using a path **no** packets are sent on that path, regardless of what stream
+    /// affinity indicates.
+    ///
+    /// Setting stream affinity to be sticky to a path on which no packets are sent means no
+    /// application data will be sent for the stream. The same caveats as above apply in
+    /// this case. If a path becomes incapable of transmitting packets entirely it will
+    /// usually be closed after a short while.
+    ///
+    /// [send window]: crate::TransportConfig::send_window
+    pub fn set_affinity(&self, affinity: StreamAffinity) -> Result<(), ClosedStream> {
+        self.conn
+            .lock_and_wake("SendStream::set_affinity")
+            .inner
+            .send_stream(self.stream)
+            .set_affinity(affinity)
     }
 
     /// Completes when the peer stops the stream or reads the stream to completion
@@ -297,16 +350,7 @@ impl SendStream {
     /// Clients may wish to await this after finishing a unidirectional 0-RTT stream to reliably
     /// determine whether the stream was rejected.
     pub fn stopped(&self) -> Stopped {
-        self.control().stopped()
-    }
-
-    /// A scoped handle to stop or observe this stream without owning either half.
-    pub fn control(&self) -> StreamControl {
-        StreamControl {
-            conn: self.conn.clone(),
-            stream: self.stream,
-            is_0rtt: self.is_0rtt,
-        }
+        Stopped::new(&self.conn, self.stream, self.is_0rtt)
     }
 
     /// Get the identity of this stream.
@@ -330,89 +374,11 @@ impl SendStream {
     }
 }
 
-/// A cancellation and observation handle scoped to one QUIC stream.
-#[derive(Clone, Debug)]
-pub struct StreamControl {
-    conn: ConnectionRef,
-    stream: StreamId,
-    is_0rtt: bool,
-}
-
-impl StreamControl {
-    /// Configured outgoing transport-buffer capacity, in bytes.
-    pub fn send_window(&self) -> u64 {
-        self.conn.lock_without_waking("StreamControl::send_window").inner.send_window()
-    }
-
-    /// Release the ordinary business stream's allocation when its owner ends.
-    pub fn release_business(&self) {
-        let mut conn = self.conn.lock_without_waking("release_business");
-        if !self.is_0rtt || conn.check_0rtt().is_ok() {
-            conn.inner.send_stream(self.stream).release_business();
-        }
-    }
-
-    /// Wait for the enclosing transport to become unavailable.
-    pub async fn connection_closed(&self) -> ConnectionError {
-        self.conn.closed().await
-    }
-
-    /// Read a peer stop code if it is already visible.
-    pub fn stop_code(&self) -> Option<VarInt> {
-        let mut conn = self.conn.lock_without_waking("StreamControl::stop_code");
-        send_stream_stopped(&mut conn, self.stream, self.is_0rtt)?
-            .ok()
-            .flatten()
-    }
-
-    /// Reset the sending half and stop the receiving half, if present.
-    pub fn abort(&self, error_code: VarInt) {
-        let (reader, writer) = {
-            let mut conn = self.conn.lock_and_wake("StreamControl::abort");
-            if self.is_0rtt && conn.check_0rtt().is_err() {
-                conn.skip_waking();
-                return;
-            }
-            let _ = conn.inner.send_stream(self.stream).reset(error_code);
-            if self.stream.dir() == Dir::Bi {
-                let _ = conn.inner.recv_stream(self.stream).stop(error_code);
-            }
-            (
-                conn.blocked_readers.remove(&self.stream),
-                conn.blocked_writers.remove(&self.stream),
-            )
-        };
-        for waiter in reader.into_iter().chain(writer) {
-            waiter.wake();
-        }
-    }
-
-    /// Observe the peer's stop code or the acknowledgement of a finished send half.
-    pub fn stopped(&self) -> Stopped {
-        let notified = {
-            // Create an `OwnedNotified` to move into the future. By creating it before the first
-            // poll, we make sure that we don't miss any notifications.
-            let mut conn = self.conn.lock_without_waking("SendStream::stopped");
-            conn.stopped
-                .entry(self.stream)
-                .or_default()
-                .clone()
-                .notified_owned()
-        };
-        Stopped {
-            conn: self.conn.clone(),
-            stream: self.stream,
-            is_0rtt: self.is_0rtt,
-            notified,
-        }
-    }
-}
-
 /// Check if a send stream is stopped.
 ///
 /// Returns `Some` if the stream is stopped or the connection is closed.
 /// Returns `None` if the stream is not stopped.
-fn send_stream_stopped(
+pub(crate) fn send_stream_stopped(
     conn: &mut State,
     stream: StreamId,
     is_0rtt: bool,
@@ -577,6 +543,27 @@ pin_project! {
         is_0rtt: bool,
         #[pin]
         notified: OwnedNotified,
+    }
+}
+
+impl Stopped {
+    pub(crate) fn new(conn: &ConnectionRef, stream: StreamId, is_0rtt: bool) -> Self {
+        let notified = {
+            // Create an `OwnedNotified` to move into the future. By creating it before the first
+            // poll, we make sure that we don't miss any notifications.
+            let mut conn = conn.lock_without_waking("SendStream::stopped");
+            conn.stopped
+                .entry(stream)
+                .or_default()
+                .clone()
+                .notified_owned()
+        };
+        Self {
+            conn: conn.clone(),
+            stream,
+            is_0rtt,
+            notified,
+        }
     }
 }
 

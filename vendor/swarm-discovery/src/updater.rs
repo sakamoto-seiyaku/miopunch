@@ -19,8 +19,8 @@ pub async fn updater(
     mut callback: Callback,
 ) {
     let gc_interval = tau * 12345 / 9999;
-    // The deadline belongs to the updater, so a full mailbox cannot drop GC
-    // and stopping discovery cannot leave an independent retry task alive.
+    // Keep the deadline in the updater: expiration does not need space in
+    // the mailbox, and shutdown drops the timer with the actor.
     let gc = sleep(gc_interval);
     tokio::pin!(gc);
 

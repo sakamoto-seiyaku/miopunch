@@ -45,6 +45,8 @@ pub mod irc_transport;
 pub mod management_auth;
 pub mod management_recovery;
 pub mod management_recovery_wire;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mdns_lookup;
 mod migration_progress;
 mod management_orderer;
 pub mod management_store;

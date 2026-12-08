@@ -31,6 +31,7 @@ pub use noq::{
     ReadDatagram,         // iroh::endpoint::Connection
     ReadError,            // noq::RecvStream
     ReadExactError,       // noq::RecvStream
+    ReadManyDatagrams,    // iroh::endpoint::Connection
     ReadToEndError,       // noq::RecvStream
     RecvStream,           // noq::AcceptBi, noq::AcceptUni, noq::OpenBi, noq::OpenUni
     ResetError,           // noq::RecvStream
@@ -47,7 +48,7 @@ pub use noq::{
 };
 #[cfg(feature = "qlog")]
 pub use noq::{QlogConfig, QlogFactory, QlogFileFactory};
-/// `noq_proto` types that are used in the public iroh API.
+// `noq_proto` types that are used in the public iroh API.
 // Each type is notated with the iroh type or noq type that uses it.
 pub use noq_proto::{
     ApplicationClose,                 // noq::ConnectionError
@@ -271,7 +272,11 @@ impl QuicTransportConfigBuilder {
     ///
     /// Disabling fairness can reduce fragmentation and protocol overhead for workloads that use
     /// many small streams.
+    #[deprecated(
+        note = "Send fairness is now always enabled. Neither enabling nor disabling it has an effect."
+    )]
     pub fn send_fairness(mut self, value: bool) -> Self {
+        #[allow(deprecated)]
         self.0.send_fairness(value);
         self
     }

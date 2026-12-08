@@ -1,18 +1,21 @@
-use std::{
-    cmp,
+use alloc::{
+    boxed::Box,
     collections::{BTreeMap, BTreeSet, VecDeque},
-    mem,
-    ops::{Bound, Index, IndexMut},
+    vec::Vec,
+};
+use core::{
+    cmp, mem,
+    ops::{Index, IndexMut, Range},
 };
 
 use rand::{CryptoRng, RngExt};
-use rustc_hash::{FxHashMap, FxHashSet};
-use sorted_index_buffer::SortedIndexBuffer;
 use tracing::trace;
 
-use super::{PathId, paths::PathResponses, paths::PathRetransmits};
+use super::{PathId, packet_map::PacketMap, paths::PathResponses, paths::PathRetransmits};
 use crate::{
-    Dir, Duration, FourTuple, Instant, StreamId, TransportError, TransportErrorCode, VarInt,
+    Dir, Duration, FourTuple, FxHashMap, FxHashSet, Instant, StreamId, TransportError,
+    TransportErrorCode, VarInt,
+    cid_queue::CidQueue,
     connection::StreamsState,
     frame::{self, AddAddress, RemoveAddress},
     packet::SpaceId,
@@ -154,18 +157,29 @@ impl PacketSpace {
     ///
     /// [`Connection::can_send_1rtt`]: super::Connection::can_send_1rtt
     /// [`Connection::space_can_send`]: super::Connection::space_can_send
-    pub(super) fn can_send(&self, path_id: PathId, network_path: FourTuple, streams: &StreamsState) -> SendableFrames {
+    pub(super) fn can_send(
+        &self,
+        path_id: PathId,
+        network_path: FourTuple,
+        streams: &StreamsState,
+    ) -> SendableFrames {
         let acks = self
             .number_spaces
             .values()
             .any(|pns| pns.pending_acks.can_send());
-        let space_specific = self.number_spaces.get(&path_id).is_some_and(|s| {
-            s.pending_ping || s.pending_immediate_ack || s.pending_path_responses.has_pending_on_path(network_path)
-        });
+        let probing_frames = self
+            .number_spaces
+            .get(&path_id)
+            .is_some_and(|s| s.pending_path_responses.has_pending_on_path(network_path));
+        let space_specific = self
+            .number_spaces
+            .get(&path_id)
+            .is_some_and(|s| s.pending_ping || s.pending_immediate_ack);
         let other = !self.pending.is_empty(streams);
         SendableFrames {
             acks,
             close: false,
+            probing_frames,
             space_specific,
             other,
         }
@@ -265,11 +279,10 @@ pub(super) struct PacketNumberSpace {
     /// Number of packets in `sent_packets` with numbers above `largest_ack_eliciting_sent`
     pub(super) unacked_non_ack_eliciting_tail: u64,
     /// Transmitted but not acked
-    // We use a BTreeMap here so we can efficiently query by range on ACK and for loss detection
-    pub(super) sent_packets: SortedIndexBuffer<SentPacket>,
+    pub(super) sent_packets: PacketMap<SentPacket>,
     /// Packets that were deemed lost
     // Older packets are regularly removed in `Connection::drain_lost_packets`.
-    pub(super) lost_packets: SortedIndexBuffer<LostPacket>,
+    pub(super) lost_packets: BTreeMap<u64, LostPacket>,
     /// Number of explicit congestion notification codepoints seen on incoming packets
     pub(super) ecn_counters: frame::EcnCounts,
     /// Recent ECN counters sent by the peer in ACK frames
@@ -345,8 +358,8 @@ impl PacketNumberSpace {
             largest_acked_packet_send_time: now,
             largest_ack_eliciting_sent: 0,
             unacked_non_ack_eliciting_tail: 0,
-            sent_packets: SortedIndexBuffer::new(),
-            lost_packets: SortedIndexBuffer::new(),
+            sent_packets: PacketMap::new(),
+            lost_packets: BTreeMap::new(),
             ecn_counters: frame::EcnCounts::ZERO,
             ecn_feedback: frame::EcnCounts::ZERO,
             pending_ping: false,
@@ -384,8 +397,8 @@ impl PacketNumberSpace {
             largest_acked_packet_send_time: now,
             largest_ack_eliciting_sent: 0,
             unacked_non_ack_eliciting_tail: 0,
-            sent_packets: SortedIndexBuffer::new(),
-            lost_packets: SortedIndexBuffer::new(),
+            sent_packets: PacketMap::new(),
+            lost_packets: BTreeMap::new(),
             ecn_counters: frame::EcnCounts::ZERO,
             ecn_feedback: frame::EcnCounts::ZERO,
             pending_ping: false,
@@ -435,7 +448,7 @@ impl PacketNumberSpace {
     }
 
     /// Checks whether a skipped packet number was ACKed.
-    pub(super) fn check_ack(&self, range: std::ops::Range<u64>) -> Result<(), TransportError> {
+    pub(super) fn check_ack(&self, range: core::ops::Range<u64>) -> Result<(), TransportError> {
         if let Some(ref filter) = self.pn_filter
             && filter
                 .prev_skipped_packet_number
@@ -504,12 +517,9 @@ impl PacketNumberSpace {
             self.unacked_non_ack_eliciting_tail = 0;
             self.largest_ack_eliciting_sent = number;
         } else if self.unacked_non_ack_eliciting_tail > MAX_UNACKED_NON_ACK_ELICTING_TAIL {
-            let oldest_after_ack_eliciting = self
+            let (oldest_after_ack_eliciting, _) = self
                 .sent_packets
-                .keys_range((
-                    Bound::Excluded(self.largest_ack_eliciting_sent),
-                    Bound::Unbounded,
-                ))
+                .iter_range(self.largest_ack_eliciting_sent + 1..u64::MAX)
                 .next()
                 .unwrap();
             // Per https://www.rfc-editor.org/rfc/rfc9000.html#name-frames-and-frame-types,
@@ -526,7 +536,9 @@ impl PacketNumberSpace {
             self.unacked_non_ack_eliciting_tail += 1;
         }
 
-        self.sent_packets.insert(number, packet);
+        self.sent_packets
+            .insert(number, packet)
+            .expect("packet numbers are assigned in increasing order");
         forgotten
     }
 
@@ -650,6 +662,28 @@ pub struct Retransmits {
 }
 
 impl Retransmits {
+    /// Queue connection IDs retired on `path_id` for retransmission, bounding how many can be
+    /// queued at once.
+    pub(super) fn retire_cids(
+        &mut self,
+        path_id: PathId,
+        seqs: Range<u64>,
+    ) -> Result<(), TransportError> {
+        /// Ensure `retire_cids` cannot grow without bound. Limit is somewhat arbitrary but very
+        /// permissive.
+        const MAX_PENDING_RETIRED_CIDS: u64 = CidQueue::LEN as u64 * 10;
+        // We don't bother counting in-flight frames because those are bounded by congestion
+        // control.
+        let num = seqs.end.saturating_sub(seqs.start);
+        if (self.retire_cids.len() as u64).saturating_add(num) > MAX_PENDING_RETIRED_CIDS {
+            return Err(TransportError::CONNECTION_ID_LIMIT_ERROR(
+                "queued too many retired CIDs",
+            ));
+        }
+        self.retire_cids.extend(seqs.map(|seq| (path_id, seq)));
+        Ok(())
+    }
+
     pub(super) fn is_empty(&self, streams: &StreamsState) -> bool {
         let Self {
             max_data,
@@ -700,7 +734,7 @@ impl Retransmits {
     }
 }
 
-impl ::std::ops::BitOrAssign for Retransmits {
+impl ::core::ops::BitOrAssign for Retransmits {
     fn bitor_assign(&mut self, rhs: Self) {
         let Self {
             max_data,
@@ -756,7 +790,7 @@ impl ::std::ops::BitOrAssign for Retransmits {
     }
 }
 
-impl ::std::ops::BitOrAssign<ThinRetransmits> for Retransmits {
+impl ::core::ops::BitOrAssign<ThinRetransmits> for Retransmits {
     fn bitor_assign(&mut self, rhs: ThinRetransmits) {
         let ThinRetransmits { retransmits } = rhs;
         if let Some(retransmits) = retransmits {
@@ -765,7 +799,7 @@ impl ::std::ops::BitOrAssign<ThinRetransmits> for Retransmits {
     }
 }
 
-impl ::std::iter::FromIterator<Self> for Retransmits {
+impl ::core::iter::FromIterator<Self> for Retransmits {
     fn from_iter<T>(iter: T) -> Self
     where
         T: IntoIterator<Item = Self>,
@@ -1074,13 +1108,23 @@ pub(super) struct SendableFrames {
     pub(super) acks: bool,
     /// Whether there is a CONNECTION_CLOSE to send, this is not ack-eliciting.
     pub(super) close: bool,
-    /// Whether there are any frames that must be sent on this specific space.
+    /// Whether there are any probing frames to send on this specific space.
+    ///
+    /// A space here in the sense of a QUIC Multipath packet number space: `Initial`,
+    /// `Handshake` and all `Data(PathId)` spaces.
+    ///
+    /// These frames are allowed to be sent on un-validated paths, e.g. PATH_CHALLENGE and
+    /// PATH_RESPONSE. These are ACK-eliciting.
+    ///
+    /// See [`Self::space_specific`] for frames that need to be sent on a validated space.
+    pub(super) probing_frames: bool,
+    /// Whether there are any frames that must be sent on this specific space if validated.
     ///
     /// A space here in the sense of a QUIC Multipath packet number space: `Initial`,
     /// `Handshake` and all `Data(PathId)` spaces.
     ///
     /// These are ack-eliciting. Some frames are scheduled per path, e.g. PING,
-    /// IMMEDIATE_ACK, PATH_CHALLENGE or PATH_RESPONSE.
+    /// IMMEDIATE_ACK. But also STREAM frames for streams that are sticky to a path.
     pub(super) space_specific: bool,
     /// Whether there are any other frames to send, these are ack-eliciting.
     pub(super) other: bool,
@@ -1092,6 +1136,7 @@ impl SendableFrames {
         Self {
             acks: false,
             close: false,
+            probing_frames: false,
             space_specific: false,
             other: false,
         }
@@ -1102,6 +1147,7 @@ impl SendableFrames {
         let Self {
             acks: _,
             close,
+            probing_frames,
             space_specific,
             other,
         } = *self;
@@ -1109,7 +1155,7 @@ impl SendableFrames {
             // No ack-eliciting frames are included with a CONNECTION_CLOSE, only acks.
             return false;
         }
-        space_specific || other
+        probing_frames || space_specific || other
     }
 
     /// Whether no data is sendable.
@@ -1117,24 +1163,27 @@ impl SendableFrames {
         let Self {
             acks,
             close,
+            probing_frames,
             space_specific,
             other,
         } = *self;
-        !acks && !close && !space_specific && !other
+        !acks && !close && !probing_frames && !space_specific && !other
     }
 }
 
-impl ::std::ops::BitOrAssign for SendableFrames {
+impl ::core::ops::BitOrAssign for SendableFrames {
     fn bitor_assign(&mut self, rhs: Self) {
         let Self {
             acks,
             close,
+            probing_frames,
             space_specific,
             other,
         } = rhs;
 
         self.acks |= acks;
         self.close |= close;
+        self.probing_frames |= probing_frames;
         self.space_specific |= space_specific;
         self.other |= other;
     }
@@ -1457,6 +1506,8 @@ const MAX_ACK_BLOCKS: usize = 64;
 
 #[cfg(test)]
 mod test {
+    use alloc::vec;
+
     use rand::Rng;
     use rand::seq::SliceRandom;
 
@@ -1626,7 +1677,10 @@ mod test {
             assert!(!dedup.insert(10));
             assert!(!dedup.insert(10 + gap + 1));
             // Packet 10 is within the 2049 window (highest - 10 = gap + 1 <= 2048).
-            assert!(dedup.insert(10), "packet 10 must be tracked as duplicate for gap={gap}");
+            assert!(
+                dedup.insert(10),
+                "packet 10 must be tracked as duplicate for gap={gap}"
+            );
             assert_eq!(
                 dedup.smallest_missing_in_interval(10, 10 + gap + 1),
                 Some(11),

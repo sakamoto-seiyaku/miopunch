@@ -16,7 +16,7 @@ use std::{
     str,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
@@ -25,7 +25,7 @@ use crate::runtime::{AsyncTimer, AsyncUdpSocket, TokioRuntime};
 use crate::{Duration, Instant};
 use bytes::Bytes;
 use proto::{
-    ConnectionError, FourTuple, PathId, PathStatus, RandomConnectionIdGenerator,
+    ConnectionError, FourTuple, PathId, PathStatus, RandomConnectionIdGenerator, StreamAffinity,
     crypto::rustls::QuicClientConfig,
 };
 use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -34,8 +34,8 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
 };
 use tokio::runtime::{Builder, Runtime};
+use tracing::instrument::Instrument as _;
 use tracing::{error_span, info, info_span};
-use tracing_futures::Instrument as _;
 use tracing_subscriber::EnvFilter;
 
 use super::{ClientConfig, Endpoint, EndpointConfig, RecvStream, SendStream, TransportConfig};
@@ -127,6 +127,37 @@ async fn close_endpoint() {
             panic!("unexpected success");
         }
     }
+}
+
+#[test]
+fn endpoint_shutdown_wakes_waiters() {
+    let runtime = rt_basic();
+    let (endpoint, _connecting) = {
+        let _guard = runtime.enter();
+        let endpoint = endpoint();
+        let connecting = endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap();
+        (endpoint, connecting)
+    };
+
+    // `wait_*` should never resolve on its own, because we never drive the connection.
+    // So it should only resolve because the endpoint driver was dropped.
+    let mut draining = pin!(endpoint.wait_all_draining());
+    let mut idle = pin!(endpoint.wait_idle());
+    let (draining_waker, draining_wakes) = new_count_waker();
+    let (idle_waker, idle_wakes) = new_count_waker();
+    let mut draining_cx = Context::from_waker(&draining_waker);
+    let mut idle_cx = Context::from_waker(&idle_waker);
+    assert!(draining.as_mut().poll(&mut draining_cx).is_pending());
+    assert!(idle.as_mut().poll(&mut idle_cx).is_pending());
+
+    drop(runtime);
+
+    assert!(draining_wakes.wakes() > 0, "draining waiter was not woken");
+    assert!(idle_wakes.wakes() > 0, "idle waiter was not woken");
+    assert!(draining.as_mut().poll(&mut draining_cx).is_ready());
+    assert!(idle.as_mut().poll(&mut idle_cx).is_ready());
 }
 
 #[test]
@@ -801,7 +832,9 @@ async fn bidi_control_reserve_preserves_zero_and_dynamic_application_capacity() 
     cfg.max_concurrent_bidi_streams(0u32.into());
     let endpoint = endpoint_with_config(cfg);
     let (client, server) = tokio::join!(
-        endpoint.connect(endpoint.local_addr().unwrap(), "localhost").unwrap(),
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
         async { endpoint.accept().await.unwrap().await },
     );
     let (client, server) = (client.unwrap(), server.unwrap());
@@ -810,7 +843,11 @@ async fn bidi_control_reserve_preserves_zero_and_dynamic_application_capacity() 
     server.enable_bi_control_reserve(); // Installation does not add another credit.
     let wait = Duration::from_millis(30);
     assert!(tokio::time::timeout(wait, client.open_bi()).await.is_err());
-    assert!(tokio::time::timeout(wait, client.open_bi_with_control_reserve()).await.is_err());
+    assert!(
+        tokio::time::timeout(wait, client.open_bi_with_control_reserve())
+            .await
+            .is_err()
+    );
 
     server.set_max_concurrent_bi_streams(1u32.into());
     let business = tokio::time::timeout(Duration::from_secs(2), async {
@@ -819,9 +856,15 @@ async fn bidi_control_reserve_preserves_zero_and_dynamic_application_capacity() 
         let (peer_send, mut peer_recv) = server.accept_bi().await.unwrap();
         peer_recv.read_exact(&mut [0; 4]).await.unwrap();
         (send, recv, peer_send, peer_recv)
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let mut next_business = std::pin::pin!(client.open_bi_with_control_reserve());
-    assert!(tokio::time::timeout(wait, &mut next_business).await.is_err());
+    assert!(
+        tokio::time::timeout(wait, &mut next_business)
+            .await
+            .is_err()
+    );
     for _ in 0..4 {
         tokio::time::timeout(Duration::from_secs(2), async {
             let (mut send, recv) = client.open_bi().await.unwrap();
@@ -829,8 +872,14 @@ async fn bidi_control_reserve_preserves_zero_and_dynamic_application_capacity() 
             let (peer_send, mut peer_recv) = server.accept_bi().await.unwrap();
             peer_recv.read_exact(&mut [0; 7]).await.unwrap();
             drop((send, recv, peer_send, peer_recv));
-        }).await.expect("control credit is replenished while a normal business stream remains held");
-        assert!(tokio::time::timeout(wait, &mut next_business).await.is_err());
+        })
+        .await
+        .expect("control credit is replenished while a normal business stream remains held");
+        assert!(
+            tokio::time::timeout(wait, &mut next_business)
+                .await
+                .is_err()
+        );
     }
 
     server.set_max_concurrent_bi_streams(0u32.into());
@@ -843,11 +892,20 @@ async fn bidi_control_reserve_preserves_zero_and_dynamic_application_capacity() 
         let (peer_send, mut peer_recv) = server.accept_bi().await.unwrap();
         peer_recv.read_exact(&mut [0; 4]).await.unwrap();
         drop((send, recv, peer_send, peer_recv));
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert!(tokio::time::timeout(wait, client.open_bi()).await.is_err());
-    assert!(tokio::time::timeout(wait, &mut next_business).await.is_err());
+    assert!(
+        tokio::time::timeout(wait, &mut next_business)
+            .await
+            .is_err()
+    );
     server.set_max_concurrent_bi_streams(1u32.into());
-    let resumed = tokio::time::timeout(Duration::from_secs(2), &mut next_business).await.unwrap().unwrap();
+    let resumed = tokio::time::timeout(Duration::from_secs(2), &mut next_business)
+        .await
+        .unwrap()
+        .unwrap();
     drop(resumed);
     client.close(0u32.into(), b"capacity test complete");
     endpoint.wait_idle().await;
@@ -860,16 +918,25 @@ async fn ordinary_bidi_credit_keeps_the_configured_limit() {
     cfg.max_concurrent_bidi_streams(1u32.into());
     let endpoint = endpoint_with_config(cfg);
     let (client, server) = tokio::join!(
-        endpoint.connect(endpoint.local_addr().unwrap(), "localhost").unwrap(),
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
         async { endpoint.accept().await.unwrap().await },
     );
     let (client, server) = (client.unwrap(), server.unwrap());
     let (mut send, recv) = client.open_bi().await.unwrap();
     send.write_all(b"held").await.unwrap();
     let peer = server.accept_bi().await.unwrap();
-    assert!(tokio::time::timeout(Duration::from_millis(30), client.open_bi()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), client.open_bi())
+            .await
+            .is_err()
+    );
     drop((send, recv, peer));
-    let next = tokio::time::timeout(Duration::from_secs(2), client.open_bi()).await.unwrap().unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(2), client.open_bi())
+        .await
+        .unwrap()
+        .unwrap();
     drop(next);
     client.close(0u32.into(), b"ordinary capacity test complete");
     endpoint.wait_idle().await;
@@ -1715,6 +1782,202 @@ async fn nat_traversal_wakes_connection_driver() -> TestResult {
     Ok(())
 }
 
+/// After switching from `StreamAffinity::Block` to any other `StreamAffinity`,
+/// the connection driver should be woken so that any buffered STREAM data is sent.
+/// Without a wake, the data sits pending until something else triggers packet
+/// assembly.
+///
+/// This test connects two endpoints and opens a uni stream with its affinity set
+/// to `StreamAffinity::Block`, writes and finishes it, and checks the server does
+/// not see the stream while the connection goes idle. It then unblocks the stream
+/// and checks that the server reads all of its data within 10s.
+#[tokio::test(start_paused = true)]
+async fn stream_affinity_wakes_connection_driver() -> TestResult {
+    let _logging = subscribe();
+    let factory = EndpointFactory::new();
+
+    let server = factory.endpoint("server");
+    let server_addr = server.local_addr().unwrap();
+
+    let client = factory.endpoint("client");
+    let (server_conn_tx, server_conn_rx) = tokio::sync::oneshot::channel();
+
+    let server_task = async move {
+        let conn = server.accept().await.unwrap().await.unwrap();
+        server_conn_tx.send(conn.clone()).unwrap();
+        conn.closed().await;
+    }
+    .instrument(info_span!("server"));
+
+    let client_task = async move {
+        let conn = client
+            .connect(server_addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+
+        let server_conn = server_conn_rx.await.unwrap();
+
+        // Buffer the stream's data and FIN while it is blocked, nothing is actually sent b/c the
+        // stream is blocked.
+        const MSG: &[u8] = b"blocked until woken";
+        let mut send = conn.open_uni().await.unwrap();
+        send.set_affinity(StreamAffinity::Block).unwrap();
+        send.write_all(MSG).await.unwrap();
+        send.finish().unwrap();
+
+        // Wait for the connection to become idle.
+        // The server should not see the blocked stream yet.
+        let accepted =
+            tokio::time::timeout(Duration::from_millis(100), server_conn.accept_uni()).await;
+        assert!(
+            accepted.is_err(),
+            "server should not see a stream whose affinity is Block"
+        );
+
+        // Unblocking requeues the stream's data.
+        send.set_affinity(StreamAffinity::Any).unwrap();
+
+        // The server should read the whole stream within 10s.
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut recv = server_conn.accept_uni().await.unwrap();
+            recv.read_to_end(usize::MAX).await.unwrap()
+        })
+        .await;
+        let Ok(received) = result else {
+            panic!(
+                "server should read the unblocked stream within 10s — \
+                 data likely stuck waiting for connection driver wake"
+            );
+        };
+        assert_eq!(received, MSG);
+
+        conn.close(0u8.into(), b"done");
+    }
+    .instrument(info_span!("client"));
+
+    tokio::join!(server_task, client_task);
+    Ok(())
+}
+
+/// A stream with `StreamAffinity::Sticky` sends its STREAM frames only on the pinned path.
+///
+/// Both paths are available, so it is the affinity and not the path status that decides
+/// which path carries the data.
+///
+/// The test sends one stream pinned to the first path, then one pinned to the second path.
+/// This is to ensure that the data was not sent on the first path as a fluke.
+#[tokio::test(start_paused = true)]
+async fn stream_affinity_pins_stream_to_path() -> TestResult {
+    let _logging = subscribe();
+    let factory = EndpointFactory::new();
+
+    let mut transport_config = TransportConfig::default();
+    transport_config.max_concurrent_multipath_paths(2);
+    let server = factory.endpoint_with_config("server", transport_config.clone());
+    let server_addr = server.local_addr().unwrap();
+
+    let client = factory.endpoint_with_config("client", transport_config);
+    let (server_conn_tx, server_conn_rx) = tokio::sync::oneshot::channel();
+
+    let server_task = async move {
+        let conn = server.accept().await.unwrap().await.unwrap();
+        server_conn_tx.send(conn.clone()).unwrap();
+        conn.closed().await;
+    }
+    .instrument(info_span!("server"));
+
+    let client_task = async move {
+        let conn = client
+            .connect(server_addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+
+        let server_conn = server_conn_rx.await.unwrap();
+
+        // Open a second path, retrying until remote CIDs are available
+        let path = loop {
+            match conn
+                .open_path(FourTuple::from_remote(server_addr), PathStatus::Available)
+                .await
+            {
+                Ok(path) => break path,
+                Err(proto::PathError::RemoteCidsExhausted) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(err) => panic!("Unexpected path error: {err:#}"),
+            }
+        };
+        let first = PathId::ZERO;
+        let second = path.id();
+        const MSG: &[u8] = b"stream affinity";
+
+        // Pin a stream to the first path.
+        let first_before = conn.path_stats(first).unwrap().frame_tx.stream;
+        let second_before = conn.path_stats(second).unwrap().frame_tx.stream;
+
+        let mut send = conn.open_uni().await.unwrap();
+        send.set_affinity(StreamAffinity::Sticky(first)).unwrap();
+        send.write_all(MSG).await.unwrap();
+        send.finish().unwrap();
+
+        let received = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut recv = server_conn.accept_uni().await.unwrap();
+            recv.read_to_end(usize::MAX).await.unwrap()
+        })
+        .await
+        .expect("server should read the stream pinned to the first path within 10s");
+        assert_eq!(received, MSG);
+
+        // Retransmits may add STREAM frames, but only on the pinned path.
+        assert!(
+            conn.path_stats(first).unwrap().frame_tx.stream > first_before,
+            "stream should use path {first}"
+        );
+        assert_eq!(
+            conn.path_stats(second).unwrap().frame_tx.stream,
+            second_before,
+            "stream should not use path {second}"
+        );
+
+        // Pin a new stream to the second path.
+        // If affinity were ignored and the data just went to whichever path the scheduler prefers,
+        // either this check or the one above would fail.
+        let first_before = conn.path_stats(first).unwrap().frame_tx.stream;
+        let second_before = conn.path_stats(second).unwrap().frame_tx.stream;
+
+        let mut send = conn.open_uni().await.unwrap();
+        send.set_affinity(StreamAffinity::Sticky(second)).unwrap();
+        send.write_all(MSG).await.unwrap();
+        send.finish().unwrap();
+
+        let received = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut recv = server_conn.accept_uni().await.unwrap();
+            recv.read_to_end(usize::MAX).await.unwrap()
+        })
+        .await
+        .expect("server should read the stream pinned to the second path within 10s");
+        assert_eq!(received, MSG);
+
+        assert!(
+            conn.path_stats(second).unwrap().frame_tx.stream > second_before,
+            "stream should use path {second}"
+        );
+        assert_eq!(
+            conn.path_stats(first).unwrap().frame_tx.stream,
+            first_before,
+            "stream should not use path {first}"
+        );
+
+        conn.close(0u8.into(), b"done");
+    }
+    .instrument(info_span!("client"));
+
+    tokio::join!(server_task, client_task);
+    Ok(())
+}
+
 #[tokio::test]
 async fn stream_drop_removes_blocked_reader() {
     let _guard = subscribe();
@@ -1857,6 +2120,84 @@ async fn recv_stream_cancel_read_to_end_then_ordered_read_is_closed() {
             send.write_all(b"hello").await.unwrap();
             ordered_read_done.wait().await;
         },
+    );
+}
+
+#[tokio::test]
+async fn read_to_end_limit_covers_data_read_out_of_order() {
+    let _guard = subscribe();
+    const BLOCK: [u8; 800] = [42; 800];
+    let factory = EndpointFactory::new();
+    let server = factory.endpoint("server");
+    let server_addr = server.local_addr().unwrap();
+    let mut transport_config = TransportConfig::default();
+    transport_config.mtu_discovery_config(None);
+    let client = factory.endpoint_with_config("client", transport_config);
+    let client_addr = client.local_addr().unwrap();
+
+    let proxy = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let is_holding = Arc::new(AtomicBool::new(false));
+    let blocks_seen = Arc::new(AtomicUsize::new(0));
+    tokio::spawn({
+        let is_holding = is_holding.clone();
+        let blocks_seen = blocks_seen.clone();
+        async move {
+            let mut buf = [0; 2048];
+            loop {
+                let (len, from) = proxy.recv_from(&mut buf).await.unwrap();
+                let to = if from == client_addr {
+                    server_addr
+                } else {
+                    client_addr
+                };
+                if from == client_addr
+                    && len > BLOCK.len()
+                    && is_holding.load(Ordering::Relaxed)
+                    && blocks_seen.fetch_add(1, Ordering::Relaxed) != 1
+                {
+                    continue;
+                }
+                proxy.send_to(&buf[..len], to).await.unwrap();
+            }
+        }
+    });
+
+    let (conn, server_conn) = tokio::join!(
+        async {
+            client
+                .connect(proxy_addr, "localhost")
+                .unwrap()
+                .await
+                .unwrap()
+        },
+        async { server.accept().await.unwrap().await.unwrap() },
+    );
+    let mut send = conn.open_uni().await.unwrap();
+    is_holding.store(true, Ordering::Relaxed);
+    send.write_all(&BLOCK).await.unwrap();
+    while blocks_seen.load(Ordering::Relaxed) == 0 {
+        tokio::task::yield_now().await;
+    }
+    send.write_all(&BLOCK).await.unwrap();
+    send.finish().unwrap();
+
+    let mut recv = server_conn.accept_uni().await.unwrap();
+    let mut fut = pin!(recv.read_to_end(BLOCK.len()));
+    let first_poll = fut.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    is_holding.store(false, Ordering::Relaxed);
+
+    let res = match first_poll {
+        Poll::Ready(res) => res,
+        Poll::Pending => tokio::time::timeout(Duration::from_secs(10), fut)
+            .await
+            .unwrap(),
+    };
+    assert_eq!(
+        res.map(|data| data.len()),
+        Err(crate::ReadToEndError::TooLong)
     );
 }
 

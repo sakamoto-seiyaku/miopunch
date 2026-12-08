@@ -120,11 +120,13 @@ use crate::{Endpoint, endpoint::EndpointError};
 #[cfg(not(wasm_browser))]
 pub mod dns;
 pub mod memory;
+mod metrics;
 pub mod pkarr;
 
 #[cfg(not(wasm_browser))]
 pub use dns::*;
 pub use memory::*;
+pub use metrics::{Metrics, ServiceLabels};
 pub use pkarr::*;
 
 /// Trait for structs that can be converted into [`AddressLookup`]s.
@@ -511,12 +513,19 @@ pub struct AddressLookupServices {
     /// Optional filter applied to all data before publishing to any service.
     addr_filter: Arc<RwLock<Option<AddrFilter>>>,
     resource_policy: crate::endpoint::RelayResourcePolicy,
+    /// Metrics for lookup outcomes.
+    metrics: Arc<Metrics>,
 }
 
 impl AddressLookupServices {
-    pub(crate) fn with_resource_policy(policy: crate::endpoint::RelayResourcePolicy) -> Self {
+    /// Creates a registry with the endpoint's resource policy and metrics.
+    pub(crate) fn with_resource_policy_and_metrics(
+        policy: crate::endpoint::RelayResourcePolicy,
+        metrics: Arc<Metrics>,
+    ) -> Self {
         Self {
             resource_policy: policy,
+            metrics,
             ..Self::default()
         }
     }
@@ -634,15 +643,16 @@ impl AddressLookupServices {
         &self,
         endpoint_id: EndpointId,
     ) -> impl Stream<Item = Result<Result<Item, Error>, AddressLookupFailed>> + use<> {
+        self.metrics.lookups.inc();
         let services = self.services.read().expect("poisoned");
         if services.is_empty() {
-            AddressLookupStream::empty()
+            AddressLookupStream::empty(self.metrics.clone())
         } else {
             let streams = services
                 .iter()
                 .filter(|service| self.allows(service.as_ref()))
                 .filter_map(|service| service.resolve(endpoint_id));
-            AddressLookupStream::new(streams)
+            AddressLookupStream::new(streams, self.metrics.clone())
         }
     }
 }
@@ -665,24 +675,30 @@ struct AddressLookupStream {
     errors: Vec<Error>,
     did_emit: bool,
     closed: bool,
+    metrics: Arc<Metrics>,
 }
 
 impl AddressLookupStream {
-    fn empty() -> Self {
+    fn empty(metrics: Arc<Metrics>) -> Self {
         Self {
             streams: None,
             errors: Vec::new(),
             did_emit: false,
             closed: false,
+            metrics,
         }
     }
 
-    fn new(streams: impl Iterator<Item = BoxStream<Result<Item, Error>>>) -> Self {
+    fn new(
+        streams: impl Iterator<Item = BoxStream<Result<Item, Error>>>,
+        metrics: Arc<Metrics>,
+    ) -> Self {
         Self {
             streams: Some(MergeBounded::from_iter(streams)),
             errors: Vec::new(),
             did_emit: false,
             closed: false,
+            metrics,
         }
     }
 }
@@ -702,22 +718,32 @@ impl Stream for AddressLookupStream {
             Some(inner) => inner,
             None => {
                 this.closed = true;
+                this.metrics.lookups_failed.inc();
                 return Poll::Ready(Some(Err(e!(AddressLookupFailed::NoServiceConfigured))));
             }
         };
         let item = match ready!(Pin::new(&mut inner).poll_next(cx)) {
             Some(Ok(item)) => {
                 this.did_emit = true;
+                this.metrics
+                    .service_results
+                    .get_or_create(&ServiceLabels::new(item.provenance()))
+                    .inc();
                 Some(Ok(Ok(item)))
             }
             Some(Err(error)) => {
                 debug!("address lookup error: {error:#}");
+                this.metrics
+                    .service_errors
+                    .get_or_create(&ServiceLabels::new(error.provenance))
+                    .inc();
                 this.errors.push(error.clone());
                 Some(Ok(Err(error)))
             }
             None => {
                 this.closed = true;
                 if !this.did_emit {
+                    this.metrics.lookups_failed.inc();
                     let errors = std::mem::take(&mut this.errors);
                     Some(Err(e!(AddressLookupFailed::NoResults { errors })))
                 } else {
@@ -750,6 +776,25 @@ mod tests {
         Endpoint,
         endpoint::{ConnectOptions, IdleTimeout, QuicTransportConfig, presets},
     };
+
+    #[cfg(feature = "metrics")]
+    #[tokio::test]
+    async fn endpoint_lookup_updates_endpoint_metrics() -> Result {
+        let endpoint = Endpoint::bind(presets::Minimal).await?;
+        let metrics = &endpoint.metrics().address_lookup;
+        assert_eq!(metrics.lookups.get(), 0);
+        assert_eq!(metrics.lookups_failed.get(), 0);
+
+        let lookup = endpoint
+            .address_lookup()?
+            .resolve(SecretKey::generate().public());
+        assert_eq!(metrics.lookups.get(), 1);
+        assert!(Box::pin(lookup).next().await.unwrap().is_err());
+        assert_eq!(metrics.lookups_failed.get(), 1);
+
+        endpoint.close().await;
+        Ok(())
+    }
 
     type InfoStore = HashMap<EndpointId, (EndpointData, u64)>;
 
@@ -1218,6 +1263,59 @@ mod tests {
             [TransportAddr::Ip("240.0.0.1:1000".parse().unwrap())],
         );
         let _conn = ep2.connect(ep1_wrong_addr, TEST_ALPN).await?;
+        Ok(())
+    }
+
+    /// Lookup outcomes are counted per service.
+    #[tokio::test]
+    #[traced_test]
+    async fn address_lookup_metrics() -> Result {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+        let endpoint_id = SecretKey::from_bytes(&rng.random()).public();
+
+        // One succeeding and one failing service.
+        let succeeding = MemoryLookup::with_provenance("static-test");
+        let data = EndpointData::from_iter([TransportAddr::Ip("127.0.0.1:1".parse().unwrap())]);
+        succeeding.add_endpoint_info(EndpointInfo::from_parts(endpoint_id, data));
+        let services = AddressLookupServices::default();
+        services.add(succeeding);
+        services.add(FailingAddressLookup {
+            delay: Duration::from_millis(10),
+        });
+        let _results: Vec<_> = services.resolve(endpoint_id).collect().await;
+
+        let metrics = &services.metrics;
+        assert_eq!(metrics.lookups.get(), 1);
+        assert_eq!(metrics.lookups_failed.get(), 0);
+        assert_eq!(
+            metrics
+                .service_results
+                .get(&ServiceLabels::new("static-test"))
+                .map(|counter| counter.get()),
+            Some(1)
+        );
+        assert_eq!(
+            metrics
+                .service_errors
+                .get(&ServiceLabels::new("failing-test"))
+                .map(|counter| counter.get()),
+            Some(1)
+        );
+
+        // Only failing services: the lookup itself is counted as failed.
+        let services = AddressLookupServices::default();
+        services.add(FailingAddressLookup {
+            delay: Duration::from_millis(10),
+        });
+        let _results: Vec<_> = services.resolve(endpoint_id).collect().await;
+        assert_eq!(services.metrics.lookups_failed.get(), 1);
+
+        // No services configured: also counted as failed.
+        let services = AddressLookupServices::default();
+        let _results: Vec<_> = services.resolve(endpoint_id).collect().await;
+        assert_eq!(services.metrics.lookups.get(), 1);
+        assert_eq!(services.metrics.lookups_failed.get(), 1);
+
         Ok(())
     }
 

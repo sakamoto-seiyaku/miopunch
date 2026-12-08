@@ -40,7 +40,11 @@ iroh_endpoint = [
 ]
 iroh_mdns = [
   "iroh_endpoint",
-  "dep:iroh-mdns-address-lookup",
+  "dep:data-encoding",
+  "dep:n0-future",
+  "dep:n0-watcher",
+  "dep:netwatch",
+  "dep:swarm-discovery",
 ]
 discovery = [
   "address_book",
@@ -72,10 +76,9 @@ test_utils = [
 futures-channel = { workspace = true }
 futures-util = { workspace = true, default-features = true }
 hex =  { workspace = true }
-iroh = { version = "1.0.3", default-features = false, features = ["tls-ring"], optional = true }
-iroh-base = { version = "1.0.3", features = ["key"] }
+iroh = { version = "1.6.0", default-features = false, features = ["tls-ring"], optional = true }
+iroh-base = { version = "1.6.0", features = ["key"] }
 iroh-gossip = { version = "0.101.0", optional = true }
-iroh-mdns-address-lookup = { version = "0.5.0", optional = true }
 p2panda-core = { workspace = true, default-features = true }
 p2panda-discovery = { workspace = true, default-features = true, optional = true }
 p2panda-store = { workspace = true }
@@ -91,6 +94,13 @@ tokio-stream = { workspace = true, features = ["sync"] }
 tokio-util = { version = "0.7.16", features = ["codec", "compat"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+data-encoding = { version = "2.11.1", optional = true }
+n0-future = { workspace = true, optional = true }
+n0-watcher = { workspace = true, optional = true }
+netwatch = { version = "=0.20.3", optional = true }
+swarm-discovery = { version = "=0.6.6", optional = true }
 
 [dev-dependencies]
 clap = { version = "4.5.54", features = ["derive"] }

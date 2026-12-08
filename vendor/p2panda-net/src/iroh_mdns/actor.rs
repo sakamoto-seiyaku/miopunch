@@ -2,7 +2,6 @@
 
 use futures_util::StreamExt;
 use iroh::address_lookup::{AddressLookup, EndpointData, UserData};
-use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use ractor::thread_local::ThreadLocalActor;
 use ractor::{ActorProcessingErr, ActorRef};
 use tokio::task::JoinHandle;
@@ -14,6 +13,7 @@ use crate::addrs::{AuthenticatedTransportInfo, NodeInfo, NodeTransportInfo, Tran
 use crate::iroh_endpoint::Endpoint;
 use crate::iroh_endpoint::user_data::UserDataTransportInfo;
 use crate::iroh_mdns::MdnsDiscoveryMode;
+use crate::mdns_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use crate::utils::{from_verifying_key, to_verifying_key};
 
 const MDNS_SERVICE_NAME: &str = "p2pandav1";

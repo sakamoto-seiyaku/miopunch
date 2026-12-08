@@ -237,21 +237,23 @@ impl ConnectionRouting {
                         })
                 })
         });
-        let standby_recycle_direct_custom = conn_state.member_paths.as_ref().is_some_and(|member| {
-            !member.policy.business_active()
-                && !member.policy.has_concurrent_business().unwrap_or(false)
-                && member.standby_recycle_ready(now)
-                && selected_binding.is_some_and(|binding| binding.is_ip())
-                && selected_for_conn.is_some_and(|id| {
-                    !conn_state.suspect_paths.contains_key(&id)
-                        && conn
-                            .path_stats(id)
-                            .is_some_and(|stats| member.has_current_ack(id, &stats))
-                })
-        });
+        let standby_recycle_direct_custom =
+            conn_state.member_paths.as_ref().is_some_and(|member| {
+                !member.policy.business_active()
+                    && !member.policy.has_concurrent_business().unwrap_or(false)
+                    && member.standby_recycle_ready(now)
+                    && selected_binding.is_some_and(|binding| binding.is_ip())
+                    && selected_for_conn.is_some_and(|id| {
+                        !conn_state.suspect_paths.contains_key(&id)
+                            && conn
+                                .path_stats(id)
+                                .is_some_and(|stats| member.has_current_ack(id, &stats))
+                    })
+            });
         let return_business_to_relay = conn_state.member_paths.as_ref().is_some_and(|member| {
             selected_binding.is_some_and(|binding| {
-                binding.is_relay() || matches!(binding.remote(), transports::Addr::Custom(remote)
+                binding.is_relay()
+                    || matches!(binding.remote(), transports::Addr::Custom(remote)
                     if member.policy.acked_custom_transports[1] == Some(remote.id()))
             })
         });
@@ -279,8 +281,13 @@ impl ConnectionRouting {
             let (origin, new_split) = if let Some(member) = &conn_state.member_paths
                 && let Some(concurrent) = member.policy.has_concurrent_business()
             {
-                let ready = conn_state.direct_path_health(conn, member, interfaces).ready;
-                let member = conn_state.member_paths.as_mut().expect("checked member paths");
+                let ready = conn_state
+                    .direct_path_health(conn, member, interfaces)
+                    .ready;
+                let member = conn_state
+                    .member_paths
+                    .as_mut()
+                    .expect("checked member paths");
                 let sending_direct = selected_for_conn.is_some_and(|id| ready.contains(&id));
                 if !sending_direct {
                     // Comparable direct backups must not carry business while
@@ -297,7 +304,13 @@ impl ConnectionRouting {
                 );
                 let origin = split
                     .map(|(original, _)| original)
-                    .or_else(|| member.direct_split.pending.as_ref().map(|pending| pending.original))
+                    .or_else(|| {
+                        member
+                            .direct_split
+                            .pending
+                            .as_ref()
+                            .map(|pending| pending.original)
+                    })
                     .or(selected_for_conn);
                 (origin, split)
             } else {
@@ -488,7 +501,15 @@ mod direct_split_tests {
         let occupied_p0 = |id: PathId| id == p0;
         let fresh_ack = |_id: PathId, _since: Instant| true;
         assert_eq!(
-            split.update_with(Some(p0), &[p0, p1], true, true, (t0, interval), occupied_p0, fresh_ack),
+            split.update_with(
+                Some(p0),
+                &[p0, p1],
+                true,
+                true,
+                (t0, interval),
+                occupied_p0,
+                fresh_ack
+            ),
             None
         );
         assert_eq!(

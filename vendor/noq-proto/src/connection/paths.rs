@@ -1,9 +1,10 @@
-use std::{
+use alloc::{boxed::Box, vec::Vec};
+use core::{
     cmp,
     net::{IpAddr, SocketAddr},
 };
 
-use identity_hash::IntMap;
+use identity_hash::IdentityHashable;
 use thiserror::Error;
 use tracing::{debug, trace};
 
@@ -14,7 +15,7 @@ use super::{
     spaces::{PacketNumberSpace, SentPacket},
 };
 use crate::{
-    ConnectionId, Duration, FourTuple, Instant, TIMER_GRANULARITY, TransportConfig,
+    ConnectionId, Duration, FourTuple, Instant, IntMap, TIMER_GRANULARITY, TransportConfig,
     TransportErrorCode, VarInt,
     coding::{self, Decodable, Encodable},
     congestion,
@@ -30,8 +31,8 @@ use qlog::events::quic::RecoveryMetricsUpdated;
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Default)]
 pub struct PathId(pub(crate) u32);
 
-impl std::hash::Hash for PathId {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+impl core::hash::Hash for PathId {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         state.write_u32(self.0);
     }
 }
@@ -89,8 +90,8 @@ impl PathId {
     }
 }
 
-impl std::fmt::Display for PathId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for PathId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.0.fmt(f)
     }
 }
@@ -98,6 +99,20 @@ impl std::fmt::Display for PathId {
 impl<T: Into<u32>> From<T> for PathId {
     fn from(source: T) -> Self {
         Self(source.into())
+    }
+}
+
+/// An internal map key that uses identity hashing for [`PathId`].
+///
+/// Keeps [`IdentityHashable`] out of the public [`PathId`] API.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Default)]
+pub(crate) struct PathIdKey(pub(crate) PathId);
+
+impl IdentityHashable for PathIdKey {}
+
+impl core::hash::Hash for PathIdKey {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        state.write_u32(self.0.0);
     }
 }
 
@@ -574,7 +589,7 @@ impl PathData {
                 // the path as validated though, because for a change in local_ip only we do
                 // not need to re-validate the path.
                 let sent_instant = info.sent_instant;
-                if !std::mem::replace(&mut self.validated, true) {
+                if !core::mem::replace(&mut self.validated, true) {
                     trace!("new path validated");
                 }
                 // Clear any other on-path sent challenges and stop sending new ones.
@@ -948,10 +963,15 @@ impl PathResponses {
         }
     }
 
-    pub(crate) fn off_path_responses(&self, network_path: FourTuple) -> impl DoubleEndedIterator<Item = (u64, FourTuple)> + '_ {
+    pub(crate) fn off_path_responses(
+        &self,
+        network_path: FourTuple,
+    ) -> impl DoubleEndedIterator<Item = (u64, FourTuple)> + '_ {
         // A blocked off-path response must not hide responses for another
         // physical exit or address family in this bounded queue.
-        self.pending.iter().filter(move |response| response.network_path != network_path)
+        self.pending
+            .iter()
+            .filter(move |response| response.network_path != network_path)
             .map(|response| (response.token, response.network_path))
     }
 
@@ -970,13 +990,18 @@ impl PathResponses {
     }
 
     pub(crate) fn pop_on_path(&mut self, network_path: FourTuple) -> Option<u64> {
-        let index = self.pending.iter().rposition(|response| response.network_path == network_path)?;
+        let index = self
+            .pending
+            .iter()
+            .rposition(|response| response.network_path == network_path)?;
         Some(self.pending.remove(index).token)
     }
 
     /// Whether the next [`Self::pop_on_path`] will return something to send.
     pub(crate) fn has_pending_on_path(&self, network_path: FourTuple) -> bool {
-        self.pending.iter().any(|response| response.network_path == network_path)
+        self.pending
+            .iter()
+            .any(|response| response.network_path == network_path)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -1080,7 +1105,7 @@ impl PathStatusState {
 
         self.local_announced = true;
         self.local_seq = self.local_seq.saturating_add(1u8);
-        Some(std::mem::replace(&mut self.local_status, status))
+        Some(core::mem::replace(&mut self.local_status, status))
     }
 
     pub(crate) fn seq(&self) -> VarInt {
@@ -1096,20 +1121,38 @@ mod path_status_state_tests {
     fn initial_available_announces_once_and_remote_ignores_stale_seq() {
         let mut state = PathStatusState::default();
         // First explicit announcement of initial Available must transmit once, then stay idempotent.
-        assert_eq!(state.local_update(PathStatus::Available), Some(PathStatus::Available));
+        assert_eq!(
+            state.local_update(PathStatus::Available),
+            Some(PathStatus::Available)
+        );
         assert_eq!(state.local_update(PathStatus::Available), None);
 
         // Remote updates must strictly advance sequence number; stale/duplicate seq is ignored.
         assert!(state.remote_update(PathStatus::Available, VarInt::from_u32(1)));
-        assert_eq!(state.remote_status, Some((VarInt::from_u32(1), PathStatus::Available)));
+        assert_eq!(
+            state.remote_status,
+            Some((VarInt::from_u32(1), PathStatus::Available))
+        );
         assert!(!state.remote_update(PathStatus::Backup, VarInt::from_u32(1)));
-        assert_eq!(state.remote_status, Some((VarInt::from_u32(1), PathStatus::Available)));
+        assert_eq!(
+            state.remote_status,
+            Some((VarInt::from_u32(1), PathStatus::Available))
+        );
         assert!(!state.remote_update(PathStatus::Backup, VarInt::from_u32(0)));
-        assert_eq!(state.remote_status, Some((VarInt::from_u32(1), PathStatus::Available)));
+        assert_eq!(
+            state.remote_status,
+            Some((VarInt::from_u32(1), PathStatus::Available))
+        );
         assert!(state.remote_update(PathStatus::Backup, VarInt::from_u32(2)));
-        assert_eq!(state.remote_status, Some((VarInt::from_u32(2), PathStatus::Backup)));
+        assert_eq!(
+            state.remote_status,
+            Some((VarInt::from_u32(2), PathStatus::Backup))
+        );
         assert!(!state.remote_update(PathStatus::Available, VarInt::from_u32(1)));
-        assert_eq!(state.remote_status, Some((VarInt::from_u32(2), PathStatus::Backup)));
+        assert_eq!(
+            state.remote_status,
+            Some((VarInt::from_u32(2), PathStatus::Backup))
+        );
     }
 }
 
@@ -1280,7 +1323,7 @@ impl PathRetransmits {
     }
 }
 
-impl std::ops::BitOrAssign for PathRetransmits {
+impl core::ops::BitOrAssign for PathRetransmits {
     fn bitor_assign(&mut self, rhs: Self) {
         let Self { observed_address } = rhs;
         self.observed_address |= observed_address;
@@ -1303,15 +1346,23 @@ mod tests {
         responses.push(now, 2, 22, ipv6);
         responses.push(now, 3, 33, blocked);
         assert!(responses.has_fresh_off_path(healthy, now, budget, |candidate| candidate == ipv6));
-        assert!(!responses.has_fresh_off_path(healthy, now, budget, |candidate| candidate == healthy));
+        assert!(
+            !responses.has_fresh_off_path(healthy, now, budget, |candidate| candidate == healthy)
+        );
         assert!(!responses.has_fresh_off_path(healthy, now + budget, budget, |_| true));
         assert!(responses.has_pending_on_path(healthy));
         assert_eq!(responses.pop_on_path(healthy), Some(11));
-        let allowed = responses.off_path_responses(healthy).rev()
-            .find(|(_, tuple)| tuple.remote.ip().is_ipv6()).unwrap();
+        let allowed = responses
+            .off_path_responses(healthy)
+            .rev()
+            .find(|(_, tuple)| tuple.remote.ip().is_ipv6())
+            .unwrap();
         assert_eq!(allowed, (22, ipv6));
         assert_eq!(responses.pop_on_path(allowed.1), Some(22));
-        assert_eq!(responses.off_path_responses(healthy).collect::<Vec<_>>(), [(33, blocked)]);
+        assert_eq!(
+            responses.off_path_responses(healthy).collect::<Vec<_>>(),
+            [(33, blocked)]
+        );
         assert_eq!(responses.pop_on_path(blocked), Some(33));
         assert!(responses.is_empty());
     }

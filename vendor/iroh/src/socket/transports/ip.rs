@@ -247,7 +247,7 @@ impl IpTransport {
     }
 
     pub(super) fn max_transmit_segments(&self) -> NonZeroUsize {
-        self.socket.max_gso_segments()
+        self.create_sender().max_transmit_segments()
     }
 
     pub(super) fn max_receive_segments(&self) -> NonZeroUsize {
@@ -287,7 +287,9 @@ pub(super) struct IpNetworkChangeSender {
 }
 
 impl IpNetworkChangeSender {
-    pub(super) fn is_ipv6(&self) -> bool { self.local_addr.get().is_ipv6() }
+    pub(super) fn is_ipv6(&self) -> bool {
+        self.local_addr.get().is_ipv6()
+    }
     pub(super) fn rebind(&self) -> io::Result<()> {
         let old_addr = self.local_addr.get();
         self.socket.rebind()?;
@@ -314,6 +316,10 @@ pub(super) struct IpSender {
 }
 
 impl IpSender {
+    pub(super) fn max_transmit_segments(&self) -> NonZeroUsize {
+        self.sender.max_transmit_segments()
+    }
+
     pub(super) fn is_valid_send_addr(&self, src: Option<IpAddr>, dst: &SocketAddr) -> bool {
         self.config.is_valid_send_addr(src, *dst)
     }
@@ -438,7 +444,7 @@ impl IpTransportsSender {
                     .and_then(|index| senders.get(index))
                     .filter(|sender| sender.is_valid_default_addr(source, &remote))
             })
-            .map_or(NonZeroUsize::MIN, |sender| sender.socket.max_gso_segments())
+            .map_or(NonZeroUsize::MIN, IpSender::max_transmit_segments)
     }
 
     pub(super) fn local_addr_for(
@@ -460,6 +466,14 @@ impl IpTransportsSender {
                     .filter(|sender| sender.is_valid_default_addr(source, &remote))
             })
             .and_then(|sender| sender.socket.local_addr().ok())
+    }
+
+    pub(super) fn max_transmit_segments(&self) -> Option<NonZeroUsize> {
+        self.v4
+            .iter()
+            .chain(&self.v6)
+            .map(IpSender::max_transmit_segments)
+            .min()
     }
 
     pub(super) fn v4_iter_mut(&mut self) -> impl Iterator<Item = &mut IpSender> {

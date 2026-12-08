@@ -318,17 +318,19 @@ impl EndpointInner {
         let (configured, network_validity, submission) = if let Some(reserved) = reserved {
             reserved
         } else {
-            let observers: Vec<_> = stun.iter()
+            let observers: Vec<_> = stun
+                .iter()
                 .map(|url| ((*url).clone(), 3478))
                 .chain(relays.iter().map(|relay| {
                     let port = relay.quic.as_ref().map_or(7842, |quic| quic.port);
                     (relay.url.clone(), port)
                 }))
                 .collect();
-            let (binding, destination) = crate::endpoint::member_fusion::physical::observer_binding(
-                self, family, observers, None, deadline,
-            )
-            .await?;
+            let (binding, destination) =
+                crate::endpoint::member_fusion::physical::observer_binding(
+                    self, family, observers, None, deadline,
+                )
+                .await?;
             let validity = self.binding_route_generation(binding, destination)?;
             (binding, validity, transports::QadSubmission::new(|| {}))
         };

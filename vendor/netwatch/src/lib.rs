@@ -1,5 +1,6 @@
 //! Networking related utilities
 
+mod address_scope;
 pub mod interfaces;
 pub mod ip;
 mod ip_family;
@@ -10,4 +11,4 @@ mod udp;
 pub use self::interfaces::AddressScope;
 pub use self::ip_family::IpFamily;
 #[cfg(not(wasm_browser))]
-pub use self::udp::{UdpSender, UdpSocket};
+pub use self::udp::{BindOptions, SocketRef, UdpSender, UdpSocket};

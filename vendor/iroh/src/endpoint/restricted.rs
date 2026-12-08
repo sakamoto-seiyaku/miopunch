@@ -308,12 +308,13 @@ pub struct RestrictedBuilder {
 
 impl RestrictedBuilder {
     pub(super) fn new(mut inner: Builder) -> Self {
-        if let Some(allowed) = inner.restricted_data_custom_transports.clone() {
+        if let Some(allowed) = inner.miocube.restricted_data_custom_transports.clone() {
             let policy = inner
+                .miocube
                 .admission
                 .take()
                 .expect("restricted admission selected");
-            inner.admission = Some(Arc::new(CustomDataLimit {
+            inner.miocube.admission = Some(Arc::new(CustomDataLimit {
                 inner: policy,
                 allowed,
             }));
@@ -336,7 +337,7 @@ impl RestrictedBuilder {
 
     /// Bind an endpoint which exposes only restricted establishment entry points.
     pub async fn bind(self) -> Result<RestrictedEndpoint, BindError> {
-        if self.inner.admission.is_none() || self.admission_timeout.is_zero() {
+        if self.inner.miocube.admission.is_none() || self.admission_timeout.is_zero() {
             return Err(e!(BindError::InvalidAdmissionConfig));
         }
         let inner = self.inner.bind().await?;
@@ -372,6 +373,7 @@ impl RestrictedBuilder {
     ) -> Result<(RestrictedEndpoint, super::MemberFusionEndpoint), BindError> {
         let fallback = self
             .inner
+            .miocube
             .admission
             .take()
             .expect("restricted admission selected");
@@ -379,12 +381,12 @@ impl RestrictedBuilder {
             alpn,
             admission,
             fallback,
-            self.inner.restricted_data_custom_transports.take(),
-            self.inner.member_standby_recycle_grace.take(),
+            self.inner.miocube.restricted_data_custom_transports.take(),
+            self.inner.miocube.member_standby_recycle_grace.take(),
             retention,
             self.admission_timeout,
         );
-        self.inner.admission = Some(policy);
+        self.inner.miocube.admission = Some(policy);
         self.inner.alpn_protocols.push(alpn.to_vec());
         let setup = self.admission_timeout;
         let endpoint = self.bind().await?;

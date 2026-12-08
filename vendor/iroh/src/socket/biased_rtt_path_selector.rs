@@ -201,10 +201,12 @@ impl BiasedRttPathSelector {
         };
 
         direct_paths.sort_unstable_by_key(|(id, key)| (*key, *id));
-        selection.stream_paths.extend(direct_paths.into_iter().filter_map(|(id, key)| {
-            (key.0 == best_tier && key.1 < best_biased + RTT_SWITCHING_MIN.as_nanos() as i128)
-                .then_some(id)
-        }));
+        selection
+            .stream_paths
+            .extend(direct_paths.into_iter().filter_map(|(id, key)| {
+                (key.0 == best_tier && key.1 < best_biased + RTT_SWITCHING_MIN.as_nanos() as i128)
+                    .then_some(id)
+            }));
 
         // If we have no current path or no data for it, switch to the best.
         let Some((current_tier, current_biased)) = current_key else {

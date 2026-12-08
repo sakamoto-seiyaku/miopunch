@@ -9,10 +9,8 @@
 
 use std::net::IpAddr;
 
-use super::{
-    Interface, InterfaceKind, IpNet, Ipv6AddrFlags, State, build_local_addresses,
-    is_virtual_bridge_interface_name,
-};
+use super::{Interface, InterfaceKind, IpNet, Ipv6AddrFlags, State};
+use crate::address_scope::{build_local_addresses, is_virtual_bridge_interface_name};
 use crate::ip::LocalAddresses;
 
 /// Converts netdev's IPv6 address flags into our mirrored [`Ipv6AddrFlags`].
@@ -77,8 +75,7 @@ fn to_interface(iface: netdev::Interface) -> Interface {
                 &iface.name,
                 friendly_name.as_deref(),
                 description.as_deref(),
-            ))
-    {
+            )) {
         InterfaceKind::Tunnel
     } else if iface.if_type == netdev::interface::types::InterfaceType::Bridge {
         InterfaceKind::VirtualBridge

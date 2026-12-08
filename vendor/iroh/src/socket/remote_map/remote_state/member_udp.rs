@@ -76,9 +76,7 @@ impl ProbeConditions<'_> {
         if self.is_private_lan(addr) && !self.direct.good_private_lan_udp {
             return true;
         }
-        self.adding_direct
-            || !self.direct.healthy_tcp
-            || self.refresh[usize::from(addr.is_ipv6())]
+        self.adding_direct || !self.direct.healthy_tcp || self.refresh[usize::from(addr.is_ipv6())]
     }
 }
 
@@ -172,9 +170,7 @@ impl MemberUdpProbes {
                 .iter()
                 .copied()
                 .filter(|addr| {
-                    addr.is_ipv6() == ipv6
-                        && update.is_private_lan(addr)
-                        && update.can_probe(addr)
+                    addr.is_ipv6() == ipv6 && update.is_private_lan(addr) && update.can_probe(addr)
                 })
                 .collect();
             if local_private.is_empty() {
@@ -223,7 +219,9 @@ impl MemberUdpProbes {
             // On the server a new REACH_OUT is itself a request to probe.
             let peer_refresh = !family.refresh_peers.is_empty()
                 && !advertised.is_some_and(|addresses| {
-                    addresses.iter().any(|addr| in_family(addr) && verified.contains(addr))
+                    addresses
+                        .iter()
+                        .any(|addr| in_family(addr) && verified.contains(addr))
                 });
             (family.network_refresh || peer_refresh) && local.iter().any(in_family)
         })
@@ -293,14 +291,12 @@ impl MemberUdpProbes {
             self.additional_direct = None;
         }
         let mut ordered_known: Vec<SocketAddr> = known.iter().copied().collect();
-        ordered_known.sort_by_key(|addr| {
-            socket_addr_scope_rank(*addr, update.interfaces, update.peer_ip)
-        });
+        ordered_known
+            .sort_by_key(|addr| socket_addr_scope_rank(*addr, update.interfaces, update.peer_ip));
 
         let mut ordered_explicit: Vec<SocketAddr> = explicit.iter().copied().collect();
-        ordered_explicit.sort_by_key(|addr| {
-            socket_addr_scope_rank(*addr, update.interfaces, update.peer_ip)
-        });
+        ordered_explicit
+            .sort_by_key(|addr| socket_addr_scope_rank(*addr, update.interfaces, update.peer_ip));
 
         let additional = if balancing {
             self.additional_direct.or_else(|| {
@@ -457,7 +453,8 @@ impl MemberUdpProbes {
         let needs_private_lan_exchange = !update.direct.good_private_lan_udp
             && (!remote_candidates.is_subset(verified)
                 || (only_private_lan
-                    && last.is_none_or(|last| !local_candidates.is_subset(&last.local_candidates))));
+                    && last
+                        .is_none_or(|last| !local_candidates.is_subset(&last.local_candidates))));
 
         if self.recently_probed(ipv6, update.now, |addr| {
             update.can_probe(addr) && (!only_private_lan || update.is_private_lan(addr))
@@ -552,8 +549,8 @@ fn member_candidate_window(
 #[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
 #[doc(hidden)]
 pub fn verify_private_lan_anti_starvation_invariants() {
-    use std::net::{Ipv4Addr, SocketAddrV4};
     use netwatch::interfaces::{Interface, InterfaceKind, InterfaceSpec, IpNet, Ipv4Net};
+    use std::net::{Ipv4Addr, SocketAddrV4};
 
     fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddr {
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), port))
@@ -575,7 +572,9 @@ pub fn verify_private_lan_anti_starvation_invariants() {
                 description: Some("WireGuard Tunnel".to_string()),
                 index: 9,
                 is_up: true,
-                addrs: vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(10, 9, 0, 1), 24).unwrap())],
+                addrs: vec![IpNet::V4(
+                    Ipv4Net::new(Ipv4Addr::new(10, 9, 0, 1), 24).unwrap(),
+                )],
                 kind: InterfaceKind::Tunnel,
                 ..Default::default()
             }),
@@ -583,7 +582,9 @@ pub fn verify_private_lan_anti_starvation_invariants() {
                 name: "docker0".to_string(),
                 index: 5,
                 is_up: true,
-                addrs: vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(172, 17, 0, 1), 16).unwrap())],
+                addrs: vec![IpNet::V4(
+                    Ipv4Net::new(Ipv4Addr::new(172, 17, 0, 1), 16).unwrap(),
+                )],
                 kind: InterfaceKind::VirtualBridge,
                 ..Default::default()
             }),
@@ -591,7 +592,9 @@ pub fn verify_private_lan_anti_starvation_invariants() {
                 name: "eth0".to_string(),
                 index: 2,
                 is_up: true,
-                addrs: vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 10), 24).unwrap())],
+                addrs: vec![IpNet::V4(
+                    Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 10), 24).unwrap(),
+                )],
                 kind: InterfaceKind::Regular,
                 is_default_route: true,
                 ..Default::default()
@@ -709,14 +712,10 @@ pub fn verify_private_lan_anti_starvation_invariants() {
             probes_ov.pending_private_lan_families(&srv_in, &cond_overlay),
             [true, false]
         );
-        let server_ads = probes_ov.server_advertisements(
-            local_all.clone(),
-            &[local_overlay],
-            &cond_overlay,
-        );
+        let server_ads =
+            probes_ov.server_advertisements(local_all.clone(), &[local_overlay], &cond_overlay);
         assert!(server_ads.contains(&local_private));
-        let targets =
-            probes_ov.known_targets(&known_lan, &BTreeSet::new(), false, &cond_overlay);
+        let targets = probes_ov.known_targets(&known_lan, &BTreeSet::new(), false, &cond_overlay);
         assert_eq!(targets, vec![private_lan]);
         probes_ov.probe_started(private_lan, now, false);
         assert!(
@@ -851,10 +850,10 @@ mod tests {
 #[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
 #[doc(hidden)]
 pub fn verify_virtual_bridge_does_not_starve_public_candidate() {
-    use std::net::{Ipv4Addr, SocketAddrV4};
     use netwatch::interfaces::{
         Interface, InterfaceKind, InterfaceSpec, IpNet, Ipv4Net, State as InterfaceState,
     };
+    use std::net::{Ipv4Addr, SocketAddrV4};
 
     fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddr {
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), port))

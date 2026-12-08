@@ -1,10 +1,14 @@
+mod ipv6_interfaces;
+
 use crate::IpClass;
 use hickory_proto::op::Message;
+use ipv6_interfaces::Ipv6Interfaces;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     collections::HashMap,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
-    sync::{Arc, RwLock},
+    io,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    sync::{Arc, Mutex, RwLock},
 };
 use thiserror::Error;
 use tokio::net::UdpSocket;
@@ -120,7 +124,18 @@ pub fn socket_v4(interface_addr: Option<Ipv4Addr>) -> Result<UdpSocket, SocketEr
     // leave it unimplemented (setsockopt returns ENOPROTOOPT). It is not needed
     // for a single process binding the mDNS port, and a genuine "port in use"
     // still surfaces at bind(), so tolerate a failure here instead of aborting.
-    #[cfg(unix)]
+    //
+    // illumos/Solaris/Cygwin are excluded entirely (not just handled via the
+    // fallback above) because `socket2` does not compile `set_reuse_port` for
+    // them at all -- there's no `SO_REUSEPORT` in `libc` for those targets,
+    // because the OS itself has no such socket option (confirmed: illumos has
+    // never integrated SO_REUSEPORT support, see e.g. the OmniOS/SmartOS
+    // bug trackers). Same reasoning `socket2`'s own `set_reuse_port` cfg gate
+    // uses.
+    #[cfg(all(
+        unix,
+        not(any(target_os = "illumos", target_os = "solaris", target_os = "cygwin"))
+    ))]
     if let Err(e) = socket.set_reuse_port(true) {
         tracing::debug!("set_reuse_port (IPv4) failed, continuing: {e}");
     }
@@ -149,18 +164,23 @@ pub fn socket_v4(interface_addr: Option<Ipv4Addr>) -> Result<UdpSocket, SocketEr
     // on further interfaces is instead set up by
     // `Sockets::join_group_on_main_v4`, which joins the group per interface on
     // this main wildcard socket.
+    //
+    // A host without a default or multicast route (e.g. an offline access
+    // point) has no interface to resolve INADDR_ANY to, and the kernel fails
+    // this join with ENODEV. The per-interface joins still cover reception
+    // there, so only an interface-specific join is fatal.
     if let Err(source) =
         socket.join_multicast_v4(&MDNS_IPV4, &interface_addr.unwrap_or(Ipv4Addr::UNSPECIFIED))
     {
-        // Offline LANs may have no default route. Keep the wildcard receiver
-        // so explicit per-interface memberships can still receive multicast.
         if interface_addr.is_some() {
             return Err(SocketError::JoinMulticast {
                 domain: IP::Ipv4,
                 source,
             });
         }
-        tracing::debug!("default IPv4 multicast membership unavailable: {source}");
+        tracing::warn!(
+            "could not join multicast group on the default interface, continuing: {source}"
+        );
     }
 
     // Pin multicast egress to the requested interface. Binding to the
@@ -211,8 +231,13 @@ pub fn socket_v6() -> Result<UdpSocket, SocketError> {
             source,
         })?;
     // See the IPv4 path: set_reuse_port is best-effort (unimplemented on some
-    // platforms, e.g. esp-idf/lwIP), so tolerate a failure here.
-    #[cfg(unix)]
+    // platforms, e.g. esp-idf/lwIP), so tolerate a failure here. illumos/
+    // Solaris/Cygwin are excluded entirely rather than handled via that
+    // fallback -- see the IPv4 path's comment for why.
+    #[cfg(all(
+        unix,
+        not(any(target_os = "illumos", target_os = "solaris", target_os = "cygwin"))
+    ))]
     if let Err(e) = socket.set_reuse_port(true) {
         tracing::debug!("set_reuse_port (IPv6) failed, continuing: {e}");
     }
@@ -249,13 +274,36 @@ pub fn socket_v6() -> Result<UdpSocket, SocketError> {
     })
 }
 
+/// Which interface-specific sends are currently failing, and with what.
+///
+/// An interface that can never send multicast (e.g. a WireGuard tunnel, which
+/// has no MULTICAST flag and answers with ENOKEY) would otherwise log the same
+/// error on every round. A failure is reported once, and again only when the
+/// error changes.
+#[derive(Debug, Default)]
+struct SendFailures(Mutex<HashMap<Ipv4Addr, (io::ErrorKind, Option<i32>)>>);
+
+impl SendFailures {
+    /// Records a failed send; returns true if it differs from the last one
+    /// recorded for this interface and should be logged.
+    fn failed(&self, addr: Ipv4Addr, error: &io::Error) -> bool {
+        let key = (error.kind(), error.raw_os_error());
+        self.0.lock().unwrap().insert(addr, key) != Some(key)
+    }
+
+    /// Records a successful send; returns true if the interface was failing.
+    fn succeeded(&self, addr: Ipv4Addr) -> bool {
+        self.0.lock().unwrap().remove(&addr).is_some()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Sockets {
     v4: Option<Arc<UdpSocket>>,
     v6: Option<Arc<UdpSocket>>,
-    interfaces_v6: Arc<RwLock<Option<Vec<u32>>>>,
-    joined_v6: Arc<RwLock<Vec<u32>>>,
+    interfaces_v6: Arc<Ipv6Interfaces>,
     interface_sockets_v4: Arc<RwLock<HashMap<Ipv4Addr, Arc<UdpSocket>>>>,
+    send_failures_v4: Arc<SendFailures>,
 }
 
 impl Sockets {
@@ -274,15 +322,16 @@ impl Sockets {
             }
         }
         let interface_sockets_v4 = Arc::new(RwLock::new(interface_sockets_v4));
+        let send_failures_v4 = Arc::new(SendFailures::default());
 
         let sockets = match class {
             IpClass::Auto => {
                 let socket = Self {
-                    interfaces_v6: Default::default(),
-                    joined_v6: Default::default(),
                     v4: socket_v4(None).ok().map(Arc::new),
                     v6: socket_v6().ok().map(Arc::new),
-                    interface_sockets_v4: interface_sockets_v4.clone(),
+                    interfaces_v6: Arc::default(),
+                    interface_sockets_v4,
+                    send_failures_v4,
                 };
                 if socket.v4.is_none() && socket.v6.is_none() {
                     return Err(SocketError::CannotBind);
@@ -290,8 +339,6 @@ impl Sockets {
                 socket
             }
             _ => Self {
-                interfaces_v6: Default::default(),
-                joined_v6: Default::default(),
                 v4: class
                     .has_v4()
                     .then(|| socket_v4(None).map(Arc::new))
@@ -300,7 +347,9 @@ impl Sockets {
                     .has_v6()
                     .then(|| socket_v6().map(Arc::new))
                     .transpose()?,
-                interface_sockets_v4: interface_sockets_v4.clone(),
+                interfaces_v6: Arc::default(),
+                interface_sockets_v4,
+                send_failures_v4,
             },
         };
         for addr in sockets.get_all_interface_addresses_v4() {
@@ -385,6 +434,7 @@ impl Sockets {
 
         if interfaces.contains_key(&addr) {
             let socket = interfaces.remove(&addr);
+            self.send_failures_v4.succeeded(addr);
             drop(interfaces);
             // drop socket outside the lock
             drop(socket);
@@ -413,28 +463,7 @@ impl Sockets {
     }
 
     pub fn set_ipv6_interfaces(&self, interfaces: &[u32]) {
-        let mut joined = self.joined_v6.write().unwrap();
-        let active = match &self.v6 {
-            Some(socket) => reconcile_ipv6_interfaces(&mut joined, interfaces, |index, action| {
-                let result = match action {
-                    MembershipChange::Join => socket.join_multicast_v6(&MDNS_IPV6, index),
-                    MembershipChange::Leave => socket.leave_multicast_v6(&MDNS_IPV6, index),
-                };
-                if let Err(error) = &result {
-                    tracing::debug!(
-                        index,
-                        ?action,
-                        "IPv6 multicast membership update failed: {error}"
-                    );
-                }
-                result
-            }),
-            None => Vec::new(),
-        };
-        // None still means unconfigured/default-interface behavior. Once an
-        // explicit snapshot arrives, send only on desired, successfully joined
-        // interfaces; failed retirements remain tracked solely for retry.
-        *self.interfaces_v6.write().unwrap() = Some(active);
+        self.interfaces_v6.configure(self.v6.as_deref(), interfaces);
     }
 
     pub async fn send_msg(&self, msg: &Message, mode: Mode) {
@@ -457,12 +486,11 @@ impl Sockets {
         }
         if matches!(mode, Mode::V6 | Mode::Any) {
             if let Some(socket) = &self.v6 {
-                let interfaces = self.interfaces_v6.read().unwrap().clone();
+                let interfaces = self.interfaces_v6.active_indexes();
                 match interfaces {
                     Some(interfaces) => {
                         for index in interfaces {
-                            let destination =
-                                std::net::SocketAddrV6::new(MDNS_IPV6, MDNS_PORT, 0, index);
+                            let destination = SocketAddrV6::new(MDNS_IPV6, MDNS_PORT, 0, index);
                             if let Err(error) = socket.send_to(&bytes, destination).await {
                                 tracing::debug!(index, "IPv6 multicast send failed: {error}");
                             }
@@ -487,9 +515,30 @@ impl Sockets {
         // Send on all IPv4 interface-specific sockets
         let interfaces = self.interface_sockets_v4.read().unwrap().clone();
         for (addr, socket) in interfaces.iter() {
-            if let Err(e) = socket.send_to(bytes, (MDNS_IPV4, MDNS_PORT)).await {
-                tracing::error!("error sending mDNS on interface {}: {}", addr, e);
+            let result = socket.send_to(bytes, (MDNS_IPV4, MDNS_PORT)).await;
+            // This send may have overlapped with the retirement of its
+            // socket. Do not record new failure state for a retired socket.
+            let current = self.interface_sockets_v4.read().unwrap();
+            if !current
+                .get(addr)
+                .is_some_and(|active| Arc::ptr_eq(active, socket))
+            {
+                continue;
+            }
+            if let Err(e) = result {
+                if self.send_failures_v4.failed(*addr, &e) {
+                    tracing::error!(
+                        "error sending mDNS on interface {}: {} (not repeated while it persists)",
+                        addr,
+                        e
+                    );
+                } else {
+                    tracing::debug!("error sending mDNS on interface {}: {}", addr, e);
+                }
             } else {
+                if self.send_failures_v4.succeeded(*addr) {
+                    tracing::info!("sending mDNS on interface {} works again", addr);
+                }
                 tracing::debug!(
                     addr = %addr,
                     q = msg.queries.len(),
@@ -515,239 +564,33 @@ pub enum Mode {
     Any,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum MembershipChange {
-    Join,
-    Leave,
-}
-
-fn reconcile_ipv6_interfaces(
-    joined: &mut Vec<u32>,
-    desired: &[u32],
-    mut update: impl FnMut(u32, MembershipChange) -> std::io::Result<()>,
-) -> Vec<u32> {
-    joined.retain(|index| {
-        if desired.contains(index) {
-            return true;
-        }
-        match update(*index, MembershipChange::Leave) {
-            Ok(()) => false,
-            Err(error) => !membership_already_absent(&error),
-        }
-    });
-    let mut active = Vec::new();
-    for &index in desired {
-        if active.contains(&index) {
-            continue;
-        }
-        if !joined.contains(&index) {
-            match update(index, MembershipChange::Join) {
-                Ok(()) => joined.push(index),
-                // The socket may already hold this membership through its
-                // initial default-interface join (index 0).
-                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => joined.push(index),
-                Err(error) => {
-                    // When membership capacity is full, a newly active interface
-                    // must be able to replace a lower-priority retained link.
-                    if membership_capacity_exhausted(&error) {
-                        let lower = joined.iter().copied().rev().find(|old| {
-                            desired.iter().position(|wanted| wanted == old)
-                                > desired.iter().position(|wanted| *wanted == index)
-                        });
-                        if let Some(old) = lower {
-                            if update(old, MembershipChange::Leave).is_ok() {
-                                joined.retain(|value| *value != old);
-                                if update(index, MembershipChange::Join).is_ok() {
-                                    joined.push(index);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if joined.contains(&index) {
-            active.push(index);
-        }
-    }
-    active
-}
-
-fn membership_capacity_exhausted(error: &std::io::Error) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const NO_BUFFER_SPACE: i32 = 105;
-    #[cfg(windows)]
-    const NO_BUFFER_SPACE: i32 = 10055;
-    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
-    const NO_BUFFER_SPACE: i32 = 55;
-    error.raw_os_error() == Some(NO_BUFFER_SPACE)
-}
-
-fn membership_already_absent(error: &std::io::Error) -> bool {
-    if matches!(
-        error.kind(),
-        std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::NotFound
-    ) {
-        return true;
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        // Linux/Android ENODEV: the interface disappeared before retirement.
-        const ENODEV: i32 = 19;
-        if error.raw_os_error() == Some(ENODEV) {
-            return true;
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::SendFailures;
+    use std::{io, net::Ipv4Addr};
 
-    #[tokio::test]
-    async fn explicit_empty_ipv6_snapshot_stays_configured() {
-        let sockets = Sockets {
-            v4: None,
-            v6: None,
-            interfaces_v6: Default::default(),
-            joined_v6: Default::default(),
-            interface_sockets_v4: Default::default(),
-        };
-        assert!(sockets.interfaces_v6.read().unwrap().is_none());
-        sockets.set_ipv6_interfaces(&[]);
-        assert_eq!(*sockets.interfaces_v6.read().unwrap(), Some(vec![]));
+    #[test]
+    fn repeated_send_failures_are_reported_once() {
+        let failures = SendFailures::default();
+        let tunnel = Ipv4Addr::new(10, 99, 99, 132);
+        let enokey = || io::Error::from_raw_os_error(126);
+
+        assert!(failures.failed(tunnel, &enokey()));
+        assert!(!failures.failed(tunnel, &enokey()));
+        // a different error on the same interface is reported again
+        assert!(failures.failed(tunnel, &io::Error::from_raw_os_error(101)));
+
+        assert!(failures.succeeded(tunnel));
+        assert!(!failures.succeeded(tunnel));
+        // and a failure after recovering counts as new
+        assert!(failures.failed(tunnel, &enokey()));
     }
 
     #[test]
-    fn active_ipv6_link_replaces_lower_priority_membership_when_full() {
-        let mut joined = vec![2];
-        let mut kernel = vec![2];
-        let active =
-            reconcile_ipv6_interfaces(&mut joined, &[9, 2], |index, action| match action {
-                MembershipChange::Join if !kernel.is_empty() => {
-                    #[cfg(any(target_os = "linux", target_os = "android"))]
-                    let code = 105;
-                    #[cfg(windows)]
-                    let code = 10055;
-                    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
-                    let code = 55;
-                    Err(std::io::Error::from_raw_os_error(code))
-                }
-                MembershipChange::Join => {
-                    kernel.push(index);
-                    Ok(())
-                }
-                MembershipChange::Leave => {
-                    kernel.retain(|old| *old != index);
-                    Ok(())
-                }
-            });
-        assert_eq!(active, [9]);
-        assert_eq!(joined, [9]);
-        assert_eq!(kernel, [9]);
-    }
-
-    #[test]
-    fn unchanged_ipv6_snapshot_retries_failed_joins_without_rejoining_successes() {
-        let mut joined = Vec::new();
-        let mut calls = Vec::new();
-        let first = reconcile_ipv6_interfaces(&mut joined, &[2, 3], |index, action| {
-            calls.push((index, action));
-            if index == 3 {
-                Err(std::io::ErrorKind::NetworkUnreachable.into())
-            } else {
-                Ok(())
-            }
-        });
-        assert_eq!(first, [2]);
-        assert_eq!(joined, [2]);
-        let next = reconcile_ipv6_interfaces(&mut joined, &[2, 3], |index, action| {
-            calls.push((index, action));
-            Ok(())
-        });
-        assert_eq!(next, [2, 3]);
-        assert_eq!(joined, [2, 3]);
-        assert_eq!(
-            calls,
-            [
-                (2, MembershipChange::Join),
-                (3, MembershipChange::Join),
-                (3, MembershipChange::Join)
-            ]
-        );
-    }
-
-    #[test]
-    fn failed_ipv6_leave_stops_sending_and_retries_on_the_next_snapshot() {
-        let mut joined = vec![2, 3];
-        let mut calls = Vec::new();
-        let active = reconcile_ipv6_interfaces(&mut joined, &[3, 4], |index, action| {
-            calls.push((index, action));
-            if action == MembershipChange::Leave {
-                Err(std::io::ErrorKind::Interrupted.into())
-            } else {
-                Ok(())
-            }
-        });
-        assert_eq!(active, [3, 4]);
-        assert_eq!(joined, [2, 3, 4]);
-        let active = reconcile_ipv6_interfaces(&mut joined, &[3, 4], |index, action| {
-            calls.push((index, action));
-            Ok(())
-        });
-        assert_eq!(active, [3, 4]);
-        assert_eq!(joined, [3, 4]);
-        assert_eq!(
-            calls,
-            [
-                (2, MembershipChange::Leave),
-                (4, MembershipChange::Join),
-                (2, MembershipChange::Leave)
-            ]
-        );
-    }
-
-    #[test]
-    fn default_ipv6_membership_already_joined_is_active_and_not_joined_twice() {
-        let mut joined = Vec::new();
-        let active = reconcile_ipv6_interfaces(&mut joined, &[2], |index, action| {
-            assert_eq!((index, action), (2, MembershipChange::Join));
-            Err(std::io::ErrorKind::AddrInUse.into())
-        });
-        assert_eq!(active, [2]);
-        assert_eq!(joined, [2]);
-        let active = reconcile_ipv6_interfaces(&mut joined, &[2], |_, _| {
-            panic!("successful default membership must not be joined again")
-        });
-        assert_eq!(active, [2]);
-    }
-
-    #[test]
-    fn absent_ipv6_membership_retires_and_reused_index_joins_again() {
-        let mut errors = vec![
-            std::io::Error::from(std::io::ErrorKind::AddrNotAvailable),
-            std::io::Error::from(std::io::ErrorKind::NotFound),
-        ];
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        errors.push(std::io::Error::from_raw_os_error(19));
-        for error in errors {
-            let mut joined = vec![2];
-            let mut failure = Some(error);
-            let active = reconcile_ipv6_interfaces(&mut joined, &[], |_, action| {
-                assert_eq!(action, MembershipChange::Leave);
-                Err(failure.take().unwrap())
-            });
-            assert!(active.is_empty());
-            assert!(joined.is_empty());
-            let mut joins = 0;
-            let active = reconcile_ipv6_interfaces(&mut joined, &[2], |index, action| {
-                assert_eq!((index, action), (2, MembershipChange::Join));
-                joins += 1;
-                Ok(())
-            });
-            assert_eq!(active, [2]);
-            assert_eq!(joins, 1);
-        }
+    fn interfaces_are_tracked_separately() {
+        let failures = SendFailures::default();
+        let error = io::Error::from_raw_os_error(126);
+        assert!(failures.failed(Ipv4Addr::new(10, 0, 0, 1), &error));
+        assert!(failures.failed(Ipv4Addr::new(10, 0, 0, 2), &error));
     }
 }

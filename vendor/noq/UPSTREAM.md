@@ -1,5 +1,8 @@
 # noq packet-admission fork
 
+Historical notes for Noq 1.3.0. See [PATCH_NOTES.md](PATCH_NOTES.md) for
+the current 1.6.0 snapshot and its root-workspace lockfile policy.
+
 Based on the published crates.io `noq` 1.3.0 package, registry SHA-256
 `b78be567e796cfa74bb9bdc4117790af2d505eb887019cf8803244353eb09d89`.
 The package's `.cargo_vcs_info.json` names upstream commit

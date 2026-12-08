@@ -1,7 +1,7 @@
 //! Pacing of packet transmissions.
 
 use crate::congestion::ControllerMetrics;
-use crate::{Duration, Instant};
+use crate::{Duration, Instant, math};
 
 use tracing::warn;
 
@@ -316,7 +316,7 @@ fn rate_limited_window(
 
     // the pacer refills tokens at x1.25 speed, so we shrink the window to cancel out the speedup
     // (otherwise the actual sending rate could be higher than `max_bytes_per_second`)
-    let adjusted_rate_window = (rate_window / 1.25).round();
+    let adjusted_rate_window = math::round(rate_window / 1.25);
 
     Ord::min(window, Ord::max(adjusted_rate_window as u64, 1))
 }
