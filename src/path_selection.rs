@@ -80,7 +80,7 @@ pub(crate) struct CarrierClasses {
 
 /// Kind of data carrier observed on a member session.
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MemberPathKind {
     Direct,

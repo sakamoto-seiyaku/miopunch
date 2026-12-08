@@ -70,6 +70,10 @@ impl WindowsMedia {
         })
     }
 
+    pub fn backend(&self) -> Arc<HwBackend> {
+        Arc::clone(&self.0)
+    }
+
     pub async fn run_viewer(
         &self,
         client: &NativeClient,

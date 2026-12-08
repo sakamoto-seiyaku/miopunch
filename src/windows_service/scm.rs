@@ -80,11 +80,13 @@ use windows::{
 };
 
 use super::{
+    agent_bridge::{AgentBridgeHub, ServiceClientCoordinator, ServiceSasDispatcher},
+    agent_worker::{AgentBridgeConfig, WindowsAgentBackend, run_agent_bridge_session},
     config::{ServiceConfig, strip_verbatim_prefix, validate_production_install_path},
     ipc::{
         ConnectionServeConfig, ControlMessage, FrameReader, HANDSHAKE_TIMEOUT,
-        HardenedPipeListener, IPC_VERSION, IpcFrame, PipeRole, WRITE_TIMEOUT,
-        connect_named_pipe_with_retry, serve_ipc_connection, write_control_with_timeout,
+        HardenedPipeListener, PipeRole, WRITE_TIMEOUT, complete_agent_server_handshake,
+        connect_named_pipe_with_retry, serve_ipc_connection,
     },
     leases::LeaseRegistry,
     supervisor::{
@@ -96,7 +98,6 @@ const DELETE_RIGHT: u32 = 0x0001_0000;
 const UNINSTALL_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const UNINSTALL_STOP_POLL: Duration = Duration::from_millis(150);
 const AGENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const AGENT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const AGENT_TERMINATE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVICE_SPECIFIC_FATAL_EXIT_CODE: u32 = 1;
 const POLICY_SYSTEM_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
@@ -1173,6 +1174,7 @@ async fn host_service_async_main(
     let shutdown = CancellationToken::new();
     let user_session_cancel = Arc::new(Mutex::new(CancellationToken::new()));
     let leases = LeaseRegistry::new();
+    let agent_hub = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::system()));
     let (active_session_tx, active_session_rx) = watch::channel::<Option<u32>>(None);
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<SupervisorEvent>();
 
@@ -1194,13 +1196,15 @@ async fn host_service_async_main(
             },
         )?;
 
-    let agent_task = tokio::spawn(run_pipe_accept_loop(
+    let accept_cancel = CancellationToken::new();
+    let expected_agent: Arc<Mutex<Option<(u64, u32, u32)>>> = Arc::new(Mutex::new(None));
+    let agent_task = tokio::spawn(run_agent_pipe_accept_loop(
         agent_listener,
         config.service_name.clone(),
-        leases.clone(),
-        active_session_rx.clone(),
+        Arc::clone(&agent_hub),
+        Arc::clone(&expected_agent),
+        accept_cancel.clone(),
         shutdown.clone(),
-        Arc::clone(&user_session_cancel),
     ));
     let user_task = tokio::spawn(run_pipe_accept_loop(
         user_listener,
@@ -1223,6 +1227,38 @@ async fn host_service_async_main(
         ),
     );
 
+    // Start Session 0 unattended NativeClient hosting in the background so
+    // SERVICE_RUNNING stays immediate while DesktopStream + DesktopInput host
+    // bindings come online without waiting for any interactive user login.
+    let coord_data_dir = config.data_dir.clone();
+    let coord_hub = Arc::clone(&agent_hub);
+    let coord_leases = leases.clone();
+    let coord_shutdown = shutdown.clone();
+    let coord_logs_dir = logs_dir.clone();
+    let coordinator_task = tokio::spawn(async move {
+        match ServiceClientCoordinator::start_unattended(
+            &coord_data_dir,
+            coord_hub,
+            coord_leases,
+            coord_shutdown.clone(),
+        )
+        .await
+        {
+            Ok(coordinator) => {
+                coord_shutdown.cancelled().await;
+                coordinator.shutdown().await;
+            }
+            Err(err) => {
+                error!(%err, "Session 0 ServiceClientCoordinator failed to start");
+                append_durable_service_log(
+                    &coord_logs_dir,
+                    "ERROR",
+                    &format!("ServiceClientCoordinator failed: {err}"),
+                );
+            }
+        }
+    });
+
     let mut supervisor = SessionSupervisor::new();
     let mut tracked_agents: HashMap<u64, TrackedAgent> = HashMap::new();
     let mut restart_timer: Option<tokio::task::JoinHandle<()>> = None;
@@ -1239,6 +1275,8 @@ async fn host_service_async_main(
         &active_session_tx,
         &internal_tx,
         &user_session_cancel,
+        &agent_hub,
+        &expected_agent,
         &mut tracked_agents,
         &mut restart_timer,
     )
@@ -1256,6 +1294,10 @@ async fn host_service_async_main(
         let is_disconnect = matches!(event, SupervisorEvent::ConsoleDisconnect(_));
         if let SupervisorEvent::AgentExited { generation, .. } = &event {
             tracked_agents.remove(generation);
+            let mut slot = expected_agent.lock().unwrap();
+            if slot.is_some_and(|(g, _, _)| g == *generation) {
+                *slot = None;
+            }
         }
 
         let mut cmds = supervisor.handle_event(event);
@@ -1270,8 +1312,10 @@ async fn host_service_async_main(
         }
 
         if is_stop {
-            // Close admission immediately before revoking connections and tearing down agents.
-            shutdown.cancel();
+            // Close new admission immediately while keeping active agent IPC
+            // open long enough to send P0 Shutdown and let the Agent restore
+            // display mode, host audio mute, and held inputs cleanly.
+            accept_cancel.cancel();
             revoke_user_companions(&user_session_cancel, "service_stopping", true);
             status_reporter.report_stop_pending(10_000);
         }
@@ -1284,6 +1328,8 @@ async fn host_service_async_main(
             &active_session_tx,
             &internal_tx,
             &user_session_cancel,
+            &agent_hub,
+            &expected_agent,
             &mut tracked_agents,
             &mut restart_timer,
         )
@@ -1297,7 +1343,7 @@ async fn host_service_async_main(
     if let Some(handle) = restart_timer.take() {
         handle.abort();
     }
-    shutdown.cancel();
+    accept_cancel.cancel();
     revoke_user_companions(&user_session_cancel, "service_stopping", true);
 
     let mut cleanup_errors: Vec<String> = Vec::new();
@@ -1306,9 +1352,22 @@ async fn host_service_async_main(
         if let Some(tracked) = tracked_agents.get(&generation) {
             let pid = tracked.pid;
             let handle = Arc::clone(&tracked.handle);
-            match terminate_and_wait_agent(pid, handle, AGENT_TERMINATE_WAIT_TIMEOUT).await {
+            match terminate_and_wait_agent(
+                &agent_hub,
+                generation,
+                pid,
+                handle,
+                "service_stopping",
+                AGENT_TERMINATE_WAIT_TIMEOUT,
+            )
+            .await
+            {
                 Ok(()) => {
                     tracked_agents.remove(&generation);
+                    let mut slot = expected_agent.lock().unwrap();
+                    if slot.is_some_and(|(g, _, _)| g == generation) {
+                        *slot = None;
+                    }
                 }
                 Err(err) => {
                     append_durable_service_log(&logs_dir, "ERROR", &err);
@@ -1318,9 +1377,26 @@ async fn host_service_async_main(
         }
     }
 
-    status_reporter.report_stop_pending(3_000);
+    // Now tear down the Service-side IPC links, UserCompanion pipe loop, and
+    // Session 0 NativeClient coordinator cleanly before reporting SERVICE_STOPPED.
+    shutdown.cancel();
+    status_reporter.report_stop_pending(12_000);
     let _ = tokio::time::timeout(Duration::from_secs(2), agent_task).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), user_task).await;
+    match tokio::time::timeout(Duration::from_secs(10), coordinator_task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            let msg = format!("ServiceClientCoordinator task panicked during stop: {err}");
+            append_durable_service_log(&logs_dir, "ERROR", &msg);
+            cleanup_errors.push(msg);
+        }
+        Err(_) => {
+            let msg = "ServiceClientCoordinator did not finish NativeClient::close within 10s"
+                .to_owned();
+            append_durable_service_log(&logs_dir, "ERROR", &msg);
+            cleanup_errors.push(msg);
+        }
+    }
     if !cleanup_errors.is_empty() {
         return Err(format!(
             "Desktop agent teardown did not confirm clean exit: {}",
@@ -1359,6 +1435,8 @@ async fn execute_supervisor_commands(
     active_session_tx: &watch::Sender<Option<u32>>,
     internal_tx: &mpsc::UnboundedSender<SupervisorEvent>,
     user_session_cancel: &Arc<Mutex<CancellationToken>>,
+    agent_hub: &Arc<AgentBridgeHub>,
+    expected_agent: &Arc<Mutex<Option<(u64, u32, u32)>>>,
     tracked_agents: &mut HashMap<u64, TrackedAgent>,
     restart_timer: &mut Option<tokio::task::JoinHandle<()>>,
 ) {
@@ -1375,15 +1453,27 @@ async fn execute_supervisor_commands(
             SupervisorCommand::TerminateAgent { generation, pid } => {
                 if let Some(tracked) = tracked_agents.get(&generation) {
                     let handle = Arc::clone(&tracked.handle);
+                    let reason = if supervisor.is_stopping() {
+                        "service_stopping"
+                    } else {
+                        "session_transition"
+                    };
                     match terminate_and_wait_agent(
+                        agent_hub,
+                        generation,
                         tracked.pid,
                         handle,
+                        reason,
                         AGENT_TERMINATE_WAIT_TIMEOUT,
                     )
                     .await
                     {
                         Ok(()) => {
                             tracked_agents.remove(&generation);
+                            let mut slot = expected_agent.lock().unwrap();
+                            if slot.is_some_and(|(g, _, _)| g == generation) {
+                                *slot = None;
+                            }
                         }
                         Err(err) => {
                             error!(generation, pid, %err, "failed to confirm Desktop agent exit");
@@ -1458,6 +1548,7 @@ async fn execute_supervisor_commands(
                                 _job: generation_job,
                             },
                         );
+                        *expected_agent.lock().unwrap() = Some((generation, pid, session_id));
                         let follow_up = supervisor.record_agent_started(generation, session_id, pid);
                         queue.extend(follow_up);
                         let exit_tx = internal_tx.clone();
@@ -1513,11 +1604,44 @@ async fn execute_supervisor_commands(
     }
 }
 
+const AGENT_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1_500);
+
 async fn terminate_and_wait_agent(
+    hub: &AgentBridgeHub,
+    generation: u64,
     pid: u32,
     handle: Arc<HandleGuard>,
+    reason: &str,
     timeout: Duration,
 ) -> Result<(), String> {
+    // Attempt graceful P0 Shutdown first so the Desktop Agent can release held
+    // inputs, restore display mode, and unmute host audio cleanly before we
+    // fall back to TerminateProcess.
+    if hub.request_graceful_shutdown(generation, reason) {
+        let graceful_ms = AGENT_GRACEFUL_SHUTDOWN_TIMEOUT
+            .as_millis()
+            .min(u32::MAX as u128) as u32;
+        let wait_handle = Arc::clone(&handle);
+        if let Ok(wait) = tokio::task::spawn_blocking(move || unsafe {
+            WaitForSingleObject(wait_handle.0, graceful_ms)
+        })
+        .await
+            && wait == WAIT_OBJECT_0
+        {
+            info!(
+                generation,
+                pid, reason, "Desktop agent exited cleanly after graceful Shutdown"
+            );
+            return Ok(());
+        }
+        warn!(
+            generation,
+            pid,
+            graceful_ms,
+            "Desktop agent did not exit within graceful Shutdown window; falling back to TerminateProcess"
+        );
+    }
+
     let wait_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
     let outcome = tokio::task::spawn_blocking(move || {
         // SAFETY: `handle.0` is the original process handle returned by CreateProcessAsUserW,
@@ -1547,6 +1671,106 @@ async fn terminate_and_wait_agent(
             "unexpected WaitForSingleObject result 0x{:08x} for Desktop agent pid={pid}",
             other.0
         )),
+    }
+}
+
+async fn run_agent_pipe_accept_loop(
+    mut listener: HardenedPipeListener,
+    service_name: String,
+    hub: Arc<AgentBridgeHub>,
+    expected_agent: Arc<Mutex<Option<(u64, u32, u32)>>>,
+    accept_cancel: CancellationToken,
+    shutdown: CancellationToken,
+) {
+    loop {
+        let accepted = tokio::select! {
+            _ = accept_cancel.cancelled() => break,
+            _ = shutdown.cancelled() => break,
+            res = listener.accept_validated(current_active_console_session) => res,
+        };
+        match accepted {
+            Ok((mut pipe, Ok(client))) => {
+                // Verify that the connecting SYSTEM client matches the exact
+                // `(generation, pid, session_id)` currently owned by the
+                // SessionSupervisor — reject stale or unauthorized callers.
+                let authorized_gen = {
+                    let slot = expected_agent.lock().unwrap();
+                    match *slot {
+                        Some((gen_id, expected_pid, expected_session_id))
+                            if expected_pid == client.pid
+                                && expected_session_id == client.session_id =>
+                        {
+                            Some(gen_id)
+                        }
+                        _ => None,
+                    }
+                };
+                let Some(generation) = authorized_gen else {
+                    warn!(
+                        pid = client.pid,
+                        session_id = client.session_id,
+                        "rejecting Agent pipe connection not matching active SessionSupervisor process"
+                    );
+                    continue;
+                };
+                let svc = service_name.clone();
+                let hub_ref = Arc::clone(&hub);
+                let cancel = shutdown.child_token();
+                tokio::spawn(async move {
+                    let mut reader = FrameReader::new();
+                    match complete_agent_server_handshake(
+                        &mut pipe,
+                        &mut reader,
+                        client,
+                        &svc,
+                        &cancel,
+                        WRITE_TIMEOUT,
+                        HANDSHAKE_TIMEOUT,
+                        current_active_console_session,
+                    )
+                    .await
+                    {
+                        Ok(true) => {
+                            if let Err(err) = hub_ref
+                                .serve_agent_transport_with_reader(
+                                    pipe,
+                                    reader,
+                                    generation,
+                                    client.session_id,
+                                    cancel,
+                                )
+                                .await
+                            {
+                                warn!(
+                                    generation,
+                                    pid = client.pid,
+                                    session_id = client.session_id,
+                                    %err,
+                                    "Desktop Agent bridge connection closed with error"
+                                );
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            warn!(
+                                generation,
+                                pid = client.pid,
+                                session_id = client.session_id,
+                                %err,
+                                "Desktop Agent handshake rejected"
+                            );
+                        }
+                    }
+                });
+            }
+            Ok((_pipe, Err(err))) => {
+                warn!(%err, "rejected unauthorized Desktop Agent pipe client");
+            }
+            Err(err) => {
+                warn!(%err, "Desktop Agent pipe accept failed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
     }
 }
 
@@ -1705,56 +1929,8 @@ async fn desktop_agent_async_main(config: ServiceConfig) -> Result<(), String> {
             .map_err(|err| format!("ProcessIdToSessionId failed: {err}"))?;
     }
 
-    let pipe_name = config.agent_pipe_name();
-    let mut pipe = connect_named_pipe_with_retry(&pipe_name, AGENT_CONNECT_TIMEOUT)
-        .await
-        .map_err(|err| format!("failed to connect to agent pipe '{pipe_name}': {err}"))?;
-    let mut reader = FrameReader::new();
-
-    write_control_with_timeout(
-        &mut pipe,
-        &ControlMessage::Hello {
-            role: PipeRole::Agent,
-            pid,
-            session_id,
-            protocol_version: IPC_VERSION,
-        },
-        WRITE_TIMEOUT,
-    )
-    .await
-    .map_err(|err| format!("failed to send agent Hello: {err}"))?;
-
-    match tokio::time::timeout(HANDSHAKE_TIMEOUT, reader.read_frame(&mut pipe)).await {
-        Ok(Ok(IpcFrame::Control(ControlMessage::Welcome {
-            service_name,
-            service_pid,
-            active_console_session,
-            ..
-        }))) => {
-            info!(
-                %service_name,
-                service_pid,
-                ?active_console_session,
-                agent_pid = pid,
-                session_id,
-                "Desktop agent connected to Host service"
-            );
-        }
-        Ok(Ok(other)) => {
-            return Err(format!(
-                "unexpected handshake response from Host service: {other:?}"
-            ));
-        }
-        Ok(Err(err)) => {
-            return Err(format!("failed to read Host service Welcome: {err}"));
-        }
-        Err(_) => {
-            return Err("timed out waiting for Host service Welcome".to_owned());
-        }
-    }
-
     // Execute startup display & audio recovery inside Session N SYSTEM context
-    // (no user login required) and report result back to Host service.
+    // BEFORE initializing capture/media or reporting readiness to the Service.
     let recovery_dir = config.data_dir.clone();
     let recovery_report = tokio::task::spawn_blocking(move || {
         run_session_n_startup_recovery(&recovery_dir, session_id)
@@ -1767,44 +1943,31 @@ async fn desktop_agent_async_main(config: ServiceConfig) -> Result<(), String> {
         audio_mute_restored: false,
         audio_error: None,
     });
-    if let Err(err) = write_control_with_timeout(&mut pipe, &recovery_report, WRITE_TIMEOUT).await {
-        warn!(%err, "failed to deliver StartupRecoveryReport to Host service");
-    }
 
-    let mut heartbeat = tokio::time::interval(AGENT_HEARTBEAT_INTERVAL);
-    heartbeat.tick().await;
-    let mut seq = 1u64;
+    let backend = Arc::new(
+        WindowsAgentBackend::start(config.data_dir.clone())
+            .map_err(|err| format!("failed to initialize WindowsAgentBackend: {err}"))?,
+    );
 
-    loop {
-        tokio::select! {
-            _ = heartbeat.tick() => {
-                if write_control_with_timeout(&mut pipe, &ControlMessage::Ping { seq }, WRITE_TIMEOUT)
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                seq = seq.wrapping_add(1);
-            }
-            frame = reader.read_frame(&mut pipe) => {
-                match frame {
-                    Ok(IpcFrame::Control(ControlMessage::Ping { seq: peer_seq })) => {
-                        if write_control_with_timeout(
-                            &mut pipe,
-                            &ControlMessage::Pong { seq: peer_seq },
-                            WRITE_TIMEOUT,
-                        )
-                        .await
-                        .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Ok(IpcFrame::Control(ControlMessage::Shutdown { .. })) | Err(_) => break,
-                    Ok(_) => {}
-                }
-            }
-        }
-    }
-    Ok(())
+    let pipe_name = config.agent_pipe_name();
+    let pipe = connect_named_pipe_with_retry(&pipe_name, AGENT_CONNECT_TIMEOUT)
+        .await
+        .map_err(|err| format!("failed to connect to agent pipe '{pipe_name}': {err}"))?;
+
+    info!(
+        agent_pid = pid,
+        session_id,
+        pipe = %pipe_name,
+        "Desktop agent connected to Host service; starting T3 media/input bridge"
+    );
+
+    run_agent_bridge_session(
+        pipe,
+        AgentBridgeConfig { session_id, pid },
+        backend,
+        Some(recovery_report),
+        CancellationToken::new(),
+    )
+    .await
+    .map_err(|err| format!("Desktop agent bridge exited with error: {err}"))
 }

@@ -153,7 +153,8 @@ pub struct DesktopInputStatus {
 pub type DesktopLayoutVersion = (u64, VerifyingKey);
 
 /// Local, path-free reasons suitable for status and exported diagnostics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DesktopInputEndReason {
     ForceReleased,
     Escape,
@@ -558,7 +559,7 @@ impl CaptureQueue {
         true
     }
 
-    async fn recv(&self) -> Capture {
+    pub(crate) async fn recv(&self) -> Capture {
         loop {
             let notified = self.ready.notified();
             tokio::pin!(notified);
@@ -691,11 +692,26 @@ impl FocusStop {
         }
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) fn new_for_agent() -> Self {
+        Self::new(CancellationToken::new())
+    }
+
     pub(crate) fn end(&self, reason: DesktopInputEndReason) -> DesktopInputEndReason {
         let mut recorded = self.reason.lock().unwrap();
         let reason = *recorded.get_or_insert(reason);
         self.token.cancel();
         reason
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn cancelled(&self) -> tokio_util::sync::WaitForCancellationFuture<'_> {
+        self.token.cancelled()
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn recorded_reason(&self) -> Option<DesktopInputEndReason> {
+        *self.reason.lock().unwrap()
     }
 
     fn reason(&self) -> Option<DesktopInputEndReason> {
@@ -866,7 +882,7 @@ impl NativeDesktopInput {
         (capable, capable && state.settings.enabled)
     }
 
-    fn status(&self) -> DesktopInputStatus {
+    pub(crate) fn status(&self) -> DesktopInputStatus {
         let state = self.state.lock().unwrap();
         let host = state.host.as_ref();
         let focus = state
@@ -3821,6 +3837,36 @@ impl NativeClient {
         service
             .declare_desktop_input(&node, &runtime.files, runtime.desktop_input.capability())
             .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn install_desktop_input_with_hosts(
+        &self,
+        captured: Arc<CaptureQueue>,
+        host: Arc<dyn DesktopHost>,
+        drag_host: Option<Arc<dyn DesktopDragHost>>,
+    ) -> Result<(), ClientError> {
+        let runtime = self.runtime();
+        runtime.require_ready()?;
+        runtime
+            .desktop_input
+            .install_with_hosts(&runtime, captured, host, drag_host)?;
+        let _writer =
+            crate::native_services::NativeServices::lock_policy_writer(&runtime.services).await;
+        let node = runtime.node.lock().await;
+        let mut service = runtime.services.lock().await;
+        service
+            .declare_desktop_input(&node, &runtime.files, runtime.desktop_input.capability())
+            .await
+    }
+
+    #[cfg(any(windows, test))]
+    #[allow(dead_code)]
+    pub(crate) async fn suspend_desktop_input_for_stream(
+        &self,
+        peer: VerifyingKey,
+    ) -> StreamInputSuspension {
+        self.runtime().desktop_input.suspend_for_stream(peer).await
     }
 
     pub fn desktop_input_status(&self) -> DesktopInputStatus {

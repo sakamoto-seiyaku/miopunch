@@ -6,6 +6,11 @@
 //! Named Pipes with SDDL and session verification, Session N `SYSTEM` agent
 //! spawning, and `SendSAS`) live behind `#[cfg(windows)]`.
 
+pub(crate) mod agent_bridge;
+pub(crate) mod agent_protocol;
+#[cfg(test)]
+mod agent_tests;
+pub(crate) mod agent_worker;
 pub mod config;
 pub mod ipc;
 pub mod leases;
@@ -13,18 +18,38 @@ pub mod leases;
 pub mod scm;
 pub mod supervisor;
 
+pub(crate) use agent_bridge::{
+    AgentBridgeHub, AgentDesktopHost, AgentDesktopStreamHost, ServiceSasDispatcher,
+    run_companion_pid_sync,
+};
+#[cfg(any(windows, test))]
+pub(crate) use agent_bridge::run_stream_suspension_coordinator;
+#[cfg(windows)]
+pub(crate) use agent_bridge::ServiceClientCoordinator;
+pub(crate) use agent_protocol::{
+    AgentAudioFrame, AgentCursorUpdate, AgentInputPacket, AgentVideoFrame, P1_INPUT_CAPACITY,
+    P2_AUDIO_CAPACITY, P3_VIDEO_CAPACITY, PriorityEgressMetrics, PriorityEgressRx,
+    PriorityEgressTx, StreamInputWireEvent, priority_egress_channel,
+};
+pub(crate) use agent_worker::{
+    AgentBackend, AgentBridgeConfig, AgentDesktopEvents, AgentDesktopSnapshot, AgentStreamHandle,
+    AgentStreamStartRequest, run_agent_bridge_session,
+};
+#[cfg(windows)]
+pub(crate) use agent_worker::WindowsAgentBackend;
 pub use config::{
     DEFAULT_DATA_SUBDIR, DEFAULT_PROGRAM_DATA_FALLBACK, DEFAULT_SERVICE_NAME, ServiceConfig,
     ServiceMode, sanitize_pipe_component, strip_verbatim_prefix, validate_production_install_path,
     validate_service_name,
 };
 pub use ipc::{
-    AGENT_PIPE_SDDL, BinaryChannelKind, BinaryFrame, ConnectionServeConfig, ControlMessage,
-    FILE_CREATE_PIPE_INSTANCE_BIT, FRAME_HEADER_BYTES, FRAME_MAGIC, FrameKind, FrameReader,
-    HANDSHAKE_TIMEOUT, IPC_VERSION, IpcError, IpcFrame, MAX_FRAME_BYTES, PipeRole,
+    AGENT_PIPE_SDDL, AgentReleaseKind, BinaryChannelKind, BinaryFrame, ConnectionServeConfig,
+    ControlMessage, FILE_CREATE_PIPE_INSTANCE_BIT, FRAME_HEADER_BYTES, FRAME_MAGIC, FrameKind,
+    FrameReader, HANDSHAKE_TIMEOUT, IPC_VERSION, IpcError, IpcFrame, MAX_FRAME_BYTES, PipeRole,
     USER_COMPANION_IU_ACCESS_MASK, USER_COMPANION_PIPE_SDDL, ValidatedPipeClient, WRITE_TIMEOUT,
-    check_pipe_client_session, read_control, read_frame, read_raw_frame, serve_ipc_connection,
-    write_control, write_control_with_timeout, write_frame, write_raw_frame,
+    check_pipe_client_session, complete_agent_server_handshake, read_control, read_frame,
+    read_raw_frame, serve_ipc_connection, write_control, write_control_with_timeout, write_frame,
+    write_frame_with_timeout, write_raw_frame,
 };
 #[cfg(windows)]
 pub use ipc::{

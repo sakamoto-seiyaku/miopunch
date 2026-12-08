@@ -119,11 +119,17 @@ mod windows_player;
 #[cfg(windows)]
 pub mod windows_view;
 #[cfg(windows)]
+pub(crate) use windows_audio_host::{AudioHostSink, HostAudioWorker, start_host_audio_with_sink};
+#[cfg(windows)]
 pub use windows_audio_host::recover_host_audio_mute;
 #[cfg(not(windows))]
 pub fn recover_host_audio_mute(_directory: &std::path::Path) -> io::Result<bool> {
     Ok(false)
 }
+#[cfg(windows)]
+pub(crate) use windows_capture_host::{
+    CapturePipelineInputs, CaptureTelemetry, SpawnedCapturePipeline, spawn_capture_pipeline,
+};
 #[cfg(windows)]
 pub use windows_capture_host::{
     StandaloneSasDispatcher, WindowsCaptureHost, WindowsVideoEncoder, recover_display_modes,

@@ -63,8 +63,55 @@ pub fn recover_host_audio_mute(directory: &Path) -> io::Result<bool> {
         .map_err(|_| io::Error::other("host audio mute recovery thread panicked"))?
 }
 
+/// Sink receiving captured Opus frames, host audio state changes, and epoch
+/// resets from the dedicated MTA audio worker thread.
+pub(crate) trait AudioHostSink: Send + 'static {
+    fn is_enabled(&self) -> bool;
+    fn enqueue_audio(&self, frame: AudioFrame);
+    fn publish_host_state(
+        &mut self,
+        rt_handle: &tokio::runtime::Handle,
+        state: AudioHostState,
+        host_muted: bool,
+    );
+    fn publish_reset_epoch(
+        &mut self,
+        rt_handle: &tokio::runtime::Handle,
+        reason: AudioResetReason,
+    );
+}
+
+impl AudioHostSink for AudioStreamSender {
+    fn is_enabled(&self) -> bool {
+        AudioStreamSender::is_enabled(self)
+    }
+
+    fn enqueue_audio(&self, frame: AudioFrame) {
+        let _ = AudioStreamSender::enqueue_frame(self, frame);
+    }
+
+    fn publish_host_state(
+        &mut self,
+        rt_handle: &tokio::runtime::Handle,
+        state: AudioHostState,
+        host_muted: bool,
+    ) {
+        let _ = rt_handle.block_on(AudioStreamSender::update_host_state(
+            self, state, host_muted,
+        ));
+    }
+
+    fn publish_reset_epoch(
+        &mut self,
+        rt_handle: &tokio::runtime::Handle,
+        reason: AudioResetReason,
+    ) {
+        let _ = rt_handle.block_on(AudioStreamSender::reset_epoch(self, reason));
+    }
+}
+
 /// Running host audio worker bound to one desktop stream session.
-pub(super) struct HostAudioWorker {
+pub(crate) struct HostAudioWorker {
     cancel: CancellationToken,
     handle: Option<JoinHandle<()>>,
 }
@@ -72,14 +119,14 @@ pub(super) struct HostAudioWorker {
 impl HostAudioWorker {
     /// Signals cancellation without blocking so callers can release host input
     /// immediately before joining the audio thread off the async executor.
-    pub(super) fn cancel_now(&self) {
+    pub(crate) fn cancel_now(&self) {
         self.cancel.cancel();
     }
 
     /// Cancels and joins the audio OS thread on a blocking thread pool worker
     /// so `HostAudioMuteController::Drop` restores host speaker mute without
     /// ever stalling the Tokio async executor.
-    pub(super) async fn stop_async(mut self) {
+    pub(crate) async fn stop_async(mut self) {
         self.cancel.cancel();
         if let Some(handle) = self.handle.take() {
             let _ = tokio::task::spawn_blocking(move || {
@@ -113,6 +160,26 @@ pub(super) fn start_host_audio(
     audio_sender: AudioStreamSender,
     session_cancel: CancellationToken,
 ) -> HostAudioWorker {
+    start_host_audio_with_sink(
+        backend,
+        data_dir,
+        host_mute_rx,
+        exclude_pid_rx,
+        audio_sender,
+        session_cancel,
+    )
+}
+
+/// Spawns the dedicated MTA audio worker feeding any [`AudioHostSink`] (used
+/// by both standalone `AudioStreamSender` and Session N Desktop Agent IPC).
+pub(crate) fn start_host_audio_with_sink<S: AudioHostSink>(
+    backend: Arc<HwBackend>,
+    data_dir: PathBuf,
+    host_mute_rx: Option<watch::Receiver<bool>>,
+    exclude_pid_rx: Option<watch::Receiver<Option<u32>>>,
+    audio_sink: S,
+    session_cancel: CancellationToken,
+) -> HostAudioWorker {
     let audio_cancel = session_cancel.child_token();
     let rt_handle = tokio::runtime::Handle::current();
 
@@ -125,7 +192,7 @@ pub(super) fn start_host_audio(
                 data_dir,
                 host_mute_rx,
                 exclude_pid_rx,
-                audio_sender,
+                audio_sink,
                 thread_cancel,
                 rt_handle,
             );
@@ -237,12 +304,12 @@ fn open_capture_and_encoder(
     }
 }
 
-fn run_host_audio_thread(
+fn run_host_audio_thread<S: AudioHostSink>(
     backend: Arc<HwBackend>,
     data_dir: PathBuf,
     host_mute_rx: Option<watch::Receiver<bool>>,
     exclude_pid_rx: Option<watch::Receiver<Option<u32>>>,
-    mut audio_sender: AudioStreamSender,
+    mut audio_sender: S,
     cancel: CancellationToken,
     rt_handle: tokio::runtime::Handle,
 ) {
@@ -270,7 +337,7 @@ fn run_host_audio_thread(
     // waits cleanly on `ready_rx` and emits `HostControl::AudioState`).
     let mut last_published = (AudioHostState::Unavailable, false);
     if !cancel.is_cancelled() && (state, host_muted) != last_published {
-        let _ = rt_handle.block_on(audio_sender.update_host_state(state, host_muted));
+        audio_sender.publish_host_state(&rt_handle, state, host_muted);
         last_published = (state, host_muted);
     }
 
@@ -374,13 +441,12 @@ fn run_host_audio_thread(
                 pending_restore |= reopened.pending_restore;
 
                 if state != AudioHostState::Unavailable {
-                    let _ = rt_handle
-                        .block_on(audio_sender.reset_epoch(AudioResetReason::DeviceChanged));
+                    audio_sender.publish_reset_epoch(&rt_handle, AudioResetReason::DeviceChanged);
                 }
             }
 
             if (state, host_muted) != last_published {
-                let _ = rt_handle.block_on(audio_sender.update_host_state(state, host_muted));
+                audio_sender.publish_host_state(&rt_handle, state, host_muted);
                 last_published = (state, host_muted);
             }
         }
@@ -408,8 +474,7 @@ fn run_host_audio_thread(
                     silence_tracker.reset();
                     last_idle_tick = Instant::now();
                     if (state, host_muted) != last_published {
-                        let _ =
-                            rt_handle.block_on(audio_sender.update_host_state(state, host_muted));
+                        audio_sender.publish_host_state(&rt_handle, state, host_muted);
                         last_published = (state, host_muted);
                     }
                     continue;
@@ -472,7 +537,7 @@ fn run_host_audio_thread(
                                     }
                                     let frame = AudioFrame::opus(seq, ts_us, encoded.data);
                                     seq = seq.wrapping_add(1);
-                                    let _ = audio_sender.enqueue_frame(frame);
+                                    audio_sender.enqueue_audio(frame);
                                 }
                             }
                             Err(_) => {
@@ -487,7 +552,7 @@ fn run_host_audio_thread(
                         SilenceDecision::Heartbeat => {
                             let frame = AudioFrame::silence_heartbeat(seq, ts_us);
                             seq = seq.wrapping_add(1);
-                            let _ = audio_sender.enqueue_frame(frame);
+                            audio_sender.enqueue_audio(frame);
                         }
                         SilenceDecision::Suppress => {}
                     }
@@ -507,8 +572,7 @@ fn run_host_audio_thread(
                     host_muted = mute_ctrl.is_muted_by_miocube();
                     last_retry_at = Instant::now();
                     if (state, host_muted) != last_published {
-                        let _ =
-                            rt_handle.block_on(audio_sender.update_host_state(state, host_muted));
+                        audio_sender.publish_host_state(&rt_handle, state, host_muted);
                         last_published = (state, host_muted);
                     }
                 }
@@ -540,7 +604,7 @@ fn run_host_audio_thread(
                     let ts_us = started_at.elapsed().as_micros() as u64;
                     let frame = AudioFrame::silence_heartbeat(seq, ts_us);
                     seq = seq.wrapping_add(1);
-                    let _ = audio_sender.enqueue_frame(frame);
+                    audio_sender.enqueue_audio(frame);
                 }
             }
             Err(err) if err.is_device_invalidated() => {
@@ -573,11 +637,10 @@ fn run_host_audio_thread(
                 pending_restore |= reopened.pending_restore;
 
                 if state != AudioHostState::Unavailable {
-                    let _ = rt_handle
-                        .block_on(audio_sender.reset_epoch(AudioResetReason::DeviceChanged));
+                    audio_sender.publish_reset_epoch(&rt_handle, AudioResetReason::DeviceChanged);
                 }
                 if (state, host_muted) != last_published {
-                    let _ = rt_handle.block_on(audio_sender.update_host_state(state, host_muted));
+                    audio_sender.publish_host_state(&rt_handle, state, host_muted);
                     last_published = (state, host_muted);
                 }
                 last_retry_at = Instant::now();
@@ -599,7 +662,7 @@ fn run_host_audio_thread(
                 state = AudioHostState::Unavailable;
                 host_muted = mute_ctrl.is_muted_by_miocube();
                 if (state, host_muted) != last_published {
-                    let _ = rt_handle.block_on(audio_sender.update_host_state(state, host_muted));
+                    audio_sender.publish_host_state(&rt_handle, state, host_muted);
                     last_published = (state, host_muted);
                 }
                 last_retry_at = Instant::now();

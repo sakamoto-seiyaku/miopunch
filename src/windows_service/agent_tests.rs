@@ -1,0 +1,2077 @@
+//! Cross-platform `tokio::io::duplex` integration and unit tests for
+//! MIOPUNCH-291 (Background Service <-> Desktop Agent unattended remote control).
+
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use p2panda_core::SigningKey;
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    desktop_input::{Button, Input, PhysicalKey, Point, Rect},
+    desktop_stream_experiment::{
+        AudioFrame, AudioHostState, AudioResetReason, Codec, CtrlAltDelOutcome, DesktopStreamHost,
+        DisplayDescriptor, DisplayTopology, EncodeResolutionCap, Frame, HostControlItem,
+        HostDisplayMode, HostStreamItem, MaxBitrate, MouseButton, StreamSettings, TargetFps,
+        TransportSample, ViewerEvent,
+        cursor_sync::{CursorShape, CursorShapeKind, CursorUpdate},
+    },
+    desktop_stream_wire::KeyframeReason,
+    native_desktop_input::{
+        DesktopHost, DesktopInputEndReason, FocusStop, HeldInput, NativeDesktopInput,
+    },
+    path_selection::MemberPathKind,
+};
+
+use super::{
+    agent_bridge::{
+        AgentBridgeHub, AgentCapturedEvent, ServiceSasDispatcher, TestAudioEvent,
+        run_companion_pid_sync, run_stream_suspension_coordinator,
+    },
+    agent_protocol::{
+        AgentAudioFrame, AgentCursorUpdate, AgentInputPacket, AgentVideoFrame,
+        MAX_VIDEO_FRAME_BYTES, P2_AUDIO_CAPACITY, P3_VIDEO_CAPACITY, StreamInputWireEvent,
+        VIDEO_FRAGMENT_BYTES, VideoFragmentReassembler, decode_audio_frame, decode_cursor_update,
+        decode_input_packet, decode_release_input, decode_video_fragment, decode_video_frame,
+        encode_audio_frame, encode_cursor_update, encode_input_packet, encode_release_input,
+        encode_video_frame, encode_video_frame_fragments, priority_egress_channel,
+    },
+    agent_worker::{
+        AgentBackend, AgentBridgeConfig, AgentDesktopEvents, AgentDesktopSnapshot,
+        AgentStreamHandle, AgentStreamStartRequest, run_agent_bridge_session,
+    },
+    ipc::{
+        BinaryChannelKind, ConnectionServeConfig, ControlMessage, FrameReader, HANDSHAKE_TIMEOUT,
+        IPC_VERSION, IpcFrame, PipeRole, ValidatedPipeClient, WRITE_TIMEOUT,
+        complete_agent_server_handshake, serve_ipc_connection, write_control_with_timeout,
+    },
+    leases::{LeaseKind, LeaseRegistry, MAX_LEASES_PER_CONNECTION},
+};
+
+fn sample_topology() -> DisplayTopology {
+    DisplayTopology {
+        displays: vec![DisplayDescriptor {
+            id: 1,
+            name: "Primary".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            origin_x: 0,
+            origin_y: 0,
+            primary: true,
+            device_name: r"\\.\DISPLAY1".to_owned(),
+        }],
+        active_display_id: Some(1),
+        mode_notice: None,
+    }
+}
+
+fn hid_key(usage: u16) -> PhysicalKey {
+    PhysicalKey { page: 0x07, usage }
+}
+
+async fn wait_until<F>(timeout: Duration, mut predicate: F)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if predicate() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        predicate(),
+        "condition did not become true within {timeout:?}"
+    );
+}
+
+struct MockStreamState {
+    stream_id: u64,
+    codec: Codec,
+    settings_rx: watch::Receiver<StreamSettings>,
+    keyframe_requested: Arc<AtomicBool>,
+    telemetry_rx: watch::Receiver<TransportSample>,
+    audio_enabled: Arc<AtomicBool>,
+    host_mute_rx: watch::Receiver<bool>,
+    exclude_pid_rx: watch::Receiver<Option<u32>>,
+    events: AgentDesktopEvents,
+    received_viewer_events: Arc<Mutex<Vec<ViewerEvent>>>,
+    release_count: Arc<AtomicUsize>,
+    stopped: Arc<AtomicBool>,
+}
+
+struct MockStreamHandle {
+    received_viewer_events: Arc<Mutex<Vec<ViewerEvent>>>,
+    release_count: Arc<AtomicUsize>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl AgentStreamHandle for MockStreamHandle {
+    fn apply_viewer_event(&mut self, event: ViewerEvent) -> io::Result<()> {
+        self.received_viewer_events.lock().unwrap().push(event);
+        Ok(())
+    }
+
+    fn release_inputs(&mut self) -> io::Result<()> {
+        self.release_count.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn shutdown(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let stopped = Arc::clone(&self.stopped);
+        Box::pin(async move {
+            stopped.store(true, Ordering::Release);
+        })
+    }
+}
+
+struct MockAgentBackend {
+    snapshot: Mutex<AgentDesktopSnapshot>,
+    capture_enabled: AtomicBool,
+    active_route_gen: Mutex<Option<u64>>,
+    injected: Mutex<Vec<Input>>,
+    released: Mutex<Vec<Input>>,
+    release_all_count: AtomicUsize,
+    held: Mutex<HeldInput>,
+    desktop_events: Mutex<Option<AgentDesktopEvents>>,
+    active_stream: Mutex<Option<Arc<MockStreamState>>>,
+    last_exclude_pid: Mutex<Option<u32>>,
+}
+
+impl MockAgentBackend {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            snapshot: Mutex::new(AgentDesktopSnapshot {
+                interactive: true,
+                monitors: vec![Rect::new(0, 0, 1920, 1080)],
+                cursor: Point::new(100, 100),
+            }),
+            capture_enabled: AtomicBool::new(false),
+            active_route_gen: Mutex::new(None),
+            injected: Mutex::new(Vec::new()),
+            released: Mutex::new(Vec::new()),
+            release_all_count: AtomicUsize::new(0),
+            held: Mutex::new(HeldInput::default()),
+            desktop_events: Mutex::new(None),
+            active_stream: Mutex::new(None),
+            last_exclude_pid: Mutex::new(None),
+        })
+    }
+
+    fn take_stream(&self) -> Option<Arc<MockStreamState>> {
+        self.active_stream.lock().unwrap().clone()
+    }
+
+    fn events(&self) -> Option<AgentDesktopEvents> {
+        self.desktop_events.lock().unwrap().clone()
+    }
+}
+
+impl AgentBackend for MockAgentBackend {
+    fn snapshot(&self) -> AgentDesktopSnapshot {
+        self.snapshot.lock().unwrap().clone()
+    }
+
+    fn start_stream(
+        &self,
+        req: AgentStreamStartRequest,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn AgentStreamHandle>>> + Send + '_>> {
+        Box::pin(async move {
+            let received_viewer_events = Arc::new(Mutex::new(Vec::new()));
+            let release_count = Arc::new(AtomicUsize::new(0));
+            let stopped = Arc::new(AtomicBool::new(false));
+            let events = AgentDesktopEvents::new(req.egress.clone());
+
+            events.send_stream_ready(
+                req.stream_id,
+                req.settings.codec,
+                "mock-nvenc".to_owned(),
+                1920,
+                1080,
+                sample_topology(),
+            );
+
+            let state = Arc::new(MockStreamState {
+                stream_id: req.stream_id,
+                codec: req.settings.codec,
+                settings_rx: req.settings_rx,
+                keyframe_requested: req.keyframe_requested,
+                telemetry_rx: req.telemetry_rx,
+                audio_enabled: req.audio_enabled,
+                host_mute_rx: req.host_mute_rx,
+                exclude_pid_rx: req.exclude_pid_rx,
+                events,
+                received_viewer_events: Arc::clone(&received_viewer_events),
+                release_count: Arc::clone(&release_count),
+                stopped: Arc::clone(&stopped),
+            });
+            *self.active_stream.lock().unwrap() = Some(state);
+
+            Ok(Box::new(MockStreamHandle {
+                received_viewer_events,
+                release_count,
+                stopped,
+            }) as Box<dyn AgentStreamHandle>)
+        })
+    }
+
+    fn set_capture(&self, enabled: bool) {
+        self.capture_enabled.store(enabled, Ordering::Release);
+    }
+
+    fn route(&self, generation: u64, _dragging: bool, events: AgentDesktopEvents) -> bool {
+        *self.desktop_events.lock().unwrap() = Some(events);
+        *self.active_route_gen.lock().unwrap() = Some(generation);
+        true
+    }
+
+    fn receive_route(&self, generation: u64, events: AgentDesktopEvents) -> bool {
+        *self.desktop_events.lock().unwrap() = Some(events);
+        *self.active_route_gen.lock().unwrap() = Some(generation);
+        true
+    }
+
+    fn resume_local(&self, _generation: u64) {
+        *self.active_route_gen.lock().unwrap() = None;
+    }
+
+    fn place(&self, point: Point) -> io::Result<Point> {
+        let mut snap = self.snapshot.lock().unwrap();
+        let clamped = Point::new(point.x.clamp(0, 1919), point.y.clamp(0, 1079));
+        snap.cursor = clamped;
+        Ok(clamped)
+    }
+
+    fn inject(&self, input: Input) -> io::Result<Option<Point>> {
+        self.injected.lock().unwrap().push(input);
+        match input {
+            Input::Motion(delta) => {
+                let mut snap = self.snapshot.lock().unwrap();
+                let next = Point::new(
+                    (snap.cursor.x + delta.x).clamp(0, 1919),
+                    (snap.cursor.y + delta.y).clamp(0, 1079),
+                );
+                snap.cursor = next;
+                Ok(Some(next))
+            }
+            Input::Key { key, down } => {
+                let mut held = self.held.lock().unwrap();
+                if down {
+                    held.keys.insert(key);
+                } else {
+                    held.keys.remove(&key);
+                }
+                Ok(None)
+            }
+            Input::Button { button, down } => {
+                let mut held = self.held.lock().unwrap();
+                if down {
+                    held.buttons.insert(button);
+                } else {
+                    held.buttons.remove(&button);
+                }
+                Ok(None)
+            }
+            Input::Wheel { .. } => Ok(None),
+        }
+    }
+
+    fn release(&self, input: Input) {
+        self.released.lock().unwrap().push(input);
+        match input {
+            Input::Key { key, .. } => {
+                self.held.lock().unwrap().keys.remove(&key);
+            }
+            Input::Button { button, .. } => {
+                self.held.lock().unwrap().buttons.remove(&button);
+            }
+            _ => {}
+        }
+    }
+
+    fn release_all_inputs(&self) {
+        self.release_all_count.fetch_add(1, Ordering::AcqRel);
+        self.capture_enabled.store(false, Ordering::Release);
+        self.held.lock().unwrap().keys.clear();
+        self.held.lock().unwrap().buttons.clear();
+    }
+
+    fn held_input(&self) -> HeldInput {
+        self.held.lock().unwrap().clone()
+    }
+
+    fn start_desktop_input_forwarding(
+        &self,
+        events: AgentDesktopEvents,
+        _cancel: CancellationToken,
+    ) {
+        *self.desktop_events.lock().unwrap() = Some(events);
+    }
+
+    fn on_exclude_pid_changed(&self, pid: Option<u32>) {
+        *self.last_exclude_pid.lock().unwrap() = pid;
+    }
+}
+
+/// Helper that connects a `MockAgentBackend` to `hub` over a real
+/// `tokio::io::duplex` pair using the full Agent handshake + reader preservation.
+fn spawn_duplex_agent_pair(
+    hub: Arc<AgentBridgeHub>,
+    backend: Arc<MockAgentBackend>,
+    generation: u64,
+    session_id: u32,
+    recovery_report: Option<ControlMessage>,
+    service_shutdown: CancellationToken,
+    agent_cancel: CancellationToken,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<io::Result<()>>,
+) {
+    let (mut service_io, agent_io) = tokio::io::duplex(64 * 1024);
+
+    let service_task = tokio::spawn(async move {
+        let mut reader = FrameReader::new();
+        let client = ValidatedPipeClient {
+            pid: 5000 + generation as u32,
+            session_id,
+        };
+        let ok = complete_agent_server_handshake(
+            &mut service_io,
+            &mut reader,
+            client,
+            "MioCubeHostTest",
+            &service_shutdown,
+            WRITE_TIMEOUT,
+            HANDSHAKE_TIMEOUT,
+            || Some(session_id),
+        )
+        .await
+        .expect("agent server handshake");
+        assert!(ok);
+        let _ = hub
+            .serve_agent_transport_with_reader(
+                service_io,
+                reader,
+                generation,
+                session_id,
+                service_shutdown,
+            )
+            .await;
+    });
+
+    let agent_task = tokio::spawn(async move {
+        run_agent_bridge_session(
+            agent_io,
+            AgentBridgeConfig {
+                session_id,
+                pid: 5000 + generation as u32,
+            },
+            backend,
+            recovery_report,
+            agent_cancel,
+        )
+        .await
+        .map_err(|err| io::Error::other(err.to_string()))
+    });
+
+    (service_task, agent_task)
+}
+
+#[test]
+fn protocol_binary_codecs_roundtrip() {
+    let video = AgentVideoFrame {
+        stream_id: 7,
+        frame: Frame {
+            sequence: 42,
+            capture_us: 123_456,
+            random_access: true,
+            data: vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42],
+        },
+        reconfigured: true,
+        reconfig_epoch: 3,
+    };
+    let IpcFrame::Binary(bin) = encode_video_frame(&video).expect("encode video") else {
+        panic!("expected binary frame");
+    };
+    assert_eq!(bin.channel, BinaryChannelKind::VideoFrame);
+    assert_eq!(decode_video_frame(&bin.payload).expect("decode video"), video);
+
+    // Multi-fragment (>64 KiB) video roundtrip through VideoFragmentReassembler.
+    let big_video = AgentVideoFrame {
+        stream_id: 7,
+        frame: Frame {
+            sequence: 43,
+            capture_us: 200_000,
+            random_access: true,
+            data: vec![0x5A; VIDEO_FRAGMENT_BYTES * 3 + 1234],
+        },
+        reconfigured: true,
+        reconfig_epoch: 4,
+    };
+    let fragments = encode_video_frame_fragments(&big_video).expect("encode big video");
+    assert_eq!(fragments.len(), 4);
+    let mut reassembler = VideoFragmentReassembler::new();
+    let mut assembled = None;
+    for frag in fragments {
+        let IpcFrame::Binary(bin) = frag else {
+            panic!("expected binary fragment");
+        };
+        if let Some(done) = reassembler.push(&bin.payload).expect("push fragment") {
+            assembled = Some(done);
+        }
+    }
+    assert_eq!(assembled, Some(big_video));
+
+    let audio = AgentAudioFrame {
+        stream_id: 7,
+        frame: AudioFrame {
+            seq: 99,
+            timestamp_us: 980_000,
+            flags: 0x00,
+            payload: vec![0xF8, 0xFF, 0xFE, 0x01],
+        },
+    };
+    let IpcFrame::Binary(bin) = encode_audio_frame(&audio).expect("encode audio") else {
+        panic!("expected binary frame");
+    };
+    assert_eq!(bin.channel, BinaryChannelKind::AudioFrame);
+    assert_eq!(decode_audio_frame(&bin.payload).expect("decode audio"), audio);
+
+    let silence = AgentAudioFrame {
+        stream_id: 7,
+        frame: AudioFrame {
+            seq: 100,
+            timestamp_us: 1_000_000,
+            flags: 0x01,
+            payload: Vec::new(),
+        },
+    };
+    let IpcFrame::Binary(bin) = encode_audio_frame(&silence).expect("encode silence") else {
+        panic!("expected binary frame");
+    };
+    assert_eq!(
+        decode_audio_frame(&bin.payload).expect("decode silence"),
+        silence
+    );
+
+    let cursor = AgentCursorUpdate {
+        stream_id: 7,
+        update: CursorUpdate {
+            visible: true,
+            shape: Some(CursorShape {
+                kind: CursorShapeKind::Color,
+                width: 2,
+                height: 2,
+                pitch: 8,
+                hotspot_x: 1,
+                hotspot_y: 0,
+                data: vec![0xFF; 16],
+            }),
+            clear_shape: false,
+        },
+    };
+    let IpcFrame::Binary(bin) = encode_cursor_update(&cursor).expect("encode cursor") else {
+        panic!("expected binary frame");
+    };
+    assert_eq!(bin.channel, BinaryChannelKind::CursorUpdate);
+    assert_eq!(
+        decode_cursor_update(&bin.payload).expect("decode cursor"),
+        cursor
+    );
+
+    let packets = vec![
+        AgentInputPacket::StreamViewer {
+            stream_id: 7,
+            input_generation: 3,
+            event: StreamInputWireEvent::Pointer { x: 1000, y: 2000 },
+        },
+        AgentInputPacket::StreamViewer {
+            stream_id: 7,
+            input_generation: 3,
+            event: StreamInputWireEvent::Button {
+                button: MouseButton::Right,
+                down: true,
+            },
+        },
+        AgentInputPacket::StreamViewer {
+            stream_id: 7,
+            input_generation: 3,
+            event: StreamInputWireEvent::Key {
+                usage: 0x04,
+                down: false,
+            },
+        },
+        AgentInputPacket::StreamViewer {
+            stream_id: 7,
+            input_generation: 3,
+            event: StreamInputWireEvent::Wheel { delta: -120 },
+        },
+        AgentInputPacket::StreamViewer {
+            stream_id: 7,
+            input_generation: 3,
+            event: StreamInputWireEvent::ReleaseInput,
+        },
+        AgentInputPacket::DesktopInject {
+            focus_generation: 11,
+            motion_seq: 19,
+            input: Input::Motion(Point::new(-12, 34)),
+        },
+        AgentInputPacket::DesktopInject {
+            focus_generation: 11,
+            motion_seq: 0,
+            input: Input::Key {
+                key: hid_key(0x04),
+                down: true,
+            },
+        },
+        AgentInputPacket::DesktopInject {
+            focus_generation: 11,
+            motion_seq: 0,
+            input: Input::Button {
+                button: Button::Forward,
+                down: false,
+            },
+        },
+        AgentInputPacket::DesktopInject {
+            focus_generation: 11,
+            motion_seq: 0,
+            input: Input::Wheel {
+                horizontal: true,
+                delta: -120,
+            },
+        },
+        AgentInputPacket::DesktopCapturedMotion {
+            cursor: Point::new(1919, 540),
+            delta: Point::new(8, 0),
+            left_held: true,
+        },
+        AgentInputPacket::DesktopCapturedEvent {
+            generation: 5,
+            input: Input::Key {
+                key: hid_key(0x05),
+                down: true,
+            },
+        },
+    ];
+    for pkt in packets {
+        let IpcFrame::Binary(bin) = encode_input_packet(&pkt) else {
+            panic!("expected binary frame");
+        };
+        assert_eq!(bin.channel, BinaryChannelKind::DesktopInputEvent);
+        assert_eq!(
+            decode_input_packet(&bin.payload).expect("decode input"),
+            pkt
+        );
+    }
+
+    let key = hid_key(0x28);
+    let kind = encode_release_input(Input::Key { key, down: false }).unwrap();
+    assert_eq!(
+        decode_release_input(kind).unwrap(),
+        Input::Key { key, down: false }
+    );
+    let bkind = encode_release_input(Input::Button {
+        button: Button::Left,
+        down: false,
+    })
+    .unwrap();
+    assert_eq!(
+        decode_release_input(bkind).unwrap(),
+        Input::Button {
+            button: Button::Left,
+            down: false,
+        }
+    );
+}
+
+#[tokio::test]
+async fn priority_scheduler_p0_overtakes_saturated_p3_video_without_hol_blocking() {
+    let (tx, rx) = priority_egress_channel();
+    let idr_flag = Arc::new(AtomicBool::new(false));
+    tx.bind_idr_rearm_flag(Some(Arc::clone(&idr_flag)));
+
+    // Saturate P3 video beyond P3_VIDEO_CAPACITY: must drop oldest & arm IDR.
+    for seq in 0..20u64 {
+        assert!(
+            tx.send_p3_video_frame(AgentVideoFrame {
+                stream_id: 1,
+                frame: Frame {
+                    sequence: seq,
+                    capture_us: seq * 16_666,
+                    random_access: seq == 0,
+                    data: vec![0xAA; 2048],
+                },
+                reconfigured: false,
+                reconfig_epoch: 0,
+            })
+            .unwrap()
+        );
+    }
+    assert!(
+        idr_flag.load(Ordering::Acquire),
+        "dropping P3 video frames must immediately arm IDR keyframe recovery"
+    );
+    assert!(tx.take_idr_rearm());
+
+    // Saturate P2 audio beyond P2_AUDIO_CAPACITY: must keep latest ring.
+    for seq in 0..15u32 {
+        let frame = encode_audio_frame(&AgentAudioFrame {
+            stream_id: 1,
+            frame: AudioFrame {
+                seq,
+                timestamp_us: u64::from(seq) * 20_000,
+                flags: 0,
+                payload: vec![seq as u8; 160],
+            },
+        })
+        .unwrap();
+        assert!(tx.send_p2_audio(frame));
+    }
+
+    // Queue P1 cursor update.
+    assert!(tx.send_p1_cursor_update(AgentCursorUpdate {
+        stream_id: 1,
+        update: CursorUpdate {
+            visible: true,
+            shape: None,
+            clear_shape: false,
+        },
+    }));
+
+    // Queue P0 release & stop LAST — they must overtake P1, P2, and P3!
+    assert!(tx.send_p0_control(ControlMessage::StreamInputRelease {
+        stream_id: 1,
+        input_generation: 2,
+    }));
+    assert!(tx.send_p0_control(ControlMessage::StreamStop { stream_id: 1 }));
+
+    let metrics = tx.metrics();
+    assert_eq!(metrics.p3_video_dropped, (20 - P3_VIDEO_CAPACITY) as u64);
+    assert_eq!(metrics.p2_audio_dropped, (15 - P2_AUDIO_CAPACITY) as u64);
+
+    let (writer_io, mut reader_io) = tokio::io::duplex(256 * 1024);
+    let cancel = CancellationToken::new();
+    tx.close();
+    let writer_task = tokio::spawn(rx.run_writer(writer_io, WRITE_TIMEOUT, cancel));
+
+    let mut frame_reader = FrameReader::new();
+    let mut observed = Vec::new();
+    while let Ok(frame) = frame_reader.read_frame(&mut reader_io).await {
+        observed.push(frame);
+    }
+    writer_task.await.unwrap().expect("writer finished cleanly");
+
+    // Expected strict priority order: 2 P0 -> 1 P1 -> 8 P2 (latest 7..15) -> 2 P3 (latest 18..20)
+    assert_eq!(observed.len(), 2 + 1 + P2_AUDIO_CAPACITY + P3_VIDEO_CAPACITY);
+    assert!(matches!(
+        observed[0],
+        IpcFrame::Control(ControlMessage::StreamInputRelease {
+            stream_id: 1,
+            input_generation: 2,
+        })
+    ));
+    assert!(matches!(
+        observed[1],
+        IpcFrame::Control(ControlMessage::StreamStop { stream_id: 1 })
+    ));
+    assert!(matches!(
+        observed[2],
+        IpcFrame::Binary(ref b) if b.channel == BinaryChannelKind::CursorUpdate
+    ));
+
+    for (i, frame) in observed[3..3 + P2_AUDIO_CAPACITY].iter().enumerate() {
+        let IpcFrame::Binary(bin) = frame else {
+            panic!("expected audio binary frame at index {}", 3 + i);
+        };
+        assert_eq!(bin.channel, BinaryChannelKind::AudioFrame);
+        let decoded = decode_audio_frame(&bin.payload).unwrap();
+        assert_eq!(decoded.frame.seq, (15 - P2_AUDIO_CAPACITY + i) as u32);
+    }
+
+    for (i, frame) in observed[3 + P2_AUDIO_CAPACITY..].iter().enumerate() {
+        let IpcFrame::Binary(bin) = frame else {
+            panic!(
+                "expected video binary frame at index {}",
+                3 + P2_AUDIO_CAPACITY + i
+            );
+        };
+        assert_eq!(bin.channel, BinaryChannelKind::VideoFrame);
+        let decoded = decode_video_frame(&bin.payload).unwrap();
+        assert_eq!(decoded.frame.sequence, (20 - P3_VIDEO_CAPACITY + i) as u64);
+    }
+}
+
+#[tokio::test]
+async fn service_agent_duplex_roundtrip_video_audio_cursor_controls_and_sas() {
+    let sas_calls = Arc::new(AtomicUsize::new(0));
+    let sas_calls_ref = Arc::clone(&sas_calls);
+    let hub = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(move || {
+        sas_calls_ref.fetch_add(1, Ordering::AcqRel);
+        (CtrlAltDelOutcome::Sent, None)
+    })));
+    let backend = MockAgentBackend::new();
+    let service_shutdown = CancellationToken::new();
+    let agent_cancel = CancellationToken::new();
+
+    let recovery = ControlMessage::StartupRecoveryReport {
+        interactive_available: true,
+        display_modes_restored: 2,
+        display_error: None,
+        audio_mute_restored: true,
+        audio_error: None,
+    };
+
+    let (service_task, agent_task) = spawn_duplex_agent_pair(
+        Arc::clone(&hub),
+        Arc::clone(&backend),
+        1,
+        1,
+        Some(recovery),
+        service_shutdown.clone(),
+        agent_cancel.clone(),
+    );
+
+    wait_until(Duration::from_secs(3), || {
+        hub.active_agent_info() == Some((1, 1)) && hub.last_recovery_report().is_some()
+    })
+    .await;
+
+    let report = hub.last_recovery_report().unwrap();
+    assert!(report.interactive_available);
+    assert_eq!(report.display_modes_restored, 2);
+    assert!(report.audio_mute_restored);
+
+    // SendCtrlAltDel executes locally in Session 0 Service (never over IPC to Agent).
+    let stream_host = hub.desktop_stream_host();
+    let (outcome, detail) = stream_host.send_ctrl_alt_del();
+    assert_eq!(outcome, CtrlAltDelOutcome::Sent);
+    assert_eq!(detail, None);
+    assert_eq!(sas_calls.load(Ordering::Acquire), 1);
+
+    // Push Service-level host mute & audio exclude PID before stream starts.
+    hub.set_host_mute_enabled(true);
+    hub.set_audio_exclude_pid(Some(7777));
+    wait_until(Duration::from_secs(2), || {
+        *backend.last_exclude_pid.lock().unwrap() == Some(7777)
+    })
+    .await;
+
+    // Start DesktopStream over the real duplex IPC link.
+    let initial_settings = StreamSettings::default();
+    let mut stream = hub
+        .open_test_stream(Codec::H264, initial_settings)
+        .await
+        .expect("open_test_stream");
+    assert_eq!(stream.encoder_implementation, "mock-nvenc");
+    assert_eq!(stream.width, 1920);
+    assert_eq!(stream.height, 1080);
+    assert_eq!(stream.topology.active_display_id, Some(1));
+
+    let agent_stream = backend.take_stream().expect("agent started stream");
+    assert_eq!(agent_stream.stream_id, stream.stream_id);
+    assert_eq!(agent_stream.codec, Codec::H264);
+    assert!(*agent_stream.host_mute_rx.borrow());
+    assert_eq!(*agent_stream.exclude_pid_rx.borrow(), Some(7777));
+
+    // Agent -> Service: video frame, reconfigured video frame, audio state/frame/reset, cursor, displays.
+    let f1 = Frame {
+        sequence: 1,
+        capture_us: 1000,
+        random_access: true,
+        data: vec![1, 2, 3, 4],
+    };
+    assert!(
+        agent_stream
+            .events
+            .send_video_frame(stream.stream_id, &f1, false, 0)
+    );
+    let item1 = tokio::time::timeout(Duration::from_secs(2), stream.video_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(item1, HostStreamItem::Frame(ref f) if f == &f1));
+
+    let reconfig_topology = DisplayTopology {
+        displays: vec![DisplayDescriptor {
+            id: 2,
+            name: "Secondary".to_owned(),
+            width: 2560,
+            height: 1440,
+            refresh_hz: 120,
+            origin_x: 1920,
+            origin_y: 0,
+            primary: false,
+            device_name: r"\\.\DISPLAY2".to_owned(),
+        }],
+        active_display_id: Some(2),
+        mode_notice: None,
+    };
+    assert!(agent_stream.events.send_stream_reconfigured(
+        stream.stream_id,
+        1,
+        Codec::Hevc,
+        "mock-hevc".to_owned(),
+        2560,
+        1440,
+        Some(reconfig_topology.clone()),
+    ));
+    let f2 = Frame {
+        sequence: 2,
+        capture_us: 2000,
+        random_access: true,
+        data: vec![9, 8, 7],
+    };
+    assert!(
+        agent_stream
+            .events
+            .send_video_frame(stream.stream_id, &f2, true, 1)
+    );
+    let item2 = tokio::time::timeout(Duration::from_secs(2), stream.video_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    match item2 {
+        HostStreamItem::Reconfigured {
+            codec,
+            encoder_implementation,
+            width,
+            height,
+            first_frame,
+            topology,
+        } => {
+            assert_eq!(codec, Codec::Hevc);
+            assert_eq!(encoder_implementation, "mock-hevc");
+            assert_eq!((width, height), (2560, 1440));
+            assert_eq!(first_frame, f2);
+            assert_eq!(topology, Some(reconfig_topology.clone()));
+        }
+        HostStreamItem::Frame(_) => panic!("expected Reconfigured, got Frame"),
+    }
+
+    assert!(agent_stream.events.send_stream_audio_state(
+        stream.stream_id,
+        AudioHostState::ProcessLoopback,
+        true,
+    ));
+    let af = AudioFrame {
+        seq: 11,
+        timestamp_us: 220_000,
+        flags: 0,
+        payload: vec![0xDE, 0xAD, 0xBE, 0xEF],
+    };
+    assert!(agent_stream.events.send_audio_frame(stream.stream_id, &af));
+
+    let a1 = tokio::time::timeout(Duration::from_secs(2), stream.audio_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        a1,
+        TestAudioEvent::State {
+            state: AudioHostState::ProcessLoopback,
+            host_muted: true
+        }
+    ));
+    let a2 = tokio::time::timeout(Duration::from_secs(2), stream.audio_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(a2, TestAudioEvent::Frame(ref f) if f == &af));
+
+    // Send P0 AudioReset after the frame is delivered so ordering is deterministic.
+    assert!(
+        agent_stream
+            .events
+            .send_stream_audio_reset(stream.stream_id, AudioResetReason::DeviceChanged)
+    );
+    let a3 = tokio::time::timeout(Duration::from_secs(2), stream.audio_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        a3,
+        TestAudioEvent::Reset(AudioResetReason::DeviceChanged)
+    ));
+
+    let cursor = CursorUpdate {
+        visible: true,
+        shape: Some(CursorShape {
+            kind: CursorShapeKind::Color,
+            width: 2,
+            height: 2,
+            pitch: 8,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            data: vec![0x77; 16],
+        }),
+        clear_shape: false,
+    };
+    assert!(
+        agent_stream
+            .events
+            .send_cursor_update(stream.stream_id, &cursor)
+    );
+    assert!(
+        agent_stream
+            .events
+            .send_stream_displays(stream.stream_id, reconfig_topology.clone())
+    );
+    let mut saw_cursor = false;
+    let mut saw_displays = false;
+    for _ in 0..2 {
+        match tokio::time::timeout(Duration::from_secs(2), stream.control_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            HostControlItem::Cursor(c) => {
+                assert_eq!(c, cursor);
+                saw_cursor = true;
+            }
+            HostControlItem::Displays(d) => {
+                assert_eq!(d, reconfig_topology);
+                saw_displays = true;
+            }
+        }
+    }
+    assert!(saw_cursor && saw_displays);
+
+    // Service -> Agent: UpdateSettings, RequestKeyframe, Telemetry, AudioEnabled, ViewerEvent, ReleaseInput, Stop.
+    let mut updated = initial_settings;
+    updated.target_fps = TargetFps::Fps120;
+    updated.resolution_cap = EncodeResolutionCap::P1080;
+    updated.max_bitrate = MaxBitrate::Mbps20;
+    updated.host_display_mode = HostDisplayMode::UseClient;
+    assert!(stream.update_settings(updated));
+    assert!(stream.request_keyframe(KeyframeReason::Explicit));
+    assert!(stream.send_telemetry(Some(14), 3, Some(MemberPathKind::Direct), Some(9), 2));
+    assert!(stream.set_audio_enabled(false));
+    assert!(stream.send_viewer_event(ViewerEvent::Pointer { x: 500, y: 600 }));
+    assert!(stream.send_viewer_event(ViewerEvent::Button {
+        button: MouseButton::Left,
+        down: true,
+    }));
+
+    wait_until(Duration::from_secs(2), || {
+        *agent_stream.settings_rx.borrow() == updated
+            && agent_stream.keyframe_requested.load(Ordering::Acquire)
+            && agent_stream.telemetry_rx.borrow().rtt_ms == Some(14)
+            && agent_stream.telemetry_rx.borrow().path_id == Some(9)
+            && !agent_stream.audio_enabled.load(Ordering::Acquire)
+            && agent_stream.received_viewer_events.lock().unwrap().len() == 2
+    })
+    .await;
+
+    // Send P0 ReleaseInput after verifying gen-1 viewer events arrived (otherwise P0
+    // intentionally preempts P1 and the generation fence drops stale gen-1 inputs).
+    assert!(stream.release_input());
+    wait_until(Duration::from_secs(2), || {
+        agent_stream.release_count.load(Ordering::Acquire) == 1
+    })
+    .await;
+
+    stream.stop();
+    wait_until(Duration::from_secs(2), || {
+        agent_stream.stopped.load(Ordering::Acquire)
+    })
+    .await;
+
+    agent_cancel.cancel();
+    service_shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), service_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), agent_task).await;
+}
+
+#[tokio::test]
+async fn service_agent_duplex_roundtrip_desktop_input_and_nonblocking_cursor_echo() {
+    let hub = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
+        (CtrlAltDelOutcome::Unavailable, None)
+    })));
+    let backend = MockAgentBackend::new();
+    let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+    hub.set_captured_event_observer(obs_tx);
+
+    let service_shutdown = CancellationToken::new();
+    let agent_cancel = CancellationToken::new();
+    let (service_task, agent_task) = spawn_duplex_agent_pair(
+        Arc::clone(&hub),
+        Arc::clone(&backend),
+        1,
+        1,
+        None,
+        service_shutdown.clone(),
+        agent_cancel.clone(),
+    );
+
+    let host = hub.desktop_input_host();
+    wait_until(Duration::from_secs(2), || {
+        host.interactive() && host.monitors().is_ok_and(|m| m.len() == 1)
+    })
+    .await;
+
+    // Place + CursorEcho reconciliation.
+    host.place(Point::new(500, 400)).expect("place");
+    assert_eq!(host.cursor().unwrap(), Point::new(500, 400));
+
+    // Inject Motion: cursor() immediately returns optimistic position (non-blocking!),
+    // while Agent applies and echoes actual clamped cursor.
+    host.inject(Input::Motion(Point::new(30, -20)))
+        .expect("inject motion");
+    assert_eq!(host.cursor().unwrap(), Point::new(530, 380));
+    wait_until(Duration::from_secs(2), || {
+        backend.snapshot().cursor == Point::new(530, 380)
+    })
+    .await;
+
+    // Inject Key + P0 Release Key.
+    let key_a = hid_key(0x04);
+    host.inject(Input::Key {
+        key: key_a,
+        down: true,
+    })
+    .expect("inject key");
+    wait_until(Duration::from_secs(2), || {
+        backend.held_input().keys.contains(&key_a)
+    })
+    .await;
+    host.release(Input::Key {
+        key: key_a,
+        down: false,
+    });
+    wait_until(Duration::from_secs(2), || {
+        !backend.held_input().keys.contains(&key_a) && !backend.released.lock().unwrap().is_empty()
+    })
+    .await;
+
+    // Capture + Route + CapturedMotion / CapturedEvent Agent -> Service roundtrip.
+    host.capture(true);
+    wait_until(Duration::from_secs(2), || {
+        backend.capture_enabled.load(Ordering::Acquire)
+    })
+    .await;
+
+    let stop = FocusStop::new_for_agent();
+    assert!(host.route_focus(99, stop.clone(), false));
+    wait_until(Duration::from_secs(2), || {
+        *backend.active_route_gen.lock().unwrap() == Some(99)
+    })
+    .await;
+
+    let agent_events = backend.events().expect("agent desktop events");
+    assert!(agent_events.send_captured_motion(Point::new(1919, 500), Point::new(5, 0), true));
+    let ev1 = tokio::time::timeout(Duration::from_secs(2), obs_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ev1,
+        AgentCapturedEvent::Motion {
+            cursor: Point::new(1919, 500),
+            delta: Point::new(5, 0),
+            left_held: true,
+        }
+    );
+
+    assert!(agent_events.send_captured_event(
+        99,
+        Input::Key {
+            key: key_a,
+            down: true,
+        },
+    ));
+    let ev2 = tokio::time::timeout(Duration::from_secs(2), obs_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ev2,
+        AgentCapturedEvent::Routed {
+            generation: 99,
+            input: Input::Key {
+                key: key_a,
+                down: true,
+            },
+        }
+    );
+
+    // Resume local -> Agent replies with held state.
+    host.resume_local(99);
+    wait_until(Duration::from_secs(2), || {
+        backend.active_route_gen.lock().unwrap().is_none()
+    })
+    .await;
+
+    agent_cancel.cancel();
+    service_shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), service_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), agent_task).await;
+}
+
+#[tokio::test]
+async fn agent_sudden_disconnect_cleans_up_stream_and_input_and_accepts_next_generation() {
+    let hub = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
+        (CtrlAltDelOutcome::Sent, None)
+    })));
+    let disconnect_callbacks = Arc::new(AtomicUsize::new(0));
+    let cb_ref = Arc::clone(&disconnect_callbacks);
+    hub.set_on_agent_disconnect(Arc::new(move || {
+        cb_ref.fetch_add(1, Ordering::AcqRel);
+    }));
+    hub.set_host_mute_enabled(true);
+    hub.set_audio_exclude_pid(Some(1234));
+
+    let service_shutdown = CancellationToken::new();
+
+    // Generation 1 connects.
+    let backend1 = MockAgentBackend::new();
+    let cancel1 = CancellationToken::new();
+    let (svc1, ag1) = spawn_duplex_agent_pair(
+        Arc::clone(&hub),
+        Arc::clone(&backend1),
+        1,
+        1,
+        None,
+        service_shutdown.clone(),
+        cancel1.clone(),
+    );
+
+    let input_host = hub.desktop_input_host();
+    wait_until(Duration::from_secs(2), || {
+        hub.active_agent_info() == Some((1, 1)) && input_host.interactive()
+    })
+    .await;
+
+    // Open an active stream + an active DesktopInput focus route + held key.
+    let mut stream1 = hub
+        .open_test_stream(Codec::H264, StreamSettings::default())
+        .await
+        .expect("gen1 stream");
+    let stop1 = FocusStop::new_for_agent();
+    assert!(input_host.route_focus(7, stop1.clone(), false));
+
+    let key = hid_key(0x04);
+    let held_state = HeldInput {
+        keys: [key].into_iter().collect(),
+        buttons: Default::default(),
+        dragging: false,
+    };
+    backend1.events().unwrap().send_held_state(&held_state);
+    wait_until(Duration::from_secs(2), || {
+        input_host.held_input_snapshot().1.keys.contains(&key)
+    })
+    .await;
+
+    // Suddenly crash/disconnect Generation 1!
+    cancel1.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), ag1).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), svc1).await;
+
+    // Service must immediately fail active stream, release held/focus state, and stay alive!
+    let next_video = tokio::time::timeout(Duration::from_secs(2), stream1.video_rx.recv())
+        .await
+        .expect("stream1 must not hang on agent disconnect");
+    assert!(
+        matches!(next_video, Some(Err(_)) | None),
+        "expected stream error or EOF on agent disconnect"
+    );
+    assert!(
+        stop1.recorded_reason() == Some(DesktopInputEndReason::Disconnected),
+        "FocusStop must be cancelled with Disconnected on agent drop"
+    );
+    assert!(!input_host.interactive());
+    assert!(input_host.held_input_snapshot().1.keys.is_empty());
+    assert_eq!(disconnect_callbacks.load(Ordering::Acquire), 1);
+    assert_eq!(hub.active_agent_info(), None);
+    assert!(!service_shutdown.is_cancelled());
+
+    // Generation 2 connects on Session 2 — Service seamlessly reattaches and replays state!
+    let backend2 = MockAgentBackend::new();
+    let cancel2 = CancellationToken::new();
+    let (svc2, ag2) = spawn_duplex_agent_pair(
+        Arc::clone(&hub),
+        Arc::clone(&backend2),
+        2,
+        2,
+        None,
+        service_shutdown.clone(),
+        cancel2.clone(),
+    );
+
+    wait_until(Duration::from_secs(2), || {
+        hub.active_agent_info() == Some((2, 2))
+            && input_host.interactive()
+            && *backend2.last_exclude_pid.lock().unwrap() == Some(1234)
+    })
+    .await;
+
+    let mut stream2 = hub
+        .open_test_stream(Codec::H264, StreamSettings::default())
+        .await
+        .expect("gen2 stream after reconnect");
+    let ag2_stream = backend2.take_stream().expect("gen2 stream active");
+    assert!(*ag2_stream.host_mute_rx.borrow());
+
+    let frame = Frame {
+        sequence: 1,
+        capture_us: 500,
+        random_access: true,
+        data: vec![0x00, 0x00, 0x01, 0x65],
+    };
+    assert!(
+        ag2_stream
+            .events
+            .send_video_frame(stream2.stream_id, &frame, false, 0)
+    );
+    let received = tokio::time::timeout(Duration::from_secs(2), stream2.video_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(received, HostStreamItem::Frame(ref f) if f == &frame));
+
+    cancel2.cancel();
+    service_shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), svc2).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), ag2).await;
+}
+
+#[tokio::test]
+async fn stream_input_suspension_connection_lease_auto_restores_on_viewer_pipe_drop() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let desktop_input = NativeDesktopInput::open(temp.path().join("desktop-input.json"))
+        .expect("open NativeDesktopInput");
+
+    let leases = LeaseRegistry::new();
+    let hub = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
+        (CtrlAltDelOutcome::Unavailable, None)
+    })));
+    let backend = MockAgentBackend::new();
+    let shutdown = CancellationToken::new();
+    let agent_cancel = CancellationToken::new();
+
+    // Start live Agent + Service bridge + companion PID sync + StreamInputSuspension coordinator.
+    let (svc_agent_task, agent_task) = spawn_duplex_agent_pair(
+        Arc::clone(&hub),
+        Arc::clone(&backend),
+        1,
+        2,
+        None,
+        shutdown.clone(),
+        agent_cancel.clone(),
+    );
+    let susp_task = tokio::spawn(run_stream_suspension_coordinator(
+        leases.clone(),
+        Arc::clone(&desktop_input),
+        shutdown.child_token(),
+    ));
+    let pid_task = tokio::spawn(run_companion_pid_sync(
+        leases.clone(),
+        Arc::clone(&hub),
+        shutdown.child_token(),
+    ));
+
+    wait_until(Duration::from_secs(2), || {
+        hub.active_agent_info() == Some((1, 2))
+    })
+    .await;
+
+    // Simulate a UserCompanion viewer connecting over a real duplex IPC pipe.
+    let (server_io, mut viewer_io) = tokio::io::duplex(16 * 1024);
+    let viewer_pid = 4242u32;
+    let viewer_session = 2u32;
+    let peer_vk = SigningKey::from_bytes(&[0x42; 32]).verifying_key();
+    let peer_bytes = *peer_vk.as_bytes();
+    let (_active_session_tx, active_session_rx) = watch::channel(Some(viewer_session));
+
+    let server_leases = leases.clone();
+    let server_shutdown = shutdown.clone();
+    let session_cancel = CancellationToken::new();
+    let ipc_server_task = tokio::spawn(async move {
+        let _ = serve_ipc_connection(
+            server_io,
+            ConnectionServeConfig {
+                role: PipeRole::UserCompanion,
+                client: ValidatedPipeClient {
+                    pid: viewer_pid,
+                    session_id: viewer_session,
+                },
+                service_name: "MioCubeHostTest".to_owned(),
+                leases: server_leases,
+                active_session_rx,
+                shutdown: server_shutdown,
+                session_cancel,
+                write_timeout: WRITE_TIMEOUT,
+                handshake_timeout: HANDSHAKE_TIMEOUT,
+            },
+            move || Some(viewer_session),
+        )
+        .await;
+    });
+
+    let mut viewer_reader = FrameReader::new();
+    write_control_with_timeout(
+        &mut viewer_io,
+        &ControlMessage::Hello {
+            role: PipeRole::UserCompanion,
+            pid: viewer_pid,
+            session_id: viewer_session,
+            protocol_version: IPC_VERSION,
+        },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let welcome = viewer_reader.read_frame(&mut viewer_io).await.unwrap();
+    assert!(matches!(
+        welcome,
+        IpcFrame::Control(ControlMessage::Welcome { .. })
+    ));
+
+    // Acquire connection-bound StreamInputSuspension lease for `peer_vk`.
+    write_control_with_timeout(
+        &mut viewer_io,
+        &ControlMessage::AcquireLease {
+            lease: LeaseKind::StreamInputSuspension { peer: peer_bytes },
+        },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let ack = viewer_reader.read_frame(&mut viewer_io).await.unwrap();
+    assert!(matches!(
+        ack,
+        IpcFrame::Control(ControlMessage::LeaseAck { acquired: true, .. })
+    ));
+
+    // Verify same-peer DesktopInput is now suspended AND Agent received companion PID for loopback exclusion.
+    wait_until(Duration::from_secs(2), || {
+        leases.is_input_suspended_for(&peer_bytes)
+            && desktop_input
+                .status()
+                .suspended_for_stream
+                .contains(&peer_vk)
+            && *backend.last_exclude_pid.lock().unwrap() == Some(viewer_pid)
+    })
+    .await;
+
+    // Abruptly drop the simulated viewer pipe without sending ReleaseLease!
+    drop(viewer_io);
+    let _ = tokio::time::timeout(Duration::from_secs(2), ipc_server_task).await;
+
+    // Same-peer DesktopInput MUST automatically restore and exclude PID MUST clear to None!
+    wait_until(Duration::from_secs(2), || {
+        !leases.is_input_suspended_for(&peer_bytes)
+            && desktop_input.status().suspended_for_stream.is_empty()
+            && backend.last_exclude_pid.lock().unwrap().is_none()
+    })
+    .await;
+
+    agent_cancel.cancel();
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), svc_agent_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), agent_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), susp_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), pid_task).await;
+}
+
+#[tokio::test]
+async fn priority_scheduler_preempts_fragmented_large_video_with_p0_release() {
+    let (tx, rx) = priority_egress_channel();
+    // 512 KiB IDR video frame => 8 fragments of 64 KiB each.
+    let big_video = AgentVideoFrame {
+        stream_id: 1,
+        frame: Frame {
+            sequence: 10,
+            capture_us: 100_000,
+            random_access: true,
+            data: vec![0xCC; VIDEO_FRAGMENT_BYTES * 8],
+        },
+        reconfigured: false,
+        reconfig_epoch: 0,
+    };
+    assert!(tx.send_p3_video_frame(big_video).unwrap());
+
+    // Tiny 4 KiB duplex buffer forces writer backpressure after fragment 0 starts writing!
+    let (writer_io, mut reader_io) = tokio::io::duplex(4 * 1024);
+    let cancel = CancellationToken::new();
+    let writer_task = tokio::spawn(rx.run_writer(writer_io, WRITE_TIMEOUT, cancel));
+
+    let mut frame_reader = FrameReader::new();
+    // Read first 64 KiB video fragment (writer is now blocked writing fragment 1).
+    let first = tokio::time::timeout(Duration::from_secs(2), frame_reader.read_frame(&mut reader_io))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        first,
+        IpcFrame::Binary(ref b) if b.channel == BinaryChannelKind::VideoFrame
+    ));
+
+    // Enqueue P0 StreamInputRelease WHILE the 512 KiB video frame is mid-flight!
+    assert!(tx.send_p0_control(ControlMessage::StreamInputRelease {
+        stream_id: 1,
+        input_generation: 2,
+    }));
+    tx.close();
+
+    // Read remaining frames and verify P0 preempted BEFORE the last video fragment!
+    let mut observed = vec![first];
+    while let Ok(frame) = frame_reader.read_frame(&mut reader_io).await {
+        observed.push(frame);
+    }
+    writer_task.await.unwrap().expect("writer finished cleanly");
+
+    let p0_pos = observed
+        .iter()
+        .position(|f| {
+            matches!(
+                f,
+                IpcFrame::Control(ControlMessage::StreamInputRelease {
+                    stream_id: 1,
+                    input_generation: 2,
+                })
+            )
+        })
+        .expect("P0 release must be delivered");
+    assert!(
+        p0_pos < observed.len() - 1,
+        "P0 release must preempt mid-flight 512 KiB video between 64 KiB fragments (p0_pos={p0_pos}, total={})",
+        observed.len()
+    );
+}
+
+#[tokio::test]
+async fn generation_fence_drops_stale_p1_key_down_after_p0_release() {
+    let hub = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
+        (CtrlAltDelOutcome::Unavailable, None)
+    })));
+    let backend = MockAgentBackend::new();
+    let service_shutdown = CancellationToken::new();
+    let agent_cancel = CancellationToken::new();
+
+    // Direct duplex so we can simulate a P0 release followed by an out-of-order
+    // stale gen-1 P1 KeyDown packet arriving at the Agent.
+    let (mut svc_io, ag_io) = tokio::io::duplex(128 * 1024);
+    let ag_backend = Arc::clone(&backend);
+    let ag_cancel = agent_cancel.clone();
+    let agent_task = tokio::spawn(async move {
+        run_agent_bridge_session(
+            ag_io,
+            AgentBridgeConfig {
+                session_id: 1,
+                pid: 2001,
+            },
+            ag_backend,
+            None,
+            ag_cancel,
+        )
+        .await
+    });
+
+    let mut reader = FrameReader::new();
+    let hello = reader.read_frame(&mut svc_io).await.unwrap();
+    assert!(matches!(hello, IpcFrame::Control(ControlMessage::Hello { .. })));
+    write_control_with_timeout(
+        &mut svc_io,
+        &ControlMessage::Welcome {
+            service_name: "MioCubeHostTest".to_owned(),
+            service_pid: std::process::id(),
+            active_console_session: Some(1),
+            protocol_version: IPC_VERSION,
+        },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    // Start stream_id=1.
+    write_control_with_timeout(
+        &mut svc_io,
+        &ControlMessage::StreamStart {
+            stream_id: 1,
+            settings: StreamSettings::default(),
+            host_mute_enabled: true,
+        },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    wait_until(Duration::from_secs(2), || backend.take_stream().is_some()).await;
+    let stream_state = backend.take_stream().unwrap();
+
+    // 1. Send valid gen-1 KeyDown -> accepted.
+    let gen1_down = encode_input_packet(&AgentInputPacket::StreamViewer {
+        stream_id: 1,
+        input_generation: 1,
+        event: StreamInputWireEvent::Key {
+            usage: 0x04,
+            down: true,
+        },
+    });
+    super::ipc::write_frame_with_timeout(&mut svc_io, &gen1_down, WRITE_TIMEOUT)
+        .await
+        .unwrap();
+    wait_until(Duration::from_secs(2), || {
+        stream_state.received_viewer_events.lock().unwrap().len() == 1
+    })
+    .await;
+
+    // 2. Send P0 StreamInputRelease advancing fence to input_generation=2.
+    write_control_with_timeout(
+        &mut svc_io,
+        &ControlMessage::StreamInputRelease {
+            stream_id: 1,
+            input_generation: 2,
+        },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    wait_until(Duration::from_secs(2), || {
+        stream_state.release_count.load(Ordering::Acquire) >= 1
+    })
+    .await;
+
+    // 3. Send a stale gen-1 KeyDown AFTER release + a fresh gen-2 KeyDown.
+    let stale_gen1_down = encode_input_packet(&AgentInputPacket::StreamViewer {
+        stream_id: 1,
+        input_generation: 1,
+        event: StreamInputWireEvent::Key {
+            usage: 0x05,
+            down: true,
+        },
+    });
+    let fresh_gen2_down = encode_input_packet(&AgentInputPacket::StreamViewer {
+        stream_id: 1,
+        input_generation: 2,
+        event: StreamInputWireEvent::Key {
+            usage: 0x06,
+            down: true,
+        },
+    });
+    super::ipc::write_frame_with_timeout(&mut svc_io, &stale_gen1_down, WRITE_TIMEOUT)
+        .await
+        .unwrap();
+    super::ipc::write_frame_with_timeout(&mut svc_io, &fresh_gen2_down, WRITE_TIMEOUT)
+        .await
+        .unwrap();
+
+    wait_until(Duration::from_secs(2), || {
+        stream_state.received_viewer_events.lock().unwrap().len() == 2
+    })
+    .await;
+
+    let events = stream_state.received_viewer_events.lock().unwrap().clone();
+    assert_eq!(events.len(), 2);
+    assert!(matches!(events[0], ViewerEvent::Key { usage: 0x04, down: true }));
+    assert!(matches!(events[1], ViewerEvent::Key { usage: 0x06, down: true }));
+    drop(hub);
+
+    agent_cancel.cancel();
+    service_shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), agent_task).await;
+}
+
+#[tokio::test]
+async fn reconfigure_remains_sticky_when_p3_video_drops_first_frame() {
+    let (tx, rx) = priority_egress_channel();
+    let idr_flag = Arc::new(AtomicBool::new(false));
+    tx.bind_idr_rearm_flag(Some(Arc::clone(&idr_flag)));
+
+    // Push a Reconfigured first frame (epoch 1), then push 4 more non-reconfigured
+    // frames so the first frame is evicted from the P3 queue before draining!
+    assert!(
+        tx.send_p3_video_frame(AgentVideoFrame {
+            stream_id: 1,
+            frame: Frame {
+                sequence: 1,
+                capture_us: 1000,
+                random_access: true,
+                data: vec![0x11; 128],
+            },
+            reconfigured: true,
+            reconfig_epoch: 1,
+        })
+        .unwrap()
+    );
+
+    for seq in 2..=5u64 {
+        assert!(
+            tx.send_p3_video_frame(AgentVideoFrame {
+                stream_id: 1,
+                frame: Frame {
+                    sequence: seq,
+                    capture_us: seq * 1000,
+                    random_access: seq == 5,
+                    data: vec![seq as u8; 128],
+                },
+                reconfigured: false,
+                reconfig_epoch: 1,
+            })
+            .unwrap()
+        );
+    }
+
+    // Because the evicted frame had reconfigured=true, IDR must be re-armed AND
+    // the sticky reconfigure marker must remain armed for the subsequent IDR!
+    assert!(idr_flag.load(Ordering::Acquire));
+
+    let (writer_io, mut reader_io) = tokio::io::duplex(64 * 1024);
+    let cancel = CancellationToken::new();
+    tx.close();
+    let writer_task = tokio::spawn(rx.run_writer(writer_io, WRITE_TIMEOUT, cancel));
+
+    let mut frame_reader = FrameReader::new();
+    let mut reassembler = VideoFragmentReassembler::new();
+    let mut frames = Vec::new();
+    while let Ok(IpcFrame::Binary(bin)) = frame_reader.read_frame(&mut reader_io).await {
+        if let Some(v) = reassembler.push(&bin.payload).unwrap() {
+            frames.push(v);
+        }
+    }
+    writer_task.await.unwrap().expect("writer done");
+    assert_eq!(frames.len(), P3_VIDEO_CAPACITY);
+    assert!(
+        frames.iter().any(|f| f.frame.random_access && f.reconfig_epoch == 1),
+        "latest IDR frame must carry reconfig_epoch=1 so Service delivers Reconfigured"
+    );
+}
+
+#[tokio::test]
+async fn obsolete_agent_generation_rejected_and_cannot_clobber_active_generation() {
+    let hub = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
+        (CtrlAltDelOutcome::Unavailable, None)
+    })));
+    let service_shutdown = CancellationToken::new();
+
+    // Attach generation 2 first.
+    let backend2 = MockAgentBackend::new();
+    let cancel2 = CancellationToken::new();
+    let (svc2, ag2) = spawn_duplex_agent_pair(
+        Arc::clone(&hub),
+        Arc::clone(&backend2),
+        2,
+        1,
+        None,
+        service_shutdown.clone(),
+        cancel2.clone(),
+    );
+    wait_until(Duration::from_secs(2), || hub.active_agent_info() == Some((2, 1))).await;
+
+    // Attempt to attach obsolete generation 1 — must be rejected without disturbing gen 2!
+    let (svc_obsolete, _ag_obsolete) = tokio::io::duplex(64 * 1024);
+    let err = hub
+        .serve_agent_transport(svc_obsolete, 1, 1, service_shutdown.clone())
+        .await
+        .expect_err("obsolete generation 1 must be rejected");
+    assert!(
+        err.to_string().contains("obsolete"),
+        "expected obsolete generation violation, got: {err}"
+    );
+    assert_eq!(
+        hub.active_agent_info(),
+        Some((2, 1)),
+        "active generation 2 must remain intact after obsolete rejection"
+    );
+
+    cancel2.cancel();
+    service_shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), svc2).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), ag2).await;
+}
+
+#[test]
+fn strict_binary_validation_rejects_oversized_and_invalid_flags() {
+    // Video: reconfigured=true with random_access=false must be rejected.
+    let bad_reconf = AgentVideoFrame {
+        stream_id: 1,
+        frame: Frame {
+            sequence: 1,
+            capture_us: 100,
+            random_access: false,
+            data: vec![1, 2, 3],
+        },
+        reconfigured: true,
+        reconfig_epoch: 1,
+    };
+    assert!(encode_video_frame_fragments(&bad_reconf).is_err());
+
+    // Video: > MAX_VIDEO_FRAME_BYTES must be rejected on encode AND decode.
+    let huge_video = AgentVideoFrame {
+        stream_id: 1,
+        frame: Frame {
+            sequence: 1,
+            capture_us: 100,
+            random_access: true,
+            data: vec![0u8; MAX_VIDEO_FRAME_BYTES + 1],
+        },
+        reconfigured: false,
+        reconfig_epoch: 0,
+    };
+    assert!(encode_video_frame_fragments(&huge_video).is_err());
+
+    // Craft raw fragment header with unknown flag bits (0x80).
+    let mut bad_frag = vec![0u8; 41];
+    bad_frag[24] = 0x80;
+    assert!(decode_video_fragment(&bad_frag).is_err());
+
+    // Audio: > MAX_AUDIO_FRAME_BYTES rejected.
+    let huge_audio = AgentAudioFrame {
+        stream_id: 1,
+        frame: AudioFrame {
+            seq: 1,
+            timestamp_us: 0,
+            flags: 0,
+            payload: vec![0u8; crate::desktop_stream_wire::MAX_AUDIO_FRAME_BYTES + 1],
+        },
+    };
+    assert!(encode_audio_frame(&huge_audio).is_err());
+
+    // Audio: silence heartbeat flag (0x01) with non-empty payload rejected.
+    let bad_silence = AgentAudioFrame {
+        stream_id: 1,
+        frame: AudioFrame {
+            seq: 1,
+            timestamp_us: 0,
+            flags: 0x01,
+            payload: vec![0xAA],
+        },
+    };
+    assert!(encode_audio_frame(&bad_silence).is_err());
+
+    // Audio: unknown flag bits (0x04) with non-empty payload rejected.
+    let bad_audio_flags = AgentAudioFrame {
+        stream_id: 1,
+        frame: AudioFrame {
+            seq: 1,
+            timestamp_us: 0,
+            flags: 0x04,
+            payload: vec![0xAA],
+        },
+    };
+    assert!(encode_audio_frame(&bad_audio_flags).is_err());
+}
+
+#[test]
+fn host_mute_default_enabled_and_persisted_pref_honored() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let hub = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
+        (CtrlAltDelOutcome::Unavailable, None)
+    })));
+    // Empty/unset data_dir must default to host_mute_enabled = true per stream spec.
+    assert!(hub.load_host_mute_pref_from_data_dir(temp.path()));
+
+    // Persisting host_mute_enabled = false via ViewerPrefsStore must be honored.
+    let store = crate::desktop_stream_experiment::ViewerPrefsStore::open(temp.path().to_path_buf());
+    store
+        .set_host_mute_enabled(false)
+        .expect("persist host mute false");
+    assert!(!hub.load_host_mute_pref_from_data_dir(temp.path()));
+}
+
+#[tokio::test]
+async fn user_companion_single_active_and_lease_bounds_enforced() {
+    let leases = LeaseRegistry::new();
+    let (_sess_tx, sess_rx) = watch::channel(Some(1u32));
+    let shutdown = CancellationToken::new();
+    let session_cancel = CancellationToken::new();
+
+    // First UserCompanion connects and acquires the authoritative companion lease.
+    let (srv1, mut cli1) = tokio::io::duplex(64 * 1024);
+    let srv1_task = tokio::spawn(serve_ipc_connection(
+        srv1,
+        ConnectionServeConfig {
+            role: PipeRole::UserCompanion,
+            client: ValidatedPipeClient {
+                pid: 4001,
+                session_id: 1,
+            },
+            service_name: "MioCubeHostTest".to_owned(),
+            leases: leases.clone(),
+            active_session_rx: sess_rx.clone(),
+            shutdown: shutdown.clone(),
+            session_cancel: session_cancel.clone(),
+            write_timeout: WRITE_TIMEOUT,
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+        },
+        || Some(1),
+    ));
+    let mut r1 = FrameReader::new();
+    write_control_with_timeout(
+        &mut cli1,
+        &ControlMessage::Hello {
+            role: PipeRole::UserCompanion,
+            pid: 4001,
+            session_id: 1,
+            protocol_version: IPC_VERSION,
+        },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        r1.read_frame(&mut cli1).await.unwrap(),
+        IpcFrame::Control(ControlMessage::Welcome { .. })
+    ));
+
+    // Second concurrent UserCompanion in the same session MUST be rejected!
+    let (srv2, mut cli2) = tokio::io::duplex(64 * 1024);
+    let srv2_task = tokio::spawn(serve_ipc_connection(
+        srv2,
+        ConnectionServeConfig {
+            role: PipeRole::UserCompanion,
+            client: ValidatedPipeClient {
+                pid: 4002,
+                session_id: 1,
+            },
+            service_name: "MioCubeHostTest".to_owned(),
+            leases: leases.clone(),
+            active_session_rx: sess_rx.clone(),
+            shutdown: shutdown.clone(),
+            session_cancel: session_cancel.clone(),
+            write_timeout: WRITE_TIMEOUT,
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+        },
+        || Some(1),
+    ));
+    write_control_with_timeout(
+        &mut cli2,
+        &ControlMessage::Hello {
+            role: PipeRole::UserCompanion,
+            pid: 4002,
+            session_id: 1,
+            protocol_version: IPC_VERSION,
+        },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let srv2_res = tokio::time::timeout(Duration::from_secs(2), srv2_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(srv2_res.is_err(), "duplicate UserCompanion must be rejected");
+
+    // Zero peer key must be rejected on AcquireLease.
+    write_control_with_timeout(
+        &mut cli1,
+        &ControlMessage::AcquireLease {
+            lease: LeaseKind::StreamInputSuspension { peer: [0u8; 32] },
+        },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let ack_zero = r1.read_frame(&mut cli1).await.unwrap();
+    assert!(matches!(
+        ack_zero,
+        IpcFrame::Control(ControlMessage::LeaseAck { acquired: false, .. })
+    ));
+
+    // Fill up to MAX_LEASES_PER_CONNECTION (already holds 1 UserCompanion lease,
+    // so MAX_LEASES_PER_CONNECTION - 1 StreamInputSuspension leases succeed, then next fails).
+    for i in 0..(MAX_LEASES_PER_CONNECTION - 1) {
+        let mut seed = [0u8; 32];
+        seed[0] = (i as u8) + 1;
+        let peer = *SigningKey::from_bytes(&seed).verifying_key().as_bytes();
+        write_control_with_timeout(
+            &mut cli1,
+            &ControlMessage::AcquireLease {
+                lease: LeaseKind::StreamInputSuspension { peer },
+            },
+            WRITE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let ack = r1.read_frame(&mut cli1).await.unwrap();
+        assert!(matches!(
+            ack,
+            IpcFrame::Control(ControlMessage::LeaseAck { acquired: true, .. })
+        ));
+    }
+    let overflow_peer = *SigningKey::from_bytes(&[99u8; 32]).verifying_key().as_bytes();
+    write_control_with_timeout(
+        &mut cli1,
+        &ControlMessage::AcquireLease {
+            lease: LeaseKind::StreamInputSuspension {
+                peer: overflow_peer,
+            },
+        },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let ack_overflow = r1.read_frame(&mut cli1).await.unwrap();
+    assert!(matches!(
+        ack_overflow,
+        IpcFrame::Control(ControlMessage::LeaseAck { acquired: false, .. })
+    ));
+
+    drop(cli1);
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv1_task).await;
+}
+
+#[tokio::test]
+async fn stream_start_cancel_joins_and_cleans_up_inflight_startup() {
+    struct SlowStartBackend {
+        start_entered: Arc<tokio::sync::Notify>,
+        release_start: Arc<tokio::sync::Notify>,
+        late_shutdown: Arc<AtomicBool>,
+        late_released: Arc<AtomicUsize>,
+    }
+
+    impl AgentBackend for SlowStartBackend {
+        fn snapshot(&self) -> AgentDesktopSnapshot {
+            AgentDesktopSnapshot {
+                interactive: true,
+                monitors: vec![Rect::new(0, 0, 1920, 1080)],
+                cursor: Point::new(0, 0),
+            }
+        }
+
+        fn start_stream(
+            &self,
+            _req: AgentStreamStartRequest,
+        ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn AgentStreamHandle>>> + Send + '_>>
+        {
+            let entered = Arc::clone(&self.start_entered);
+            let release = Arc::clone(&self.release_start);
+            let late_shutdown = Arc::clone(&self.late_shutdown);
+            let late_released = Arc::clone(&self.late_released);
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                Ok(Box::new(MockStreamHandle {
+                    received_viewer_events: Arc::new(Mutex::new(Vec::new())),
+                    release_count: late_released,
+                    stopped: late_shutdown,
+                }) as Box<dyn AgentStreamHandle>)
+            })
+        }
+
+        fn set_capture(&self, _enabled: bool) {}
+        fn route(&self, _generation: u64, _dragging: bool, _events: AgentDesktopEvents) -> bool {
+            false
+        }
+        fn receive_route(&self, _generation: u64, _events: AgentDesktopEvents) -> bool {
+            false
+        }
+        fn resume_local(&self, _generation: u64) {}
+        fn place(&self, point: Point) -> io::Result<Point> {
+            Ok(point)
+        }
+        fn inject(&self, _input: Input) -> io::Result<Option<Point>> {
+            Ok(None)
+        }
+        fn release(&self, _input: Input) {}
+        fn release_all_inputs(&self) {}
+        fn held_input(&self) -> HeldInput {
+            HeldInput::default()
+        }
+        fn start_desktop_input_forwarding(
+            &self,
+            _events: AgentDesktopEvents,
+            _cancel: CancellationToken,
+        ) {
+        }
+    }
+
+    let start_entered = Arc::new(tokio::sync::Notify::new());
+    let release_start = Arc::new(tokio::sync::Notify::new());
+    let late_shutdown = Arc::new(AtomicBool::new(false));
+    let late_released = Arc::new(AtomicUsize::new(0));
+    let backend = Arc::new(SlowStartBackend {
+        start_entered: Arc::clone(&start_entered),
+        release_start: Arc::clone(&release_start),
+        late_shutdown: Arc::clone(&late_shutdown),
+        late_released: Arc::clone(&late_released),
+    });
+
+    let (mut svc_io, ag_io) = tokio::io::duplex(64 * 1024);
+    let cancel = CancellationToken::new();
+    let ag_task = tokio::spawn(run_agent_bridge_session(
+        ag_io,
+        AgentBridgeConfig {
+            session_id: 1,
+            pid: 3001,
+        },
+        backend,
+        None,
+        cancel.clone(),
+    ));
+
+    let mut reader = FrameReader::new();
+    let _ = reader.read_frame(&mut svc_io).await.unwrap();
+    write_control_with_timeout(
+        &mut svc_io,
+        &ControlMessage::Welcome {
+            service_name: "MioCubeHostTest".to_owned(),
+            service_pid: std::process::id(),
+            active_console_session: Some(1),
+            protocol_version: IPC_VERSION,
+        },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    // Trigger StreamStart, wait until backend enters start_stream, then immediately send Shutdown!
+    write_control_with_timeout(
+        &mut svc_io,
+        &ControlMessage::StreamStart {
+            stream_id: 42,
+            settings: StreamSettings::default(),
+            host_mute_enabled: true,
+        },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), start_entered.notified())
+        .await
+        .expect("backend entered start_stream");
+
+    write_control_with_timeout(
+        &mut svc_io,
+        &ControlMessage::Shutdown {
+            reason: Some("test_cancel_during_startup".to_owned()),
+        },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    // Unblock start_stream slightly later — run_agent_bridge_session MUST await it
+    // and call release_inputs() + shutdown() BEFORE returning!
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    release_start.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(3), ag_task)
+        .await
+        .expect("agent task exited")
+        .unwrap()
+        .expect("clean agent exit");
+
+    assert!(
+        late_shutdown.load(Ordering::Acquire),
+        "in-flight startup stream handle must be cleanly shut down before exit"
+    );
+    assert!(
+        late_released.load(Ordering::Acquire) >= 1,
+        "in-flight startup stream handle must release inputs before exit"
+    );
+}

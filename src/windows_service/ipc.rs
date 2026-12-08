@@ -21,6 +21,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::leases::{ConnectionLeaseGuard, LeaseKind, LeaseRegistry};
+use crate::{
+    desktop_input::{Point, Rect},
+    desktop_stream_wire::{
+        AudioHostState, AudioResetReason, Codec, DisplayTopology, KeyframeReason, StreamSettings,
+    },
+    native_desktop_input::DesktopInputEndReason,
+    path_selection::MemberPathKind,
+};
 
 /// 4-byte wire framing magic identifying MioCube local IPC frames.
 pub const FRAME_MAGIC: [u8; 4] = *b"MCIP";
@@ -179,9 +187,163 @@ pub enum ControlMessage {
         audio_mute_restored: bool,
         audio_error: Option<String>,
     },
+    /// Service -> Agent: start a desktop stream session on the active Session N desktop.
+    /// Note: `audio_exclude_pid` is intentionally NOT carried here — it travels exclusively
+    /// on the ordered `StreamAudioExcludePid` path so a stale `StreamStart` snapshot can never
+    /// overwrite a newer companion EOF clear.
+    StreamStart {
+        stream_id: u64,
+        settings: StreamSettings,
+        host_mute_enabled: bool,
+    },
+    /// Service -> Agent: stop an active desktop stream session and release held stream inputs.
+    StreamStop {
+        stream_id: u64,
+    },
+    /// Agent -> Service: capture + encoder pipeline opened and ready to stream video.
+    StreamReady {
+        stream_id: u64,
+        codec: Codec,
+        encoder_implementation: String,
+        width: u32,
+        height: u32,
+        topology: DisplayTopology,
+    },
+    /// Agent -> Service: stream open or capture pipeline failed fatally.
+    StreamFailed {
+        stream_id: u64,
+        message: String,
+    },
+    /// Agent -> Service: encoder/display reconfigured; sticky until an IDR for `reconfigure_epoch` is accepted.
+    StreamReconfigured {
+        stream_id: u64,
+        #[serde(default)]
+        reconfigure_epoch: u64,
+        codec: Codec,
+        encoder_implementation: String,
+        width: u32,
+        height: u32,
+        topology: Option<DisplayTopology>,
+    },
+    /// Service -> Agent: live viewer stream settings update.
+    StreamUpdateSettings {
+        stream_id: u64,
+        settings: StreamSettings,
+    },
+    /// Service -> Agent: request an immediate IDR keyframe from the capture/encoder worker.
+    StreamRequestKeyframe {
+        stream_id: u64,
+        reason: KeyframeReason,
+    },
+    /// Service -> Agent: periodic transport telemetry + backlog reset count for congestion rate control.
+    StreamTelemetry {
+        stream_id: u64,
+        rtt_ms: Option<u64>,
+        packet_loss_delta: u64,
+        route: Option<MemberPathKind>,
+        path_id: Option<u32>,
+        backlog_resets: u64,
+    },
+    /// Agent -> Service: host display topology changed mid-stream.
+    StreamDisplaysChanged {
+        stream_id: u64,
+        topology: DisplayTopology,
+    },
+    /// Agent -> Service: live host audio capture / auto-mute state changed.
+    StreamAudioState {
+        stream_id: u64,
+        state: AudioHostState,
+        host_muted: bool,
+    },
+    /// Agent -> Service: audio stream epoch reset (e.g. default render device hot-switch).
+    StreamAudioReset {
+        stream_id: u64,
+        reason: AudioResetReason,
+    },
+    /// Service -> Agent: viewer toggled audio receive enabled/disabled.
+    StreamAudioEnabled {
+        stream_id: u64,
+        enabled: bool,
+    },
+    /// Service -> Agent: live host auto-mute preference update.
+    StreamHostMuteChanged {
+        host_mute_enabled: bool,
+    },
+    /// Service -> Agent: active UserCompanion PID for WASAPI Process Loopback self-echo exclusion.
+    StreamAudioExcludePid {
+        pid: Option<u32>,
+    },
+    /// Service -> Agent (P0): immediately release all held keys/buttons for an active stream session,
+    /// fencing out any older queued `StreamViewer` events with generation `< input_generation`.
+    StreamInputRelease {
+        stream_id: u64,
+        #[serde(default)]
+        input_generation: u64,
+    },
+    /// Agent -> Service: current interactive desktop snapshot for DesktopInput host adapter.
+    DesktopInputSnapshot {
+        interactive: bool,
+        monitors: Vec<Rect>,
+        cursor: Point,
+    },
+    /// Service -> Agent: enable or disable low-level desktop input capture hooks.
+    DesktopInputCapture {
+        enabled: bool,
+    },
+    /// Service -> Agent: route local captured input away to a remote peer.
+    DesktopInputRoute {
+        generation: u64,
+        dragging: bool,
+    },
+    /// Service -> Agent: prepare local desktop to receive remote DesktopInput.
+    DesktopInputReceiveRoute {
+        generation: u64,
+    },
+    /// Service -> Agent: return DesktopInput routing back to local desktop.
+    DesktopInputResumeLocal {
+        generation: u64,
+    },
+    /// Service -> Agent: place the host cursor at an absolute virtual-screen coordinate.
+    DesktopInputPlace {
+        #[serde(default)]
+        focus_generation: u64,
+        point: Point,
+        motion_seq: u64,
+    },
+    /// Service -> Agent (P0): explicitly release a specific held key or mouse button,
+    /// fencing out stale P1 input packets from older focus generations.
+    DesktopInputRelease {
+        #[serde(default)]
+        focus_generation: u64,
+        kind: AgentReleaseKind,
+    },
+    /// Agent -> Service (P0): local desktop ended an active DesktopInput focus generation.
+    DesktopInputFocusEnded {
+        generation: u64,
+        reason: DesktopInputEndReason,
+    },
+    /// Agent -> Service (P1): asynchronous OS cursor coordinate echo after motion/place.
+    DesktopInputCursorEcho {
+        point: Point,
+        motion_seq: u64,
+    },
+    /// Agent -> Service (P0): snapshot of currently held local keys/buttons.
+    DesktopInputHeldState {
+        keys: Vec<(u16, u16)>,
+        buttons: Vec<u8>,
+        dragging: bool,
+    },
     Shutdown {
         reason: Option<String>,
     },
+}
+
+/// Specific held DesktopInput key or mouse button released over P0 control.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentReleaseKind {
+    Key { page: u16, usage: u16 },
+    Button { button: u8 },
 }
 
 /// Decoded local IPC frame.
@@ -504,6 +666,20 @@ where
     write_raw_frame(writer, FrameKind::ControlJson, &encoded).await
 }
 
+/// Convenience helper writing any [`IpcFrame`] with a bounded write deadline.
+pub async fn write_frame_with_timeout<W>(
+    writer: &mut W,
+    frame: &IpcFrame,
+    timeout: Duration,
+) -> Result<(), IpcError>
+where
+    W: AsyncWrite + Unpin,
+{
+    tokio::time::timeout(timeout, write_frame(writer, frame))
+        .await
+        .map_err(|_| IpcError::Timeout("IPC frame write"))?
+}
+
 /// Convenience helper writing a [`ControlMessage`] with a bounded write deadline.
 pub async fn write_control_with_timeout<W>(
     writer: &mut W,
@@ -540,6 +716,104 @@ pub struct ConnectionServeConfig {
     pub session_cancel: CancellationToken,
     pub handshake_timeout: Duration,
     pub write_timeout: Duration,
+}
+
+/// Performs the hardened server-side `Hello` -> `Welcome` handshake for an
+/// accepted `PipeRole::Agent` connection, returning `Ok(true)` when the
+/// handshake completed or `Ok(false)` when cancelled cleanly before completion.
+pub async fn complete_agent_server_handshake<S, F>(
+    stream: &mut S,
+    reader: &mut FrameReader,
+    client: ValidatedPipeClient,
+    service_name: &str,
+    shutdown: &CancellationToken,
+    handshake_timeout: Duration,
+    write_timeout: Duration,
+    mut verify_active_session: F,
+) -> Result<bool, IpcError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnMut() -> Option<u32>,
+{
+    let first_frame = tokio::select! {
+        _ = shutdown.cancelled() => return Ok(false),
+        res = tokio::time::timeout(handshake_timeout, reader.read_frame(stream)) => {
+            match res {
+                Ok(Ok(frame)) => frame,
+                Ok(Err(err)) => return Err(err),
+                Err(_) => return Err(IpcError::Timeout("initial Agent Hello handshake")),
+            }
+        }
+    };
+
+    match first_frame {
+        IpcFrame::Control(ControlMessage::Hello {
+            role,
+            protocol_version,
+            ..
+        }) => {
+            if role != PipeRole::Agent {
+                let reason = format!(
+                    "Hello role mismatch: expected {:?}, got {:?}",
+                    PipeRole::Agent,
+                    role
+                );
+                let _ = write_control_with_timeout(
+                    stream,
+                    &ControlMessage::Shutdown {
+                        reason: Some(reason.clone()),
+                    },
+                    write_timeout,
+                )
+                .await;
+                return Err(IpcError::ProtocolViolation(reason));
+            }
+            if protocol_version != IPC_VERSION {
+                let _ = write_control_with_timeout(
+                    stream,
+                    &ControlMessage::Shutdown {
+                        reason: Some(format!("unsupported protocol version {protocol_version}")),
+                    },
+                    write_timeout,
+                )
+                .await;
+                return Err(IpcError::UnsupportedVersion(protocol_version));
+            }
+        }
+        other => {
+            let reason = format!("expected Hello as first frame, got {other:?}");
+            let _ = write_control_with_timeout(
+                stream,
+                &ControlMessage::Shutdown {
+                    reason: Some(reason.clone()),
+                },
+                write_timeout,
+            )
+            .await;
+            return Err(IpcError::ProtocolViolation(reason));
+        }
+    }
+
+    if shutdown.is_cancelled() {
+        return Ok(false);
+    }
+    let live_session = verify_active_session();
+    check_pipe_client_session(PipeRole::Agent, client.pid, client.session_id, live_session)?;
+
+    let welcome = ControlMessage::Welcome {
+        service_name: service_name.to_owned(),
+        service_pid: std::process::id(),
+        active_console_session: live_session,
+        protocol_version: IPC_VERSION,
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => return Ok(false),
+        res = write_control_with_timeout(stream, &welcome, write_timeout) => {
+            res?;
+        }
+    }
+    Ok(true)
 }
 
 /// Runs the server-side hardened control loop for one validated IPC connection.
@@ -644,11 +918,24 @@ where
     check_pipe_client_session(cfg.role, cfg.client.pid, cfg.client.session_id, live_session)?;
 
     // Register server-owned UserCompanion lease using kernel-derived identity ONLY.
+    // Enforce single authoritative UserCompanion per console session so a second
+    // process cannot hijack the audio-exclude PID or suspension authority.
     if cfg.role == PipeRole::UserCompanion {
-        guard.acquire(LeaseKind::UserCompanion {
+        if let Err(err) = guard.try_acquire(LeaseKind::UserCompanion {
             pid: cfg.client.pid,
             session_id: cfg.client.session_id,
-        });
+        }) {
+            let reason = err.description().to_owned();
+            let _ = write_control_with_timeout(
+                &mut stream,
+                &ControlMessage::Shutdown {
+                    reason: Some(reason.clone()),
+                },
+                cfg.write_timeout,
+            )
+            .await;
+            return Err(IpcError::UnauthorizedClient(reason));
+        }
     }
 
     let welcome = ControlMessage::Welcome {
@@ -740,12 +1027,18 @@ where
                 }
                 match lease {
                     LeaseKind::StreamInputSuspension { .. } => {
-                        let acquired = guard.acquire(lease.clone());
-                        Some(ControlMessage::LeaseAck {
-                            lease,
-                            acquired,
-                            message: None,
-                        })
+                        match guard.try_acquire(lease.clone()) {
+                            Ok(()) => Some(ControlMessage::LeaseAck {
+                                lease,
+                                acquired: true,
+                                message: None,
+                            }),
+                            Err(err) => Some(ControlMessage::LeaseAck {
+                                lease,
+                                acquired: false,
+                                message: Some(err.description().to_owned()),
+                            }),
+                        }
                     }
                     LeaseKind::UserCompanion { .. } => Some(ControlMessage::LeaseAck {
                         lease,
@@ -1488,8 +1781,10 @@ mod tests {
         }
         assert_eq!(leases.active_user_companion(), Some((4321, 1)));
 
-        // StreamInputSuspension is allowed.
-        let peer = [0x42; 32];
+        // StreamInputSuspension is allowed for valid Ed25519 peer keys.
+        let peer = *p2panda_core::SigningKey::from_bytes(&[0x42; 32])
+            .verifying_key()
+            .as_bytes();
         write_control(
             &mut client,
             &ControlMessage::AcquireLease {
@@ -1599,7 +1894,9 @@ mod tests {
     async fn session_revocation_cancels_companion_and_releases_leases_atomically() {
         let (mut client, server) = tokio::io::duplex(16 * 1024);
         let leases = LeaseRegistry::new();
-        let peer = [0x99; 32];
+        let peer = *p2panda_core::SigningKey::from_bytes(&[0x99; 32])
+            .verifying_key()
+            .as_bytes();
         let (_tx, rx) = watch::channel(Some(1));
         let session_cancel = CancellationToken::new();
 

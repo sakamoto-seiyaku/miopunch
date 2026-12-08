@@ -1,0 +1,2108 @@
+//! Service-side (Session 0) bridge to the active Session N Desktop Agent, plus
+//! [`DesktopStreamHost`], [`DesktopHost`], [`SasDispatcher`], and
+//! `StreamInputSuspension` lease-to-`NativeDesktopInput` coordination.
+//!
+//! All IPC logic operates over any `AsyncRead + AsyncWrite + Unpin + Send + 'static`
+//! stream so the exact same bridge runs over hardened Windows Named Pipes in
+//! production and `tokio::io::duplex` in cross-platform automated tests.
+
+use std::{
+    collections::BTreeSet,
+    future::Future,
+    io,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+#[cfg(any(windows, test))]
+use std::collections::HashMap;
+
+#[cfg(any(windows, test))]
+use p2panda_core::VerifyingKey;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::{mpsc, oneshot, watch},
+};
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+use super::{
+    agent_protocol::{
+        AgentInputPacket, PriorityEgressTx, StreamInputWireEvent, VideoFragmentReassembler,
+        decode_audio_frame, decode_button, decode_cursor_update, decode_input_packet,
+        encode_input_packet, encode_release_input, priority_egress_channel,
+    },
+    ipc::{
+        BinaryChannelKind, ControlMessage, FrameReader, IpcError, IpcFrame, WRITE_TIMEOUT,
+    },
+    leases::LeaseRegistry,
+};
+use crate::{
+    desktop_input::{Input, PhysicalKey, Point, Rect},
+    desktop_stream_experiment::{
+        AudioFrame, AudioHostState, AudioResetReason, Codec, CtrlAltDelOutcome, DesktopStreamHost,
+        DisplayTopology, HostControlItem, HostSession, HostStreamItem, SasDispatcher,
+        StreamSettings, ViewerEvent, ViewerPrefsStore, cursor_sync::CursorUpdate,
+    },
+    desktop_stream_wire::KeyframeReason,
+    native_desktop_input::{DesktopHost, DesktopInputEndReason, FocusStop, HeldInput},
+};
+
+#[cfg(any(windows, test))]
+use crate::native_desktop_input::{
+    Capture, CaptureQueue, NativeDesktopInput, StreamInputSuspension,
+};
+
+const STREAM_START_TIMEOUT: Duration = Duration::from_secs(10);
+const STREAM_TELEMETRY_INTERVAL: Duration = Duration::from_millis(250);
+const STREAM_FRAME_BUFFER: usize = 8;
+const STREAM_CONTROL_BUFFER: usize = 32;
+const STREAM_AUDIO_BUFFER: usize = 32;
+
+/// Recorded boot-time startup recovery outcome reported by the Session N Agent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentRecoverySummary {
+    pub generation: u64,
+    pub session_id: u32,
+    pub interactive_available: bool,
+    pub display_modes_restored: usize,
+    pub display_error: Option<String>,
+    pub audio_mute_restored: bool,
+    pub audio_error: Option<String>,
+}
+
+/// Service-side [`SasDispatcher`] executing `SendSAS(FALSE)` directly inside
+/// Session 0 (`LocalSystem`) — never delegated over local IPC to the Agent.
+pub struct ServiceSasDispatcher {
+    dispatch: Arc<dyn Fn() -> (CtrlAltDelOutcome, Option<String>) + Send + Sync>,
+}
+
+impl ServiceSasDispatcher {
+    /// Custom injectable SAS dispatcher for cross-platform tests.
+    pub fn with_fn<F>(f: F) -> Self
+    where
+        F: Fn() -> (CtrlAltDelOutcome, Option<String>) + Send + Sync + 'static,
+    {
+        Self {
+            dispatch: Arc::new(f),
+        }
+    }
+
+    /// Production Windows Session 0 SAS dispatcher invoking `sas.dll!SendSAS(FALSE)`.
+    #[cfg(windows)]
+    pub fn system() -> Self {
+        Self::with_fn(|| match super::scm::send_sas_as_service() {
+            Ok(()) => (CtrlAltDelOutcome::Sent, None),
+            Err(err) if err.contains("SoftwareSASGeneration") => {
+                (CtrlAltDelOutcome::PolicyBlocked, Some(err))
+            }
+            Err(err) => (CtrlAltDelOutcome::Unavailable, Some(err)),
+        })
+    }
+}
+
+impl SasDispatcher for ServiceSasDispatcher {
+    fn send_ctrl_alt_del(&self) -> (CtrlAltDelOutcome, Option<String>) {
+        (self.dispatch)()
+    }
+}
+
+/// Captured DesktopInput event observed from the Agent (used for both
+/// `CaptureQueue` injection and cross-platform test assertions).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AgentCapturedEvent {
+    Motion {
+        cursor: Point,
+        delta: Point,
+        left_held: bool,
+    },
+    Routed {
+        generation: u64,
+        input: Input,
+    },
+}
+
+struct ActiveAgentHandle {
+    generation: u64,
+    egress: PriorityEgressTx,
+    cancel: CancellationToken,
+}
+
+#[derive(Default)]
+struct ActiveAgentState {
+    highest_generation: u64,
+    current: Option<ActiveAgentHandle>,
+}
+
+enum AgentAudioControl {
+    State {
+        state: AudioHostState,
+        host_muted: bool,
+    },
+    Reset(AudioResetReason),
+}
+
+struct StreamReadyInfo {
+    encoder_implementation: String,
+    width: u32,
+    height: u32,
+    topology: DisplayTopology,
+}
+
+#[derive(Clone)]
+struct PendingStreamReconfigure {
+    reconfigure_epoch: u64,
+    codec: Codec,
+    encoder_implementation: String,
+    width: u32,
+    height: u32,
+    topology: Option<DisplayTopology>,
+}
+
+struct CoalescedCursorSlot {
+    pending: Mutex<Option<CursorUpdate>>,
+    notify: tokio::sync::Notify,
+}
+
+impl CoalescedCursorSlot {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pending: Mutex::new(None),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    /// Stores `next`, preserving any previously queued `CursorShape` when `next`
+    /// is a visibility-only delta (`shape: None, clear_shape: false`).
+    fn push(&self, mut next: CursorUpdate) {
+        let mut slot = self.pending.lock().unwrap();
+        if let Some(prev) = slot.take()
+            && next.shape.is_none()
+            && !next.clear_shape
+            && prev.shape.is_some()
+        {
+            next.shape = prev.shape;
+        }
+        *slot = Some(next);
+        drop(slot);
+        self.notify.notify_one();
+    }
+
+    fn take(&self) -> Option<CursorUpdate> {
+        self.pending.lock().unwrap().take()
+    }
+}
+
+async fn pump_reliable_controls(
+    mut displays_rx: mpsc::UnboundedReceiver<DisplayTopology>,
+    cursor_slot: Arc<CoalescedCursorSlot>,
+    controls_tx: mpsc::Sender<HostControlItem>,
+    cancel: CancellationToken,
+) {
+    loop {
+        if let Ok(topology) = displays_rx.try_recv() {
+            if controls_tx.send(HostControlItem::Displays(topology)).await.is_err() {
+                break;
+            }
+            continue;
+        }
+        if let Some(cursor) = cursor_slot.take() {
+            if controls_tx.send(HostControlItem::Cursor(cursor)).await.is_err() {
+                break;
+            }
+            continue;
+        }
+        let notified = cursor_slot.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(cursor) = cursor_slot.take() {
+            if controls_tx.send(HostControlItem::Cursor(cursor)).await.is_err() {
+                break;
+            }
+            continue;
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            disp = displays_rx.recv() => {
+                let Some(topology) = disp else { break; };
+                if controls_tx.send(HostControlItem::Displays(topology)).await.is_err() {
+                    break;
+                }
+            }
+            _ = notified => {}
+        }
+    }
+}
+
+struct ActiveStreamBridge {
+    stream_id: u64,
+    agent_generation: u64,
+    ready_tx: Option<oneshot::Sender<Result<StreamReadyInfo, io::Error>>>,
+    frames_tx: mpsc::Sender<io::Result<HostStreamItem>>,
+    displays_tx: mpsc::UnboundedSender<DisplayTopology>,
+    cursor_slot: Arc<CoalescedCursorSlot>,
+    audio_frame_tx: mpsc::Sender<AudioFrame>,
+    audio_control_tx: mpsc::UnboundedSender<AgentAudioControl>,
+    video_reassembler: VideoFragmentReassembler,
+    pending_reconfigure: Option<PendingStreamReconfigure>,
+    cancel: CancellationToken,
+}
+
+struct AgentDesktopInputState {
+    interactive: AtomicBool,
+    capture_enabled: AtomicBool,
+    focus_generation: AtomicU64,
+    motion_seq: AtomicU64,
+    monitors: Mutex<Arc<[Rect]>>,
+    cursor: Mutex<(Point, u64)>,
+    held: Mutex<(Instant, HeldInput)>,
+    active_route: Mutex<Option<(u64, FocusStop)>>,
+    #[cfg(any(windows, test))]
+    capture_queue: Mutex<Option<Arc<CaptureQueue>>>,
+    captured_observer: Mutex<Option<mpsc::UnboundedSender<AgentCapturedEvent>>>,
+}
+
+impl Default for AgentDesktopInputState {
+    fn default() -> Self {
+        Self {
+            interactive: AtomicBool::new(false),
+            capture_enabled: AtomicBool::new(false),
+            focus_generation: AtomicU64::new(0),
+            motion_seq: AtomicU64::new(0),
+            monitors: Mutex::new(Arc::from([])),
+            cursor: Mutex::new((Point::default(), 0)),
+            held: Mutex::new((Instant::now(), HeldInput::default())),
+            active_route: Mutex::new(None),
+            #[cfg(any(windows, test))]
+            capture_queue: Mutex::new(None),
+            captured_observer: Mutex::new(None),
+        }
+    }
+}
+
+impl AgentDesktopInputState {
+    fn reset_on_disconnect(&self) {
+        self.interactive.store(false, Ordering::Release);
+        self.focus_generation.fetch_add(1, Ordering::AcqRel);
+        *self.held.lock().unwrap() = (Instant::now(), HeldInput::default());
+        if let Some((_, stop)) = self.active_route.lock().unwrap().take() {
+            stop.end(DesktopInputEndReason::Disconnected);
+        }
+    }
+
+    fn apply_snapshot(&self, interactive: bool, monitors: Vec<Rect>, cursor: Point) {
+        self.interactive.store(interactive, Ordering::Release);
+        *self.monitors.lock().unwrap() = Arc::from(monitors);
+        let seq = self.motion_seq.load(Ordering::Acquire);
+        *self.cursor.lock().unwrap() = (cursor, seq);
+    }
+
+    fn reconcile_cursor_echo(&self, point: Point, motion_seq: u64) {
+        let mut cursor = self.cursor.lock().unwrap();
+        if motion_seq >= cursor.1 {
+            *cursor = (point, motion_seq);
+        }
+    }
+
+    fn predict_motion(&self, delta: Point) -> u64 {
+        let seq = self.motion_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let monitors = self.monitors.lock().unwrap().clone();
+        let mut cursor = self.cursor.lock().unwrap();
+        let next = clamp_point_to_monitors(cursor.0, delta, &monitors);
+        *cursor = (next, seq);
+        seq
+    }
+
+    fn predict_place(&self, point: Point) -> u64 {
+        let seq = self.motion_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        *self.cursor.lock().unwrap() = (point, seq);
+        seq
+    }
+
+    fn push_captured(&self, event: AgentCapturedEvent) {
+        if let Some(observer) = self.captured_observer.lock().unwrap().as_ref() {
+            let _ = observer.send(event);
+        }
+        #[cfg(any(windows, test))]
+        if let Some(queue) = self.capture_queue.lock().unwrap().as_ref() {
+            match event {
+                AgentCapturedEvent::Motion {
+                    cursor,
+                    delta,
+                    left_held,
+                } => {
+                    let seq = self.motion_seq.load(Ordering::Acquire);
+                    *self.cursor.lock().unwrap() = (cursor, seq);
+                    #[cfg(windows)]
+                    {
+                        queue.push(Capture::Motion {
+                            cursor,
+                            delta,
+                            left_held,
+                        });
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = (delta, left_held);
+                    }
+                }
+                AgentCapturedEvent::Routed { generation, input } => {
+                    queue.push(Capture::Event {
+                        generation,
+                        captured_at: Instant::now(),
+                        input,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn clamp_point_to_monitors(before: Point, delta: Point, monitors: &[Rect]) -> Point {
+    let target = before.translated(delta);
+    if monitors.is_empty() || monitors.iter().any(|r| r.contains(target)) {
+        return target;
+    }
+    let anchor = monitors
+        .iter()
+        .find(|r| r.contains(before))
+        .or_else(|| monitors.first());
+    let Some(rect) = anchor else {
+        return target;
+    };
+    let max_x = rect.right.saturating_sub(1).max(rect.left);
+    let max_y = rect.bottom.saturating_sub(1).max(rect.top);
+    Point::new(
+        target.x.clamp(rect.left, max_x),
+        target.y.clamp(rect.top, max_y),
+    )
+}
+
+/// Service-side hub managing the currently connected Session N Desktop Agent
+/// generation, routing both `DesktopStream` and `DesktopInput` traffic over the
+/// single Agent IPC pipe, and cleaning up cleanly across Agent restarts.
+pub struct AgentBridgeHub {
+    next_stream_id: AtomicU64,
+    active_agent: Mutex<ActiveAgentState>,
+    agent_state_tx: watch::Sender<Option<(u64, u32)>>,
+    active_stream: Mutex<Option<ActiveStreamBridge>>,
+    desktop_input: Arc<AgentDesktopInputState>,
+    data_dir: Mutex<Option<std::path::PathBuf>>,
+    host_mute_enabled: AtomicBool,
+    audio_exclude_pid: Mutex<Option<u32>>,
+    sas_dispatcher: Arc<dyn SasDispatcher>,
+    on_agent_disconnect: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    last_recovery_report: Mutex<Option<AgentRecoverySummary>>,
+}
+
+impl AgentBridgeHub {
+    pub fn new(sas_dispatcher: Arc<dyn SasDispatcher>) -> Arc<Self> {
+        let (agent_state_tx, _) = watch::channel(None);
+        Arc::new(Self {
+            next_stream_id: AtomicU64::new(1),
+            active_agent: Mutex::new(ActiveAgentState::default()),
+            agent_state_tx,
+            active_stream: Mutex::new(None),
+            desktop_input: Arc::new(AgentDesktopInputState::default()),
+            data_dir: Mutex::new(None),
+            // Default to enabled when unset, matching `docs/specs/services/stream.md`.
+            host_mute_enabled: AtomicBool::new(true),
+            audio_exclude_pid: Mutex::new(None),
+            sas_dispatcher,
+            on_agent_disconnect: Mutex::new(None),
+            last_recovery_report: Mutex::new(None),
+        })
+    }
+
+    /// Loads the persisted machine host auto-mute preference from `data_dir`
+    /// (defaulting to `true` when unset) and remembers `data_dir` so future
+    /// stream starts pick up persisted preference updates.
+    pub fn load_host_mute_pref_from_data_dir(&self, data_dir: &std::path::Path) -> bool {
+        *self.data_dir.lock().unwrap() = Some(data_dir.to_path_buf());
+        let enabled = ViewerPrefsStore::open(data_dir.to_path_buf())
+            .current()
+            .host_mute_enabled;
+        self.set_host_mute_enabled(enabled);
+        enabled
+    }
+
+    fn current_host_mute_enabled(&self) -> bool {
+        if let Some(dir) = self.data_dir.lock().unwrap().clone() {
+            let enabled = ViewerPrefsStore::open(dir).current().host_mute_enabled;
+            let prev = self.host_mute_enabled.swap(enabled, Ordering::AcqRel);
+            if prev != enabled
+                && let Some(egress) = self.active_egress()
+            {
+                egress.send_p0_control(ControlMessage::StreamHostMuteChanged {
+                    host_mute_enabled: enabled,
+                });
+            }
+            return enabled;
+        }
+        self.host_mute_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn sas_dispatcher(&self) -> Arc<dyn SasDispatcher> {
+        Arc::clone(&self.sas_dispatcher)
+    }
+
+    pub fn subscribe_agent_state(&self) -> watch::Receiver<Option<(u64, u32)>> {
+        self.agent_state_tx.subscribe()
+    }
+
+    pub fn active_agent_info(&self) -> Option<(u64, u32)> {
+        *self.agent_state_tx.borrow()
+    }
+
+    pub fn last_recovery_report(&self) -> Option<AgentRecoverySummary> {
+        self.last_recovery_report.lock().unwrap().clone()
+    }
+
+    pub fn set_on_agent_disconnect(&self, callback: Arc<dyn Fn() + Send + Sync>) {
+        *self.on_agent_disconnect.lock().unwrap() = Some(callback);
+    }
+
+    pub fn clear_on_agent_disconnect(&self) {
+        *self.on_agent_disconnect.lock().unwrap() = None;
+    }
+
+    /// Requests graceful shutdown of the active Desktop Agent over P0 so it can
+    /// release held inputs, restore display mode, and unmute audio cleanly
+    /// before forced process termination.
+    pub fn request_graceful_shutdown(&self, generation: u64, reason: &str) -> bool {
+        let egress = {
+            let state = self.active_agent.lock().unwrap();
+            state
+                .current
+                .as_ref()
+                .filter(|agent| generation == 0 || agent.generation == generation)
+                .map(|agent| agent.egress.clone())
+        };
+        let Some(egress) = egress else {
+            return false;
+        };
+        egress.send_p0_control(ControlMessage::Shutdown {
+            reason: Some(reason.to_owned()),
+        })
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn bind_capture_queue(&self, queue: Arc<CaptureQueue>) {
+        *self.desktop_input.capture_queue.lock().unwrap() = Some(queue);
+    }
+
+    /// Attaches an observer receiving decoded captured desktop input events
+    /// from the Agent (used in cross-platform integration tests).
+    pub(crate) fn set_captured_event_observer(&self, tx: mpsc::UnboundedSender<AgentCapturedEvent>) {
+        *self.desktop_input.captured_observer.lock().unwrap() = Some(tx);
+    }
+
+    /// Updates live host auto-mute preference and forwards it to any active Agent.
+    pub fn set_host_mute_enabled(&self, enabled: bool) {
+        self.host_mute_enabled.store(enabled, Ordering::Release);
+        if let Some(egress) = self.active_egress() {
+            egress.send_p0_control(ControlMessage::StreamHostMuteChanged {
+                host_mute_enabled: enabled,
+            });
+        }
+    }
+
+    /// Updates active UserCompanion PID for WASAPI Process Loopback self-echo
+    /// exclusion and forwards it immediately to any active Agent.
+    pub fn set_audio_exclude_pid(&self, pid: Option<u32>) {
+        let changed = {
+            let mut slot = self.audio_exclude_pid.lock().unwrap();
+            if *slot == pid {
+                false
+            } else {
+                *slot = pid;
+                true
+            }
+        };
+        if changed && let Some(egress) = self.active_egress() {
+            egress.send_p0_control(ControlMessage::StreamAudioExcludePid { pid });
+        }
+    }
+
+    /// Creates a [`DesktopStreamHost`] adapter backed by this hub.
+    pub fn desktop_stream_host(self: &Arc<Self>) -> Arc<AgentDesktopStreamHost> {
+        Arc::new(AgentDesktopStreamHost {
+            hub: Arc::clone(self),
+        })
+    }
+
+    /// Creates a [`DesktopHost`] adapter backed by this hub.
+    pub fn desktop_input_host(self: &Arc<Self>) -> Arc<AgentDesktopHost> {
+        Arc::new(AgentDesktopHost {
+            hub: Arc::clone(self),
+        })
+    }
+
+    fn active_egress(&self) -> Option<PriorityEgressTx> {
+        self.active_agent
+            .lock()
+            .unwrap()
+            .current
+            .as_ref()
+            .map(|agent| agent.egress.clone())
+    }
+
+    fn active_egress_with_generation(&self) -> Option<(u64, PriorityEgressTx)> {
+        self.active_agent
+            .lock()
+            .unwrap()
+            .current
+            .as_ref()
+            .map(|agent| (agent.generation, agent.egress.clone()))
+    }
+
+    fn is_current_generation(&self, generation: u64) -> bool {
+        self.active_agent
+            .lock()
+            .unwrap()
+            .current
+            .as_ref()
+            .is_some_and(|agent| agent.generation == generation)
+    }
+
+    /// Runs the full-duplex Service-side bridge loop for one already-handshaked
+    /// Desktop Agent transport (`generation`, `session_id`) until disconnect or
+    /// cancellation.
+    ///
+    /// On disconnect, immediately fails any active stream bound to this
+    /// generation, releases held DesktopInput state, and leaves the hub ready
+    /// to accept the next Agent generation.
+    pub async fn serve_agent_transport<S>(
+        self: &Arc<Self>,
+        stream: S,
+        generation: u64,
+        session_id: u32,
+        shutdown: CancellationToken,
+    ) -> Result<(), IpcError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.serve_agent_transport_with_reader(
+            stream,
+            FrameReader::new(),
+            generation,
+            session_id,
+            shutdown,
+        )
+        .await
+    }
+
+    /// Same as [`Self::serve_agent_transport`], preserving any already-buffered
+    /// bytes inside `reader` from [`super::ipc::complete_agent_server_handshake`].
+    pub async fn serve_agent_transport_with_reader<S>(
+        self: &Arc<Self>,
+        stream: S,
+        mut reader: FrameReader,
+        generation: u64,
+        session_id: u32,
+        shutdown: CancellationToken,
+    ) -> Result<(), IpcError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (mut reader_half, writer_half) = tokio::io::split(stream);
+        let (egress_tx, egress_rx) = priority_egress_channel();
+        let link_cancel = shutdown.child_token();
+
+        // Enforce strict monotonic generation ownership: reject any obsolete
+        // generation (`<= highest_generation`) without disturbing the current Agent.
+        let replaced = {
+            let mut state = self.active_agent.lock().unwrap();
+            if generation <= state.highest_generation {
+                return Err(IpcError::ProtocolViolation(format!(
+                    "rejecting obsolete Desktop Agent generation={generation} (highest attached={})",
+                    state.highest_generation
+                )));
+            }
+            state.highest_generation = generation;
+            state.current.replace(ActiveAgentHandle {
+                generation,
+                egress: egress_tx.clone(),
+                cancel: link_cancel.clone(),
+            })
+        };
+        if let Some(prev) = replaced {
+            prev.egress.close();
+            prev.cancel.cancel();
+            self.fail_stream_for_generation(
+                prev.generation,
+                "Desktop Agent replaced by newer generation",
+            );
+            self.desktop_input.reset_on_disconnect();
+        }
+        // Publish new active agent only AFTER resetting previous generation state,
+        // and only if `generation` is still the active generation.
+        {
+            let state = self.active_agent.lock().unwrap();
+            if state
+                .current
+                .as_ref()
+                .is_some_and(|h| h.generation == generation)
+            {
+                let _ = self
+                    .agent_state_tx
+                    .send_replace(Some((generation, session_id)));
+            }
+        }
+
+        // Replay sticky service-side state onto the new Agent generation on P0.
+        let capture_enabled = self.desktop_input.capture_enabled.load(Ordering::Acquire);
+        egress_tx.send_p0_control(ControlMessage::DesktopInputCapture {
+            enabled: capture_enabled,
+        });
+        let host_mute_enabled = self.current_host_mute_enabled();
+        egress_tx.send_p0_control(ControlMessage::StreamHostMuteChanged { host_mute_enabled });
+        let exclude_pid = *self.audio_exclude_pid.lock().unwrap();
+        egress_tx.send_p0_control(ControlMessage::StreamAudioExcludePid { pid: exclude_pid });
+
+        let writer_cancel = link_cancel.clone();
+        let mut writer_task = tokio::spawn(async move {
+            egress_rx
+                .run_writer(writer_half, WRITE_TIMEOUT, writer_cancel)
+                .await
+        });
+
+        let read_result: Result<(), IpcError> = loop {
+            let frame = tokio::select! {
+                biased;
+                _ = link_cancel.cancelled() => {
+                    egress_tx.send_p0_control(ControlMessage::Shutdown {
+                        reason: Some("service_link_cancelled".to_owned()),
+                    });
+                    break Ok(());
+                }
+                writer_res = &mut writer_task => {
+                    match writer_res {
+                        Ok(Ok(())) => break Ok(()),
+                        Ok(Err(err)) => break Err(err),
+                        Err(err) => {
+                            break Err(IpcError::Io(io::Error::other(format!(
+                                "agent egress writer panicked: {err}"
+                            ))));
+                        }
+                    }
+                }
+                read_res = reader.read_frame(&mut reader_half) => {
+                    match read_res {
+                        Ok(frame) => frame,
+                        Err(err) => break Err(err),
+                    }
+                }
+            };
+            if self.handle_agent_frame(generation, session_id, &egress_tx, frame) {
+                break Ok(());
+            }
+        };
+
+        egress_tx.close();
+        link_cancel.cancel();
+        if !writer_task.is_finished() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), writer_task).await;
+        }
+
+        self.cleanup_generation(generation);
+        read_result
+    }
+
+    fn handle_agent_frame(
+        &self,
+        generation: u64,
+        session_id: u32,
+        egress: &PriorityEgressTx,
+        frame: IpcFrame,
+    ) -> bool {
+        if !self.is_current_generation(generation) {
+            return false;
+        }
+        match frame {
+            IpcFrame::Control(msg) => match msg {
+                ControlMessage::Ping { seq } => {
+                    egress.send_p0_control(ControlMessage::Pong { seq });
+                }
+                ControlMessage::Pong { .. } => {}
+                ControlMessage::StartupRecoveryReport {
+                    interactive_available,
+                    display_modes_restored,
+                    display_error,
+                    audio_mute_restored,
+                    audio_error,
+                } => {
+                    info!(
+                        generation,
+                        session_id,
+                        interactive_available,
+                        display_modes_restored,
+                        ?display_error,
+                        audio_mute_restored,
+                        ?audio_error,
+                        "Desktop Agent reported startup recovery"
+                    );
+                    *self.last_recovery_report.lock().unwrap() = Some(AgentRecoverySummary {
+                        generation,
+                        session_id,
+                        interactive_available,
+                        display_modes_restored,
+                        display_error,
+                        audio_mute_restored,
+                        audio_error,
+                    });
+                }
+                ControlMessage::StreamReady {
+                    stream_id,
+                    codec: _,
+                    encoder_implementation,
+                    width,
+                    height,
+                    topology,
+                } => {
+                    let mut slot = self.active_stream.lock().unwrap();
+                    if let Some(stream) = slot.as_mut()
+                        && stream.stream_id == stream_id
+                        && stream.agent_generation == generation
+                        && let Some(tx) = stream.ready_tx.take()
+                    {
+                        let _ = tx.send(Ok(StreamReadyInfo {
+                            encoder_implementation,
+                            width,
+                            height,
+                            topology,
+                        }));
+                    }
+                }
+                ControlMessage::StreamFailed { stream_id, message } => {
+                    let mut slot = self.active_stream.lock().unwrap();
+                    if let Some(stream) = slot.as_mut()
+                        && stream.stream_id == stream_id
+                        && stream.agent_generation == generation
+                    {
+                        let err = io::Error::other(message);
+                        if let Some(tx) = stream.ready_tx.take() {
+                            let _ = tx.send(Err(err));
+                        } else {
+                            let _ = stream.frames_tx.try_send(Err(err));
+                            stream.cancel.cancel();
+                        }
+                    }
+                }
+                ControlMessage::StreamReconfigured {
+                    stream_id,
+                    reconfigure_epoch,
+                    codec,
+                    encoder_implementation,
+                    width,
+                    height,
+                    topology,
+                } => {
+                    let mut slot = self.active_stream.lock().unwrap();
+                    if let Some(stream) = slot.as_mut()
+                        && stream.stream_id == stream_id
+                        && stream.agent_generation == generation
+                    {
+                        stream.pending_reconfigure = Some(PendingStreamReconfigure {
+                            reconfigure_epoch,
+                            codec,
+                            encoder_implementation,
+                            width,
+                            height,
+                            topology,
+                        });
+                    }
+                }
+                ControlMessage::StreamDisplaysChanged {
+                    stream_id,
+                    topology,
+                } => {
+                    let slot = self.active_stream.lock().unwrap();
+                    if let Some(stream) = slot.as_ref()
+                        && stream.stream_id == stream_id
+                        && stream.agent_generation == generation
+                    {
+                        let _ = stream.displays_tx.send(topology);
+                    }
+                }
+                ControlMessage::StreamAudioState {
+                    stream_id,
+                    state,
+                    host_muted,
+                } => {
+                    let slot = self.active_stream.lock().unwrap();
+                    if let Some(stream) = slot.as_ref()
+                        && stream.stream_id == stream_id
+                        && stream.agent_generation == generation
+                    {
+                        let _ = stream
+                            .audio_control_tx
+                            .send(AgentAudioControl::State { state, host_muted });
+                    }
+                }
+                ControlMessage::StreamAudioReset { stream_id, reason } => {
+                    let slot = self.active_stream.lock().unwrap();
+                    if let Some(stream) = slot.as_ref()
+                        && stream.stream_id == stream_id
+                        && stream.agent_generation == generation
+                    {
+                        let _ = stream
+                            .audio_control_tx
+                            .send(AgentAudioControl::Reset(reason));
+                    }
+                }
+                ControlMessage::DesktopInputSnapshot {
+                    interactive,
+                    monitors,
+                    cursor,
+                } => {
+                    self.desktop_input
+                        .apply_snapshot(interactive, monitors, cursor);
+                }
+                ControlMessage::DesktopInputCursorEcho { point, motion_seq } => {
+                    self.desktop_input.reconcile_cursor_echo(point, motion_seq);
+                }
+                ControlMessage::DesktopInputHeldState {
+                    keys,
+                    buttons,
+                    dragging,
+                } => {
+                    let mut held = HeldInput {
+                        keys: keys
+                            .into_iter()
+                            .map(|(page, usage)| PhysicalKey { page, usage })
+                            .collect(),
+                        buttons: BTreeSet::new(),
+                        dragging,
+                    };
+                    for raw in buttons {
+                        if let Ok(button) = decode_button(raw) {
+                            held.buttons.insert(button);
+                        }
+                    }
+                    *self.desktop_input.held.lock().unwrap() = (Instant::now(), held);
+                }
+                ControlMessage::DesktopInputFocusEnded {
+                    generation: focus_gen,
+                    reason,
+                } => {
+                    let mut route = self.desktop_input.active_route.lock().unwrap();
+                    if let Some((active_gen, stop)) = route.as_ref()
+                        && *active_gen == focus_gen
+                    {
+                        stop.end(reason);
+                        *route = None;
+                    }
+                }
+                ControlMessage::Shutdown { reason } => {
+                    info!(generation, session_id, ?reason, "Desktop Agent sent Shutdown");
+                    return true;
+                }
+                other => {
+                    warn!(
+                        generation,
+                        session_id,
+                        ?other,
+                        "ignoring unexpected control frame from Desktop Agent"
+                    );
+                }
+            },
+            IpcFrame::Binary(bin) => match bin.channel {
+                BinaryChannelKind::VideoFrame => {
+                    let mut request_idr_stream: Option<u64> = None;
+                    {
+                        let mut slot = self.active_stream.lock().unwrap();
+                        if let Some(stream) = slot.as_mut()
+                            && stream.agent_generation == generation
+                        {
+                            match stream.video_reassembler.push(&bin.payload) {
+                                Ok(Some(video)) if video.stream_id == stream.stream_id => {
+                                    let is_reconf_delivery = stream
+                                        .pending_reconfigure
+                                        .as_ref()
+                                        .is_some_and(|reconf| {
+                                            video.frame.random_access
+                                                && video.reconfig_epoch >= reconf.reconfigure_epoch
+                                        });
+                                    let item = if is_reconf_delivery {
+                                        let reconf =
+                                            stream.pending_reconfigure.as_ref().unwrap().clone();
+                                        HostStreamItem::Reconfigured {
+                                            codec: reconf.codec,
+                                            encoder_implementation: reconf.encoder_implementation,
+                                            width: reconf.width,
+                                            height: reconf.height,
+                                            first_frame: video.frame,
+                                            topology: reconf.topology,
+                                        }
+                                    } else {
+                                        HostStreamItem::Frame(video.frame)
+                                    };
+                                    match stream.frames_tx.try_send(Ok(item)) {
+                                        Ok(()) => {
+                                            if is_reconf_delivery {
+                                                stream.pending_reconfigure = None;
+                                            }
+                                        }
+                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                            // Keep pending_reconfigure sticky and re-arm an IDR
+                                            // keyframe back at the Agent on Service-side drops!
+                                            request_idr_stream = Some(video.stream_id);
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => {}
+                                    }
+                                }
+                                Ok(Some(_)) | Ok(None) => {}
+                                Err(err) => {
+                                    warn!(
+                                        generation,
+                                        %err,
+                                        "dropping malformed VideoFrame fragment from Agent"
+                                    );
+                                    request_idr_stream = Some(stream.stream_id);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(stream_id) = request_idr_stream {
+                        egress.send_p0_control(ControlMessage::StreamRequestKeyframe {
+                            stream_id,
+                            reason: KeyframeReason::SequenceGap,
+                        });
+                    }
+                }
+                BinaryChannelKind::AudioFrame => match decode_audio_frame(&bin.payload) {
+                    Ok(audio) => {
+                        let slot = self.active_stream.lock().unwrap();
+                        if let Some(stream) = slot.as_ref()
+                            && stream.stream_id == audio.stream_id
+                            && stream.agent_generation == generation
+                        {
+                            let _ = stream.audio_frame_tx.try_send(audio.frame);
+                        }
+                    }
+                    Err(err) => {
+                        warn!(generation, %err, "dropping malformed AudioFrame from Agent");
+                    }
+                },
+                BinaryChannelKind::CursorUpdate => match decode_cursor_update(&bin.payload) {
+                    Ok(cursor) => {
+                        let slot = self.active_stream.lock().unwrap();
+                        if let Some(stream) = slot.as_ref()
+                            && stream.stream_id == cursor.stream_id
+                            && stream.agent_generation == generation
+                        {
+                            stream.cursor_slot.push(cursor.update);
+                        }
+                    }
+                    Err(err) => {
+                        warn!(generation, %err, "dropping malformed CursorUpdate from Agent");
+                    }
+                },
+                BinaryChannelKind::DesktopInputEvent => match decode_input_packet(&bin.payload) {
+                    Ok(AgentInputPacket::DesktopCapturedMotion {
+                        cursor,
+                        delta,
+                        left_held,
+                    }) => {
+                        self.desktop_input.push_captured(AgentCapturedEvent::Motion {
+                            cursor,
+                            delta,
+                            left_held,
+                        });
+                    }
+                    Ok(AgentInputPacket::DesktopCapturedEvent {
+                        generation: focus_gen,
+                        input,
+                    }) => {
+                        self.desktop_input.push_captured(AgentCapturedEvent::Routed {
+                            generation: focus_gen,
+                            input,
+                        });
+                    }
+                    Ok(other) => {
+                        warn!(
+                            generation,
+                            ?other,
+                            "ignoring unexpected DesktopInputEvent direction from Agent"
+                        );
+                    }
+                    Err(err) => {
+                        warn!(
+                            generation,
+                            %err,
+                            "dropping malformed DesktopInputEvent from Agent"
+                        );
+                    }
+                },
+                other => {
+                    warn!(generation, ?other, "ignoring unsupported binary channel from Agent");
+                }
+            },
+        }
+        false
+    }
+
+    fn fail_stream_for_generation(&self, generation: u64, reason: &str) {
+        let mut slot = self.active_stream.lock().unwrap();
+        if let Some(stream) = slot.as_mut()
+            && stream.agent_generation == generation
+        {
+            let err = io::Error::new(io::ErrorKind::BrokenPipe, reason.to_owned());
+            if let Some(tx) = stream.ready_tx.take() {
+                let _ = tx.send(Err(err));
+            } else {
+                let _ = stream.frames_tx.try_send(Err(err));
+            }
+            stream.cancel.cancel();
+            slot.take();
+        }
+    }
+
+    fn cleanup_generation(&self, generation: u64) {
+        let was_current = {
+            let mut state = self.active_agent.lock().unwrap();
+            if state
+                .current
+                .as_ref()
+                .is_some_and(|a| a.generation == generation)
+            {
+                state.current.take();
+                self.desktop_input.reset_on_disconnect();
+                let _ = self.agent_state_tx.send_replace(None);
+                true
+            } else {
+                false
+            }
+        };
+        self.fail_stream_for_generation(generation, "Desktop Agent disconnected");
+        if was_current {
+            let callback = self.on_agent_disconnect.lock().unwrap().clone();
+            if let Some(cb) = callback {
+                cb();
+            }
+        }
+    }
+}
+
+/// Service-side [`DesktopStreamHost`] bridging viewer sessions to the active
+/// Session N Desktop Agent while executing `SendSAS(FALSE)` locally in Session 0.
+pub struct AgentDesktopStreamHost {
+    hub: Arc<AgentBridgeHub>,
+}
+
+impl AgentDesktopStreamHost {
+    pub fn hub(&self) -> &Arc<AgentBridgeHub> {
+        &self.hub
+    }
+}
+
+impl DesktopStreamHost for AgentDesktopStreamHost {
+    fn send_ctrl_alt_del(&self) -> (CtrlAltDelOutcome, Option<String>) {
+        self.hub.sas_dispatcher.send_ctrl_alt_del()
+    }
+
+    fn serve(
+        &self,
+        codec: Codec,
+        mut session: HostSession,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            let Some((agent_generation, egress)) = self.hub.active_egress_with_generation() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "Windows Desktop Agent is not connected",
+                ));
+            };
+
+            let stream_id = self.hub.next_stream_id.fetch_add(1, Ordering::Relaxed);
+            let mut initial_settings = session.initial_settings();
+            initial_settings.codec = codec;
+            let host_mute_enabled = self.hub.current_host_mute_enabled();
+
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let (frames_tx, frames_rx) =
+                mpsc::channel::<io::Result<HostStreamItem>>(STREAM_FRAME_BUFFER);
+            let (controls_tx, controls_rx) = mpsc::channel::<HostControlItem>(STREAM_CONTROL_BUFFER);
+            let (displays_tx, displays_rx) = mpsc::unbounded_channel::<DisplayTopology>();
+            let cursor_slot = CoalescedCursorSlot::new();
+            let (audio_frame_tx, mut audio_frame_rx) = mpsc::channel::<AudioFrame>(STREAM_AUDIO_BUFFER);
+            let (audio_control_tx, mut audio_control_rx) =
+                mpsc::unbounded_channel::<AgentAudioControl>();
+            let bridge_cancel = session.cancellation().child_token();
+
+            {
+                let mut slot = self.hub.active_stream.lock().unwrap();
+                if let Some(previous) = slot.take() {
+                    previous.cancel.cancel();
+                }
+                *slot = Some(ActiveStreamBridge {
+                    stream_id,
+                    agent_generation,
+                    ready_tx: Some(ready_tx),
+                    frames_tx,
+                    displays_tx,
+                    cursor_slot: Arc::clone(&cursor_slot),
+                    audio_frame_tx,
+                    audio_control_tx,
+                    video_reassembler: VideoFragmentReassembler::new(),
+                    pending_reconfigure: None,
+                    cancel: bridge_cancel.clone(),
+                });
+            }
+
+            if !egress.send_p0_control(ControlMessage::StreamStart {
+                stream_id,
+                settings: initial_settings,
+                host_mute_enabled,
+            }) {
+                self.cleanup_stream(stream_id);
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "Desktop Agent egress closed before StreamStart",
+                ));
+            }
+
+            let ready = tokio::select! {
+                biased;
+                _ = bridge_cancel.cancelled() => {
+                    egress.send_p0_control(ControlMessage::StreamStop { stream_id });
+                    self.cleanup_stream(stream_id);
+                    return Ok(());
+                }
+                res = tokio::time::timeout(STREAM_START_TIMEOUT, ready_rx) => {
+                    match res {
+                        Ok(Ok(Ok(info))) => info,
+                        Ok(Ok(Err(err))) => {
+                            self.cleanup_stream(stream_id);
+                            return Err(err);
+                        }
+                        Ok(Err(_)) => {
+                            self.cleanup_stream(stream_id);
+                            return Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "Desktop Agent disconnected before StreamReady",
+                            ));
+                        }
+                        Err(_) => {
+                            egress.send_p0_control(ControlMessage::StreamStop { stream_id });
+                            self.cleanup_stream(stream_id);
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "Desktop Agent timed out waiting for StreamReady",
+                            ));
+                        }
+                    }
+                }
+            };
+
+            session.set_displays(ready.topology);
+            session.set_initial_audio_state(AudioHostState::Unavailable, false);
+
+            let control_task = tokio::spawn(pump_reliable_controls(
+                displays_rx,
+                cursor_slot,
+                controls_tx,
+                bridge_cancel.child_token(),
+            ));
+
+            let mut audio_sender = session.audio_sender();
+            let audio_cancel = bridge_cancel.child_token();
+            let audio_task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = audio_cancel.cancelled() => break,
+                        ctrl = audio_control_rx.recv() => {
+                            let Some(ctrl) = ctrl else { break; };
+                            match ctrl {
+                                AgentAudioControl::State { state, host_muted } => {
+                                    let _ = audio_sender.update_host_state(state, host_muted).await;
+                                }
+                                AgentAudioControl::Reset(reason) => {
+                                    let _ = audio_sender.reset_epoch(reason).await;
+                                }
+                            }
+                        }
+                        frame = audio_frame_rx.recv() => {
+                            let Some(frame) = frame else { break; };
+                            let _ = audio_sender.enqueue_frame(frame);
+                        }
+                    }
+                }
+            });
+
+            let mut settings_rx = session.settings_updates();
+            let keyframe_flag = session.keyframe_request();
+            let media_backlog_resets = session.media_backlog_resets();
+            let mut telemetry = session.telemetry();
+            let pump_egress = egress.clone();
+            let pump_cancel = bridge_cancel.child_token();
+            let pump_task = tokio::spawn(async move {
+                let mut last_audio_enabled = settings_rx.borrow().audio_enabled;
+                pump_egress.send_p0_control(ControlMessage::StreamAudioEnabled {
+                    stream_id,
+                    enabled: last_audio_enabled,
+                });
+                let mut tick = tokio::time::interval(STREAM_TELEMETRY_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = pump_cancel.cancelled() => break,
+                        changed = settings_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            let next = *settings_rx.borrow_and_update();
+                            pump_egress.send_p0_control(ControlMessage::StreamUpdateSettings {
+                                stream_id,
+                                settings: next,
+                            });
+                            if next.audio_enabled != last_audio_enabled {
+                                last_audio_enabled = next.audio_enabled;
+                                pump_egress.send_p0_control(ControlMessage::StreamAudioEnabled {
+                                    stream_id,
+                                    enabled: last_audio_enabled,
+                                });
+                            }
+                        }
+                        _ = tick.tick() => {
+                            if keyframe_flag.swap(false, Ordering::AcqRel) {
+                                pump_egress.send_p0_control(ControlMessage::StreamRequestKeyframe {
+                                    stream_id,
+                                    reason: KeyframeReason::Explicit,
+                                });
+                            }
+                            let sample = telemetry.sample();
+                            let backlog_resets = media_backlog_resets.load(Ordering::Acquire);
+                            pump_egress.send_p0_control(ControlMessage::StreamTelemetry {
+                                stream_id,
+                                rtt_ms: sample.rtt_ms,
+                                packet_loss_delta: sample.packet_loss_delta,
+                                route: sample.route,
+                                path_id: sample.path_id,
+                                backlog_resets,
+                            });
+                        }
+                    }
+                }
+            });
+
+            let input_egress = egress.clone();
+            let input_generation = Arc::new(AtomicU64::new(1));
+            let input_gen_cb = Arc::clone(&input_generation);
+            let sas_dispatcher = self.hub.sas_dispatcher();
+            let result = session
+                .serve_hardware_stream_with_controls_and_sas(
+                    &ready.encoder_implementation,
+                    ready.width,
+                    ready.height,
+                    frames_rx,
+                    controls_rx,
+                    Some(sas_dispatcher),
+                    move |event| {
+                        match event {
+                            ViewerEvent::ReleaseInput => {
+                                // P0 control priority with monotonic fence: overtakes video/audio
+                                // AND fences out any older queued P1 down events on the Agent!
+                                let next_gen = input_gen_cb.fetch_add(1, Ordering::AcqRel) + 1;
+                                if !input_egress.send_p0_control(ControlMessage::StreamInputRelease {
+                                    stream_id,
+                                    input_generation: next_gen,
+                                }) {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::BrokenPipe,
+                                        "Desktop Agent disconnected",
+                                    ));
+                                }
+                            }
+                            ViewerEvent::RequestKeyframe { reason, .. } => {
+                                input_egress.send_p0_control(ControlMessage::StreamRequestKeyframe {
+                                    stream_id,
+                                    reason,
+                                });
+                            }
+                            ViewerEvent::SendCtrlAltDel => {
+                                // Handled locally in Session 0 via ServiceSasDispatcher.
+                            }
+                            ViewerEvent::Pointer { x, y } => {
+                                let cur_gen = input_gen_cb.load(Ordering::Acquire);
+                                if !input_egress.send_p1_stream_pointer(stream_id, cur_gen, x, y) {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::BrokenPipe,
+                                        "Desktop Agent disconnected",
+                                    ));
+                                }
+                            }
+                            other => {
+                                if let Some(wire_event) =
+                                    StreamInputWireEvent::from_viewer_event(other)
+                                {
+                                    let cur_gen = input_gen_cb.load(Ordering::Acquire);
+                                    let frame = encode_input_packet(
+                                        &AgentInputPacket::StreamViewer {
+                                            stream_id,
+                                            input_generation: cur_gen,
+                                            event: wire_event,
+                                        },
+                                    );
+                                    if !input_egress.send_p1_reliable(frame) {
+                                        // Never drop a discrete key/button transition: bump fence,
+                                        // trigger P0 Release, and close this input generation cleanly.
+                                        let next_gen =
+                                            input_gen_cb.fetch_add(1, Ordering::AcqRel) + 1;
+                                        input_egress.send_p0_control(
+                                            ControlMessage::StreamInputRelease {
+                                                stream_id,
+                                                input_generation: next_gen,
+                                            },
+                                        );
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::BrokenPipe,
+                                            "Desktop Agent P1 reliable input queue saturated or closed",
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+                .await;
+
+            bridge_cancel.cancel();
+            let final_gen = input_generation.fetch_add(1, Ordering::AcqRel) + 1;
+            egress.send_p0_control(ControlMessage::StreamInputRelease {
+                stream_id,
+                input_generation: final_gen,
+            });
+            egress.send_p0_control(ControlMessage::StreamStop { stream_id });
+            self.cleanup_stream(stream_id);
+            let _ = control_task.await;
+            let _ = audio_task.await;
+            let _ = pump_task.await;
+            result
+        })
+    }
+}
+
+impl AgentDesktopStreamHost {
+    fn cleanup_stream(&self, stream_id: u64) {
+        let mut slot = self.hub.active_stream.lock().unwrap();
+        if slot.as_ref().is_some_and(|s| s.stream_id == stream_id) {
+            slot.take();
+        }
+    }
+}
+
+/// Service-side [`DesktopHost`] adapter forwarding DesktopInput capture/routing/
+/// injection over the Agent IPC pipe without ever blocking the Tokio runtime.
+pub struct AgentDesktopHost {
+    hub: Arc<AgentBridgeHub>,
+}
+
+impl AgentDesktopHost {
+    pub fn hub(&self) -> &Arc<AgentBridgeHub> {
+        &self.hub
+    }
+
+    pub(crate) fn held_input_snapshot(&self) -> (Instant, HeldInput) {
+        self.hub.desktop_input.held.lock().unwrap().clone()
+    }
+
+    pub(crate) fn route_focus(
+        &self,
+        generation: u64,
+        cancellation: FocusStop,
+        dragging: bool,
+    ) -> bool {
+        let Some(egress) = self.hub.active_egress() else {
+            return false;
+        };
+        if !self.hub.desktop_input.interactive.load(Ordering::Acquire) {
+            return false;
+        }
+        self.hub
+            .desktop_input
+            .focus_generation
+            .store(generation, Ordering::Release);
+        *self.hub.desktop_input.active_route.lock().unwrap() = Some((generation, cancellation));
+        egress.send_p0_control(ControlMessage::DesktopInputRoute {
+            generation,
+            dragging,
+        })
+    }
+}
+
+impl DesktopHost for AgentDesktopHost {
+    fn interactive(&self) -> bool {
+        self.hub.desktop_input.interactive.load(Ordering::Acquire)
+    }
+
+    fn monitors(&self) -> io::Result<Vec<Rect>> {
+        let snapshot = self.hub.desktop_input.monitors.lock().unwrap().clone();
+        if snapshot.is_empty() && !self.interactive() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Windows Desktop Agent is not connected",
+            ));
+        }
+        Ok(snapshot.to_vec())
+    }
+
+    fn monitor_snapshot(&self) -> Arc<[Rect]> {
+        self.hub.desktop_input.monitors.lock().unwrap().clone()
+    }
+
+    /// Non-blocking cached cursor position reconciled asynchronously with
+    /// Agent `DesktopInputCursorEcho` updates.
+    fn cursor(&self) -> io::Result<Point> {
+        if !self.interactive() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Windows Desktop Agent is not connected",
+            ));
+        }
+        Ok(self.hub.desktop_input.cursor.lock().unwrap().0)
+    }
+
+    fn capture(&self, enabled: bool) {
+        self.hub
+            .desktop_input
+            .capture_enabled
+            .store(enabled, Ordering::Release);
+        if let Some(egress) = self.hub.active_egress() {
+            egress.send_p0_control(ControlMessage::DesktopInputCapture { enabled });
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn route(&self, generation: u64, cancellation: FocusStop, dragging: bool) -> bool {
+        self.route_focus(generation, cancellation, dragging)
+    }
+
+    #[cfg(any(windows, test))]
+    fn held_input(&self) -> (Instant, HeldInput) {
+        self.held_input_snapshot()
+    }
+
+    fn receive_route(&self, generation: u64, cancellation: FocusStop) -> bool {
+        let Some(egress) = self.hub.active_egress() else {
+            return false;
+        };
+        if !self.hub.desktop_input.interactive.load(Ordering::Acquire) {
+            return false;
+        }
+        self.hub
+            .desktop_input
+            .focus_generation
+            .store(generation, Ordering::Release);
+        *self.hub.desktop_input.active_route.lock().unwrap() = Some((generation, cancellation));
+        egress.send_p0_control(ControlMessage::DesktopInputReceiveRoute { generation })
+    }
+
+    fn resume_local(&self, generation: u64) {
+        self.hub
+            .desktop_input
+            .focus_generation
+            .fetch_max(generation.saturating_add(1), Ordering::AcqRel);
+        {
+            let mut active = self.hub.desktop_input.active_route.lock().unwrap();
+            if active.as_ref().is_some_and(|(g, _)| *g == generation) {
+                *active = None;
+            }
+        }
+        if let Some(egress) = self.hub.active_egress() {
+            egress.send_p0_control(ControlMessage::DesktopInputResumeLocal { generation });
+        }
+    }
+
+    fn place(&self, point: Point) -> io::Result<()> {
+        let Some(egress) = self.hub.active_egress() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Windows Desktop Agent is not connected",
+            ));
+        };
+        let focus_generation = self.hub.desktop_input.focus_generation.load(Ordering::Acquire);
+        let motion_seq = self.hub.desktop_input.predict_place(point);
+        if !egress.send_p1_reliable(IpcFrame::Control(ControlMessage::DesktopInputPlace {
+            focus_generation,
+            point,
+            motion_seq,
+        })) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Desktop Agent disconnected or P1 saturated",
+            ));
+        }
+        Ok(())
+    }
+
+    fn inject(&self, input: Input) -> io::Result<()> {
+        let Some(egress) = self.hub.active_egress() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Windows Desktop Agent is not connected",
+            ));
+        };
+        let focus_generation = self.hub.desktop_input.focus_generation.load(Ordering::Acquire);
+        let motion_seq = match input {
+            Input::Motion(delta) => self.hub.desktop_input.predict_motion(delta),
+            _ => 0,
+        };
+        let frame = encode_input_packet(&AgentInputPacket::DesktopInject {
+            focus_generation,
+            motion_seq,
+            input,
+        });
+        if !egress.send_p1_reliable(frame) {
+            // Never silently drop discrete key/button transitions: fence and release!
+            let next_gen = self
+                .hub
+                .desktop_input
+                .focus_generation
+                .fetch_add(1, Ordering::AcqRel)
+                + 1;
+            egress.send_p0_control(ControlMessage::DesktopInputResumeLocal {
+                generation: next_gen,
+            });
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Desktop Agent disconnected or P1 reliable queue saturated",
+            ));
+        }
+        Ok(())
+    }
+
+    fn release(&self, input: Input) {
+        let Some(kind) = encode_release_input(input) else {
+            return;
+        };
+        let focus_generation = self.hub.desktop_input.focus_generation.load(Ordering::Acquire);
+        if let Some(egress) = self.hub.active_egress() {
+            // P0 control priority: key/button release overtakes queued input/media.
+            egress.send_p0_control(ControlMessage::DesktopInputRelease {
+                focus_generation,
+                kind,
+            });
+        }
+    }
+}
+
+/// Bridges [`LeaseRegistry::active_user_companion`] updates directly into
+/// [`AgentBridgeHub::set_audio_exclude_pid`] for WASAPI Process Loopback
+/// self-echo exclusion.
+pub async fn run_companion_pid_sync(
+    leases: LeaseRegistry,
+    hub: Arc<AgentBridgeHub>,
+    cancel: CancellationToken,
+) {
+    let mut changes = leases.subscribe();
+    loop {
+        let _ = changes.borrow_and_update();
+        let pid = leases.active_user_companion().map(|(pid, _)| pid);
+        hub.set_audio_exclude_pid(pid);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Coordinates connection-scoped [`super::leases::LeaseKind::StreamInputSuspension`]
+/// leases from [`LeaseRegistry`] with `NativeDesktopInput::suspend_for_stream`.
+///
+/// Whenever a UserCompanion acquires a `StreamInputSuspension { peer }` lease,
+/// same-peer `DesktopInput` is suspended; the instant the UserCompanion releases
+/// the lease or its pipe drops (triggering RAII [`super::leases::ConnectionLeaseGuard`]),
+/// the held [`StreamInputSuspension`] guard is dropped and `DesktopInput` is
+/// automatically restored.
+#[cfg(any(windows, test))]
+pub(crate) async fn run_stream_suspension_coordinator(
+    leases: LeaseRegistry,
+    desktop_input: Arc<NativeDesktopInput>,
+    cancel: CancellationToken,
+) {
+    let mut changes = leases.subscribe();
+    let mut active_guards: HashMap<[u8; 32], StreamInputSuspension> = HashMap::new();
+    let mut pending_tasks: HashMap<[u8; 32], tokio::task::JoinHandle<()>> = HashMap::new();
+    let (acquired_tx, mut acquired_rx) =
+        mpsc::unbounded_channel::<([u8; 32], StreamInputSuspension)>();
+
+    loop {
+        let _ = changes.borrow_and_update();
+        let desired = leases.suspended_peers();
+
+        // Process removals IMMEDIATELY and independently of any slow acquisitions
+        // for other peers so a peer's EOF restoration is never blocked.
+        active_guards.retain(|peer, _| desired.contains(peer));
+        pending_tasks.retain(|peer, handle| {
+            if desired.contains(peer) {
+                true
+            } else {
+                handle.abort();
+                false
+            }
+        });
+
+        for peer_bytes in desired {
+            if active_guards.contains_key(&peer_bytes) || pending_tasks.contains_key(&peer_bytes) {
+                continue;
+            }
+            let Ok(vk) = VerifyingKey::from_bytes(&peer_bytes) else {
+                warn!("ignoring malformed peer bytes in StreamInputSuspension lease");
+                continue;
+            };
+            let di = Arc::clone(&desktop_input);
+            let tx = acquired_tx.clone();
+            let handle = tokio::spawn(async move {
+                let guard = di.suspend_for_stream(vk).await;
+                let _ = tx.send((peer_bytes, guard));
+            });
+            pending_tasks.insert(peer_bytes, handle);
+        }
+
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                for (_, handle) in pending_tasks.drain() {
+                    handle.abort();
+                }
+                active_guards.clear();
+                break;
+            }
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    for (_, handle) in pending_tasks.drain() {
+                        handle.abort();
+                    }
+                    active_guards.clear();
+                    break;
+                }
+            }
+            acquired = acquired_rx.recv() => {
+                let Some((peer_bytes, guard)) = acquired else {
+                    break;
+                };
+                pending_tasks.remove(&peer_bytes);
+                if leases.is_input_suspended_for(&peer_bytes) {
+                    active_guards.insert(peer_bytes, guard);
+                } else {
+                    drop(guard);
+                }
+            }
+        }
+    }
+}
+
+/// Service-side unattended `NativeClient` coordinator running inside Session 0.
+#[cfg(windows)]
+pub struct ServiceClientCoordinator {
+    hub: Arc<AgentBridgeHub>,
+    shutdown: CancellationToken,
+    client: Option<Arc<crate::native_client::NativeClient>>,
+    _lease: Option<crate::client_host::HostLease>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl ServiceClientCoordinator {
+    /// Starts unattended hosting in Session 0 if `data_dir` contains an
+    /// initialized MioCube node. When `data_dir` has not yet been onboarded,
+    /// returns an idle coordinator so the Windows Service stays `SERVICE_RUNNING`
+    /// cleanly without failing startup.
+    pub async fn start_unattended(
+        data_dir: &std::path::Path,
+        hub: Arc<AgentBridgeHub>,
+        leases: LeaseRegistry,
+        shutdown: CancellationToken,
+    ) -> Result<Self, String> {
+        let task_cancel = shutdown.child_token();
+        // Initialize unattended host auto-mute from persisted machine preferences
+        // (defaults to `true` when unset, matching docs/specs/services/stream.md).
+        hub.load_host_mute_pref_from_data_dir(data_dir);
+
+        let mut tasks = Vec::new();
+        tasks.push(tokio::spawn(run_companion_pid_sync(
+            leases.clone(),
+            Arc::clone(&hub),
+            task_cancel.child_token(),
+        )));
+
+        if !data_dir.exists() {
+            info!(
+                data_dir = %data_dir.display(),
+                "Service data_dir does not exist yet; unattended NativeClient idle until onboarded"
+            );
+            return Ok(Self {
+                hub,
+                shutdown: task_cancel,
+                client: None,
+                _lease: None,
+                tasks,
+            });
+        }
+
+        let host_lease = match crate::client_host::HostLease::acquire(data_dir) {
+            Ok(lease) => lease,
+            Err(err) => {
+                warn!(
+                    data_dir = %data_dir.display(),
+                    %err,
+                    "failed to acquire HostLease in Session 0 Service; unattended NativeClient idle"
+                );
+                return Ok(Self {
+                    hub,
+                    shutdown: task_cancel,
+                    client: None,
+                    _lease: None,
+                    tasks,
+                });
+            }
+        };
+
+        let client = match crate::native_client::NativeClient::open(
+            host_lease.directory(),
+            std::net::Ipv4Addr::UNSPECIFIED,
+        )
+        .await
+        {
+            Ok(client) => Arc::new(client),
+            Err(err) => {
+                info!(
+                    data_dir = %host_lease.directory().display(),
+                    %err,
+                    "NativeClient node not yet initialized in data_dir; unattended hosting idle"
+                );
+                return Ok(Self {
+                    hub,
+                    shutdown: task_cancel,
+                    client: None,
+                    _lease: Some(host_lease),
+                    tasks,
+                });
+            }
+        };
+
+        // Install AgentDesktopHost with drag_host = None (UserCompanion drag
+        // host attaches later in T5 via NativeDesktopInput::set_drag_host).
+        let captured = Arc::new(CaptureQueue::default());
+        hub.bind_capture_queue(Arc::clone(&captured));
+        let input_host = hub.desktop_input_host();
+        if let Err(err) = client
+            .install_desktop_input_with_hosts(captured, input_host, None)
+            .await
+        {
+            warn!(%err, "failed to install AgentDesktopHost on Session 0 NativeClient");
+        }
+
+        // Hold only a Weak<NativeClient> in the hub callback so ServiceClientCoordinator::shutdown
+        // can cleanly Arc::try_unwrap and execute full NativeClient::close().await on SCM STOP.
+        let disconnect_client = Arc::downgrade(&client);
+        hub.set_on_agent_disconnect(Arc::new(move || {
+            if let Some(client) = disconnect_client.upgrade() {
+                let _ = client.force_release_desktop_input();
+            }
+        }));
+
+        let stream_host = hub.desktop_stream_host();
+        match client.restore_desktop_stream_host(stream_host).await {
+            Ok(restored) => {
+                info!(
+                    restored,
+                    data_dir = %host_lease.directory().display(),
+                    "Session 0 NativeClient unattended DesktopStream host ready"
+                );
+            }
+            Err(err) => {
+                warn!(%err, "failed to restore unattended DesktopStream host on Session 0 NativeClient");
+            }
+        }
+
+        let desktop_input = Arc::clone(&client.runtime().desktop_input);
+        tasks.push(tokio::spawn(run_stream_suspension_coordinator(
+            leases,
+            desktop_input,
+            task_cancel.child_token(),
+        )));
+
+        Ok(Self {
+            hub,
+            shutdown: task_cancel,
+            client: Some(client),
+            _lease: Some(host_lease),
+            tasks,
+        })
+    }
+
+    pub async fn shutdown(mut self) {
+        self.hub.clear_on_agent_disconnect();
+        self.shutdown.cancel();
+        for mut task in self.tasks.drain(..) {
+            if tokio::time::timeout(Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+        if let Some(client) = self.client.take() {
+            match Arc::try_unwrap(client) {
+                Ok(owned) => {
+                    if let Err(err) = owned.close().await {
+                        warn!(%err, "Session 0 NativeClient closed with warning");
+                    }
+                }
+                Err(shared) => {
+                    warn!("Session 0 NativeClient still had an active strong reference during SCM STOP");
+                    shared.runtime().desktop_input.close().await;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestStreamHandle {
+    pub stream_id: u64,
+    pub encoder_implementation: String,
+    pub width: u32,
+    pub height: u32,
+    pub topology: DisplayTopology,
+    pub video_rx: mpsc::Receiver<io::Result<HostStreamItem>>,
+    pub control_rx: mpsc::Receiver<HostControlItem>,
+    pub audio_rx: mpsc::Receiver<TestAudioEvent>,
+    input_generation: Arc<AtomicU64>,
+    egress: PriorityEgressTx,
+    hub: Arc<AgentBridgeHub>,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) enum TestAudioEvent {
+    Frame(AudioFrame),
+    State {
+        state: AudioHostState,
+        host_muted: bool,
+    },
+    Reset(AudioResetReason),
+}
+
+#[cfg(test)]
+impl TestStreamHandle {
+    pub fn update_settings(&self, settings: StreamSettings) -> bool {
+        self.egress
+            .send_p0_control(ControlMessage::StreamUpdateSettings {
+                stream_id: self.stream_id,
+                settings,
+            })
+    }
+
+    pub fn request_keyframe(&self, reason: KeyframeReason) -> bool {
+        self.egress
+            .send_p0_control(ControlMessage::StreamRequestKeyframe {
+                stream_id: self.stream_id,
+                reason,
+            })
+    }
+
+    pub fn send_telemetry(
+        &self,
+        rtt_ms: Option<u64>,
+        packet_loss_delta: u64,
+        route: Option<crate::path_selection::MemberPathKind>,
+        path_id: Option<u32>,
+        backlog_resets: u64,
+    ) -> bool {
+        self.egress
+            .send_p0_control(ControlMessage::StreamTelemetry {
+                stream_id: self.stream_id,
+                rtt_ms,
+                packet_loss_delta,
+                route,
+                path_id,
+                backlog_resets,
+            })
+    }
+
+    pub fn set_audio_enabled(&self, enabled: bool) -> bool {
+        self.egress
+            .send_p0_control(ControlMessage::StreamAudioEnabled {
+                stream_id: self.stream_id,
+                enabled,
+            })
+    }
+
+    pub fn send_viewer_event(&self, event: ViewerEvent) -> bool {
+        let Some(wire) = StreamInputWireEvent::from_viewer_event(event) else {
+            return false;
+        };
+        let gen_val = self.input_generation.load(Ordering::Acquire);
+        match wire {
+            StreamInputWireEvent::Pointer { x, y } => {
+                self.egress
+                    .send_p1_stream_pointer(self.stream_id, gen_val, x, y)
+            }
+            other => {
+                let frame = encode_input_packet(&AgentInputPacket::StreamViewer {
+                    stream_id: self.stream_id,
+                    input_generation: gen_val,
+                    event: other,
+                });
+                self.egress.send_p1_reliable(frame)
+            }
+        }
+    }
+
+    pub fn release_input(&self) -> bool {
+        let next_gen = self.input_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.egress
+            .send_p0_control(ControlMessage::StreamInputRelease {
+                stream_id: self.stream_id,
+                input_generation: next_gen,
+            })
+    }
+
+    pub fn stop(self) {
+        self.egress.send_p0_control(ControlMessage::StreamStop {
+            stream_id: self.stream_id,
+        });
+        self.hub.cleanup_stream(self.stream_id);
+    }
+}
+
+#[cfg(test)]
+impl AgentBridgeHub {
+    pub(crate) async fn open_test_stream(
+        self: &Arc<Self>,
+        codec: Codec,
+        mut settings: StreamSettings,
+    ) -> io::Result<TestStreamHandle> {
+        settings.codec = codec;
+        let Some((generation, egress)) = self.active_egress_with_generation() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Windows Desktop Agent is not connected",
+            ));
+        };
+        let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (frames_tx, video_rx) = mpsc::channel(STREAM_FRAME_BUFFER);
+        let (controls_tx, control_rx) = mpsc::channel(STREAM_CONTROL_BUFFER);
+        let (displays_tx, displays_rx) = mpsc::unbounded_channel::<DisplayTopology>();
+        let cursor_slot = CoalescedCursorSlot::new();
+        let (audio_frame_tx, mut audio_frame_rx) = mpsc::channel::<AudioFrame>(STREAM_AUDIO_BUFFER);
+        let (audio_control_tx, mut audio_control_rx) =
+            mpsc::unbounded_channel::<AgentAudioControl>();
+        let bridge_cancel = CancellationToken::new();
+
+        {
+            let mut slot = self.active_stream.lock().unwrap();
+            if let Some(prev) = slot.replace(ActiveStreamBridge {
+                stream_id,
+                agent_generation: generation,
+                ready_tx: Some(ready_tx),
+                frames_tx,
+                displays_tx,
+                cursor_slot: Arc::clone(&cursor_slot),
+                audio_frame_tx,
+                audio_control_tx,
+                video_reassembler: VideoFragmentReassembler::new(),
+                pending_reconfigure: None,
+                cancel: bridge_cancel.clone(),
+            }) {
+                prev.cancel.cancel();
+            }
+        }
+
+        let host_mute_enabled = self.current_host_mute_enabled();
+        if !egress.send_p0_control(ControlMessage::StreamStart {
+            stream_id,
+            settings,
+            host_mute_enabled,
+        }) {
+            self.cleanup_stream(stream_id);
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "failed to send StreamStart",
+            ));
+        }
+
+        let ready = tokio::time::timeout(Duration::from_secs(5), ready_rx)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "StreamReady timeout"))?
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Agent dropped before ready"))??;
+
+        tokio::spawn(pump_reliable_controls(
+            displays_rx,
+            cursor_slot,
+            controls_tx,
+            bridge_cancel.child_token(),
+        ));
+
+        let (test_audio_tx, test_audio_rx) = mpsc::channel(STREAM_AUDIO_BUFFER);
+        let audio_cancel = bridge_cancel.child_token();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = audio_cancel.cancelled() => break,
+                    ctrl = audio_control_rx.recv() => {
+                        let Some(ctrl) = ctrl else { break; };
+                        let mapped = match ctrl {
+                            AgentAudioControl::State { state, host_muted } => {
+                                TestAudioEvent::State { state, host_muted }
+                            }
+                            AgentAudioControl::Reset(reason) => TestAudioEvent::Reset(reason),
+                        };
+                        if test_audio_tx.send(mapped).await.is_err() {
+                            break;
+                        }
+                    }
+                    frame = audio_frame_rx.recv() => {
+                        let Some(frame) = frame else { break; };
+                        if test_audio_tx.send(TestAudioEvent::Frame(frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(TestStreamHandle {
+            stream_id,
+            encoder_implementation: ready.encoder_implementation,
+            width: ready.width,
+            height: ready.height,
+            topology: ready.topology,
+            video_rx,
+            control_rx,
+            audio_rx: test_audio_rx,
+            input_generation: Arc::new(AtomicU64::new(1)),
+            egress,
+            hub: Arc::clone(self),
+        })
+    }
+
+    pub(crate) fn cleanup_stream(&self, stream_id: u64) {
+        let mut slot = self.active_stream.lock().unwrap();
+        if slot.as_ref().is_some_and(|s| s.stream_id == stream_id) {
+            if let Some(prev) = slot.take() {
+                prev.cancel.cancel();
+            }
+        }
+    }
+}

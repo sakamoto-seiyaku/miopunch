@@ -177,7 +177,7 @@ pub struct DisplayDescriptor {
 }
 
 /// Host display topology advertised in `HostReady` and `HostControl::DisplaysUpdated`.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DisplayTopology {
     pub displays: Vec<DisplayDescriptor>,
     pub active_display_id: Option<u32>,

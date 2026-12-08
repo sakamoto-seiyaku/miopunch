@@ -7,7 +7,7 @@ use std::{
     ptr::null,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -37,12 +37,13 @@ use crate::{
 };
 
 use super::{
-    Codec, CtrlAltDelOutcome, DesktopStreamHost, DisplayDescriptor, DisplayTopology, Frame,
-    HostControlItem, HostDisplayMode, HostSession, HostStreamItem, SasDispatcher, StreamSettings,
+    BacklogSignal, Codec, ConnectionTelemetry, CtrlAltDelOutcome, DesktopStreamHost,
+    DisplayDescriptor, DisplayTopology, Frame, HostControlItem, HostDisplayMode, HostSession,
+    HostStreamItem, SasDispatcher, SessionLease, StreamSettings,
     WindowsInputSession,
     cursor_sync::{CursorShape, CursorShapeDeduplicator, CursorShapeKind, CursorUpdate},
     display_routing::{descriptor_name, pick_display},
-    rate_control::{CongestionRateController, RateAction, tight_vbv_buffer_bits},
+    rate_control::{CongestionRateController, RateAction, TransportSample, tight_vbv_buffer_bits},
     windows_audio_host,
     windows_control::{ActiveMonitor, STREAM_INPUT_MARKER},
     windows_evidence::{
@@ -50,6 +51,7 @@ use super::{
     },
     wire,
 };
+use crate::path_selection::MemberPathKind;
 
 #[link(name = "winmm")]
 unsafe extern "system" {
@@ -665,102 +667,132 @@ impl<F> WindowsCaptureHost<F> {
     }
 }
 
-impl<F, E> DesktopStreamHost for WindowsCaptureHost<F>
-where
-    F: Fn(&DesktopCapture, EncoderParameters) -> io::Result<E> + Clone + Send + Sync + 'static,
-    E: WindowsVideoEncoder + 'static,
-{
-    fn send_ctrl_alt_del(&self) -> (CtrlAltDelOutcome, Option<String>) {
-        if let Some(dispatcher) = &self.sas_dispatcher {
-            dispatcher.send_ctrl_alt_del()
-        } else {
-            StandaloneSasDispatcher.send_ctrl_alt_del()
+/// Telemetry feed used by the capture/encoder rate-control loop.
+pub(crate) enum CaptureTelemetry {
+    Direct(ConnectionTelemetry),
+    Remote(watch::Receiver<TransportSample>),
+}
+
+impl CaptureTelemetry {
+    fn route(&self) -> Option<MemberPathKind> {
+        match self {
+            Self::Direct(direct) => direct.route(),
+            Self::Remote(rx) => rx.borrow().route,
         }
     }
 
-    fn serve(
-        &self,
-        codec: Codec,
-        session: HostSession,
-    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
-        Box::pin(async move {
-            let mut initial_settings = session.initial_settings();
-            initial_settings.codec = codec;
-            let open = self.open_encoder.clone();
-            let evidence = self
-                .evidence
-                .as_ref()
-                .map(|(root, next)| attempt_directory(root, next.fetch_add(1, Ordering::Relaxed)))
-                .transpose()?;
-            let cancel = session.cancellation().child_token();
-            let _stop_on_drop = cancel.clone().drop_guard();
-            let worker_cancel = cancel.clone();
-            let keyframe = session.keyframe_request();
-            let backlog = session.backlog_signal();
-            let media_backlog_resets = session.media_backlog_resets();
-            let mut settings_rx = session.settings_updates();
-            let mut telemetry = session.telemetry();
-            let lease = session.lease.clone();
-            let display_restore = self.display_restore.clone();
-            let desktop_policy = self.desktop_policy;
-            let active_monitor = ActiveMonitor::default();
-            let worker_monitor = active_monitor.clone();
-            let (opened, ready) = oneshot::channel();
-            let (frames, source) =
-                mpsc::channel::<io::Result<HostStreamItem>>(VIDEO_HANDOFF_CAPACITY);
-            let (controls_tx, controls_rx) =
-                mpsc::channel::<HostControlItem>(CONTROL_HANDOFF_CAPACITY);
-            let (worker_done_tx, worker_done_rx) = oneshot::channel::<io::Result<()>>();
-            // Dedicated windowless, hookless OS thread: `SetThreadDesktop` MUST NOT
-            // run on Tokio's shared blocking thread pool.
-            let _worker_thread = thread::Builder::new()
-                .name("miocube-desktop-capture".to_owned())
-                .spawn(move || {
-                    let result = (|| -> io::Result<()> {
-                        // Keep the display occupied until capture, encoder, wake guard,
-                        // and desktop binder have all been dropped cleanly.
-                        let _lease = lease;
-                        if worker_cancel.is_cancelled() {
-                            return Ok(());
-                        }
-                        let display_wake = match DisplayWakeGuard::acquire() {
-                            Ok(guard) => Some(guard),
-                            Err(error) => {
-                                eprintln!("MioCube display wake guard unavailable: {error}");
-                                None
-                            }
-                        };
-                        let mut desktop_binder = InputDesktopBinder::new(desktop_policy);
-                        let _ = desktop_binder.sync();
-                        let pacer = FramePacer::new();
-                        let mut displays = DisplayHost::new(display_restore.as_deref());
-                        let (first_desktop, first_topology) = match displays.open(
-                            initial_settings.display_id,
-                            &initial_settings,
-                            &worker_cancel,
-                            &mut desktop_binder,
-                        ) {
-                            Ok(opened) => opened,
-                            Err(_) if worker_cancel.is_cancelled() => return Ok(()),
-                            Err(err) => return Err(err),
-                        };
-                        let mut desktop = Some(first_desktop);
-                        let mut display = open_capture(&desktop)?.info().clone();
-                        worker_monitor.set(display.origin, display.width, display.height)?;
-                        // Edge-triggered display request: stale ids repeated by later
-                        // setting updates must not switch the display again.
-                        let mut last_request =
-                            initial_settings.display_id.filter(|id| *id == display.id);
-                        let mut applied_settings = initial_settings;
-                        let mut seen_media_backlog_resets =
-                            media_backlog_resets.load(Ordering::Acquire);
-                        let mut display_lost = false;
-                        let mut lost_streak = 0u32;
-                        let mut next_poll = Instant::now() + DISPLAY_POLL_INTERVAL;
-                        let mut next_desktop_poll =
-                            Instant::now() + desktop_policy.poll_interval;
-                        let mut pending_displays: Option<DisplayTopology> = None;
-                        let mut cursor = CursorForwarder::new();
+    fn sample(&mut self) -> TransportSample {
+        match self {
+            Self::Direct(direct) => direct.sample(),
+            Self::Remote(rx) => *rx.borrow_and_update(),
+        }
+    }
+}
+
+/// Inputs required to spawn the dedicated OS-thread Windows capture + hardware
+/// encode pipeline (shared by standalone `WindowsCaptureHost` and Session N
+/// `DesktopAgent`).
+pub(crate) struct CapturePipelineInputs {
+    pub initial_settings: StreamSettings,
+    pub evidence: Option<PathBuf>,
+    pub display_restore: Option<PathBuf>,
+    pub desktop_policy: DesktopSwitchPolicy,
+    pub cancel: tokio_util::sync::CancellationToken,
+    pub keyframe: Arc<AtomicBool>,
+    pub backlog: BacklogSignal,
+    pub media_backlog_resets: Arc<AtomicU64>,
+    pub settings_rx: watch::Receiver<StreamSettings>,
+    pub telemetry: CaptureTelemetry,
+    pub lease: Option<Arc<SessionLease>>,
+}
+
+/// Running Windows capture/encode pipeline handles returned by
+/// [`spawn_capture_pipeline`].
+pub(crate) struct SpawnedCapturePipeline {
+    pub ready: oneshot::Receiver<(DisplayTopology, u32, u32, String)>,
+    pub frames: mpsc::Receiver<io::Result<HostStreamItem>>,
+    pub controls: mpsc::Receiver<HostControlItem>,
+    pub active_monitor: ActiveMonitor,
+    pub worker_done: oneshot::Receiver<io::Result<()>>,
+}
+
+/// Spawns the dedicated windowless, hookless OS thread running DXGI desktop
+/// duplication, display mode management, desktop switching, cursor sync, and
+/// hardware NV12 encoding.
+pub(crate) fn spawn_capture_pipeline<F, E>(
+    open: F,
+    inputs: CapturePipelineInputs,
+) -> io::Result<SpawnedCapturePipeline>
+where
+    F: Fn(&DesktopCapture, EncoderParameters) -> io::Result<E> + Send + 'static,
+    E: WindowsVideoEncoder + 'static,
+{
+    let CapturePipelineInputs {
+        initial_settings,
+        evidence,
+        display_restore,
+        desktop_policy,
+        cancel: worker_cancel,
+        keyframe,
+        backlog,
+        media_backlog_resets,
+        mut settings_rx,
+        mut telemetry,
+        lease,
+    } = inputs;
+    let active_monitor = ActiveMonitor::default();
+    let worker_monitor = active_monitor.clone();
+    let (opened, ready) = oneshot::channel();
+    let (frames, source) = mpsc::channel::<io::Result<HostStreamItem>>(VIDEO_HANDOFF_CAPACITY);
+    let (controls_tx, controls_rx) = mpsc::channel::<HostControlItem>(CONTROL_HANDOFF_CAPACITY);
+    let (worker_done_tx, worker_done_rx) = oneshot::channel::<io::Result<()>>();
+    // Dedicated windowless, hookless OS thread: `SetThreadDesktop` MUST NOT
+    // run on Tokio's shared blocking thread pool.
+    let _worker_thread = thread::Builder::new()
+        .name("miocube-desktop-capture".to_owned())
+        .spawn(move || {
+            let result = (|| -> io::Result<()> {
+                // Keep the display occupied until capture, encoder, wake guard,
+                // and desktop binder have all been dropped cleanly.
+                let _lease = lease;
+                if worker_cancel.is_cancelled() {
+                    return Ok(());
+                }
+                let display_wake = match DisplayWakeGuard::acquire() {
+                    Ok(guard) => Some(guard),
+                    Err(error) => {
+                        eprintln!("MioCube display wake guard unavailable: {error}");
+                        None
+                    }
+                };
+                let mut desktop_binder = InputDesktopBinder::new(desktop_policy);
+                let _ = desktop_binder.sync();
+                let pacer = FramePacer::new();
+                let mut displays = DisplayHost::new(display_restore.as_deref());
+                let (first_desktop, first_topology) = match displays.open(
+                    initial_settings.display_id,
+                    &initial_settings,
+                    &worker_cancel,
+                    &mut desktop_binder,
+                ) {
+                    Ok(opened) => opened,
+                    Err(_) if worker_cancel.is_cancelled() => return Ok(()),
+                    Err(err) => return Err(err),
+                };
+                let mut desktop = Some(first_desktop);
+                let mut display = open_capture(&desktop)?.info().clone();
+                worker_monitor.set(display.origin, display.width, display.height)?;
+                // Edge-triggered display request: stale ids repeated by later
+                // setting updates must not switch the display again.
+                let mut last_request = initial_settings.display_id.filter(|id| *id == display.id);
+                let mut applied_settings = initial_settings;
+                let mut seen_media_backlog_resets = media_backlog_resets.load(Ordering::Acquire);
+                let mut display_lost = false;
+                let mut lost_streak = 0u32;
+                let mut next_poll = Instant::now() + DISPLAY_POLL_INTERVAL;
+                let mut next_desktop_poll = Instant::now() + desktop_policy.poll_interval;
+                let mut pending_displays: Option<DisplayTopology> = None;
+                let mut cursor = CursorForwarder::new();
                 // Encode at the primary display's native even resolution capped by
                 // the viewer's EncodeResolutionCap (default Original, capped at 4K).
                 // Pointer mapping always uses the physical display rectangle.
@@ -1569,9 +1601,70 @@ where
                     return run.and(capture_written).and(queue_written);
                 }
                 run
-                    })();
-                    let _ = worker_done_tx.send(result);
-                })?;
+            })();
+            let _ = worker_done_tx.send(result);
+        })?;
+    Ok(SpawnedCapturePipeline {
+        ready,
+        frames: source,
+        controls: controls_rx,
+        active_monitor,
+        worker_done: worker_done_rx,
+    })
+}
+
+impl<F, E> DesktopStreamHost for WindowsCaptureHost<F>
+where
+    F: Fn(&DesktopCapture, EncoderParameters) -> io::Result<E> + Clone + Send + Sync + 'static,
+    E: WindowsVideoEncoder + 'static,
+{
+    fn send_ctrl_alt_del(&self) -> (CtrlAltDelOutcome, Option<String>) {
+        if let Some(dispatcher) = &self.sas_dispatcher {
+            dispatcher.send_ctrl_alt_del()
+        } else {
+            StandaloneSasDispatcher.send_ctrl_alt_del()
+        }
+    }
+
+    fn serve(
+        &self,
+        codec: Codec,
+        session: HostSession,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            let mut initial_settings = session.initial_settings();
+            initial_settings.codec = codec;
+            let open = self.open_encoder.clone();
+            let evidence = self
+                .evidence
+                .as_ref()
+                .map(|(root, next)| attempt_directory(root, next.fetch_add(1, Ordering::Relaxed)))
+                .transpose()?;
+            let cancel = session.cancellation().child_token();
+            let _stop_on_drop = cancel.clone().drop_guard();
+            let desktop_policy = self.desktop_policy;
+            let SpawnedCapturePipeline {
+                ready,
+                frames: source,
+                controls: controls_rx,
+                active_monitor,
+                worker_done: worker_done_rx,
+            } = spawn_capture_pipeline(
+                open,
+                CapturePipelineInputs {
+                    initial_settings,
+                    evidence,
+                    display_restore: self.display_restore.clone(),
+                    desktop_policy,
+                    cancel: cancel.clone(),
+                    keyframe: session.keyframe_request(),
+                    backlog: session.backlog_signal(),
+                    media_backlog_resets: session.media_backlog_resets(),
+                    settings_rx: session.settings_updates(),
+                    telemetry: CaptureTelemetry::Direct(session.telemetry()),
+                    lease: Some(session.lease.clone()),
+                },
+            )?;
             let Ok((topology, encode_width, encode_height, implementation)) = ready.await else {
                 return worker_done_rx
                     .await
