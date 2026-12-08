@@ -43,6 +43,12 @@ const MAX_DECODE_TIMINGS: usize = 64;
 /// allowing smooth 120 FPS -> 60 Hz VSync catch-up without stalling `receive`).
 const MAX_DECODE_QUEUE_FRAMES: usize = 64;
 
+/// Imperative viewer commands dispatched out-of-band from host UI (e.g. NSH panel).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ViewerCommand {
+    SendCtrlAltDel,
+}
+
 /// Legacy CPU-readback decoder trait kept for API compatibility with offline probes.
 pub trait WindowsVideoDecoder {
     fn hardware_session(&self) -> &HardwareSessionInfo;
@@ -127,6 +133,7 @@ pub async fn play_windows_view<P: WindowsVideoPresenter>(
         evidence_directory,
         false,
         None,
+        None,
         open_presenter,
     )
     .await
@@ -156,11 +163,13 @@ pub(super) async fn play_windows_view_with_audio<P: WindowsVideoPresenter>(
         evidence_directory,
         false,
         Some(audio_backend),
+        None,
         open_presenter,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn play_product<P: WindowsVideoPresenter>(
     client: &NativeClient,
     target: EndpointAddr,
@@ -168,6 +177,7 @@ pub(super) async fn play_product<P: WindowsVideoPresenter>(
     mut stop: watch::Receiver<bool>,
     status: PlaybackStatus,
     audio_backend: Arc<HwBackend>,
+    commands: Option<mpsc::UnboundedReceiver<ViewerCommand>>,
     open_presenter: impl Fn(isize, u32, u32) -> io::Result<P> + Send + Sync + 'static,
 ) -> Result<(), ClientError> {
     let stop_token = CancellationToken::new();
@@ -192,6 +202,7 @@ pub(super) async fn play_product<P: WindowsVideoPresenter>(
         None,
         true,
         Some(audio_backend),
+        commands,
         open_presenter,
     )
     .await;
@@ -215,6 +226,7 @@ async fn play<P: WindowsVideoPresenter>(
     evidence_directory: Option<&Path>,
     product: bool,
     audio_backend: Option<Arc<HwBackend>>,
+    mut commands: Option<mpsc::UnboundedReceiver<ViewerCommand>>,
     open_presenter: impl Fn(isize, u32, u32) -> io::Result<P> + Send + Sync + 'static,
 ) -> Result<(), ClientError> {
     if let Some(directory) = evidence_directory {
@@ -392,7 +404,18 @@ async fn play<P: WindowsVideoPresenter>(
                                 let _ = p.clear(vsync_flag.load(Ordering::Acquire));
                             }
                         }
-                        WindowSignal::Input { .. } => {}
+                        WindowSignal::Input { .. } | WindowSignal::SendCtrlAltDel => {}
+                    }
+                    continue;
+                }
+                cmd = async {
+                    match commands.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if cmd.is_none() {
+                        commands = None;
                     }
                     continue;
                 }
@@ -467,6 +490,7 @@ async fn play<P: WindowsVideoPresenter>(
             &vsync_flag,
             &audio_controls,
             audio_backend.as_ref(),
+            &mut commands,
             &stop_viewer,
             &status,
             product,
@@ -743,6 +767,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     vsync_flag: &Arc<AtomicBool>,
     audio_controls: &ViewerAudioControls,
     audio_backend: Option<&Arc<HwBackend>>,
+    commands: &mut Option<mpsc::UnboundedReceiver<ViewerCommand>>,
     stop_viewer: &CancellationToken,
     status: &PlaybackStatus,
     product: bool,
@@ -1224,6 +1249,9 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     let _ = keyframe_tx.try_send((media_epoch, KeyframeReason::SequenceGap));
                 }
                 ViewerMediaEvent::Cursor(update) => window.apply_cursor(update),
+                ViewerMediaEvent::CtrlAltDelResult { outcome, detail } => {
+                    status.set_ctrl_alt_del_result(outcome, detail);
+                }
                 ViewerMediaEvent::Frame { frame, .. } => {
                     let received = Instant::now();
                     first = false;
@@ -1283,6 +1311,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                 Keyframe(u64, KeyframeReason),
                 UpdateSettings(StreamSettings),
                 SetAudioEnabled(bool),
+                SendCtrlAltDel,
                 Close,
             }
             let outgoing = tokio::select! {
@@ -1398,6 +1427,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                                 continue;
                             }
                         }
+                        WindowSignal::SendCtrlAltDel => Outgoing::SendCtrlAltDel,
                         WindowSignal::Input { generation, event, created } => {
                             let is_release = matches!(
                                 event,
@@ -1412,9 +1442,38 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         }
                     }
                 }
+                cmd = async {
+                    match commands.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match cmd {
+                        Some(ViewerCommand::SendCtrlAltDel) => Outgoing::SendCtrlAltDel,
+                        None => {
+                            *commands = None;
+                            continue;
+                        }
+                    }
+                }
             };
             match outgoing {
                 Outgoing::Close => return Ok(()),
+                Outgoing::SendCtrlAltDel => {
+                    let releases = sent.releases();
+                    writing = true;
+                    for release in releases {
+                        tokio::time::timeout(CONTROL_BUDGET, controls.send(release))
+                            .await??;
+                        sent.record(release);
+                    }
+                    tokio::time::timeout(
+                        CONTROL_BUDGET,
+                        controls.send(ViewerEvent::SendCtrlAltDel),
+                    )
+                    .await??;
+                    writing = false;
+                }
                 Outgoing::SetAudioEnabled(enabled) => {
                     settings.audio_enabled = enabled;
                     writing = true;

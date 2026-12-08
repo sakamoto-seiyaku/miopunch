@@ -627,13 +627,6 @@ pub(crate) type PrepareDrop =
     futures_util::future::BoxFuture<'static, Result<Box<dyn IncomingDrag>, ClientError>>;
 
 pub(crate) trait DesktopHost: Send + Sync {
-    #[cfg(any(windows, test))]
-    fn prepare_drop(
-        &self,
-        selection: DragSelection,
-        focus: CancellationToken,
-        callbacks: DropCallbacks,
-    ) -> PrepareDrop;
     fn interactive(&self) -> bool;
     fn monitors(&self) -> io::Result<Vec<Rect>>;
     fn monitor_snapshot(&self) -> Arc<[Rect]> {
@@ -643,8 +636,6 @@ pub(crate) trait DesktopHost: Send + Sync {
     fn capture(&self, enabled: bool);
     #[cfg(any(windows, test))]
     fn route(&self, generation: u64, cancellation: FocusStop, dragging: bool) -> bool;
-    #[cfg(windows)]
-    fn arm_drag_edge(&self, cursor: Point, delta: Point);
     #[cfg(any(windows, test))]
     fn held_input(&self) -> (Instant, HeldInput);
     fn receive_route(&self, generation: u64, cancellation: FocusStop) -> bool;
@@ -654,6 +645,20 @@ pub(crate) trait DesktopHost: Send + Sync {
     /// Motion carries relative hardware deltas; the host applies its pointer policy.
     fn inject(&self, event: Input) -> io::Result<()>;
     fn release(&self, event: Input);
+}
+
+#[cfg(any(windows, test))]
+pub(crate) trait DesktopDragHost: Send + Sync {
+    fn prepare_drop(
+        &self,
+        selection: DragSelection,
+        focus: CancellationToken,
+        callbacks: DropCallbacks,
+    ) -> PrepareDrop;
+    #[cfg(windows)]
+    fn arm_drag_edge(&self, cursor: Point, delta: Point);
+    #[cfg(windows)]
+    fn clear_drag_edge(&self);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -750,6 +755,8 @@ impl ReleasedSelection {
 struct State {
     settings: Settings,
     host: Option<Arc<dyn DesktopHost>>,
+    #[cfg(any(windows, test))]
+    drag_host: Option<Arc<dyn DesktopDragHost>>,
     access: Option<ServiceAccess>,
     focus: Option<Focus>,
     next_generation: u64,
@@ -828,6 +835,8 @@ impl NativeDesktopInput {
             state: Mutex::new(State {
                 settings,
                 host: None,
+                #[cfg(any(windows, test))]
+                drag_host: None,
                 access: None,
                 focus: None,
                 next_generation: 1,
@@ -1062,6 +1071,10 @@ impl NativeDesktopInput {
         self.save(&mut state, settings)?;
         if !enabled {
             Self::end_focus(&mut state, DesktopInputEndReason::Disabled);
+            #[cfg(windows)]
+            if let Some(drag_host) = state.drag_host.as_ref() {
+                drag_host.clear_drag_edge();
+            }
         }
         host.capture(enabled);
         Ok(())
@@ -1089,6 +1102,11 @@ impl NativeDesktopInput {
         if let Some(host) = state.host.take() {
             host.capture(false);
         }
+        #[cfg(any(windows, test))]
+        if let Some(_drag_host) = state.drag_host.take() {
+            #[cfg(windows)]
+            _drag_host.clear_drag_edge();
+        }
     }
 
     pub(crate) async fn close(&self) {
@@ -1104,6 +1122,30 @@ impl NativeDesktopInput {
         self: &Arc<Self>,
         runtime: &Arc<crate::native_client::NativeClientRuntime>,
     ) -> Result<(), ClientError> {
+        {
+            let state = self.state.lock().unwrap();
+            if state.host.is_some() {
+                return Ok(());
+            }
+            if self.stop.is_cancelled() {
+                return Err("desktop input host is closed".into());
+            }
+        }
+        let captured = Arc::new(CaptureQueue::default());
+        let host = Arc::new(crate::windows_desktop_input::WindowsInput::start(
+            captured.clone(),
+        )?);
+        self.install_with_hosts(runtime, captured, host.clone(), Some(host))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn install_with_hosts(
+        self: &Arc<Self>,
+        runtime: &Arc<crate::native_client::NativeClientRuntime>,
+        captured: Arc<CaptureQueue>,
+        host: Arc<dyn DesktopHost>,
+        drag_host: Option<Arc<dyn DesktopDragHost>>,
+    ) -> Result<(), ClientError> {
         let mut state = self.state.lock().unwrap();
         if state.host.is_some() {
             return Ok(());
@@ -1111,17 +1153,27 @@ impl NativeDesktopInput {
         if self.stop.is_cancelled() {
             return Err("desktop input host is closed".into());
         }
-        let captured = Arc::new(CaptureQueue::default());
-        let host = crate::windows_desktop_input::WindowsInput::start(captured.clone())?;
         host.capture(state.settings.enabled);
         state.runtime = Arc::downgrade(runtime);
-        state.host = Some(Arc::new(host));
+        state.host = Some(host);
+        state.drag_host = drag_host;
         self.tasks.lock().unwrap().extend([
             tokio::spawn(Arc::clone(self).capture_loop(runtime.resources.clone(), captured)),
             tokio::spawn(Arc::clone(self).maintain_layout(Arc::downgrade(runtime))),
             tokio::spawn(Arc::clone(self).maintain_standby(runtime.resources.clone())),
         ]);
         Ok(())
+    }
+
+    #[cfg(any(windows, test))]
+    #[allow(dead_code)]
+    pub(crate) fn set_drag_host(&self, drag_host: Option<Arc<dyn DesktopDragHost>>) {
+        let previous = std::mem::replace(&mut self.state.lock().unwrap().drag_host, drag_host);
+        #[cfg(windows)]
+        if let Some(previous) = previous {
+            previous.clear_drag_edge();
+        }
+        let _ = previous;
     }
 
     fn host_and_access(&self) -> Result<(Arc<dyn DesktopHost>, ServiceAccess), ClientError> {
@@ -1179,9 +1231,13 @@ impl NativeDesktopInput {
             pressed: HeldInput::default(),
             dragging: false,
         });
+        #[cfg(any(windows, test))]
+        let drag_host = state.drag_host.clone();
         Ok(Lease {
             owner: self.clone(),
             host,
+            #[cfg(any(windows, test))]
+            drag_host,
             generation,
             local,
             peer,
@@ -1714,15 +1770,22 @@ impl NativeDesktopInput {
                 monitors: monitors.to_vec(),
             };
             if held && source.is_none() {
-                let state = self.state.lock().unwrap();
-                if state.access.as_ref().is_some_and(|access| {
-                    neighbours(&layout.arrangement, &approach).any(|peer| {
-                        !state.stream_viewers.contains_key(&peer)
-                            && permitted(access, peer, Direction::Outgoing)
-                            && access.can_send(peer)
-                    })
-                }) {
-                    host.arm_drag_edge(cursor, delta);
+                let drag_host = {
+                    let state = self.state.lock().unwrap();
+                    if state.access.as_ref().is_some_and(|access| {
+                        neighbours(&layout.arrangement, &approach).any(|peer| {
+                            !state.stream_viewers.contains_key(&peer)
+                                && permitted(access, peer, Direction::Outgoing)
+                                && access.can_send(peer)
+                        })
+                    }) {
+                        state.drag_host.clone()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(drag_host) = drag_host {
+                    drag_host.arm_drag_edge(cursor, delta);
                 }
                 continue;
             }
@@ -2076,6 +2139,10 @@ impl NativeDesktopInput {
         let incoming = (|| {
             use DesktopInputIssue::*;
             let mut lease = self.reserve(peer, Direction::Incoming)?;
+            #[cfg(any(windows, test))]
+            if selection.is_some() && lease.drag_host.is_none() {
+                return Err(Unavailable);
+            }
             let monitors = lease.host.monitors().map_err(|_| Unavailable)?;
             if let Some(geometry) = &geometry {
                 let approach = &geometry.approach;
@@ -2596,6 +2663,8 @@ async fn ask_yield(
 struct Lease {
     owner: Arc<NativeDesktopInput>,
     host: Arc<dyn DesktopHost>,
+    #[cfg(any(windows, test))]
+    drag_host: Option<Arc<dyn DesktopDragHost>>,
     generation: u64,
     local: VerifyingKey,
     peer: VerifyingKey,
@@ -3003,6 +3072,17 @@ impl Lease {
         file: Option<DragSelection>,
     ) -> Result<(), ClientError> {
         let focus = self.generation;
+        #[cfg(any(windows, test))]
+        if file.is_some() && self.drag_host.is_none() {
+            let reply = if approach.is_some() {
+                Reply::Declined(DesktopInputIssue::Unavailable)
+            } else {
+                Reply::Rejected
+            };
+            let _ = stream.write_control(&reply).await;
+            let _ = stream.finish();
+            return Err(DesktopInputIssue::Unavailable.into());
+        }
         let can_switch =
             approach.is_some() && file.is_none() && self.layout.arrangement.placements().len() > 2;
         let sent_accept = Instant::now();
@@ -3035,6 +3115,10 @@ impl Lease {
         }
         #[cfg(any(windows, test))]
         let mut drag = if let Some(file) = file {
+            let drag_host = self
+                .drag_host
+                .as_ref()
+                .ok_or("target user session unavailable for file drag-and-drop")?;
             let runtime = self
                 .owner
                 .state
@@ -3102,7 +3186,7 @@ impl Lease {
                     .receive_drop(peer, selection, directory)
             });
             Some(
-                self.host
+                drag_host
                     .prepare_drop(
                         file,
                         self.stop.token.clone(),

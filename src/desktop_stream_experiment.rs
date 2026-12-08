@@ -58,10 +58,11 @@ use crate::{
 pub use crate::desktop_stream_wire::{
     AUDIO_FLAG_DISCONTINUITY, AUDIO_FLAG_SILENCE_HEARTBEAT, AUDIO_RESET_BACKLOG,
     AUDIO_RESET_DEVICE_CHANGED, AUDIO_RESET_DISABLED, AUDIO_RESET_STOPPED, AudioFrame,
-    AudioHostState, AudioResetReason, AudioStreamHeader, Codec, DisplayDescriptor,
-    DisplayTopology, EncodeResolutionCap, EncoderBackend, Frame, HostDisplayMode, KeyframeReason,
-    MAX_AUDIO_FRAME_BYTES, MaxBitrate, MediaResetReason, MouseButton, PROTOCOL_VERSION,
-    PointerDatagram, StreamIssue, StreamSettings, TargetFps, encode_dimensions_for_cap,
+    AudioHostState, AudioResetReason, AudioStreamHeader, Codec, CtrlAltDelOutcome,
+    DisplayDescriptor, DisplayTopology, EncodeResolutionCap, EncoderBackend, Frame,
+    HostDisplayMode, KeyframeReason, MAX_AUDIO_FRAME_BYTES, MaxBitrate, MediaResetReason,
+    MouseButton, PROTOCOL_VERSION, PointerDatagram, StreamIssue, StreamSettings, TargetFps,
+    encode_dimensions_for_cap,
 };
 
 pub mod audio_engine;
@@ -124,14 +125,16 @@ pub fn recover_host_audio_mute(_directory: &std::path::Path) -> io::Result<bool>
     Ok(false)
 }
 #[cfg(windows)]
-pub use windows_capture_host::{WindowsCaptureHost, WindowsVideoEncoder, recover_display_modes};
+pub use windows_capture_host::{
+    StandaloneSasDispatcher, WindowsCaptureHost, WindowsVideoEncoder, recover_display_modes,
+};
 #[cfg(windows)]
 pub use windows_control::WindowsInputSession;
 #[cfg(windows)]
-pub use windows_media::WindowsMedia;
+pub use windows_media::{CaptureHostOptions, WindowsMedia};
 #[cfg(windows)]
 pub use windows_player::{
-    DecodedPicture, PresentedPicture, WindowsVideoDecoder, WindowsVideoPresenter,
+    DecodedPicture, PresentedPicture, ViewerCommand, WindowsVideoDecoder, WindowsVideoPresenter,
     WindowsZeroCopyDecoder, play_windows_view,
 };
 
@@ -246,6 +249,13 @@ pub enum ViewerPhase {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CtrlAltDelFeedback {
+    pub outcome: CtrlAltDelOutcome,
+    pub detail: Option<String>,
+    pub at: IssueTime,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ViewerStatus {
     pub phase: ViewerPhase,
     pub codec: Option<Codec>,
@@ -287,6 +297,8 @@ pub struct ViewerStatus {
     pub audio_enabled: bool,
     /// Viewer local playback volume clamped to `{25, 50, 75, 100}`.
     pub audio_volume_percent: u8,
+    /// Latest non-fatal host response to a viewer `SendCtrlAltDel` request.
+    pub ctrl_alt_del_feedback: Option<CtrlAltDelFeedback>,
 }
 
 impl Default for ViewerStatus {
@@ -317,6 +329,7 @@ impl Default for ViewerStatus {
             host_muted: false,
             audio_enabled: true,
             audio_volume_percent: 100,
+            ctrl_alt_del_feedback: None,
         }
     }
 }
@@ -470,6 +483,7 @@ pub enum ViewerEvent {
         delta: i16,
     },
     ReleaseInput,
+    SendCtrlAltDel,
     KeepAlive,
 }
 
@@ -500,6 +514,24 @@ pub enum ViewerMediaEvent {
     },
     /// Host pointer visibility and, when it changed, the hardware pointer shape.
     Cursor(CursorUpdate),
+    /// Non-fatal result of a viewer `SendCtrlAltDel` request.
+    CtrlAltDelResult {
+        outcome: CtrlAltDelOutcome,
+        detail: Option<String>,
+    },
+}
+
+/// Host-side handler for remote `Ctrl+Alt+Del` (Windows Secure Attention Sequence) requests.
+pub trait SasDispatcher: Send + Sync {
+    fn send_ctrl_alt_del(&self) -> (CtrlAltDelOutcome, Option<String>);
+}
+
+struct HostSasAdapter(Arc<dyn DesktopStreamHost>);
+
+impl SasDispatcher for HostSasAdapter {
+    fn send_ctrl_alt_del(&self) -> (CtrlAltDelOutcome, Option<String>) {
+        self.0.send_ctrl_alt_del()
+    }
 }
 
 pub trait DesktopStreamHost: Send + Sync {
@@ -508,6 +540,13 @@ pub trait DesktopStreamHost: Send + Sync {
         codec: Codec,
         session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>>;
+
+    fn send_ctrl_alt_del(&self) -> (CtrlAltDelOutcome, Option<String>) {
+        (
+            CtrlAltDelOutcome::Unavailable,
+            Some("当前被控端不支持远程发送 Ctrl+Alt+Del".into()),
+        )
+    }
 }
 
 struct MotionFenceState {
@@ -758,6 +797,7 @@ pub struct HostSession {
     initial_audio_state: AudioHostState,
     initial_host_muted: bool,
     audio_status: Arc<Mutex<Option<(AudioHostState, bool)>>>,
+    sas_dispatcher: Option<Arc<dyn SasDispatcher>>,
     #[cfg(windows)]
     lease: Arc<SessionLease>,
 }
@@ -859,7 +899,7 @@ impl HostSession {
     ) -> io::Result<()> {
         let ready =
             wire::validate_hardware_encoder(self.codec, encoder_implementation, width, height)?;
-        self.serve_validated(ready, FrameSource::Frames(frames), None, input)
+        self.serve_validated(ready, FrameSource::Frames(frames), None, None, input)
             .await
     }
 
@@ -875,7 +915,7 @@ impl HostSession {
     ) -> io::Result<()> {
         let ready =
             wire::validate_hardware_encoder(self.codec, encoder_implementation, width, height)?;
-        self.serve_validated(ready, FrameSource::Stream(items), None, input)
+        self.serve_validated(ready, FrameSource::Stream(items), None, None, input)
             .await
     }
 
@@ -892,8 +932,38 @@ impl HostSession {
     ) -> io::Result<()> {
         let ready =
             wire::validate_hardware_encoder(self.codec, encoder_implementation, width, height)?;
-        self.serve_validated(ready, FrameSource::Stream(items), Some(controls), input)
-            .await
+        self.serve_validated(
+            ready,
+            FrameSource::Stream(items),
+            Some(controls),
+            None,
+            input,
+        )
+        .await
+    }
+
+    /// [`Self::serve_hardware_stream_with_controls`] with an explicit
+    /// [`SasDispatcher`] override for remote `Ctrl+Alt+Del` requests.
+    pub async fn serve_hardware_stream_with_controls_and_sas(
+        self,
+        encoder_implementation: &str,
+        width: u32,
+        height: u32,
+        items: mpsc::Receiver<io::Result<HostStreamItem>>,
+        controls: mpsc::Receiver<HostControlItem>,
+        sas_dispatcher: Option<Arc<dyn SasDispatcher>>,
+        input: impl FnMut(ViewerEvent) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let ready =
+            wire::validate_hardware_encoder(self.codec, encoder_implementation, width, height)?;
+        self.serve_validated(
+            ready,
+            FrameSource::Stream(items),
+            Some(controls),
+            sas_dispatcher,
+            input,
+        )
+        .await
     }
 
     /// Convenience helper for tests using default AMF backend at 1920x1080.
@@ -918,6 +988,7 @@ impl HostSession {
         initial_ready: wire::ReadySession,
         mut frames: FrameSource,
         mut controls: Option<mpsc::Receiver<HostControlItem>>,
+        sas_override: Option<Arc<dyn SasDispatcher>>,
         mut input: impl FnMut(ViewerEvent) -> io::Result<()>,
     ) -> io::Result<()> {
         *self.encoder.lock().unwrap() = Some((self.codec, Some(initial_ready.backend)));
@@ -1089,10 +1160,26 @@ impl HostSession {
         let control_done = session_done.clone();
         let control_fence = self.motion_fence.clone();
         let control_release = release_notify.clone();
+        let sas_result_slot = Arc::new(SasResultSlot::default());
+        let control_sas_slot = sas_result_slot.clone();
+        let sas_gate = Arc::new(SasDispatchGate::new(SAS_COOLDOWN));
+        let sas_dispatcher = sas_override.or(self.sas_dispatcher);
         let settings_tx = self.settings_tx;
         let mut current_settings = self.initial_settings;
         let mut control_rx = self.control_rx;
         let mut motion_rx = self.motion_rx;
+
+        fn apply_input<H: FnMut(ViewerEvent) -> io::Result<()>>(
+            input: &mut H,
+            event: ViewerEvent,
+        ) -> io::Result<()> {
+            match input(event) {
+                Ok(()) => Ok(()),
+                // Transient desktop-switch unavailability must not terminate the QUIC stream.
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+                Err(error) => Err(error),
+            }
+        }
 
         let control_loop = async {
             let mut deadline = Instant::now() + CONTROL_IDLE;
@@ -1102,7 +1189,7 @@ impl HostSession {
                     _ = control_cancel.cancelled() => break Ok(()),
                     _ = control_done.cancelled() => break Ok(()),
                     _ = control_release.notified() => {
-                        if let Err(error) = input(ViewerEvent::ReleaseInput) {
+                        if let Err(error) = apply_input(&mut input, ViewerEvent::ReleaseInput) {
                             break Err(error);
                         }
                     }
@@ -1166,7 +1253,9 @@ impl HostSession {
                         Ok(Some(ViewerControl::PointerFallback { x, y })) => {
                             deadline = Instant::now() + CONTROL_IDLE;
                             if control_fence.is_input_ready() {
-                                if let Err(error) = input(ViewerEvent::Pointer { x, y }) {
+                                if let Err(error) =
+                                    apply_input(&mut input, ViewerEvent::Pointer { x, y })
+                                {
                                     break Err(error);
                                 }
                             }
@@ -1174,7 +1263,9 @@ impl HostSession {
                         Ok(Some(ViewerControl::Button { button, down })) => {
                             deadline = Instant::now() + CONTROL_IDLE;
                             if !down || control_fence.is_input_ready() {
-                                if let Err(error) = input(ViewerEvent::Button { button, down }) {
+                                if let Err(error) =
+                                    apply_input(&mut input, ViewerEvent::Button { button, down })
+                                {
                                     break Err(error);
                                 }
                             }
@@ -1182,7 +1273,9 @@ impl HostSession {
                         Ok(Some(ViewerControl::Key { usage, down })) => {
                             deadline = Instant::now() + CONTROL_IDLE;
                             if !down || control_fence.is_input_ready() {
-                                if let Err(error) = input(ViewerEvent::Key { usage, down }) {
+                                if let Err(error) =
+                                    apply_input(&mut input, ViewerEvent::Key { usage, down })
+                                {
                                     break Err(error);
                                 }
                             }
@@ -1190,15 +1283,74 @@ impl HostSession {
                         Ok(Some(ViewerControl::Wheel { delta })) => {
                             deadline = Instant::now() + CONTROL_IDLE;
                             if control_fence.is_input_ready() {
-                                if let Err(error) = input(ViewerEvent::Wheel { delta }) {
+                                if let Err(error) =
+                                    apply_input(&mut input, ViewerEvent::Wheel { delta })
+                                {
                                     break Err(error);
                                 }
                             }
                         }
                         Ok(Some(ViewerControl::ReleaseInput)) => {
                             deadline = Instant::now() + CONTROL_IDLE;
-                            if let Err(error) = input(ViewerEvent::ReleaseInput) {
+                            if let Err(error) = apply_input(&mut input, ViewerEvent::ReleaseInput) {
                                 break Err(error);
+                            }
+                        }
+                        Ok(Some(ViewerControl::SendCtrlAltDel)) => {
+                            deadline = Instant::now() + CONTROL_IDLE;
+                            // Enforce single in-flight SAS dispatch + 500ms cooldown per session
+                            // so rapid repeats cannot spawn unbounded blocking work.
+                            if let Some(guard) = sas_gate.try_acquire(Instant::now()) {
+                                let dispatcher = sas_dispatcher.clone();
+                                let slot = control_sas_slot.clone();
+                                let task_cancel = control_cancel.clone();
+                                let task_done = control_done.clone();
+                                tokio::spawn(async move {
+                                    let _guard = guard;
+                                    let blocking_cancel = task_cancel.clone();
+                                    let blocking_done = task_done.clone();
+                                    let work = async {
+                                        match dispatcher {
+                                            Some(dispatcher) => tokio::task::spawn_blocking(
+                                                move || {
+                                                    if blocking_cancel.is_cancelled()
+                                                        || blocking_done.is_cancelled()
+                                                    {
+                                                        return (
+                                                            CtrlAltDelOutcome::Unavailable,
+                                                            None,
+                                                        );
+                                                    }
+                                                    dispatcher.send_ctrl_alt_del()
+                                                },
+                                            )
+                                            .await
+                                            .unwrap_or_else(|_| {
+                                                (
+                                                    CtrlAltDelOutcome::Unavailable,
+                                                    Some("发送 Ctrl+Alt+Del 任务中断".into()),
+                                                )
+                                            }),
+                                            None => (
+                                                CtrlAltDelOutcome::Unavailable,
+                                                Some("当前被控端不支持远程发送 Ctrl+Alt+Del".into()),
+                                            ),
+                                        }
+                                    };
+                                    tokio::select! {
+                                        biased;
+                                        _ = task_cancel.cancelled() => {}
+                                        _ = task_done.cancelled() => {}
+                                        (outcome, detail) = work => {
+                                            if !task_cancel.is_cancelled() && !task_done.is_cancelled() {
+                                                slot.put(HostControl::CtrlAltDelResult {
+                                                    outcome,
+                                                    detail,
+                                                });
+                                            }
+                                        }
+                                    }
+                                });
                             }
                         }
                         Ok(Some(ViewerControl::KeepAlive)) => {
@@ -1210,7 +1362,9 @@ impl HostSession {
                         Some((x, y)) => {
                             deadline = Instant::now() + CONTROL_IDLE;
                             if control_fence.is_input_ready() {
-                                if let Err(error) = input(ViewerEvent::Pointer { x, y }) {
+                                if let Err(error) =
+                                    apply_input(&mut input, ViewerEvent::Pointer { x, y })
+                                {
                                     break Err(error);
                                 }
                             }
@@ -1237,6 +1391,7 @@ impl HostSession {
         let control_tx = self.control_out_tx;
         let writer_cancel = self.cancel.clone();
         let writer_done = session_done.clone();
+        let writer_sas_slot = sas_result_slot;
         let mut control_out_rx = self.control_out_rx;
 
         // Dedicated single-writer task for the priority=2 control stream:
@@ -1247,6 +1402,7 @@ impl HostSession {
                     biased;
                     _ = writer_cancel.cancelled() => break Ok(()),
                     _ = writer_done.cancelled() => break Ok(()),
+                    msg = writer_sas_slot.recv() => msg,
                     msg = control_out_rx.recv() => match msg {
                         Some(msg) => msg,
                         None => break Ok(()),
@@ -2112,6 +2268,7 @@ struct VideoControlMailboxState {
     media_reset: Option<HostControl>,
     displays: Option<HostControl>,
     cursor: Option<HostControl>,
+    ctrl_alt_del_result: Option<HostControl>,
     terminal_error: Option<io::Error>,
     closed: bool,
 }
@@ -2164,6 +2321,9 @@ impl VideoControlMailbox {
             msg @ HostControl::CursorUpdate { .. } => {
                 guard.cursor = Some(msg);
             }
+            msg @ HostControl::CtrlAltDelResult { .. } => {
+                guard.ctrl_alt_del_result = Some(msg);
+            }
             HostControl::Error { issue, detail } => {
                 if guard.terminal_error.is_none() {
                     guard.terminal_error = Some(issue_to_io(issue, detail));
@@ -2208,6 +2368,10 @@ impl VideoControlMailbox {
                     return Some(Ok(msg));
                 }
                 if let Some(msg) = guard.cursor.take() {
+                    guard.activity = false;
+                    return Some(Ok(msg));
+                }
+                if let Some(msg) = guard.ctrl_alt_del_result.take() {
                     guard.activity = false;
                     return Some(Ok(msg));
                 }
@@ -2344,7 +2508,6 @@ impl ViewerVideo {
                             shape,
                             clear_shape,
                         }) => {
-                            deadline = Instant::now() + VIDEO_IDLE;
                             let mut update = CursorUpdate {
                                 visible,
                                 shape,
@@ -2362,7 +2525,6 @@ impl ViewerVideo {
                             active_display_id,
                             mode_notice,
                         }) => {
-                            deadline = Instant::now() + VIDEO_IDLE;
                             self.displays = DisplayTopology {
                                 displays: displays.clone(),
                                 active_display_id,
@@ -2373,6 +2535,9 @@ impl ViewerVideo {
                                 active_display_id,
                                 mode_notice,
                             });
+                        }
+                        Ok(HostControl::CtrlAltDelResult { outcome, detail }) => {
+                            return Ok(ViewerMediaEvent::CtrlAltDelResult { outcome, detail });
                         }
                         Ok(HostControl::Error { issue, detail }) => {
                             return Err(issue_to_io(issue, detail));
@@ -2503,7 +2668,8 @@ impl ViewerVideo {
                 ViewerMediaEvent::EpochReset { .. }
                 | ViewerMediaEvent::SequenceGap { .. }
                 | ViewerMediaEvent::DisplaysUpdated { .. }
-                | ViewerMediaEvent::Cursor(_) => {}
+                | ViewerMediaEvent::Cursor(_)
+                | ViewerMediaEvent::CtrlAltDelResult { .. } => {}
             }
         }
     }
@@ -2666,6 +2832,11 @@ impl ViewerInput {
             ViewerEvent::ReleaseInput => self
                 .control_tx
                 .write_control(&ViewerControl::ReleaseInput)
+                .await
+                .map_err(remote_stream_error),
+            ViewerEvent::SendCtrlAltDel => self
+                .control_tx
+                .write_control(&ViewerControl::SendCtrlAltDel)
                 .await
                 .map_err(remote_stream_error),
             ViewerEvent::KeepAlive => self
@@ -3168,6 +3339,7 @@ impl Provider {
                 initial_audio_state: AudioHostState::Unavailable,
                 initial_host_muted: false,
                 audio_status,
+                sas_dispatcher: Some(Arc::new(HostSasAdapter(host.provider.clone()))),
                 #[cfg(windows)]
                 lease: _lease.clone(),
             })
@@ -3628,5 +3800,166 @@ impl NativeClient {
             frame_size: (ready.width, ready.height),
             displays,
         })
+    }
+}
+
+const SAS_COOLDOWN: Duration = Duration::from_millis(500);
+
+/// Bounded non-blocking mailbox for `HostControl::CtrlAltDelResult`.
+/// Producers never block and a full general control queue can never drop SAS feedback.
+#[derive(Default)]
+struct SasResultSlot {
+    queue: Mutex<std::collections::VecDeque<HostControl>>,
+    notify: Notify,
+}
+
+impl SasResultSlot {
+    const MAX_QUEUED: usize = 8;
+
+    fn put(&self, msg: HostControl) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= Self::MAX_QUEUED {
+            queue.pop_front();
+        }
+        queue.push_back(msg);
+        drop(queue);
+        self.notify.notify_one();
+    }
+
+    async fn recv(&self) -> HostControl {
+        loop {
+            if let Some(msg) = self.queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front() {
+                return msg;
+            }
+            self.notify.notified().await;
+        }
+    }
+}
+
+struct SasDispatchGate {
+    in_flight: AtomicBool,
+    last_started: Mutex<Option<Instant>>,
+    cooldown: Duration,
+}
+
+struct SasInFlightGuard {
+    gate: Arc<SasDispatchGate>,
+}
+
+impl Drop for SasInFlightGuard {
+    fn drop(&mut self) {
+        self.gate.in_flight.store(false, Ordering::Release);
+    }
+}
+
+impl SasDispatchGate {
+    fn new(cooldown: Duration) -> Self {
+        Self {
+            in_flight: AtomicBool::new(false),
+            last_started: Mutex::new(None),
+            cooldown,
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, now: Instant) -> Option<SasInFlightGuard> {
+        let mut last = self.last_started.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|prev| now.saturating_duration_since(prev) < self.cooldown) {
+            return None;
+        }
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        *last = Some(now);
+        Some(SasInFlightGuard { gate: self.clone() })
+    }
+}
+
+#[cfg(test)]
+mod ctrl_alt_del_tests {
+    use super::*;
+
+    struct DummyHost;
+
+    impl DesktopStreamHost for DummyHost {
+        fn serve(
+            &self,
+            _codec: Codec,
+            _session: HostSession,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn default_host_send_ctrl_alt_del_reports_unavailable() {
+        let host = DummyHost;
+        let (outcome, detail) = host.send_ctrl_alt_del();
+        assert_eq!(outcome, CtrlAltDelOutcome::Unavailable);
+        assert!(detail.is_some());
+    }
+
+    #[tokio::test]
+    async fn video_control_mailbox_delivers_ctrl_alt_del_result_non_fatally() {
+        let mailbox = VideoControlMailbox::new();
+        mailbox.push_control(HostControl::CtrlAltDelResult {
+            outcome: CtrlAltDelOutcome::PolicyBlocked,
+            detail: Some("policy disabled".into()),
+        });
+        let received = mailbox
+            .recv()
+            .await
+            .expect("mailbox open")
+            .expect("non-fatal result");
+        assert_eq!(
+            received,
+            HostControl::CtrlAltDelResult {
+                outcome: CtrlAltDelOutcome::PolicyBlocked,
+                detail: Some("policy disabled".into()),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn sas_result_slot_never_drops_latest_feedback() {
+        let slot = SasResultSlot::default();
+        slot.put(HostControl::CtrlAltDelResult {
+            outcome: CtrlAltDelOutcome::PolicyBlocked,
+            detail: Some("first".into()),
+        });
+        slot.put(HostControl::CtrlAltDelResult {
+            outcome: CtrlAltDelOutcome::Sent,
+            detail: None,
+        });
+        assert_eq!(
+            slot.recv().await,
+            HostControl::CtrlAltDelResult {
+                outcome: CtrlAltDelOutcome::Sent,
+                detail: None,
+            }
+        );
+    }
+
+    #[test]
+    fn sas_dispatch_gate_enforces_single_in_flight_and_cooldown() {
+        let gate = Arc::new(SasDispatchGate::new(Duration::from_millis(500)));
+        let t0 = Instant::now();
+        let guard = gate.try_acquire(t0).expect("first acquire succeeds");
+        assert!(
+            gate.try_acquire(t0 + Duration::from_secs(1)).is_none(),
+            "in-flight request must reject overlapping acquire even after cooldown"
+        );
+        drop(guard);
+        assert!(
+            gate.try_acquire(t0 + Duration::from_millis(200)).is_none(),
+            "repeat inside cooldown must be coalesced"
+        );
+        assert!(
+            gate.try_acquire(t0 + Duration::from_millis(500)).is_some(),
+            "acquire after cooldown and completion must succeed"
+        );
     }
 }

@@ -342,20 +342,6 @@ impl IncomingDrag for HeadlessDrop {
 }
 
 impl DesktopHost for RecordingHost {
-    fn prepare_drop(
-        &self,
-        _: DragSelection,
-        _: CancellationToken,
-        callbacks: DropCallbacks,
-    ) -> PrepareDrop {
-        let destination = self.3.lock().unwrap().clone();
-        Box::pin(async move {
-            Ok(Box::new(HeadlessDrop {
-                callbacks: Mutex::new(Some(callbacks)),
-                destination,
-            }) as Box<dyn IncomingDrag>)
-        })
-    }
     fn interactive(&self) -> bool {
         true
     }
@@ -413,10 +399,6 @@ impl DesktopHost for RecordingHost {
         self.4.store(dragging, std::sync::atomic::Ordering::Relaxed);
         true
     }
-    #[cfg(windows)]
-    fn arm_drag_edge(&self, _: Point, _: Point) {
-        unreachable!()
-    }
     fn held_input(&self) -> (Instant, HeldInput) {
         (
             Instant::now(),
@@ -426,6 +408,31 @@ impl DesktopHost for RecordingHost {
             },
         )
     }
+}
+
+impl DesktopDragHost for RecordingHost {
+    fn prepare_drop(
+        &self,
+        _: DragSelection,
+        _: CancellationToken,
+        callbacks: DropCallbacks,
+    ) -> PrepareDrop {
+        let destination = self.3.lock().unwrap().clone();
+        Box::pin(async move {
+            Ok(Box::new(HeadlessDrop {
+                callbacks: Mutex::new(Some(callbacks)),
+                destination,
+            }) as Box<dyn IncomingDrag>)
+        })
+    }
+
+    #[cfg(windows)]
+    fn arm_drag_edge(&self, _: Point, _: Point) {
+        unreachable!()
+    }
+
+    #[cfg(windows)]
+    fn clear_drag_edge(&self) {}
 }
 
 fn connected_streams() -> (DataStream, DataStream) {
@@ -524,7 +531,11 @@ async fn prepared_handoff_waits_for_commit_and_uses_the_final_edge_point() -> Re
     let start = Point::new(63, 7);
     for (commit, resized) in [(false, false), (true, false), (true, true)] {
         let host = Arc::new(RecordingHost::default());
-        owner.state.lock().unwrap().host = Some(host.clone());
+        {
+            let mut state = owner.state.lock().unwrap();
+            state.host = Some(host.clone());
+            state.drag_host = Some(host.clone());
+        }
         host.place(start)?;
         let focus = 7;
         let stop = FocusStop::new(CancellationToken::new());
@@ -540,6 +551,7 @@ async fn prepared_handoff_waits_for_commit_and_uses_the_final_edge_point() -> Re
         let lease = Lease {
             owner: owner.clone(),
             host: host.clone(),
+            drag_host: Some(host.clone()),
             generation: focus,
             local: b,
             peer: a,
@@ -674,7 +686,11 @@ async fn middle_screen_stays_active_until_it_can_yield_at_the_current_edge()
     let [a, b, c] =
         [1, 2, 3].map(|seed| p2panda_core::SigningKey::from_bytes(&[seed; 32]).verifying_key());
     let host = Arc::new(RecordingHost::default());
-    owner.state.lock().unwrap().host = Some(host.clone());
+    {
+        let mut state = owner.state.lock().unwrap();
+        state.host = Some(host.clone());
+        state.drag_host = Some(host.clone());
+    }
     let monitors = host.monitors()?;
     let saved = Arrangement::new(vec![
         Placement {
@@ -713,6 +729,7 @@ async fn middle_screen_stays_active_until_it_can_yield_at_the_current_edge()
     let lease = Lease {
         owner: owner.clone(),
         host: host.clone(),
+        drag_host: Some(host.clone()),
         generation: focus,
         local: b,
         peer: a,
@@ -843,7 +860,11 @@ async fn pause_preserves_shift_discards_click_and_releases_on_timeout() -> Resul
     let directory = tempfile::tempdir()?;
     let owner = NativeDesktopInput::open(directory.path().join("input.json"))?;
     let host = Arc::new(RecordingHost::default());
-    owner.state.lock().unwrap().host = Some(host.clone());
+    {
+        let mut state = owner.state.lock().unwrap();
+        state.host = Some(host.clone());
+        state.drag_host = Some(host.clone());
+    }
     let local = p2panda_core::SigningKey::from_bytes(&[1; 32]).verifying_key();
     let peer = p2panda_core::SigningKey::from_bytes(&[2; 32]).verifying_key();
     let stop = FocusStop::new(CancellationToken::new());
@@ -872,6 +893,7 @@ async fn pause_preserves_shift_discards_click_and_releases_on_timeout() -> Resul
     let lease = Lease {
         owner: owner.clone(),
         host: host.clone(),
+        drag_host: Some(host.clone()),
         generation: focus,
         local,
         peer,
@@ -996,6 +1018,7 @@ impl DesktopPair {
             {
                 let mut state = runtime.desktop_input.state.lock().unwrap();
                 state.host = Some(host.clone());
+                state.drag_host = Some(host.clone());
                 state.runtime = Arc::downgrade(&runtime);
             }
             client.set_desktop_input_enabled(true).await?;
@@ -1585,8 +1608,13 @@ async fn desktop_stream_window_suspends_only_its_peer_and_restores_warm_standby(
         crate::manual_admission::AdmissionStage::Complete
     );
     let other_peer = VerifyingKey::from_bytes(other.address().id.as_bytes())?;
-    other.runtime().desktop_input.state.lock().unwrap().host =
-        Some(Arc::new(RecordingHost::default()));
+    {
+        let other_host = Arc::new(RecordingHost::default());
+        let other_runtime = other.runtime();
+        let mut state = other_runtime.desktop_input.state.lock().unwrap();
+        state.host = Some(other_host.clone());
+        state.drag_host = Some(other_host);
+    }
     other.set_desktop_input_enabled(true).await?;
     other.set_desktop_input_permission(local, true).await?;
     pair.sender.sync_services(other.address()).await?;
@@ -1975,7 +2003,11 @@ async fn resume_emits_escape_before_mouse_button_release() -> Result<(), ClientE
     let directory = tempfile::tempdir()?;
     let owner = NativeDesktopInput::open(directory.path().join("input.json"))?;
     let host = Arc::new(RecordingHost::default());
-    owner.state.lock().unwrap().host = Some(host.clone());
+    {
+        let mut state = owner.state.lock().unwrap();
+        state.host = Some(host.clone());
+        state.drag_host = Some(host.clone());
+    }
     let local = p2panda_core::SigningKey::from_bytes(&[1; 32]).verifying_key();
     let peer = p2panda_core::SigningKey::from_bytes(&[2; 32]).verifying_key();
     let stop = FocusStop::new(CancellationToken::new());
@@ -2004,6 +2036,7 @@ async fn resume_emits_escape_before_mouse_button_release() -> Result<(), ClientE
     let lease = Lease {
         owner: owner.clone(),
         host: host.clone(),
+        drag_host: Some(host.clone()),
         generation: focus,
         local,
         peer,
@@ -2206,4 +2239,179 @@ async fn standby_stream_non_standby_reply_clears_layout_ack_for_current_version(
     }
 
     pair.close().await
+}
+
+#[tokio::test]
+async fn absent_drag_host_keeps_pointer_routing_and_declines_file_drop() -> Result<(), ClientError>
+{
+    let directory = tempfile::tempdir()?;
+    let owner = NativeDesktopInput::open(directory.path().join("input.json"))?;
+    let host = Arc::new(RecordingHost::default());
+    owner.state.lock().unwrap().host = Some(host.clone());
+    // Explicitly leave drag_host as None (simulating Session-0 service without a User Companion).
+    owner.set_drag_host(None);
+    let local = p2panda_core::SigningKey::from_bytes(&[31; 32]).verifying_key();
+    let peer = p2panda_core::SigningKey::from_bytes(&[32; 32]).verifying_key();
+    let arrangement = Arrangement::new(vec![
+        Placement {
+            node: local,
+            monitors: host.monitors()?,
+            offset: Point::default(),
+        },
+        Placement {
+            node: peer,
+            monitors: host.monitors()?,
+            offset: Point::new(100, 0),
+        },
+    ])?;
+
+    // 1. Pointer and key routing still work when drag_host is None.
+    let stop = FocusStop::new(CancellationToken::new());
+    let focus = 11;
+    owner.state.lock().unwrap().focus = Some(Focus {
+        generation: focus,
+        peer,
+        direction: Direction::Incoming,
+        established: false,
+        stop: stop.clone(),
+        pressed: HeldInput::default(),
+        dragging: false,
+    });
+    let lease = Lease {
+        owner: owner.clone(),
+        host: host.clone(),
+        drag_host: None,
+        generation: focus,
+        local,
+        peer,
+        stop,
+        layout: SavedLayout {
+            revision: 1,
+            author: peer,
+            arrangement: arrangement.clone(),
+        },
+        arrangement: arrangement.clone(),
+    };
+    let (a, b) = connected_streams();
+    let receiver = tokio::spawn(lease.receive((b, None), 1, Point::new(10, 10), None, None));
+    let (mut send, mut recv) = a.split();
+    assert!(matches!(
+        recv.read_control::<Reply>().await?,
+        Reply::Accepted { focus: 11, .. }
+    ));
+    send.write_control(&Event::Begin { focus }).await?;
+    assert!(matches!(read(&mut recv).await?, Event::Ready { focus: 11 }));
+    let key = PhysicalKey {
+        page: 7,
+        usage: 0x04,
+    };
+    send.write_control(&Event::Ordered {
+        motion_fence: None,
+        focus,
+        grant: 0,
+        sequence: 1,
+        input: Input::Motion(Point::new(5, 3)),
+    })
+    .await?;
+    send.write_control(&Event::Ordered {
+        motion_fence: None,
+        focus,
+        grant: 0,
+        sequence: 2,
+        input: Input::Key { key, down: true },
+    })
+    .await?;
+    send.write_control(&Event::Ordered {
+        motion_fence: None,
+        focus,
+        grant: 0,
+        sequence: 3,
+        input: Input::Key { key, down: false },
+    })
+    .await?;
+    send.write_control(&Event::Leave { focus }).await?;
+    receiver.await??;
+    assert_eq!(host.cursor()?, Point::new(15, 13));
+    assert_eq!(
+        *host.0.lock().unwrap(),
+        vec![
+            Input::Key { key, down: true },
+            Input::Key { key, down: false },
+        ]
+    );
+
+    // 2. Incoming file drag-and-drop declines BEFORE sending Accepted when drag_host is None
+    //    so the sender receives a peer-visible Decline/Reject reply.
+    let stop = FocusStop::new(CancellationToken::new());
+    let focus = 12;
+    owner.state.lock().unwrap().focus = Some(Focus {
+        generation: focus,
+        peer,
+        direction: Direction::Incoming,
+        established: false,
+        stop: stop.clone(),
+        pressed: HeldInput::default(),
+        dragging: false,
+    });
+    let lease = Lease {
+        owner: owner.clone(),
+        host: host.clone(),
+        drag_host: None,
+        generation: focus,
+        local,
+        peer,
+        stop,
+        layout: SavedLayout {
+            revision: 1,
+            author: peer,
+            arrangement: arrangement.clone(),
+        },
+        arrangement: arrangement.clone(),
+    };
+    let (a, b) = connected_streams();
+    let (_send, mut recv) = a.split();
+    let selection = DragSelection {
+        items: vec![crate::native_file_transfer::DragFile {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            name: "demo.txt".into(),
+            size: 12,
+            tree_entries: None,
+            preview: None,
+        }],
+    };
+    let approach = Approach {
+        desktop: peer,
+        edge: Edge::Right,
+        point: Point::new(1919, 10),
+        monitors: vec![Rect::new(0, 0, 1920, 1080)],
+    };
+    let receive_task = tokio::spawn(lease.receive(
+        (b, None),
+        1,
+        Point::new(10, 10),
+        Some(approach),
+        Some(selection),
+    ));
+    assert!(
+        matches!(
+            recv.read_control::<Reply>().await?,
+            Reply::Declined(DesktopInputIssue::Unavailable)
+        ),
+        "sender must receive peer-visible Declined(Unavailable) before Accepted when drag_host is absent"
+    );
+    let err = receive_task
+        .await?
+        .expect_err("file drag must decline when drag_host is absent");
+    assert_eq!(
+        err.downcast_ref::<DesktopInputIssue>().copied(),
+        Some(DesktopInputIssue::Unavailable),
+        "unexpected error: {err}"
+    );
+
+    // 3. Dynamically attaching drag_host via set_drag_host enables subsequent drop preparation.
+    owner.set_drag_host(Some(host.clone()));
+    assert!(owner.state.lock().unwrap().drag_host.is_some());
+    owner.stop();
+    assert!(owner.state.lock().unwrap().drag_host.is_none());
+    Ok(())
 }

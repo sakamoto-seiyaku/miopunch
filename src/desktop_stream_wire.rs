@@ -520,6 +520,8 @@ pub enum ViewerControl {
         delta: i16,
     },
     ReleaseInput,
+    /// Ask the Windows host to trigger the Secure Attention Sequence (`Ctrl+Alt+Del`).
+    SendCtrlAltDel,
     KeepAlive,
 }
 
@@ -531,6 +533,19 @@ impl HostControl {
             clear_shape: update.clear_shape,
         }
     }
+}
+
+/// Non-fatal outcome of a viewer `SendCtrlAltDel` request on the host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CtrlAltDelOutcome {
+    /// `SendSAS(FALSE)` succeeded (or was dispatched by the Session 0 Host service).
+    Sent,
+    /// Blocked by Windows policy (`SoftwareSASGeneration` missing/disabled) or
+    /// running in unprivileged standalone mode without the Host service.
+    PolicyBlocked,
+    /// Host platform or current runtime does not support SAS dispatch.
+    Unavailable,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -575,6 +590,12 @@ pub enum HostControl {
     AudioState {
         state: AudioHostState,
         host_muted: bool,
+    },
+    /// Non-fatal result of a viewer `SendCtrlAltDel` request.
+    CtrlAltDelResult {
+        outcome: CtrlAltDelOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     Error {
         issue: StreamIssue,
@@ -1476,5 +1497,45 @@ mod tests {
             .unwrap();
         let back: HostControl = reader.read_control_limited(HOST_CONTROL_BYTES).await.unwrap();
         assert_eq!(back, message);
+    }
+
+    #[test]
+    fn ctrl_alt_del_control_messages_roundtrip_json() {
+        let req = ViewerControl::SendCtrlAltDel;
+        let req_json = serde_json::to_value(&req).unwrap();
+        assert_eq!(req_json["type"], "send_ctrl_alt_del");
+        assert_eq!(
+            serde_json::from_value::<ViewerControl>(req_json).unwrap(),
+            ViewerControl::SendCtrlAltDel
+        );
+
+        for (outcome, expected_outcome, detail) in [
+            (CtrlAltDelOutcome::Sent, "sent", None),
+            (
+                CtrlAltDelOutcome::PolicyBlocked,
+                "policy_blocked",
+                Some("SoftwareSASGeneration disabled".to_owned()),
+            ),
+            (
+                CtrlAltDelOutcome::Unavailable,
+                "unavailable",
+                Some("non-windows host".to_owned()),
+            ),
+        ] {
+            let msg = HostControl::CtrlAltDelResult {
+                outcome,
+                detail: detail.clone(),
+            };
+            let value = serde_json::to_value(&msg).unwrap();
+            assert_eq!(value["type"], "ctrl_alt_del_result");
+            assert_eq!(value["outcome"], expected_outcome);
+            if detail.is_none() {
+                assert!(value.get("detail").is_none());
+            } else {
+                assert_eq!(value["detail"].as_str(), detail.as_deref());
+            }
+            let decoded: HostControl = serde_json::from_value(value).unwrap();
+            assert_eq!(decoded, msg);
+        }
     }
 }

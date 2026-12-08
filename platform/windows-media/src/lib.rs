@@ -8,6 +8,7 @@ mod capture;
 #[cfg(windows)]
 pub use capture::{
     AdapterInfo, BgraFrame, CapturedFrame, DesktopCapture, DisplayInfo, NO_DISPLAY_MESSAGE,
+    is_desktop_switch_error,
 };
 
 #[cfg(windows)]
@@ -32,7 +33,7 @@ pub use audio_wasapi::{
     AudioDegradeReason, AudioWasapiError, AudioWasapiResult, CapturedAudioPacket, E_NOTFOUND_HR,
     ERROR_DEVICE_NOT_CONNECTED_HR, HostAudioProbeReport, RmsAccumulator, SILENCE_DBFS_FLOOR,
     compute_rms_dbfs, generate_stereo_sine_chunk, is_device_invalidated_hr,
-    is_no_output_device_hr, supports_process_loopback,
+    is_no_output_device_hr, resolve_exclude_pid, supports_process_loopback,
 };
 #[cfg(windows)]
 pub use audio_wasapi::{
@@ -61,6 +62,15 @@ pub use initial_frame::{
     INITIAL_FRAME_NUDGE_DELAY, INITIAL_FRAME_NUDGE_INTERVAL, InitialFrameWaiter,
     constant_fps_acquire_timeout, constant_fps_repeat_due, should_accept_acquired_frame,
 };
+
+pub mod desktop_switch;
+pub use desktop_switch::{
+    DEFAULT_DESKTOP_POLL_INTERVAL, DISPLAY_WAKE_REASON, DXGI_ERROR_ACCESS_LOST_HR,
+    DesktopAccessMode, DesktopKind, DesktopSwitchPolicy, DesktopSwitchResult, DesktopTransition,
+    E_ACCESSDENIED_HR, decode_uoi_name_utf16,
+};
+#[cfg(windows)]
+pub use desktop_switch::{DisplayWakeGuard, InputDesktopBinder, pulse_display_wake};
 
 mod media;
 pub use media::{BackendPacket, Codec, EncodedAccessUnit, EncodedVideo, map_encoded_video};

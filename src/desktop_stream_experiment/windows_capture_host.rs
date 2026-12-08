@@ -17,7 +17,9 @@ use miocube_windows_media::{
     BackendPacket, CapturedFrame, DesktopCapture, DisplayInfo, DisplayModeController,
     DisplayRestoreStore, EncoderConfig, EncoderParameters, GdiDisplayModeBackend,
     HardwareSessionInfo, HwBackend, InitialFrameWaiter, NO_DISPLAY_MESSAGE, PointerShape,
-    PointerShapeKind, PointerUpdate, map_encoded_video,
+    PointerShapeKind, PointerUpdate,
+    desktop_switch::{DesktopSwitchPolicy, DisplayWakeGuard, InputDesktopBinder},
+    is_desktop_switch_error, map_encoded_video, pulse_display_wake,
 };
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -35,8 +37,9 @@ use crate::{
 };
 
 use super::{
-    Codec, DesktopStreamHost, DisplayDescriptor, DisplayTopology, Frame, HostControlItem,
-    HostDisplayMode, HostSession, HostStreamItem, StreamSettings, WindowsInputSession,
+    Codec, CtrlAltDelOutcome, DesktopStreamHost, DisplayDescriptor, DisplayTopology, Frame,
+    HostControlItem, HostDisplayMode, HostSession, HostStreamItem, SasDispatcher, StreamSettings,
+    WindowsInputSession,
     cursor_sync::{CursorShape, CursorShapeDeduplicator, CursorShapeKind, CursorUpdate},
     display_routing::{descriptor_name, pick_display},
     rate_control::{CongestionRateController, RateAction, tight_vbv_buffer_bits},
@@ -155,18 +158,11 @@ impl Drop for FramePacer {
 
 /// Nudge display power state and DWM's duplication pipeline once a newly opened
 /// capture session has waited past `INITIAL_FRAME_NUDGE_DELAY` without any
-/// desktop change. Uses a one-shot `ES_DISPLAY_REQUIRED` timer reset (without
-/// `ES_CONTINUOUS`) and a zero-pixel relative `SendInput` mouse move so
-/// unresponsive top-level windows cannot stall the capture thread and the local
-/// cursor position never moves.
+/// desktop change. Uses a one-shot display-wake pulse and a zero-pixel relative
+/// `SendInput` mouse move so unresponsive top-level windows cannot stall the
+/// capture thread and the local cursor position never moves.
 fn nudge_initial_desktop_frame() {
-    use windows_sys::Win32::System::Power::{ES_DISPLAY_REQUIRED, SetThreadExecutionState};
-    // SAFETY: `SetThreadExecutionState` with `ES_DISPLAY_REQUIRED` (without
-    // `ES_CONTINUOUS`) is a thread-safe Win32 call taking a plain bitmask to
-    // reset the system display idle timer once.
-    unsafe {
-        let _ = SetThreadExecutionState(ES_DISPLAY_REQUIRED);
-    }
+    let _ = pulse_display_wake();
     let _ = inject_event(STREAM_INPUT_MARKER, Input::Motion(Point::new(0, 0)));
 }
 
@@ -215,6 +211,29 @@ fn describe_display(info: &DisplayInfo) -> DisplayDescriptor {
 
 fn no_display_error() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, NO_DISPLAY_MESSAGE)
+}
+
+const DESKTOP_SWITCH_BACKOFF_MIN: Duration = Duration::from_millis(100);
+const DESKTOP_SWITCH_BACKOFF_MAX: Duration = Duration::from_millis(500);
+const CANCEL_POLL_SLICE: Duration = Duration::from_millis(50);
+
+fn sleep_cancellable(duration: Duration, cancel: &tokio_util::sync::CancellationToken) -> bool {
+    let deadline = Instant::now() + duration;
+    loop {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return true;
+        };
+        thread::sleep(remaining.min(CANCEL_POLL_SLICE));
+    }
+}
+
+fn next_switch_backoff(current: Duration) -> Duration {
+    current
+        .saturating_mul(2)
+        .clamp(DESKTOP_SWITCH_BACKOFF_MIN, DESKTOP_SWITCH_BACKOFF_MAX)
 }
 
 /// Restores display modes left behind by a crashed host (startup recovery).
@@ -304,59 +323,132 @@ impl DisplayHost {
     /// Enumerates displays, picks `request` (else primary), applies the host
     /// display mode BEFORE capture opens, then duplicates the display. The
     /// previous monitor's mode is restored first by the mode controller.
+    ///
+    /// In `service_agent` mode, transient desktop-switch errors
+    /// (`is_desktop_switch_error`) retry with cancellation-aware bounded backoff
+    /// (`100ms..500ms`) for the duration of the desktop transition so the QUIC
+    /// stream stays alive across UAC / lock / unlock transitions. Genuine
+    /// non-transition failures still stop after `DISPLAY_OPEN_ATTEMPTS`.
     fn open(
         &mut self,
         request: Option<u32>,
         settings: &StreamSettings,
         cancel: &tokio_util::sync::CancellationToken,
+        binder: &mut InputDesktopBinder,
     ) -> io::Result<(DesktopCapture, DisplayTopology)> {
-        let mut last_error = no_display_error();
         let mut moded: Option<u32> = None;
-        for attempt in 0..DISPLAY_OPEN_ATTEMPTS {
+        let mut non_transition_attempts = 0u32;
+        let mut switch_backoff = DESKTOP_SWITCH_BACKOFF_MIN;
+        let allow_secure = binder.policy().allow_secure_desktops;
+        loop {
             if cancel.is_cancelled() {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "stream cancelled"));
             }
-            if attempt > 0 {
-                thread::sleep(DISPLAY_OPEN_RETRY);
-            }
-            let infos = match DesktopCapture::enumerate_displays() {
+            let infos = match DesktopCapture::enumerate_displays_with_binder(binder) {
                 Ok(infos) => infos,
                 Err(error) => {
-                    last_error = error;
+                    let is_switch = is_desktop_switch_error(&error);
+                    if is_switch {
+                        let _ = binder.force_rebind();
+                        let _ = pulse_display_wake();
+                    }
+                    if allow_secure && is_switch {
+                        if !sleep_cancellable(switch_backoff, cancel) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "stream cancelled",
+                            ));
+                        }
+                        switch_backoff = next_switch_backoff(switch_backoff);
+                        continue;
+                    }
+                    non_transition_attempts += 1;
+                    if non_transition_attempts >= DISPLAY_OPEN_ATTEMPTS {
+                        return Err(error);
+                    }
+                    if !sleep_cancellable(DISPLAY_OPEN_RETRY, cancel) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "stream cancelled",
+                        ));
+                    }
                     continue;
                 }
             };
             let descriptors: Vec<DisplayDescriptor> = infos.iter().map(describe_display).collect();
             let Some(picked) = pick_display(&descriptors, request) else {
-                last_error = no_display_error();
+                non_transition_attempts += 1;
+                if non_transition_attempts >= DISPLAY_OPEN_ATTEMPTS {
+                    return Err(no_display_error());
+                }
+                if !sleep_cancellable(DISPLAY_OPEN_RETRY, cancel) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "stream cancelled",
+                    ));
+                }
                 continue;
             };
             let (id, device) = (picked.id, picked.device_name.clone());
             if moded != Some(id) {
                 moded = Some(id);
                 if self.apply_mode(&device, settings) {
-                    thread::sleep(DISPLAY_MODE_SETTLE);
+                    if !sleep_cancellable(DISPLAY_MODE_SETTLE, cancel) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "stream cancelled",
+                        ));
+                    }
                     continue;
                 }
             }
-            match DesktopCapture::open_display(id) {
+            match DesktopCapture::open_display_with_binder(binder, id) {
                 Ok(desktop) => {
                     let topology = self.topology_of(&infos, id);
                     self.active_id = Some(id);
                     self.topology = topology.clone();
                     return Ok((desktop, topology));
                 }
-                Err(error) => last_error = error,
+                Err(error) => {
+                    let is_switch = is_desktop_switch_error(&error);
+                    if is_switch {
+                        let _ = binder.force_rebind();
+                        let _ = pulse_display_wake();
+                    }
+                    if allow_secure && is_switch {
+                        if !sleep_cancellable(switch_backoff, cancel) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "stream cancelled",
+                            ));
+                        }
+                        switch_backoff = next_switch_backoff(switch_backoff);
+                        continue;
+                    }
+                    non_transition_attempts += 1;
+                    if non_transition_attempts >= DISPLAY_OPEN_ATTEMPTS {
+                        return Err(error);
+                    }
+                    if !sleep_cancellable(DISPLAY_OPEN_RETRY, cancel) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "stream cancelled",
+                        ));
+                    }
+                }
             }
         }
-        Err(last_error)
     }
 
     /// Cheap hot-plug check: reports topology changes or loss of the active display.
+    /// Read-only on the already-bound desktop — never calls `SetThreadDesktop` while
+    /// DXGI duplication / encoder are still alive.
     fn poll(&mut self, active: &DisplayInfo) -> DisplayPoll {
         let infos = match DesktopCapture::enumerate_displays() {
             Ok(infos) => infos,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound || is_desktop_switch_error(&error) =>
+            {
                 return DisplayPoll::ActiveGone;
             }
             Err(_) => return DisplayPoll::Unchanged,
@@ -483,6 +575,21 @@ fn open_capture(desktop: &Option<DesktopCapture>) -> io::Result<&DesktopCapture>
         .ok_or_else(|| io::Error::other("desktop capture unavailable"))
 }
 
+/// Default standalone SAS dispatcher when running without the Session 0 Host Service.
+pub struct StandaloneSasDispatcher;
+
+impl SasDispatcher for StandaloneSasDispatcher {
+    fn send_ctrl_alt_del(&self) -> (CtrlAltDelOutcome, Option<String>) {
+        (
+            CtrlAltDelOutcome::PolicyBlocked,
+            Some(
+                "当前为单进程独立模式；请以 Windows 服务模式安装并启用 SoftwareSASGeneration 后发送 Ctrl+Alt+Del"
+                    .into(),
+            ),
+        )
+    }
+}
+
 /// Bind RustDesk-derived capture/parameters/packet mapping to the MioCube
 /// experiment. Every viewing attempt opens new hardware and codec state.
 pub struct WindowsCaptureHost<F> {
@@ -491,6 +598,9 @@ pub struct WindowsCaptureHost<F> {
     display_restore: Option<PathBuf>,
     audio_backend: Option<Arc<HwBackend>>,
     host_mute_rx: Option<watch::Receiver<bool>>,
+    desktop_policy: DesktopSwitchPolicy,
+    audio_exclude_pid_rx: Option<watch::Receiver<Option<u32>>>,
+    sas_dispatcher: Option<Arc<dyn SasDispatcher>>,
 }
 
 impl<F> WindowsCaptureHost<F> {
@@ -501,6 +611,9 @@ impl<F> WindowsCaptureHost<F> {
             display_restore: None,
             audio_backend: None,
             host_mute_rx: None,
+            desktop_policy: DesktopSwitchPolicy::standalone(),
+            audio_exclude_pid_rx: None,
+            sas_dispatcher: None,
         }
     }
 
@@ -524,6 +637,25 @@ impl<F> WindowsCaptureHost<F> {
         self
     }
 
+    /// Selects the Windows desktop-switching policy (standalone vs service agent).
+    pub fn with_desktop_policy(mut self, policy: DesktopSwitchPolicy) -> Self {
+        self.desktop_policy = policy;
+        self
+    }
+
+    /// Live watch channel carrying the User Companion PID to exclude from
+    /// WASAPI Process Loopback capture (service mode).
+    pub fn with_audio_exclude_pid(mut self, rx: watch::Receiver<Option<u32>>) -> Self {
+        self.audio_exclude_pid_rx = Some(rx);
+        self
+    }
+
+    /// Custom `Ctrl+Alt+Del` (SAS) dispatcher (e.g. Session 0 Host Service IPC).
+    pub fn with_sas_dispatcher(mut self, dispatcher: Arc<dyn SasDispatcher>) -> Self {
+        self.sas_dispatcher = Some(dispatcher);
+        self
+    }
+
     /// Record capture, encode, and queue timings in a new directory. No
     /// desktop pixels or packets are saved on the sender.
     pub fn record_to(mut self, new_directory: &Path) -> io::Result<Self> {
@@ -538,6 +670,14 @@ where
     F: Fn(&DesktopCapture, EncoderParameters) -> io::Result<E> + Clone + Send + Sync + 'static,
     E: WindowsVideoEncoder + 'static,
 {
+    fn send_ctrl_alt_del(&self) -> (CtrlAltDelOutcome, Option<String>) {
+        if let Some(dispatcher) = &self.sas_dispatcher {
+            dispatcher.send_ctrl_alt_del()
+        } else {
+            StandaloneSasDispatcher.send_ctrl_alt_del()
+        }
+    }
+
     fn serve(
         &self,
         codec: Codec,
@@ -562,6 +702,7 @@ where
             let mut telemetry = session.telemetry();
             let lease = session.lease.clone();
             let display_restore = self.display_restore.clone();
+            let desktop_policy = self.desktop_policy;
             let active_monitor = ActiveMonitor::default();
             let worker_monitor = active_monitor.clone();
             let (opened, ready) = oneshot::channel();
@@ -569,33 +710,57 @@ where
                 mpsc::channel::<io::Result<HostStreamItem>>(VIDEO_HANDOFF_CAPACITY);
             let (controls_tx, controls_rx) =
                 mpsc::channel::<HostControlItem>(CONTROL_HANDOFF_CAPACITY);
-            let worker = tokio::task::spawn_blocking(move || {
-                // A dropped async task detaches this worker. Keep the display
-                // occupied until the capture and encoder have been dropped.
-                let _lease = lease;
-                if worker_cancel.is_cancelled() {
-                    return Ok(());
-                }
-                let pacer = FramePacer::new();
-                let mut displays = DisplayHost::new(display_restore.as_deref());
-                let (first_desktop, first_topology) = displays.open(
-                    initial_settings.display_id,
-                    &initial_settings,
-                    &worker_cancel,
-                )?;
-                let mut desktop = Some(first_desktop);
-                let mut display = open_capture(&desktop)?.info().clone();
-                worker_monitor.set(display.origin, display.width, display.height)?;
-                // Edge-triggered display request: stale ids repeated by later
-                // setting updates must not switch the display again.
-                let mut last_request = initial_settings.display_id.filter(|id| *id == display.id);
-                let mut applied_settings = initial_settings;
-                let mut seen_media_backlog_resets = media_backlog_resets.load(Ordering::Acquire);
-                let mut display_lost = false;
-                let mut lost_streak = 0u32;
-                let mut next_poll = Instant::now() + DISPLAY_POLL_INTERVAL;
-                let mut pending_displays: Option<DisplayTopology> = None;
-                let mut cursor = CursorForwarder::new();
+            let (worker_done_tx, worker_done_rx) = oneshot::channel::<io::Result<()>>();
+            // Dedicated windowless, hookless OS thread: `SetThreadDesktop` MUST NOT
+            // run on Tokio's shared blocking thread pool.
+            let _worker_thread = thread::Builder::new()
+                .name("miocube-desktop-capture".to_owned())
+                .spawn(move || {
+                    let result = (|| -> io::Result<()> {
+                        // Keep the display occupied until capture, encoder, wake guard,
+                        // and desktop binder have all been dropped cleanly.
+                        let _lease = lease;
+                        if worker_cancel.is_cancelled() {
+                            return Ok(());
+                        }
+                        let display_wake = match DisplayWakeGuard::acquire() {
+                            Ok(guard) => Some(guard),
+                            Err(error) => {
+                                eprintln!("MioCube display wake guard unavailable: {error}");
+                                None
+                            }
+                        };
+                        let mut desktop_binder = InputDesktopBinder::new(desktop_policy);
+                        let _ = desktop_binder.sync();
+                        let pacer = FramePacer::new();
+                        let mut displays = DisplayHost::new(display_restore.as_deref());
+                        let (first_desktop, first_topology) = match displays.open(
+                            initial_settings.display_id,
+                            &initial_settings,
+                            &worker_cancel,
+                            &mut desktop_binder,
+                        ) {
+                            Ok(opened) => opened,
+                            Err(_) if worker_cancel.is_cancelled() => return Ok(()),
+                            Err(err) => return Err(err),
+                        };
+                        let mut desktop = Some(first_desktop);
+                        let mut display = open_capture(&desktop)?.info().clone();
+                        worker_monitor.set(display.origin, display.width, display.height)?;
+                        // Edge-triggered display request: stale ids repeated by later
+                        // setting updates must not switch the display again.
+                        let mut last_request =
+                            initial_settings.display_id.filter(|id| *id == display.id);
+                        let mut applied_settings = initial_settings;
+                        let mut seen_media_backlog_resets =
+                            media_backlog_resets.load(Ordering::Acquire);
+                        let mut display_lost = false;
+                        let mut lost_streak = 0u32;
+                        let mut next_poll = Instant::now() + DISPLAY_POLL_INTERVAL;
+                        let mut next_desktop_poll =
+                            Instant::now() + desktop_policy.poll_interval;
+                        let mut pending_displays: Option<DisplayTopology> = None;
+                        let mut cursor = CursorForwarder::new();
                 // Encode at the primary display's native even resolution capped by
                 // the viewer's EncodeResolutionCap (default Original, capped at 4K).
                 // Pointer mapping always uses the physical display rectangle.
@@ -712,6 +877,7 @@ where
                 }
                 let mut initial_frame = InitialFrameWaiter::new(clock);
                 let mut sequence = 0u64;
+                let mut transition_streak = 0u32;
                 let mut next = clock;
                 let mut last_telemetry = clock;
                 let mut pending_reconfigure: Option<PendingReconfigure> = None;
@@ -764,14 +930,53 @@ where
                             }
                         }
                         if let Some(request) = switch {
+                            if desktop_policy.allow_secure_desktops && transition_streak > 0 {
+                                let shift = transition_streak.saturating_sub(1).min(3);
+                                let backoff = Duration::from_millis((100u64 << shift).min(500));
+                                let deadline = Instant::now() + backoff;
+                                while Instant::now() < deadline {
+                                    if worker_cancel.is_cancelled() {
+                                        return Ok(());
+                                    }
+                                    thread::sleep(
+                                        deadline
+                                            .saturating_duration_since(Instant::now())
+                                            .min(Duration::from_millis(25)),
+                                    );
+                                }
+                            }
                             let now = Instant::now();
                             // Release capture + encoder first; the previous monitor's
-                            // mode is restored before the next one is changed.
+                            // mode is restored before the next one is changed and DXGI
+                            // duplication must be released before SetThreadDesktop.
                             drop(encoder.take());
                             drop(desktop.take());
                             worker_monitor.clear();
-                            let (new_desktop, topology) =
-                                displays.open(request, &applied_settings, &worker_cancel)?;
+                            match desktop_binder.force_rebind() {
+                                Ok(_) => {
+                                    if let Some(wake) = display_wake.as_ref() {
+                                        let _ = wake.pulse();
+                                    }
+                                }
+                                Err(err)
+                                    if err.kind() == io::ErrorKind::PermissionDenied
+                                        && !desktop_policy.allow_secure_desktops
+                                        && lost_streak > DISPLAY_OPEN_ATTEMPTS =>
+                                {
+                                    return Err(err);
+                                }
+                                Err(_) => {}
+                            }
+                            let (new_desktop, topology) = match displays.open(
+                                request,
+                                &applied_settings,
+                                &worker_cancel,
+                                &mut desktop_binder,
+                            ) {
+                                Ok(opened) => opened,
+                                Err(_) if worker_cancel.is_cancelled() => return Ok(()),
+                                Err(err) => return Err(err),
+                            };
                             desktop = Some(new_desktop);
                             cursor.reset();
                             display = open_capture(&desktop)?.info().clone();
@@ -988,7 +1193,27 @@ where
                             }
                         }
 
-                        // 2b. Hot-plug detection and deferred display list delivery.
+                        // 2b. Read-only desktop-switch polling, hot-plug detection, and deferred display list delivery.
+                        // Never call `SetThreadDesktop` while DXGI duplication / encoder are alive:
+                        // detect the switch read-only here, then drop capture + encoder before rebinding.
+                        if now >= next_desktop_poll {
+                            next_desktop_poll = now + desktop_policy.poll_interval;
+                            match InputDesktopBinder::query_active_desktop() {
+                                Ok((kind, name)) => {
+                                    let changed = desktop_binder.current_kind() != Some(&kind)
+                                        || desktop_binder.current_name() != Some(name.as_str());
+                                    if changed && desktop_policy.is_desktop_allowed(&kind) {
+                                        display_lost = true;
+                                        continue;
+                                    }
+                                }
+                                Err(_) if desktop_policy.allow_secure_desktops => {
+                                    display_lost = true;
+                                    continue;
+                                }
+                                Err(_) => {}
+                            }
+                        }
                         if now >= next_poll {
                             next_poll = now + DISPLAY_POLL_INTERVAL;
                             match displays.poll(&display) {
@@ -1061,7 +1286,10 @@ where
                             match capture.next_frame_or_cached_recovery(quick_poll, acquire_budget)
                             {
                                 Ok(acquired) => acquired,
-                                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
+                                Err(error)
+                                    if desktop_policy
+                                        .should_rebind_for_error(error.kind(), None) =>
+                                {
                                     lost = Some(error);
                                     None
                                 }
@@ -1079,7 +1307,10 @@ where
                                 initial_frame.accept_unchanged(),
                             ) {
                                 Ok(acquired) => acquired,
-                                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
+                                Err(error)
+                                    if desktop_policy
+                                        .should_rebind_for_error(error.kind(), None) =>
+                                {
                                     lost = Some(error);
                                     None
                                 }
@@ -1091,7 +1322,10 @@ where
                                 initial_frame.accept_unchanged(),
                             ) {
                                 Ok(acquired) => acquired,
-                                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
+                                Err(error)
+                                    if desktop_policy
+                                        .should_rebind_for_error(error.kind(), None) =>
+                                {
                                     lost = Some(error);
                                     None
                                 }
@@ -1116,11 +1350,19 @@ where
                                 }
                             }
                             if let Some(error) = lost {
-                                // ACCESS_LOST or geometry change: re-enumerate, fall back
-                                // to the primary display when needed, reopen everything.
-                                lost_streak += 1;
-                                if lost_streak > DISPLAY_OPEN_ATTEMPTS {
-                                    return Err(error);
+                                // ACCESS_LOST / desktop transition: drop capture + encoder first
+                                // on the next iteration, then force_rebind and reopen with
+                                // cancellation-aware bounded backoff. In service_agent mode,
+                                // desktop-switch errors must not tear down the QUIC stream.
+                                if desktop_policy.allow_secure_desktops
+                                    && is_desktop_switch_error(&error)
+                                {
+                                    transition_streak = transition_streak.saturating_add(1);
+                                } else {
+                                    lost_streak += 1;
+                                    if lost_streak > DISPLAY_OPEN_ATTEMPTS {
+                                        return Err(error);
+                                    }
                                 }
                                 display_lost = true;
                                 continue;
@@ -1191,9 +1433,21 @@ where
                         }
                         let is_repeat = captured.is_repeat();
                         match captured.finish() {
-                            Ok(()) => {}
-                            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
+                            Ok(()) => {
+                                transition_streak = 0;
+                            }
+                            Err(error)
+                                if desktop_policy.should_rebind_for_error(error.kind(), None) =>
+                            {
                                 // ReleaseFrame reports ACCESS_LOST on a desktop change too.
+                                if desktop_policy.allow_secure_desktops {
+                                    transition_streak = transition_streak.saturating_add(1);
+                                } else {
+                                    lost_streak += 1;
+                                    if lost_streak > DISPLAY_OPEN_ATTEMPTS {
+                                        return Err(error);
+                                    }
+                                }
                                 display_lost = true;
                                 continue;
                             }
@@ -1302,10 +1556,12 @@ where
                     }
                     Ok::<_, io::Error>(())
                 })();
-                // Release the physical capture and encoder before evidence I/O.
+                // Release physical capture, encoder, wake guard, and desktop binder before evidence I/O.
                 drop(encoder);
                 drop(desktop);
                 displays.restore();
+                drop(display_wake);
+                drop(desktop_binder);
                 if let (Some(directory), Some(captures), Some(queue)) = (evidence, captures, queue)
                 {
                     let capture_written = captures.write(&directory.join("captured.json"));
@@ -1313,9 +1569,13 @@ where
                     return run.and(capture_written).and(queue_written);
                 }
                 run
-            });
+                    })();
+                    let _ = worker_done_tx.send(result);
+                })?;
             let Ok((topology, encode_width, encode_height, implementation)) = ready.await else {
-                return worker.await.map_err(io::Error::other)?;
+                return worker_done_rx
+                    .await
+                    .map_err(|_| io::Error::other("desktop capture thread panicked"))?;
             };
             let mut session = session;
             session.set_displays(topology);
@@ -1333,18 +1593,25 @@ where
                     audio_backend,
                     audio_dir,
                     self.host_mute_rx.clone(),
+                    self.audio_exclude_pid_rx.clone(),
                     audio_sender,
                     cancel.clone(),
                 )
             });
-            let mut input = WindowsInputSession::with_monitor(active_monitor);
+            let mut input =
+                WindowsInputSession::with_monitor_and_policy(active_monitor, desktop_policy);
+            let sas_dispatcher: Arc<dyn SasDispatcher> = self
+                .sas_dispatcher
+                .clone()
+                .unwrap_or_else(|| Arc::new(StandaloneSasDispatcher));
             let result = session
-                .serve_hardware_stream_with_controls(
+                .serve_hardware_stream_with_controls_and_sas(
                     &implementation,
                     encode_width,
                     encode_height,
                     source,
                     controls_rx,
+                    Some(sas_dispatcher),
                     |event| input.apply(event),
                 )
                 .await;
@@ -1359,7 +1626,9 @@ where
             if let Some(audio_worker) = audio_worker {
                 audio_worker.stop_async().await;
             }
-            let worker = worker.await.map_err(io::Error::other)?;
+            let worker = worker_done_rx
+                .await
+                .map_err(|_| io::Error::other("desktop capture thread panicked"))?;
             worker.and(result).and(released)
         })
     }

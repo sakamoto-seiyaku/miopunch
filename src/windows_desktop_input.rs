@@ -8,15 +8,22 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     ptr::{null, null_mut},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc::sync_channel,
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicIsize, Ordering},
+        mpsc::{self, SyncSender, sync_channel},
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use miocube_windows_media::desktop_switch::{
+    DesktopKind, DesktopSwitchPolicy, InputDesktopBinder,
 };
 
 use windows_sys::Win32::{
-    Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{
+        CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
+    },
     Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR},
     System::{
         LibraryLoader::GetModuleHandleW,
@@ -32,8 +39,8 @@ use windows_sys::Win32::{
             GetUserObjectInformationW, OpenInputDesktop, UOI_FLAGS, UOI_NAME, USEROBJECTFLAGS,
         },
         Threading::{
-            GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
-            THREAD_PRIORITY_HIGHEST,
+            CreateEventW, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, INFINITE,
+            SetEvent, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
         },
     },
     UI::{
@@ -57,14 +64,15 @@ use windows_sys::Win32::{
         },
         WindowsAndMessaging::{
             CallNextHookEx, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW,
-            DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
-            HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT,
-            PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW, PostThreadMessageW,
-            RegisterClassW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-            SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL,
-            WH_MOUSE_LL, WM_APP, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
-            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-            WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+            DestroyWindow, DispatchMessageW, GetCursorPos, GetSystemMetrics, HC_ACTION, HHOOK,
+            KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE,
+            MsgWaitForMultipleObjectsEx, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PM_REMOVE,
+            PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassW, SM_CXSCREEN,
+            SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SetTimer, SetWindowsHookExW,
+            UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
+            WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+            WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+            WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
             WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN,
             WM_XBUTTONUP, WNDCLASSW, WSF_VISIBLE, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT,
             WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
@@ -76,8 +84,8 @@ use windows_sys::Win32::{
 use crate::{
     desktop_input::{Button, DesktopInputEndReason as End, Input, PhysicalKey, Point, Rect},
     native_desktop_input::{
-        Capture, CaptureQueue, DesktopHost, DropCallbacks, FocusStop, HeldInput, IncomingDrag,
-        PendingReleaseQueue, PrepareDrop,
+        Capture, CaptureQueue, DesktopDragHost, DesktopHost, DropCallbacks, FocusStop, HeldInput,
+        IncomingDrag, PendingReleaseQueue, PrepareDrop,
     },
     native_file_transfer::DragSelection,
 };
@@ -86,15 +94,58 @@ thread_local! {
     static CALLBACK: OnceCell<Arc<HookState>> = const { OnceCell::new() };
 }
 
+/// Manual-reset Win32 event shared between `WindowsInput::drop` and every hook
+/// generation's `MsgWaitForMultipleObjectsEx` loop so shutdown can never miss a
+/// wakeup during startup or hook-thread recycling.
+struct ShutdownEvent(HANDLE);
+
+unsafe impl Send for ShutdownEvent {}
+unsafe impl Sync for ShutdownEvent {}
+
+impl ShutdownEvent {
+    fn new() -> io::Result<Self> {
+        let handle = unsafe { CreateEventW(null(), 1, 0, null()) };
+        if handle.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self(handle))
+        }
+    }
+
+    fn signal(&self) {
+        unsafe {
+            let _ = SetEvent(self.0);
+        }
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for ShutdownEvent {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 struct HookState {
     events: Arc<CaptureQueue>,
     router: Mutex<Router>,
     monitors: Mutex<Arc<[Rect]>>,
     alive: AtomicBool,
     marker: usize,
-    pending_release: Mutex<PendingReleaseQueue>,
+    pending_release: Arc<Mutex<PendingReleaseQueue>>,
     edge: Mutex<Option<(Point, Point)>>,
-    message_window: std::sync::atomic::AtomicIsize,
+    message_window: AtomicIsize,
+    policy: DesktopSwitchPolicy,
+    bound_desktop: Mutex<Option<DesktopKind>>,
+    shutdown: AtomicBool,
+    shutdown_event: ShutdownEvent,
 }
 
 #[derive(Default)]
@@ -134,114 +185,454 @@ enum Press {
     Button(Button),
 }
 
+enum InjectOp {
+    Place {
+        point: Point,
+        bounds: Rect,
+        reply: SyncSender<io::Result<()>>,
+    },
+    Event {
+        event: Input,
+        reply: SyncSender<io::Result<()>>,
+    },
+    Cursor {
+        reply: SyncSender<io::Result<Point>>,
+    },
+    Monitors {
+        reply: SyncSender<io::Result<Vec<Rect>>>,
+    },
+    Release {
+        event: Input,
+    },
+    FlushReleases {
+        reply: SyncSender<bool>,
+    },
+    Stop,
+}
+
+/// Pure windowless, hookless OS thread dedicated to `SetThreadDesktop` + `SendInput`
+/// / `GetCursorPos` / `EnumDisplayMonitors` + pending release retry scheduling in
+/// `service_agent` mode so secure-desktop transitions never run `SetThreadDesktop`
+/// on a hooked or UI thread and never strand queued key/button releases across
+/// hook-thread recycling.
+struct InjectWorker {
+    tx: mpsc::Sender<InjectOp>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl InjectWorker {
+    fn start(
+        marker: usize,
+        policy: DesktopSwitchPolicy,
+        pending_release: Arc<Mutex<PendingReleaseQueue>>,
+    ) -> io::Result<Self> {
+        let (tx, rx) = mpsc::channel::<InjectOp>();
+        let thread = thread::Builder::new()
+            .name("miocube-desktop-inject".into())
+            .spawn(move || {
+                let mut binder = InputDesktopBinder::new(policy);
+                let _ = binder.sync();
+                let flush_pending = |binder: &mut InputDesktopBinder| -> bool {
+                    let mut pending = pending_release.lock().unwrap_or_else(|e| e.into_inner());
+                    if pending.is_empty() {
+                        return true;
+                    }
+                    let _ = binder.sync();
+                    if interactive_for_policy(policy) {
+                        pending.flush_in_order(|event| inject_event(marker, event))
+                    } else {
+                        false
+                    }
+                };
+                loop {
+                    let has_pending = !pending_release
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty();
+                    let next = if has_pending {
+                        match rx.recv_timeout(Duration::from_millis(100)) {
+                            Ok(op) => Some(op),
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                let _ = flush_pending(&mut binder);
+                                continue;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        rx.recv().ok()
+                    };
+                    let Some(op) = next else {
+                        break;
+                    };
+                    match op {
+                        InjectOp::Place {
+                            point,
+                            bounds,
+                            reply,
+                        } => {
+                            let _ = flush_pending(&mut binder);
+                            let _ = binder.sync();
+                            let _ = reply.send(inject_desktop_point(marker, point, bounds));
+                        }
+                        InjectOp::Event { event, reply } => {
+                            let _ = flush_pending(&mut binder);
+                            let _ = binder.sync();
+                            let _ = reply.send(inject_event(marker, event));
+                        }
+                        InjectOp::Cursor { reply } => {
+                            let _ = binder.sync();
+                            let result = PhysicalPixels::enter().and_then(|_dpi| cursor());
+                            let _ = reply.send(result);
+                        }
+                        InjectOp::Monitors { reply } => {
+                            let result = match binder.sync() {
+                                Ok(_) => monitor_rects(),
+                                Err(err) => Err(err),
+                            };
+                            let _ = reply.send(result);
+                        }
+                        InjectOp::Release { event } => {
+                            let mut pending = pending_release
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let _ = pending.release_or_queue(event, |input| {
+                                let _ = binder.sync();
+                                if interactive_for_policy(policy) {
+                                    inject_event(marker, input)
+                                } else {
+                                    Err(io::Error::other("input desktop is unavailable"))
+                                }
+                            });
+                        }
+                        InjectOp::FlushReleases { reply } => {
+                            let _ = reply.send(flush_pending(&mut binder));
+                        }
+                        InjectOp::Stop => break,
+                    }
+                }
+            })?;
+        Ok(Self {
+            tx,
+            thread: Some(thread),
+        })
+    }
+
+    fn place(&self, point: Point, bounds: Rect) -> io::Result<()> {
+        let (reply, rx) = sync_channel(1);
+        self.tx
+            .send(InjectOp::Place {
+                point,
+                bounds,
+                reply,
+            })
+            .map_err(|_| io::Error::other("desktop inject worker closed"))?;
+        rx.recv()
+            .map_err(|_| io::Error::other("desktop inject worker dropped reply"))?
+    }
+
+    fn inject(&self, event: Input) -> io::Result<()> {
+        let (reply, rx) = sync_channel(1);
+        self.tx
+            .send(InjectOp::Event { event, reply })
+            .map_err(|_| io::Error::other("desktop inject worker closed"))?;
+        rx.recv()
+            .map_err(|_| io::Error::other("desktop inject worker dropped reply"))?
+    }
+
+    fn cursor(&self) -> io::Result<Point> {
+        let (reply, rx) = sync_channel(1);
+        self.tx
+            .send(InjectOp::Cursor { reply })
+            .map_err(|_| io::Error::other("desktop inject worker closed"))?;
+        rx.recv()
+            .map_err(|_| io::Error::other("desktop inject worker dropped reply"))?
+    }
+
+    fn monitors(&self) -> io::Result<Vec<Rect>> {
+        let (reply, rx) = sync_channel(1);
+        self.tx
+            .send(InjectOp::Monitors { reply })
+            .map_err(|_| io::Error::other("desktop inject worker closed"))?;
+        rx.recv()
+            .map_err(|_| io::Error::other("desktop inject worker dropped reply"))?
+    }
+
+    fn release_event(&self, event: Input) {
+        let _ = self.tx.send(InjectOp::Release { event });
+    }
+
+    fn flush_releases(&self) {
+        let (reply, rx) = sync_channel(1);
+        if self.tx.send(InjectOp::FlushReleases { reply }).is_ok() {
+            let _ = rx.recv();
+        }
+    }
+}
+
+impl Drop for InjectWorker {
+    fn drop(&mut self) {
+        let _ = self.tx.send(InjectOp::Stop);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 pub(crate) struct WindowsInput {
     hook: Arc<HookState>,
-    thread_id: u32,
-    window: usize,
+    policy: DesktopSwitchPolicy,
+    supervisor_alive: Arc<AtomicBool>,
+    shutdown_signal: Arc<(Mutex<bool>, Condvar)>,
+    inject_worker: Option<InjectWorker>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl WindowsInput {
     pub(crate) fn start(events: Arc<CaptureQueue>) -> io::Result<Self> {
+        Self::start_with_policy(events, DesktopSwitchPolicy::standalone())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn start_with_policy(
+        events: Arc<CaptureQueue>,
+        policy: DesktopSwitchPolicy,
+    ) -> io::Result<Self> {
+        let marker = 0x4d69_6f43 ^ unsafe { GetCurrentProcessId() } as usize;
+        let pending_release = Arc::new(Mutex::new(PendingReleaseQueue::default()));
+        let shutdown_event = ShutdownEvent::new()?;
+        let inject_worker = if policy.allow_secure_desktops {
+            Some(InjectWorker::start(marker, policy, pending_release.clone())?)
+        } else {
+            None
+        };
+        let initial_monitors = if let Some(worker) = &inject_worker {
+            worker.monitors().unwrap_or_default()
+        } else {
+            monitor_rects()?
+        };
         let hook = Arc::new(HookState {
             events,
             router: Mutex::new(Router::default()),
-            monitors: Mutex::new(monitor_rects()?.into()),
+            monitors: Mutex::new(initial_monitors.into()),
             alive: AtomicBool::new(false),
-            marker: 0x4d69_6f43 ^ unsafe { GetCurrentProcessId() } as usize,
-            pending_release: Mutex::new(PendingReleaseQueue::default()),
+            marker,
+            pending_release,
             edge: Default::default(),
-            message_window: Default::default(),
+            message_window: AtomicIsize::new(0),
+            policy,
+            bound_desktop: Mutex::new(None),
+            shutdown: AtomicBool::new(false),
+            shutdown_event,
         });
-        let (ready, started) = sync_channel(1);
+        let shutdown_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let supervisor_alive = Arc::new(AtomicBool::new(false));
+
+        if !policy.allow_secure_desktops {
+            let (ready, started) = sync_channel(1);
+            let state = hook.clone();
+            let thread = thread::Builder::new()
+                .name("miocube-desktop-input".into())
+                .spawn(move || {
+                    run_hook_generation(state, policy, Some(ready));
+                })?;
+            return match started.recv() {
+                Ok(Ok(())) => Ok(Self {
+                    hook,
+                    policy,
+                    supervisor_alive,
+                    shutdown_signal,
+                    inject_worker: None,
+                    thread: Some(thread),
+                }),
+                error => {
+                    let _ = thread.join();
+                    Err(match error {
+                        Ok(Err(error)) => error,
+                        _ => io::Error::other("desktop input thread stopped during setup"),
+                    })
+                }
+            };
+        }
+
         let state = hook.clone();
+        let sup_alive = supervisor_alive.clone();
+        let sup_shutdown = shutdown_signal.clone();
+        sup_alive.store(true, Ordering::Release);
         let thread = thread::Builder::new()
-            .name("miocube-desktop-input".into())
+            .name("miocube-desktop-input-sup".into())
             .spawn(move || {
-                let result = HookRegistration::start(state.clone());
-                let registration = match result {
-                    Ok(registration) => registration,
-                    Err(error) => {
-                        let _ = ready.send(Err(error));
-                        return;
-                    }
-                };
-                state
-                    .message_window
-                    .store(registration.window as isize, Ordering::Release);
-                state.alive.store(true, Ordering::Release);
-                if ready
-                    .send(Ok((
-                        unsafe { GetCurrentThreadId() },
-                        registration.window as usize,
-                    )))
-                    .is_ok()
-                {
-                    let mut message = MSG::default();
-                    while unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } > 0 {
-                        unsafe {
-                            DispatchMessageW(&message);
+                while !state.shutdown.load(Ordering::Acquire) {
+                    let started_at = Instant::now();
+                    let worker_state = state.clone();
+                    let child = thread::Builder::new()
+                        .name("miocube-desktop-input".into())
+                        .spawn(move || {
+                            run_hook_generation(worker_state, policy, None);
+                        });
+                    match child {
+                        Ok(handle) => {
+                            let _ = handle.join();
                         }
+                        Err(_) => {}
+                    }
+                    if state.shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // Brief backoff when a hook generation exits quickly (e.g. desktop
+                    // temporarily unavailable or mid-transition).
+                    let backoff = if started_at.elapsed() < Duration::from_millis(50) {
+                        Duration::from_millis(250)
+                    } else {
+                        Duration::from_millis(25)
+                    };
+                    let (lock, cvar) = &*sup_shutdown;
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if !*guard {
+                        let _ = cvar.wait_timeout(guard, backoff);
                     }
                 }
-                state.alive.store(false, Ordering::Release);
-                let mut router = state.router.lock().unwrap_or_else(|e| e.into_inner());
-                router.stop_incoming(End::Closed);
-                if let Some(route) = router.route.take() {
-                    route.cancel.end(End::Closed);
-                }
-                drop(router);
-                drop(registration);
-                if interactive() {
-                    let mut pending = state
-                        .pending_release
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    pending.flush_in_order(|event| inject_event(state.marker, event));
-                }
+                sup_alive.store(false, Ordering::Release);
             })?;
-        match started.recv() {
-            Ok(Ok((thread_id, window))) => Ok(Self {
-                hook,
-                thread_id,
-                window,
-                thread: Some(thread),
-            }),
-            error => {
-                let _ = thread.join();
-                Err(match error {
-                    Ok(Err(error)) => error,
-                    _ => io::Error::other("desktop input thread stopped during setup"),
-                })
+        Ok(Self {
+            hook,
+            policy,
+            supervisor_alive,
+            shutdown_signal,
+            inject_worker,
+            thread: Some(thread),
+        })
+    }
+}
+
+fn run_hook_generation(
+    state: Arc<HookState>,
+    policy: DesktopSwitchPolicy,
+    ready: Option<SyncSender<io::Result<()>>>,
+) {
+    // Bind to the active input desktop BEFORE creating any window or installing any hook.
+    // This thread will never call `SetThreadDesktop` again; desktop transitions instead exit
+    // the message loop so the supervisor spawns a fresh generation thread.
+    let _binder = if policy.allow_secure_desktops {
+        let mut binder = InputDesktopBinder::new(policy);
+        match binder.sync() {
+            Ok(result) => {
+                *state.bound_desktop.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(result.current);
+            }
+            Err(error) => {
+                if let Some(ready) = ready {
+                    let _ = ready.send(Err(error));
+                }
+                return;
             }
         }
+        Some(binder)
+    } else {
+        None
+    };
+
+    let registration = match HookRegistration::start(state.clone(), policy) {
+        Ok(registration) => registration,
+        Err(error) => {
+            if let Some(ready) = ready {
+                let _ = ready.send(Err(error));
+            }
+            return;
+        }
+    };
+    if policy.allow_secure_desktops {
+        refresh_displays(&state);
+    }
+    state
+        .message_window
+        .store(registration.window as isize, Ordering::Release);
+    state.alive.store(true, Ordering::Release);
+    if !policy.allow_secure_desktops
+        && !state
+            .pending_release
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    {
+        unsafe {
+            SetTimer(registration.window, RELEASE_TIMER, 100, None);
+        }
+    }
+
+    let proceed = ready.map_or(true, |tx| tx.send(Ok(())).is_ok());
+    if proceed && !state.shutdown.load(Ordering::Acquire) {
+        let shutdown_handle = state.shutdown_event.raw();
+        'pump: loop {
+            let mut message = MSG::default();
+            while unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                if message.message == WM_QUIT {
+                    break 'pump;
+                }
+                unsafe {
+                    DispatchMessageW(&message);
+                }
+            }
+            if state.shutdown.load(Ordering::Acquire) {
+                break 'pump;
+            }
+            let wait = unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    1,
+                    &shutdown_handle,
+                    INFINITE,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                )
+            };
+            if wait == WAIT_OBJECT_0 || wait == WAIT_FAILED {
+                break 'pump;
+            }
+        }
+    }
+
+    state.alive.store(false, Ordering::Release);
+    state.message_window.store(0, Ordering::Release);
+    let shutting_down = state.shutdown.load(Ordering::Acquire) || !policy.allow_secure_desktops;
+    if shutting_down {
+        let mut router = state.router.lock().unwrap_or_else(|e| e.into_inner());
+        router.stop_incoming(End::Closed);
+        if let Some(route) = router.route.take() {
+            route.cancel.end(End::Closed);
+        }
+    } else {
+        let mut router = state.router.lock().unwrap_or_else(|e| e.into_inner());
+        router.local_holds.clear();
+        router.remote_holds.clear();
+        router.drag_routed = false;
+        router.last_local_pointer = None;
+        router.last_absolute = None;
+        drop(router);
+        state.clear_drag_edge();
+    }
+    drop(registration);
+    if shutting_down && interactive_for_policy(policy) {
+        let mut pending = state
+            .pending_release
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pending.flush_in_order(|event| inject_event(state.marker, event));
     }
 }
 
 impl DesktopHost for WindowsInput {
-    fn prepare_drop(
-        &self,
-        selection: DragSelection,
-        focus: tokio_util::sync::CancellationToken,
-        callbacks: DropCallbacks,
-    ) -> PrepareDrop {
-        Box::pin(async move {
-            let incoming = crate::windows_file_drag::Incoming::prepare(
-                selection,
-                focus,
-                callbacks,
-                std::time::Duration::from_secs(2),
-            )
-            .await?;
-            Ok(Box::new(incoming) as Box<dyn IncomingDrag>)
-        })
-    }
-
     fn interactive(&self) -> bool {
-        self.hook.alive.load(Ordering::Acquire) && interactive()
+        let alive = if self.policy.allow_secure_desktops {
+            self.supervisor_alive.load(Ordering::Acquire)
+        } else {
+            self.hook.alive.load(Ordering::Acquire)
+        };
+        alive && interactive_for_policy(self.policy)
     }
 
     fn monitors(&self) -> io::Result<Vec<Rect>> {
+        if let Some(worker) = &self.inject_worker {
+            return worker.monitors();
+        }
         monitor_rects()
     }
 
@@ -254,6 +645,9 @@ impl DesktopHost for WindowsInput {
     }
 
     fn cursor(&self) -> io::Result<Point> {
+        if let Some(worker) = &self.inject_worker {
+            return worker.cursor();
+        }
         let _dpi = PhysicalPixels::enter()?;
         cursor()
     }
@@ -266,17 +660,6 @@ impl DesktopHost for WindowsInput {
             .enabled = enabled;
         if !enabled {
             self.hook.clear_drag_edge();
-        }
-    }
-
-    fn arm_drag_edge(&self, cursor: Point, delta: Point) {
-        let mut point = self.hook.edge.lock().unwrap_or_else(|e| e.into_inner());
-        if point.as_ref().is_some_and(|(at, _)| *at == cursor) {
-            return;
-        }
-        *point = Some((cursor, delta));
-        unsafe {
-            PostMessageW(self.window as HWND, WM_DRAG_EDGE, 0, 0);
         }
     }
 
@@ -369,6 +752,9 @@ impl DesktopHost for WindowsInput {
         }
         let bounds = Rect::bounds(&self.monitor_snapshot())
             .ok_or_else(|| io::Error::other("no desktop monitor"))?;
+        if let Some(worker) = &self.inject_worker {
+            return worker.place(point, bounds);
+        }
         inject_desktop_point(self.hook.marker, point, bounds)
     }
 
@@ -378,7 +764,11 @@ impl DesktopHost for WindowsInput {
         }
         // SendInput cannot identify UIPI failures. For relative moves let the
         // receive lease judge progress from the cursor, even if insertion failed.
-        let result = inject_event(self.hook.marker, event);
+        let result = if let Some(worker) = &self.inject_worker {
+            worker.inject(event)
+        } else {
+            inject_event(self.hook.marker, event)
+        };
         if matches!(event, Input::Motion(_)) {
             Ok(())
         } else {
@@ -387,6 +777,12 @@ impl DesktopHost for WindowsInput {
     }
 
     fn release(&self, event: Input) {
+        if let Some(worker) = &self.inject_worker {
+            // Enqueue and inject on the desktop-bound InjectWorker thread without holding
+            // `pending_release` on the caller thread, avoiding lock inversion deadlocks.
+            worker.release_event(event);
+            return;
+        }
         let queued = {
             let mut pending = self
                 .hook
@@ -396,10 +792,51 @@ impl DesktopHost for WindowsInput {
             pending.release_or_queue(event, |input| self.inject(input))
         };
         if queued {
-            unsafe {
-                PostMessageW(self.window as HWND, WM_RETRY_RELEASE, 0, 0);
+            let window = self.hook.message_window.load(Ordering::Acquire) as HWND;
+            if !window.is_null() {
+                unsafe {
+                    PostMessageW(window, WM_RETRY_RELEASE, 0, 0);
+                }
             }
         }
+    }
+}
+
+impl DesktopDragHost for WindowsInput {
+    fn prepare_drop(
+        &self,
+        selection: DragSelection,
+        focus: tokio_util::sync::CancellationToken,
+        callbacks: DropCallbacks,
+    ) -> PrepareDrop {
+        Box::pin(async move {
+            let incoming = crate::windows_file_drag::Incoming::prepare(
+                selection,
+                focus,
+                callbacks,
+                std::time::Duration::from_secs(2),
+            )
+            .await?;
+            Ok(Box::new(incoming) as Box<dyn IncomingDrag>)
+        })
+    }
+
+    fn arm_drag_edge(&self, cursor: Point, delta: Point) {
+        let mut point = self.hook.edge.lock().unwrap_or_else(|e| e.into_inner());
+        if point.as_ref().is_some_and(|(at, _)| *at == cursor) {
+            return;
+        }
+        *point = Some((cursor, delta));
+        let window = self.hook.message_window.load(Ordering::Acquire) as HWND;
+        if !window.is_null() {
+            unsafe {
+                PostMessageW(window, WM_DRAG_EDGE, 0, 0);
+            }
+        }
+    }
+
+    fn clear_drag_edge(&self) {
+        self.hook.clear_drag_edge();
     }
 }
 
@@ -444,11 +881,18 @@ pub(crate) fn inject_event(marker: usize, event: Input) -> io::Result<()> {
 
 impl Drop for WindowsInput {
     fn drop(&mut self) {
-        unsafe {
-            PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+        self.hook.shutdown.store(true, Ordering::Release);
+        self.hook.shutdown_event.signal();
+        {
+            let (lock, cvar) = &*self.shutdown_signal;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+        if let Some(worker) = &self.inject_worker {
+            worker.flush_releases();
         }
     }
 }
@@ -459,12 +903,13 @@ struct HookRegistration {
     window: HWND,
     power: HPOWERNOTIFY,
     session_notifications: bool,
+    desktop_poll_timer: bool,
     class: Vec<u16>,
     _dpi: PhysicalPixels,
 }
 
 impl HookRegistration {
-    fn start(state: Arc<HookState>) -> io::Result<Self> {
+    fn start(state: Arc<HookState>, policy: DesktopSwitchPolicy) -> io::Result<Self> {
         // Keep low-level hooks responsive when other threads saturate the CPU.
         // Scheduling policy may disallow the change; the hooks still work.
         unsafe {
@@ -477,10 +922,11 @@ impl HookRegistration {
             window: null_mut(),
             power: 0,
             session_notifications: false,
+            desktop_poll_timer: false,
             class: "MioCubeDesktopInput".encode_utf16().chain([0]).collect(),
             _dpi: PhysicalPixels::enter()?,
         };
-        if !interactive() {
+        if !interactive_for_policy(policy) {
             return Err(io::Error::other(
                 "the Windows console desktop is not active",
             ));
@@ -531,6 +977,12 @@ impl HookRegistration {
         if hooks.mouse.is_null() {
             return Err(io::Error::last_os_error());
         }
+        if policy.allow_secure_desktops {
+            unsafe {
+                SetTimer(hooks.window, DESKTOP_POLL_TIMER, 250, None);
+            }
+            hooks.desktop_poll_timer = true;
+        }
         Ok(hooks)
     }
 }
@@ -551,6 +1003,9 @@ impl Drop for HookRegistration {
         if !self.window.is_null() {
             let _ = raw_mouse(null_mut(), RIDEV_REMOVE);
             unsafe {
+                if self.desktop_poll_timer {
+                    KillTimer(self.window, DESKTOP_POLL_TIMER);
+                }
                 if self.power != 0 {
                     UnregisterSuspendResumeNotification(self.power);
                 }
@@ -690,13 +1145,11 @@ impl HookState {
             .take()
             .is_some()
         {
-            unsafe {
-                PostMessageW(
-                    self.message_window.load(Ordering::Acquire) as HWND,
-                    WM_DRAG_EDGE,
-                    0,
-                    0,
-                );
+            let window = self.message_window.load(Ordering::Acquire) as HWND;
+            if !window.is_null() {
+                unsafe {
+                    PostMessageW(window, WM_DRAG_EDGE, 0, 0);
+                }
             }
         }
     }
@@ -849,6 +1302,7 @@ unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -
 const WM_DRAG_EDGE: u32 = WM_APP + 2;
 const WM_RETRY_RELEASE: u32 = WM_APP + 1;
 const RELEASE_TIMER: usize = 1;
+const DESKTOP_POLL_TIMER: usize = 2;
 
 unsafe extern "system" fn raw_window(
     window: HWND,
@@ -879,6 +1333,20 @@ fn raw_window_message(
         CALLBACK.with(|slot| {
             if let Some(state) = slot.get() {
                 refresh_displays(state);
+                if state.policy.allow_secure_desktops {
+                    let bound = state
+                        .bound_desktop
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if InputDesktopBinder::query_active_desktop()
+                        .ok()
+                        .map(|(kind, _)| kind)
+                        != bound
+                    {
+                        unsafe { PostQuitMessage(0) };
+                    }
+                }
             }
         });
     }
@@ -894,16 +1362,25 @@ fn raw_window_message(
     {
         CALLBACK.with(|slot| {
             if let Some(state) = slot.get() {
-                let mut router = state.router.lock().unwrap_or_else(|e| e.into_inner());
+                let is_lock = message == WM_WTSSESSION_CHANGE
+                    && wparam as u32 == WTS_SESSION_LOCK;
                 let reason = if message == WM_POWERBROADCAST {
                     End::Suspended
                 } else {
                     End::SessionLocked
                 };
+                let mut router = state.router.lock().unwrap_or_else(|e| e.into_inner());
+                // Locking or suspending the source machine MUST always cancel any
+                // outgoing remote focus (releasing held remote inputs per
+                // docs/specs/services/input.md). In service_agent mode, preserve ONLY
+                // an active incoming route on WTS_SESSION_LOCK so a remote user can
+                // unlock this machine via Winlogon.
                 if let Some(route) = router.route.take() {
                     route.cancel.end(reason);
                 }
-                router.stop_incoming(reason);
+                if !(is_lock && state.policy.allow_secure_desktops) {
+                    router.stop_incoming(reason);
+                }
                 // Key-up may be delivered to the lock desktop. Start the next
                 // local gesture with the state of the newly active desktop.
                 router.local_holds.clear();
@@ -912,6 +1389,9 @@ fn raw_window_message(
                 router.last_local_pointer = None;
                 router.last_absolute = None;
                 state.clear_drag_edge();
+                if is_lock && state.policy.allow_secure_desktops {
+                    unsafe { PostQuitMessage(0) };
+                }
             }
         });
         return Some(1);
@@ -988,7 +1468,7 @@ fn raw_window_message(
     } else if message == WM_TIMER && wparam == RELEASE_TIMER {
         CALLBACK.with(|slot| {
             if let Some(state) = slot.get()
-                && interactive()
+                && interactive_for_policy(state.policy)
             {
                 let pending = match state.pending_release.try_lock() {
                     Ok(guard) => Some(guard),
@@ -1001,6 +1481,34 @@ fn raw_window_message(
                     unsafe {
                         KillTimer(window, RELEASE_TIMER);
                     }
+                }
+            }
+        });
+    } else if message == WM_TIMER && wparam == DESKTOP_POLL_TIMER {
+        CALLBACK.with(|slot| {
+            if let Some(state) = slot.get()
+                && state.policy.allow_secure_desktops
+            {
+                let bound = state
+                    .bound_desktop
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                match InputDesktopBinder::query_active_desktop() {
+                    Ok((current, _)) if bound.as_ref() != Some(&current) => {
+                        if current.is_secure() {
+                            let mut router =
+                                state.router.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(route) = router.route.take() {
+                                route.cancel.end(End::SessionLocked);
+                            }
+                        }
+                        unsafe { PostQuitMessage(0) };
+                    }
+                    Err(_) => {
+                        unsafe { PostQuitMessage(0) };
+                    }
+                    _ => {}
                 }
             }
         });
@@ -1107,7 +1615,7 @@ unsafe extern "system" fn collect_monitor(
     .unwrap_or(0)
 }
 
-pub(crate) fn interactive() -> bool {
+pub(crate) fn interactive_for_policy(policy: DesktopSwitchPolicy) -> bool {
     let mut needed = 0;
     let mut station: USEROBJECTFLAGS = unsafe { zeroed() };
     let visible = unsafe {
@@ -1123,16 +1631,24 @@ pub(crate) fn interactive() -> bool {
     if !visible {
         return false;
     }
-    let desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
-    if desktop.is_null() {
-        return false;
+    if !policy.allow_secure_desktops {
+        let desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
+        if desktop.is_null() {
+            return false;
+        }
+        let current = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+        let active = default_desktop(desktop) && default_desktop(current);
+        unsafe {
+            CloseDesktop(desktop);
+        }
+        return active;
     }
-    let current = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
-    let active = default_desktop(desktop) && default_desktop(current);
-    unsafe {
-        CloseDesktop(desktop);
-    }
-    active
+    InputDesktopBinder::query_active_desktop().is_ok()
+}
+
+#[allow(dead_code)]
+pub(crate) fn interactive() -> bool {
+    interactive_for_policy(DesktopSwitchPolicy::standalone())
 }
 
 fn default_desktop(handle: HANDLE) -> bool {

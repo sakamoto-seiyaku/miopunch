@@ -129,6 +129,71 @@ impl DesktopCapture {
             .collect())
     }
 
+    /// Synchronizes the caller's windowless thread with the active input desktop
+    /// and lists every active unrotated SDR display, retrying once after a
+    /// forced desktop rebind when DXGI reports an access-loss/access-denied switch.
+    pub fn enumerate_displays_with_binder(
+        binder: &mut crate::InputDesktopBinder,
+    ) -> io::Result<Vec<DisplayInfo>> {
+        let _ = binder.sync();
+        match Self::enumerate_displays() {
+            Ok(displays) => Ok(displays),
+            Err(err) if is_desktop_switch_error(&err) => {
+                binder.force_rebind().map_err(|rebind_err| {
+                    io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        format!("桌面切换重绑失败：{rebind_err}"),
+                    )
+                })?;
+                Self::enumerate_displays()
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Synchronizes the caller's windowless thread with the active input desktop
+    /// and duplicates the given display id, retrying once after a forced rebind
+    /// on desktop-switch DXGI errors.
+    pub fn open_display_with_binder(
+        binder: &mut crate::InputDesktopBinder,
+        display_id: u32,
+    ) -> io::Result<Self> {
+        let _ = binder.sync();
+        match Self::open_display(display_id) {
+            Ok(capture) => Ok(capture),
+            Err(err) if is_desktop_switch_error(&err) => {
+                binder.force_rebind().map_err(|rebind_err| {
+                    io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        format!("桌面切换重绑失败：{rebind_err}"),
+                    )
+                })?;
+                Self::open_display(display_id)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Synchronizes the caller's windowless thread with the active input desktop
+    /// and duplicates the primary display, retrying once after a forced rebind
+    /// on desktop-switch DXGI errors.
+    pub fn primary_with_binder(binder: &mut crate::InputDesktopBinder) -> io::Result<Self> {
+        let _ = binder.sync();
+        match Self::primary() {
+            Ok(capture) => Ok(capture),
+            Err(err) if is_desktop_switch_error(&err) => {
+                binder.force_rebind().map_err(|rebind_err| {
+                    io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        format!("桌面切换重绑失败：{rebind_err}"),
+                    )
+                })?;
+                Self::primary()
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     fn open_entry(mut entries: Vec<OutputEntry>, index: usize) -> io::Result<Self> {
         if index >= entries.len() {
             return Err(io::Error::new(io::ErrorKind::NotFound, NO_DISPLAY_MESSAGE));
@@ -778,6 +843,15 @@ fn utf16_name(value: &[u16]) -> String {
         .position(|&unit| unit == 0)
         .unwrap_or(value.len());
     String::from_utf16_lossy(&value[..end])
+}
+
+/// Returns `true` when an I/O error returned by DXGI capture indicates a
+/// Windows input-desktop switch (`DXGI_ERROR_ACCESS_LOST` / `E_ACCESSDENIED`).
+pub fn is_desktop_switch_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset | io::ErrorKind::PermissionDenied
+    )
 }
 
 fn capture_error(error: Error) -> io::Error {

@@ -34,7 +34,7 @@ use windows_sys::Win32::{
         Controls::WM_MOUSELEAVE,
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
-            GetAsyncKeyState, GetFocus, GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+            GetAsyncKeyState, GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
             VK_CONTROL, VK_F11, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_OEM_3,
             VK_PAUSE, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
         },
@@ -181,6 +181,8 @@ pub(super) enum WindowSignal {
         width: u32,
         height: u32,
     },
+    /// User pressed the floating overlay `Ctrl+Alt+Del` button.
+    SendCtrlAltDel,
 }
 
 /// How long an optimistic display selection is shown before the host's
@@ -1062,6 +1064,9 @@ impl WindowState {
                 self.set_fullscreen(video, enabled);
             }
             OverlayAction::SelectDisplay(id) => self.select_display(video, id),
+            OverlayAction::SendCtrlAltDel => {
+                self.emit_signal(WindowSignal::SendCtrlAltDel);
+            }
             OverlayAction::Disconnect => unsafe {
                 DestroyWindow(video);
             },

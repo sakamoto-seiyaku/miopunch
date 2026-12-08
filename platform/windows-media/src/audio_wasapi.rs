@@ -152,6 +152,15 @@ pub const fn supports_process_loopback(build_number: u32) -> bool {
     build_number >= AUDIO_PROCESS_LOOPBACK_MIN_BUILD
 }
 
+/// Resolve the target PID to exclude from WASAPI Process Loopback.
+/// Falls back to `current_pid` when `explicit_pid` is `None` or `Some(0)`.
+pub const fn resolve_exclude_pid(explicit_pid: Option<u32>, current_pid: u32) -> u32 {
+    match explicit_pid {
+        Some(pid) if pid != 0 => pid,
+        _ => current_pid,
+    }
+}
+
 /// Returns `true` when `hr` indicates the audio client is invalidated
 /// (`AUDCLNT_E_DEVICE_INVALIDATED` or `AUDCLNT_E_SERVICE_NOT_RUNNING`).
 pub const fn is_device_invalidated_hr(hr: i32) -> bool {
@@ -364,7 +373,7 @@ mod win32 {
         AUDIO_BITS_PER_SAMPLE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioCaptureMode,
         AudioWasapiError, AudioWasapiResult, CapturedAudioPacket, generate_stereo_sine_chunk,
         is_device_invalidated_hr, is_no_output_device_hr, map_default_device_mute_error,
-        map_endpoint_mute_error, supports_process_loopback,
+        map_endpoint_mute_error, resolve_exclude_pid, supports_process_loopback,
     };
 
     const PROCESS_LOOPBACK_ACTIVATE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -651,13 +660,12 @@ mod win32 {
     }
 
     impl OwnedActivationInputs {
-        fn new_exclude_current_process_tree() -> Self {
+        fn new_exclude_process_tree(target_pid: u32) -> Self {
             let params_ptr = Box::into_raw(Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
                 ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
                 Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
                     ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-                        // SAFETY: `GetCurrentProcessId` has no preconditions.
-                        TargetProcessId: unsafe { GetCurrentProcessId() },
+                        TargetProcessId: target_pid,
                         ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
                     },
                 },
@@ -685,6 +693,12 @@ mod win32 {
                 params_ptr,
                 propvar_ptr,
             }
+        }
+
+        #[allow(dead_code)]
+        fn new_exclude_current_process_tree() -> Self {
+            // SAFETY: `GetCurrentProcessId` has no preconditions.
+            Self::new_exclude_process_tree(unsafe { GetCurrentProcessId() })
         }
 
         fn propvar_ptr(&self) -> *const PROPVARIANT {
@@ -743,8 +757,12 @@ mod win32 {
         }
     }
 
-    fn activate_process_loopback_client() -> AudioWasapiResult<IAudioClient> {
-        let inputs = OwnedActivationInputs::new_exclude_current_process_tree();
+    fn activate_process_loopback_client(
+        exclude_pid: Option<u32>,
+    ) -> AudioWasapiResult<(IAudioClient, u32)> {
+        // SAFETY: `GetCurrentProcessId` has no preconditions.
+        let target_pid = resolve_exclude_pid(exclude_pid, unsafe { GetCurrentProcessId() });
+        let inputs = OwnedActivationInputs::new_exclude_process_tree(target_pid);
         let propvar_ptr = inputs.propvar_ptr();
 
         let done_event = Arc::new(OwnedEvent::create(true, false)?);
@@ -788,7 +806,7 @@ mod win32 {
                 )
             })?;
         outcome
-            .map(|wrapped| wrapped.0)
+            .map(|wrapped| (wrapped.0, target_pid))
             .map_err(|err| map_wasapi_error("ActivateAudioInterfaceAsync result", err))
     }
 
@@ -802,6 +820,7 @@ mod win32 {
         audio_client: IAudioClient,
         sample_event: OwnedEvent,
         mode: AudioCaptureMode,
+        excluded_pid: Option<u32>,
         started_at: Instant,
         // Dropped LAST so all COM objects are released before `CoUninitialize`.
         _com: ComMtaGuard,
@@ -809,14 +828,35 @@ mod win32 {
 
     impl WasapiLoopbackCapture {
         /// Opens system audio loopback capture using Process Loopback on
-        /// Windows Build 20348+ and endpoint loopback on older builds.
+        /// Windows Build 20348+ and endpoint loopback on older builds,
+        /// excluding the current process tree.
         pub fn open() -> AudioWasapiResult<Self> {
-            Self::open_with_mode_preference(supports_process_loopback(windows_build_number()))
+            Self::open_excluding_pid(None)
+        }
+
+        /// Opens system audio loopback capture excluding `exclude_pid`'s process
+        /// tree when `Some(pid)` (`pid != 0`), or the current process tree when
+        /// `None` / `Some(0)`. Used in service mode so the `SYSTEM` Desktop agent
+        /// excludes the logged-in User companion viewer PID.
+        pub fn open_excluding_pid(exclude_pid: Option<u32>) -> AudioWasapiResult<Self> {
+            Self::open_with_mode_preference_and_exclude_pid(
+                supports_process_loopback(windows_build_number()),
+                exclude_pid,
+            )
         }
 
         /// Opens loopback capture with an explicit preference for Process Loopback
         /// vs Endpoint Loopback (primarily for diagnostics and fallback testing).
         pub fn open_with_mode_preference(prefer_process_loopback: bool) -> AudioWasapiResult<Self> {
+            Self::open_with_mode_preference_and_exclude_pid(prefer_process_loopback, None)
+        }
+
+        /// Opens loopback capture with both explicit mode preference and explicit
+        /// Process Loopback exclusion PID.
+        pub fn open_with_mode_preference_and_exclude_pid(
+            prefer_process_loopback: bool,
+            exclude_pid: Option<u32>,
+        ) -> AudioWasapiResult<Self> {
             let com = ComMtaGuard::init()?;
             let enumerator = create_device_enumerator()?;
             // Headless hosts with zero active render endpoints have no audio engine
@@ -830,13 +870,14 @@ mod win32 {
                         RPC_E_CHANGED_MODE,
                     ));
                 }
-                match Self::open_process_loopback() {
-                    Ok((audio_client, capture_client, sample_event)) => {
+                match Self::open_process_loopback(exclude_pid) {
+                    Ok((audio_client, capture_client, sample_event, resolved_pid)) => {
                         return Ok(Self {
                             capture_client,
                             audio_client,
                             sample_event,
                             mode: AudioCaptureMode::ProcessLoopback,
+                            excluded_pid: Some(resolved_pid),
                             started_at: Instant::now(),
                             _com: com,
                         });
@@ -857,6 +898,7 @@ mod win32 {
                 audio_client,
                 sample_event,
                 mode: AudioCaptureMode::EndpointLoopback,
+                excluded_pid: None,
                 started_at: Instant::now(),
                 _com: com,
             })
@@ -882,8 +924,9 @@ mod win32 {
             }
         }
 
-        fn open_process_loopback()
-        -> AudioWasapiResult<(IAudioClient, IAudioCaptureClient, OwnedEvent)> {
+        fn open_process_loopback(
+            exclude_pid: Option<u32>,
+        ) -> AudioWasapiResult<(IAudioClient, IAudioCaptureClient, OwnedEvent, u32)> {
             let wfx = pcm_f32_48k_stereo_format();
             let autoconvert_flags = AUDCLNT_STREAMFLAGS_LOOPBACK
                 | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
@@ -891,7 +934,8 @@ mod win32 {
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
             let basic_flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
 
-            let mut audio_client = activate_process_loopback_client()?;
+            let (mut audio_client, mut resolved_pid) =
+                activate_process_loopback_client(exclude_pid)?;
             if let Err(err) =
                 Self::init_process_loopback_client(&audio_client, autoconvert_flags, &wfx)
             {
@@ -899,7 +943,8 @@ mod win32 {
                 // virtual process-loopback client with `E_INVALIDARG`, reactivate a clean
                 // client and retry with baseline `LOOPBACK | EVENTCALLBACK`.
                 if err.code() == E_INVALIDARG {
-                    audio_client = activate_process_loopback_client()?;
+                    (audio_client, resolved_pid) =
+                        activate_process_loopback_client(exclude_pid)?;
                     Self::init_process_loopback_client(&audio_client, basic_flags, &wfx)
                         .map_err(|err| map_wasapi_error("IAudioClient::Initialize(process)", err))?;
                 } else {
@@ -922,7 +967,7 @@ mod win32 {
                 audio_client
                     .Start()
                     .map_err(|err| map_wasapi_error("IAudioClient::Start(process)", err))?;
-                Ok((audio_client, capture_client, sample_event))
+                Ok((audio_client, capture_client, sample_event, resolved_pid))
             }
         }
 
@@ -966,6 +1011,12 @@ mod win32 {
         /// Active loopback capture mode (`ProcessLoopback` or `EndpointLoopback`).
         pub fn mode(&self) -> AudioCaptureMode {
             self.mode
+        }
+
+        /// Process ID whose process tree is excluded from Process Loopback capture,
+        /// or `None` when running in Endpoint Loopback mode.
+        pub fn excluded_pid(&self) -> Option<u32> {
+            self.excluded_pid
         }
 
         /// Attempts to read one already-queued WASAPI packet without blocking.
@@ -1859,5 +1910,12 @@ mod tests {
             ),
             AudioMuteError::Query(_)
         ));
+    }
+
+    #[test]
+    fn resolve_exclude_pid_prefers_nonzero_explicit_pid_and_falls_back_to_current() {
+        assert_eq!(resolve_exclude_pid(Some(4242), 1001), 4242);
+        assert_eq!(resolve_exclude_pid(None, 1001), 1001);
+        assert_eq!(resolve_exclude_pid(Some(0), 1001), 1001);
     }
 }

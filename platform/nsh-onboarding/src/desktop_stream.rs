@@ -2,8 +2,9 @@ use std::collections::BTreeSet;
 
 use miopunch_native_probe::{
     desktop_stream_experiment::{
-        AudioHostState, Codec, EncodeResolutionCap, EncoderBackend, HostDisplayMode, MaxBitrate,
-        StreamIssue, TargetFps, ViewerPhase, ViewerPrefs, ViewerPrefsPatch, ViewerStatus,
+        AudioHostState, Codec, CtrlAltDelOutcome, EncodeResolutionCap, EncoderBackend,
+        HostDisplayMode, MaxBitrate, StreamIssue, TargetFps, ViewerPhase, ViewerPrefs,
+        ViewerPrefsPatch, ViewerStatus,
         display_routing::display_label,
         viewer_overlay::{
             audio_volume_label, constant_fps_label, format_host_audio_status, host_mute_label,
@@ -28,6 +29,7 @@ pub enum Action {
     Access(String, bool),
     Open(String),
     UpdatePrefs(ViewerPrefsPatch),
+    SendCtrlAltDel,
     Close,
 }
 
@@ -63,9 +65,29 @@ impl ViewState {
         format_host_audio_status(self.host_audio_state, self.host_muted)
     }
 
+    fn ctrl_alt_del_line(&self) -> Option<String> {
+        let fb = self.playback.ctrl_alt_del_feedback.as_ref()?;
+        Some(match fb.outcome {
+            CtrlAltDelOutcome::Sent => "已发送 Ctrl+Alt+Del".to_owned(),
+            CtrlAltDelOutcome::PolicyBlocked => fb.detail.clone().unwrap_or_else(|| {
+                "Ctrl+Alt+Del 被 Windows 策略阻止：请以服务模式安装并启用 SoftwareSASGeneration"
+                    .to_owned()
+            }),
+            CtrlAltDelOutcome::Unavailable => fb
+                .detail
+                .clone()
+                .unwrap_or_else(|| "当前被控端不支持远程发送 Ctrl+Alt+Del".to_owned()),
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn set_test_prefs(&mut self, prefs: ViewerPrefs) {
         self.prefs = prefs;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_viewing(&mut self, peer: Option<String>) {
+        self.viewing = peer;
     }
 
     #[cfg(test)]
@@ -616,6 +638,14 @@ impl Panel {
                     .to_owned()
             })
         });
+        let ctrl_alt_del_feedback = computed(move || {
+            ui.state.with(|state| {
+                state
+                    .desktop_stream
+                    .ctrl_alt_del_line()
+                    .unwrap_or_default()
+            })
+        });
 
         view()
             .gap_3()
@@ -776,32 +806,54 @@ impl Panel {
             .child(when(
                 move || open.get() || current.with(Option::is_some),
                 move || {
-                    control(
-                        move || {
-                            if open.get() {
-                                "关闭观看窗口"
-                            } else {
-                                "打开观看窗口"
-                            }
-                        },
-                        move || {
-                            let action = if open.get_untracked() {
-                                Action::Close
-                            } else if !opening.get_untracked()
-                                && let Some(peer) = current.get_untracked()
-                            {
-                                self.open_requested_at
-                                    .set(Some(ui.state.with_untracked(|state| {
-                                        state.desktop_stream.open_requests
-                                    })));
-                                Action::Open(peer)
-                            } else {
-                                return;
-                            };
-                            ui.send(node::Action::DesktopStream(action));
-                        },
-                    )
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(control(
+                            move || {
+                                if open.get() {
+                                    "关闭观看窗口"
+                                } else {
+                                    "打开观看窗口"
+                                }
+                            },
+                            move || {
+                                let action = if open.get_untracked() {
+                                    Action::Close
+                                } else if !opening.get_untracked()
+                                    && let Some(peer) = current.get_untracked()
+                                {
+                                    self.open_requested_at.set(Some(ui.state.with_untracked(
+                                        |state| state.desktop_stream.open_requests,
+                                    )));
+                                    Action::Open(peer)
+                                } else {
+                                    return;
+                                };
+                                ui.send(node::Action::DesktopStream(action));
+                            },
+                        ))
+                        .child(when(
+                            move || open.get(),
+                            move || {
+                                control(
+                                    || "发送 Ctrl+Alt+Del",
+                                    move || {
+                                        ui.send(node::Action::DesktopStream(
+                                            Action::SendCtrlAltDel,
+                                        ));
+                                    },
+                                )
+                            },
+                        ))
+                        .into_element()
                 },
+            ))
+            .child(when(
+                move || !ctrl_alt_del_feedback.with(String::is_empty),
+                move || text(move || ctrl_alt_del_feedback.get()),
             ))
             .into_element()
     }
@@ -817,12 +869,15 @@ mod windows {
 
     use miopunch_native_probe::{
         desktop_stream_experiment::{
-            PlaybackStatus, ViewerPrefsStore, WindowsMedia, recover_display_modes,
+            PlaybackStatus, ViewerCommand, ViewerPrefsStore, WindowsMedia, recover_display_modes,
             recover_host_audio_mute,
         },
         native_client::{ClientError, NativeClient},
     };
-    use tokio::{sync::watch, task::JoinHandle};
+    use tokio::{
+        sync::{mpsc, watch},
+        task::JoinHandle,
+    };
 
     use super::*;
 
@@ -841,6 +896,7 @@ mod windows {
     struct Running {
         peer: String,
         stop: watch::Sender<bool>,
+        commands: mpsc::UnboundedSender<ViewerCommand>,
         task: JoinHandle<()>,
     }
 
@@ -966,12 +1022,20 @@ mod windows {
                     let member = peer.parse()?;
                     let media = self.media()?.clone();
                     let (stop, stop_rx) = watch::channel(false);
+                    let (commands, commands_rx) = mpsc::unbounded_channel();
                     self.playback = PlaybackStatus::default();
                     let playback = self.playback.clone();
                     let prefs_store = self.prefs.clone();
                     let task = tokio::spawn(async move {
                         if let Err(error) = media
-                            .run_viewer(&client, member, prefs_store, stop_rx, playback)
+                            .run_viewer_with_commands(
+                                &client,
+                                member,
+                                prefs_store,
+                                stop_rx,
+                                playback,
+                                commands_rx,
+                            )
                             .await
                         {
                             eprintln!(
@@ -980,7 +1044,17 @@ mod windows {
                             );
                         }
                     });
-                    self.running = Some(Running { peer, stop, task });
+                    self.running = Some(Running {
+                        peer,
+                        stop,
+                        commands,
+                        task,
+                    });
+                }
+                Action::SendCtrlAltDel => {
+                    if let Some(running) = &self.running {
+                        let _ = running.commands.send(ViewerCommand::SendCtrlAltDel);
+                    }
                 }
                 Action::UpdatePrefs(patch) => match self.prefs.apply_patch(patch) {
                     Ok((_, saved)) => {

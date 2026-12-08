@@ -3166,3 +3166,159 @@ fn desktop_stream_audio_degradation_and_host_mute_format_in_panel_and_diagnostic
         "{diag_local_err}"
     );
 }
+
+#[test]
+fn desktop_stream_ctrl_alt_del_button_only_visible_when_viewing_and_dispatches_action() {
+    static TEST_SNAPSHOT: Mutex<Option<Snapshot>> = Mutex::new(None);
+    static ACTIONS: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Action>>> = Mutex::new(None);
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+
+    #[component]
+    fn CtrlAltDelPanel() -> impl IntoElement {
+        let snapshot = TEST_SNAPSHOT.lock().unwrap().clone().unwrap_or_default();
+        let worker = WORKER.get_or_init(|| {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            *ACTIONS.lock().unwrap() = Some(receiver);
+            Worker {
+                sender,
+                state: Arc::new(Mutex::new(Snapshot::default())),
+                #[cfg(windows)]
+                active_client: Default::default(),
+            }
+        });
+        let ui = Ui {
+            worker,
+            owner: Owner::current(),
+            state: signal(snapshot),
+            draft: signal(String::new()),
+            initial_alias: signal(String::new()),
+            alias_edit: signal(None),
+            message: signal(String::new()),
+            tab: signal(Tab::DesktopStream),
+            confirmation: signal(None),
+            desktop_input: desktop_input::Panel::new(),
+            desktop_stream: desktop_stream::Panel::new(),
+            links: links::Panel::new(),
+            #[cfg(target_os = "android")]
+            recovery_exported: signal(false),
+        };
+        ui.screen_region()
+    }
+
+    // Closed state: button must not be shown.
+    *TEST_SNAPSHOT.lock().unwrap() = Some(Snapshot {
+        stage: Stage::Ready,
+        ..Default::default()
+    });
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(960.0)));
+    core.mount_root(&element::Root::of::<CtrlAltDelPanel>());
+    let closed_mounted = core.commit().expect("closed panel mounted");
+    assert!(
+        find_all_press_nodes(&closed_mounted.items, "发送 Ctrl+Alt+Del").is_empty(),
+        "Send Ctrl+Alt+Del button must not be visible while closed"
+    );
+
+    // Viewing state: button appears and pressing it emits Action::SendCtrlAltDel.
+    let mut open_snap = Snapshot {
+        stage: Stage::Ready,
+        ..Default::default()
+    };
+    open_snap
+        .desktop_stream
+        .set_test_viewing(Some("peer-remote-01".into()));
+    *TEST_SNAPSHOT.lock().unwrap() = Some(open_snap);
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(960.0)));
+    core.mount_root(&element::Root::of::<CtrlAltDelPanel>());
+    let open_mounted = core.commit().expect("open panel mounted");
+    let target = find_press_node(&open_mounted.items, "发送 Ctrl+Alt+Del");
+    assert!(core.component_event(target, EventKind::Press, &EventPayload::None));
+
+    let mut actions = ACTIONS.lock().unwrap();
+    let rx = actions.as_mut().expect("action receiver");
+    let dispatched = rx.try_recv().expect("SendCtrlAltDel action emitted");
+    assert!(matches!(
+        dispatched,
+        Action::DesktopStream(desktop_stream::Action::SendCtrlAltDel)
+    ));
+}
+
+#[test]
+fn desktop_stream_ctrl_alt_del_policy_blocked_renders_guidance_without_disconnecting() {
+    use miopunch_native_probe::desktop_stream_experiment::{
+        CtrlAltDelFeedback, CtrlAltDelOutcome, ViewerPhase, ViewerStatus,
+    };
+
+    static TEST_SNAPSHOT: Mutex<Option<Snapshot>> = Mutex::new(None);
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+
+    #[component]
+    fn CtrlAltDelFeedbackPanel() -> impl IntoElement {
+        let snapshot = TEST_SNAPSHOT.lock().unwrap().clone().unwrap_or_default();
+        let worker = WORKER.get_or_init(|| Worker {
+            sender: tokio::sync::mpsc::unbounded_channel().0,
+            state: Arc::new(Mutex::new(Snapshot::default())),
+            #[cfg(windows)]
+            active_client: Default::default(),
+        });
+        let ui = Ui {
+            worker,
+            owner: Owner::current(),
+            state: signal(snapshot),
+            draft: signal(String::new()),
+            initial_alias: signal(String::new()),
+            alias_edit: signal(None),
+            message: signal(String::new()),
+            tab: signal(Tab::DesktopStream),
+            confirmation: signal(None),
+            desktop_input: desktop_input::Panel::new(),
+            desktop_stream: desktop_stream::Panel::new(),
+            links: links::Panel::new(),
+            #[cfg(target_os = "android")]
+            recovery_exported: signal(false),
+        };
+        ui.screen_region()
+    }
+
+    let mut snap = Snapshot {
+        stage: Stage::Ready,
+        ..Default::default()
+    };
+    snap.desktop_stream
+        .set_test_viewing(Some("peer-remote-01".into()));
+    snap.desktop_stream.set_test_playback(ViewerStatus {
+        phase: ViewerPhase::Live,
+        ctrl_alt_del_feedback: Some(CtrlAltDelFeedback {
+            outcome: CtrlAltDelOutcome::PolicyBlocked,
+            detail: None,
+            at: std::time::Instant::now(),
+        }),
+        ..Default::default()
+    });
+    *TEST_SNAPSHOT.lock().unwrap() = Some(snap);
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(960.0)));
+    core.mount_root(&element::Root::of::<CtrlAltDelFeedbackPanel>());
+    let mounted = core.commit().expect("feedback panel mounted");
+    let texts: Vec<String> = mounted
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::Text { text, .. } => Some(text.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("SoftwareSASGeneration") && t.contains("Ctrl+Alt+Del")),
+        "expected policy guidance text, got {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("实时观看")),
+        "stream should remain Live, got {texts:?}"
+    );
+    assert!(
+        !find_all_press_nodes(&mounted.items, "关闭观看窗口").is_empty(),
+        "close viewer button must remain active"
+    );
+}

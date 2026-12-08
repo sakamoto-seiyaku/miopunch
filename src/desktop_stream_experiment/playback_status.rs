@@ -9,8 +9,8 @@ use tokio_util::sync::CancellationToken;
 use crate::path_selection::MemberPathKind;
 
 use super::{
-    AudioHostState, Codec, DisplayTopology, EncoderBackend, MediaResetReason, StreamIssue,
-    ViewerPhase, ViewerStatus, clamp_audio_volume_percent,
+    AudioHostState, Codec, CtrlAltDelFeedback, CtrlAltDelOutcome, DisplayTopology, EncoderBackend,
+    MediaResetReason, StreamIssue, ViewerPhase, ViewerStatus, clamp_audio_volume_percent,
 };
 
 pub type PlaybackSnapshot = ViewerStatus;
@@ -118,6 +118,11 @@ impl PlaybackStatus {
             } else {
                 state.status.host_muted
             },
+            ctrl_alt_del_feedback: if reset_session {
+                None
+            } else {
+                state.status.ctrl_alt_del_feedback.clone()
+            },
             audio_enabled: state.status.audio_enabled,
             audio_volume_percent: state.status.audio_volume_percent,
             ..Default::default()
@@ -164,6 +169,15 @@ impl PlaybackStatus {
     pub fn set_audio_playback_error(&self, error: Option<String>) {
         let mut state = self.0.lock().unwrap();
         state.status.audio_playback_error = error;
+    }
+
+    pub fn set_ctrl_alt_del_result(&self, outcome: CtrlAltDelOutcome, detail: Option<String>) {
+        let mut state = self.0.lock().unwrap();
+        state.status.ctrl_alt_del_feedback = Some(CtrlAltDelFeedback {
+            outcome,
+            detail,
+            at: Instant::now(),
+        });
     }
 
     /// Counts host-requested media resets that cost video frames
@@ -265,5 +279,55 @@ impl PlaybackStatus {
         state.status.phase = ViewerPhase::Live;
         state.status.decode_present_ms =
             Some(now.duration_since(decode_started).as_millis() as u64);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop_stream_wire::CtrlAltDelOutcome;
+
+    #[test]
+    fn ctrl_alt_del_feedback_is_non_fatal_and_clears_on_connecting_and_closed() {
+        let status = PlaybackStatus::default();
+        status.transition(ViewerPhase::Live, None, None);
+        assert_eq!(status.snapshot().phase, ViewerPhase::Live);
+        assert!(status.snapshot().ctrl_alt_del_feedback.is_none());
+
+        status.set_ctrl_alt_del_result(
+            CtrlAltDelOutcome::PolicyBlocked,
+            Some("SoftwareSASGeneration disabled".into()),
+        );
+        let snap = status.snapshot();
+        assert_eq!(snap.phase, ViewerPhase::Live);
+        assert!(snap.last_issue.is_none());
+        let fb = snap
+            .ctrl_alt_del_feedback
+            .expect("PolicyBlocked feedback recorded");
+        assert_eq!(fb.outcome, CtrlAltDelOutcome::PolicyBlocked);
+        assert_eq!(
+            fb.detail.as_deref(),
+            Some("SoftwareSASGeneration disabled")
+        );
+
+        status.set_ctrl_alt_del_result(CtrlAltDelOutcome::Sent, None);
+        let snap = status.snapshot();
+        assert_eq!(snap.phase, ViewerPhase::Live);
+        assert_eq!(
+            snap.ctrl_alt_del_feedback.as_ref().map(|f| f.outcome),
+            Some(CtrlAltDelOutcome::Sent)
+        );
+
+        status.transition(ViewerPhase::Connecting, None, None);
+        assert!(status.snapshot().ctrl_alt_del_feedback.is_none());
+
+        status.set_ctrl_alt_del_result(
+            CtrlAltDelOutcome::Unavailable,
+            Some("standalone mode".into()),
+        );
+        assert!(status.snapshot().ctrl_alt_del_feedback.is_some());
+
+        status.transition(ViewerPhase::Closed, None, None);
+        assert!(status.snapshot().ctrl_alt_del_feedback.is_none());
     }
 }

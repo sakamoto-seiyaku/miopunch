@@ -5,9 +5,9 @@
 use crate::path_selection::MemberPathKind;
 
 use super::{
-    AudioHostState, Codec, DisplayDescriptor, EncodeResolutionCap, HostDisplayMode, MaxBitrate,
-    StreamIssue, TargetFps, ViewerPhase, ViewerPrefs, ViewerPrefsPatch, ViewerStatus,
-    display_routing::short_display_label,
+    AudioHostState, Codec, CtrlAltDelOutcome, DisplayDescriptor, EncodeResolutionCap,
+    HostDisplayMode, MaxBitrate, StreamIssue, TargetFps, ViewerPhase, ViewerPrefs,
+    ViewerPrefsPatch, ViewerStatus, display_routing::short_display_label,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -222,6 +222,8 @@ pub enum OverlayHit {
     ToggleAudio,
     /// Viewer local software playback volume step (`25` / `50` / `75` / `100`).
     AudioVolume(u8),
+    /// Send Windows Secure Attention Sequence (`Ctrl+Alt+Del`) to the host.
+    SendCtrlAltDel,
     ToggleFullscreen,
     Disconnect,
 }
@@ -231,6 +233,7 @@ pub enum OverlayAction {
     ToggleBar,
     UpdatePrefs(ViewerPrefs),
     SelectDisplay(u32),
+    SendCtrlAltDel,
     ToggleFullscreen,
     Disconnect,
 }
@@ -315,6 +318,7 @@ pub fn overlay_hit_patch(prefs: ViewerPrefs, hit: OverlayHit) -> Option<ViewerPr
         OverlayHit::AudioVolume(percent) => Some(ViewerPrefsPatch::AudioVolumePercent(percent)),
         OverlayHit::ToggleBar
         | OverlayHit::Display(_)
+        | OverlayHit::SendCtrlAltDel
         | OverlayHit::ToggleFullscreen
         | OverlayHit::Disconnect => None,
     }
@@ -368,6 +372,7 @@ pub fn apply_overlay_hit(mut prefs: ViewerPrefs, hit: OverlayHit) -> OverlayActi
             ViewerPrefsPatch::AudioVolumePercent(percent).apply(&mut prefs);
             OverlayAction::UpdatePrefs(prefs)
         }
+        OverlayHit::SendCtrlAltDel => OverlayAction::SendCtrlAltDel,
         OverlayHit::ToggleFullscreen => OverlayAction::ToggleFullscreen,
         OverlayHit::Disconnect => OverlayAction::Disconnect,
     }
@@ -799,6 +804,12 @@ impl OverlayLayout {
                             tone_if(prefs.constant_fps),
                         ),
                         (
+                            OverlayHit::SendCtrlAltDel,
+                            "Ctrl+Alt+Del",
+                            96,
+                            ButtonTone::Normal,
+                        ),
+                        (
                             OverlayHit::ToggleFullscreen,
                             full_label,
                             96,
@@ -941,6 +952,19 @@ pub fn format_overlay_telemetry(status: &ViewerStatus, fallback_codec: Codec) ->
     let route = match audio_segment {
         Some(audio) => format!("{route} · {audio}"),
         None => route,
+    };
+    let route = match status.ctrl_alt_del_feedback.as_ref() {
+        Some(fb) if fb.at.elapsed() < std::time::Duration::from_secs(8) => {
+            let note = match fb.outcome {
+                CtrlAltDelOutcome::Sent => "已发送 Ctrl+Alt+Del",
+                CtrlAltDelOutcome::PolicyBlocked => {
+                    "Ctrl+Alt+Del 被策略阻止（需服务模式与 SoftwareSASGeneration）"
+                }
+                CtrlAltDelOutcome::Unavailable => "当前主机不支持 Ctrl+Alt+Del",
+            };
+            format!("{route} · {note}")
+        }
+        _ => route,
     };
     if let Some(issue) = status.last_issue {
         let note = match issue {
@@ -1467,6 +1491,7 @@ mod tests {
                 OverlayHit::ToggleAudio,
                 OverlayHit::AudioVolume(25),
                 OverlayHit::AudioVolume(100),
+                OverlayHit::SendCtrlAltDel,
                 OverlayHit::Disconnect,
             ] {
                 let btn = layout
@@ -1487,13 +1512,72 @@ mod tests {
                 );
                 let cx = (btn.rect.left + btn.rect.right) / 2;
                 let cy = (btn.rect.top + btn.rect.bottom) / 2;
-                assert_eq!(
-                    layout.hit_test(cx, cy),
-                    Some(required),
-                    "button {required:?} not clickable at center ({cx},{cy}) for {w}x{h}@{dpi}"
-                );
+        assert_eq!(
+            layout.hit_test(cx, cy),
+            Some(required),
+            "button {required:?} not clickable at center ({cx},{cy}) for {w}x{h}@{dpi}"
+        );
             }
         }
+    }
+
+    #[test]
+    fn send_ctrl_alt_del_overlay_action_and_telemetry_feedback() {
+        let prefs = ViewerPrefs::default();
+        assert_eq!(overlay_hit_patch(prefs, OverlayHit::SendCtrlAltDel), None);
+        assert_eq!(
+            apply_overlay_hit(prefs, OverlayHit::SendCtrlAltDel),
+            OverlayAction::SendCtrlAltDel
+        );
+
+        let now = std::time::Instant::now();
+        let sent = format_overlay_telemetry(
+            &ViewerStatus {
+                phase: ViewerPhase::Live,
+                ctrl_alt_del_feedback: Some(super::super::CtrlAltDelFeedback {
+                    outcome: CtrlAltDelOutcome::Sent,
+                    detail: None,
+                    at: now,
+                }),
+                ..Default::default()
+            },
+            Codec::H264,
+        );
+        assert!(sent.contains("已发送 Ctrl+Alt+Del"), "{sent}");
+
+        let blocked = format_overlay_telemetry(
+            &ViewerStatus {
+                phase: ViewerPhase::Live,
+                ctrl_alt_del_feedback: Some(super::super::CtrlAltDelFeedback {
+                    outcome: CtrlAltDelOutcome::PolicyBlocked,
+                    detail: Some("policy".into()),
+                    at: now,
+                }),
+                ..Default::default()
+            },
+            Codec::H264,
+        );
+        assert!(
+            blocked.contains("Ctrl+Alt+Del 被策略阻止（需服务模式与 SoftwareSASGeneration）"),
+            "{blocked}"
+        );
+
+        let unavailable = format_overlay_telemetry(
+            &ViewerStatus {
+                phase: ViewerPhase::Live,
+                ctrl_alt_del_feedback: Some(super::super::CtrlAltDelFeedback {
+                    outcome: CtrlAltDelOutcome::Unavailable,
+                    detail: None,
+                    at: now,
+                }),
+                ..Default::default()
+            },
+            Codec::H264,
+        );
+        assert!(
+            unavailable.contains("当前主机不支持 Ctrl+Alt+Del"),
+            "{unavailable}"
+        );
     }
 
     fn test_display(id: u32, x: i32, y: i32, primary: bool) -> DisplayDescriptor {

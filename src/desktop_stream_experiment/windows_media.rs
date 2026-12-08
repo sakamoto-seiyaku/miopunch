@@ -3,20 +3,44 @@ use std::{io, path::Path, sync::Arc};
 use iroh::EndpointAddr;
 use miocube_windows_media::{
     BackendPacket, CapturedFrame, DesktopCapture, HardwareSessionInfo, HwBackend, HwDecoder,
-    HwEncoder, HwPresenter, HwZeroCopyDecoder,
+    HwEncoder, HwPresenter, HwZeroCopyDecoder, desktop_switch::DesktopSwitchPolicy,
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::native_client::{ClientError, NativeClient};
 
 use super::{
-    Codec, DesktopStreamHost, Frame, PlaybackStatus, PresentedPicture, StreamIssue,
-    WindowsCaptureHost, WindowsVideoDecoder, WindowsVideoEncoder, WindowsVideoPresenter,
-    WindowsZeroCopyDecoder,
+    Codec, DesktopStreamHost, Frame, PlaybackStatus, PresentedPicture, SasDispatcher, StreamIssue,
+    ViewerCommand, WindowsCaptureHost, WindowsVideoDecoder, WindowsVideoEncoder,
+    WindowsVideoPresenter, WindowsZeroCopyDecoder,
     viewer_prefs::ViewerPrefsStore,
     windows_player::{DecodedPicture, play_product, play_windows_view_with_audio},
     windows_view::BgraFrame,
 };
+
+/// Optional configuration for constructing a [`WindowsCaptureHost`] in either
+/// standalone mode or Session 0 Host Service / Session N Desktop Agent mode.
+///
+/// Defaults to [`DesktopSwitchPolicy::standalone()`]; Session N service agents
+/// opt into [`DesktopSwitchPolicy::service_agent()`] explicitly.
+#[derive(Clone)]
+pub struct CaptureHostOptions {
+    pub host_mute_rx: Option<watch::Receiver<bool>>,
+    pub desktop_policy: DesktopSwitchPolicy,
+    pub audio_exclude_pid_rx: Option<watch::Receiver<Option<u32>>>,
+    pub sas_dispatcher: Option<Arc<dyn SasDispatcher>>,
+}
+
+impl Default for CaptureHostOptions {
+    fn default() -> Self {
+        Self {
+            host_mute_rx: None,
+            desktop_policy: DesktopSwitchPolicy::standalone(),
+            audio_exclude_pid_rx: None,
+            sas_dispatcher: None,
+        }
+    }
+}
 
 /// Open the one in-process Windows hardware runtime used by desktop streaming.
 #[derive(Clone)]
@@ -63,6 +87,31 @@ impl WindowsMedia {
             stop,
             status,
             audio_backend,
+            None,
+            move |hwnd, width, height| backend.open_presenter(hwnd, width, height),
+        )
+        .await
+    }
+
+    pub async fn run_viewer_with_commands(
+        &self,
+        client: &NativeClient,
+        peer: iroh::EndpointId,
+        prefs_store: ViewerPrefsStore,
+        stop: watch::Receiver<bool>,
+        status: PlaybackStatus,
+        commands: mpsc::UnboundedReceiver<ViewerCommand>,
+    ) -> Result<(), ClientError> {
+        let backend = self.0.clone();
+        let audio_backend = self.0.clone();
+        play_product(
+            client,
+            EndpointAddr::new(peer),
+            prefs_store,
+            stop,
+            status,
+            audio_backend,
+            Some(commands),
             move |hwnd, width, height| backend.open_presenter(hwnd, width, height),
         )
         .await
@@ -75,7 +124,7 @@ impl WindowsMedia {
         evidence: Option<&Path>,
         display_restore: &Path,
     ) -> io::Result<Arc<dyn DesktopStreamHost>> {
-        self.capture_host_inner(evidence, display_restore, None)
+        self.capture_host_with_options(evidence, display_restore, CaptureHostOptions::default())
     }
 
     /// Same as [`Self::capture_host`], plus a live `host_mute_enabled` watch
@@ -87,14 +136,23 @@ impl WindowsMedia {
         display_restore: &Path,
         host_mute_rx: watch::Receiver<bool>,
     ) -> io::Result<Arc<dyn DesktopStreamHost>> {
-        self.capture_host_inner(evidence, display_restore, Some(host_mute_rx))
+        self.capture_host_with_options(
+            evidence,
+            display_restore,
+            CaptureHostOptions {
+                host_mute_rx: Some(host_mute_rx),
+                ..CaptureHostOptions::default()
+            },
+        )
     }
 
-    fn capture_host_inner(
+    /// Full capture host constructor supporting desktop-switching policy,
+    /// companion audio PID exclusion, and a custom SAS (`Ctrl+Alt+Del`) dispatcher.
+    pub fn capture_host_with_options(
         &self,
         evidence: Option<&Path>,
         display_restore: &Path,
-        host_mute_rx: Option<watch::Receiver<bool>>,
+        options: CaptureHostOptions,
     ) -> io::Result<Arc<dyn DesktopStreamHost>> {
         let backend = self.0.clone();
         let audio_backend = self.0.clone();
@@ -102,9 +160,16 @@ impl WindowsMedia {
             backend.open_encoder(capture, parameters)
         })
         .with_display_restore(display_restore)
-        .with_audio_backend(audio_backend);
-        if let Some(rx) = host_mute_rx {
+        .with_audio_backend(audio_backend)
+        .with_desktop_policy(options.desktop_policy);
+        if let Some(rx) = options.host_mute_rx {
             host = host.with_host_mute_enabled(rx);
+        }
+        if let Some(rx) = options.audio_exclude_pid_rx {
+            host = host.with_audio_exclude_pid(rx);
+        }
+        if let Some(sas) = options.sas_dispatcher {
+            host = host.with_sas_dispatcher(sas);
         }
         if let Some(directory) = evidence {
             host = host.record_to(directory)?;

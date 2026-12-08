@@ -109,6 +109,7 @@ pub(super) fn start_host_audio(
     backend: Arc<HwBackend>,
     data_dir: PathBuf,
     host_mute_rx: Option<watch::Receiver<bool>>,
+    exclude_pid_rx: Option<watch::Receiver<Option<u32>>>,
     audio_sender: AudioStreamSender,
     session_cancel: CancellationToken,
 ) -> HostAudioWorker {
@@ -123,6 +124,7 @@ pub(super) fn start_host_audio(
                 backend,
                 data_dir,
                 host_mute_rx,
+                exclude_pid_rx,
                 audio_sender,
                 thread_cancel,
                 rt_handle,
@@ -158,12 +160,13 @@ fn open_capture_and_encoder(
     backend: &HwBackend,
     mute_ctrl: &mut HostAudioMuteController<Win32MuteEndpoint>,
     host_mute_enabled: bool,
+    exclude_pid: Option<u32>,
 ) -> OpenedAudioPipeline {
     let default_device_id = Win32MuteEndpoint::default_render_device_id()
         .ok()
         .flatten();
 
-    let capture = match WasapiLoopbackCapture::open() {
+    let capture = match WasapiLoopbackCapture::open_excluding_pid(exclude_pid) {
         Ok(capture) => capture,
         Err(_) => {
             let pending_restore = mute_ctrl.restore().is_err();
@@ -238,6 +241,7 @@ fn run_host_audio_thread(
     backend: Arc<HwBackend>,
     data_dir: PathBuf,
     host_mute_rx: Option<watch::Receiver<bool>>,
+    exclude_pid_rx: Option<watch::Receiver<Option<u32>>>,
     mut audio_sender: AudioStreamSender,
     cancel: CancellationToken,
     rt_handle: tokio::runtime::Handle,
@@ -245,6 +249,7 @@ fn run_host_audio_thread(
     let mut mute_ctrl =
         HostAudioMuteController::new(Win32MuteEndpoint, AudioMuteRestoreStore::in_dir(&data_dir));
     let mut host_mute_enabled = read_host_mute_pref(host_mute_rx.as_ref(), &data_dir);
+    let mut active_exclude_pid = exclude_pid_rx.as_ref().and_then(|rx| *rx.borrow());
 
     let OpenedAudioPipeline {
         mut capture,
@@ -253,7 +258,12 @@ fn run_host_audio_thread(
         mut host_muted,
         mut default_device_id,
         mut pending_restore,
-    } = open_capture_and_encoder(&backend, &mut mute_ctrl, host_mute_enabled);
+    } = open_capture_and_encoder(
+        &backend,
+        &mut mute_ctrl,
+        host_mute_enabled,
+        active_exclude_pid,
+    );
 
     // Session began with provisional `(Unavailable, false)`. Publish the real
     // state immediately (once `HostReady` has been sent, `update_host_state`
@@ -322,12 +332,21 @@ fn run_host_audio_thread(
                 }
             }
 
-            // 3. Default render endpoint change detection (handles headphones/USB DAC
-            //    plug-in/unplug even when ProcessLoopback itself does not invalidate).
+            // 3. Default render endpoint or excluded User companion PID change
+            //    detection (reopens WASAPI loopback without restarting video).
             let observed_device = Win32MuteEndpoint::default_render_device_id()
                 .ok()
                 .flatten();
-            if observed_device != default_device_id {
+            let exclude_pid_changed = exclude_pid_rx.as_ref().is_some_and(|rx| {
+                let next_pid = *rx.borrow();
+                if next_pid != active_exclude_pid {
+                    active_exclude_pid = next_pid;
+                    true
+                } else {
+                    false
+                }
+            });
+            if observed_device != default_device_id || exclude_pid_changed {
                 if mute_ctrl.restore().is_err() {
                     pending_restore = true;
                 } else {
@@ -341,8 +360,12 @@ fn run_host_audio_thread(
                 consecutive_encode_errors = 0;
                 last_idle_tick = Instant::now();
 
-                let reopened =
-                    open_capture_and_encoder(&backend, &mut mute_ctrl, host_mute_enabled);
+                let reopened = open_capture_and_encoder(
+                    &backend,
+                    &mut mute_ctrl,
+                    host_mute_enabled,
+                    active_exclude_pid,
+                );
                 capture = reopened.capture;
                 encoder = reopened.encoder;
                 state = reopened.state;
@@ -367,8 +390,12 @@ fn run_host_audio_thread(
         let (Some(cap), Some(enc)) = (capture.as_mut(), encoder.as_mut()) else {
             if last_retry_at.elapsed() >= RETRY_OPEN_INTERVAL {
                 last_retry_at = Instant::now();
-                let reopened =
-                    open_capture_and_encoder(&backend, &mut mute_ctrl, host_mute_enabled);
+                let reopened = open_capture_and_encoder(
+                    &backend,
+                    &mut mute_ctrl,
+                    host_mute_enabled,
+                    active_exclude_pid,
+                );
                 if reopened.capture.is_some() {
                     capture = reopened.capture;
                     encoder = reopened.encoder;
@@ -532,8 +559,12 @@ fn run_host_audio_thread(
                 silence_tracker.reset();
                 last_idle_tick = Instant::now();
 
-                let reopened =
-                    open_capture_and_encoder(&backend, &mut mute_ctrl, host_mute_enabled);
+                let reopened = open_capture_and_encoder(
+                    &backend,
+                    &mut mute_ctrl,
+                    host_mute_enabled,
+                    active_exclude_pid,
+                );
                 capture = reopened.capture;
                 encoder = reopened.encoder;
                 state = reopened.state;
